@@ -273,13 +273,6 @@ def build_engine(
                 )
 
     start, end = _run_window(data, strategy_runs, resolved_data_dir, exchange, market_type)
-    # The raw source follows the market's own session. A strategy may use a
-    # narrower trading calendar, but it cannot make a closed stock exchange
-    # tradable or remove a candle another strategy needs.
-    pair_session_map = {
-        pair: "nyse_rth" if source_market_type is MarketType.STOCK else "always_open"
-        for pair, (source_market_type, _source_exchange) in pair_market_map.items()
-    }
     resolved_runs: list[StrategyRun] = []
     for declaration, run in zip(payloads, strategy_runs, strict=True):
         try:
@@ -294,6 +287,7 @@ def build_engine(
         # its own candles.
         resolved_runs.append(replace(run, calendar=calendar_id))
     strategy_runs = resolved_runs
+    pair_session_map = _pair_sessions(pair_market_map, strategy_runs)
 
     cost_model = spec.cost_model
     strategy_cost_models = {
@@ -718,7 +712,53 @@ def _strategy_run(
         market_type=(MarketType.STOCK if source_exchange == "us" else MarketType.CRYPTO)
         if source_exchange is not None
         else None,
+        stop_loss_placement=_placement(payload, "stop_loss"),
+        take_profit_placement=_placement(payload, "take_profit"),
     )
+
+
+def _pair_sessions(
+    pair_market_map: Mapping[str, tuple[MarketType, str]], strategy_runs: list[StrategyRun]
+) -> dict[str, str]:
+    """The sessions each instrument's candles are loaded for.
+
+    A stock follows its exchange: a strategy cannot make a closed exchange
+    tradable. Anything else is loaded only for the calendar its strategies
+    trade in, so nothing -- a stop, a mark, a fill -- happens outside it. The
+    exceptions need the market's own candles: strategies on one instrument
+    that disagree about their calendar, and a stop or target resting at the
+    venue, which the venue fills whether or not the strategy's session is open.
+    """
+
+    sessions: dict[str, str] = {}
+    for pair, (source_market_type, _source_exchange) in pair_market_map.items():
+        if source_market_type is MarketType.STOCK:
+            sessions[pair] = "nyse_rth"
+            continue
+        runs = [run for run in strategy_runs if pair in run.pairs]
+        calendars = {run.calendar for run in runs}
+        rests_at_venue = any(
+            run.stop_loss_placement != "local" or run.take_profit_placement != "local"
+            for run in runs
+        )
+        sessions[pair] = (
+            str(next(iter(calendars)))
+            if len(calendars) == 1 and None not in calendars and not rests_at_venue
+            else "always_open"
+        )
+    return sessions
+
+
+_PLACEMENTS = ("local", "venue", "both")
+
+
+def _placement(payload: Mapping[str, Any], field: str) -> str:
+    placement = payload.get(field, "local")
+    if placement not in _PLACEMENTS:
+        raise EngineAssemblyError(
+            f"strategy {payload['id']!r} {field} must be one of {list(_PLACEMENTS)}"
+        )
+    return str(placement)
 
 
 def _load_catalog(workspace_path: Path, *, layout: str = "nested") -> StrategyCatalog[IStrategy]:

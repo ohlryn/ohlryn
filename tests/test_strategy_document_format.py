@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pandas as pd
@@ -13,7 +14,7 @@ from ohlryn.application.live.config import VERIFIED_RUN_ENV, load_live_run_confi
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.backtest.engine.assembly import build_engine
-from ohlryn.backtest.spec import BacktestSpec
+from ohlryn.backtest.spec import BacktestSpec, StrategyConfig
 from ohlryn.config import SpecValidationError, load_backtest_spec, parse_jsonc
 
 _EXAMPLE = Path(__file__).parents[1] / "examples" / "engine-backtest"
@@ -56,9 +57,22 @@ def test_new_strategy_document_preserves_the_verified_backtest() -> None:
 
     manifest = json.loads((_EXAMPLE / "expected" / "manifest.json").read_text(encoding="utf-8"))
     previous = BacktestSpec(**manifest["spec"])
-    converted = load_backtest_spec(json.dumps(_converted_example()))
+    document = _converted_example()
+    converted = load_backtest_spec(json.dumps(document))
 
-    assert converted.fingerprint() == manifest["spec_fingerprint"]
+    # Where a protection is enforced is no longer only operational: a stop the
+    # strategy watches acts inside its calendar, one resting at the venue does
+    # not. So it is the one moved field the spec carries, and nothing else is.
+    placements = {
+        field: document["strategies"][0]["live"][field] for field in ("stop_loss", "take_profit")
+    }
+    stated = replace(
+        previous,
+        strategies=tuple(
+            StrategyConfig({**strategy.payload, **placements}) for strategy in previous.strategies
+        ),
+    )
+    assert converted.fingerprint() == stated.fingerprint()
 
     previous_trades, previous_equity = build_engine(previous, config_root=_EXAMPLE).run()
     converted_trades, converted_equity = build_engine(converted, config_root=_EXAMPLE).run()

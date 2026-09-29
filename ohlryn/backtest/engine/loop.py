@@ -214,6 +214,11 @@ class StrategyRun:
     # market's regular hours while another works what is left of the same
     # instrument's day. Left unset, the pair's own profile applies unchanged.
     calendar: str | None = None
+    # Where the stop and the target are enforced live. A locally watched one
+    # acts only inside ``calendar``; one resting at the venue fires on any
+    # market candle, whatever the strategy's calendar says.
+    stop_loss_placement: str = "local"
+    take_profit_placement: str = "local"
     informative_timeframes: tuple[str, ...] = ()
     required_history_bars: int | dict[str, int] = 0
 
@@ -320,6 +325,18 @@ class Backtester:
             (pair, run.strategy_id or f"strategy_{index}"): normalize_session_name(
                 run.calendar if run.calendar is not None else pair_session_map[pair]
             )
+            for index, run in enumerate(strategy_runs)
+            for pair in run.pairs
+        }
+        # Protections the strategy watches itself act only in its own session;
+        # one resting at the venue fills on any market candle.
+        self._watched_stop = {
+            (pair, run.strategy_id or f"strategy_{index}"): run.stop_loss_placement == "local"
+            for index, run in enumerate(strategy_runs)
+            for pair in run.pairs
+        }
+        self._watched_target = {
+            (pair, run.strategy_id or f"strategy_{index}"): run.take_profit_placement == "local"
             for index, run in enumerate(strategy_runs)
             for pair in run.pairs
         }
@@ -1757,7 +1774,13 @@ class Backtester:
                     for strategy_id in self.pair_strategies.get(pair, []):
                         if self.risk_manager.should_close_positions(strategy_id, current_time):
                             position = self.executor.get_position(pair, strategy_id=strategy_id)
-                            if position and pair in active_market_keys:
+                            if (
+                                position
+                                and pair in active_market_keys
+                                and order_eligible(
+                                    self.strategy_session_map[(pair, strategy_id)], current_utc
+                                )
+                            ):
                                 await self.close_position(
                                     pair=pair,
                                     price=prices[pair],
@@ -1777,6 +1800,11 @@ class Backtester:
                     market_key = active_market_keys.get(pair)
                     if market_key is None:
                         continue
+                    in_session = order_eligible(self.strategy_session_map[key], current_utc)
+                    if self._watched_stop[key] and not in_session:
+                        # A stop the strategy watches itself does not act while
+                        # its session is closed; one resting at the venue does.
+                        continue
                     current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                     if current_position is not None:
                         if await self._settle_pending_daily_protection(
@@ -1793,11 +1821,7 @@ class Backtester:
                             high_price=float(cache.high[market_key][ci]),
                             target_price=float(cache.open[market_key][ci]),
                             strategy_id=strategy_id,
-                            refresh=(
-                                key in cache.valid
-                                and cache.valid[key][ci]
-                                and order_eligible(self.strategy_session_map[key], current_utc)
-                            ),
+                            refresh=key in cache.valid and cache.valid[key][ci] and in_session,
                         )
 
             # Candidates collected for ranking strategies this candle.
@@ -2335,6 +2359,10 @@ class Backtester:
                     continue
                 market_key = active_market_keys.get(pair)
                 if market_key is None or current_position.take_profit_request is None:
+                    continue
+                if self._watched_target[(pair, strategy_id)] and not order_eligible(
+                    self.strategy_session_map[(pair, strategy_id)], current_utc
+                ):
                     continue
                 await self._handle_take_profit(
                     current_time=current_time,

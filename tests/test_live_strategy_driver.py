@@ -1640,6 +1640,42 @@ async def _holding(
     return ledger
 
 
+async def test_a_local_stop_waits_for_the_strategy_session_to_open() -> None:
+    """The backtest never loads a candle outside its calendar, so nothing acts.
+
+    A breached stop the strategy watches itself is left alone while the session
+    is shut, and closes the position on the first tick after it opens.
+    """
+
+    from ohlryn.calendar import get_calendar
+
+    frame = candles(start=datetime(2026, 3, 2, 14, tzinfo=UTC))
+    venue = ReplayVenue(frame)
+    venue.price_override = 80.0
+    book = _RestingBook()
+    ledger = await _holding(frame, strategy_id=_PROTECTIVE_STRATEGY_ID)
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        strategy_type=_StoppedStrategy,
+        strategy_id=_PROTECTIVE_STRATEGY_ID,
+        calendar=get_calendar("nyse_rth"),
+    )
+    opened_at = frame.index[0].to_pydatetime()
+    shut = opened_at.replace(hour=22) + timedelta(seconds=1)
+    session = opened_at.replace(hour=15) + timedelta(days=1, seconds=1)
+
+    venue.now = shut
+    during_close = await driver.on_tick(_context(venue, book, shut, ledger=ledger))
+    venue.now = session
+    after_open = await driver.on_tick(_context(venue, book, session, ledger=ledger))
+
+    assert during_close == ()
+    assert [command.intent.order_type for command in after_open] == [OrderType.MARKET]
+    assert after_open[0].intent.side is OrderSide.SELL
+
+
 async def _tick_with_stop(*, placement: str, price: float):
     frame = candles()
     venue = ReplayVenue(frame)

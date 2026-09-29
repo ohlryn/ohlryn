@@ -567,8 +567,9 @@ the external quantity as an arbitrary strategy trade.
 
 `custom_stop_loss` and `custom_take_profit` are asked every tick a position is
 open, with the update context, exactly as a backtest asks them. What differs is
-where the answer is *enforced*, and a backtest cannot vary that because it has
-no venue to leave an order at. Each has its own `placement`, because a stop
+where the answer is *enforced*. A backtest fills either at the level it
+resolves, having no venue rule of its own; what it does follow is *when* each can
+fire, described below the table. Each has its own `placement`, because a stop
 that must outlive the process and a target that need not are different
 decisions.
 
@@ -577,6 +578,15 @@ decisions.
 | `local` (default) | The driver watches the price and closes at market when the stop is breached, resolved by the same function that resolves a backtest's stop | Protects nothing while the process is down |
 | `venue` | A reduce-only stop order rests at the exchange, replaced when the stop moves | Triggers on the venue's own rule rather than on the price this driver read, so it can fire where a backtest would not |
 | `both` | The venue order as the net that outlives the process, and the local watch for the precise rule. On a local breach the resting order is cancelled first | Two orders' worth of venue traffic, and the two rules can disagree at the edge |
+
+Outside the strategy's `calendar` nothing about a held position is decided: no
+locally watched stop or target, no exit, no resize, no ladder. A breach while
+the session is shut is acted on at the first tick after it opens. What rests at
+the venue fills there regardless, so a `venue` or `both` stop still protects a
+position across a closed session -- and can fire on a move the strategy never
+trades in. A backtest follows the same rule: it loads no candle outside the
+calendar for a strategy that only watches locally, and for one with a venue
+order it loads the market's candles and fills only that order on them.
 
 A strategy that ranks is asked once per tick, with every candidate that tick
 produced, and the order it returns is the order they are taken in — until the

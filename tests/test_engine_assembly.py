@@ -619,12 +619,17 @@ async def test_daily_protection_uses_next_market_open_after_range_is_available(
     ("protection", "level", "exit_tag"),
     [("stop_loss", 95.0, "stop_loss"), ("take_profit", 105.0, "take_profit")],
 )
-async def test_submitted_stock_protection_uses_market_calendar_when_strategy_is_closed(
+@pytest.mark.parametrize("placement", ["venue", "local"])
+async def test_submitted_stock_protection_acts_outside_the_strategy_only_at_the_venue(
     workspace: Path,
     protection: str,
     level: float,
     exit_tag: str,
+    placement: str,
 ) -> None:
+    # A protection resting at the venue fills on the market's candles whether
+    # or not the strategy's session is open. One the strategy watches itself
+    # does not act while that session is closed.
     stock_dir = workspace / "data" / "stocks" / "us" / "1h"
     stock_dir.mkdir(parents=True)
     pd.DataFrame(
@@ -646,6 +651,7 @@ async def test_submitted_stock_protection_uses_market_calendar_when_strategy_is_
             "instruments": [
                 {"id": "AAPL", "currency": "AAPL", "settlement_currency": "USD", "type": "spot"}
             ],
+            "live": {protection: placement},
         }
     )
     engine = _build(workspace, document)
@@ -660,8 +666,12 @@ async def test_submitted_stock_protection_uses_market_calendar_when_strategy_is_
     )
     assert position is not None
     await engine.run_async()
-    assert engine.repository.trades[0].get_custom_data("exit_tag") == exit_tag
-    assert engine.repository.trades[0].exit_date == datetime(2026, 1, 2, 15, 30, tzinfo=UTC)
+    trade = engine.repository.trades[0]
+    if placement == "venue":
+        assert trade.get_custom_data("exit_tag") == exit_tag
+        assert trade.exit_date == datetime(2026, 1, 2, 15, 30, tzinfo=UTC)
+    else:
+        assert trade.get_custom_data("exit_tag") != exit_tag
 
 
 async def test_crypto_continues_after_stock_source_ends_before_weekend(workspace: Path) -> None:
@@ -2172,7 +2182,8 @@ def test_strategies_on_different_instruments_may_state_different_sessions(
     engine = _build(workspace, document)
     sessions = engine.pair_session_map
     assert sessions[first["instruments"][0]["id"]] == "always_open"
-    assert sessions["ETH/USDT:USDT"] == "always_open"
+    # Loaded only for the session the one strategy trading it declares.
+    assert sessions["ETH/USDT:USDT"] == "us_rth"
 
 
 def _build_from(root: Path, document: dict, **options):
@@ -2283,3 +2294,57 @@ def test_a_catalog_records_the_workspace_it_was_read_from(workspace: Path) -> No
     assert type(catalog) is WorkspaceCatalog
     assert catalog.workspace == (workspace / "workspace").resolve()
     assert "ExampleStrategy" in catalog.catalog.names
+
+
+@pytest.mark.parametrize(
+    ("live", "session", "stopped"),
+    [
+        ({"stop_loss": "local"}, "us_rth", False),
+        ({"stop_loss": "venue"}, "always_open", True),
+        # The venue half of `both` rests there too, so it fills the same way.
+        ({"stop_loss": "both"}, "always_open", True),
+        # The target rests at the venue, so the market's candles are loaded;
+        # the watched stop still does not act on the ones outside the session.
+        ({"stop_loss": "local", "take_profit": "venue"}, "always_open", False),
+    ],
+)
+async def test_a_crypto_stop_acts_outside_the_strategy_calendar_only_at_the_venue(
+    workspace: Path, live: dict, session: str, stopped: bool
+) -> None:
+    # PAXG trades around the clock while its strategy keeps CME hours. A stop
+    # the strategy watches does not see the wick after the session closes --
+    # the candle is not even loaded -- while one resting at the venue fills.
+    candles = workspace / "data" / "example-venue"
+    hours = pd.date_range("2026-01-02T14:00", periods=10, freq="1h", tz="UTC")
+    lows = [99.0] * 10
+    lows[8] = 50.0  # 22:00, after the us_rth session closed at 21:00
+    pd.DataFrame(
+        {
+            "date": hours,
+            "open": [100.0] * 10,
+            "high": [101.0] * 10,
+            "low": lows,
+            "close": [100.0] * 10,
+            "volume": [10.0] * 10,
+        }
+    ).to_feather(candles / "EXAMPLE_USDT-1h.feather")
+    document = _spec_document()
+    document["strategies"][0]["calendar"] = "us_rth"
+    document["strategies"][0]["live"] = live
+
+    engine = _build(workspace, document)
+    position = await engine.executor.open_position(
+        _PAIR,
+        PositionSide.LONG,
+        100.0,
+        datetime(2026, 1, 2, 15, 0, tzinfo=UTC),
+        100.0,
+        strategy_id="example",
+        stop_loss=90.0,
+    )
+    assert position is not None
+    await engine.run_async()
+
+    trade = engine.repository.trades[0]
+    assert engine.pair_session_map[_PAIR] == session
+    assert (trade.get_custom_data("exit_tag") == "stop_loss") is stopped

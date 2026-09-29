@@ -1729,6 +1729,12 @@ class LiveStrategyDriver:
         # and that includes get_equity, which sums unrealized profit over
         # exactly what has been observed so far.
         self._executor.observe(symbol, held)
+        if held is not None and not is_order_eligible(self._calendar, self._now):
+            # Outside the strategy's session nothing about a held position is
+            # decided -- no stop or target it watches, no exit, no resize, no
+            # ladder -- which is what a backtest does with the candles it never
+            # loads. What rests at the venue fills there regardless.
+            return ()
         if held is not None:
             # A driven strategy's lifecycle callbacks have the same analyzed
             # frame available here that they have in a backtest.  This matters

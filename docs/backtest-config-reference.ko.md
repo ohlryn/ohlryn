@@ -133,7 +133,7 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
-| `calendar` | 예 | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, `off_us_rth` | **실행 반영.** 전략의 거래 session입니다. Source 시장 달력도 별도로 적용하므로 한 전략이 다른 전략의 candle을 제거하지 않습니다 |
+| `calendar` | 예 | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, `off_us_rth` | **실행 반영.** 전략의 거래 session입니다. 종목의 candle은 이 session으로만 로드하므로, 그 밖에서는 손절·평가·체결이 일어나지 않습니다. 한 종목의 전략들이 서로 다른 session을 선언하거나 손절·익절을 거래소에 걸어 두면(`live.stop_loss`/`live.take_profit`이 `venue` 또는 `both`) 시장 자체의 candle을 로드합니다. 이때도 로컬로 감시하는 보호 주문은 전략의 session 안에서만 동작합니다. 주식은 항상 거래소의 session을 따릅니다 |
 | `execution_policy.event_order` | 예 | `candle_event_order_v1` | **실행 반영.** 유일하게 지원하는 candle 내부 event 순서 |
 | `mark_policy.policy` | 예 | `position_worst` 또는 `underlying_netting` | **실행 반영.** `isolated` margin은 `position_worst`를 요구하며, `cash`도 구조적으로 `position_worst`만 허용합니다 |
 | `liquidation_policy.maintenance_margin_rate` | 예 | 유한한 수 `>= 0`, `< 1` | **실행 반영.** `cross`/`isolated`에서는 `> 0`, `cash`에서는 `0`이어야 합니다 |

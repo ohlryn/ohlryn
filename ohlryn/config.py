@@ -627,6 +627,13 @@ def _load_strategy_payload(value: object, label: str) -> StrategyConfig:
         unknown = sorted(set(live) - _STRATEGY_LIVE_FIELDS)
         if unknown:
             raise SpecValidationError(f"unknown {label} live field: {unknown[0]}")
+        # Where a protection is enforced decides when it can fire: a venue
+        # holds a resting order around the clock, while a locally watched one
+        # acts only inside the strategy's calendar. A simulation reads it for
+        # that reason alone.
+        for field in ("stop_loss", "take_profit"):
+            if field in live:
+                payload[field] = live[field]
     return StrategyConfig(payload)
 
 
