@@ -2208,6 +2208,9 @@ async def test_tick_result_resumes_decreases_on_the_runner_seam(
     from ohlryn.live import SystemClock
 
     class Coordinator:
+        def poll_resting_every(self, interval) -> None:
+            pass
+
         async def tick(self, now: datetime):
             return (SimpleNamespace(symbol="BTC/USDT:USDT"),)
 
@@ -2498,7 +2501,7 @@ async def test_reconnected_stream_resolves_missing_managed_order_before_account_
     )
     application = LiveApplication(composition, clock=SystemClock())
 
-    async def audit(*args: object) -> None:
+    async def audit(*args: object, **kwargs: object) -> None:
         events.append("account")
 
     monkeypatch.setattr(application, "_observe_account", audit)
@@ -2593,6 +2596,9 @@ async def test_a_tick_between_audits_still_admits_operator_action(
     claimed: list[bool] = []
 
     class Coordinator:
+        def poll_resting_every(self, interval) -> None:
+            pass
+
         async def tick(self, now: datetime):
             return ()
 
@@ -2662,6 +2668,9 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
     claimed: list[bool] = []
 
     class Coordinator:
+        def poll_resting_every(self, interval) -> None:
+            pass
+
         async def tick(self, now: datetime):
             return ()
 
@@ -2722,6 +2731,9 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
     routed: list[str] = []
 
     class Coordinator:
+        def poll_resting_every(self, interval) -> None:
+            pass
+
         async def tick(self, now: datetime):
             return ()
 
@@ -4379,3 +4391,121 @@ async def test_selection_changes_keep_held_prices_and_reconnect_only_current_dem
         binding.mark_price_streams[pairs[1]]
     ]
     assert app._streamed_prices.expected_streams == (binding.mark_price_streams[pairs[1]],)
+
+
+async def test_a_healthy_order_stream_leaves_the_order_book_to_the_safety_net(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Positions every audit, the whole order book only on the safety net.
+
+    Positions are what the funding evidence is written from, so they keep the
+    audit's minute. The order book is the heavy read, and while the stream is
+    healthy an order that moves reaches the run through it -- except one this
+    run did not place, which is why the stream can ask for the book early.
+    """
+
+    import time
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    read_orders: list[bool] = []
+
+    async def audited(*args, orders: bool = True, **kwargs) -> None:
+        read_orders.append(orders)
+
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path, audit_interval=60))),
+        strategies=(),
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_observe_account", audited)
+    manager = SimpleNamespace(connection_epoch=1, connected=True)
+    application._order_binding = SimpleNamespace(manager=manager)
+    context = SimpleNamespace(ledger=object())
+
+    async def audit_after(seconds: float) -> None:
+        application._account_audited_at = time.monotonic() - seconds
+        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+
+    # The first audit covers the socket that just opened: the whole book.
+    await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+    assert read_orders == [True]
+    assert application._order_stream_healthy()
+
+    await audit_after(61)
+    assert read_orders == [True, False]
+
+    application._orders_audited_at = time.monotonic() - 301
+    await audit_after(61)
+    assert read_orders == [True, False, True]
+
+    # An order this run did not place moved: the book now, not in a minute.
+    application._request_order_audit()
+    await audit_after(11)
+    assert read_orders == [True, False, True, True]
+
+    manager.connected = False
+    assert not application._order_stream_healthy()
+    await audit_after(61)
+    await audit_after(61)
+    assert read_orders[-2:] == [True, True]
+
+
+async def test_the_tick_polls_resting_orders_on_the_stream_s_cadence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.live import SystemClock
+
+    cadences: list[timedelta | None] = []
+
+    class Coordinator:
+        def poll_resting_every(self, interval) -> None:
+            cadences.append(interval)
+
+        async def tick(self, now: datetime):
+            return ()
+
+    async def no_op(*args, **kwargs) -> None:
+        return None
+
+    async def fresh(*args, **kwargs) -> AccountObservation:
+        return AccountObservation.FRESH
+
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))), strategies=()
+    )
+    application = LiveApplication(composition, clock=SystemClock())
+    for name in ("_converge_safety", "_refresh_risk", "_converge_risk"):
+        monkeypatch.setattr(application, name, no_op)
+    monkeypatch.setattr(application, "_observe_account_if_due", fresh)
+    manager = SimpleNamespace(connection_epoch=1, connected=True)
+    application._order_binding = SimpleNamespace(manager=manager)
+    application._account_audited_stream_epoch = 1
+    context = SimpleNamespace(
+        market=object(), order_book=object(), orders_enabled=True, store=object(), ledger=object()
+    )
+
+    async def tick() -> None:
+        await application._tick(  # type: ignore[arg-type]
+            Coordinator(), object(), context, datetime.now(UTC)
+        )
+
+    await tick()
+    manager.connected = False
+    await tick()
+    manager.connected = True
+    application._account_audited_stream_epoch = 0  # reconnected, not yet reconciled
+    await tick()
+
+    assert cadences == [timedelta(minutes=5), None, None]

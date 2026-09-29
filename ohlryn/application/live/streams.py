@@ -1,17 +1,20 @@
-"""The push feed beside the poll, and why it is only ever beside it.
+"""The push feed that tells a run its orders filled, and the poll behind it.
 
-A venue that publishes its own order updates can say "this filled" in the
-second it happened, where polling says it a tick later. That latency is worth
-having: a stop that is acted on a tick late is a stop that was late.
+A venue that publishes its own order updates says "this filled" in the second
+it happened. While that feed is healthy it is how the run learns of fills, and
+the REST reads behind it are a safety net on a slow cadence: they catch an
+update the socket did not deliver and an order the run did not place. Polling
+every resting order every few seconds as well cost three grid bots on one IP
+half of the venue's request budget, and a budget spent that way is the one a
+restart or a candle close runs out of.
 
-What this must never become is the answer to "did it fill". A socket drops,
-misses frames, reconnects with a gap, and gives no way to tell a quiet account
-from a quiet connection. The coordinator's polling already answers that
-question and keeps answering it while this is open, so nothing here is load
-bearing -- a stream that dies costs the run its latency and none of its
-correctness. That is the whole design, and it is why this file has no
-reconnect-and-resync path: there is nothing to resync, because nothing was
-ever only known here.
+Correctness never rests on the feed alone. A socket drops, misses frames, and
+reconnects with a gap, so both paths apply updates through the same
+cumulative watermark, a dead socket is noticed by its own keepalive, a
+reconnection makes the runner reconcile every open order at once, and while
+the feed is down the runner goes back to the fast poll. What a healthy feed
+buys is that the fast poll is not needed; what it cannot buy is that the slow
+one is not.
 """
 
 from __future__ import annotations
@@ -184,12 +187,14 @@ class StreamedFills:
         before_update: Callable[[], Awaitable[None]] | None = None,
         after_update: Callable[[], Awaitable[None]] | None = None,
         after_projection: Callable[[str], Awaitable[object]] | None = None,
+        on_foreign_update: Callable[[], None] | None = None,
     ) -> None:
         self._binding = binding
         self._coordinator = coordinator
         self._before_update = before_update
         self._after_update = after_update
         self._after_projection = after_projection
+        self._on_foreign_update = on_foreign_update
 
     async def open(self) -> None:
         """Connect, ask for what must be asked for, and start listening."""
@@ -201,7 +206,8 @@ class StreamedFills:
         for topic in self._binding.subscriptions:
             await manager.subscribe(topic)
         logger.info(
-            "listening for order updates on the venue's %s events; polling continues beside it",
+            "listening for order updates on the venue's %s events; while connected, "
+            "orders are also polled on the slower safety-net cadence",
             ", ".join(self._binding.order_events),
         )
 
@@ -223,6 +229,11 @@ class StreamedFills:
             logger.exception("could not read an order update pushed by the venue")
             return
         for observation in observations:
+            if self._on_foreign_update is not None and not self._coordinator.knows(observation):
+                # Somebody else's order moved on this account. Said before it is
+                # applied, because applying one this run does not know is at most
+                # a buffered update -- the account audit is what looks at it.
+                self._on_foreign_update()
             await self._transition(self._before_update)
             try:
                 await self._coordinator.on_exchange_update(observation)

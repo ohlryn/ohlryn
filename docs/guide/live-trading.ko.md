@@ -183,6 +183,7 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `runtime.directory` | 프로세스 관측, checkpoint, trade store, 이벤트 로그, 프로세스 lock이 사는 곳 |
 | `runtime.tick_interval_seconds` | 모든 전략에게 묻는 주기. 기본값 5 |
 | `runtime.account_audit_interval_seconds` | 계좌를 거래소와 대조하는 주기. 기본값 60. tick 과 분리된 이유는 서로 다른 질문이기 때문이다 — tick 은 캔들 마감과 주문 만기가 필요로 하는 시계이고, 감사는 거래소가 세는 예산을 쓰는 REST 다. 얼마나 길게 잡을지는 강제청산·ADL 을 얼마나 늦게 알아도 되는가로 정한다. 그 둘이 어떤 체결로도 보고되지 않는 유일한 변화다. 다만 **상한은 고를 수 없고, 혼자 정해지지도 않는다.** 이 감사가 펀딩 수수료가 어느 거래의 것인지 말해 주는 evidence 도 쓰는데, 정산 시각 양쪽 5 분 안에 evidence 가 없으면 그 수수료는 어느 거래에도 붙지 않는다. 그리고 감사는 타이머가 아니라 **마감 이후 첫 tick** 에 발동하므로 tick 주기도 그 한계에 참여한다 — 둘이 함께 너무 넓으면 둘 다 지목해 거부하고, 어느 쪽을 줄일지는 고를 수 있다. tick 주기보다 작은 값은 그냥 매 tick 감사가 된다 |
+| `runtime.stream_safety_net_seconds` | 주문 스트림이 정상일 때 REST 가 그 내용을 다시 확인하는 주기. 기본값 300. 거래소 주문 스트림이 연결돼 있고 마지막 재연결의 대조가 끝났으면 체결은 스트림으로 알고, 걸어 둔 주문(그리드 단계, 거래소 손절)마다의 조회·전체 미체결 주문·화면 잔고는 이 주기로만 읽는다. 포지션은 펀딩 evidence 를 쓰므로 `account_audit_interval_seconds` 를 그대로 따른다. 이 run 이 내지 않은 주문의 이벤트가 오면 미체결 주문을 즉시 읽는다. 스트림이 끊겼거나 대조 전이면 걸어 둔 주문을 10 초마다, 미체결 주문을 감사마다 읽는다 — 스트림이 없을 때와 같다 |
 | `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 tick 전에 connector에 선언한 mode의 보장을 요청하며, 방법은 거래소마다 다르다. 백테스트도 같은 필드를 읽는다 |
 | `venue.connector` | custom exchange connector factory. `binance`·`bybit`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |

@@ -46,6 +46,7 @@
           "exclusiveMinimum": 0,
           "maximum": 180
         },
+        "stream_safety_net_seconds": {"type": "number", "exclusiveMinimum": 0},
         "orders": {"enum": ["disabled", "enabled"]},
         "safety": {
           "type": "object",

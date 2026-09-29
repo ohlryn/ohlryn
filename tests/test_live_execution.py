@@ -1965,3 +1965,128 @@ async def test_a_venue_with_one_order_book_cancels_a_stop_the_ordinary_way() -> 
 
     assert venue.algo_cancelled == []
     assert venue.ordinary_cancelled == ["stop-1"]
+
+
+async def _resting(clock: MutableClock) -> tuple[LiveExecutionCoordinator, RecordingExchange]:
+    exchange = RecordingExchange()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            rests=True,
+        )
+    )
+    return coordinator, exchange
+
+
+async def _poll_once(coordinator, exchange, clock) -> datetime:
+    """Advance to the order's deadline, let it be polled, and return the next one."""
+
+    deadline = coordinator.get_order("client-1").deadline
+    clock.current = deadline
+    exchange.observations.append(exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0))
+    await coordinator.tick(clock.current)
+    return coordinator.get_order("client-1").deadline
+
+
+@pytest.mark.asyncio
+async def test_a_resting_order_is_polled_on_the_safety_net_while_the_stream_is_healthy() -> None:
+    clock = MutableClock()
+    coordinator, exchange = await _resting(clock)
+
+    # Without a stream, every ten seconds -- the cadence three grid bots of
+    # forty levels each spent half a shared IP's request budget on.
+    assert await _poll_once(coordinator, exchange, clock) == clock.current + timedelta(seconds=10)
+
+    coordinator.poll_resting_every(timedelta(minutes=5))
+    assert await _poll_once(coordinator, exchange, clock) == clock.current + timedelta(minutes=5)
+    assert len(exchange.order_reads) == 2
+
+
+@pytest.mark.asyncio
+async def test_losing_the_stream_brings_every_resting_order_back_to_the_fast_poll() -> None:
+    clock = MutableClock()
+    coordinator, exchange = await _resting(clock)
+    coordinator.poll_resting_every(timedelta(minutes=5))
+    await _poll_once(coordinator, exchange, clock)
+    assert coordinator.get_order("client-1").deadline == clock.current + timedelta(minutes=5)
+
+    clock.current += timedelta(seconds=30)
+    coordinator.poll_resting_every(None)
+
+    # Not four and a half minutes more: what the stream would have reported in
+    # that time is exactly what is now unreported.
+    assert coordinator.get_order("client-1").deadline == clock.current + timedelta(seconds=10)
+
+
+@pytest.mark.asyncio
+async def test_an_update_for_an_order_this_run_did_not_place_is_told_apart() -> None:
+    coordinator, _ = await _resting(MutableClock())
+
+    own = exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
+    foreign = replace(own, order_id="venue-9", client_order_id="web_manual_1")
+
+    assert coordinator.knows(own)
+    assert not coordinator.knows(foreign)
+
+
+@pytest.mark.asyncio
+async def test_a_resting_order_recovered_after_hours_follows_the_run_s_cadence() -> None:
+    """A restart must not turn a resting order's age into its polling interval.
+
+    Recovery rebuilds each order's timeout as its deadline minus its creation.
+    A resting order's deadline moves on with every poll, so after hours on the
+    book that difference is its age -- and a grid level six hours old came back
+    polled every six hours, on the safety net and with the stream down alike.
+    """
+
+    repository = InMemoryExecutionRepository()
+    clock = MutableClock()
+    first = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await first.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10.0,
+            price=100.0,
+            rests=True,
+        )
+    )
+    for _ in range(3):  # hours on the book, polled all along
+        clock.current += timedelta(hours=2)
+        first._exchange.observations.append(
+            exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
+        )
+        await first.tick(clock.current)
+    assert first.get_order("client-1").deadline == clock.current + timedelta(seconds=10)
+
+    exchange = RecordingExchange()
+    recovered = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    await recovered.recover([])
+
+    recovered.poll_resting_every(timedelta(minutes=5))
+    assert await _poll_once(recovered, exchange, clock) == clock.current + timedelta(minutes=5)
+    recovered.poll_resting_every(None)
+    assert await _poll_once(recovered, exchange, clock) == clock.current + timedelta(seconds=10)

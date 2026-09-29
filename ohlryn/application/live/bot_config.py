@@ -97,6 +97,7 @@ _RUNTIME_FIELDS = frozenset(
         "directory",
         "tick_interval_seconds",
         "account_audit_interval_seconds",
+        "stream_safety_net_seconds",
         "orders",
         "plugins",
         "safety",
@@ -115,6 +116,14 @@ _SAFETY_FIELDS = frozenset(
 #: room for a refusal or two. Long enough to cost almost nothing, short enough
 #: that a liquidation nobody's order caused is seen inside a minute.
 _DEFAULT_ACCOUNT_AUDIT_SECONDS: Final = 60.0
+#: How often a run with a healthy order stream still asks the venue about what
+#: the stream reports: each resting order, the whole open-order book and the
+#: balance. The stream is how fills are learned; this is how a missed update
+#: or an order someone else placed is caught. Five minutes because every
+#: resting order polled every ten seconds is what spent half a shared IP's
+#: request budget, and a missed fill five minutes late is a grid level re-laid
+#: five minutes late -- a venue-side stop fires on the venue either way.
+_DEFAULT_STREAM_SAFETY_NET_SECONDS: Final = 300.0
 
 #: What funding attribution needs: a residual-evidence row within this of a
 #: settlement, on *each* side of it. The audit is what writes those rows, which
@@ -181,6 +190,10 @@ class RuntimeSettings:
     #: paid against a budget the venue counts. Tying them made the cheap thing
     #: set the price of the expensive one.
     account_audit_interval_seconds: float
+    #: How often what a healthy order stream reports is still checked by REST.
+    #: While the stream is down the run polls at ``order_timeout`` and audits
+    #: open orders with every account audit instead.
+    stream_safety_net_seconds: float
     orders_enabled: bool
     repository: str | None
     event_sink: str | None
@@ -353,6 +366,11 @@ def read_runtime(
         raise LiveConfigError(
             "bot config runtime account_audit_interval_seconds must be a positive number"
         )
+    safety_net = runtime.get("stream_safety_net_seconds", _DEFAULT_STREAM_SAFETY_NET_SECONDS)
+    if type(safety_net) is bool or not isinstance(safety_net, (int, float)) or safety_net <= 0:
+        raise LiveConfigError(
+            "bot config runtime stream_safety_net_seconds must be a positive number"
+        )
     # Both knobs set the widest gap between two evidence rows, so both are named
     # when it does not fit. The audit is not on a timer: it fires on the first
     # tick at or past each deadline, so every attempt it takes to get through
@@ -392,6 +410,7 @@ def read_runtime(
         directory=directory,
         tick_interval_seconds=float(interval),
         account_audit_interval_seconds=float(audit),
+        stream_safety_net_seconds=float(safety_net),
         orders_enabled=mode == "enabled",
         repository=_optional_reference(plugins, "repository"),
         event_sink=_optional_reference(plugins, "event_sink"),

@@ -153,6 +153,10 @@ _RATE_LIMIT_OBSERVATION_GRACE_WINDOWS: int = 1
 #: the coverage, because the next one covers the same gap.
 _MIN_SECONDS_BETWEEN_FORCED_AUDITS: float = 10.0
 
+#: How often the screen's balance is read while the order stream is not
+#: healthy -- the monitor's own default.
+_MONITOR_ACCOUNT_INTERVAL = timedelta(minutes=1)
+
 
 class AccountObservation(Enum):
     """What this tick learned by asking the venue about the account.
@@ -400,6 +404,15 @@ class LiveApplication:
         # fills nobody pushed -- so the audit that covers it cannot wait for
         # its interval.
         self._account_audited_stream_epoch: int | None = None
+        # When the venue's open-order book was last read, on the monotonic
+        # clock. Separate from the account audit because the two have different
+        # floors: positions are read every audit for the funding evidence they
+        # write, and the order book -- the heavy read -- only on the stream's
+        # safety-net cadence while the stream is healthy.
+        self._orders_audited_at: float | None = None
+        # Set by the order stream when an order this run did not place moves on
+        # the account; the next tick reads the order book instead of waiting.
+        self._order_audit_requested = False
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
         self._position_mismatch_symbols: set[str] = set()
@@ -744,6 +757,7 @@ class LiveApplication:
                         )
                     ),
                     after_projection=lambda symbol: self._resume_decreases(admission, symbol),
+                    on_foreign_update=self._request_order_audit,
                 )
                 stack.push_async_callback(_bounded, fills.close, "the venue order stream")
                 try:
@@ -1380,6 +1394,8 @@ class LiveApplication:
         self,
         coordinator: LiveExecutionCoordinator,
         ledger: LivePositionLedger,
+        *,
+        orders: bool = True,
     ) -> None:
         """Refresh advisory account evidence once per strategy tick.
 
@@ -1398,10 +1414,18 @@ class LiveApplication:
         # would record a position reconciliation against a moment whose order
         # book was never read, and nothing downstream can tell that from a tick
         # that saw both.
+        #
+        # ``orders=False`` reads positions alone. Positions are what the funding
+        # evidence is written from, so they keep the audit's cadence; the whole
+        # open-order book is by far the heavier read, and while the order stream
+        # is healthy an order that moves reaches the run through it.
         observed_positions = await venue.get_positions(retry_rate_limit=False)
-        observed_orders = list(await venue.get_open_orders(retry_rate_limit=False))
+        observed_orders = (
+            list(await venue.get_open_orders(retry_rate_limit=False)) if orders else None
+        )
         await self._reconcile_positions(coordinator, ledger, observed_positions)
-        self._remember_external_orders(coordinator, observed_orders)
+        if observed_orders is not None:
+            self._remember_external_orders(coordinator, observed_orders)
 
     # ---- the loop --------------------------------------------------------
 
@@ -1428,6 +1452,9 @@ class LiveApplication:
             await self._sync_held_prices(context)
             await self._tick(coordinator, safety, context, self._clock.now())
             await self._sync_held_prices(context)
+            monitor.observe_account_every(
+                self._safety_net() if self._order_stream_healthy() else _MONITOR_ACCOUNT_INTERVAL
+            )
             await self._record(
                 lambda: monitor.capture(
                     at=self._clock.now(),
@@ -1675,8 +1702,10 @@ class LiveApplication:
 
         epoch = self._order_stream_epoch()
         reconnected = self._order_stream_reconnected(epoch)
-        if not self._account_audit_due(reconnected=reconnected):
+        healthy = self._order_stream_healthy()
+        if not self._account_audit_due(reconnected=reconnected, healthy=healthy):
             return AccountObservation.NOT_DUE
+        orders_due = self._order_book_audit_due(reconnected=reconnected, healthy=healthy)
 
         stand_down_until = self._account_observation_stand_down_until
         if stand_down_until is not None:
@@ -1712,7 +1741,7 @@ class LiveApplication:
         try:
             if reconnected and self._account_audited_stream_epoch is not None:
                 await self._reconcile_stream_gap(coordinator)
-            await self._observe_account(coordinator, context.ledger)
+            await self._observe_account(coordinator, context.ledger, orders=orders_due)
         except ExchangeRateLimited as refusal:
             self._account_observation_stand_downs += 1
             self._account_observation_stand_down_until = (
@@ -1749,6 +1778,9 @@ class LiveApplication:
         self._account_observation_stand_downs = 0
         self._account_audited_at = time.monotonic()
         self._account_audited_stream_epoch = epoch
+        if orders_due:
+            self._orders_audited_at = self._account_audited_at
+            self._order_audit_requested = False
         return AccountObservation.FRESH
 
     def _order_stream_epoch(self) -> int | None:
@@ -1783,7 +1815,58 @@ class LiveApplication:
             return True
         return time.monotonic() - audited_at >= _MIN_SECONDS_BETWEEN_FORCED_AUDITS
 
-    def _account_audit_due(self, *, reconnected: bool) -> bool:
+    def _order_stream_healthy(self) -> bool:
+        """Whether the order stream is what this run learns its fills from now.
+
+        Connected, and connected on the socket the last audit already covered:
+        a socket that came back since has left a gap nobody pushed, and until
+        the audit that reconciles it has run, the fast poll is what covers it.
+        A run with no stream, one that never opened, or one whose manager gave
+        up reconnecting is not healthy, and polls as it always has.
+        """
+
+        manager = getattr(self._order_binding, "manager", None)
+        if getattr(manager, "connected", False) is not True:
+            return False
+        epoch = self._order_stream_epoch()
+        return epoch is not None and epoch == self._account_audited_stream_epoch
+
+    def _safety_net(self) -> timedelta:
+        return timedelta(seconds=self._composition.config.runtime.stream_safety_net_seconds)
+
+    def _request_order_audit(self) -> None:
+        """Read the open-order book on the next tick; see ``StreamedFills``."""
+
+        self._order_audit_requested = True
+
+    def _order_audit_forced(self) -> bool:
+        """A requested order-book read, damped like a reconnect's."""
+
+        if not self._order_audit_requested:
+            return False
+        audited_at = self._account_audited_at
+        return (
+            audited_at is None
+            or time.monotonic() - audited_at >= _MIN_SECONDS_BETWEEN_FORCED_AUDITS
+        )
+
+    def _order_book_audit_due(self, *, reconnected: bool, healthy: bool) -> bool:
+        """Whether this audit reads the open-order book as well as positions.
+
+        Every audit while the stream is not healthy, as before. While it is, on
+        the safety-net cadence -- or at once when the stream reports an order
+        this run did not place, since that is the order book changing under it.
+        """
+
+        if not healthy or reconnected or self._order_audit_requested:
+            return True
+        audited_at = self._orders_audited_at
+        return (
+            audited_at is None
+            or time.monotonic() - audited_at >= self._safety_net().total_seconds()
+        )
+
+    def _account_audit_due(self, *, reconnected: bool, healthy: bool = False) -> bool:
         """Whether this tick asks the venue about the account at all.
 
         Three reasons, and the last two are why this is not a plain timer. The
@@ -1798,6 +1881,8 @@ class LiveApplication:
         """
 
         if self._account_audited_at is None or reconnected:
+            return True
+        if healthy and self._order_audit_forced():
             return True
         interval = self._composition.config.runtime.account_audit_interval_seconds
         return time.monotonic() - self._account_audited_at >= interval
@@ -1868,6 +1953,9 @@ class LiveApplication:
 
         try:
             if self._composition.gate.orders_enabled:
+                coordinator.poll_resting_every(
+                    self._safety_net() if self._order_stream_healthy() else None
+                )
                 changed = await coordinator.tick(now)
                 admission = self._decrease_admission
                 if admission is not None:

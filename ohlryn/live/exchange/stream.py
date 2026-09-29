@@ -628,6 +628,18 @@ class BaseStreamManager(ABC):
 
         return self.connection_manager.connection_epoch
 
+    @property
+    def connected(self) -> bool:
+        """Whether a socket is up now and this manager still means to keep one.
+
+        Read without awaiting, because a trading loop asks it every tick to
+        choose how often to poll. ``running`` goes false when the manager gives
+        up after its reconnect budget, which is a stream that will not come
+        back by itself however long the socket state says what it last was.
+        """
+
+        return self.running and self.connection_manager.state == ConnectionState.CONNECTED
+
     async def get_subscription_status(self) -> dict[str, Any]:
         """What is subscribed and what the connection state is."""
 

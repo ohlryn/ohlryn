@@ -8,6 +8,7 @@ reaches the same conclusions by polling, because polling is what a fill is.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -1016,3 +1017,24 @@ async def test_a_528_pair_universe_subscribes_only_ten_held_pairs() -> None:
 
     assert set(manager.subscribed) == {names.mark_price_streams[pair] for pair in pairs[:10]}
     assert len(manager.subscribed) == 10
+
+
+async def test_an_order_this_run_did_not_place_asks_for_the_account_to_be_looked_at() -> None:
+    coordinator = await _managed_doge(OrderType.LIMIT)
+    own = replace(_order("client-doge"), symbol="DOGEUSDT")
+    foreign = replace(_order("web_manual_1"), order_id="999", symbol="DOGEUSDT")
+    manager = _Manager(parsed=[own])
+    requested: list[bool] = []
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)),
+        coordinator,
+        on_foreign_update=lambda: requested.append(True),
+    )
+    await fills.open()
+
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+    assert requested == []
+
+    manager._parsed = [foreign]
+    await manager.handlers["ORDER_TRADE_UPDATE"](_event())
+    assert requested == [True]

@@ -175,6 +175,18 @@ class RuntimeMonitorRecorder:
         # was made from. See _MonitorCandles.
         self._candles = _MonitorCandles()
 
+    def observe_account_every(self, interval: timedelta) -> None:
+        """Set how often the balance is read for the screen.
+
+        A healthy order stream is how the run learns its fills, so the balance
+        the screen shows need not be asked for every minute beside it; the run
+        passes the stream's safety-net cadence then, and the minute otherwise.
+        """
+
+        if interval <= timedelta(0):
+            raise ValueError("monitor observation intervals must be positive")
+        self._account_interval = interval
+
     async def read(self) -> ObservationValue[RuntimeMonitorSnapshot]:
         """What the last completed capture saw, for a reader beside the run.
 

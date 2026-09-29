@@ -531,6 +531,49 @@ class LiveExecutionCoordinator:
         self._revision = 0
         self._position_event_sequence = 0
         self._emitted_position_evidence: dict[str, tuple[object, ...]] = {}
+        # How often a resting order is asked about. ``None`` is the policy's
+        # ``order_timeout``: the cadence for a run whose order stream is not
+        # telling it about fills.
+        self._resting_poll: timedelta | None = None
+
+    def poll_resting_every(self, interval: timedelta | None) -> None:
+        """Set how often an order placed to rest is asked about.
+
+        A resting order waits hours for a fill, and a venue that pushes its
+        order updates says so the moment it happens -- so while that push is
+        healthy, polling each one every few seconds buys nothing but request
+        weight. It is still polled, on this slower cadence, because the push is
+        what the run acts on and the poll is what catches the update it missed.
+
+        ``None`` returns to the policy's ``order_timeout``, and so does a
+        shorter interval than the one in force: every resting order is due by
+        the new cadence at the latest, rather than waiting out the long one the
+        stream's health had allowed. A longer one takes effect as each order is
+        next polled.
+        """
+
+        if interval is not None and interval <= timedelta(0):
+            raise ValueError("resting poll interval must be positive")
+        previous = self._resting_poll or self._policy.order_timeout
+        self._resting_poll = interval
+        current = interval or self._policy.order_timeout
+        if current >= previous:
+            return
+        latest = require_utc_datetime(self._clock.now(), "execution clock now") + current
+        for order in self._orders.values():
+            if order.intent.rests and not order.status.is_terminal and order.deadline > latest:
+                order.deadline = latest
+
+    def knows(self, update: ExchangeOrder) -> bool:
+        """Whether this venue update is about an order this coordinator placed.
+
+        What is left is somebody else's: another process, a manual order on the
+        same account. A pushed update for one is the earliest sign the account
+        changed under the run, so a caller can look at the account then rather
+        than on its next scheduled audit.
+        """
+
+        return self._find_order(update) is not None
 
     def get_order(self, client_order_id: str) -> ExecutionOrderSnapshot | None:
         """Return an immutable read model without exposing lifecycle storage."""
@@ -899,7 +942,13 @@ class LiveExecutionCoordinator:
                     # measured in seconds while what it waits for is measured
                     # in hours. It is still polled -- that is how its fill is
                     # seen -- so the deadline moves rather than being ignored.
-                    order.deadline = current + (order.intent.timeout or self._policy.order_timeout)
+                    #
+                    # The run's cadence, never the order's own timeout: recovery
+                    # rebuilds that as deadline minus creation, and a resting
+                    # order's deadline moves on with every poll -- so after a
+                    # restart it is the order's age, and hours on the book would
+                    # become hours between polls.
+                    order.deadline = current + (self._resting_poll or self._policy.order_timeout)
                     order.updated_at = max(order.updated_at, current)
                     await self._save_and_flush()
                     changed[client_order_id] = order.snapshot()

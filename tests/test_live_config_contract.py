@@ -787,3 +787,18 @@ def test_a_plugin_refusal_names_what_the_factory_was_called_with() -> None:
     message = str(refusal.value)
     assert reference in message
     assert "called with runtime_directory" in message
+
+
+def test_the_stream_safety_net_defaults_to_five_minutes_and_must_be_positive(
+    tmp_path: Path,
+) -> None:
+    document = _example_document()
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert load_live_run_config(path).runtime.stream_safety_net_seconds == 300.0
+
+    for value in (0, -1, True, "300"):
+        document["runtime"] = {**document["runtime"], "stream_safety_net_seconds": value}
+        path.write_text(json.dumps(document), encoding="utf-8")
+        with pytest.raises(LiveConfigError, match="stream_safety_net_seconds"):
+            load_live_run_config(path)
