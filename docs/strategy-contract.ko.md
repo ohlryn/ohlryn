@@ -58,66 +58,74 @@ import를 갱신할 때는 `ohlryn.models.trade`를 직접 가리켜야 하고 �
 | `max_open_trades` | `None` | 선택적 종목 간 동시 보유 상한 |
 | `warmup_bars` | `0` | 요청된 시뮬레이션 구간 이전에 필요한 봉 수 |
 | `param_schedule` | `[]` | legacy 파라미터 스케줄 입력. 해석은 아직 공개가 아님 |
-| `parameter_contracts` | `{}` | 전략 구현이 소유하는 canonical 클래스 수준 스케줄링 메타데이터 |
+| `parameter_contracts` | `{}` | 계속 읽는 기존 클래스 수준 스케줄링 메타데이터 |
 | `indicator_param_keys` | `[]` | legacy 소스 호환 속성. canonical 스케줄링 권위가 아님 |
 | `charts` | `{}` | 표시용 메타데이터. 실행 입력이 아님 |
 | `required_capabilities` | `frozenset()` | 실행 전에 요구되는 추가 manifest capability ID |
 
 ### 파라미터 메타데이터 소유권
 
-`IStrategy.parameter_contracts`가 파라미터 스케줄링 동작에 대한 **유일한**
-canonical 선언 표면입니다. 파라미터 이름에서 닫힌 `ParameterContract` 모양으로
-가는 클래스 수준 매핑이며, 그 모양은 `kind`(`number` 또는 `boolean`),
-`schedulable`(불리언), `effect`(`runtime-only` 또는 `recompute-indicators`)입니다.
-base 클래스는 읽기 전용 빈 기본값을 제공하고, 구체 전략은 평범한 typed dict
-리터럴을 쓸 수 있습니다.
-
+`Annotated` 클래스 속성 하나로 타입, 기본값, 스케줄 가능 여부와 지표 영향을
+선언합니다. 타입은 `int`, `float`, `bool`을 지원합니다. 메타데이터가 있는
+클래스에서 일반 속성은 설정할 수 있지만 스케줄할 수 없습니다.
 ```python
-from typing import ClassVar
+from typing import Annotated
 
-from ohlryn.strategy import IStrategy, ParameterContract
+from ohlryn.strategy import IStrategy, ScheduleEffect
 
 
 class MomentumStrategy(IStrategy):
-    parameter_contracts: ClassVar[dict[str, ParameterContract]] = {
-        "lookback": {
-            "kind": "number",
-            "schedulable": True,
-            "effect": "recompute-indicators",
-        },
-        "risk_percent": {
-            "kind": "number",
-            "schedulable": True,
-            "effect": "runtime-only",
-        },
-    }
+    lookback: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 20
+    risk_percent: Annotated[float, ScheduleEffect.RUNTIME_ONLY] = 0.01
 ```
 
-향후의 resolver는 선택된 전략의 클래스 수준 선언을 읽고, 지문 계산 전에 그것을
-검증하고 canonical화해 해석된 전략 소스 메타데이터로 만듭니다. 추출을 위해 전략을
-인스턴스화하지 않습니다. **전략 구현 소스가 권위**이며, 사용자 JSONC와 스케줄이
-그것을 작성하거나 override하는 일은 결코 없습니다. resolver 구현은 이후의
-capability로 남습니다.
+지연 평가되는 annotation에서는 `Annotated`와 `ScheduleEffect`를 그 이름으로
+import해야 합니다. 별칭은 소스 resolver가 지원하지 않습니다. `float` annotation의
+기본값도 `float`여야 합니다.
 
-이벤트 기반 엔진이 이 선언을 소비합니다. 클래스가 `schedulable: False`로 선언한
-파라미터를 스케줄하는 설정은 런 이전에 거부되고, 선언된 `kind`가 아닌 타입의
-스케줄 값도 마찬가지이며, 선언된 `effect`가 구간의 변경이 지표 상태를 다시
-만들지를 결정합니다.
+`resolve_parameter_contracts(MomentumStrategy)`는 이 선언을 기존
+`ParameterContract` 매핑(`kind`, `schedulable`, `effect`)으로 바꿉니다. 부모
+클래스의 annotation과 선택된 자식 클래스의 기본값을 읽되 전략을 생성하지는
+않습니다. WFA 스케줄 생성에는 반환한 매핑을 `parameter_contracts`로 넘깁니다.
+같은 매핑을 백테스트·라이브 검증, 지표 재사용, 배포 지문이 사용합니다.
 
-`indicator_param_keys`는 legacy 소스 호환 전용입니다 — canonical 권위가 아니고
-`IStrategy.parameter_contracts`를 보강하지도 않습니다. 어떤 계약도 지목하지 않은
-파라미터에 대해서만, 그리고 계약을 아예 선언하지 않은 클래스에 대해서만
-답합니다. legacy 전용 스케줄은 `parameter_contracts`로의 private 이관 변환이
-필요합니다. 두 선언이 함께 있고 충돌하면, private 이관은 조용히 병합하는 대신
-실패합니다. 이 계약은 import 호환을 위해 legacy 속성을 유지하지만 공개 이관
-어댑터를 더하지는 않습니다.
+기존 `parameter_contracts` 매핑도 계속 읽습니다. 한 클래스에서 이 매핑과
+`Annotated`를 섞으면 거부합니다. 잘못된 annotation이나 타입에 맞지 않는
+기본값도 실행 전에 거부합니다. 기존 매핑에서는 여전히 `schedulable: False`를
+선언할 수 있습니다.
+
+`indicator_param_keys`와 기존 `runtime_only_param_keys`는 스케줄 메타데이터가
+없는 전략에서만 변경 효과를 판정하는 fallback입니다. `Annotated` 효과를
+덮어쓰지 않습니다. 선언의 권위는 전략 소스에 있으며 JSONC·스케줄 파일이
+이를 다시 정의하지 않습니다.
+
+Rust 전략은 `IStrategy::scheduled_params`에서 정적 목록을 선언합니다.
+
+```rust
+use ohlryn_engine::strategy::{ScheduleEffect, ScheduledParam};
+
+fn scheduled_params(&self) -> &'static [ScheduledParam] {
+    const PARAMS: &[ScheduledParam] = &[
+        ScheduledParam::new("lookback", ScheduleEffect::RecomputeIndicators),
+        ScheduledParam::new("risk", ScheduleEffect::RuntimeOnly),
+        ScheduledParam::unscheduled("cache_hint", ScheduleEffect::RuntimeOnly),
+    ];
+    PARAMS
+}
+```
+
+`unscheduled`는 WFA/grid에서 분석 프레임을 재사용하는 값이지만 날짜별
+`param_schedule`에서는 바꿀 수 없게 합니다. 새 목록이 비어 있지 않으면 기존
+`schedulable_keys`·`runtime_only_param_keys`보다 우선합니다. 기존 메서드만
+구현한 전략의 동작은 유지됩니다. 메타데이터는 스케줄 분석 조합을 만들 때
+읽으며 봉마다 읽지 않습니다. 실제 값 적용은 `apply_schedule_params`가 맡습니다.
 
 기준선 조사에서 `custom_leverage`는 45개 서브클래스, `can_short`는 17개,
 `position_adjustment_enable`은 23개, `max_position_adjustments`는 1개,
 `exit_profit_only`는 2개, `max_open_trades`는 2개, `warmup_bars`는 3개, `charts`는
 31개에서 override되어 있었습니다. 이 개수들이 과거 속성들을 소스 이관 표면의
-일부로 만듭니다. canonical 파라미터 메타데이터 소유권은 위에 정의돼 있고,
-resolver는 유보로 남습니다.
+일부로 만듭니다. canonical 파라미터 메타데이터 소유권과 resolver는 위에
+정의돼 있습니다.
 
 ## 콜백 목록
 
@@ -316,7 +324,7 @@ cross/isolated margin의 다중 전략·종목 backtest, 공개
 캘린더 5종, 로컬 RunArtifact 발행, `sqn`·`sortino`·`cagr`·`calmar` fitness를
 사용하는 public WFA windows/search가 포함됩니다. event-driven backtest는
 난수를 소비하지 않고 seed를 기록하지 않습니다. cash account 실행은 거부합니다.
-ESS·neighbor selection·legacy migration adapter·production strategy catalog·Rust
+neighbor selection·legacy migration adapter·production strategy catalog·Rust
 전략 가속은 private extension입니다. 모드별 한계는 [백테스트 엔진](backtest-engine.md),
 [Walk-forward search](wfa-search.md), [라이브 거래](guide/live-trading.md)를 참조하세요.
 

@@ -6,6 +6,7 @@ import copy
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from datetime import datetime
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Any, ClassVar, Literal, TypedDict
 
@@ -34,6 +35,13 @@ class ParameterContract(TypedDict):
     kind: Literal["number", "boolean"]
     schedulable: bool
     effect: Literal["runtime-only", "recompute-indicators"]
+
+
+class ScheduleEffect(StrEnum):
+    """Whether changing a scheduled parameter rebuilds analyzed signals."""
+
+    RUNTIME_ONLY = "runtime-only"
+    RECOMPUTE_INDICATORS = "recompute-indicators"
 
 
 class IStrategy(ABC):

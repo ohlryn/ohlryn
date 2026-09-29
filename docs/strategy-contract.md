@@ -61,68 +61,77 @@ The source-compatible base class exposes these class attributes:
 | `max_open_trades` | `None` | Optional cross-instrument open-position limit |
 | `warmup_bars` | `0` | Bars required before the requested simulation range |
 | `param_schedule` | `[]` | Legacy parameter schedule input; interpretation is not public yet |
-| `parameter_contracts` | `{}` | Canonical class-level scheduling metadata owned by the strategy implementation |
+| `parameter_contracts` | `{}` | Legacy class-level scheduling metadata, still accepted |
 | `indicator_param_keys` | `[]` | Legacy source-compatibility attribute; not canonical scheduling authority |
 | `charts` | `{}` | Presentation metadata, not an execution input |
 | `required_capabilities` | `frozenset()` | Additional manifest capability IDs required before execution |
 
 ### Parameter metadata ownership
 
-`IStrategy.parameter_contracts` is the only canonical declaration surface for
-parameter scheduling behavior. It is a class-level mapping from parameter name
-to the closed `ParameterContract` shape: `kind` (`number` or `boolean`),
-`schedulable` (boolean), and `effect` (`runtime-only` or
-`recompute-indicators`). The base class provides a read-only empty default;
-concrete strategies may use an ordinary typed dict literal:
-
+An `Annotated` class attribute states its type, default, schedule permission,
+and analysis effect in one place. Supported types are `int`, `float`, and
+`bool`. An unannotated attribute remains configurable but cannot be scheduled
+when the class has annotated schedule parameters:
 ```python
-from typing import ClassVar
+from typing import Annotated
 
-from ohlryn.strategy import IStrategy, ParameterContract
+from ohlryn.strategy import IStrategy, ScheduleEffect
 
 
 class MomentumStrategy(IStrategy):
-    parameter_contracts: ClassVar[dict[str, ParameterContract]] = {
-        "lookback": {
-            "kind": "number",
-            "schedulable": True,
-            "effect": "recompute-indicators",
-        },
-        "risk_percent": {
-            "kind": "number",
-            "schedulable": True,
-            "effect": "runtime-only",
-        },
-    }
+    lookback: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 20
+    risk_percent: Annotated[float, ScheduleEffect.RUNTIME_ONLY] = 0.01
 ```
 
-A future resolver reads the selected strategy class-level declaration, then
-validates and canonicalizes it into resolved strategy-source metadata before
-fingerprinting. It does not instantiate the strategy for extraction. Strategy
-implementation source is the authority: user JSONC and schedules never author
-or override it. Resolver implementation remains a later capability.
+For postponed annotations, import `Annotated` and `ScheduleEffect` under those
+names; aliases are not supported by the source resolver. A `float` annotation
+requires a `float` default.
 
-The event-driven engine consumes the declaration. A configuration that
-schedules a parameter the class declares `schedulable: False` is refused before
-the run, as is a scheduled value whose type is not the declared `kind`, and the
-declared `effect` decides whether a window's change rebuilds indicator state.
+`resolve_parameter_contracts(MomentumStrategy)` turns the annotations into the
+existing `ParameterContract` mapping (`kind`, `schedulable`, `effect`). The
+resolver reads inherited annotations and the selected subclass's current
+defaults without instantiating a strategy. Walk-forward schedule producers pass
+that resolved mapping as `parameter_contracts`. The same mapping controls
+backtest and live validation, indicator reuse, and release fingerprints.
 
-`indicator_param_keys` is legacy source-compatibility only; it is not canonical
-authority and does not augment `IStrategy.parameter_contracts`. It answers only
-for a parameter no contract names, and for a class that declares none at all.
-Legacy-only schedules require private migration translation to
-`parameter_contracts`. When both declarations exist and conflict, private
-migration fails rather than silently merging them. This contract retains the
-legacy attribute for import compatibility but adds no public migration
-adapter.
+Existing `parameter_contracts` mappings remain valid. A class may use either
+that mapping or `Annotated` declarations; mixing them is refused. An invalid
+annotation or a default of the wrong type is refused before execution. The
+legacy mapping can still mark a parameter `schedulable: False`.
+
+`indicator_param_keys` and the older `runtime_only_param_keys` remain fallback
+effect hints for strategies with no schedule metadata. They do not override an
+`Annotated` effect. Strategy source owns these declarations; JSONC and
+schedule files cannot redefine them.
+
+Rust strategies declare a static list through `IStrategy::scheduled_params`:
+
+```rust
+use ohlryn_engine::strategy::{ScheduleEffect, ScheduledParam};
+
+fn scheduled_params(&self) -> &'static [ScheduledParam] {
+    const PARAMS: &[ScheduledParam] = &[
+        ScheduledParam::new("lookback", ScheduleEffect::RecomputeIndicators),
+        ScheduledParam::new("risk", ScheduleEffect::RuntimeOnly),
+        ScheduledParam::unscheduled("cache_hint", ScheduleEffect::RuntimeOnly),
+    ];
+    PARAMS
+}
+```
+
+`unscheduled` retains a runtime-only WFA/grid optimization without allowing a
+dated `param_schedule` to change it. A nonempty new list takes precedence over
+the legacy `schedulable_keys` and `runtime_only_param_keys` overrides. A strategy
+that supplies only those older methods keeps its behavior. Metadata is read
+while building schedule variants, not per candle; `apply_schedule_params` still
+applies each interval's values.
 
 The baseline survey found overrides of `custom_leverage` in 45 subclasses,
 `can_short` in 17, `position_adjustment_enable` in 23,
 `max_position_adjustments` in 1, `exit_profit_only` in 2,
 `max_open_trades` in 2, `warmup_bars` in 3, and `charts` in 31. These
 counts make the historical attributes part of the source migration surface.
-Canonical parameter metadata ownership is defined above; the resolver remains
-deferred.
+Canonical parameter metadata ownership and its resolver are defined above.
 
 ## Callback inventory
 
@@ -337,7 +346,7 @@ multi-instrument backtests with cross/isolated margin, all five public calendar
 profiles, local RunArtifact publication, and public WFA windows/search with
 `sqn`, `sortino`, `cagr` and `calmar` fitness. The event-driven backtest consumes
 no randomness and records no seed. Cash-account execution remains refused.
-ESS, neighbor selection, legacy migration adapters, production strategy catalogs
+Neighbor selection, legacy migration adapters, production strategy catalogs
 and Rust strategy acceleration remain private extensions. See
 [Backtest engine](backtest-engine.md), [Walk-forward search](wfa-search.md) and
 [Trading live](guide/live-trading.md) for mode-specific limits.

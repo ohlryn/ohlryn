@@ -30,7 +30,6 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert "naked-short permission and leverage ceiling" in event_driven.notes
     assert "trusted strategy changes at runtime" in event_driven.notes
     assert "fail the run rather than becoming skipped entries" in event_driven.notes
-    assert manifest.state_for("wfa.fitness.ess") is CapabilityState.PRIVATE_EXTENSION
     cost_model = manifest.capabilities["cost.model"]
     assert cost_model.state is CapabilityState.SUPPORTED
     assert "Funding under cash margin remains unsupported" in cost_model.notes

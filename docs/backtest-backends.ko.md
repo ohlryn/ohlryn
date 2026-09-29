@@ -1,5 +1,17 @@
 # 백테스트 실행 provider
 
+연구 WFA의 Rust provider는 단일 실행 `run(request)` 외에 선택적
+`run_batch(base_request, variants)`와 `schedulable_keys(class_name, fixed_params)`를
+구현합니다. Host는 정본 문서를 창마다 한 번 해석하고 후보별 전체
+`strategy_params`만 순서대로 보냅니다. `run_batch`는 각 후보에
+`CandidateRun`을 반환하며, `candidate_run_id(base_fingerprint, base_run_id, index,
+variant)`로 순서·값·기본 spec을 결합한 ID를 붙입니다. Host는 수, 순서,
+backend identity, 유한한 거래·equity 값을 검증합니다. 이 연구 결과는
+`RunArtifact`가 아니며 artifact 저장소에 발행하지 않습니다. 기본 fitness는
+각 후보의 `equity_timestamps` NumPy `datetime64` 배열과 선택적
+`min_equity`도 읽습니다. Provider가 이
+공유 입력 실행을 지원하지 않으면 명확히 거부해야 합니다.
+
 `ohlryn backtest --config config.jsonc`는 기본 Python backend를 사용합니다.
 `--engine python`도 같습니다. `--engine rust`는 `rust`라는 이름으로 설치된
 provider를 선택합니다. Ohlryn은 Rust provider나 전략 catalog를 포함하지 않고,

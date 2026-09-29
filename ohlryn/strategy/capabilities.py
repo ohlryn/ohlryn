@@ -52,7 +52,6 @@ KNOWN_CAPABILITY_IDS = frozenset(
         "strategy.import_identity",
         "strategy.production_catalog",
         "strategy.service_protocols",
-        "wfa.fitness.ess",
         "wfa.fitness.standard",
         "wfa.neighbor_selection",
         "wfa.orchestration",

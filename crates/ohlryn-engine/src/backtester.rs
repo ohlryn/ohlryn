@@ -2221,8 +2221,12 @@ fn validate_param_schedule_keys(
     strategy: &dyn IStrategy,
     schedule: &[ParamScheduleEntry],
 ) -> Result<(), String> {
-    let schedulable: std::collections::HashSet<&str> =
-        strategy.schedulable_keys().into_iter().collect();
+    let metadata = strategy.scheduled_params();
+    let schedulable: std::collections::HashSet<&str> = if metadata.is_empty() {
+        strategy.schedulable_keys().into_iter().collect()
+    } else {
+        metadata.iter().filter(|param| param.schedulable).map(|param| param.name).collect()
+    };
     let mut unknown: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for entry in schedule {
         if let Some(params) = entry.params.as_object() {
@@ -3086,6 +3090,65 @@ mod tests {
             s.analyzed_param_keys(&["atr_period".to_string(), "risk_percent".to_string()]),
             vec!["atr_period".to_string()],
         );
+    }
+
+    #[test]
+    fn static_schedule_metadata_controls_variants_and_schedule_permission() {
+        use crate::data::DataFrame;
+        use crate::strategy::{ScheduleEffect, ScheduledParam};
+
+        struct DeclaredStrategy;
+        impl crate::strategy::IStrategy for DeclaredStrategy {
+            fn name(&self) -> &str { "declared" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn scheduled_params(&self) -> &'static [ScheduledParam] {
+                const PARAMS: &[ScheduledParam] = &[
+                    ScheduledParam::new("lookback", ScheduleEffect::RecomputeIndicators),
+                    ScheduledParam::new("risk", ScheduleEffect::RuntimeOnly),
+                    ScheduledParam::unscheduled("cache_hint", ScheduleEffect::RuntimeOnly),
+                ];
+                PARAMS
+            }
+            // New metadata wins if an old method is still present during migration.
+            fn schedulable_keys(&self) -> Vec<&'static str> { vec!["legacy"] }
+            fn runtime_only_param_keys(&self) -> Vec<&str> { vec!["lookback"] }
+        }
+
+        let strategy = DeclaredStrategy;
+        assert_eq!(
+            strategy.analyzed_param_keys(&[
+                "lookback".to_string(), "risk".to_string(), "cache_hint".to_string()
+            ]),
+            vec!["lookback".to_string()],
+        );
+        let window = |params| ParamScheduleEntry { start_ms: 0, end_ms: 10, params };
+        assert!(validate_param_schedule_keys(&strategy, &[window(serde_json::json!({"lookback": 10, "risk": 0.01}))]).is_ok());
+        assert!(validate_param_schedule_keys(&strategy, &[window(serde_json::json!({"cache_hint": 1}))]).is_err());
+        assert!(validate_param_schedule_keys(&strategy, &[window(serde_json::json!({"legacy": 1}))]).is_err());
+    }
+
+    #[test]
+    fn legacy_runtime_only_without_schedulable_keys_stays_unschedulable() {
+        use crate::data::DataFrame;
+
+        struct LegacyOnly;
+        impl crate::strategy::IStrategy for LegacyOnly {
+            fn name(&self) -> &str { "legacy" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn runtime_only_param_keys(&self) -> Vec<&str> { vec!["risk"] }
+        }
+
+        assert!(LegacyOnly.analyzed_param_keys(&["risk".to_string()]).is_empty());
+        let schedule = [ParamScheduleEntry {
+            start_ms: 0,
+            end_ms: 10,
+            params: serde_json::json!({"risk": 0.01}),
+        }];
+        assert!(validate_param_schedule_keys(&LegacyOnly, &schedule).is_err());
     }
 
     /// A schedule key absent from schedulable_keys is a hard error before execution.

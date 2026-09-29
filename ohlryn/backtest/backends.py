@@ -7,12 +7,18 @@ choose output paths or redefine reports. See docs/backtest-backends.md.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
 import secrets
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
 from typing import Protocol, cast
+
+import numpy as np
 
 from ohlryn import __version__
 from ohlryn.backtest._validation import SpecValidationError, require_utc_datetime
@@ -69,6 +75,126 @@ class BacktestBackend(Protocol):
 class BacktestPublication:
     artifact: RunArtifact
     artifact_path: Path
+
+
+@dataclass(frozen=True)
+class CandidateTrade:
+    """Trade fields needed to score a research candidate, before artifact projection."""
+
+    pair: str
+    opened_at: datetime
+    pnl: float
+    pnl_pct: float
+
+
+@dataclass(frozen=True)
+class CandidateRun:
+    """One unpublished candidate result from a shared native input batch.
+
+    An artifact needs orders, funding, and input fingerprints that the native
+    variant kernel does not return. WFA scores these raw fields directly so a
+    provider need not resolve or execute every candidate a second time.
+    """
+
+    spec_fingerprint: str
+    run_id: str
+    backend: BackendIdentity
+    trades: Sequence[CandidateTrade]
+    equity: Sequence[float]
+    equity_timestamps: np.ndarray | None = None
+    min_equity: Sequence[float] | np.ndarray | None = None
+
+
+def candidate_run_id(
+    base_fingerprint: str, base_run_id: str, index: int, variant: Mapping[str, object]
+) -> str:
+    """Bind a candidate to its ordered canonical values without a full variant spec."""
+
+    try:
+        canonical = json.dumps(
+            [base_fingerprint, base_run_id, index, variant],
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    except (TypeError, ValueError) as exc:
+        raise BackendError("unsupported_spec", f"invalid native research variant: {exc}") from exc
+    return f"wfa-{hashlib.sha256(canonical).hexdigest()}"
+
+
+def run_research_batch(
+    base_request: BacktestRequest,
+    variants: Sequence[Mapping[str, object]],
+    *,
+    backend: BacktestBackend,
+) -> tuple[CandidateRun, ...]:
+    """Validate an ordered native batch without publishing candidate artifacts."""
+
+    if not variants:
+        raise BackendError("unsupported_spec", "native research batch requires candidates")
+    runner = getattr(backend, "run_batch", None)
+    if not callable(runner):
+        raise BackendError("unsupported_spec", "selected provider has no native research batch")
+    try:
+        outcomes = tuple(runner(base_request, tuple(variants)))
+    except BackendError:
+        raise
+    except Exception as exc:
+        raise BackendError("execution_failed", f"native research batch failed: {exc}") from exc
+    if len(outcomes) != len(variants):
+        raise BackendError(
+            "invalid_result", "native research batch returned a different candidate count"
+        )
+    fingerprint = base_request.spec.fingerprint()
+    for index, (variant, outcome) in enumerate(zip(variants, outcomes, strict=True)):
+        if type(outcome) is not CandidateRun:
+            raise BackendError(
+                "invalid_result", "native research batch must return CandidateRun values"
+            )
+        if (
+            outcome.spec_fingerprint != fingerprint
+            or outcome.run_id != candidate_run_id(fingerprint, base_request.run_id, index, variant)
+            or outcome.backend != backend.identity
+        ):
+            raise BackendError(
+                "invalid_result", "native research batch returned a different run or specification"
+            )
+        if len(outcome.equity) == 0 or not bool(
+            np.isfinite(np.asarray(outcome.equity, dtype=float)).all()
+        ):
+            raise BackendError("invalid_result", "native research batch returned invalid equity")
+        if outcome.equity_timestamps is not None:
+            stamps = np.asarray(outcome.equity_timestamps)
+            if (
+                stamps.ndim != 1
+                or len(stamps) != len(outcome.equity)
+                or not np.issubdtype(stamps.dtype, np.datetime64)
+                or bool(np.isnat(stamps).any())
+            ):
+                raise BackendError(
+                    "invalid_result", "native research batch returned invalid equity timestamps"
+                )
+        if outcome.min_equity is not None:
+            worst = np.asarray(outcome.min_equity, dtype=float)
+            if (
+                worst.ndim != 1
+                or len(worst) != len(outcome.equity)
+                or not bool(np.isfinite(worst).all())
+            ):
+                raise BackendError(
+                    "invalid_result", "native research batch returned invalid min equity"
+                )
+        if any(
+            type(trade) is not CandidateTrade
+            or not trade.pair
+            or trade.opened_at.tzinfo is None
+            or not math.isfinite(trade.pnl)
+            or not math.isfinite(trade.pnl_pct)
+            for trade in outcome.trades
+        ):
+            raise BackendError("invalid_result", "native research batch returned invalid trades")
+    return outcomes
 
 
 class PythonBackend:

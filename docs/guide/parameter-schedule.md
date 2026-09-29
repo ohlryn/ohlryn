@@ -51,11 +51,15 @@ Check the dates before running:
 
 ## The strategy decides what a schedule may do
 
-Check the strategy's `parameter_contracts`, introduced in
+Check the strategy's `Annotated` parameter declarations, introduced in
 [Writing a strategy](writing-a-strategy.md), before adding a scheduled key.
+`ScheduleEffect.RECOMPUTE_INDICATORS` rebuilds analyzed signals;
+`ScheduleEffect.RUNTIME_ONLY` changes callback values without rebuilding them.
+An ordinary unannotated attribute is configurable but cannot be scheduled when
+the class declares annotated schedule parameters.
 
-- A parameter marked `schedulable: false` cannot be scheduled.
-- If the class declares contracts, a name missing from those contracts cannot
+- A legacy `parameter_contracts` entry marked `schedulable: false` cannot be scheduled.
+- If the class declares schedule metadata, a name missing from it cannot
   be scheduled either. Both cases stop the run.
 
 ```
@@ -63,11 +67,9 @@ backtest error: strategy 'crossover-spot' in schedule window 1 schedules can_sho
 which CrossoverStrategy does not declare a scheduling contract for
 ```
 
-`effect` tells Ohlryn how to apply the change. `recompute-indicators` rebuilds
-indicators at the interval boundary. `runtime-only` uses the new value from the
-next evaluation onward.
+The effect tells Ohlryn how to apply the change at an interval boundary.
 
-A class without `parameter_contracts` has no such scheduling restrictions.
+A class without schedule metadata has no such scheduling restrictions.
 For that older form, `indicator_param_keys` determines the effect.
 
 ## Provenance

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Annotated
 
 import numpy as np
 import pytest
@@ -16,6 +17,8 @@ from _engine_backtest import (
     _ScheduledStrategy,
     _WeightedStrategy,
 )
+
+from ohlryn.strategy import ScheduleEffect
 
 
 def test_a_scheduled_parameter_reaches_the_strategy_while_its_interval_owns_the_clock():
@@ -323,6 +326,41 @@ def test_the_key_that_excludes_a_parameter_from_rebuilding_is_undeclared():
 
     assert without.seen == [(4, 0.0), (4, 1.0), (4, 2.0)]
     assert with_exclusion.seen == [(4, 0.0)]
+
+
+def test_annotated_runtime_only_parameter_reuses_the_analyzed_set() -> None:
+    class AnnotatedExit(_ScheduledExitStrategy):
+        exit_on: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 4
+        note: Annotated[float, ScheduleEffect.RUNTIME_ONLY] = 0.0
+
+    strategy_cls = type(
+        "AnnotatedScheduled",
+        (AnnotatedExit,),
+        {
+            "seen": [],
+            "param_schedule": [_window(0, 4, note=1.0), _window(4, 8, note=2.0)],
+        },
+    )
+
+    _run_scheduled(strategy_cls)
+
+    assert strategy_cls.seen == [(4, 0.0)]
+
+
+def test_annotated_recompute_effect_overrides_the_legacy_runtime_only_list() -> None:
+    class AnnotatedExit(_ScheduledExitStrategy):
+        exit_on: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 4
+        runtime_only_param_keys = ["exit_on"]
+
+    strategy_cls = type(
+        "AnnotatedRecompute",
+        (AnnotatedExit,),
+        {"seen": [], "param_schedule": [_window(0, 4, exit_on=5)]},
+    )
+
+    _run_scheduled(strategy_cls)
+
+    assert strategy_cls.seen == [(4, 0.0), (5, 0.0)]
 
 
 def _count_publications(monkeypatch) -> list[tuple[str, str]]:

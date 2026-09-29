@@ -15,6 +15,8 @@ read.
 from collections.abc import Mapping
 from typing import Any
 
+from ohlryn.strategy.schedule_metadata import ScheduleMetadataError, resolve_parameter_contracts
+
 
 class StrategyParameterError(ValueError):
     """A configured parameter contradicts its strategy's public contract."""
@@ -29,6 +31,10 @@ def validate_strategy_parameters(
 ) -> None:
     """Apply the parameter and optional scheduling contract shared by both modes."""
 
+    try:
+        contracts = resolve_parameter_contracts(strategy_cls)
+    except ScheduleMetadataError as exc:
+        raise StrategyParameterError(str(exc)) from exc
     for key in sorted(params):
         if key.startswith("_"):
             raise StrategyParameterError(f"{label} cannot set the private attribute {key}")
@@ -50,7 +56,6 @@ def validate_strategy_parameters(
 
     if not scheduled:
         return
-    contracts = strategy_cls.parameter_contracts
     if not contracts:
         return
     for key in sorted(params):

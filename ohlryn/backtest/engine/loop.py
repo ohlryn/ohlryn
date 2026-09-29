@@ -65,6 +65,10 @@ from ohlryn.models.trade import (
 )
 from ohlryn.strategy import IStrategy, analyze_signals, entry_signals, wants_signal_exit
 from ohlryn.strategy.capabilities import preflight_strategy
+from ohlryn.strategy.schedule_metadata import (
+    resolve_parameter_contracts,
+    runtime_only_schedule_keys,
+)
 from ohlryn.strategy.services import RiskManager
 from ohlryn.warmup import resolve_warmup_budget
 
@@ -1384,7 +1388,7 @@ class Backtester:
                 schedule_keys = sorted(
                     {key for entry in strategy.param_schedule for key in entry["params"]}
                 )
-                runtime_only = getattr(strategy, "runtime_only_param_keys", [])
+                runtime_only = runtime_only_schedule_keys(strategy)
                 analyzed_keys = [key for key in schedule_keys if key not in runtime_only]
                 original_values = {key: getattr(strategy, key) for key in analyzed_keys}
                 original_set_key = _variant_key(analyzed_keys, original_values)
@@ -1577,7 +1581,7 @@ class Backtester:
                 strat.param_schedule,
                 strategy_id=sid,
                 indicator_param_keys=getattr(strat, "indicator_param_keys", ()),
-                parameter_contracts=type(strat).parameter_contracts,
+                parameter_contracts=resolve_parameter_contracts(type(strat)),
             )
             all_param_keys: set[str] = set(schedule.scheduled_keys)
             _schedule_map[sid] = schedule

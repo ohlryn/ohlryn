@@ -1,6 +1,6 @@
 """Canonical public strategy contract."""
 
-from .base import IStrategy, ParameterContract
+from .base import IStrategy, ParameterContract, ScheduleEffect
 from .data import StrategyDataView
 from .frame import merge_informative_pair, timeframe_to_minutes
 from .loader import (
@@ -23,6 +23,7 @@ from .portfolio import (
     candle_portfolio_request,
 )
 from .quantity import PortfolioQuantityRule
+from .schedule_metadata import ScheduleMetadataError, resolve_parameter_contracts
 from .services import (
     DataProvider,
     FundingRateProvider,
@@ -51,6 +52,8 @@ __all__ = [
     "InvalidStrategyError",
     "OpenInterestProvider",
     "ParameterContract",
+    "ScheduleEffect",
+    "ScheduleMetadataError",
     "PortfolioRequest",
     "PortfolioTarget",
     "PortfolioTargetError",
@@ -72,6 +75,7 @@ __all__ = [
     "candle_portfolio_request",
     "entry_signals",
     "merge_informative_pair",
+    "resolve_parameter_contracts",
     "timeframe_to_minutes",
     "wants_signal_exit",
 ]

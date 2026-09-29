@@ -29,6 +29,7 @@ from ohlryn.application.live.shared_config import (
 from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
+from ohlryn.strategy.schedule_metadata import resolve_parameter_contracts
 
 #: Domain separation, so a digest of one component can never be mistaken for a
 #: digest of another that happens to serialize identically.
@@ -88,7 +89,7 @@ def resolve_fingerprints(
             "parameter_contracts": _plain(
                 {
                     name: dict(contract)
-                    for name, contract in strategy_class.parameter_contracts.items()
+                    for name, contract in resolve_parameter_contracts(strategy_class).items()
                 }
             ),
         },

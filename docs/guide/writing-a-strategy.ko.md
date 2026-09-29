@@ -9,23 +9,17 @@ Ohlryn은 그 이름과 같은 클래스를 고릅니다. 파일 이름이나 �
 파일의 최상위 코드가 실행됩니다. 자세한 규칙은 [전략 로더 계약](../strategy-loader.md)에 있습니다.
 
 ```python
-from types import MappingProxyType
+from typing import Annotated
 
-from ohlryn.strategy import IStrategy
+from ohlryn.strategy import IStrategy, ScheduleEffect
 
 
 class CrossoverStrategy(IStrategy):
     can_short = False
     custom_leverage = 1
-    fast: int = 10
-    slow: int = 40
-    stake_amount: float = 2_000.0
-
-    parameter_contracts = MappingProxyType({
-        "fast": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
-        "slow": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
-        "stake_amount": {"kind": "number", "schedulable": True, "effect": "runtime-only"},
-    })
+    fast: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 10
+    slow: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 40
+    stake_amount: Annotated[float, ScheduleEffect.RUNTIME_ONLY] = 2_000.0
 
     async def calculate_indicators(self, pair, dataframe):
         dataframe["fast_ma"] = dataframe["close"].rolling(self.fast).mean()

@@ -198,14 +198,14 @@ def test_strategy_contract_documents_parameter_metadata_ownership_and_extraction
         (repository / "docs" / "strategy-contract.md").read_text(encoding="utf-8").split()
     )
     for statement in (
-        "IStrategy.parameter_contracts",
-        "reads the selected strategy class-level declaration",
-        "validates and canonicalizes",
-        "user JSONC and schedules never author or override it",
-        "`indicator_param_keys` is legacy source-compatibility only",
-        "private migration translation",
-        "private migration fails rather than silently merging",
-        "parameter_contracts: ClassVar[dict[str, ParameterContract]] = {",
+        "Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS]",
+        "Annotated[float, ScheduleEffect.RUNTIME_ONLY]",
+        "resolve_parameter_contracts(MomentumStrategy)",
+        "reads inherited annotations and the selected subclass's current defaults",
+        "backtest and live validation, indicator reuse, and release fingerprints",
+        "JSONC and schedule files cannot redefine them",
+        "A class may use either that mapping or `Annotated` declarations",
+        "ScheduledParam::unscheduled",
     ):
         assert statement in strategy_contract
 
@@ -216,6 +216,7 @@ def test_parameter_contract_declaration_is_supported_without_claiming_consumers(
     manifest = load_capability_manifest()
 
     assert manifest.capabilities["strategy.contract"].state is CapabilityState.SUPPORTED
+    assert "Annotated schedule declarations" in manifest.capabilities["strategy.contract"].notes
     assert "parameter_contracts" in manifest.capabilities["strategy.contract"].notes
     assert manifest.capabilities["config.backtest_spec"].state is CapabilityState.SUPPORTED
     assert (

@@ -1,5 +1,8 @@
 # 워크포워드 탐색
 
+인접 JSON 스케줄 갱신과 설치된 창 단위 정책은 별도
+[`ohlryn wfa` CLI](wfa-cli-research.ko.md)에서 실행합니다.
+
 후보 점수, 별도 기간 평가 결과, 연결된 봇 설정을 저장하는 실행 예제는
 [연구부터 실거래까지](guide/research-to-live.md)를 따르세요. 공통 봇 설정은
 전략의 `timeframe` field에 탐색 주기를 한 번만 적습니다.

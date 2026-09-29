@@ -10,23 +10,17 @@ first class it finds. Only load code you trust: importing a Python file runs
 its top-level code. See the [strategy loader contract](../strategy-loader.md).
 
 ```python
-from types import MappingProxyType
+from typing import Annotated
 
-from ohlryn.strategy import IStrategy
+from ohlryn.strategy import IStrategy, ScheduleEffect
 
 
 class CrossoverStrategy(IStrategy):
     can_short = False
     custom_leverage = 1
-    fast: int = 10
-    slow: int = 40
-    stake_amount: float = 2_000.0
-
-    parameter_contracts = MappingProxyType({
-        "fast": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
-        "slow": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
-        "stake_amount": {"kind": "number", "schedulable": True, "effect": "runtime-only"},
-    })
+    fast: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 10
+    slow: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 40
+    stake_amount: Annotated[float, ScheduleEffect.RUNTIME_ONLY] = 2_000.0
 
     async def calculate_indicators(self, pair, dataframe):
         dataframe["fast_ma"] = dataframe["close"].rolling(self.fast).mean()

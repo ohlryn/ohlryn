@@ -274,10 +274,13 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: data and execution fingerprints are unchanged.
 #: Q15 portfolio callbacks change inherited source/semantic identity only.
 #: Q15 cycle admission callback: source/semantic change; all other fields match 1994f684.
+#: ScheduleEffect is part of IStrategy's attested source. The new Annotated
+#: resolver changes the strategy contract, so source/semantic digests change;
+#: config, schedule, data, and execution components remain the same.
 _GOLDEN = {
-    "semantic_fingerprint": "819a5485d303c7c973a5d531968287f53df2f428d38827368330da2fb46923e3",
+    "semantic_fingerprint": "5c45b41da8a30e54d3f53fbcc33b71c32b516caae51297e8a808d7a02a8f120c",
     "strategy_source_fingerprint": (
-        "c6493aacb99e2828d3304b54f0dff3d06eea7d5a0b9c4b5911924d5651bb8fcb"
+        "3552fefbbd8edaf8d77e4dba91d06c27d16cb6094c8fc31127a0167621832f54"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

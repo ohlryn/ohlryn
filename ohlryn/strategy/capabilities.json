@@ -2,7 +2,7 @@
   "capabilities": {
     "strategy.contract": {
       "state": "supported",
-      "notes": "Canonical IStrategy source contract, class-level parameter_contracts declarations, and compatibility imports."
+      "notes": "Canonical IStrategy source contract, Annotated schedule declarations, legacy parameter_contracts mappings, and compatibility imports."
     },
     "strategy.domain_types": {
       "state": "supported",
@@ -115,10 +115,6 @@
     "wfa.fitness.standard": {
       "state": "supported",
       "notes": "Four comparisons ship and a caller may pass its own. sqn and sortino are trade-unit: they read each trade's result after costs over the capital standing when it opened, walked in opening order, scaled by the square root of the sample capped at 100, which bounds how far trading more often can carry a candidate rather than removing the preference below that count. cagr and calmar are time-based and read the equity path through the published growth and drawdown definitions rather than recomputing either. Larger is better in every case, stated once so no implementation has to negate. A score with no value states why the arithmetic had none instead of ranking the candidate last. Only these names resolve from a document; a caller's own comparison is passed as an object, so no document names code the process reading it had not already imported."
-    },
-    "wfa.fitness.ess": {
-      "state": "private-extension",
-      "notes": "ESS fitness remains owned by the private vector extension."
     },
     "wfa.neighbor_selection": {
       "state": "private-extension",

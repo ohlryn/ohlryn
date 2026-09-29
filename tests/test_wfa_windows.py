@@ -390,8 +390,10 @@ class TestDeclaredContract:
 
         manifest = load_capability_manifest()
 
-        for capability in ("wfa.fitness.ess", "wfa.neighbor_selection"):
-            assert manifest.capabilities[capability].state is CapabilityState.PRIVATE_EXTENSION
+        assert (
+            manifest.capabilities["wfa.neighbor_selection"].state
+            is CapabilityState.PRIVATE_EXTENSION
+        )
 
     def test_the_guide_no_longer_sends_the_reader_outside_for_production(self) -> None:
         english = self._guide("parameter-schedule.md")

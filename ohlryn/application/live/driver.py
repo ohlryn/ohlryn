@@ -130,6 +130,10 @@ from ohlryn.strategy import (
     wants_signal_exit,
 )
 from ohlryn.strategy.capabilities import preflight_strategy, require_capabilities
+from ohlryn.strategy.schedule_metadata import (
+    resolve_parameter_contracts,
+    runtime_only_schedule_keys,
+)
 from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger("ohlryn.live")
@@ -337,6 +341,7 @@ class LiveStrategyDriver:
         # A declared parameter schedule, resolved once the strategy is built.
         self._schedule: ParameterSchedule | None = None
         self._schedule_cursor: ParameterScheduleCursor | None = None
+        self._runtime_only_schedule_keys: frozenset[str] = frozenset()
         # No interval chosen yet, which is distinct from every answer the
         # cursor can give -- including its negative ones.
         self._schedule_index = _NO_INTERVAL_YET
@@ -701,7 +706,7 @@ class LiveStrategyDriver:
                 declared,
                 strategy_id=self.strategy_id,
                 indicator_param_keys=self._strategy.indicator_param_keys,
-                parameter_contracts=type(self._strategy).parameter_contracts,
+                parameter_contracts=resolve_parameter_contracts(type(self._strategy)),
             )
         except (KeyError, ScheduleContractError, StrategyParameterError) as exc:
             raise LiveConfigError(
@@ -720,6 +725,7 @@ class LiveStrategyDriver:
                 "moves it would trade at a multiple the account was never set to"
             )
         self._schedule_cursor = ParameterScheduleCursor(self._schedule)
+        self._runtime_only_schedule_keys = runtime_only_schedule_keys(self._strategy)
         # What applies before any interval has started, captured before
         # anything is put in effect.
         self._base_parameters_by_strategy = {
@@ -814,8 +820,7 @@ class LiveStrategyDriver:
         # declared no indicator keys would change its parameters live and go on
         # deciding from indicators computed under the old ones -- while the same
         # strategy backtested recomputes.
-        runtime_only = frozenset(getattr(self._strategy, "runtime_only_param_keys", ()))
-        if changed - runtime_only:
+        if changed - self._runtime_only_schedule_keys:
             self._analyzed_through.clear()
 
     async def _report_stray_conditionals(self, context: LiveContext) -> None:

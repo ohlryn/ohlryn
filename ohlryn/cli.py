@@ -148,6 +148,25 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backtest.set_defaults(func=run_backtest_command)
 
+    wfa = subcommands.add_parser(
+        "wfa",
+        help="Search a canonical strategy document using its adjacent research sidecar.",
+    )
+    wfa.add_argument("--config", type=Path, required=True, help="Canonical strategy document.")
+    wfa.add_argument(
+        "--engine",
+        choices=("python", "rust"),
+        required=True,
+        help="Execution engine; rust requires an installed native batch provider.",
+    )
+    wfa.add_argument("--data", type=Path, help="Override the existing candle data directory.")
+    wfa.add_argument("--workspace", type=Path, help="Override the strategy source directory.")
+    wfa.add_argument(
+        "--results", type=Path, help="Results JSON; defaults to experiments/<stem>_grid_wfa.json."
+    )
+    wfa.add_argument("--force", action="store_true", help="Run every window again.")
+    wfa.set_defaults(func=run_wfa_command)
+
     report = subcommands.add_parser(
         "report",
         help="Build a registered metric set over a published run artifact.",
@@ -1261,6 +1280,29 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
         return 2
     print(f"run_id: {published.artifact.manifest.run_id}")
     print(f"artifact: {published.artifact_path}")
+    return 0
+
+
+def run_wfa_command(args: argparse.Namespace) -> int:
+    """Run the explicit research policy without publishing candidate artifacts."""
+
+    from ohlryn.wfa.research_update import update_research
+
+    try:
+        mode, results_path, schedule_path = update_research(
+            args.config,
+            engine=args.engine,
+            data_dir=args.data,
+            workspace_path=args.workspace,
+            results_path=args.results,
+            force=args.force,
+        )
+    except _boundary_errors() + (OSError, ValueError) as exc:
+        print(f"wfa error: {exc}", file=sys.stderr)
+        return 2
+    print(f"mode: {mode}")
+    print(f"results: {results_path}")
+    print(f"schedule: {schedule_path}")
     return 0
 
 

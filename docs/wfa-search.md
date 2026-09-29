@@ -1,5 +1,8 @@
 # Walk-forward search
 
+For a CLI that writes adjacent JSON schedules and accepts installed window policies, use the
+separate [`ohlryn wfa` CLI](wfa-cli-research.md).
+
 For a runnable script that saves candidates, holdout results and a linked bot,
 follow [Research to live](guide/research-to-live.md). A shared bot states the
 search cadence once in the strategy's `timeframe` field.

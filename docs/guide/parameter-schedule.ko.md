@@ -48,11 +48,14 @@
 
 ## 스케줄이 할 수 있는 일은 전략이 정한다
 
-바꿀 항목을 추가하기 전에 전략의 `parameter_contracts`를 확인하세요.
-[전략 작성](writing-a-strategy.md)에서 소개한 설정 변경 규칙입니다.
+바꿀 항목을 추가하기 전에 [전략 작성](writing-a-strategy.ko.md)에 나온
+`Annotated` 파라미터 선언을 확인하세요. `ScheduleEffect.RECOMPUTE_INDICATORS`는
+분석 신호를 다시 만들고, `ScheduleEffect.RUNTIME_ONLY`는 콜백 값만 바꿉니다.
+일반 클래스 속성은 설정할 수 있지만, Annotated 스케줄 파라미터가 있는 클래스에서는
+스케줄할 수 없습니다.
 
-- `schedulable: false`인 값은 스케줄로 바꿀 수 없습니다.
-- 클래스가 계약을 선언했다면, 그 계약에 없는 이름도 스케줄로 바꿀 수 없습니다.
+- 기존 `parameter_contracts`에서 `schedulable: false`인 값은 스케줄로 바꿀 수 없습니다.
+- 클래스가 스케줄 메타데이터를 선언했다면, 거기에 없는 이름도 스케줄할 수 없습니다.
   두 경우 모두 실행을 거부합니다.
 
 ```
@@ -60,11 +63,9 @@ backtest error: strategy 'crossover-spot' in schedule window 1 schedules can_sho
 which CrossoverStrategy does not declare a scheduling contract for
 ```
 
-`effect`는 값을 바꿀 때 무엇을 다시 계산할지 정합니다.
-`recompute-indicators`는 구간 경계에서 지표를 다시 계산합니다.
-`runtime-only`는 다음 평가부터 새 값을 사용합니다.
+선언된 효과는 구간 경계에서 무엇을 다시 계산할지 정합니다.
 
-`parameter_contracts`가 없는 클래스에는 이 스케줄 제한을 적용하지 않습니다.
+스케줄 메타데이터가 없는 클래스에는 이 스케줄 제한을 적용하지 않습니다.
 이전 방식에서는 `indicator_param_keys`로 변경 효과를 정합니다.
 
 ## 출처 기록

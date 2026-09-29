@@ -9,9 +9,9 @@ move, and what the strategy reads besides candles.
 
 from __future__ import annotations
 
-from types import MappingProxyType
+from typing import Annotated
 
-from ohlryn.strategy import IStrategy
+from ohlryn.strategy import IStrategy, ScheduleEffect
 
 
 class CrossoverStrategy(IStrategy):
@@ -19,26 +19,10 @@ class CrossoverStrategy(IStrategy):
 
     can_short = False
     custom_leverage = 1
-    # Every configurable value is a class attribute, and its default carries the
-    # type a document has to supply.
-    fast: int = 10
-    slow: int = 40
-    stake_amount: float = 2_000.0
-
-    # Which of them a walk-forward schedule may move, and what moving one costs.
-    # `fast` and `slow` both feed the averages, so changing either has to rebuild
-    # indicator state; the stake is read at entry and rebuilds nothing.
-    parameter_contracts = MappingProxyType(
-        {
-            "fast": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
-            "slow": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
-            "stake_amount": {
-                "kind": "number",
-                "schedulable": True,
-                "effect": "runtime-only",
-            },
-        }
-    )
+    # The annotation permits scheduling; its effect says what a change rebuilds.
+    fast: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 10
+    slow: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 40
+    stake_amount: Annotated[float, ScheduleEffect.RUNTIME_ONLY] = 2_000.0
 
     async def calculate_indicators(self, pair, dataframe):
         dataframe["fast_ma"] = dataframe["close"].rolling(self.fast).mean()

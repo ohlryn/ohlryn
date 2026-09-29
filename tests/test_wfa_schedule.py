@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 from datetime import UTC, datetime, timedelta
+from typing import Annotated
 
 import pytest
 
 from ohlryn._validation import SpecValidationError
 from ohlryn.backtest.schedule import load_parameter_schedule
+from ohlryn.strategy import IStrategy, ScheduleEffect, resolve_parameter_contracts
 from ohlryn.wfa.fitness import scored, unscorable
 from ohlryn.wfa.schedule import (
     build_schedule,
@@ -25,6 +27,22 @@ _CONTRACTS = {
     "fast": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
     "slow": {"kind": "number", "schedulable": True, "effect": "recompute-indicators"},
 }
+
+
+def test_wfa_schedule_uses_resolved_annotated_effects() -> None:
+    class Declared(IStrategy):
+        fast: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = 10
+        slow: Annotated[int, ScheduleEffect.RUNTIME_ONLY] = 40
+
+    document = _built(
+        [_outcome(0, {"fast": 5, "slow": 20})],
+        parameter_contracts=resolve_parameter_contracts(Declared),
+    )
+
+    assert document["entries"][0]["effects"] == {
+        "fast": "recompute-indicators",
+        "slow": "runtime-only",
+    }
 
 
 def _spec() -> WalkForwardSearchSpec:

@@ -1,5 +1,17 @@
 # Backtest execution providers
 
+The Rust research WFA provider additionally implements optional
+`run_batch(base_request, variants)` and `schedulable_keys(class_name,
+fixed_params)`. The host resolves one canonical base spec per window and
+sends ordered complete `strategy_params` mappings for each candidate. Each
+`CandidateRun` echoes the base spec fingerprint and the ID from
+`candidate_run_id(base_fingerprint, base_run_id, index, variant)`. The host
+checks result count, order, backend identity, and finite trades and equity.
+Standard WFA fitness also reads each candidate's `equity_timestamps` as a
+`datetime64` NumPy array and optional `min_equity` column. These unpublished
+research results are not `RunArtifact` values. A provider
+must refuse unsupported shared-input batches explicitly.
+
 `ohlryn backtest --config config.jsonc` uses the built-in Python backend.
 `--engine python` is equivalent. `--engine rust` selects an installed provider
 named `rust`. Ohlryn ships no Rust provider or strategy catalog; it ships the

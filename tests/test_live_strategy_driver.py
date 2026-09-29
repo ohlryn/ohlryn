@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import NamedTuple
+from typing import Annotated, NamedTuple
 
 import pytest
 from _live_driver_fixtures import (
@@ -59,6 +59,7 @@ from ohlryn.models.trade import (
     StopLossTakeProfitContext,
     TakeProfitRequest,
 )
+from ohlryn.strategy import ScheduleEffect
 
 STRATEGY_ID = "crossover"
 _PROTECTIVE_STRATEGY_ID = "protective-strategy-with-a-long-readable-identity"
@@ -4697,6 +4698,26 @@ def test_a_scheduled_key_affects_analysis_unless_the_strategy_says_otherwise() -
         driver._apply_schedule()
         assert driver._strategy.fast == 3
         assert (driver._analyzed_through == {}) is dropped, strategy_type.__name__
+
+
+def test_annotated_runtime_only_change_keeps_live_analysis() -> None:
+    boundary = EPOCH + STEP * 8
+    entry = {
+        "start": boundary.isoformat().replace("+00:00", "Z"),
+        "end": (EPOCH + STEP * 400).isoformat().replace("+00:00", "Z"),
+        "params": {"fast": 3},
+    }
+
+    class RuntimeOnly(CrossoverStrategy):
+        fast: Annotated[int, ScheduleEffect.RUNTIME_ONLY] = 10
+        param_schedule = [entry]
+
+    driver = _scheduled_driver(RuntimeOnly, boundary)
+    driver._analyzed_through[PAIR] = EPOCH + STEP * 7
+    driver._apply_schedule()
+
+    assert driver._strategy.fast == 3
+    assert driver._analyzed_through[PAIR] == EPOCH + STEP * 7
 
 
 async def test_a_closed_candle_is_fetched_once_however_often_it_is_ticked() -> None:

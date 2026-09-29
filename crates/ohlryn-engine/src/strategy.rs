@@ -32,6 +32,32 @@ pub struct ParamScheduleEntry {
     pub params: serde_json::Value,
 }
 
+/// Whether a parameter change requires a new analyzed DataFrame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduleEffect {
+    RuntimeOnly,
+    RecomputeIndicators,
+}
+
+/// Static scheduling declaration; independent from the parameter's current value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScheduledParam {
+    pub name: &'static str,
+    pub effect: ScheduleEffect,
+    pub schedulable: bool,
+}
+
+impl ScheduledParam {
+    pub const fn new(name: &'static str, effect: ScheduleEffect) -> Self {
+        Self { name, effect, schedulable: true }
+    }
+
+    /// A WFA/grid optimization key that a dated param_schedule may not move.
+    pub const fn unscheduled(name: &'static str, effect: ScheduleEffect) -> Self {
+        Self { name, effect, schedulable: false }
+    }
+}
+
 /// Candle/position context passed to strategy callbacks
 pub struct TradeContext<'a> {
     pub current_time: i64,
@@ -295,6 +321,12 @@ pub trait IStrategy: Send + Sync {
         candidates
     }
 
+    /// One static declaration for schedule permission and analysis effect.
+    /// Existing strategies may keep overriding the two legacy methods instead.
+    fn scheduled_params(&self) -> &'static [ScheduledParam] {
+        &[]
+    }
+
     /// Parameters that are runtime-callback-only and don't affect the analyzed
     /// DataFrame/signals.
     ///
@@ -302,16 +334,32 @@ pub trait IStrategy: Send + Sync {
     /// analyzed data. Declare a key here, for a performance optimization, only after
     /// confirming it has no effect on the computed results.
     fn runtime_only_param_keys(&self) -> Vec<&str> {
-        vec![]
+        self.scheduled_params()
+            .iter()
+            .filter(|param| param.effect == ScheduleEffect::RuntimeOnly)
+            .map(|param| param.name)
+            .collect()
     }
 
     /// Candidate keys minus runtime-only keys, sorted and deduplicated into analyzed dependency keys.
     fn analyzed_param_keys(&self, candidate_keys: &[String]) -> Vec<String> {
-        let runtime_only: std::collections::HashSet<&str> =
-            self.runtime_only_param_keys().into_iter().collect();
+        let metadata = self.scheduled_params();
+        let legacy_runtime_only: std::collections::HashSet<&str> = if metadata.is_empty() {
+            self.runtime_only_param_keys().into_iter().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         let mut result: Vec<String> = candidate_keys
             .iter()
-            .filter(|key| !runtime_only.contains(key.as_str()))
+            .filter(|key| {
+                if metadata.is_empty() {
+                    !legacy_runtime_only.contains(key.as_str())
+                } else {
+                    !metadata.iter().any(|param| {
+                        param.name == key.as_str() && param.effect == ScheduleEffect::RuntimeOnly
+                    })
+                }
+            })
             .cloned()
             .collect();
         result.sort();
@@ -328,7 +376,11 @@ pub trait IStrategy: Send + Sync {
     /// When loading a schedule, unhandled keys are rejected with a hard error
     /// before execution.
     fn schedulable_keys(&self) -> Vec<&'static str> {
-        vec![]
+        self.scheduled_params()
+            .iter()
+            .filter(|param| param.schedulable)
+            .map(|param| param.name)
+            .collect()
     }
 
     /// Apply param_schedule.
