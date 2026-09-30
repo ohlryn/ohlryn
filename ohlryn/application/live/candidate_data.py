@@ -52,7 +52,9 @@ def _requirements(document: dict) -> tuple[list[tuple[str, str]], set[str]]:
         pairs = {_instrument_id(item) for item in entry["instruments"]}
         candles.update((pair, timeframe) for pair in pairs for timeframe in timeframes)
         model = entry.get("cost_model") or document.get("cost_model") or {}
-        if (model.get("funding") or {}).get("enabled", False):
+        funding = model.get("funding", False)
+        enabled = funding if isinstance(funding, bool) else (funding or {}).get("enabled", False)
+        if enabled:
             funded.update(pair for pair in pairs if ":" in pair)
     return sorted(candles), funded
 

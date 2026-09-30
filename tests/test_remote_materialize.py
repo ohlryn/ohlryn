@@ -339,136 +339,21 @@ def test_candidate_deploy_plan_refuses_a_document_that_is_not_a_candidate(
         )
 
 
-def test_verify_capsule_over_ssh_ships_materializes_backtests_and_pulls_the_run_back(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Nothing here reaches a network either: ``subprocess.run`` itself is
-    replaced, so every ssh/scp argv this function builds is inspected the
-    same way the rest of this file inspects unexecuted ``Step`` argv --
-    ``verify_capsule_over_ssh`` is just the one function in this module that
-    executes its own steps instead of returning them for a deploy plan."""
-
-    import subprocess
-
-    from test_deployment_contract import target_fixture
-
-    from ohlryn.application.live.remote_materialize import verify_capsule_over_ssh
-    from ohlryn.deployment import digest, seal
-
-    capsule_directory = _capsule(tmp_path)
-    capsule_digest = _digest(capsule_directory)
-
-    installed_graph = {
-        "target": target_fixture(),
-        "extras": [],
-        "packages": [],
-    }
-    receipt = seal(
-        {
-            "kind": "materialization-receipt",
-            "capsule_digest": capsule_digest,
-            "dependency_digest": digest(installed_graph),
-            "engine": {
-                "git_ref": "b" * 40,
-                "wheel": {"path": "engine/ohlryn.whl", "sha256": "c" * 64},
-            },
-            "target": target_fixture(),
-            "installed": [],
-            "launcher_sha256": "d" * 64,
-        }
-    )
-    materialize_stdout = json.dumps({"receipt": receipt, "release": "unused"})
-
-    calls: list[tuple[str, ...]] = []
-
-    def fake_run(argv: tuple[str, ...], **kwargs: object) -> subprocess.CompletedProcess:
-        calls.append(tuple(argv))
-        if argv[0] == "ssh" and "materialize" in argv[2]:
-            return subprocess.CompletedProcess(argv, 0, stdout=materialize_stdout, stderr="")
-        if argv[0] == "ssh" and "candidate-data" in argv[2]:
-            return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"data_digest": "a" * 64, "files": {}}), stderr=""
-            )
-        if argv[0] == "scp" and argv[1] == "-q" and argv[2] == "-r":
-            destination = Path(argv[-1])
-            destination.mkdir(parents=True, exist_ok=True)
-            run_directory = destination / "run-1"
-            run_directory.mkdir()
-            (run_directory / "manifest.json").write_text("{}")
-            # `ohlryn backtest --output` also leaves its own lock file beside
-            # the run directory, in the same directory this scp -r pulls back
-            # whole -- a real bug (found rehearsing this over a genuine ssh
-            # target) picked whichever of the two `iterdir()` happened to
-            # return first, which is filesystem-order dependent.
-            (destination / ".ohlryn-run-artifacts.lock").write_text("")
-            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
-
-    monkeypatch.setattr("ohlryn.application.live.remote_materialize.subprocess.run", fake_run)
-
-    local_output = tmp_path / "pulled"
-    verification = verify_capsule_over_ssh(
-        _SERVER,
-        capsule_directory,
-        capsule_digest=capsule_digest,
-        config_document="strategy.json",
-        local_output=local_output,
-    )
-
-    assert verification.run_directory == local_output / "run-1"
-    assert verification.inputs["data_digest"] == "a" * 64
-    assert calls[0][0] == "ssh" and "rm" in calls[0][2]  # "make room for the capsule"
-    materialize_calls = [c for c in calls if c[0] == "ssh" and "materialize" in c[2]]
-    assert len(materialize_calls) == 1
-    assert "/tmp/.ohlryn-verify-" + capsule_digest in materialize_calls[0][2]
-    # scratch_root is keyed by digest, not by invocation, so a second
-    # verification of the same capsule must clear the previous run's leftover
-    # output before backtesting again, or _only_run_directory later refuses
-    # the accumulated directories.
-    rm_run_calls = [c for c in calls if c[0] == "ssh" and "rm -rf" in c[2] and "runs" in c[2]]
-    assert len(rm_run_calls) == 1
-    assert calls.index(rm_run_calls[0]) < calls.index(
-        next(c for c in calls if c[0] == "ssh" and "backtest" in c[2])
-    )
-    cleanup_call = calls[-1]
-    assert cleanup_call[0] == "ssh" and "rm -rf" in cleanup_call[2]
-    assert "/tmp/.ohlryn-verify-" + capsule_digest in cleanup_call[2]
-    backtest_call = calls[-3]
-    assert backtest_call[0] == "ssh" and "backtest" in backtest_call[2]
-    assert "strategy.json" in backtest_call[2]
-    # Verification reads the same root the bot's unit uses.
-    assert backtest_call[2].startswith(f"env OHLRYN_ROOT={_SERVER.root} ")
-    pull_back_call = calls[-2]
-    assert pull_back_call[0] == "scp" and pull_back_call[1:3] == ("-q", "-r")
-
-
-def test_matching_market_data_skips_the_remote_backtest(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("failure", [None, "imports", "receipt", "inputs"])
+def test_remote_verification_checks_imports_without_backtest_or_reverse_copy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure
 ) -> None:
     import subprocess
 
-    from test_deployment_contract import target_fixture
+    from test_local_candidate_verification import data_identity, reseal, target_check
 
     from ohlryn.application.live.remote_materialize import verify_capsule_over_ssh
-    from ohlryn.deployment import digest, seal
 
-    capsule_directory = _capsule(tmp_path)
-    capsule_digest = _digest(capsule_directory)
-    graph = {"target": target_fixture(), "extras": [], "packages": []}
-    receipt = seal(
-        {
-            "kind": "materialization-receipt",
-            "capsule_digest": capsule_digest,
-            "dependency_digest": digest(graph),
-            "engine": {
-                "git_ref": "b" * 40,
-                "wheel": {"path": "engine/ohlryn.whl", "sha256": "c" * 64},
-            },
-            "target": target_fixture(),
-            "installed": [],
-            "launcher_sha256": "d" * 64,
-        }
-    )
+    directory = _capsule(tmp_path)
+    capsule = read_artifact(directory / "capsule.json")
+    receipt = target_check(capsule)["receipt"]
+    if failure == "receipt":
+        receipt = reseal({**receipt, "capsule_digest": "0" * 64})
     calls = []
 
     def fake_run(argv, **kwargs):
@@ -477,22 +362,32 @@ def test_matching_market_data_skips_the_remote_backtest(
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"receipt": receipt}))
         if argv[0] == "ssh" and "candidate-data" in argv[2]:
             return subprocess.CompletedProcess(
-                argv, 0, stdout=json.dumps({"data_digest": "a" * 64})
+                argv, 0, stdout=json.dumps({} if failure == "inputs" else data_identity("server"))
             )
+        if argv[0] == "ssh" and "resolve_fingerprints" in argv[2] and failure == "imports":
+            raise subprocess.CalledProcessError(1, argv)
         return subprocess.CompletedProcess(argv, 0, stdout="")
 
     monkeypatch.setattr("ohlryn.application.live.remote_materialize.subprocess.run", fake_run)
-    result = verify_capsule_over_ssh(
-        _SERVER,
-        capsule_directory,
-        capsule_digest=capsule_digest,
-        config_document="strategy.json",
-        local_output=tmp_path / "runs",
-        reusable=lambda digest: digest == "a" * 64,
-    )
-    assert result.reused is True
-    assert result.run_directory is None
-    assert not any("backtest" in argv[2] for argv in calls if argv[0] == "ssh")
+
+    def invoke():
+        return verify_capsule_over_ssh(
+            _SERVER, directory, capsule_digest=capsule["digest"], config_document="strategy.json"
+        )
+
+    if failure:
+        with pytest.raises((ValueError, subprocess.CalledProcessError)):
+            invoke()
+    else:
+        result = invoke()
+        assert result["inputs"] == data_identity("server")
+        assert result["receipt"] == receipt
+        assert result["check"] == "strategy-imports"
+        assert any("resolve_fingerprints" in c[2] for c in calls if c[0] == "ssh")
+        assert any("candidate-data" in c[2] for c in calls if c[0] == "ssh")
+    assert not any(" backtest " in c[2] for c in calls if c[0] == "ssh")
+    assert all(c[-1].startswith(_SERVER.host + ":") for c in calls if c[0] == "scp")
+    assert calls[-1][0] == "ssh" and "rm -rf" in calls[-1][2]
 
 
 def test_read_remote_registry_entry_distinguishes_missing_from_unreadable(

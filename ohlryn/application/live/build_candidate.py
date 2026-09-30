@@ -3,8 +3,8 @@
 The deploy manifest owns placement only. Strategy documents are assembled into
 one generated bot document. A project may use its existing lock or seal the
 installed engine and a freshly resolved dependency closure into the candidate. A
-matching published capsule reuses its already verified candidate; otherwise the
-new capsule is verified before a candidate is sealed. Nothing here activates a
+matching local capsule and data reuse their verified performance run; remote
+evidence is refreshed separately before a candidate is sealed. Nothing here activates a
 candidate; ``deploy apply`` selects a verified digest explicitly.
 """
 
@@ -39,6 +39,7 @@ from ohlryn.deployment import (
     read_artifact,
     seal_candidate,
 )
+from ohlryn.deployment.contract import require_same_code, verify_market_inputs
 from ohlryn.deployment.target import runtime_target
 from ohlryn.project import find_project
 
@@ -59,12 +60,9 @@ def build_candidate_for_bot(
 ) -> BuiltCandidate:
     """Build, verify and seal one candidate for this bot's own declarations.
 
-    ``server`` is the bot's actual deploy target (``None`` for a local bot,
-    which probes and verifies on this machine instead) -- the caller resolves
-    it from the bot's ``server`` field, since verifying a remote-target
-    capsule has to ship and materialize on that same host (see
-    ``remote_materialize.verify_capsule_over_ssh``): the local standalone
-    bootstrap refuses to materialize a capsule built for a different target.
+    ``server`` selects the deployment target only. Performance always runs in
+    a local capsule on a local data snapshot. Remote candidates also carry a
+    fresh installation/import check and a separate server data fingerprint.
 
     Every ``ValueError``/subprocess/parsing failure from the steps below is
     reported as a ``LiveConfigError`` naming this bot, rather than a raw
@@ -79,7 +77,7 @@ def build_candidate_for_bot(
 
     try:
         return _build_candidate_for_bot(bot, server, engine_source)
-    except (ValueError, subprocess.CalledProcessError, json.JSONDecodeError, StopIteration) as exc:
+    except (ValueError, subprocess.SubprocessError, StopIteration) as exc:
         raise LiveConfigError(f"bots.{bot.name}'s candidate build failed: {exc}") from exc
 
 
@@ -126,6 +124,8 @@ def _build_candidate_for_bot(
                     raise LiveConfigError("--engine requires git+URL@FULL_40_CHARACTER_COMMIT")
                 engine = _resolve_source_engine(engine_source, scratch / "engine")
                 source = engine_source
+            if source.startswith("file:"):
+                source = local_store.publish_engine_wheel(candidate_root, engine).as_uri()
             dependency_project = _lock_candidate_runtime(
                 scratch / "dependencies", source, project.dependencies
             )
@@ -146,91 +146,98 @@ def _build_candidate_for_bot(
         )
         capsule = read_artifact(staged_capsule / "capsule.json")
         capsule_directory = local_store.publish_capsule(bot.candidate_root, staged_capsule)
-        existing = None
-        inputs: dict[str, Any]
-
-        def reusable(data_digest: str) -> bool:
-            nonlocal existing
-            existing = local_store.find_candidate_for_capsule(
-                candidate_root, capsule["digest"], data_digest=data_digest
+        execution = capsule
+        execution_directory = capsule_directory
+        if server is not None:
+            staged_local = scratch / "local-capsule"
+            build_capsule(
+                bot.repository,
+                staged_local,
+                engine=engine,
+                target=runtime_target(),
+                source_roots=[workspace],
+                documents=[],
+                document_bytes={document_name: bot_document_bytes(document), **extra_documents},
+                dependency_project=dependency_project,
             )
-            return existing is not None
+            execution = read_artifact(staged_local / "capsule.json")
+            require_same_code(capsule, execution)
+            execution_directory = local_store.publish_capsule(candidate_root, staged_local)
 
+        verify_root = scratch / "verify"
+        materialize_capsule(execution_directory, verify_root, expected_digest=execution["digest"])
+        release = verify_root / "releases" / execution["digest"]
+        frozen_data = scratch / "data"
+        prepared = subprocess.run(
+            [
+                str(release / "bin" / "ohlryn"),
+                "candidate-data",
+                "--config",
+                str(release / "payload" / document_name),
+                "--data",
+                str(resolve_ohlryn_root("local", anchor=bot.repository).data),
+                "--snapshot",
+                str(frozen_data),
+                "--no-download",
+            ],
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        inputs = json.loads(prepared.stdout)
+        verify_market_inputs(inputs)
         if server is None:
-            verify_root = scratch / "verify"
-            materialize_capsule(capsule_directory, verify_root, expected_digest=capsule["digest"])
-            release = verify_root / "releases" / capsule["digest"]
+            existing = local_store.find_candidate_for_capsule(
+                candidate_root, capsule["digest"], data_digest=inputs["data_digest"]
+            )
+            if existing is not None:
+                summary = local_store.read_run_summary(candidate_root, existing["digest"])
+                assert summary is not None
+                return BuiltCandidate(capsule["digest"], existing["digest"], summary)
+        else:
+            existing = local_store.find_local_performance_run(
+                candidate_root, execution["digest"], inputs["data_digest"]
+            )
+        if existing is None:
             run_output = scratch / "runs"
-            data_dir = resolve_ohlryn_root("local", anchor=bot.repository).data
-            frozen_data = scratch / "data"
-            prepared = subprocess.run(
+            print("candidate: running the local backtest", file=sys.stderr, flush=True)
+            subprocess.run(
                 [
+                    "env",
+                    "OHLRYN_PROGRESS=plain",
                     str(release / "bin" / "ohlryn"),
-                    "candidate-data",
+                    "backtest",
                     "--config",
                     str(release / "payload" / document_name),
                     "--data",
-                    str(data_dir),
-                    "--snapshot",
                     str(frozen_data),
-                    "--no-download",
+                    "--output",
+                    str(run_output),
+                    "--no-report",
                 ],
                 check=True,
-                stdout=subprocess.PIPE,
-                text=True,
             )
-            inputs = json.loads(prepared.stdout)
-            if reusable(inputs["data_digest"]):
-                print(
-                    "candidate: identical capsule and market data; reusing verified run",
-                    file=sys.stderr,
-                )
-                assert existing is not None  # noqa: S101 - reusable set it
-                summary = local_store.read_run_summary(bot.candidate_root, existing["digest"])
-                assert summary is not None  # noqa: S101 - reusable checked it
-                return BuiltCandidate(capsule["digest"], existing["digest"], summary)
-            try:
-                print("candidate: running the local backtest", file=sys.stderr, flush=True)
-                subprocess.run(
-                    [
-                        "env",
-                        "OHLRYN_PROGRESS=plain",
-                        str(release / "bin" / "ohlryn"),
-                        "backtest",
-                        "--config",
-                        str(release / "payload" / document_name),
-                        "--data",
-                        str(frozen_data),
-                        "--output",
-                        str(run_output),
-                        "--no-report",
-                    ],
-                    check=True,
-                )
-            except subprocess.CalledProcessError as exc:
-                raise LiveConfigError(
-                    f"bots.{bot.name}'s verification backtest failed (exit {exc.returncode})"
-                ) from exc
             run_directory = _only_run_directory(run_output)
         else:
-            verified = verify_capsule_over_ssh(
+            print("candidate: identical local capsule and data; reusing local run", file=sys.stderr)
+            run_directory = local_store.run_artifact_directory(candidate_root, existing["digest"])
+            inputs = existing["verification"]["local_inputs"]
+
+        verification = None
+        if server is not None:
+            check = verify_capsule_over_ssh(
                 server,
                 capsule_directory,
                 capsule_digest=capsule["digest"],
                 config_document=document_name,
-                local_output=scratch / "runs",
-                reusable=reusable,
             )
-            inputs = verified.inputs
-            if verified.reused:
-                assert existing is not None  # noqa: S101 - reusable set it
-                summary = local_store.read_run_summary(bot.candidate_root, existing["digest"])
-                assert summary is not None  # noqa: S101 - reusable checked it
-                return BuiltCandidate(capsule["digest"], existing["digest"], summary)
-            assert verified.run_directory is not None  # noqa: S101 - non-reused run
-            run_directory = verified.run_directory
-
-        candidate = seal_candidate(capsule, run_directory)
+            verification = {
+                "mode": "local-performance-target-smoke",
+                "execution_capsule": execution,
+                "local_inputs": inputs,
+                "target_check": check,
+            }
+        candidate = seal_candidate(capsule, run_directory, verification=verification)
         local_store.publish_candidate(bot.candidate_root, candidate)
         summary = summarize_run(run_directory)
         local_store.publish_run_summary(bot.candidate_root, candidate["digest"], summary)

@@ -9,6 +9,7 @@ locking is needed here; adding it would be weight this model does not carry.
 
 Layout under one ``root``::
 
+    engine-wheels/<wheel-sha>/<wheel>  stable source URI for editable engine builds
     capsules/<capsule-digest>/          capsule.json + payload/, as build_capsule wrote it
     candidates/<candidate-digest>.json  the sealed deployment-candidate document
     runs/<candidate-digest>/summary.json   small report projection, kept forever
@@ -27,6 +28,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .builder import EngineWheel
 from .contract import read_artifact, verify
 
 __all__ = [
@@ -36,11 +38,13 @@ __all__ = [
     "prune_unreferenced_run_artifacts",
     "publish_candidate",
     "publish_capsule",
+    "publish_engine_wheel",
     "publish_run_artifact",
     "publish_run_inputs",
     "publish_run_summary",
     "read_candidate",
     "find_candidate_for_capsule",
+    "find_local_performance_run",
     "read_capsule",
     "read_deploy_refs",
     "read_run_summary",
@@ -169,6 +173,22 @@ def publish_capsule(root: Path, built_capsule_directory: Path) -> Path:
     return _publish_directory(capsule_directory(root, capsule["digest"]), built_capsule_directory)
 
 
+def publish_engine_wheel(root: Path, engine: EngineWheel) -> Path:
+    """Give editable-build wheels a stable URI before locking candidate dependencies.
+
+    A scratch URI in pyproject.toml would change capsule identity on every
+    invocation even when the engine bytes and all market data are unchanged.
+    """
+    contents = engine.path.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != engine.sha256:
+        raise ValueError("engine wheel changed before publication")
+    destination = root.resolve() / "engine-wheels" / engine.sha256 / engine.path.name
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.is_symlink() or (destination.exists() and destination.read_bytes() != contents):
+        raise ValueError("stored engine wheel differs from its content identity")
+    return _publish_bytes(destination, contents)
+
+
 def publish_candidate(root: Path, candidate: dict[str, Any]) -> Path:
     """Publish a sealed candidate document, named by its own digest."""
 
@@ -250,6 +270,35 @@ def find_candidate_for_capsule(
                 continue
             if not isinstance(summary, dict) or not isinstance(summary.get("reports"), list):
                 continue
+        return candidate
+    return None
+
+
+def find_local_performance_run(
+    root: Path, execution_digest: str, data_digest: str
+) -> dict[str, Any] | None:
+    """Reuse performance by local code/runtime/data, independently of server evidence.
+
+    A pruned or corrupt run is a cache miss. Server checks are refreshed by the
+    builder and sealed into a new candidate, never overwritten on an old one.
+    """
+    from ohlryn.backtest import ArtifactReader
+    from ohlryn.deployment.candidate import require_local_run_binding
+
+    for path in sorted((root / "candidates").glob("*.json")):
+        try:
+            candidate = read_candidate(root, path.stem)
+            evidence = candidate.get("verification")
+            if evidence is None or (
+                evidence["execution_capsule"]["digest"] != execution_digest
+                or evidence["local_inputs"]["data_digest"] != data_digest
+            ):
+                continue
+            run = run_artifact_directory(root, candidate["digest"])
+            require_local_run_binding(candidate, (run / "manifest.json").read_bytes())
+            ArtifactReader().read(run)
+        except (OSError, UnicodeError, ValueError):
+            continue
         return candidate
     return None
 

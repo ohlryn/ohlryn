@@ -233,18 +233,35 @@ Building is explicit and never activates anything:
 ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
-Ohlryn assembles one bot document, snapshots the declared strategy source,
-builds the installed CLI's exact Git revision, fills missing public Binance or
-Bybit candles and funding on a remote target host, and runs a verification backtest
-against a frozen copy of those files. The command prints each data series and
-backtest phase as it progresses. It records the market-data digest and run
-summary beside the candidate. It reuses an earlier run only when the capsule
-**and** prepared market-data digest match and the saved run summary remains;
-changed data runs a new backtest. Data preparation writes to the target's
-`<OHLRYN_ROOT>/data` store but does not activate a bot.
-If the bot document has no data start, acquisition checks from 2017-01-01 and
-lets the exchange's published listing boundary limit each instrument.
-Local bots use their existing data without downloading from an exchange.
+Ohlryn assembles one bot document and snapshots the declared strategy source
+and installed CLI's exact engine wheel. **The full backtest always runs locally**,
+inside a local capsule, on a snapshot of the local data root resolved from
+`ohlryn.toml` (or `OHLRYN_ROOT` when set). Missing local candles or funding fail
+the build; this step does not download or copy market data from the server.
+
+For a remote bot, a separate capsule is built for the target. Both capsules
+must carry the same engine commit and wheel bytes, strategy source, bot documents
+and dependency lock. Their platform-selected dependencies and capsule digests
+remain distinct. The server prepares missing public Binance/Bybit candles and
+funding in its own `<OHLRYN_ROOT>/data`, materializes the target capsule in a
+throwaway directory and checks that the strategy imports and fingerprints
+resolve (60-second import-check timeout). It does not run a backtest or send
+market data back. Without a data start, acquisition checks from 2017-01-01,
+limited by the exchange's published listing boundary.
+
+The candidate records `local-performance-target-smoke` evidence: the actual
+local execution capsule, original run manifest, local data fingerprint, and the
+separate server data fingerprint/time plus target installation/import check.
+This proves common code and target startup checks; **it does not prove a full
+backtest under the target Linux dependency combination**, nor equal local/server
+data or performance. `deploy plan` displays those sources and limits.
+
+An intact local run is reused when its local capsule and data digest match.
+Changing only server data refreshes the server evidence and seals a new candidate
+without repeating the local backtest. Pruned or corrupt local artifacts require
+a new run. Both the CLI and the selected engine wheel must support this evidence
+contract; a target running an older engine is rejected by the import check.
+Local-only bots retain the existing same-capsule verification path.
 
 `deploy plan` reads the manifest, local candidate store and (for a remote bot)
 the target registry. It does not build a candidate, upload anything, run a
@@ -286,7 +303,11 @@ cannot name a `verified_run` itself. Instead the deploy ships the one
 `manifest.json` of the run the candidate sealed (never its datasets), checks
 its digest, places it under `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`,
 and the unit names that directory through `OHLRYN_VERIFIED_RUN` as the verified
-run of every strategy. A strategy that also names its own `verified_run` is
+run of every strategy. Local-performance candidates also ship `candidate.json`
+to that directory. The order gate verifies this evidence, the original manifest
+hash, the local execution identity and the current target capsule before checking
+strategy source and settings. Missing or mismatched evidence is rejected; legacy
+runs retain their existing exact-build check. A strategy that also names its own `verified_run` is
 refused. No manifest ships with the release, so the unit states the monitor the
 manifest declares (`monitor_port`, and `host`/`allow_origin` under `[monitor]`)
 through `live run`'s `--serve-id`, `--serve-host`, `--serve-port` and

@@ -708,3 +708,65 @@ def test_deploy_yes_stages_every_unit_on_stdin(
     assert inputs["stage the reference timer"] == plan.reference_timer_text
     staged = {"stage the unit", "stage the reference service", "stage the reference timer"}
     assert all(value is None for label, value in inputs.items() if label not in staged)
+
+
+def test_local_performance_plan_ships_candidate_evidence_before_doctor(tmp_path):
+    from copy import deepcopy
+
+    from test_local_candidate_verification import data_identity, reseal, target_check
+
+    from ohlryn.deployment import digest
+
+    store, original = _candidate(tmp_path)
+    target = original["capsule"]
+    execution = deepcopy(target)
+    graph = execution["dependencies"]
+    graph["target"]["sys_platform"] = "fixture-local"
+    graph["dependency_digest"] = digest({k: graph[k] for k in ("target", "extras", "packages")})
+    execution = reseal(execution)
+    run = tmp_path / "local-run"
+    run.mkdir()
+    manifest = {
+        "spec_fingerprint": "2" * 64,
+        "build_attestation": {
+            "capsule_digest": execution["digest"],
+            "git_ref": execution["engine"]["git_ref"],
+            "wheel_sha256": execution["engine"]["wheel"]["sha256"],
+        },
+    }
+    path = run / "manifest.json"
+    path.write_text(json.dumps(manifest))
+    attestation = attestation_fixture(
+        execution, {"manifest.json": hashlib.sha256(path.read_bytes()).hexdigest()}
+    )
+    candidate = seal(
+        {
+            "kind": "deployment-candidate",
+            "capsule": target,
+            "attestation": reseal({**attestation, "scope": "local-performance"}),
+            "verification": {
+                "mode": "local-performance-target-smoke",
+                "execution_capsule": execution,
+                "local_inputs": data_identity(),
+                "target_check": target_check(target),
+            },
+        }
+    )
+    local_store.publish_candidate(store, candidate)
+    local_store.publish_run_artifact(store, candidate["digest"], run)
+    plan = build_deploy_plan(
+        _manifest(tmp_path, store), "bot_a", candidate_digest=candidate["digest"]
+    )
+    labels = [step.label for step in plan.steps]
+    assert "copy local performance evidence" in labels
+    assert labels.index("install local performance evidence") < labels.index(
+        "assemble the new release without running it"
+    )
+    step = next(s for s in plan.steps if s.label == "copy local performance evidence")
+    assert step.argv[-1].endswith(f"/verified/{candidate['digest']}/candidate.json.incoming")
+    from ohlryn.application.live.deploy_receipt import candidate_performance_lines
+
+    text = "\n".join(candidate_performance_lines(store, candidate["digest"]))
+    assert "local-performance-target-smoke" in text
+    assert "local market data:" in text and "server market data:" in text
+    assert "target full backtest: not performed" in text

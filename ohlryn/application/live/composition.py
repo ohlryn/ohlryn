@@ -149,7 +149,7 @@ def _verified(config: LiveRunConfig) -> bool:
 
     if not config.orders_requested:
         return False
-    require_verified(config.strategies, config.workspace)
+    require_verified(config.strategies, config.workspace, workspace_layout=config.workspace_layout)
     return True
 
 

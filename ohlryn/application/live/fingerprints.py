@@ -68,12 +68,14 @@ def resolve_fingerprints(
     shared: SharedStrategyConfig,
     workspace: Path | None,
     execution_policy: LiveOrderPolicy | None = None,
+    *,
+    workspace_layout: str = "nested",
 ) -> ReleaseFingerprints:
     """Compute what this strategy config *means*, from content rather than names."""
 
     effective_execution_policy = shared.execution_policy or execution_policy
 
-    strategy_class = _strategy_class(shared, workspace)
+    strategy_class = _strategy_class(shared, workspace, workspace_layout)
     try:
         source = strategy_source_fingerprint(strategy_class)
     except ValueError as exc:
@@ -177,7 +179,9 @@ def _history_budget(requirements: StrategyDataRequirements) -> int | dict[str, i
     return budgets
 
 
-def _strategy_class(shared: SharedStrategyConfig, workspace: Path | None) -> type[IStrategy]:
+def _strategy_class(
+    shared: SharedStrategyConfig, workspace: Path | None, workspace_layout: str
+) -> type[IStrategy]:
     """The class this strategy names, found the way both modes find it.
 
     By name, in the workspace the document states. Resolving it any other way
@@ -192,7 +196,10 @@ def _strategy_class(shared: SharedStrategyConfig, workspace: Path | None) -> typ
         )
     try:
         loader = StrategyLoader(IStrategy)  # type: ignore[type-abstract]
-        catalog = loader.load(WorkspaceStrategySource(workspace), attested_sources=True)
+        catalog = loader.load(
+            WorkspaceStrategySource(workspace, direct=workspace_layout == "direct"),
+            attested_sources=True,
+        )
         return catalog.select(shared.class_name)
     except (ValueError, LookupError, TypeError, OSError) as exc:
         raise LiveConfigError(

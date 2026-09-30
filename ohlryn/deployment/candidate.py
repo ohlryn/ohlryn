@@ -1,10 +1,9 @@
-"""Seal one completed backtest run against one materialized capsule.
+"""Bind completed run bytes to their actual execution and deployment evidence.
 
-The schema and its cross-checks already live in ``contract.py``: sealing a
-``deployment-candidate`` there already verifies that the attestation's engine,
-source fingerprint and capsule digest all describe the same capsule. This
-module supplies the one thing ``contract.py`` cannot derive on its own -- the
-concrete bytes of a published run artifact directory -- and does nothing else.
+Legacy candidates bind one run to one capsule. Local-performance candidates
+retain the execution capsule's identity in the attestation and carry separate
+target checks. The contract verifies the relationship between both capsules;
+this module verifies the original run bytes and build identity.
 """
 
 from __future__ import annotations
@@ -17,7 +16,7 @@ from typing import Any
 
 from ohlryn._validation import require_utc_datetime
 
-from .contract import seal
+from .contract import seal, verify
 from .integrity import digest, relative_path
 
 
@@ -75,6 +74,7 @@ def seal_candidate(
     run_directory: Path,
     *,
     verified_at: datetime | None = None,
+    verification: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Bind one verified capsule to one completed backtest run, immutably.
 
@@ -97,12 +97,17 @@ def seal_candidate(
         else require_utc_datetime(verified_at, "seal_candidate verified_at")
     )
     run_files = _run_files(run_directory)
+    execution = capsule if verification is None else verification["execution_capsule"]
+    if verification is not None:
+        manifest = json.loads((run_directory / "manifest.json").read_bytes())
+        require_run_build(manifest, execution)
     attestation = seal(
         {
             "kind": "verified-run-attestation",
-            "capsule_digest": capsule["digest"],
-            "engine": capsule["engine"],
-            "source_fingerprint": digest(capsule["source"]),
+            **({"scope": "local-performance"} if verification is not None else {}),
+            "capsule_digest": execution["digest"],
+            "engine": execution["engine"],
+            "source_fingerprint": digest(execution["source"]),
             "resolved_spec_fingerprint": _resolved_spec_fingerprint(run_directory),
             "run_files": run_files,
             "run_digest": digest(run_files),
@@ -114,8 +119,34 @@ def seal_candidate(
             "kind": "deployment-candidate",
             "capsule": capsule,
             "attestation": attestation,
+            **({"verification": verification} if verification is not None else {}),
         }
     )
+
+
+def require_run_build(manifest: dict[str, Any], execution: dict[str, Any]) -> None:
+    if manifest.get("build_attestation") != {
+        "capsule_digest": execution["digest"],
+        "git_ref": execution["engine"]["git_ref"],
+        "wheel_sha256": execution["engine"]["wheel"]["sha256"],
+    }:
+        raise ValueError("run build attestation differs from the execution capsule")
+    if "backend" in manifest:
+        raise ValueError("external backend cannot verify a Python deployment")
+
+
+def require_local_run_binding(candidate: dict[str, Any], manifest_bytes: bytes) -> None:
+    """Validate the original manifest against the sealed local-performance evidence."""
+    verify(candidate)
+    if candidate["kind"] != "deployment-candidate" or "verification" not in candidate:
+        raise ValueError("candidate has no local performance evidence")
+    attestation = candidate["attestation"]
+    if attestation["run_files"].get("manifest.json") != _sha(manifest_bytes):
+        raise ValueError("run manifest differs from the candidate attestation")
+    manifest = json.loads(manifest_bytes)
+    require_run_build(manifest, candidate["verification"]["execution_capsule"])
+    if manifest.get("spec_fingerprint") != attestation["resolved_spec_fingerprint"]:
+        raise ValueError("run spec differs from the candidate attestation")
 
 
 __all__ = ["seal_candidate"]

@@ -1,54 +1,27 @@
-"""Ship a capsule to its target host, then materialize it there over SSH.
+"""Ship and materialize target capsules; candidate checks never run a backtest.
 
-Q1's ``materialize_capsule`` runs the standalone bootstrap as a local
-subprocess, reading a capsule directory on the same filesystem it runs on. A
-production target is a different filesystem: the capsule has to arrive over
-the network before the bootstrap can read it, and the bootstrap itself then
-has to run *there*, not here. This module is the seam between the two -- it
-ships bytes the same way ``rollout.py``'s bundle shipping already does, then
-runs the exact same bootstrap invocation over ``ssh`` instead of locally.
-
-Verifying an already-built capsule (backtesting it to produce an attestation)
-is a separate, earlier concern most of this module has nothing to do with: it
-can already be done with Q1's local ``materialize_capsule`` on any machine
-matching the capsule's target profile. Most of what lands here is later and
-narrower -- putting an already-verified capsule's exact bytes on the one host
-that will actually run it.
-
-The one exception is ``verify_capsule_over_ssh``: a capsule built for a
-remote target's profile cannot be verified with the local ``materialize_capsule``
-at all, because the standalone bootstrap refuses to materialize a capsule
-whose target differs from the machine running it -- and a remote target's
-profile essentially never matches the operator's own. Verifying it has to
-happen on the same host deploying it will, which means it needs exactly the
-shipping and materializing mechanics this module already owns; duplicating
-them in a build-candidate module elsewhere would be the same code twice.
-
-Most of the steps this module returns are meant to join a deploy plan's own
-steps (``ohlryn deploy`` builds one list, prints it, and runs it only when
-asked); nothing here executes anything on its own -- except
-``verify_capsule_over_ssh``, which is not part of any deploy plan and has no
-"plan is the product" gate: it is a throwaway rehearsal a build tool runs
-immediately, against a scratch root nothing else ever reads, not a change to
-anything the deploy plan's own printed-before-running discipline protects.
+Performance verification runs on the operator's machine. The target prepares
+its own market data and checks strategy imports in an isolated scratch release.
+Only small JSON evidence returns over SSH; market data stays on its host.
 """
 
 from __future__ import annotations
 
 import hashlib
 import json
-import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.rollout import Step
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.deployment import read_artifact, verify, verify_payload
+from ohlryn.deployment.contract import require_target_receipt, verify_market_inputs
 from ohlryn.deployment.integrity import BOOTSTRAP_GUARD, payload_files
 
 #: The step whose stdout is a JSON receipt to capture and verify, not just an
@@ -56,13 +29,6 @@ from ohlryn.deployment.integrity import BOOTSTRAP_GUARD, payload_files
 #: the same way ``rollout.py``'s own loop already distinguishes "stage the
 #: unit" to know which step reads from stdin.
 MATERIALIZE_STEP_LABEL = "materialize the capsule"
-
-
-@dataclass(frozen=True, slots=True)
-class VerificationResult:
-    run_directory: Path | None
-    inputs: dict
-    reused: bool
 
 
 def _sha256(data: bytes) -> str:
@@ -166,163 +132,104 @@ def registry_candidate_digests(entry: dict) -> frozenset[str]:
     return frozenset(digests)
 
 
+# This performs no order-gate override and opens no exchange connection. The
+# deployment's live doctor still checks credentials and the candidate-bound run.
+_STRATEGY_IMPORT_CHECK = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "from ohlryn.deployment.candidate import require_local_run_binding\n"
+    "from ohlryn.application.live.config import load_live_run_config\n"
+    "from ohlryn.application.live.fingerprints import resolve_fingerprints\n"
+    "config = load_live_run_config(Path(sys.argv[1]))\n"
+    "for shared in config.strategies:\n"
+    "    resolve_fingerprints(shared, config.workspace, config.execution_policy,\n"
+    "                         workspace_layout=config.workspace_layout)\n"
+)
+
+
 def verify_capsule_over_ssh(
     server: ServerSettings,
     capsule_directory: Path,
     *,
     capsule_digest: str,
     config_document: str,
-    local_output: Path,
-    reusable: Callable[[str], bool] | None = None,
-) -> VerificationResult:
-    """Run a capsule's verification backtest on its actual target host.
-
-    Ships the capsule (reusing ``build_shipment_steps``), materializes it
-    into a scratch root -- ``/tmp/.ohlryn-verify-<digest>``, never the bot's
-    real ``managed_root``: this is a rehearsal, not a deploy, and leaves
-    nothing for GC or the registry to ever see -- runs the backtest through
-    that release's own isolated launcher, and pulls the resulting run
-    artifact back to ``local_output`` so ``seal_candidate`` can read it
-    exactly like a local run. Executes every step immediately; there is no
-    printed plan or ``--yes`` gate here (see module docstring).
-    """
-
-    scratch_root = PurePosixPath("/tmp") / f".ohlryn-verify-{capsule_digest}"
-    remote_directory = capsule_staging_directory(capsule_digest)
+) -> dict:
+    """Prepare server data and attest installation/imports, never performance."""
+    capsule = read_artifact(capsule_directory / "capsule.json")
+    if capsule["digest"] != capsule_digest:
+        raise ValueError("capsule differs from reviewed identity")
+    # Concurrent candidate invocations must not delete one another's scratch data.
+    token = uuid4().hex
+    scratch_root = PurePosixPath("/tmp") / f".ohlryn-verify-{capsule_digest}-{token}"
+    remote_directory = PurePosixPath("/tmp") / f".ohlryn-capsule-{capsule_digest}-{token}"
     try:
-        return _verify_capsule_over_ssh(
+        print(
+            "candidate: shipping and materializing the target release", file=sys.stderr, flush=True
+        )
+        for step in build_shipment_steps(server, capsule_directory, remote_directory):
+            subprocess.run(step.argv, check=True, capture_output=True, text=True)
+        step = build_materialize_step(
             server,
             capsule_directory,
-            capsule_digest=capsule_digest,
-            config_document=config_document,
-            local_output=local_output,
-            reusable=reusable,
-            scratch_root=scratch_root,
-            remote_directory=remote_directory,
+            remote_directory,
+            expected_digest=capsule_digest,
+            managed_root=scratch_root,
         )
-    finally:
-        # Candidate verification is a rehearsal. A deploy preview may invoke
-        # it, so deterministic /tmp trees must not become durable server state.
+        result = subprocess.run(step.argv, check=True, capture_output=True, text=True)
+        receipt = parse_materialize_result(result.stdout)["receipt"]
+        require_target_receipt(capsule, receipt)
+        release = scratch_root / "releases" / capsule_digest
+        config = (release / "payload" / config_document).as_posix()
+        print("candidate: preparing server market data (no backtest)", file=sys.stderr, flush=True)
+        prepared = subprocess.run(
+            _remote(
+                server,
+                "env",
+                f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
+                (release / "bin" / "ohlryn").as_posix(),
+                "candidate-data",
+                "--config",
+                config,
+                "--data",
+                (server.root / "data").as_posix(),
+            ),
+            check=True,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        inputs = json.loads(prepared.stdout)
+        verify_market_inputs(inputs)
+        print("candidate: checking target strategy imports", file=sys.stderr, flush=True)
         subprocess.run(
             _remote(
                 server,
-                "rm",
-                "-rf",
-                "--",
-                scratch_root.as_posix(),
-                remote_directory.as_posix(),
+                "env",
+                f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
+                (release / "bin" / "python").as_posix(),
+                "-c",
+                _STRATEGY_IMPORT_CHECK,
+                config,
+            ),
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        return {
+            "check": "strategy-imports",
+            "receipt": receipt,
+            "inputs": inputs,
+            "checked_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    finally:
+        subprocess.run(
+            _remote(
+                server, "rm", "-rf", "--", scratch_root.as_posix(), remote_directory.as_posix()
             ),
             check=False,
             capture_output=True,
             text=True,
         )
-
-
-def _verify_capsule_over_ssh(
-    server: ServerSettings,
-    capsule_directory: Path,
-    *,
-    capsule_digest: str,
-    config_document: str,
-    local_output: Path,
-    scratch_root: PurePosixPath,
-    remote_directory: PurePosixPath,
-    reusable: Callable[[str], bool] | None,
-) -> VerificationResult:
-    print("candidate: shipping and materializing the target release", file=sys.stderr, flush=True)
-    for step in build_shipment_steps(server, capsule_directory, remote_directory):
-        print(f"candidate: {step.label}", file=sys.stderr, flush=True)
-        subprocess.run(step.argv, check=True, capture_output=True, text=True)
-    materialize_step = build_materialize_step(
-        server,
-        capsule_directory,
-        remote_directory,
-        expected_digest=capsule_digest,
-        managed_root=scratch_root,
-    )
-    print(f"candidate: {materialize_step.label}", file=sys.stderr, flush=True)
-    result = subprocess.run(materialize_step.argv, check=True, capture_output=True, text=True)
-    parse_materialize_result(result.stdout)
-
-    release = scratch_root / "releases" / capsule_digest
-    remote_output = scratch_root / "runs"
-    frozen_data = scratch_root / "data"
-    executable = (release / "bin" / "ohlryn").as_posix()
-    config = (release / "payload" / config_document).as_posix()
-    print("candidate: preparing server market data", file=sys.stderr, flush=True)
-    prepared = subprocess.run(
-        _remote(
-            server,
-            "env",
-            f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
-            executable,
-            "candidate-data",
-            "--config",
-            config,
-            "--data",
-            (server.root / "data").as_posix(),
-            "--snapshot",
-            frozen_data.as_posix(),
-        ),
-        check=True,
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    inputs = json.loads(prepared.stdout)
-    if (
-        not isinstance(inputs, dict)
-        or not isinstance(inputs.get("data_digest"), str)
-        or re.fullmatch(r"[0-9a-f]{64}", inputs["data_digest"]) is None
-    ):
-        raise ValueError("candidate-data returned an invalid data digest")
-    if reusable is not None and reusable(inputs["data_digest"]):
-        print("candidate: identical capsule and market data; reusing verified run", file=sys.stderr)
-        return VerificationResult(None, inputs, True)
-    # scratch_root is keyed by capsule digest, not by invocation -- verifying
-    # the same capsule twice (found rehearsing this for real) reuses it, and
-    # a stale run from a previous verification left `remote_output` holding
-    # more than one run directory, which `_only_run_directory` then refuses.
-    subprocess.run(
-        _remote(server, "rm", "-rf", remote_output.as_posix()), check=True, capture_output=True
-    )
-    # The bot's unit runs with OHLRYN_ROOT=<server root>, so verification must
-    # read candles from that same <root>/data, not the ssh user's default root.
-    backtest_argv = (
-        "env",
-        f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
-        "OHLRYN_PROGRESS=plain",
-        executable,
-        "backtest",
-        "--config",
-        config,
-        "--data",
-        frozen_data.as_posix(),
-        "--output",
-        remote_output.as_posix(),
-        "--no-report",
-    )
-    print("candidate: running the target backtest", file=sys.stderr, flush=True)
-    # Stream the remote command's own progress and error; captured stderr used
-    # to hide the reason a verification failed for minutes before returning.
-    subprocess.run(_remote(server, *backtest_argv), check=True)
-
-    local_output.mkdir(parents=True, exist_ok=True)
-    subprocess.run(
-        ("scp", "-q", "-r", f"{server.host}:{remote_output.as_posix()}/.", str(local_output)),
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    # The pulled-back tree also holds `ohlryn backtest`'s own
-    # `.ohlryn-run-artifacts.lock` (a plain file beside the run directory, not
-    # inside it) -- picking the first `iterdir()` entry is filesystem-order
-    # dependent and can return that lock file instead of the actual run.
-    directories = [entry for entry in local_output.iterdir() if entry.is_dir()]
-    if len(directories) != 1:
-        raise ValueError(
-            f"expected exactly one run directory under {local_output}, found {len(directories)}"
-        )
-    return VerificationResult(directories[0], inputs, False)
 
 
 def capsule_staging_directory(expected_digest: str) -> PurePosixPath:

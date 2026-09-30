@@ -419,7 +419,13 @@ def _build_candidate_deploy_plan(
         ),
         _prepare_server_root(server),
         *shipment_steps,
-        *_ship_verified_run(server, verified_manifest, verified_sha256, verified_run),
+        *_ship_verified_run(
+            server,
+            verified_manifest,
+            verified_sha256,
+            verified_run,
+            candidate_path=candidate_path if "verification" in candidate else None,
+        ),
         *_ship_environment(server, bot, managed_environment),
         # Check before activating, the same reason the bundle path checks before
         # restarting: `activate` flips this bot's registry pointer, a promise
@@ -1097,35 +1103,60 @@ def _verified_run_manifest(bot: BotDeployment, candidate: dict) -> tuple[Path, s
             f"bots.{bot.name}'s verification run manifest {path} is not the one its "
             "candidate sealed; rebuild the candidate"
         )
+    if "verification" in candidate:
+        from ohlryn.deployment.candidate import require_local_run_binding
+
+        try:
+            require_local_run_binding(candidate, path.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise LiveConfigError(
+                f"bots.{bot.name}'s local performance evidence is invalid: {exc}"
+            ) from exc
     return path, attested
 
 
 def _ship_verified_run(
-    server: ServerSettings, source: Path, sha256: str, directory: PurePosixPath
+    server: ServerSettings,
+    source: Path,
+    sha256: str,
+    directory: PurePosixPath,
+    *,
+    candidate_path: Path | None = None,
 ) -> Iterator[Step]:
-    """Place the sealed run manifest where the unit's verified run points."""
-
-    target = directory / "manifest.json"
-    incoming = directory / "manifest.json.incoming"
-    incoming_q = shlex.quote(incoming.as_posix())
+    """Ship the original run and, for local performance, its sealed evidence."""
     yield Step(
         "prepare the verified run directory",
         _remote(server, "mkdir", "-p", "--", directory.as_posix()),
     )
-    yield Step(
-        "copy the verified run manifest",
-        ("scp", "-q", "--", str(source), f"{server.host}:{incoming.as_posix()}"),
-    )
-    yield Step(
-        "install the verified run manifest",
-        _remote(
-            server,
-            "sh",
-            "-c",
-            f"test \"$(sha256sum {incoming_q} | cut -d ' ' -f 1)\" = {shlex.quote(sha256)} && "
-            f"mv -f -- {incoming_q} {shlex.quote(target.as_posix())}",
-        ),
-    )
+    files = [(source, sha256, "manifest.json", "the verified run manifest")]
+    if candidate_path is not None:
+        files.append(
+            (
+                candidate_path,
+                hashlib.sha256(candidate_path.read_bytes()).hexdigest(),
+                "candidate.json",
+                "local performance evidence",
+            )
+        )
+    for path, expected, name, label in files:
+        target = directory / name
+        incoming = directory / (name + ".incoming")
+        incoming_q = shlex.quote(incoming.as_posix())
+        yield Step(
+            f"copy {label}",
+            ("scp", "-q", "--", str(path), f"{server.host}:{incoming.as_posix()}"),
+        )
+        yield Step(
+            f"install {label}",
+            _remote(
+                server,
+                "sh",
+                "-c",
+                f"test \"$(sha256sum {incoming_q} | cut -d ' ' -f 1)\" "
+                f"= {shlex.quote(expected)} && "
+                f"mv -f -- {incoming_q} {shlex.quote(target.as_posix())}",
+            ),
+        )
 
 
 def _ship_environment(

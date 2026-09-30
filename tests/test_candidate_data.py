@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pandas as pd
+import pytest
 
 from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.acquisition.store import resolve_candle_destination
@@ -15,14 +16,15 @@ from ohlryn.application.live.candidate_data import prepare_candidate_data
 from ohlryn.backtest.engine.data import resolve_data_file
 
 
+@pytest.mark.parametrize("funding_config", [True, {"enabled": True}])
 def test_candidate_data_identity_changes_with_candles_or_funding(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, funding_config
 ) -> None:
     config = tmp_path / "bot.json"
     config.write_text(
         json.dumps(
             {
-                "cost_model": {"funding": {"enabled": True}},
+                "cost_model": {"funding": funding_config},
                 "strategies": [
                     {
                         "id": "one",

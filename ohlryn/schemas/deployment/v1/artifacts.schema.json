@@ -397,6 +397,9 @@
         },
         "verification_schema_version": {
           "description": "Ignored. Written by releases before the format version was dropped; still accepted so those documents verify against their own digests."
+        },
+        "scope": {
+          "const": "local-performance"
         }
       },
       "required": [
@@ -429,6 +432,9 @@
         },
         "attestation": {
           "$ref": "#/$defs/verified-run-attestation"
+        },
+        "verification": {
+          "$ref": "#/$defs/local-verification"
         }
       },
       "required": [
@@ -436,6 +442,79 @@
         "kind",
         "capsule",
         "attestation"
+      ],
+      "additionalProperties": false
+    },
+    "market-inputs": {
+      "type": "object",
+      "properties": {
+        "files": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/sha256"
+          }
+        },
+        "data_digest": {
+          "$ref": "#/$defs/sha256"
+        },
+        "as_of": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "files",
+        "data_digest",
+        "as_of"
+      ],
+      "additionalProperties": false
+    },
+    "target-check": {
+      "type": "object",
+      "properties": {
+        "check": {
+          "const": "strategy-imports"
+        },
+        "checked_at": {
+          "type": "string",
+          "minLength": 1
+        },
+        "inputs": {
+          "$ref": "#/$defs/market-inputs"
+        },
+        "receipt": {
+          "$ref": "#/$defs/materialization-receipt"
+        }
+      },
+      "required": [
+        "check",
+        "checked_at",
+        "inputs",
+        "receipt"
+      ],
+      "additionalProperties": false
+    },
+    "local-verification": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "const": "local-performance-target-smoke"
+        },
+        "execution_capsule": {
+          "$ref": "#/$defs/runtime-capsule"
+        },
+        "local_inputs": {
+          "$ref": "#/$defs/market-inputs"
+        },
+        "target_check": {
+          "$ref": "#/$defs/target-check"
+        }
+      },
+      "required": [
+        "mode",
+        "execution_capsule",
+        "local_inputs",
+        "target_check"
       ],
       "additionalProperties": false
     }

@@ -1,0 +1,110 @@
+"""Exercise real capsules, local fixture data and backtests; stub only the remote host."""
+
+import json
+import shutil
+import subprocess
+import sys
+from dataclasses import replace
+from pathlib import Path, PurePosixPath
+
+import pytest
+from test_local_candidate_verification import data_identity, target_check
+
+from ohlryn.application.live.build_candidate import build_candidate_for_bot
+from ohlryn.application.live.deploy import ServerSettings, load_deploy_manifest
+from ohlryn.application.live.remote_materialize import _STRATEGY_IMPORT_CHECK
+from ohlryn.cli import main
+from ohlryn.deployment import EngineWheel, local_store, read_artifact, runtime_target
+
+
+@pytest.fixture(scope="module")
+def current_engine(tmp_path_factory):
+    output = tmp_path_factory.mktemp("local-candidate-engine")
+    subprocess.run(
+        ["uv", "build", "--wheel", "--out-dir", str(output), str(Path(__file__).parents[1])],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return EngineWheel.from_path(next(output.glob("*.whl")), git_ref="a" * 40)
+
+
+def test_remote_candidate_backtests_local_fixture_and_reuses_run_on_server_data_change(
+    tmp_path, monkeypatch, current_engine
+):
+    import ohlryn.application.live.build_candidate as builder
+
+    project = tmp_path / "demo"
+    assert main(["init", str(project)]) == 0
+    monkeypatch.setenv("OHLRYN_ROOT", str(project))
+    bot = load_deploy_manifest(project / "deploy.toml").bot("demo")
+    bot = replace(bot, strategies=bot.strategies[:1])
+
+    def resolve_engine(output):
+        output.mkdir()
+        path = output / current_engine.path.name
+        shutil.copy2(current_engine.path, path)
+        return EngineWheel.from_path(path, git_ref=current_engine.git_ref), path.as_uri()
+
+    monkeypatch.setattr(builder, "_resolve_installed_engine", resolve_engine)
+    backtests = []
+    real_run = subprocess.run
+
+    def capture_run(argv, **kwargs):
+        if "backtest" in argv:
+            backtests.append(argv)
+        return real_run(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", capture_run)
+    target = {**runtime_target(), "sys_platform": "linux"}
+    monkeypatch.setattr(builder, "probe_target_over_ssh", lambda _: target)
+    checks = []
+
+    def remote(_server, directory, *, capsule_digest, config_document):
+        capsule = read_artifact(directory / "capsule.json")
+        assert capsule["digest"] == capsule_digest
+        assert config_document in capsule["documents"]
+        # Exercise the exact probe script against real captured strategy bytes.
+        # The host transport/profile is synthetic; this opens no SSH connection.
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                _STRATEGY_IMPORT_CHECK,
+                str(directory / "payload" / config_document),
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        result = target_check(capsule)
+        result["inputs"] = data_identity(f"server-{len(checks)}")
+        checks.append(result)
+        return result
+
+    monkeypatch.setattr(builder, "verify_capsule_over_ssh", remote)
+    server = ServerSettings(
+        name="test",
+        host="never-contact.invalid",
+        release_root=None,
+        service_user="ohlryn",
+        executable="ohlryn",
+        managed_root=PurePosixPath("/srv/ohlryn/runtime"),
+        reference_root=PurePosixPath("/srv/ohlryn/reference"),
+    )
+    first = build_candidate_for_bot(bot, server=server)
+    second = build_candidate_for_bot(bot, server=server)
+    assert first.candidate_digest != second.candidate_digest
+    a = local_store.read_candidate(bot.candidate_root, first.candidate_digest)
+    b = local_store.read_candidate(bot.candidate_root, second.candidate_digest)
+    assert a["attestation"]["run_digest"] == b["attestation"]["run_digest"]
+    assert a["verification"]["local_inputs"] == b["verification"]["local_inputs"]
+    assert (
+        a["verification"]["target_check"]["inputs"] != b["verification"]["target_check"]["inputs"]
+    )
+    run = local_store.run_artifact_directory(bot.candidate_root, first.candidate_digest)
+    manifest = json.loads((run / "manifest.json").read_text())
+    assert manifest["build_attestation"]["capsule_digest"] != first.capsule_digest
+    assert manifest["build_attestation"]["capsule_digest"] == a["attestation"]["capsule_digest"]
+    assert first.summary == second.summary
+    assert len(backtests) == 1

@@ -5,19 +5,13 @@ digest, parameters, the fixed historical instruments, timeframe and calendar.
 Nested live settings are recomputed for inspection but are not backtest
 claims, so no stored aggregate or live-only value is attested here.
 
-Engine identity is always checked by package version, as before. A run
-produced inside a Q1 materialized capsule additionally carries a build
-attestation, and is then held to the exact build that verified it as well:
-the same Git commit, the same wheel bytes and the same capsule digest, which
-also covers the dependency graph. The attestation only ever adds to the
-version check -- it never lets a different version through -- so a run tagged
-the same package version but built from a different commit or wheel is
-refused, while a run without one (today's ordinary ``ohlryn backtest``, and
-any compatibility-mode deployment that does not run through a capsule
-launcher) stops at the version check, as it always has. Two builds sharing a
-version tag are not distinguished on that path; that gap closes as deployments
-move onto capsule launchers, not by refusing every run this weaker guarantee
-would otherwise still let a person choose to trade.
+Engine version is always checked. Legacy capsule runs require an exact match
+of capsule digest, engine commit and wheel. A local-performance candidate may
+instead carry a sealed candidate.json beside the original run manifest. That
+explicit mode binds the run's actual local capsule to the current target through
+identical engine/source/documents/lock and a target installation/import receipt.
+It does not claim a full performance run on the target dependency combination.
+Strategy source and resolved settings are compared on both paths.
 
 A matching run is not an investment approval. The operator reviews research
 quality and live-only account and execution settings separately. See
@@ -57,7 +51,8 @@ PERFORMED_CHECKS = (
     "the run manifest parses and names this strategy",
     "the run engine version string matches this package version",
     "if the run also carries a build attestation, this process's exact capsule "
-    "digest, git commit and wheel additionally match it",
+    "digest, git commit and wheel additionally match it, or sealed local-performance "
+    "evidence binds the original run to this target with the same engine and strategy code",
     "the strategy source resolves to the digest that run attested",
     "resolved parameters, historical instruments, timeframe and calendar match",
     "components and aggregate are recomputed for inspection, not compared to a stored aggregate",
@@ -65,8 +60,8 @@ PERFORMED_CHECKS = (
 
 #: What it does not. Named for the same reason.
 DEFERRED_CHECKS = (
-    "no engine build receipt or verification receipt is read, so 'verified' means "
-    "an operator pointed at a run they verified",
+    "legacy runs without candidate evidence rely on the operator-selected manifest; "
+    "local-performance candidates do not attest a full backtest on target dependencies",
     "nothing binds the run to the account this process trades on; margin, capital and "
     "live-only execution settings require separate operator review",
 )
@@ -76,6 +71,8 @@ def require_verified(
     strategies: tuple[SharedStrategyConfig, ...],
     workspace: Path | None,
     execution_policy: LiveOrderPolicy | None = None,
+    *,
+    workspace_layout: str = "nested",
 ) -> None:
     """Refuse to open orders unless every strategy still matches its verified run.
 
@@ -90,7 +87,9 @@ def require_verified(
                 "nothing to hold it against; point it at the backtest that verified it, or "
                 "run with orders disabled"
             )
-        _require_match(shared, workspace, shared.execution_policy or execution_policy)
+        _require_match(
+            shared, workspace, shared.execution_policy or execution_policy, workspace_layout
+        )
 
 
 _BUILD_ATTESTATION_KEYS = frozenset({"capsule_digest", "git_ref", "wheel_sha256"})
@@ -115,6 +114,11 @@ def _require_engine_identity(manifest: dict[str, Any], shared: SharedStrategyCon
             f"strategy {shared.strategy_id!r} was verified by Ohlryn {ran_on} and this is "
             f"Ohlryn {__version__}; a run verified by one engine is not verified for another"
         )
+    assert shared.verified_run is not None
+    evidence = shared.verified_run / "candidate.json"
+    if evidence.exists() or evidence.is_symlink():
+        _require_local_candidate(evidence, manifest)
+        return
     if "build_attestation" not in manifest:
         return
     attested = manifest["build_attestation"]
@@ -157,10 +161,33 @@ def _require_engine_identity(manifest: dict[str, Any], shared: SharedStrategyCon
         )
 
 
+def _require_local_candidate(evidence: Path, manifest: dict[str, Any]) -> None:
+    from ohlryn.deployment import read_artifact
+    from ohlryn.deployment.candidate import require_local_run_binding
+
+    try:
+        candidate = read_artifact(evidence)
+        raw = (evidence.parent / "manifest.json").read_bytes()
+        if json.loads(raw) != manifest:
+            raise ValueError("run manifest changed during verification")
+        require_local_run_binding(candidate, raw)
+        current = current_build_attestation()
+        target = candidate["capsule"]
+        if current is None or (
+            current.capsule_digest != target["digest"]
+            or current.git_ref != target["engine"]["git_ref"]
+            or current.wheel_sha256 != target["engine"]["wheel"]["sha256"]
+        ):
+            raise ValueError("current process differs from the candidate target capsule")
+    except (OSError, UnicodeError, ValueError) as exc:
+        raise LiveVerificationError(f"invalid local performance candidate evidence: {exc}") from exc
+
+
 def _require_match(
     shared: SharedStrategyConfig,
     workspace: Path | None,
     execution_policy: LiveOrderPolicy | None,
+    workspace_layout: str,
 ) -> None:
     assert shared.verified_run is not None  # noqa: S101 - narrowed by the caller
     manifest = _manifest(shared.verified_run)
@@ -183,7 +210,9 @@ def _require_match(
             f"the run named by strategy {shared.strategy_id!r} attested {sorted(attested)}; "
             "a strategy cannot be verified by a run that did not run it"
         )
-    fingerprints = resolve_fingerprints(shared, workspace, execution_policy)
+    fingerprints = resolve_fingerprints(
+        shared, workspace, execution_policy, workspace_layout=workspace_layout
+    )
     if ran != fingerprints.source_only:
         raise LiveVerificationError(
             f"strategy {shared.strategy_id!r} was verified as {ran} and now resolves to "

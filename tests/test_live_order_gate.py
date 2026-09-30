@@ -350,6 +350,7 @@ def _authorized_composition(
     *,
     strategy_execution_policy: dict | None = None,
     build_attestation: dict | None = None,
+    workspace_layout: str = "nested",
 ):
     """One composition whose order path is open, from one document.
 
@@ -363,8 +364,9 @@ def _authorized_composition(
     from ohlryn.application.live.fingerprints import resolve_fingerprints
 
     workspace = tmp_path / "workspace"
-    (workspace / "strategies").mkdir(parents=True, exist_ok=True)
-    (workspace / "strategies" / "probe.py").write_text(
+    strategies_dir = workspace if workspace_layout == "direct" else workspace / "strategies"
+    strategies_dir.mkdir(parents=True, exist_ok=True)
+    (strategies_dir / "probe.py").write_text(
         "from ohlryn.strategy import IStrategy\n\n\n"
         "class Probe(IStrategy):\n"
         "    can_short = False\n\n"
@@ -382,7 +384,11 @@ def _authorized_composition(
 
     run = tmp_path / "runs" / "verified"
     document = with_strategy(id="probe", class_name="Probe", strategy_params={})
-    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["workspace"] = {
+        "source": "external",
+        "path": str(workspace),
+        "layout": workspace_layout,
+    }
     document["venue"] = {**document["venue"], "connector": "probe_venue:make_connector"}
     document["runtime"] = {**document["runtime"], "orders": "enabled"}
     document["strategies"][0]["live"]["verified_run"] = str(run)
@@ -394,7 +400,9 @@ def _authorized_composition(
     # resolved backtest spec records ``instrument_ids``, not the raw document's
     # own ``instruments`` -- the same substitution ``ohlryn.config`` makes.
     resolved = load_live_run_config(config)
-    attested = resolve_fingerprints(resolved.strategies[0], resolved.workspace)
+    attested = resolve_fingerprints(
+        resolved.strategies[0], resolved.workspace, workspace_layout=workspace_layout
+    )
     attested_strategy = dict(document["strategies"][0])
     attested_strategy.pop("live", None)
     attested_strategy["instrument_ids"] = attested_strategy.pop("instruments")
@@ -413,6 +421,10 @@ def _authorized_composition(
         encoding="utf-8",
     )
     return compose_live_run(load_live_run_config(config))
+
+
+def test_direct_workspace_uses_the_same_source_for_live_and_verification(tmp_path):
+    assert _authorized_composition(tmp_path, workspace_layout="direct").gate.orders_enabled
 
 
 def test_verified_identity_includes_resolved_strategy_and_pair_parameters(tmp_path: Path) -> None:

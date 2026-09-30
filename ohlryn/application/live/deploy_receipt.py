@@ -305,11 +305,38 @@ def candidate_performance_lines(root: Path, digest: str, *, label: str = "new") 
 
     lines = [f"{label} candidate {digest[:12]} performance:"]
     try:
+        candidate = local_store.read_candidate(root, digest)
+    except (OSError, UnicodeError, ValueError):
+        candidate = {}
+    evidence = candidate.get("verification")
+    if evidence is not None:
+        execution = evidence["execution_capsule"]
+        target = candidate["capsule"]
+        check = evidence["target_check"]
+        lines.extend(
+            [
+                f"  verification: {evidence['mode']}",
+                "  performance execution: local "
+                f"{execution['dependencies']['target']['sys_platform']} "
+                f"capsule {execution['digest'][:12]}",
+                f"  target capsule: {target['digest'][:12]}; "
+                f"{check['check']} checked {check['checked_at']}",
+                f"  common engine wheel: {target['engine']['wheel']['sha256'][:12]}; "
+                f"strategy source: {candidate['attestation']['source_fingerprint'][:12]}",
+                "  target full backtest: not performed; local/server data and results may differ",
+            ]
+        )
+        for place, prepared in (("local", evidence["local_inputs"]), ("server", check["inputs"])):
+            lines.append(
+                f"  {place} market data: {prepared['data_digest'][:12]} "
+                f"(prepared {prepared['as_of']})"
+            )
+    try:
         summary = local_store.read_run_summary(root, digest)
     except (OSError, UnicodeError, ValueError, TypeError):
         summary = None
     inputs = local_store.read_run_inputs(root, digest)
-    if inputs is not None and isinstance(inputs.get("data_digest"), str):
+    if evidence is None and inputs is not None and isinstance(inputs.get("data_digest"), str):
         lines.append(
             f"  market data: {inputs['data_digest'][:12]} (run prepared {inputs.get('as_of', '?')})"
         )

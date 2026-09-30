@@ -218,16 +218,29 @@ ohlryn live run --deploy deploy.toml --bot paper
 ohlryn build-candidate --deploy deploy.toml --bot bot_a
 ```
 
-Ohlryn은 bot 문서 하나를 조립하고, 선언한 전략 source를 snapshot하고, 프로젝트가
-설치된 CLI의 정확한 Ohlryn revision을 빌드한다. 원격 대상 서버에서 Binance·Bybit의
-부족한 봉·펀딩 데이터를 채운 뒤 해당 파일의 고정 사본으로 검증 백테스트를 실행하고
-결과를 봉인한다. 데이터별 준비 상태와 백테스트 진행 단계를 터미널에 출력한다.
-시장 데이터 지문과 실행 요약을 candidate 옆에 기록하며, capsule과 데이터 지문이
-모두 같고 실행 요약이 남아 있을 때만 기존 결과를 재사용한다. 데이터가 바뀌면
-다시 백테스트한다. 데이터 준비는 서버의 `<OHLRYN_ROOT>/data`에 기록하지만 봇을
-활성화하지 않는다. 로컬 봇은 기존 데이터만 사용하고 거래소에서 받지 않는다.
-데이터 시작일이 없는 원격 후보는 2017-01-01부터 가용성을 확인하고, 실제 상장
-시점은 거래소가 공개한 경계로 제한한다.
+Ohlryn은 bot 문서, 전략 source와 설치된 CLI의 정확한 엔진 wheel을 고정한다.
+**전체 백테스트는 항상 로컬에서 실행한다.** 로컬용 capsule 안에서 `ohlryn.toml`의
+로컬 데이터 root(설정된 경우 `OHLRYN_ROOT` 우선)를 snapshot해 사용한다.
+필요한 로컬 봉·펀딩 파일이 없으면 실패하며, 서버 데이터를 복사하거나 자동 다운로드하지 않는다.
+
+원격 봇은 대상용 capsule도 별도로 만든다. 두 capsule의 엔진 commit·wheel bytes,
+전략 source, bot 문서와 dependency lock은 같아야 한다. 플랫폼에 따라 선택된 의존성과
+capsule digest는 구분해서 보존한다. 서버는 자신의 `<OHLRYN_ROOT>/data`에 부족한
+Binance·Bybit 봉·펀딩을 준비하고, 임시 경로에서 대상 capsule 설치와 전략 import·지문
+계산만 점검한다(import 점검 제한 60초). 서버에서 전체 백테스트를 실행하거나 시장
+데이터를 로컬로 보내지 않는다. 데이터 시작일이 없으면 2017-01-01부터 확인하되 거래소가
+공개한 상장 경계를 따른다.
+
+후보에는 `local-performance-target-smoke` 증거로 실제 로컬 실행 capsule, 원본 run
+manifest, 로컬 데이터 지문, 별도의 서버 데이터 지문·시점과 설치/import 점검을 기록한다.
+**대상 Linux 의존성 조합에서 전체 백테스트를 통과했다는 보장이나 로컬·서버 데이터 및
+성과의 동일성은 제공하지 않는다.** `deploy plan`에 각 출처와 이 한계를 표시한다.
+
+로컬 capsule과 데이터 지문이 같고 원본 run이 온전하면 성과 run을 재사용한다.
+서버 데이터만 바뀌면 서버 증거를 갱신해 새 후보를 만들며 로컬 백테스트는 반복하지 않는다.
+run이 정리되거나 손상됐으면 다시 실행한다. CLI와 선택한 엔진 wheel 모두 이 검증 계약을
+지원해야 하며, 구형 대상 엔진은 import 점검에서 거부된다.
+로컬 전용 봇은 기존 동일 capsule 검증 경로를 유지한다.
 
 `deploy plan`은 manifest, 로컬 candidate 저장소와 원격 봇의 대상 registry를
 조회한다. Candidate 빌드, 업로드, 백테스트, unit·registry 변경, receipt 작성은
@@ -265,6 +278,9 @@ needrestart 제외를 검증한 뒤에만 봇을 재시작한다. 봇 문서는 
 문서에 `verified_run`을 적을 수 없다. 대신 candidate가 봉인한 검증 run의 `manifest.json`
 하나(데이터셋은 보내지 않는다)를 해시 대조 후 `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`에
 두고, unit이 `OHLRYN_VERIFIED_RUN`으로 그 디렉터리를 모든 전략의 verified run으로 넘긴다.
+로컬 성과 후보는 같은 경로에 `candidate.json` 증거도 전송한다. 주문 검증은 이 증거와
+원본 manifest 해시, 로컬 실행 identity, 현재 대상 capsule을 대조한 뒤 전략 source·설정을
+검사한다. 증거 누락·불일치는 거부하며 기존 run의 동일 빌드 검사는 유지한다.
 문서에 자체 `verified_run`이 있는 전략과 함께 쓰면 거부한다. Release에는 manifest가 함께 가지
 않으므로 unit은 manifest의 monitor 설정(`monitor_port`, `[monitor]`의 host·allow_origin)을
 `live run`의 `--serve-id`·`--serve-host`·`--serve-port`·`--allow-origin`으로 넘긴다.
