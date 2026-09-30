@@ -18,6 +18,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import os
 import signal
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
@@ -124,6 +125,10 @@ from ohlryn.live._order_identity import is_compact_grid_order_id
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger("ohlryn.live")
+
+#: Set by the deployment launcher (``ohlryn.deployment._host``) when it started
+#: a release whose layers no longer match their record.
+_INTEGRITY_WARNING_ENV = "OHLRYN_RUNTIME_INTEGRITY_WARNING"
 
 #: How long the account observation stands down after the venue refuses it for
 #: asking too often. A venue counts request weight in one-minute windows and
@@ -590,6 +595,15 @@ class LiveApplication:
                 if isinstance(notifier, EventNotifier):
                     stack.push_async_callback(notifier.close)
                 await notifier.start()
+                if drift := os.environ.get(_INTEGRITY_WARNING_ENV):
+                    # The launcher let a release that no longer matches its record
+                    # start rather than leave the bot down; a person has to know.
+                    logger.error("release integrity check failed: %s", drift)
+                    await announce(
+                        notifier,
+                        "error",
+                        f"started despite a failed release integrity check: {drift}",
+                    )
                 try:
                     summary = await self._opened(
                         stack,

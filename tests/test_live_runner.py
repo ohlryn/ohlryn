@@ -3688,6 +3688,32 @@ def test_a_run_that_starts_says_so_where_a_person_is_looking(
     assert recorded["drained"] is True
 
 
+def test_a_run_started_despite_a_failed_integrity_check_says_so(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # 재시작은 계층이 기록과 달라도 뜬다. 그 사실이 로그 한 줄로 묻히면 안 된다.
+    workspace = tmp_path / "workspace"
+    workspace.mkdir(exist_ok=True)
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    (workspace / "recording_notifier.py").write_text(_RECORDING_NOTIFIER, encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_NOTIFIER", str(tmp_path / "notifier.json"))
+    monkeypatch.setenv(
+        "OHLRYN_RUNTIME_INTEGRITY_WARNING", "immutable runtime layer differs: /x (changed a.py)"
+    )
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["runtime"] = {
+        **document["runtime"],
+        "plugins": {"notifier": "recording_notifier:make_notifier"},
+    }
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    (warning,) = [e for e in _notified(tmp_path)["sent"] if e["level"] == "error"]
+    assert "integrity" in warning["message"] and "changed a.py" in warning["message"]
+    assert warning["after_start"] is True
+
+
 def test_the_account_is_told_both_the_margin_and_the_leverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

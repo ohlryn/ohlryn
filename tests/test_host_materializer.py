@@ -83,7 +83,11 @@ def test_a_root_and_release_written_with_old_format_versions_keep_working(tmp_pa
     root = tmp_path / "runtime"
     before = materialize_capsule(source, root, expected_digest=first["digest"])
     assert "schema_version" not in before["receipt"]
-    # Put the root and the release back the way an earlier release left them.
+    # Put the root and the release back the way an earlier release left them:
+    # unsealed, with the old version field.
+    from ohlryn.deployment._host import _unseal
+
+    _unseal(Path(before["release"]))
     old_marker = canonical_bytes({"kind": "ohlryn-runtime-root", "schema_version": 1})
     (root / ".owner.json").unlink()
     (root / ".owner.json").write_bytes(old_marker)
@@ -160,6 +164,9 @@ def test_unowned_and_referenced_incomplete_environments_are_never_deleted(tmp_pa
     root = tmp_path / "runtime"
     result = materialize_capsule(source, root, expected_digest=manifest["digest"])
     venv = Path(result["dependency_environment"])
+    from ohlryn.deployment._host import _unseal
+
+    _unseal(venv)  # An environment interrupted before it was published was never sealed.
     completion = (venv / ".complete.json").read_bytes()
     (venv / ".complete.json").unlink()
     sentinel = venv / "keep"
@@ -208,9 +215,11 @@ def test_reuse_refuses_mutated_wheel_without_repair(tmp_path):
         with pytest.raises(subprocess.CalledProcessError):
             operation()
     assert changed.read_text() == "raise AssertionError('tampered')"
-    failed = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
-    assert failed.returncode != 0 and "immutable runtime layer differs" in failed.stderr
-    assert "AssertionError" not in failed.stderr
+    # A restart is not a new deployment: it reports the difference and runs.
+    restarted = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
+    assert "release integrity check failed" in restarted.stderr
+    assert "changed site/ohlryn/cli.py" in restarted.stderr
+    assert "AssertionError('tampered')" in restarted.stderr
     assert Path(result["release"]).exists()
 
 
@@ -246,15 +255,18 @@ def test_strategy_wheel_is_on_launcher_path_and_is_verified(tmp_path):
         / manifest["source"]["wheel"]["sha256"]
         / "site/sample_strategy/__init__.py"
     )
-    installed.write_text("raise AssertionError('changed strategy')")
-    failed = subprocess.run(
-        [result["python"], "-c", "import sample_strategy"], capture_output=True, text=True
+    installed.chmod(0o644)
+    installed.write_text("LABEL = 'changed strategy'")
+    restarted = subprocess.run(
+        [result["python"], "-c", "import sample_strategy;print(sample_strategy.LABEL)"],
+        capture_output=True,
+        text=True,
     )
-    assert failed.returncode != 0 and "immutable runtime layer differs" in failed.stderr
-    assert "AssertionError" not in failed.stderr
+    assert restarted.stdout.strip() == "changed strategy"
+    assert "immutable runtime layer differs" in restarted.stderr
 
 
-def test_launch_rejects_changed_source_dependencies_and_bootstrap(tmp_path):
+def test_launch_warns_on_changed_layers_but_rejects_changed_bootstrap(tmp_path):
     from pathlib import Path
 
     from ohlryn.deployment import materialize_capsule
@@ -267,20 +279,30 @@ def test_launch_rejects_changed_source_dependencies_and_bootstrap(tmp_path):
             "lib/python*/site-packages/packaging/__init__.py"
         )
     )
+    probe = "import os;print(os.environ.get('OHLRYN_RUNTIME_INTEGRITY_WARNING', ''))"
     for path in [
         release / "payload/workspace/strategies/sample.py",
         dependency,
         release / "receipt.json",
-        release / "payload/bootstrap/host.pyz",
     ]:
         original = path.read_bytes()
         path.write_bytes(original + b"\n# changed\n")
-        failed = subprocess.run(
-            [result["python"], "-c", "print('executed')"], capture_output=True, text=True
-        )
-        assert failed.returncode != 0 and "executed" not in failed.stdout
+        restarted = subprocess.run([result["python"], "-c", probe], capture_output=True, text=True)
+        assert restarted.returncode == 0
+        assert "release integrity check failed" in restarted.stderr
+        assert restarted.stdout.strip(), "the running process was not told"
         path.write_bytes(original)
-    assert subprocess.check_output([result["ohlryn"]], text=True).strip() == "first"
+    # The bootstrap is the code doing the checking; it stays strict.
+    bootstrap = release / "payload/bootstrap/host.pyz"
+    original = bootstrap.read_bytes()
+    bootstrap.write_bytes(original + b"\n# changed\n")
+    failed = subprocess.run(
+        [result["python"], "-c", "print('executed')"], capture_output=True, text=True
+    )
+    assert failed.returncode != 0 and "executed" not in failed.stdout
+    bootstrap.write_bytes(original)
+    clean = subprocess.run([result["python"], "-c", probe], capture_output=True, text=True)
+    assert clean.stdout.strip() == "" and clean.stderr == ""
 
 
 def test_target_drift_and_wheel_tampering_fail_before_runtime_root_is_created(tmp_path):
@@ -354,11 +376,12 @@ def test_dependency_startup_hooks_never_execute_before_verification(tmp_path):
     site = next(Path(result["dependency_environment"]).glob("lib/python*/site-packages"))
     marker = tmp_path / "executed"
     hook = f"import pathlib; pathlib.Path({str(marker)!r}).touch()\n"
+    site.chmod(0o755)
     (site / "sitecustomize.py").write_text(hook)
     (site / "injected.pth").write_text(hook)
-    failed = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
-    assert failed.returncode != 0
-    assert not marker.exists(), "Python startup hooks ran before layer verification"
+    restarted = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
+    assert "added" in restarted.stderr and "injected.pth" in restarted.stderr
+    assert not marker.exists(), "Python startup hooks ran in the runtime interpreter"
 
 
 def test_incompatible_strategy_python_requirement_prevents_publication(tmp_path):
@@ -384,3 +407,90 @@ def test_incompatible_strategy_python_requirement_prevents_publication(tmp_path)
         materialize_capsule(directory, root, expected_digest=manifest["digest"])
     assert not list((root / "releases").glob("*/bin/python"))
     assert not list((root / "dependencies").glob("*/.complete.json"))
+
+
+def test_published_layers_are_sealed_against_new_files(tmp_path):
+    import os
+    import stat
+    from pathlib import Path
+
+    from ohlryn.deployment import inspect_materialization, materialize_capsule
+
+    source, manifest = capsule(tmp_path)
+    root = tmp_path / "runtime"
+    result = materialize_capsule(source, root, expected_digest=manifest["digest"])
+    layers = [
+        Path(result["release"]),
+        Path(result["dependency_environment"]),
+        root / "wheels" / manifest["engine"]["wheel"]["sha256"],
+    ]
+    for layer in layers:
+        for directory, _, _ in os.walk(layer):
+            if not Path(directory).is_symlink():
+                assert not stat.S_IMODE(Path(directory).stat().st_mode) & 0o222, directory
+    # Directory modes are not part of the record, so sealing never trips the check.
+    assert inspect_materialization(result["release"])["receipt"] == result["receipt"]
+    # And a second deployment of the same capsule still reuses everything.
+    assert materialize_capsule(source, root, expected_digest=manifest["digest"])[
+        "dependency_cache_hit"
+    ]
+
+
+def test_a_bytecode_cache_left_in_a_layer_is_not_a_difference(tmp_path):
+    from pathlib import Path
+
+    from ohlryn.deployment import inspect_materialization, materialize_capsule
+
+    source, manifest = capsule(tmp_path)
+    result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
+    site = next(Path(result["dependency_environment"]).glob("lib/python*/site-packages/packaging"))
+    site.chmod(0o755)
+    cache = site / "__pycache__"
+    cache.mkdir()
+    (cache / "version.cpython-312.pyc").write_bytes(b"stale")
+    site.chmod(0o555)
+    assert inspect_materialization(result["release"])["receipt"] == result["receipt"]
+    assert not cache.exists()
+    clean = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
+    assert clean.stdout.strip() == "first" and clean.stderr == ""
+    # Anything that is not a bytecode cache is still a difference.
+    site.chmod(0o755)
+    (site / "stray.py").write_text("")
+    import pytest
+
+    with pytest.raises(subprocess.CalledProcessError):
+        inspect_materialization(result["release"])
+
+
+def test_launched_children_inherit_no_bytecode_writes(tmp_path):
+    from ohlryn.deployment import materialize_capsule
+
+    source, manifest = capsule(tmp_path)
+    result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
+    output = subprocess.check_output(
+        [result["python"], "-c", "import os;print(os.environ['PYTHONDONTWRITEBYTECODE'])"],
+        text=True,
+    )
+    assert output.strip() == "1"
+
+
+def test_launch_still_refuses_a_release_outside_its_managed_root(tmp_path):
+    from pathlib import Path
+
+    from ohlryn.deployment import materialize_capsule
+
+    source, manifest = capsule(tmp_path)
+    root = tmp_path / "runtime"
+    result = materialize_capsule(source, root, expected_digest=manifest["digest"])
+    owner = root / ".owner.json"
+    original = owner.read_bytes()
+    owner.unlink()
+    owner.write_text('{"kind": "someone-else"}')
+    failed = subprocess.run(
+        [result["python"], "-c", "print('executed')"], capture_output=True, text=True
+    )
+    assert failed.returncode != 0 and "executed" not in failed.stdout
+    assert "unmanaged runtime root" in failed.stderr
+    owner.unlink()
+    owner.write_bytes(original)
+    assert Path(result["release"]).exists()

@@ -493,3 +493,27 @@ def test_read_remote_registry_events_reads_json_lines_and_rejects_wrong_bot(
     history.write_text(json.dumps({**event, "bot": "bot-b"}) + "\n", encoding="utf-8")
     with pytest.raises(ValueError, match="not recognized"):
         read_remote_registry_events(_SERVER, root, "bot-a")
+
+
+def test_cleanup_removes_a_sealed_verification_root(tmp_path):
+    import os
+    import shlex
+    import subprocess
+
+    from ohlryn.application.live.remote_materialize import _removal
+    from ohlryn.deployment._host import _seal
+
+    scratch = tmp_path / "scratch"
+    layer = scratch / "releases" / "digest" / "payload"
+    layer.mkdir(parents=True)
+    (layer / "file.py").write_text("")
+    _seal(scratch / "releases" / "digest")
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    missing = tmp_path / "never-created"
+
+    subprocess.run(
+        shlex.join(_removal(str(scratch), str(staging), str(missing))), shell=True, check=True
+    )
+    assert not scratch.exists() and not staging.exists()
+    assert os.listdir(tmp_path) == []

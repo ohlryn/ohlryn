@@ -63,7 +63,7 @@ import uuid
 from pathlib import Path
 from typing import Any
 
-from ._host import _dependency_key, _root_lock
+from ._host import _dependency_key, _root_lock, _unseal
 from .integrity import read_json
 from .registry import protected_capsule_digests
 
@@ -202,6 +202,7 @@ def _remove(path: Path) -> None:
 
     trash = path.with_name(f".trash-{uuid.uuid4().hex}")
     path.rename(trash)
+    _unseal(trash)  # Published layers are read-only directories.
     shutil.rmtree(trash)
 
 
@@ -210,6 +211,7 @@ def _clear_orphaned_trash(directory: Path) -> None:
         return
     for path in directory.glob(".trash-*"):
         if not path.is_symlink():
+            _unseal(path)
             shutil.rmtree(path)
 
 

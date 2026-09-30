@@ -40,6 +40,22 @@ def _remote(server: ServerSettings, *argv: str) -> tuple[str, ...]:
     return ("ssh", server.host, shlex.join(argv))
 
 
+def _removal(*paths: str) -> tuple[str, ...]:
+    """Delete trees that may hold materialized layers.
+
+    A materialized layer's directories are read-only (``_seal`` in the host
+    bootstrap), and ``rm -rf`` alone cannot empty them; owner write goes back
+    first.
+    """
+    return (
+        "sh",
+        "-c",
+        'chmod -R u+w -- "$@" 2>/dev/null; rm -rf -- "$@"',
+        "sh",
+        *paths,
+    )
+
+
 def probe_target_over_ssh(
     host: str, *, progress: CandidateProgress | None = None
 ) -> dict[str, str]:
@@ -263,9 +279,7 @@ def verify_capsule_over_ssh(
         }
     finally:
         subprocess.run(
-            _remote(
-                server, "rm", "-rf", "--", scratch_root.as_posix(), remote_directory.as_posix()
-            ),
+            _remote(server, *_removal(scratch_root.as_posix(), remote_directory.as_posix())),
             check=False,
             capture_output=True,
             text=True,

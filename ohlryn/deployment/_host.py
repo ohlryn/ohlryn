@@ -48,6 +48,9 @@ _LEGACY_VERSION_FIELD = "schema_version"
 #: in the file shipped to hosts, so the host check and the builder's default
 #: cannot name two releases.
 UV_VERSION = "0.12.18"
+#: Set by the launcher when the release it started no longer matches its
+#: record, so the running process can tell a person.
+INTEGRITY_WARNING_ENV = "OHLRYN_RUNTIME_INTEGRITY_WARNING"
 
 
 def _sha(data: bytes) -> str:
@@ -101,7 +104,7 @@ def _publish(path: Path, contents: bytes, *, mode: int = 0o644) -> None:
         temporary.unlink()
 
 
-def _load_capsule(directory: Path, expected_digest: str) -> dict:
+def _load_capsule(directory: Path, expected_digest: str, *, verify_payload: bool = True) -> dict:
     _canonical(directory)
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise ValueError("expected capsule digest is required")
@@ -124,7 +127,8 @@ def _load_capsule(directory: Path, expected_digest: str) -> dict:
         raise ValueError("unsupported uv toolchain")
     if any(p["source"] != "https://pypi.org/simple" for p in dependencies["packages"]):
         raise ValueError("Q1 requires index binary dependencies")
-    verify_file_map(payload_files(capsule), directory / "payload")
+    if verify_payload:
+        verify_file_map(payload_files(capsule), directory / "payload")
     return capsule
 
 
@@ -197,13 +201,100 @@ def _finish(path: Path, identity: dict, *, venv: bool = False) -> None:
     )
 
 
+@contextmanager
+def _writable(directory: Path):
+    """Owner write on one sealed directory, for exactly as long as it is needed."""
+    mode = stat.S_IMODE(directory.stat().st_mode)
+    if mode & stat.S_IWUSR:
+        yield
+        return
+    directory.chmod(mode | stat.S_IWUSR)
+    try:
+        yield
+    finally:
+        directory.chmod(mode)
+
+
+def _seal(path: Path) -> None:
+    """Make a published layer's directories read-only.
+
+    Only directories: file modes are part of the recorded inventory, and a
+    read-only directory is already enough to stop an interpreter (or anything
+    else) from adding a bytecode cache beside the recorded files.
+    """
+    for directory, _, _ in os.walk(path):
+        current = Path(directory)
+        if current.is_symlink():
+            continue
+        mode = stat.S_IMODE(current.stat().st_mode)
+        if mode & 0o222:
+            current.chmod(mode & ~0o222)
+
+
+def _unseal(path: Path) -> None:
+    """Give a sealed layer back owner write so it can be deleted."""
+    for directory, _, _ in os.walk(path):
+        current = Path(directory)
+        if not current.is_symlink():
+            current.chmod(stat.S_IMODE(current.stat().st_mode) | stat.S_IWUSR)
+
+
+def _drop_bytecode(path: Path, recorded: object) -> None:
+    """Remove bytecode caches an interpreter left in a layer after it was recorded.
+
+    A ``__pycache__/*.pyc`` the layer did not publish is not a code change: the
+    interpreter rebuilds it from the recorded source. Left in place it would
+    still make every later check of the layer fail.
+    """
+    files = recorded.get("files") if isinstance(recorded, dict) else None
+    known = files if isinstance(files, dict) else {}
+    for cached in path.rglob("__pycache__/*.pyc"):
+        if cached.relative_to(path).as_posix() in known or cached.is_symlink():
+            continue
+        cache = cached.parent
+        if cache.is_symlink() or not cached.is_file():
+            continue
+        try:
+            with _writable(cache):
+                cached.unlink(missing_ok=True)
+            if not any(cache.iterdir()):
+                with _writable(cache.parent):
+                    cache.rmdir()
+        except OSError:
+            continue  # Not ours to remove; the inventory comparison reports it.
+
+
+def _differences(recorded: object, actual: dict) -> str:
+    if not isinstance(recorded, dict) or recorded.get("identity") != actual["identity"]:
+        return "identity"
+    files = recorded.get("files")
+    before: dict = files if isinstance(files, dict) else {}
+    after = actual["files"]
+    parts = []
+    for label, names in (
+        ("changed", [name for name in after if name in before and before[name] != after[name]]),
+        ("added", [name for name in after if name not in before]),
+        ("removed", [name for name in before if name not in after]),
+    ):
+        if names:
+            shown = ", ".join(sorted(names)[:5])
+            more = f" (+{len(names) - 5})" if len(names) > 5 else ""
+            parts.append(f"{label} {shown}{more}")
+    return "; ".join(parts)
+
+
 def _check_layer(path: Path, identity: dict, *, venv: bool = False) -> None:
     _canonical(path)
     marker = path / ".complete.json"
     if marker.is_symlink() or not marker.is_file():
         raise ValueError(f"incomplete runtime layer: {path}")
-    if read_json(marker) != {"identity": identity, "files": _inventory(path, venv=venv)}:
-        raise ValueError(f"immutable runtime layer differs: {path}")
+    recorded = read_json(marker)
+    _drop_bytecode(path, recorded)
+    actual = {"identity": identity, "files": _inventory(path, venv=venv)}
+    if recorded != actual:
+        raise ValueError(
+            f"immutable runtime layer differs: {path} ({_differences(recorded, actual)})"
+        )
 
 
 def _wheel_files(data: bytes) -> tuple[str, dict[str, bytes]]:
@@ -255,6 +346,7 @@ def _wheel_layer(root: Path, data: bytes, expected_name: str | None = None) -> t
                 _publish(staged / "site" / filename, contents_bytes)
             _finish(staged, identity)
             staged.rename(path)
+    _seal(path)
     # Compare extracted bytes to the independently pinned wheel, not just local metadata.
     verify_file_map({key: _sha(value) for key, value in contents.items()}, path / "site")
     if (path / "wheel.whl").read_bytes() != data:
@@ -283,6 +375,7 @@ def _recover_dependency(root: Path, venv: Path, identity: dict) -> None:
             raise ValueError("unresolved release; defer incomplete environment recovery")
         if _dependency_key(read_json(manifest)) == identity["dependency_key"]:
             raise ValueError("incomplete dependency environment is referenced by a release")
+    _unseal(venv)
     shutil.rmtree(venv)
 
 
@@ -419,8 +512,11 @@ def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -
         installed = _inspect_graph(venv, wheel, capsule, strategy, strategy_name)
         if not cache_hit:
             _finish(venv, identity, venv=True)
+        _seal(venv)
         if release.exists():
-            return inspect_release(release, expected_digest=expected_digest)
+            result = inspect_release(release, expected_digest=expected_digest)
+            _seal(release)
+            return result
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=root / "releases") as temporary:
             staged = Path(temporary) / "release"
             shutil.copytree(payload, staged / "payload")
@@ -430,19 +526,28 @@ def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -
             receipt = _receipt(release, venv, capsule, installed)
             _publish(staged / "receipt.json", canonical_bytes(receipt))
             _finish(staged, {"capsule_digest": capsule["digest"]})
+            # Sealed only once published: moving a directory to a new parent
+            # needs write on the directory itself.
             staged.rename(release)
+        _seal(release)
         return _result(root, capsule, receipt, cache_hit)
 
 
-def inspect_release(release: Path, *, expected_digest: str) -> dict:
-    capsule = _load_capsule(release, expected_digest)
+def _managed_release(release: Path, capsule: dict) -> Path:
+    """The runtime root this release belongs to; it must be the one it names."""
     root = release.parent.parent
     _canonical(root)
     if not _is_owner_marker(read_json(root / ".owner.json")):
         raise ValueError("unmanaged runtime root")
-    venv, wheel, expected_release = _paths(root, capsule)
-    if release != expected_release:
+    if release != _paths(root, capsule)[2]:
         raise ValueError("release path differs from capsule")
+    return root
+
+
+def inspect_release(release: Path, *, expected_digest: str) -> dict:
+    capsule = _load_capsule(release, expected_digest)
+    root = _managed_release(release, capsule)
+    venv, wheel, _ = _paths(root, capsule)
     _check_layer(release, {"capsule_digest": capsule["digest"]})
     _check_layer(venv, {"dependency_key": _dependency_key(capsule)}, venv=True)
     _check_layer(wheel, {"wheel_sha256": capsule["engine"]["wheel"]["sha256"]})
@@ -476,25 +581,38 @@ def inspect_release(release: Path, *, expected_digest: str) -> dict:
 
 
 def _launch(release: Path, expected_digest: str, kind: str, arguments: list[str]) -> None:
-    inspect_release(release, expected_digest=expected_digest)
-    capsule = read_json(release / "capsule.json")
-    venv, wheel, _ = _paths(release.parent.parent, capsule)
+    # A new deployment refuses a layer that no longer matches its record
+    # (``materialize``/``inspect``). A restart of one already deployed does not:
+    # a bot that will not come back up is the larger risk, so the difference is
+    # reported loudly and carried to the process, and the run goes ahead. Which
+    # release it is stays strict -- that is not drift, it is the wrong program.
+    capsule = _load_capsule(release, expected_digest, verify_payload=False)
+    root = _managed_release(release, capsule)
+    warning = None
+    try:
+        inspect_release(release, expected_digest=expected_digest)
+    except Exception as exc:  # Any failure to confirm the record is drift here.
+        warning = str(exc) if isinstance(exc, ValueError) else f"{type(exc).__name__}: {exc}"
+        print(f"ohlryn runtime: ERROR release integrity check failed: {warning}", file=sys.stderr)
+    venv, wheel, _ = _paths(root, capsule)
     sys.prefix = sys.exec_prefix = str(venv)
     sys.path.extend([str(_dependency_site(venv)), str(wheel / "site"), str(release / "payload")])
     if capsule["source"]["kind"] == "wheel":
-        sys.path.append(
-            str(release.parent.parent / "wheels" / capsule["source"]["wheel"]["sha256"] / "site")
-        )
+        sys.path.append(str(root / "wheels" / capsule["source"]["wheel"]["sha256"] / "site"))
     sys.dont_write_bytecode = True
     for name in list(os.environ):
-        if name.startswith("PYTHON"):
+        if name.startswith("PYTHON") or name == INTEGRITY_WARNING_ENV:
             os.environ.pop(name)
     os.environ.update(
         {
+            # ``-B`` is not inherited; children started without it would
+            # otherwise write caches into the shared layers.
+            "PYTHONDONTWRITEBYTECODE": "1",
             "OHLRYN_RUNTIME_CAPSULE_DIGEST": capsule["digest"],
             "OHLRYN_RUNTIME_GIT_REF": capsule["engine"]["git_ref"],
             "OHLRYN_RUNTIME_WHEEL_SHA256": capsule["engine"]["wheel"]["sha256"],
         }
+        | ({INTEGRITY_WARNING_ENV: warning} if warning else {})
     )
     if kind == "ohlryn":
         from ohlryn.cli import main as cli
