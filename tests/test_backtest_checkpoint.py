@@ -366,28 +366,53 @@ def test_restore_failure_discards_partial_mutation_before_full_fallback():
     pd.testing.assert_frame_equal(result.equity, equity)
 
 
-def test_internal_gap_fails_without_mutating_the_input_checkpoint():
-    import pytest
-
-    from ohlryn.backtest.engine import CheckpointDataError
-
+def test_internal_gap_runs_full_without_a_checkpoint_and_leaves_the_input_alone():
     first = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
         producer_fingerprint="p",
         generation_id="a",
     )
     before = first.checkpoint.to_dict()
-    engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0])
-    engine.data_provider._frame = engine.data_provider._frame.drop(
-        engine.data_provider._frame.index[2]
-    )
-    with pytest.raises(CheckpointDataError, match="internal_candle_gap"):
-        engine.run_checkpointed(
-            producer_fingerprint="p",
-            generation_id="b",
-            checkpoint=first.checkpoint,
-            expected_generation_id="a",
+
+    def gapped():
+        engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0])
+        engine.data_provider._frame = engine.data_provider._frame.drop(
+            engine.data_provider._frame.index[2]
         )
+        return engine
+
+    result = gapped().run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert result.mode == "fallback_full"
+    assert "internal_candle_gap" in result.reason
+    assert result.checkpoint is None
+    trades, equity = gapped().run()
+    assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in trades]
+    pd.testing.assert_frame_equal(result.equity, equity)
     assert first.checkpoint.to_dict() == before
+
+
+def test_a_first_run_over_an_exchange_gap_publishes_without_a_checkpoint():
+    # 거래소가 봉을 안 낸 구간은 체크포인트로 이어 붙일 수 없을 뿐, 백테스트는 된다.
+    def gapped():
+        engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0])
+        engine.data_provider._frame = engine.data_provider._frame.drop(
+            engine.data_provider._frame.index[2]
+        )
+        return engine
+
+    result = gapped().run_checkpointed(producer_fingerprint="p", generation_id="a")
+    assert result.mode == "full"
+    assert result.checkpoint is None
+    assert result.reason.startswith("checkpoint_declined:internal_candle_gap")
+    assert result.warmup == ()
+    trades, equity = gapped().run()
+    assert trades, "the fixture must trade for the comparison to mean anything"
+    assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in trades]
+    pd.testing.assert_frame_equal(result.equity, equity)
 
 
 def test_strategy_without_state_contract_runs_full_without_checkpoint():

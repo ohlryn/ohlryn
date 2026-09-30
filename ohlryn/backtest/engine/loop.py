@@ -1362,7 +1362,18 @@ class Backtester:
         self.data_provider.start_date = history_start
 
         if session:
-            session.prepare_frames()
+            from ohlryn.backtest.engine.checkpoint import CheckpointDataError
+
+            try:
+                session.prepare_frames()
+            except CheckpointDataError as exc:
+                # Resuming needs these frames; a fresh run does not. Data a
+                # checkpoint cannot describe (an exchange's own gap) still
+                # backtests -- it just leaves no checkpoint to resume from.
+                if session.saved:
+                    raise
+                session.decline(str(exc))
+                session = None
 
         if status_callback:
             status_callback("Loading data and calculating indicators...")

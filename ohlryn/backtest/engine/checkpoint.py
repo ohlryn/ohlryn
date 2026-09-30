@@ -286,6 +286,14 @@ class CheckpointSession:
             self.saved = saved
             self.reason = "compatible_checkpoint"
 
+    def decline(self, reason):
+        """This fresh run goes ahead without producing a checkpoint."""
+        logger.warning("backtest checkpoint declined reason=%s", reason)
+        self.reason = f"checkpoint_declined:{reason}"
+        self.warmup_events = 0
+        self.warmup = []
+        self.raw_frames = {}
+
     def prepare_frames(self):
         from ohlryn.backtest.engine.data import filter_calendar_overlaps
         from ohlryn.calendar import get_calendar
