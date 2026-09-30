@@ -469,6 +469,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_candidate.add_argument("--bot", required=True)
     build_candidate.add_argument(
+        "--verbose", action="store_true", help="Show per-series and child check details."
+    )
+    build_candidate.add_argument(
         "--engine",
         help="Use an exact git+URL@40-character-commit instead of the installed CLI source.",
     )
@@ -1341,6 +1344,33 @@ def run_wfa_command(args: argparse.Namespace) -> int:
 def _backtest_progress() -> Iterator[Callable[[int, int, str], None] | None]:
     """Show the same Rich progress columns as Vector on an interactive terminal."""
 
+    if os.environ.get("OHLRYN_PROGRESS") == "jsonl":
+        from ohlryn.application.live.candidate_progress import emit_event
+
+        previous_phase = ""
+        previous_bucket = -1
+        previous_at = 0.0
+
+        def event(current: int, total: int, phase: str) -> None:
+            nonlocal previous_phase, previous_bucket, previous_at
+            import time
+
+            bucket = int(10 * current / total) if total > 0 else -1
+            now = time.monotonic()
+            if phase != previous_phase or bucket > previous_bucket or now - previous_at >= 15:
+                emit_event(
+                    stage="backtest",
+                    location="local",
+                    activity=phase,
+                    current=current,
+                    total=total,
+                    status="running",
+                )
+                previous_phase, previous_bucket, previous_at = phase, bucket, now
+
+        yield event
+        return
+
     if os.environ.get("OHLRYN_PROGRESS") == "plain":
         import time
 
@@ -2081,9 +2111,11 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
     """Build, verify and seal one candidate; print its digests and summary."""
 
     from ohlryn.application.live.build_candidate import build_candidate_for_bot
+    from ohlryn.application.live.candidate_progress import CandidateProgress
     from ohlryn.application.live.deploy import load_deploy_manifest
 
     _route_diagnostics_to_stderr()
+    progress = CandidateProgress(args.bot, verbose=args.verbose)
     try:
         manifest = load_deploy_manifest(args.manifest)
         bot = manifest.bot(args.bot)
@@ -2093,15 +2125,24 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
             assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
             server = manifest.server(bot.server)
         if args.engine is None:
-            built = build_candidate_for_bot(bot, server=server)
+            built = build_candidate_for_bot(bot, server=server, progress=progress)
         else:
-            built = build_candidate_for_bot(bot, server=server, engine_source=args.engine)
+            built = build_candidate_for_bot(
+                bot, server=server, engine_source=args.engine, progress=progress
+            )
     except _live_boundary_errors() as exc:
-        print(f"build-candidate error: {exc}", file=sys.stderr)
+        progress.fail(progress.stage or 1, "server" if progress.stage == 4 else "local", str(exc))
         return 2
 
     print(f"capsule {built.capsule_digest}")
     print(f"candidate {built.candidate_digest}")
+    if built.local_inputs is not None:
+        local = built.local_inputs
+        print(f"local data {local['data_digest']} ({len(local['files'])} files)")
+    if built.server_inputs is not None:
+        remote = built.server_inputs
+        print(f"server data {remote['data_digest']} ({len(remote['files'])} files)")
+    print("performance summary:")
     for report in built.summary["reports"]:
         print(f"report {report['definition_id']} v{report['definition_version']}")
         for name, metric in sorted(report["metrics"].items()):
@@ -2110,7 +2151,9 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
                 print(f"  {name}: {metric['value']}{unit}")
             else:
                 print(f"  {name}: {metric['state']} ({metric['reason']})")
-    print(f"published under {manifest.bot(args.bot).candidate_root}; not activated")
+    print(f"published under {manifest.bot(args.bot).candidate_root}; Not deployed")
+    plan_command = f"ohlryn deploy plan --deploy {args.manifest} --bot {args.bot}"
+    print(f"next: {plan_command} --candidate {built.candidate_digest}")
     return 0
 
 

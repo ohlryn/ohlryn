@@ -1,5 +1,6 @@
 """Exercise real capsules, local fixture data and backtests; stub only the remote host."""
 
+import io
 import json
 import shutil
 import subprocess
@@ -11,7 +12,9 @@ import pytest
 from test_local_candidate_verification import data_identity, target_check
 
 from ohlryn.application.live.build_candidate import build_candidate_for_bot
+from ohlryn.application.live.candidate_progress import CandidateProgress
 from ohlryn.application.live.deploy import ServerSettings, load_deploy_manifest
+from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.remote_materialize import _STRATEGY_IMPORT_CHECK
 from ohlryn.cli import main
 from ohlryn.deployment import EngineWheel, local_store, read_artifact, runtime_target
@@ -48,19 +51,19 @@ def test_remote_candidate_backtests_local_fixture_and_reuses_run_on_server_data_
 
     monkeypatch.setattr(builder, "_resolve_installed_engine", resolve_engine)
     backtests = []
-    real_run = subprocess.run
+    real_popen = subprocess.Popen
 
-    def capture_run(argv, **kwargs):
+    def capture_popen(argv, *args, **kwargs):
         if "backtest" in argv:
             backtests.append(argv)
-        return real_run(argv, **kwargs)
+        return real_popen(argv, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", capture_run)
+    monkeypatch.setattr(subprocess, "Popen", capture_popen)
     target = {**runtime_target(), "sys_platform": "linux"}
-    monkeypatch.setattr(builder, "probe_target_over_ssh", lambda _: target)
+    monkeypatch.setattr(builder, "probe_target_over_ssh", lambda _, **_kwargs: target)
     checks = []
 
-    def remote(_server, directory, *, capsule_digest, config_document):
+    def remote(_server, directory, *, capsule_digest, config_document, progress=None):
         capsule = read_artifact(directory / "capsule.json")
         assert capsule["digest"] == capsule_digest
         assert config_document in capsule["documents"]
@@ -92,8 +95,22 @@ def test_remote_candidate_backtests_local_fixture_and_reuses_run_on_server_data_
         managed_root=PurePosixPath("/srv/ohlryn/runtime"),
         reference_root=PurePosixPath("/srv/ohlryn/reference"),
     )
-    first = build_candidate_for_bot(bot, server=server)
-    second = build_candidate_for_bot(bot, server=server)
+    first_output = io.StringIO()
+    first = build_candidate_for_bot(
+        bot,
+        server=server,
+        progress=CandidateProgress(bot.name, stream=first_output, tty=False),
+    )
+    assert all(f"[{stage}/5]" in first_output.getvalue() for stage in range(1, 6))
+    assert "Running backtest simulation" in first_output.getvalue()
+    assert "Local backtest verified" in first_output.getvalue()
+    output = io.StringIO()
+    second = build_candidate_for_bot(
+        bot, server=server, progress=CandidateProgress(bot.name, stream=output, tty=False)
+    )
+    assert all(f"[{stage}/5]" in output.getvalue() for stage in range(1, 6))
+    assert "Reused verified local run" in output.getvalue()
+    assert "candidate: preparing" not in output.getvalue()
     assert first.candidate_digest != second.candidate_digest
     a = local_store.read_candidate(bot.candidate_root, first.candidate_digest)
     b = local_store.read_candidate(bot.candidate_root, second.candidate_digest)
@@ -108,3 +125,21 @@ def test_remote_candidate_backtests_local_fixture_and_reuses_run_on_server_data_
     assert manifest["build_attestation"]["capsule_digest"] == a["attestation"]["capsule_digest"]
     assert first.summary == second.summary
     assert len(backtests) == 1
+
+    unpublished = []
+
+    def fail_run_inputs(_root, digest, _inputs):
+        unpublished.append(digest)
+        raise OSError("cannot publish run inputs")
+
+    monkeypatch.setattr(builder.local_store, "publish_run_inputs", fail_run_inputs)
+    failed_output = io.StringIO()
+    with pytest.raises(LiveConfigError, match="cannot publish run inputs"):
+        build_candidate_for_bot(
+            bot,
+            server=server,
+            progress=CandidateProgress(bot.name, stream=failed_output, tty=False),
+        )
+    assert len(unpublished) == 1
+    assert not local_store.candidate_path(bot.candidate_root, unpublished[0]).exists()
+    assert "[5/5] Seal candidate" in failed_output.getvalue()

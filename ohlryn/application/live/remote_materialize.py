@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
+from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
 from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.rollout import Step
 from ohlryn.application.root import OHLRYN_ROOT_ENV
@@ -39,7 +40,9 @@ def _remote(server: ServerSettings, *argv: str) -> tuple[str, ...]:
     return ("ssh", server.host, shlex.join(argv))
 
 
-def probe_target_over_ssh(host: str) -> dict[str, str]:
+def probe_target_over_ssh(
+    host: str, *, progress: CandidateProgress | None = None
+) -> dict[str, str]:
     """Probe a target host's Python ABI/platform before a capsule is built for it.
 
     Ships nothing new: ``ohlryn.deployment.target`` is stdlib-only by design
@@ -52,9 +55,13 @@ def probe_target_over_ssh(host: str) -> dict[str, str]:
     from ohlryn.deployment import target as target_module
 
     script = Path(target_module.__file__).read_text(encoding="utf-8")
-    output = subprocess.check_output(
-        ("ssh", host, shlex.join(("python3", "-c", script))), text=True
-    )
+    command = ("ssh", host, shlex.join(("python3", "-c", script)))
+    if progress:
+        output = run_streamed(
+            command, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+        ).stdout
+    else:
+        output = subprocess.check_output(command, text=True)
     return json.loads(output)
 
 
@@ -153,6 +160,7 @@ def verify_capsule_over_ssh(
     *,
     capsule_digest: str,
     config_document: str,
+    progress: CandidateProgress | None = None,
 ) -> dict:
     """Prepare server data and attest installation/imports, never performance."""
     capsule = read_artifact(capsule_directory / "capsule.json")
@@ -163,11 +171,21 @@ def verify_capsule_over_ssh(
     scratch_root = PurePosixPath("/tmp") / f".ohlryn-verify-{capsule_digest}-{token}"
     remote_directory = PurePosixPath("/tmp") / f".ohlryn-capsule-{capsule_digest}-{token}"
     try:
-        print(
-            "candidate: shipping and materializing the target release", file=sys.stderr, flush=True
-        )
+        if progress:
+            progress.event({"activity": "Shipping capsule to server", "status": "step"})
+        else:
+            print(
+                "candidate: shipping and materializing the target release",
+                file=sys.stderr,
+                flush=True,
+            )
         for step in build_shipment_steps(server, capsule_directory, remote_directory):
-            subprocess.run(step.argv, check=True, capture_output=True, text=True)
+            if progress:
+                run_streamed(
+                    step.argv, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+                )
+            else:
+                subprocess.run(step.argv, check=True, capture_output=True, text=True)
         step = build_materialize_step(
             server,
             capsule_directory,
@@ -175,46 +193,68 @@ def verify_capsule_over_ssh(
             expected_digest=capsule_digest,
             managed_root=scratch_root,
         )
-        result = subprocess.run(step.argv, check=True, capture_output=True, text=True)
+        if progress:
+            progress.event({"activity": "Installing temporary server capsule", "status": "step"})
+            result = run_streamed(
+                step.argv, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+            )
+        else:
+            result = subprocess.run(step.argv, check=True, capture_output=True, text=True)
         receipt = parse_materialize_result(result.stdout)["receipt"]
         require_target_receipt(capsule, receipt)
         release = scratch_root / "releases" / capsule_digest
         config = (release / "payload" / config_document).as_posix()
-        print("candidate: preparing server market data (no backtest)", file=sys.stderr, flush=True)
-        prepared = subprocess.run(
-            _remote(
-                server,
-                "env",
-                f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
-                (release / "bin" / "ohlryn").as_posix(),
-                "candidate-data",
-                "--config",
-                config,
-                "--data",
-                (server.root / "data").as_posix(),
-            ),
-            check=True,
-            stdout=subprocess.PIPE,
-            text=True,
+        if progress:
+            progress.event(
+                {"activity": "Checking server market data (no backtest)", "status": "step"}
+            )
+        else:
+            print(
+                "candidate: preparing server market data (no backtest)", file=sys.stderr, flush=True
+            )
+        data_command = _remote(
+            server,
+            "env",
+            f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
+            *(("OHLRYN_PROGRESS=jsonl", "OHLRYN_PROGRESS_LOCATION=server") if progress else ()),
+            (release / "bin" / "ohlryn").as_posix(),
+            "candidate-data",
+            "--config",
+            config,
+            "--data",
+            (server.root / "data").as_posix(),
         )
+        if progress:
+            prepared = run_streamed(
+                data_command, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+            )
+        else:
+            prepared = subprocess.run(data_command, check=True, stdout=subprocess.PIPE, text=True)
         inputs = json.loads(prepared.stdout)
         verify_market_inputs(inputs)
-        print("candidate: checking target strategy imports", file=sys.stderr, flush=True)
-        subprocess.run(
-            _remote(
-                server,
-                "env",
-                f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
-                (release / "bin" / "python").as_posix(),
-                "-c",
-                _STRATEGY_IMPORT_CHECK,
-                config,
-            ),
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
+        if progress:
+            progress.event({"activity": "Checking server strategy imports", "status": "step"})
+        else:
+            print("candidate: checking target strategy imports", file=sys.stderr, flush=True)
+        import_command = _remote(
+            server,
+            "env",
+            f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
+            (release / "bin" / "python").as_posix(),
+            "-c",
+            _STRATEGY_IMPORT_CHECK,
+            config,
         )
+        if progress:
+            run_streamed(
+                import_command,
+                progress.event,
+                heartbeat=progress.tick,
+                verbose=progress.verbose,
+                timeout=60,
+            )
+        else:
+            subprocess.run(import_command, check=True, capture_output=True, text=True, timeout=60)
         return {
             "check": "strategy-imports",
             "receipt": receipt,

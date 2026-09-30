@@ -340,8 +340,9 @@ def test_candidate_deploy_plan_refuses_a_document_that_is_not_a_candidate(
 
 
 @pytest.mark.parametrize("failure", [None, "imports", "receipt", "inputs"])
+@pytest.mark.parametrize("streamed", [False, True])
 def test_remote_verification_checks_imports_without_backtest_or_reverse_copy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure, streamed
 ) -> None:
     import subprocess
 
@@ -369,10 +370,27 @@ def test_remote_verification_checks_imports_without_backtest_or_reverse_copy(
         return subprocess.CompletedProcess(argv, 0, stdout="")
 
     monkeypatch.setattr("ohlryn.application.live.remote_materialize.subprocess.run", fake_run)
+    if streamed:
+        import io
+
+        from ohlryn.application.live.candidate_progress import CandidateProgress
+
+        progress = CandidateProgress("demo", stream=io.StringIO(), tty=False)
+        progress.start(4, "Verify target (no live change)")
+        monkeypatch.setattr(
+            "ohlryn.application.live.remote_materialize.run_streamed",
+            lambda argv, _callback, **_kwargs: fake_run(argv),
+        )
+    else:
+        progress = None
 
     def invoke():
         return verify_capsule_over_ssh(
-            _SERVER, directory, capsule_digest=capsule["digest"], config_document="strategy.json"
+            _SERVER,
+            directory,
+            capsule_digest=capsule["digest"],
+            config_document="strategy.json",
+            progress=progress,
         )
 
     if failure:

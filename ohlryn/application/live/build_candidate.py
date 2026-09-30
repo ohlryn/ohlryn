@@ -11,17 +11,20 @@ candidate; ``deploy apply`` selects a verified digest explicitly.
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import tomllib
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from ohlryn.application.live.bot_document import assemble_bot_document, bot_document_bytes
+from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
 from ohlryn.application.live.deploy import BotDeployment, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.remote_materialize import (
@@ -53,10 +56,16 @@ class BuiltCandidate:
     capsule_digest: str
     candidate_digest: str
     summary: dict[str, Any]
+    local_inputs: dict[str, Any] | None = None
+    server_inputs: dict[str, Any] | None = None
 
 
 def build_candidate_for_bot(
-    bot: BotDeployment, *, server: ServerSettings | None, engine_source: str | None = None
+    bot: BotDeployment,
+    *,
+    server: ServerSettings | None,
+    engine_source: str | None = None,
+    progress: CandidateProgress | None = None,
 ) -> BuiltCandidate:
     """Build, verify and seal one candidate for this bot's own declarations.
 
@@ -76,19 +85,36 @@ def build_candidate_for_bot(
         raise LiveConfigError(f"bots.{bot.name} names no repository to build")
 
     try:
-        return _build_candidate_for_bot(bot, server, engine_source)
-    except (ValueError, subprocess.SubprocessError, StopIteration) as exc:
-        raise LiveConfigError(f"bots.{bot.name}'s candidate build failed: {exc}") from exc
+        with progress.watch() if progress else nullcontext():
+            return _build_candidate_for_bot(bot, server, engine_source, progress)
+    except (OSError, ValueError, subprocess.SubprocessError, StopIteration) as exc:
+        reason = (
+            exc.stderr
+            if isinstance(exc, subprocess.CalledProcessError) and exc.stderr
+            else str(exc)
+        )
+        raise LiveConfigError(f"bots.{bot.name}'s candidate build failed: {reason}") from exc
 
 
 def _build_candidate_for_bot(
-    bot: BotDeployment, server: ServerSettings | None, engine_source: str | None
+    bot: BotDeployment,
+    server: ServerSettings | None,
+    engine_source: str | None,
+    progress: CandidateProgress | None,
 ) -> BuiltCandidate:
     assert bot.candidate_root is not None  # noqa: S101 - checked by the caller
     candidate_root = bot.candidate_root
 
-    print(f"candidate: probing target for {bot.name}", file=sys.stderr, flush=True)
-    target = runtime_target() if server is None else probe_target_over_ssh(server.host)
+    if progress:
+        progress.start(1, "Checking target environment")
+    else:
+        print(f"candidate: probing target for {bot.name}", file=sys.stderr, flush=True)
+    if server is None:
+        target = runtime_target()
+    elif progress:
+        target = probe_target_over_ssh(server.host, progress=progress)
+    else:
+        target = probe_target_over_ssh(server.host)
     assert bot.repository is not None  # noqa: S101 - checked by the caller
     document_name = bot.config.name
     document = assemble_bot_document(bot, server=server)
@@ -114,7 +140,10 @@ def _build_candidate_for_bot(
             dependency_project = bot.repository
             extra_documents: dict[str, bytes] = {}
         else:
-            print("candidate: resolving the installed engine", file=sys.stderr, flush=True)
+            if progress:
+                progress.event({"activity": "Resolving installed engine", "status": "step"})
+            else:
+                print("candidate: resolving the installed engine", file=sys.stderr, flush=True)
             if engine_source is None:
                 engine, source = _resolve_installed_engine(scratch / "engine")
             else:
@@ -127,12 +156,18 @@ def _build_candidate_for_bot(
             if source.startswith("file:"):
                 source = local_store.publish_engine_wheel(candidate_root, engine).as_uri()
             dependency_project = _lock_candidate_runtime(
-                scratch / "dependencies", source, project.dependencies
+                scratch / "dependencies",
+                source,
+                project.dependencies,
+                progress=progress,
             )
             # Keep the project declaration as evidence without making a release
             # look like a local project when its runtime resolves data paths.
             extra_documents = {"project/ohlryn.toml": project.manifest.read_bytes()}
-        print(f"candidate: building capsule for {bot.name}", file=sys.stderr, flush=True)
+        if progress:
+            progress.event({"activity": "Building capsules", "status": "step"})
+        else:
+            print(f"candidate: building capsule for {bot.name}", file=sys.stderr, flush=True)
         staged_capsule = scratch / "capsule"
         build_capsule(
             bot.repository,
@@ -168,24 +203,35 @@ def _build_candidate_for_bot(
         materialize_capsule(execution_directory, verify_root, expected_digest=execution["digest"])
         release = verify_root / "releases" / execution["digest"]
         frozen_data = scratch / "data"
-        prepared = subprocess.run(
-            [
-                str(release / "bin" / "ohlryn"),
-                "candidate-data",
-                "--config",
-                str(release / "payload" / document_name),
-                "--data",
-                str(resolve_ohlryn_root("local", anchor=bot.repository).data),
-                "--snapshot",
-                str(frozen_data),
-                "--no-download",
-            ],
-            check=True,
-            stdout=subprocess.PIPE,
-            text=True,
-        )
+        if progress:
+            progress.done(1, "Target environment checked; capsules prepared")
+            progress.start(2, "Checking existing local inputs (no download)")
+        data_command = [
+            str(release / "bin" / "ohlryn"),
+            "candidate-data",
+            "--config",
+            str(release / "payload" / document_name),
+            "--data",
+            str(resolve_ohlryn_root("local", anchor=bot.repository).data),
+            "--snapshot",
+            str(frozen_data),
+            "--no-download",
+        ]
+        if progress:
+            prepared = run_streamed(
+                data_command,
+                progress.event,
+                heartbeat=progress.tick,
+                env={**os.environ, "OHLRYN_PROGRESS": "jsonl", "OHLRYN_PROGRESS_LOCATION": "local"},
+                verbose=progress.verbose,
+            )
+        else:
+            prepared = subprocess.run(data_command, check=True, stdout=subprocess.PIPE, text=True)
         inputs = json.loads(prepared.stdout)
         verify_market_inputs(inputs)
+        if progress:
+            progress.done(2, f"{len(inputs['files'])} existing, no download")
+            progress.start(3, "Checking local performance run")
         if server is None:
             existing = local_store.find_candidate_for_capsule(
                 candidate_root, capsule["digest"], data_digest=inputs["data_digest"]
@@ -193,59 +239,100 @@ def _build_candidate_for_bot(
             if existing is not None:
                 summary = local_store.read_run_summary(candidate_root, existing["digest"])
                 assert summary is not None
-                return BuiltCandidate(capsule["digest"], existing["digest"], summary)
+                if progress:
+                    progress.done(3, "Reused verified local run")
+                    progress.start(4, "Local target")
+                    progress.done(4, "Local target; no server verification")
+                    progress.start(5, "Using sealed candidate")
+                    progress.done(5, "Existing candidate verified")
+                return BuiltCandidate(capsule["digest"], existing["digest"], summary, inputs)
         else:
             existing = local_store.find_local_performance_run(
                 candidate_root, execution["digest"], inputs["data_digest"]
             )
         if existing is None:
             run_output = scratch / "runs"
-            print("candidate: running the local backtest", file=sys.stderr, flush=True)
-            subprocess.run(
-                [
-                    "env",
-                    "OHLRYN_PROGRESS=plain",
-                    str(release / "bin" / "ohlryn"),
-                    "backtest",
-                    "--config",
-                    str(release / "payload" / document_name),
-                    "--data",
-                    str(frozen_data),
-                    "--output",
-                    str(run_output),
-                    "--no-report",
-                ],
-                check=True,
-            )
+            if progress:
+                progress.event({"activity": "Running local backtest", "status": "step"})
+            else:
+                print("candidate: running the local backtest", file=sys.stderr, flush=True)
+            backtest_command = [
+                "env",
+                "OHLRYN_PROGRESS=jsonl" if progress else "OHLRYN_PROGRESS=plain",
+                str(release / "bin" / "ohlryn"),
+                "backtest",
+                "--config",
+                str(release / "payload" / document_name),
+                "--data",
+                str(frozen_data),
+                "--output",
+                str(run_output),
+                "--no-report",
+            ]
+            if progress:
+                run_streamed(
+                    backtest_command,
+                    progress.event,
+                    heartbeat=progress.tick,
+                    verbose=progress.verbose,
+                )
+            else:
+                subprocess.run(backtest_command, check=True)
             run_directory = _only_run_directory(run_output)
         else:
-            print("candidate: identical local capsule and data; reusing local run", file=sys.stderr)
+            if not progress:
+                print(
+                    "candidate: identical local capsule and data; reusing local run",
+                    file=sys.stderr,
+                )
             run_directory = local_store.run_artifact_directory(candidate_root, existing["digest"])
             inputs = existing["verification"]["local_inputs"]
 
+        if progress:
+            progress.done(
+                3,
+                "Reused verified local run" if existing is not None else "Local backtest verified",
+            )
+            progress.start(4, "Verify target (no live change)" if server else "Local target")
+
         verification = None
         if server is not None:
-            check = verify_capsule_over_ssh(
-                server,
-                capsule_directory,
-                capsule_digest=capsule["digest"],
-                config_document=document_name,
-            )
+            verify_kwargs = {"capsule_digest": capsule["digest"], "config_document": document_name}
+            if progress:
+                verify_kwargs["progress"] = progress
+            check = verify_capsule_over_ssh(server, capsule_directory, **verify_kwargs)
             verification = {
                 "mode": "local-performance-target-smoke",
                 "execution_capsule": execution,
                 "local_inputs": inputs,
                 "target_check": check,
             }
+        if progress:
+            detail = (
+                "Server data and strategy imports verified"
+                if server
+                else "Local target; no server verification"
+            )
+            if server and progress.counts:
+                counts = ", ".join(f"{count} {name}" for name, count in progress.counts.items())
+                detail = f"{detail}; {counts} files"
+            progress.done(4, detail)
+            progress.start(5, "Sealing local candidate")
         candidate = seal_candidate(capsule, run_directory, verification=verification)
-        local_store.publish_candidate(bot.candidate_root, candidate)
         summary = summarize_run(run_directory)
         local_store.publish_run_summary(bot.candidate_root, candidate["digest"], summary)
         local_store.publish_run_artifact(bot.candidate_root, candidate["digest"], run_directory)
         local_store.publish_run_inputs(bot.candidate_root, candidate["digest"], inputs)
+        local_store.publish_candidate(bot.candidate_root, candidate)
+        if progress:
+            progress.done(5, "Candidate sealed locally")
 
     return BuiltCandidate(
-        capsule_digest=capsule["digest"], candidate_digest=candidate["digest"], summary=summary
+        capsule_digest=capsule["digest"],
+        candidate_digest=candidate["digest"],
+        summary=summary,
+        local_inputs=inputs,
+        server_inputs=check["inputs"] if server is not None else None,
     )
 
 
@@ -327,10 +414,19 @@ def _build_engine_from_git(repository_url: str, revision: str, output: Path) -> 
     return build_engine_wheel(checkout, revision, output)
 
 
-def _lock_candidate_runtime(directory: Path, source: str, dependencies: tuple[str, ...]) -> Path:
+def _lock_candidate_runtime(
+    directory: Path,
+    source: str,
+    dependencies: tuple[str, ...],
+    *,
+    progress: CandidateProgress | None = None,
+) -> Path:
     """Resolve an immutable dependency closure without changing the strategy project."""
 
-    print("candidate: locking target dependencies", file=sys.stderr, flush=True)
+    if progress:
+        progress.event({"activity": "Locking target dependencies", "status": "step"})
+    else:
+        print("candidate: locking target dependencies", file=sys.stderr, flush=True)
     if shutil.which("uv") is None:
         raise LiveConfigError("candidate build needs uv to lock runtime dependencies")
     directory.mkdir()
@@ -345,12 +441,11 @@ def _lock_candidate_runtime(directory: Path, source: str, dependencies: tuple[st
         f"dependencies = [\n{entries}\n]\n",
         encoding="utf-8",
     )
-    subprocess.run(
-        ["uv", "--no-config", "lock", "--directory", str(directory)],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    command = ["uv", "--no-config", "lock", "--directory", str(directory)]
+    if progress:
+        run_streamed(command, progress.event, heartbeat=progress.tick, verbose=progress.verbose)
+    else:
+        subprocess.run(command, check=True, capture_output=True, text=True)
     return directory
 
 

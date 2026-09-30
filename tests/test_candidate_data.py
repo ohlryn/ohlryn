@@ -117,3 +117,37 @@ def test_stock_candidate_uses_the_existing_parquet_layout(tmp_path: Path, monkey
     result = prepare_candidate_data(config, data_dir=data_dir)
 
     assert list(result["files"]) == ["stocks/us/1d/AAPL.parquet"]
+
+
+def test_private_progress_keeps_candidate_data_stdout_as_one_json_result(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from argparse import Namespace
+
+    from ohlryn.cli import run_candidate_data_command
+
+    config = tmp_path / "stock.json"
+    config.write_text(
+        json.dumps({"strategies": [{"id": "one", "instruments": ["AAPL"], "timeframe": "1d"}]})
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(data={"exchange": "us", "market_type": "stock"}),
+    )
+    data_dir = tmp_path / "data"
+    path = resolve_data_file("AAPL", "1d", data_dir=data_dir, exchange="us", market_type="stock")
+    path.parent.mkdir(parents=True)
+    pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [100.0]}).to_parquet(
+        path
+    )
+    monkeypatch.setenv("OHLRYN_PROGRESS", "jsonl")
+    assert (
+        run_candidate_data_command(
+            Namespace(config=config, data=data_dir, snapshot=None, no_download=True)
+        )
+        == 0
+    )
+    captured = capsys.readouterr()
+    assert list(json.loads(captured.out)) == ["as_of", "data_digest", "files"]
+    assert "ohlryn-progress:" in captured.err
+    assert "data 1/1:" not in captured.err

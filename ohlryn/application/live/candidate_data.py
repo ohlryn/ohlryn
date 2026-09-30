@@ -17,8 +17,16 @@ from threading import Event, Thread
 
 from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
 from ohlryn.acquisition.series import resolve_series_destination
+from ohlryn.application.live.candidate_progress import emit_event
 from ohlryn.backtest.engine.data import resolve_data_file
 from ohlryn.config import load_backtest_spec_file, parse_jsonc
+
+
+def _progress(message: str, **event: object) -> None:
+    if os.environ.get("OHLRYN_PROGRESS") == "jsonl":
+        emit_event(stage="data", **event)
+    else:
+        print(message, file=sys.stderr, flush=True)
 
 
 def _instrument_id(value: object) -> str:
@@ -69,7 +77,14 @@ def _heartbeat(label: str):
     def report() -> None:
         while not done.wait(15):
             elapsed = int(time.monotonic() - started)
-            print(f"data: {label} still running ({elapsed}s)", file=sys.stderr, flush=True)
+            _progress(
+                f"data: {label} still running ({elapsed}s)",
+                location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+                activity=label,
+                current=None,
+                total=None,
+                status="running",
+            )
 
     thread = Thread(target=report, daemon=True)
     thread.start()
@@ -115,11 +130,14 @@ def prepare_candidate_data(
     paths: set[Path] = set()
     first_by_pair: dict[str, datetime] = {}
     tasks = len(candles) + len(funded)
-    print(
+    _progress(
         f"data: {venue} {tasks} series, start={start.isoformat()}, "
         f"end={end.isoformat()}, mode={'acquire' if acquire else 'existing'}",
-        file=sys.stderr,
-        flush=True,
+        location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+        activity="Checking market data",
+        current=0,
+        total=tasks,
+        status="running",
     )
     for index, (pair, timeframe) in enumerate(candles, 1):
         path = resolve_data_file(
@@ -133,12 +151,22 @@ def prepare_candidate_data(
             if not path.is_file():
                 raise ValueError(f"candidate candle data missing: {pair} {timeframe}: {path}")
             paths.add(path)
-            print(f"data {index}/{tasks}: {pair} {timeframe} ready (existing)", file=sys.stderr)
+            _progress(
+                f"data {index}/{tasks}: {pair} {timeframe} ready (existing)",
+                location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+                activity=f"{pair} {timeframe}",
+                current=index,
+                total=tasks,
+                status="existing",
+            )
             continue
-        print(
+        _progress(
             f"data {index}/{tasks}: {venue} {pair} {timeframe} checking",
-            file=sys.stderr,
-            flush=True,
+            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            activity=f"{pair} {timeframe}",
+            current=index - 1,
+            total=tasks,
+            status="checking",
         )
         with _heartbeat(f"{pair} {timeframe}"):
             result = ensure_candle_coverage(
@@ -152,11 +180,14 @@ def prepare_candidate_data(
         first = result.frame["date"].min().to_pydatetime()
         first_by_pair[pair] = min(first, first_by_pair.get(pair, first))
         paths.add(path)
-        print(
+        _progress(
             f"data {index}/{tasks}: {pair} {timeframe} ready "
             f"({len(result.frame)} candles, {'updated' if result.written else 'unchanged'})",
-            file=sys.stderr,
-            flush=True,
+            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            activity=f"{pair} {timeframe}",
+            current=index,
+            total=tasks,
+            status="updated" if result.written else "unchanged",
         )
     for index, pair in enumerate(sorted(funded), len(candles) + 1):
         path = resolve_series_destination(
@@ -166,9 +197,23 @@ def prepare_candidate_data(
             if not path.is_file():
                 raise ValueError(f"candidate funding data missing: {pair}: {path}")
             paths.add(path)
-            print(f"data {index}/{tasks}: {pair} funding ready (existing)", file=sys.stderr)
+            _progress(
+                f"data {index}/{tasks}: {pair} funding ready (existing)",
+                location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+                activity=f"{pair} funding",
+                current=index,
+                total=tasks,
+                status="existing",
+            )
             continue
-        print(f"data {index}/{tasks}: {venue} {pair} funding checking", file=sys.stderr, flush=True)
+        _progress(
+            f"data {index}/{tasks}: {venue} {pair} funding checking",
+            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            activity=f"{pair} funding",
+            current=index - 1,
+            total=tasks,
+            status="checking",
+        )
         with _heartbeat(f"{pair} funding"):
             result = ensure_funding_coverage(
                 pair,
@@ -183,14 +228,24 @@ def prepare_candidate_data(
                 f"candidate funding data incomplete: {pair}: {result.unavailable_segments}"
             )
         paths.add(path)
-        print(
+        _progress(
             f"data {index}/{tasks}: {pair} funding ready "
             f"({'updated' if result.written else 'unchanged'})",
-            file=sys.stderr,
-            flush=True,
+            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            activity=f"{pair} funding",
+            current=index,
+            total=tasks,
+            status="updated" if result.written else "unchanged",
         )
     files: dict[str, str] = {}
-    print(f"data: freezing {len(paths)} input files", file=sys.stderr, flush=True)
+    _progress(
+        f"data: freezing {len(paths)} input files",
+        location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+        activity="Fingerprinting input files",
+        current=None,
+        total=None,
+        status="running",
+    )
     for source in sorted(paths):
         relative = source.relative_to(data_dir)
         if snapshot_dir is None:
