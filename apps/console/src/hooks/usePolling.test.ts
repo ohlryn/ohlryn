@@ -1,10 +1,23 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { usePolling } from './usePolling';
+import { StrictMode } from 'react';
 
 describe('usePolling', () => {
     afterEach(() => {
         vi.useRealTimers();
+    });
+
+    it('StrictMode 재실행 중 취소된 즉시 poll은 요청하지 않는다', async () => {
+        vi.useFakeTimers();
+        const callback = vi.fn().mockResolvedValue(undefined);
+
+        renderHook(() => usePolling(callback, 1_000, true, true), { wrapper: StrictMode });
+        await act(async () => {
+            await vi.advanceTimersByTimeAsync(0);
+        });
+
+        expect(callback).toHaveBeenCalledTimes(1);
     });
 
     it('immediate 옵션이면 mount 직후 실행하고 완료 후 다음 poll을 예약한다', async () => {

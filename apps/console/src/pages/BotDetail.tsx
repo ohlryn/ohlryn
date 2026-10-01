@@ -82,16 +82,16 @@ export const BotDetail = () => {
 
     // Fetch bot list once if empty
     useEffect(() => {
-        if (bots.length === 0) {
-            fetchBots();
-        }
+        if (bots.length !== 0) return;
+        const timer = setTimeout(() => { void fetchBots(); }, 0);
+        return () => clearTimeout(timer);
     }, [bots.length, fetchBots]);
 
-    // Initial full load when bot changes (includes trades for chart markers)
+    // Pair trades supply chart markers; account-wide history is loaded by its tab.
     const [tradesLimitState, setTradesLimitState] = useState({ key: selectionKey, value: 100 });
     const tradesLimit = tradesLimitState.key === selectionKey ? tradesLimitState.value : 100;
     const setTradesLimit = (value: number) => setTradesLimitState({ key: selectionKey, value });
-    const selectedTradesKey = `${selectionKey}:${tradesLimit}`;
+    const selectedTradesKey = selectionKey;
     const [selectedTradesState, setSelectedTradesState] = useState<{ key: string; trades: TradeHistory[] }>({
         key: selectedTradesKey,
         trades: [],
@@ -100,13 +100,16 @@ export const BotDetail = () => {
     const selectedTradesAbortRef = useRef<AbortController | null>(null);
 
     useEffect(() => {
-        if (connectionId && pair) {
-            selectBot(connectionId, pair, selectedConfig);
-            fetchGlobalData(connectionId);
-        }
+        if (!connectionId || !pair) return;
+        const timer = setTimeout(() => { void selectBot(connectionId, pair, selectedConfig); }, 0);
+        return () => { clearTimeout(timer); cancelInflight(); };
+    }, [connectionId, pair, selectedConfig, selectBot, cancelInflight]);
 
-        return () => cancelInflight();
-    }, [connectionId, pair, selectedConfig, selectBot, fetchGlobalData, cancelInflight]);
+    useEffect(() => {
+        if (!connectionId) return;
+        const timer = setTimeout(() => { void fetchGlobalData(connectionId); }, 0);
+        return () => clearTimeout(timer);
+    }, [connectionId, fetchGlobalData]);
 
     useEffect(() => {
         if (connectionId && activeTab === 'history') {
@@ -139,7 +142,7 @@ export const BotDetail = () => {
         const controller = new AbortController();
         selectedTradesAbortRef.current = controller;
         try {
-            const trades = await getTrades(connection, pair, tradesLimit, selectedConfig, controller.signal);
+            const trades = await getTrades(connection, pair, 100, selectedConfig, controller.signal);
             if (!controller.signal.aborted) {
                 setSelectedTradesState({ key: selectedTradesKey, trades });
             }
@@ -149,36 +152,19 @@ export const BotDetail = () => {
                 console.error('Failed to fetch selected trades', err);
             }
         }
-    }, [connection, pair, selectedConfig, tradesLimit, selectedTradesKey]);
+    }, [connection, pair, selectedConfig, selectedTradesKey]);
 
-    // Load on selection changes and refetch when a position opens or closes.
-    const prevPositionCount = useRef(globalPositions.length);
+    // Load marker trades on selection changes and refresh after position changes.
+    const selectedPairPositionCount = globalPositions.filter(position => position.pair === pair).length;
     useEffect(() => {
         if (!connection || !pair) return;
-        const positionCountChanged = globalPositions.length !== prevPositionCount.current;
-        prevPositionCount.current = globalPositions.length;
-        selectedTradesAbortRef.current?.abort();
-        const controller = new AbortController();
-        selectedTradesAbortRef.current = controller;
-        void getTrades(connection, pair, tradesLimit, selectedConfig, controller.signal)
-            .then(trades => {
-                if (!controller.signal.aborted) {
-                    setSelectedTradesState({ key: selectedTradesKey, trades });
-                }
-            })
-            .catch(err => {
-                if (!controller.signal.aborted && getErrorCode(err) !== 'ERR_CANCELED') {
-                    console.error('Failed to fetch selected trades', err);
-                }
-            });
-        if (positionCountChanged && connectionId) {
-            fetchGlobalTrades(connectionId, tradesLimit);
-        }
+        const timer = setTimeout(() => { void fetchSelectedTrades(); }, 0);
         return () => {
+            clearTimeout(timer);
             selectedTradesAbortRef.current?.abort();
             selectedTradesAbortRef.current = null;
         };
-    }, [connection, pair, selectedConfig, tradesLimit, selectedTradesKey, globalPositions.length, connectionId, fetchGlobalTrades]);
+    }, [connection, pair, selectedConfig, selectedTradesKey, selectedPairPositionCount, fetchSelectedTrades]);
 
     // Slow polling: detail + candles + positions/grid (5s, completion-based)
     const pollDetail = useCallback(async () => {

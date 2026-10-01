@@ -1,9 +1,10 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { StrictMode } from 'react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { BotDetail } from './BotDetail';
-import type { BotDetail as BotDetailType, RiskReferenceTrade, RiskStatus, TradeHistory } from '../types';
+import type { BotDetail as BotDetailType, Position, RiskReferenceTrade, RiskStatus, TradeHistory } from '../types';
 
 type PollingCall = {
     callback: () => void | Promise<unknown>;
@@ -206,7 +207,7 @@ const botStoreState = {
     ],
     connectionStatuses: {},
     streamStatuses: {},
-    globalPositions: [],
+    globalPositions: [] as Position[],
     globalTrades: [btcTrade, ethTrade],
     globalTradesConnectionId: 'conn-1' as string | null,
     globalGridOrders: [],
@@ -240,8 +241,8 @@ const ConfigSwitcher = () => {
     );
 };
 
-function renderBotDetail(initialEntries = ['/bot/conn-1/BTC%2FUSDT%3AUSDT?config=btc_breakout']) {
-    return render(
+function renderBotDetail(initialEntries = ['/bot/conn-1/BTC%2FUSDT%3AUSDT?config=btc_breakout'], strict = false) {
+    const route = () => (
         <MemoryRouter initialEntries={initialEntries}>
             <ConfigSwitcher />
             <Routes>
@@ -249,12 +250,17 @@ function renderBotDetail(initialEntries = ['/bot/conn-1/BTC%2FUSDT%3AUSDT?config
             </Routes>
         </MemoryRouter>
     );
+    const element = () => strict ? <StrictMode>{route()}</StrictMode> : route();
+    const rendered = render(element());
+    return { ...rendered, rerenderRoute: () => rendered.rerender(element()) };
 }
 
 describe('BotDetail trade history', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         pollingCalls.length = 0;
+        botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
+        botStoreState.globalPositions = [];
         botStoreState.globalTrades = [btcTrade, ethTrade];
         botStoreState.globalTradesConnectionId = 'conn-1';
         botStoreState.selectedBotDetail = selectedBotDetail;
@@ -262,6 +268,52 @@ describe('BotDetail trade history', () => {
         mockStore.getRiskStatus.mockResolvedValue([]);
         mockStore.getRiskStatusByConfig.mockResolvedValue({});
         mockStore.getTrades.mockResolvedValue([btcTrade]);
+    });
+
+    it('StrictMode에서도 상세·계좌·차트 마커를 한 번씩 조회하고 전체 거래 이력은 History 탭에서만 조회한다', async () => {
+        renderBotDetail(undefined, true);
+        await waitFor(() => {
+            expect(mockStore.selectBot).toHaveBeenCalledTimes(1);
+            expect(mockStore.fetchGlobalData).toHaveBeenCalledTimes(1);
+            expect(mockStore.getTrades).toHaveBeenCalledTimes(1);
+        });
+        expect(screen.getByTestId('chart-trades')).toHaveTextContent('BTC/USDT:USDT');
+        expect(mockStore.fetchGlobalTrades).not.toHaveBeenCalled();
+
+        await userEvent.click(screen.getByRole('button', { name: /Trade History/ }));
+        await waitFor(() => expect(mockStore.fetchGlobalTrades).toHaveBeenCalledWith('conn-1', 100));
+        expect(mockStore.getTrades).toHaveBeenCalledTimes(1);
+    });
+
+    it('직접 진입해 봇 목록이 비어 있어도 StrictMode에서 목록을 한 번만 요청한다', async () => {
+        botStoreState.bots = [];
+        renderBotDetail(undefined, true);
+        await waitFor(() => expect(mockStore.fetchBots).toHaveBeenCalledTimes(1));
+    });
+
+    it('다른 페어의 포지션 변화는 현재 차트 마커를 다시 조회하지 않는다', async () => {
+        const view = renderBotDetail();
+        await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+
+        botStoreState.globalPositions = [{
+            pair: 'ETH/USDT:USDT', strategy_id: 'eth_breakout', side: 'LONG',
+            amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
+            unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
+            stop_loss: null, take_profit: null, take_profit_percent: null,
+        }];
+        view.rerenderRoute();
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+        expect(mockStore.getTrades).toHaveBeenCalledTimes(1);
+    });
+
+    it('같은 연결의 봇을 전환할 때 계좌 전체 데이터는 다시 요청하지 않는다', async () => {
+        renderBotDetail();
+        await waitFor(() => expect(mockStore.fetchGlobalData).toHaveBeenCalledTimes(1));
+
+        await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
+        await waitFor(() => expect(mockStore.selectBot).toHaveBeenLastCalledWith('conn-1', 'BTC/USDT:USDT', 'beta'));
+        expect(mockStore.fetchGlobalData).toHaveBeenCalledTimes(1);
     });
 
     it('history 탭은 전체 거래 이력을 보여주고 차트 마커는 선택 pair 거래만 유지한다', async () => {

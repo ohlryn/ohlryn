@@ -145,6 +145,9 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
     const [isEditing, setIsEditing] = useState(false);
     const [editValue, setEditValue] = useState('');
     const [riskStatuses, setRiskStatuses] = useState<RiskStatus[]>([]);
+    const shownRiskStatuses = riskStatuses.filter(rs =>
+        rs.state !== 'disabled' || rs.reconcile_status === 'halted' || rs.reconcile_status === 'residual'
+    );
     const [riskExpanded, setRiskExpanded] = useState(false);
     const riskAbortRef = useRef<AbortController | null>(null);
 
@@ -225,7 +228,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                         </span>
                     )}
                     {/* Inline badges (항상 표시) */}
-                    {!isError && riskStatuses.map(rs => (
+                    {!isError && shownRiskStatuses.map(rs => (
                         <RiskBadge key={rs.strategy_id} status={rs} size="sm" />
                     ))}
                 </div>
@@ -330,9 +333,9 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
             </div>
 
             {/* Expanded: Strategy Risk Detail List (카드 클릭으로 토글) */}
-            {riskExpanded && !isError && riskStatuses.length > 0 && (
+            {riskExpanded && !isError && shownRiskStatuses.length > 0 && (
                 <div className="mt-2 ml-[3.25rem] space-y-1">
-                    {riskStatuses.map(rs => {
+                    {shownRiskStatuses.map(rs => {
                         const refAge = formatRefAge(rs.ref_generated_at);
                         return (
                             <div key={rs.strategy_id} className="flex items-center gap-2 text-xs">

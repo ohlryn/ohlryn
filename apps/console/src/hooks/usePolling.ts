@@ -25,7 +25,9 @@ export function usePolling(
         };
 
         if (immediate) {
-            void poll();
+            // Give a same-tick cleanup (including StrictMode's mount replay) a
+            // chance to cancel before the request reaches the server.
+            timeoutId = setTimeout(poll, 0);
         } else {
             timeoutId = setTimeout(poll, intervalMs);
         }

@@ -62,6 +62,7 @@ interface BotState {
 // Module-level state for Dashboard polling
 let pollTimeoutId: ReturnType<typeof setTimeout> | null = null;
 let pollingStopped = true;
+let pollingGeneration = 0;
 const BASE_POLL_INTERVAL = 5000;
 const MAX_POLL_INTERVAL = 60000;
 let currentPollInterval = BASE_POLL_INTERVAL;
@@ -110,21 +111,29 @@ export const useBotStore = create<BotState>((set, get) => ({
     startPolling: () => {
         if (!pollingStopped) return;
         pollingStopped = false;
+        const generation = ++pollingGeneration;
         currentPollInterval = BASE_POLL_INTERVAL;
 
         const scheduleNext = () => {
-            if (pollingStopped) return;
+            if (pollingStopped || generation !== pollingGeneration) return;
             pollTimeoutId = setTimeout(async () => {
+                if (pollingStopped || generation !== pollingGeneration) return;
                 await get().fetchBots();
                 scheduleNext();
             }, currentPollInterval);
         };
 
-        get().fetchBots().then(scheduleNext);
+        // The first StrictMode mount is torn down synchronously. Schedule its
+        // request so stopPolling can cancel it before it reaches the server.
+        pollTimeoutId = setTimeout(async () => {
+            await get().fetchBots();
+            scheduleNext();
+        }, 0);
     },
 
     stopPolling: () => {
         pollingStopped = true;
+        pollingGeneration++;
         if (pollTimeoutId !== null) {
             clearTimeout(pollTimeoutId);
             pollTimeoutId = null;
@@ -189,11 +198,11 @@ export const useBotStore = create<BotState>((set, get) => ({
         refreshAbortController?.abort();
         isRefreshing = false;
 
-        set({ isLoading: true, error: null });
+        set({ selectedBotDetail: null, selectedBotCandles: [], isLoading: true, error: null });
 
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) {
-            set({ error: 'Connection not found' });
+            set({ error: 'Connection not found', isLoading: false });
             return;
         }
 
@@ -201,25 +210,26 @@ export const useBotStore = create<BotState>((set, get) => ({
         selectAbortController = controller;
 
         try {
-            const [detail, candles] = await Promise.all([
-                getBotDetail(conn, pair, controller.signal, configName),
-                getCandles(conn, pair, 0, 0, controller.signal, configName)
+            await Promise.all([
+                getBotDetail(conn, pair, controller.signal, configName).then(detail => {
+                    if (controller.signal.aborted) return;
+                    set({
+                        selectedBotDetail: detail,
+                        isLoading: false,
+                        error: null,
+                        connectionStatuses: {
+                            ...get().connectionStatuses,
+                            [connectionId]: { status: 'connected', lastSeen: Date.now() },
+                        },
+                    });
+                }),
+                getCandles(conn, pair, 0, 0, controller.signal, configName).then(candles => {
+                    if (!controller.signal.aborted) set({ selectedBotCandles: candles });
+                }),
             ]);
-
-            if (controller.signal.aborted) return;
-
-            set({
-                selectedBotDetail: detail,
-                selectedBotCandles: candles,
-                isLoading: false,
-                error: null,
-                connectionStatuses: {
-                    ...get().connectionStatuses,
-                    [connectionId]: { status: 'connected', lastSeen: Date.now() },
-                },
-            });
         } catch (err) {
             if (isAbortError(err)) return;
+            controller.abort();
             set({
                 error: formatError(err),
                 isLoading: false,
@@ -228,10 +238,13 @@ export const useBotStore = create<BotState>((set, get) => ({
                     [connectionId]: { status: 'error', error: formatError(err) },
                 },
             });
+        } finally {
+            if (selectAbortController === controller) selectAbortController = null;
         }
     },
 
     refreshBot: async (connectionId: string, pair: string, configName?: string) => {
+        if (selectAbortController && !selectAbortController.signal.aborted) return;
         if (isRefreshing) return;
         isRefreshing = true;
 
@@ -336,7 +349,6 @@ export const useBotStore = create<BotState>((set, get) => ({
             await Promise.all([
                 get().selectBot(connectionId, pair, strategyId),
                 get().fetchGlobalData(connectionId),
-                get().fetchGlobalTrades(connectionId),
             ]);
         } catch (err) {
             set({ error: formatError(err) });
@@ -426,7 +438,6 @@ export const useBotStore = create<BotState>((set, get) => ({
             await apiCloseAllPositions(conn);
             await Promise.all([
                 get().fetchGlobalData(connectionId),
-                get().fetchGlobalTrades(connectionId),
             ]);
         } catch (err) {
             set({ error: formatError(err) });
@@ -448,7 +459,6 @@ export const useBotStore = create<BotState>((set, get) => ({
             await Promise.all([
                 get().refreshBot(connectionId, pair, configName),
                 get().fetchGlobalData(connectionId),
-                get().fetchGlobalTrades(connectionId),
             ]);
         } catch (err) {
             set({ error: formatError(err) });
@@ -466,7 +476,6 @@ export const useBotStore = create<BotState>((set, get) => ({
             await Promise.all([
                 get().refreshBot(connectionId, pair, configName),
                 get().fetchGlobalData(connectionId),
-                get().fetchGlobalTrades(connectionId),
             ]);
         } catch (err) {
             set({ error: formatError(err) });
@@ -484,7 +493,6 @@ export const useBotStore = create<BotState>((set, get) => ({
             await Promise.all([
                 get().refreshBot(connectionId, pair, configName),
                 get().fetchGlobalData(connectionId),
-                get().fetchGlobalTrades(connectionId),
             ]);
         } catch (err) {
             set({ error: formatError(err) });
