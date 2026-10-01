@@ -1,7 +1,9 @@
 import { useParams, useNavigate } from 'react-router-dom';
+import { useEffect } from 'react';
 import { useBotStore } from '../store/botStore';
 import { useConnectionStore } from '../store/connectionStore';
 import { BotCard } from '../components/BotCard';
+import { botDetailRoute } from '../utils/botRoute';
 import { ArrowLeft, RefreshCw, BarChart3 } from 'lucide-react';
 
 export const ConnectionDetail = () => {
@@ -12,6 +14,11 @@ export const ConnectionDetail = () => {
 
     const connection = connections.find(c => c.id === connectionId);
     const connectionBots = bots.filter(b => b.connectionId === connectionId);
+    const connectionStatus = connectionId ? connectionStatuses[connectionId] : undefined;
+
+    useEffect(() => {
+        if (connectionId && !connectionStatus) void fetchBots();
+    }, [connectionId, connectionStatus, fetchBots]);
 
     if (!connection) {
         return <div className="p-8 text-white">Connection not found</div>;
@@ -63,9 +70,9 @@ export const ConnectionDetail = () => {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
                 {connectionBots.map((bot) => (
                     <BotCard
-                        key={`${bot.connectionId}-${bot.pair}`}
+                        key={`${bot.connectionId}-${bot.pair}-${bot.config_name}`}
                         bot={bot}
-                        onClick={(connectionId, pair) => navigate(`/bot/${connectionId}/${encodeURIComponent(pair)}`)}
+                        onClick={() => navigate(botDetailRoute(bot))}
                     />
                 ))}
             </div>

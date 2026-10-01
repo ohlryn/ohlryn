@@ -246,7 +246,7 @@ def build_reference_producers(document: dict, *, config_root: Path) -> dict[str,
     if not workspace_path.is_absolute():
         workspace_path = (config_root / workspace_path).resolve()
     catalog = StrategyLoader(IStrategy).load(  # type: ignore[type-abstract]
-        WorkspaceStrategySource(workspace_path),
+        WorkspaceStrategySource(workspace_path, direct=workspace.get("layout") == "direct"),
         attested_sources=True,
     )
     engine_version = _engine_version()

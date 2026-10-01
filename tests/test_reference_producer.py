@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 from _bot_configs import bot
@@ -16,6 +17,7 @@ from _bot_configs import bot
 from ohlryn.application.reference.producer import (
     ReferenceRefreshContext,
     assess_reference_producer,
+    build_reference_producers,
     plan_reference_refresh,
     refresh_bot,
 )
@@ -29,6 +31,34 @@ def _producer(strategy_revision: str = "strategy-a") -> dict:
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"))
     return {**payload, "fingerprint": hashlib.sha256(encoded.encode()).hexdigest()}
+
+
+@pytest.mark.parametrize("layout", ["direct", "nested"])
+def test_reference_producer_reads_workspace_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str
+) -> None:
+    workspace = tmp_path / "payload" / "strategies"
+    source_dir = workspace if layout == "direct" else workspace / "strategies"
+    source_dir.mkdir(parents=True)
+    (source_dir / "sample.py").write_text(
+        "from ohlryn.strategy import IStrategy\n"
+        "class SampleStrategy(IStrategy):\n"
+        "    async def calculate_indicators(self, pair, dataframe): return dataframe\n"
+        "    async def calculate_entry_trend(self, pair, dataframe): return dataframe\n"
+        "    async def calculate_exit_trend(self, pair, dataframe): return dataframe\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("ohlryn.application.reference.producer._engine_version", lambda: "a" * 64)
+
+    producers = build_reference_producers(
+        {
+            "workspace": {"source": "external", "path": "strategies", "layout": layout},
+            "strategies": [{"id": "sample", "class_name": "SampleStrategy"}],
+        },
+        config_root=workspace.parent,
+    )
+
+    assert len(producers["sample"]["strategy_source_fingerprint"]) == 64
 
 
 def test_automatic_reference_refresh_refuses_a_source_without_public_approval(

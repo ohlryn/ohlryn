@@ -5,6 +5,7 @@ import { useBotStore } from '../store/botStore';
 import { useBotPreferencesStore } from '../store/botPreferencesStore';
 import { ChevronDown, Settings, LayoutDashboard, Bot, BarChart3, Code, ScrollText, Check, AlertTriangle, Globe, Wallet } from 'lucide-react';
 import { ConnectionManager } from './ConnectionManager';
+import { botDetailRoute } from '../utils/botRoute';
 
 const formatUptime = (seconds: number): string => {
     const d = Math.floor(seconds / 86400);
@@ -84,7 +85,7 @@ export const Navbar = () => {
         } else if (location.pathname.startsWith('/logs')) {
             navigate(`/logs/${connId}`);
         } else if (connBots.length > 0) {
-            navigate(`/bot/${connId}/${encodeURIComponent(connBots[0].pair)}`);
+            navigate(botDetailRoute(connBots[0]));
         } else {
             navigate(`/performance/${connId}`);
         }
@@ -94,19 +95,21 @@ export const Navbar = () => {
         if (currentConnectionId) {
             const connBots = bots.filter(b => b.connectionId === currentConnectionId);
             if (connBots.length > 0) {
-                navigate(`/bot/${currentConnectionId}/${encodeURIComponent(connBots[0].pair)}`);
+                navigate(botDetailRoute(connBots[0]));
                 return;
             }
+            navigate(`/bots/${currentConnectionId}`);
+            return;
         }
         // Fallback: use first connection with bots
         for (const conn of connections) {
             const connBots = bots.filter(b => b.connectionId === conn.id);
             if (connBots.length > 0) {
-                navigate(`/bot/${conn.id}/${encodeURIComponent(connBots[0].pair)}`);
+                navigate(botDetailRoute(connBots[0]));
                 return;
             }
         }
-        navigate('/');
+        navigate(connections.length > 0 ? `/bots/${connections[0].id}` : '/');
     };
 
     const handleNavPerformance = () => {

@@ -4,13 +4,13 @@ import clsx from 'clsx';
 
 interface BotCardProps {
     bot: BotStatusWithConnection;
-    onClick?: (connectionId: string, pair: string) => void;
+    onClick?: () => void;
 }
 
 export const BotCard = ({ bot, onClick }: BotCardProps) => {
     return (
         <div
-            onClick={onClick ? () => onClick(bot.connectionId, bot.pair) : undefined}
+            onClick={onClick}
             className={`bg-surface rounded-xl p-6 border border-border-subtle transition-all group relative shadow-card ${onClick ? 'hover:border-blue-500/40 cursor-pointer hover:shadow-card-hover hover:-translate-y-0.5 hover:shadow-glow' : 'opacity-80'}`}
         >
             <div className="absolute top-4 right-4 flex gap-2">
@@ -46,7 +46,8 @@ export const BotCard = ({ bot, onClick }: BotCardProps) => {
                     <h3 className="text-xl font-bold text-white group-hover:text-blue-400 transition-colors">
                         {bot.pair}
                     </h3>
-                    <p className="text-gray-500 text-sm">{bot.strategy_name}</p>
+                    <p className="text-gray-300 text-sm">{bot.config_name}</p>
+                    <p className="text-gray-500 text-xs">{bot.strategy_name}</p>
                 </div>
             </div>
 
