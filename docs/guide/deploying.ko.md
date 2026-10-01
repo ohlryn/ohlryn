@@ -30,6 +30,7 @@ ohlryn deploy plan --deploy deploy.toml --bot demo
 `configs/`에 실행 문서, `data/`에 시장 데이터, `.ohlryn/`에 생성 상태를 둔다.
 `ohlryn.toml`이 기본 경로를 정하고 전략 문서의 `workspace.path`가 이를 덮어쓸 수
 있다. Candidate는 설치된 CLI의 정확한 Git revision·엔진 wheel·의존성 lock을 담는다.
+후보는 데이터 수집·실거래·운영 서버를 묶은 `ohlryn[deploy]` runtime을 잠근다.
 Editable CLI는 깨끗한 로컬 Git checkout의 현재 커밋을 사용하며 원격 URL이 필요 없다.
 후보를 만들기 전에 해당 checkout이 의도한 브랜치에 있는지 확인한다.
 Wheel에서 설치했다면 `build-candidate`에 `--engine git+URL@FULL_40_CHARACTER_COMMIT`을
@@ -46,11 +47,15 @@ live bot을 시작하거나 거래소에 접속하거나 배포하지 않는다.
 `build-candidate`는 영어 5단계 진행 화면으로 capsule 준비, 로컬 기존 데이터 확인,
 로컬 백테스트, 대상 환경 검증, 후보 봉인을 표시한다. 로컬 입력 확인은 다운로드하지
 않으며 원격 대상의 데이터 확인·갱신은 로컬 백테스트 성공 뒤에 실행된다. 원격 단계는
-서버에서 백테스트를 실행하거나 live bot을 바꾸지 않는다. TTY에서는 현재 단계 한 줄이
-갱신되고, 출력을 리다이렉트하면 단계 시작·완료와 제한된 진행 메시지가 새 줄로 남는다.
-종목과 timeframe별 상세 내역은 `build-candidate --verbose`에서 볼 수 있다. 완료
-출력에는 후보와 capsule digest, 기존 성과 지표, 로컬·서버 데이터 지문, `Not deployed`,
-다음 `deploy plan` 명령이 나온다. 실패한 후보는 봉인되거나 배포되지 않는다.
+서버에서 백테스트를 실행하거나 live bot을 바꾸지 않는다. TTY에서는 현재 단계 아래에
+세부 진행과 하위 명령 메시지가 임시로 보이고, 단계가 끝나면 지워진다. 완료된 단계와
+각 소요 시간은 남는다. 출력을 리다이렉트하면 단계 시작·완료와 제한된 진행 메시지가
+새 줄로 남는다. 설치된 패키지 목록은 기본 출력에서 숨기고, 종목과 timeframe별
+영구 상세 내역과 함께 `build-candidate --verbose`에서 볼 수 있다.
+완료 출력은 후보 digest, 로컬·서버 데이터 파일 수와 짧은 지문,
+백테스트 기간·CAGR·MDD·거래 수, 미배포 상태, 다음 `deploy plan` 명령을 표시한다.
+`--verbose`에는 전체 지문과 지표가 나온다. 다음 명령으로 `deploy apply`가, 선택적
+미리보기로 `deploy plan`이 표시된다. 실패한 후보는 봉인되거나 배포되지 않는다.
 
 이후 후보에 쓸 엔진을 업데이트하려면 설치된 CLI를 업그레이드하고 새 후보를
 빌드한다. 기존 후보에는 봉인된 엔진과 의존성이 그대로 남는다. Apply는 재빌드하지 않는다.
@@ -251,25 +256,36 @@ run이 정리되거나 손상됐으면 다시 실행한다. CLI와 선택한 엔
 지원해야 하며, 구형 대상 엔진은 import 점검에서 거부된다.
 로컬 전용 봇은 기존 동일 capsule 검증 경로를 유지한다.
 
-`deploy plan`은 manifest, 로컬 candidate 저장소와 원격 봇의 대상 registry를
+`deploy plan`은 **선택적 읽기 전용 미리보기**다. `deploy apply`를 실행하기 전에
+반드시 거칠 필요는 없다. `apply`가 같은 후보·변경·성과 요약을 보여주고 서버 상태를
+다시 확인한 다음 배포 여부를 묻는다. `plan`은 manifest, 로컬 candidate 저장소와 원격 봇의 대상 registry를
 조회한다. Candidate 빌드, 업로드, 백테스트, unit·registry 변경, receipt 작성은
 하지 않는다. Digest를 지정하지 않으면 현재 프로젝트와 일치하는 candidate 및 정확한
 배포 단계는 아직 알 수 없다. 출력에 빌드 또는 candidate 선택이 필요하다고 표시된다.
 원격 registry 조회 실패는 첫 배포로 간주하지 않고 미확인으로 표시한다.
-Candidate를 선택하면 이전·현재 성적, 데이터 지문, 실제 배포 단계를 plan에서
-확인할 수 있다. 백테스트 기간이 다르면 이를 표시하며, 두 성적의 차이를 전략
-변경 효과만으로 해석해서는 안 된다.
+Candidate를 선택하면 현재 활성 후보와 새 후보, 엔진·전략 소스·의존성·문서 변경,
+이전·새 후보의 기간/CAGR/MDD/거래 수, 로컬·서버 데이터 지문을 구획별로 볼 수 있다.
+기본 화면에는 대상 service·관리 환경 파일 수·배포 단계 수와 실행 흐름만 표시한다.
+`--verbose`는 전체 성적·변경
+필드·단계 이름을, `--show-commands`는 실제 실행 명령까지 표시한다. plan은 읽기
+전용이며 apply는 대상 상태를 다시 확인한다. 백테스트 기간이 다르면 이를 표시하며,
+두 성적의 차이를 전략 변경 효과만으로 해석해서는 안 된다.
 
 ```bash
 ohlryn deploy plan --deploy deploy.toml --bot bot_a
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --verbose
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-commands
 ```
 
 `deploy apply`에는 이미 검증된 `--candidate DIGEST`가 필요하다. 대상 registry를
-다시 조회한 뒤 전송·검증·재시작 순서로 실행한다. 터미널에서는 실행 전 확인을
-묻는다. 스크립트에서는 `--yes`를 지정해야 하며, 터미널도 `--yes`도 없으면
-배포 전에 종료한다. `--yes`는 질문만 생략한다. Apply는 대상의 현재 상태를
-다시 확인하므로 이전 plan은 저장된 실행 약속이 아니다.
+조회하고 새 후보·현재 후보·성적·변경 내용과 실행 요약을 먼저 보여준다. 터미널에서는
+그 내용을 본 뒤 확인을 묻는다. 거절하면 receipt나 서버 변경이 없다. 스크립트에서는
+`--yes`를 지정해야 하며, 터미널도 `--yes`도 없으면 배포 전에 종료한다. `--yes`는
+질문만 생략한다. 확인 직후 대상 상태를 다시 읽어 검토 중 바뀌었다면 중단한다.
+실행은 release 전송·검증, 후보 활성화, 서비스 설치, 재시작·상태 확인의 단계로
+표시하고, 완료 시 활성 후보와 receipt 경로를 출력한다. 이전 `plan`은 저장된
+실행 약속이 아니다.
 
 ```bash
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>

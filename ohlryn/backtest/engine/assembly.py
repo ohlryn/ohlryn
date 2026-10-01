@@ -52,6 +52,7 @@ from ohlryn.backtest.engine.parameters import (
     validate_strategy_parameters,
 )
 from ohlryn.backtest.inputs import resolve_location
+from ohlryn.backtest.schedule_contract import EngineAssemblyError, _require_schedule_shape
 from ohlryn.backtest.spec import (
     BacktestSpec,
     InstrumentSpec,
@@ -114,18 +115,6 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         "execution_policy",
     }
 )
-# What one resolved schedule window is. The authoring schema describes it,
-# while assembly checks the runtime value after inline or file resolution.
-_SCHEDULE_WINDOW_FIELDS = frozenset({"start", "end", "params", "source"})
-_SCHEDULE_WINDOW_REQUIRED = frozenset({"start", "end", "params"})
-
-
-class EngineAssemblyError(ValueError):
-    """Any reason a specification could not be turned into a runnable engine.
-
-    One type because the caller's move is the same for all of them: nothing ran,
-    and the configuration has to change before anything will.
-    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -499,47 +488,6 @@ def _quote_of(instrument_id: str) -> str | None:
     _base, separator, remainder = instrument_id.partition("/")
     quote, colon, settlement = remainder.partition(":")
     return quote if separator and colon and quote == settlement else None
-
-
-def _require_schedule_shape(schedule: object) -> None:
-    """Refuse a schedule this layer cannot read, rather than stepping over it.
-
-    Skipping a window that is not the expected shape is the worse half of the
-    problem: the run assembles, reports nothing wrong, and fails inside the loop
-    where the document that caused it is no longer in view. A mapping is the
-    sharpest case -- iterating it walks its keys, so every window disappears
-    while the configuration still says a schedule is in force.
-    """
-
-    if schedule is None:
-        return
-    if isinstance(schedule, Mapping) or not isinstance(schedule, (list, tuple)):
-        raise EngineAssemblyError("strategy parameter_schedule must be a list of windows")
-    for index, window in enumerate(schedule):
-        label = f"strategy parameter_schedule window {index}"
-        if not isinstance(window, Mapping):
-            raise EngineAssemblyError(f"{label} must be an object")
-        # An unread field is reported before a missing one: a window carrying
-        # the canonical schedule document's own vocabulary is missing `params`
-        # and naming `parameters`, and only the second says what went wrong.
-        unread = sorted(set(window) - _SCHEDULE_WINDOW_FIELDS)
-        if unread:
-            raise EngineAssemblyError(
-                f"{label} states {unread[0]!r}, which this runtime does not read; "
-                f"the canonical schedule document spells a window differently"
-            )
-        missing = sorted(_SCHEDULE_WINDOW_REQUIRED - set(window))
-        if missing:
-            raise EngineAssemblyError(f"{label} requires field: {missing[0]}")
-        if not isinstance(window["params"], Mapping):
-            raise EngineAssemblyError(f"{label} params must be an object")
-        if "source" in window and window["source"] not in {
-            "wfa",
-            "prefix",
-            "bridge",
-            "carry_forward",
-        }:
-            raise EngineAssemblyError(f"{label} source is unknown")
 
 
 def _is_positive_number(value: object) -> bool:

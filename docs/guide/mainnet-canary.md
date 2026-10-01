@@ -11,10 +11,10 @@ through the read-only stages below.
 
 ## Install and bind one known runtime
 
-Install the live and server extras:
+Install the deployment runtime:
 
 ```bash
-uv sync --extra live --extra server
+uv sync --extra deploy
 ```
 
 Start the live process with the approved config in one terminal. The normal

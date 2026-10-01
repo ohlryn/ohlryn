@@ -13,7 +13,7 @@ installation. The host fixture downloads pinned uv and locked binary dependencie
 From the repository root (choose a new output path):
 
 ```sh
-uv run --locked --extra test python examples/standalone-deploy/prototype.py \
+uv run --locked --group test python examples/standalone-deploy/prototype.py \
   /tmp/ohlryn-q0-example
 ```
 
@@ -29,7 +29,7 @@ under `/output/venv`, a source origin under `/input/payload/workspace`, and
 Focused checks (no Docker or Vector checkout required):
 
 ```sh
-uv run --locked --extra test pytest \
+uv run --locked --group test pytest \
   tests/test_deployment_contract.py tests/test_deployment_prototype.py -q
 ```
 
@@ -42,7 +42,7 @@ After committing the Q1 implementation, run the production modules against a
 clean disposable Linux container:
 
 ```sh
-uv run --locked --extra test python examples/standalone-deploy/materialize.py \
+uv run --locked --group test python examples/standalone-deploy/materialize.py \
   /tmp/ohlryn-q1-example
 ```
 

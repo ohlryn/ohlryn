@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import shlex
 import subprocess
 from pathlib import Path, PurePosixPath
@@ -132,6 +133,58 @@ def test_candidate_plan_checks_before_activate_and_restart(tmp_path: Path) -> No
         "restart the bot on the new release"
     )
     assert plan.candidate_digest == candidate["digest"]
+
+
+def test_candidate_plan_waits_for_a_stable_bot_before_success(tmp_path: Path) -> None:
+    plan, _candidate_document = _plan(tmp_path)
+
+    assert plan.steps[-1].label == "verify the bot stays running for 10 seconds"
+
+
+@pytest.mark.parametrize("scenario", ["healthy", "stopped", "restarted"])
+def test_deploy_stability_check_rejects_a_startup_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
+) -> None:
+    plan, _candidate_document = _plan(tmp_path)
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    ticks = tmp_path / "ticks"
+    ticks.write_text("0")
+    systemctl = commands / "systemctl"
+    systemctl.write_text(
+        "#!/bin/sh\n"
+        'ticks=$(cat "$CHECK_TICKS")\n'
+        'if [ "$1" = is-active ]; then\n'
+        '  if [ "$CHECK_SCENARIO" = stopped ] && [ "$ticks" -ge 3 ]; then\n'
+        "    echo failed; exit 3\n"
+        "  fi\n"
+        "  echo active; exit 0\n"
+        "fi\n"
+        'if [ "$3" = MainPID ]; then\n'
+        '  if [ "$CHECK_SCENARIO" = restarted ] && [ "$ticks" -ge 3 ]; then\n'
+        "    echo 222\n"
+        "  else\n"
+        "    echo 111\n"
+        "  fi\n"
+        "else\n"
+        "  echo 0\n"
+        "fi\n"
+    )
+    systemctl.chmod(0o755)
+    sleep = commands / "sleep"
+    sleep.write_text(
+        '#!/bin/sh\nticks=$(cat "$CHECK_TICKS")\necho $((ticks + 1)) > "$CHECK_TICKS"\n'
+    )
+    sleep.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
+    monkeypatch.setenv("CHECK_TICKS", str(ticks))
+    monkeypatch.setenv("CHECK_SCENARIO", scenario)
+
+    command = shlex.split(plan.steps[-1].argv[2])
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+
+    assert (result.returncode == 0) is (scenario == "healthy")
+    assert int(ticks.read_text()) == (10 if scenario == "healthy" else 3)
 
 
 def test_candidate_plan_installs_environment_before_doctor(tmp_path: Path) -> None:
@@ -449,7 +502,7 @@ def _deploy_cli_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(
         "ohlryn.application.live.deploy_receipt.candidate_comparison",
-        lambda _manifest, _plan: [],
+        lambda _manifest, _plan, **_kwargs: [],
     )
     monkeypatch.setattr(
         "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
@@ -510,7 +563,7 @@ def test_deploy_yes_runs_steps_in_order_and_records_the_local_ref(
 
 
 def test_deploy_failure_stops_at_the_failed_step_and_records_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from ohlryn.cli import main
 
@@ -556,6 +609,10 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
         "exit_code": 23,
     }
     assert [item["status"] for item in uploaded] == ["failed"]
+    captured = capsys.readouterr()
+    assert "Failed in [1/4] Ship release at step 1/" in captured.err
+    assert "Receipt:" in captured.err
+    assert "Deployment complete:" not in captured.out
 
 
 def _exec_start(unit_text: str) -> list[str]:

@@ -200,7 +200,12 @@ def _build_candidate_for_bot(
             execution_directory = local_store.publish_capsule(candidate_root, staged_local)
 
         verify_root = scratch / "verify"
-        materialize_capsule(execution_directory, verify_root, expected_digest=execution["digest"])
+        materialize_capsule(
+            execution_directory,
+            verify_root,
+            expected_digest=execution["digest"],
+            show_install_details=progress is None or progress.verbose,
+        )
         release = verify_root / "releases" / execution["digest"]
         frozen_data = scratch / "data"
         if progress:
@@ -222,6 +227,7 @@ def _build_candidate_for_bot(
                 data_command,
                 progress.event,
                 heartbeat=progress.tick,
+                log=progress.log,
                 env={**os.environ, "OHLRYN_PROGRESS": "jsonl", "OHLRYN_PROGRESS_LOCATION": "local"},
                 verbose=progress.verbose,
             )
@@ -274,6 +280,7 @@ def _build_candidate_for_bot(
                     backtest_command,
                     progress.event,
                     heartbeat=progress.tick,
+                    log=progress.log,
                     verbose=progress.verbose,
                 )
             else:
@@ -430,10 +437,9 @@ def _lock_candidate_runtime(
     if shutil.which("uv") is None:
         raise LiveConfigError("candidate build needs uv to lock runtime dependencies")
     directory.mkdir()
-    # The candidate release itself prepares public candles before verification
-    # and its reference timer refreshes them later. Both need the same optional
-    # HTTP transport sealed into the target dependency closure.
-    requirements = [f"ohlryn[download] @ {source}", *dependencies]
+    # The package owns the complete deployment dependency contract. A new
+    # required runtime capability must be added there, not remembered here.
+    requirements = [f"ohlryn[deploy] @ {source}", *dependencies]
     entries = ",\n".join(f"  {json.dumps(item, ensure_ascii=False)}" for item in requirements)
     (directory / "pyproject.toml").write_text(
         '[project]\nname = "ohlryn-candidate-runtime"\nversion = "0.0.0"\n'
@@ -443,7 +449,13 @@ def _lock_candidate_runtime(
     )
     command = ["uv", "--no-config", "lock", "--directory", str(directory)]
     if progress:
-        run_streamed(command, progress.event, heartbeat=progress.tick, verbose=progress.verbose)
+        run_streamed(
+            command,
+            progress.event,
+            heartbeat=progress.tick,
+            log=progress.log,
+            verbose=progress.verbose,
+        )
     else:
         subprocess.run(command, check=True, capture_output=True, text=True)
     return directory

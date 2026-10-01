@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from enum import StrEnum
 from functools import cache
-from typing import Never, cast
+from typing import TYPE_CHECKING, Never, cast
 from zoneinfo import ZoneInfo
 
-import numpy as np
-import pandas as pd
-
 from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
+
+if TYPE_CHECKING:
+    import numpy as np
+    import pandas as pd
 
 _MINUTES_PER_DAY = 24 * 60
 _MINUTES_PER_WEEK = 7 * _MINUTES_PER_DAY
@@ -136,6 +137,7 @@ def _nyse_schedule_year(year: int) -> dict[date, SessionBounds]:
     exchange session, and every crypto run is such a process: ``always_open``
     answers without it.
     """
+    import pandas as pd
     import pandas_market_calendars as mcal
 
     schedule = mcal.get_calendar("NYSE").schedule(
@@ -252,6 +254,9 @@ def intervals_overlap_open(
 ) -> np.ndarray:
     """Return a mask for intervals containing an order-eligible instant."""
 
+    import numpy as np
+    import pandas as pd
+
     if not isinstance(starts, pd.DatetimeIndex) or starts.tz is None:
         raise ValueError("calendar interval starts must be an aware DatetimeIndex")
     if starts.hasnans:
@@ -292,6 +297,8 @@ def _nyse_intervals_overlap_open(
     duration: timedelta,
     closure_overrides: Collection[date],
 ) -> np.ndarray:
+    import numpy as np
+
     result = np.zeros(len(starts), dtype=bool)
     for index, start in enumerate(starts):
         start_at = start.to_pydatetime()
@@ -350,6 +357,8 @@ def _raise_unsupported_session_bounds_profile(calendar_id: object) -> Never:
 
 @cache
 def _minutes_to_next_open(calendar_id: CalendarId) -> np.ndarray:
+    import numpy as np
+
     open_mask = np.fromiter(
         (
             _is_local_minute_eligible(

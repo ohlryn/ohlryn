@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from ohlryn.backtest._validation import _require_mapping, _require_sequence
+from ohlryn.backtest.schedule_contract import EngineAssemblyError, _require_schedule_shape
 from ohlryn.backtest.spec import (
     MAX_INTEGER_DIGITS,
     MAX_NESTING_DEPTH,
@@ -87,8 +88,6 @@ def resolve_backtest_document(
     ``text`` lets a caller resolve an in-memory edit of the document at that
     path, as a walk-forward search does for each candidate.
     """
-
-    from ohlryn.backtest.engine.assembly import EngineAssemblyError, _require_schedule_shape
 
     path = Path(path).resolve()
     if text is None:

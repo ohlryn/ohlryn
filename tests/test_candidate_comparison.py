@@ -211,6 +211,13 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
     assert any("total_return: 0.1" in line for line in lines)
     assert any("total_return: 0.2" in line for line in lines)
 
+    compact = candidate_comparison(manifest, plan, compact=True)
+    assert any("Documents: " in line and " changed" in line for line in compact)
+    assert any("Backtest periods differ" in line for line in compact)
+    assert any(line.startswith("Previous candidate ") for line in compact)
+    assert any(line.startswith("New candidate ") for line in compact)
+    assert not any("total_return:" in line for line in compact)
+
 
 def test_comparison_reports_a_pruned_previous_candidate_instead_of_silence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

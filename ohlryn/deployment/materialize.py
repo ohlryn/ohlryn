@@ -42,6 +42,7 @@ def materialize_capsule(
     expected_digest: str,
     python: str = sys.executable,
     uv: str = "uv",
+    show_install_details: bool = True,
 ) -> dict:
     """Materialize locally; a remote host uses the identical shipped bootstrap."""
     executable = shutil.which(uv)
@@ -63,7 +64,14 @@ def materialize_capsule(
             executable,
         ],
     )
-    result = json.loads(subprocess.check_output(command, text=True, env=uv_environment()))
+    result = json.loads(
+        subprocess.check_output(
+            command,
+            text=True,
+            env=uv_environment(),
+            stderr=None if show_install_details else subprocess.PIPE,
+        )
+    )
     verify(result["receipt"])
     return result
 

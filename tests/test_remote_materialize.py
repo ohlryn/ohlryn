@@ -402,6 +402,11 @@ def test_remote_verification_checks_imports_without_backtest_or_reverse_copy(
         assert result["receipt"] == receipt
         assert result["check"] == "strategy-imports"
         assert any("resolve_fingerprints" in c[2] for c in calls if c[0] == "ssh")
+        assert any(
+            "from ohlryn.server.deployment import serving_attachment" in c[2]
+            for c in calls
+            if c[0] == "ssh"
+        )
         assert any("candidate-data" in c[2] for c in calls if c[0] == "ssh")
     assert not any(" backtest " in c[2] for c in calls if c[0] == "ssh")
     assert all(c[-1].startswith(_SERVER.host + ":") for c in calls if c[0] == "scp")

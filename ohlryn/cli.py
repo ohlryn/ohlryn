@@ -401,6 +401,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--show-commands", action="store_true", help="Show every command in the plan."
     )
     deploy.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Show full candidate metrics and changed fields in plan or apply.",
+    )
+    deploy.add_argument(
         "--receipt-dir",
         type=Path,
         help=(
@@ -520,7 +525,7 @@ def build_parser() -> argparse.ArgumentParser:
             "status is 1 when any strategy failed."
         ),
     )
-    from ohlryn.application.live.deploy import DEFAULT_ROOT
+    from ohlryn.application.root import SERVER_DEFAULT_ROOT
 
     refresh_reference.add_argument("--config", type=Path, required=True, help="The bot document.")
     refresh_reference.add_argument(
@@ -531,7 +536,7 @@ def build_parser() -> argparse.ArgumentParser:
     refresh_reference.add_argument(
         "--root",
         type=Path,
-        help=f"Overrides OHLRYN_ROOT (server default {DEFAULT_ROOT}).",
+        help=f"Overrides OHLRYN_ROOT (server default {SERVER_DEFAULT_ROOT}).",
     )
     refresh_reference.set_defaults(func=run_reference_refresh_command)
 
@@ -1623,10 +1628,6 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
                 "deploy apply error: confirmation requires a terminal; pass --yes", file=sys.stderr
             )
             return 2
-        answer = input(f"Build, verify and deploy {args.bot}? [y/N] ").strip().lower()
-        if answer not in {"y", "yes"}:
-            print("deploy apply cancelled")
-            return 0
     return run_deploy_command(args)
 
 
@@ -1651,10 +1652,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
     import subprocess
 
     from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
-    from ohlryn.application.live.deploy_receipt import (
-        candidate_comparison,
-        candidate_performance_lines,
-    )
+    from ohlryn.application.live.deploy_receipt import candidate_review_lines
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import build_deploy_plan
@@ -1674,31 +1672,29 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
         print(f"deploy plan error: {exc}", file=sys.stderr)
         return 2
 
-    print(f"bot {bot.name} -> {'local' if bot.is_local else bot.server}")
+    print(f"Deployment plan: {bot.name} -> {'local' if bot.is_local else bot.server}")
     if bot.candidate_root is None:
-        print("candidate: unavailable (no candidate store)")
+        print("Candidate: unavailable (no candidate store)")
     elif args.candidate is None:
         directory = bot.candidate_root / "candidates"
         try:
             with os.scandir(directory) as entries:
                 count = sum(entry.name.endswith(".json") for entry in entries)
         except FileNotFoundError:
-            print("candidate: 0 candidate files found locally; current project match unknown")
+            print("Candidate: none found locally; build or select one")
         except OSError as exc:
-            print(f"candidate: local lookup failed: {exc}")
+            print(f"Candidate: local lookup failed: {exc}")
         else:
-            print(
-                f"candidate: {count} candidate files found locally; current project match unknown"
-            )
+            print(f"Candidate: {count} stored locally; select one with --candidate")
     else:
         try:
             candidate = local_store.read_candidate(bot.candidate_root, args.candidate)
-            print(f"candidate: {candidate['digest']} published locally")
+            print(f"Candidate: {candidate['digest']} (stored locally)")
         except (OSError, UnicodeError, ValueError) as exc:
-            print(f"candidate: {args.candidate} unavailable locally: {exc}")
+            print(f"Candidate: {args.candidate} unavailable locally: {exc}")
 
     if bot.is_local:
-        print("target: local execution; deploy apply has no remote target")
+        print("Target: local execution; deploy apply has no remote target")
     else:
         assert bot.server is not None  # noqa: S101 - non-local bots name a server
         server = manifest.server(bot.server)
@@ -1706,11 +1702,9 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             entry = read_remote_registry_entry(server, server.managed_root, bot.name)
             active = _active_remote_candidate(entry)
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
-            print(f"remote state: unknown (read failed: {exc})")
+            print(f"Active candidate: unknown (remote read failed: {exc})")
         else:
-            print(
-                "remote state: " + ("no active candidate" if active is None else f"active {active}")
-            )
+            print("Active candidate: " + ("none (first deployment)" if active is None else active))
 
     exact_steps = False
     if args.candidate is not None and not bot.is_local:
@@ -1729,32 +1723,33 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             return 2
         else:
             exact_steps = True
-            print(f"exact steps: {len(plan.steps)} read from local candidate")
-            for index, step in enumerate(plan.steps, start=1):
-                print(f"{index:2}. {step.label}")
-                if args.show_commands:
-                    print(f"    {shlex.join(step.argv)}")
-            comparison = candidate_comparison(manifest, plan)
+            comparison = candidate_review_lines(manifest, plan, verbose=args.verbose)
+            print("\nReview:")
             for line in comparison:
                 print(line)
-            if not any(line.startswith("new candidate ") for line in comparison):
-                assert bot.candidate_root is not None  # noqa: S101 - plan has a candidate
-                assert plan.candidate_digest is not None  # noqa: S101 - selected above
-                for line in candidate_performance_lines(
-                    bot.candidate_root, plan.candidate_digest, label="new"
-                ):
-                    print(line)
+            print(f"\nTarget service: {plan.unit_name}")
+            print(f"Managed environment files: {len(plan.environment_files)}")
+            print(f"Actions: {len(plan.steps)} exact steps")
+            print(
+                "  Ship and verify candidate -> check release -> activate -> "
+                "restart services -> verify running"
+            )
+            if args.verbose or args.show_commands:
+                for index, step in enumerate(plan.steps, start=1):
+                    print(f"  {index:2}. {step.label}")
+                    if args.show_commands:
+                        print(f"      {shlex.join(step.argv)}")
     else:
-        print("exact steps: unresolved until candidate build and verification")
+        print("Actions: unavailable; candidate build or selection required")
     if not exact_steps:
-        print("build required or candidate selection required; deployment not verified")
+        print("No deployment verified or applied")
     else:
-        print("deployment not verified by plan; apply rechecks current state")
+        print("No changes applied; apply rechecks the target")
     if args.candidate is None or bot.is_local:
-        print(f"next: ohlryn build-candidate --deploy {args.manifest} --bot {bot.name}")
+        print(f"Next: ohlryn build-candidate --deploy {args.manifest} --bot {bot.name}")
     else:
         print(
-            f"next: ohlryn deploy apply --deploy {args.manifest} "
+            f"Next: ohlryn deploy apply --deploy {args.manifest} "
             f"--bot {bot.name} --candidate {plan.candidate_digest}"
         )
     return 0
@@ -1808,17 +1803,14 @@ def _local_deploy_receipt_root(repository: Path) -> Path:
 
 
 def run_deploy_command(args: argparse.Namespace) -> int:
-    """Print what deploying one bot will do, and do it only when asked.
-
-    A compact plan is printed either way. Full commands are available on request,
-    and a local receipt records the plan and each completed step.
-    """
+    """Review one candidate, confirm, then record and execute its rollout."""
 
     import subprocess
 
     from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
+    from ohlryn.application.live.deploy_progress import DeployProgress
     from ohlryn.application.live.deploy_receipt import (
-        candidate_comparison,
+        candidate_review_lines,
         create_deploy_receipt,
         save_deploy_receipt,
         upload_deploy_receipt,
@@ -1853,7 +1845,9 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     # creating a receipt or attempting any rollout step.
     assert server is not None  # noqa: S101 - local deploy plans are refused above
     try:
-        _active_remote_candidate(read_remote_registry_entry(server, server.managed_root, bot.name))
+        active = _active_remote_candidate(
+            read_remote_registry_entry(server, server.managed_root, bot.name)
+        )
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
         print(f"deploy error: cannot recheck remote state: {exc}", file=sys.stderr)
         return 2
@@ -1861,7 +1855,49 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     # Read before this plan's own steps run -- the target's registry still
     # names the PREVIOUS candidate only until this deploy activates the new
     # one.
-    comparison = candidate_comparison(manifest, plan)
+    comparison = candidate_review_lines(manifest, plan, verbose=args.verbose)
+
+    print(f"Deployment review: {plan.bot} -> {plan.server}")
+    print(f"Active candidate: {active or 'none (first deployment)'}")
+    print(f"New candidate: {plan.candidate_digest}")
+    if active == plan.candidate_digest:
+        print("This candidate is already active; apply will restart the service.")
+    print(f"Target service: {plan.unit_name}")
+    print(f"Managed environment files: {len(plan.environment_files)}")
+    print("Review:")
+    for line in comparison:
+        print(line)
+    print(f"Actions: {len(plan.steps)} steps; transfer, verify, activate, restart, check running")
+    if args.show_commands:
+        for index, step in enumerate(plan.steps, start=1):
+            print(f"  {index:2}. {step.label}")
+            print(f"      {shlex.join(step.argv)}")
+    print("No changes have been made.", flush=True)
+    if not args.yes:
+        try:
+            answer = input(f"Deploy this candidate to {plan.server}? [y/N] ").strip().lower()
+        except EOFError:
+            answer = ""
+        if answer not in {"y", "yes"}:
+            print("Deployment cancelled; no changes made.")
+            return 0
+    else:
+        print("Confirmation skipped (--yes); deployment begins now.", flush=True)
+
+    # The operator may spend time reviewing the preview. A changed active
+    # candidate makes that preview stale, so refuse before writing a receipt.
+    try:
+        current_active = _active_remote_candidate(
+            read_remote_registry_entry(server, server.managed_root, bot.name)
+        )
+    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+        print(f"deploy error: cannot recheck remote state: {exc}", file=sys.stderr)
+        return 2
+    if current_active != active:
+        print(
+            "deploy error: active candidate changed during review; run apply again", file=sys.stderr
+        )
+        return 2
 
     try:
         receipt_root = args.receipt_dir or _local_deploy_receipt_root(manifest.repository)
@@ -1870,78 +1906,70 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         print(f"deploy error: cannot write plan receipt: {exc}", file=sys.stderr)
         return 2
 
-    print(f"bot {plan.bot} -> server {plan.server}; unit {plan.unit_name}")
-    print(f"plan {receipt['plan_id'][:12]}; bundle {plan.bundle.digest}")
-    print(f"files {len(plan.bundle.files)}")
-    for entry in plan.environment_files:
-        print(f"environment {entry.sha256[:12]} -> {entry.target}")
-    print(f"release {plan.release}")
-    print(f"rollback unit {receipt['rollback_unit']}")
-    print(
-        "steps: check writer -> ship and verify bytes -> "
-        "assemble the new release without running it "
-        "-> save/install unit -> restart -> verify active"
-    )
-    for name, path in receipt["verified_runs"].items():
-        print(f"verified run {name}: {path}")
-    for line in comparison:
-        print(line)
-    if args.show_commands:
-        for index, step in enumerate(plan.steps, start=1):
-            print(f"{index:2}. {step.label}")
-            print(f"    {shlex.join(step.argv)}")
-    print(f"receipt {receipt_path}")
     receipt["status"] = "running"
     try:
         save_deploy_receipt(receipt_path, receipt)
     except OSError as exc:
         print(f"deploy error: cannot start receipt: {exc}", file=sys.stderr)
         return 2
-    for index, step in enumerate(plan.steps, start=1):
-        print(f"running {index}: {step.label}", file=sys.stderr)
-        # Units are the steps whose input is text rather than a file, so each is
-        # fed on stdin. Writing them to a local temporary first would leave a
-        # rendered unit on the operator's disk for no reason.
-        stdin = plan.stdin_for(step)
-        try:
-            completed = subprocess.run(step.argv, input=stdin, text=True, check=False)
-            returncode = completed.returncode
-        except OSError as exc:
-            returncode = None
-            print(f"deploy step error: {exc}", file=sys.stderr)
-        if returncode != 0:
-            receipt["status"] = "failed"
-            receipt["failed_step"] = {"index": index, "label": step.label, "exit_code": returncode}
+    progress = DeployProgress(plan.steps)
+    with progress.watch():
+        for index, step in enumerate(plan.steps, start=1):
+            progress.step(index - 1, step.label)
+            # Units are the steps whose input is text rather than a file, so each is
+            # fed on stdin. Writing them to a local temporary first would leave a
+            # rendered unit on the operator's disk for no reason.
+            stdin = plan.stdin_for(step)
+            try:
+                completed = subprocess.run(
+                    step.argv, input=stdin, text=True, check=False, capture_output=True
+                )
+                returncode = completed.returncode
+                detail = [
+                    line.strip()
+                    for line in (completed.stderr or completed.stdout or "").splitlines()
+                    if line.strip()
+                ]
+                reason = " | ".join(detail[-3:]) if detail else f"exit {returncode}"
+            except OSError as exc:
+                returncode = None
+                reason = str(exc)
+            if returncode != 0:
+                progress.fail(index, step.label, reason)
+                receipt["status"] = "failed"
+                receipt["failed_step"] = {
+                    "index": index,
+                    "label": step.label,
+                    "exit_code": returncode,
+                }
+                try:
+                    save_deploy_receipt(receipt_path, receipt)
+                except OSError as exc:
+                    print(
+                        f"deploy receipt update failed after step {index}: {exc}; "
+                        "inspect server state",
+                        file=sys.stderr,
+                    )
+                    print(f"Receipt: {receipt_path}", file=sys.stderr)
+                    return 2
+                try:
+                    upload_deploy_receipt(manifest.server(plan.server), receipt)
+                except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+                    print(
+                        f"deploy failed and server receipt upload also failed: {exc}; "
+                        "inspect server state",
+                        file=sys.stderr,
+                    )
+                print(f"Receipt: {receipt_path}", file=sys.stderr)
+                return 1
+            receipt["completed_steps"].append({"index": index, "label": step.label})
             try:
                 save_deploy_receipt(receipt_path, receipt)
             except OSError as exc:
-                print(
-                    f"deploy receipt update failed after step {index}: {exc}; inspect server state",
-                    file=sys.stderr,
-                )
+                progress.fail(index, step.label, f"receipt update failed: {exc}")
+                print(f"Receipt: {receipt_path}; inspect server state", file=sys.stderr)
                 return 2
-            try:
-                upload_deploy_receipt(manifest.server(plan.server), receipt)
-            except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-                print(
-                    f"deploy failed and server receipt upload also failed: {exc}; "
-                    "inspect server state",
-                    file=sys.stderr,
-                )
-            print(
-                f"deploy stopped at step {index} ({step.label}): exit {returncode}",
-                file=sys.stderr,
-            )
-            return 1
-        receipt["completed_steps"].append({"index": index, "label": step.label})
-        try:
-            save_deploy_receipt(receipt_path, receipt)
-        except OSError as exc:
-            print(
-                f"deploy receipt update failed after step {index}: {exc}; inspect server state",
-                file=sys.stderr,
-            )
-            return 2
+    progress.finish()
     receipt["status"] = "deployed"
     try:
         save_deploy_receipt(receipt_path, receipt)
@@ -1969,7 +1997,8 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    print("deployed")
+    print(f"Deployment complete: {plan.bot} -> {plan.candidate_digest}")
+    print(f"Receipt: {receipt_path}")
     return 0
 
 
@@ -2110,9 +2139,15 @@ def run_rollback_command(args: argparse.Namespace) -> int:
 def run_build_candidate_command(args: argparse.Namespace) -> int:
     """Build, verify and seal one candidate; print its digests and summary."""
 
+    import subprocess
+
     from ohlryn.application.live.build_candidate import build_candidate_for_bot
     from ohlryn.application.live.candidate_progress import CandidateProgress
     from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.application.live.operator_summary import (
+        compact_performance_lines,
+        full_performance_lines,
+    )
 
     _route_diagnostics_to_stderr()
     progress = CandidateProgress(args.bot, verbose=args.verbose)
@@ -2130,30 +2165,45 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
             built = build_candidate_for_bot(
                 bot, server=server, engine_source=args.engine, progress=progress
             )
+    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        reason = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            error_lines = (
+                exc.stderr.decode(errors="replace") if isinstance(exc.stderr, bytes) else exc.stderr
+            )
+            reason = next(
+                (line for line in reversed(error_lines.splitlines()) if line.strip()), reason
+            )
+        progress.fail(progress.stage or 1, "server" if progress.stage == 4 else "local", reason)
+        return 2
     except _live_boundary_errors() as exc:
         progress.fail(progress.stage or 1, "server" if progress.stage == 4 else "local", str(exc))
         return 2
 
-    print(f"capsule {built.capsule_digest}")
-    print(f"candidate {built.candidate_digest}")
+    print("\nCandidate ready (not deployed)")
+    print(f"  Candidate: {built.candidate_digest}")
+    print(f"  Capsule: {built.capsule_digest if args.verbose else built.capsule_digest[:12]}")
+    print("Market data:")
     if built.local_inputs is not None:
         local = built.local_inputs
-        print(f"local data {local['data_digest']} ({len(local['files'])} files)")
+        digest = local["data_digest"] if args.verbose else local["data_digest"][:12]
+        print(f"  Local: {len(local['files'])} files · {digest}")
     if built.server_inputs is not None:
         remote = built.server_inputs
-        print(f"server data {remote['data_digest']} ({len(remote['files'])} files)")
-    print("performance summary:")
-    for report in built.summary["reports"]:
-        print(f"report {report['definition_id']} v{report['definition_version']}")
-        for name, metric in sorted(report["metrics"].items()):
-            unit = f" {metric['unit']}" if metric["unit"] else ""
-            if metric["state"] == "present":
-                print(f"  {name}: {metric['value']}{unit}")
-            else:
-                print(f"  {name}: {metric['state']} ({metric['reason']})")
-    print(f"published under {manifest.bot(args.bot).candidate_root}; Not deployed")
+        digest = remote["data_digest"] if args.verbose else remote["data_digest"][:12]
+        print(f"  Server: {len(remote['files'])} files · {digest}")
+    print("Local backtest:")
+    for line in compact_performance_lines(built.summary, indent="  "):
+        print(line)
+    if args.verbose:
+        print("Full report metrics:")
+        for line in full_performance_lines(built.summary):
+            print(line)
+        print(f"Candidate store: {manifest.bot(args.bot).candidate_root}")
+    deploy_command = f"ohlryn deploy apply --deploy {args.manifest} --bot {args.bot}"
+    print(f"Next: {deploy_command} --candidate {built.candidate_digest}")
     plan_command = f"ohlryn deploy plan --deploy {args.manifest} --bot {args.bot}"
-    print(f"next: {plan_command} --candidate {built.candidate_digest}")
+    print(f"Optional preview: {plan_command} --candidate {built.candidate_digest}")
     return 0
 
 

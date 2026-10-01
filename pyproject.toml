@@ -49,6 +49,18 @@ live = [
   "requests>=2.32,<3",
   "websockets>=15,<17",
 ]
+# A headless live process does not require the HTTP/WebSocket server.
+server = [
+  "fastapi>=0.116,<1",
+  "uvicorn>=0.35,<1",
+]
+# The candidate builder selects this single runtime contract. Keep optional
+# capabilities independent for library users while deployment gets all three.
+deploy = [
+  "ohlryn[download,live,server]",
+]
+
+[dependency-groups]
 test = [
   "aiohttp>=3.12,<4",
   "cryptography>=43,<47",
@@ -73,6 +85,7 @@ test = [
   "pymdown-extensions>=10,<11",
 ]
 dev = [
+  { include-group = "test" },
   "mypy>=2.3,<3",
   "pre-commit>=4,<5",
 ]
@@ -84,17 +97,6 @@ docs = [
   "pymdown-extensions>=10,<11",
   # Same nav in both languages, with untranslated pages falling back.
   "mkdocs-static-i18n>=1.2,<2",
-]
-# The observation application seam stays in the base package; only its HTTP
-# and WebSocket transport needs a server stack. This package ships the server it
-# hosts that transport with (`ohlryn.server.ApiService`), because what that
-# server configures -- signal handlers, cancellation, the websocket
-# implementation, access logging -- are facts about the run rather than choices
-# a deployment makes. A host that wants a different ASGI server still can:
-# `AttachedService` is a protocol.
-server = [
-  "fastapi>=0.116,<1",
-  "uvicorn>=0.35,<1",
 ]
 
 [project.urls]

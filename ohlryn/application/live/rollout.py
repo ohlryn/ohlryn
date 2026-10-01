@@ -308,7 +308,7 @@ def build_deploy_plan(
             "restart the bot on the new release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
-        Step("verify it is running", _remote(server, "systemctl", "is-active", unit_name)),
+        _verify_running_step(server, unit_name),
     )
     return DeployPlan(
         bot=bot.name,
@@ -460,7 +460,7 @@ def _build_candidate_deploy_plan(
             "restart the bot on the new release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
-        Step("verify it is running", _remote(server, "systemctl", "is-active", unit_name)),
+        _verify_running_step(server, unit_name),
     )
     return DeployPlan(
         bot=bot.name,
@@ -595,7 +595,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
             "restart the bot on the rolled-back release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
-        Step("verify it is running", _remote(server, "systemctl", "is-active", unit_name)),
+        _verify_running_step(server, unit_name),
     )
     return DeployPlan(
         bot=bot.name,
@@ -1376,6 +1376,43 @@ def _remote(server: ServerSettings, *argv: str, run_as: str | None = None) -> tu
     if run_as is not None:
         command = f"sudo -n -u {shlex.quote(run_as)} {command}"
     return ("ssh", server.host, command)
+
+
+_UNIT_STABILITY_CHECK = """\
+unit=$1
+pid=$(systemctl show -P MainPID "$unit") || exit 1
+restarts=$(systemctl show -P NRestarts "$unit") || exit 1
+if [ "$pid" = 0 ] || [ -z "$pid" ]; then
+    echo "$unit has no running process" >&2
+    exit 1
+fi
+elapsed=0
+while [ "$elapsed" -lt 10 ]; do
+    sleep 1
+    state=$(systemctl is-active "$unit") || {
+        echo "$unit is $state during startup" >&2
+        exit 1
+    }
+    current_pid=$(systemctl show -P MainPID "$unit") || exit 1
+    current_restarts=$(systemctl show -P NRestarts "$unit") || exit 1
+    if [ "$state" != active ] ||
+       [ "$current_pid" != "$pid" ] ||
+       [ "$current_restarts" != "$restarts" ]; then
+        echo "$unit stopped or restarted during startup (state=$state)" >&2
+        exit 1
+    fi
+    elapsed=$((elapsed + 1))
+done
+"""
+
+
+def _verify_running_step(server: ServerSettings, unit_name: str) -> Step:
+    # A single is-active sample can run before Python imports finish and miss
+    # an immediate crash. Require one unchanged systemd main process for 10s.
+    return Step(
+        "verify the bot stays running for 10 seconds",
+        _remote(server, "sh", "-c", _UNIT_STABILITY_CHECK, "--", unit_name),
+    )
 
 
 def _sudo(server: ServerSettings, *argv: str) -> tuple[str, ...]:

@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -48,21 +50,30 @@ class CandidateProgress:
         self.last_bucket = -1
         self.last_detail = ""
         self.last_activity = ""
-        self.active_line = False
+        self.active_rows = 0
         self._lock = RLock()
         self.counts: dict[str, int] = {}
         print(f"Building candidate: {bot}", file=self.stream, flush=True)
 
-    def _write(self, message: str, *, active: bool = False) -> None:
+    def _write(self, message: str, *, active: bool = False, detail: str = "") -> None:
         with self._lock:
-            if self.tty and self.active_line:
+            if self.tty and self.active_rows:
                 print("\r\x1b[2K", end="", file=self.stream)
+                for _ in range(self.active_rows - 1):
+                    print("\x1b[1A\r\x1b[2K", end="", file=self.stream)
             if self.tty and active:
-                print("\r" + message, end="", file=self.stream, flush=True)
-                self.active_line = True
+                width = max(4, shutil.get_terminal_size((100, 24)).columns - 1)
+                clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f]", " ", detail)
+                print(
+                    "\r" + message[:width] + "\n  " + clean[: max(0, width - 2)],
+                    end="",
+                    file=self.stream,
+                    flush=True,
+                )
+                self.active_rows = 2
             else:
                 print(message, file=self.stream, flush=True)
-                self.active_line = False
+                self.active_rows = 0
             self.last_print = time.monotonic()
 
     @contextmanager
@@ -94,7 +105,7 @@ class CandidateProgress:
             self.last_detail = detail
             self.last_activity = ""
             self.counts = {}
-            self._write(self._line(number, detail), active=self.tty)
+            self._write(self._line(number, "Running"), active=self.tty, detail=detail)
 
     def event(self, event: Mapping[str, Any]) -> None:
         status = str(event.get("status", "running"))
@@ -114,7 +125,7 @@ class CandidateProgress:
             )
         if self.tty:
             self.last_detail = detail
-            self._write(self._line(self.stage, detail), active=True)
+            self._write(self._line(self.stage, "Running"), active=True, detail=detail)
             return
         bucket = (
             int(10 * current / total)
@@ -137,7 +148,27 @@ class CandidateProgress:
     def tick(self) -> None:
         with self._lock:
             if self.stage and time.monotonic() - self.last_print >= 15:
-                self._write(self._line(self.stage, self.last_detail), active=self.tty)
+                self._write(
+                    self._line(self.stage, "Running" if self.tty else self.last_detail),
+                    active=self.tty,
+                    detail=self.last_detail,
+                )
+
+    def log(self, line: str) -> None:
+        """Show a child's latest diagnostic only while its stage is active."""
+        if not self.stage:
+            return
+        detail = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f]", " ", line).strip()
+        if self.verbose and detail:
+            self._write("  " + detail)
+            if self.tty:
+                self._write(self._line(self.stage, "Running"), active=True, detail=self.last_detail)
+            return
+        if not self.tty:
+            return
+        if detail and time.monotonic() - self.last_print >= 0.1:
+            self.last_detail = detail
+            self._write(self._line(self.stage, "Running"), active=True, detail=detail)
 
     def done(self, number: int, detail: str) -> None:
         with self._lock:
@@ -156,6 +187,7 @@ def run_streamed(
     progress: Callable[[dict[str, Any]], None],
     *,
     heartbeat: Callable[[], None] | None = None,
+    log: Callable[[str], None] | None = None,
     env: Mapping[str, str] | None = None,
     verbose: bool = False,
     timeout: float | None = None,
@@ -211,7 +243,9 @@ def run_streamed(
                     progress(event)
             continue
         errors.append(line.strip())
-        if verbose:
+        if log is not None:
+            log(line)
+        elif verbose:
             print("  " + line.rstrip(), file=sys.stderr, flush=True)
     try:
         remaining = None if deadline is None else max(0.0, deadline - time.monotonic())

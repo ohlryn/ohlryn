@@ -34,6 +34,9 @@ documents in `configs/`, market data in `data/`, and generated state in
 override its source directory. The candidate captures the installed CLI's
 exact Git revision, engine wheel, and dependency lock. An editable CLI uses
 the current commit of its clean local Git checkout without a remote URL.
+The candidate locks the `ohlryn[deploy]` runtime, including data acquisition,
+live exchange access, and the operator server. Package installation details
+are hidden in normal progress output and available with `build-candidate --verbose`.
 Check that the checkout is on the intended branch before building. If the CLI
 was installed from a wheel, pass `--engine git+URL@FULL_40_CHARACTER_COMMIT` to
 `build-candidate` instead.
@@ -298,6 +301,8 @@ with `server = "local"` can be planned and have a candidate built locally, but
 The remote flow ships and verifies immutable bytes, materializes the release,
 runs `live doctor`, activates the candidate, installs one stable `.before` unit
 backup, verifies the needrestart exclusion, and only then restarts the bot.
+Apply reports `deployed` only after the restarted unit keeps the same main
+process for 10 seconds; an immediate crash or restart fails the apply step.
 The bot document is sealed before its verification backtest exists, so it
 cannot name a `verified_run` itself. Instead the deploy ships the one
 `manifest.json` of the run the candidate sealed (never its datasets), checks

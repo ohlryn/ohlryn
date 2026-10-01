@@ -29,89 +29,96 @@ environment variable or learns a deployment, and everything that does lives here
 """
 
 # ---- documents -----------------------------------------------------------
-from ohlryn.application.live.account import (
-    resolve_credentials,
-)
-from ohlryn.application.live.bot_config import LiveOrderPolicy
-from ohlryn.application.live.composition import LiveComposition, compose_live_run
-from ohlryn.application.live.config import (
-    LiveRunConfig,
-    load_live_run_config,
-)
-from ohlryn.application.live.cost_ledger import LiveCostLedger
-from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
+from __future__ import annotations
 
-# ---- execution -----------------------------------------------------------
-from ohlryn.application.live.driven_capabilities import (
-    DRIVEN_CALLBACKS,
-    DRIVER_CAPABILITY,
-    UNDRIVEN_CALLBACKS,
-    UNDRIVEN_DECLARATIONS,
-    UndrivenCapabilityError,
-    preflight_driven_strategy,
-    undriven_callbacks,
-)
-from ohlryn.application.live.driver import LiveStrategyDriver, decision_id
-from ohlryn.application.live.errors import (
-    LiveApplicationError,
-    LiveConfigError,
-    LiveCredentialError,
-    LivePluginError,
-    LiveRuntimeLockError,
-    LiveVerificationError,
-    OrdersNotEnabledError,
-    SafetyControlError,
-    SafetyTransitionError,
-)
-from ohlryn.application.live.observation import (
-    Availability,
-    AvailabilityReason,
-    CostReconcileObservation,
-    EvidenceObservation,
-    LiveObservationSnapshot,
-    ManagedOrderObservation,
-    ObservationValue,
-    PositionObservation,
-    ProcessObservation,
-    ProcessStatus,
-    SafetyObservation,
-    StrategyObservation,
-    TradeObservation,
-)
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
-# ---- the order gate ------------------------------------------------------
-from ohlryn.application.live.orders import (
-    OrderAuthorization,
-    OrderGateDecision,
-    ReadOnlyExchange,
-    build_venue,
-    decide_order_gate,
-)
-from ohlryn.application.live.safety import (
-    UNINITIALIZED_INCIDENT_ID,
-    LedgerSafetyRepository,
-    SafetyArtifactStatus,
-    SafetyStateName,
-    SafetyStatus,
-)
-from ohlryn.application.live.shared_config import (
-    CLOSED_CANDLE_ONLY,
-    InstrumentUniverse,
-    ResolvedInstrumentUniverse,
-    SharedStrategyConfig,
-    StrategyDataRequirements,
-    strategy_settings,
-)
+if TYPE_CHECKING:
+    from ohlryn.application.live.account import (
+        resolve_credentials,
+    )
+    from ohlryn.application.live.bot_config import LiveOrderPolicy
+    from ohlryn.application.live.composition import LiveComposition, compose_live_run
+    from ohlryn.application.live.config import (
+        LiveRunConfig,
+        load_live_run_config,
+    )
+    from ohlryn.application.live.cost_ledger import LiveCostLedger
+    from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 
-# ---- the tick port -------------------------------------------------------
-from ohlryn.application.live.tick import (
-    CancelOrder,
-    LiveContext,
-    LiveOrderBook,
-    OrderCommand,
-    SubmitOrder,
-    TickHandler,
-)
+    # ---- execution -----------------------------------------------------------
+    from ohlryn.application.live.driven_capabilities import (
+        DRIVEN_CALLBACKS,
+        DRIVER_CAPABILITY,
+        UNDRIVEN_CALLBACKS,
+        UNDRIVEN_DECLARATIONS,
+        UndrivenCapabilityError,
+        preflight_driven_strategy,
+        undriven_callbacks,
+    )
+    from ohlryn.application.live.driver import LiveStrategyDriver, decision_id
+    from ohlryn.application.live.errors import (
+        LiveApplicationError,
+        LiveConfigError,
+        LiveCredentialError,
+        LivePluginError,
+        LiveRuntimeLockError,
+        LiveVerificationError,
+        OrdersNotEnabledError,
+        SafetyControlError,
+        SafetyTransitionError,
+    )
+    from ohlryn.application.live.observation import (
+        Availability,
+        AvailabilityReason,
+        CostReconcileObservation,
+        EvidenceObservation,
+        LiveObservationSnapshot,
+        ManagedOrderObservation,
+        ObservationValue,
+        PositionObservation,
+        ProcessObservation,
+        ProcessStatus,
+        SafetyObservation,
+        StrategyObservation,
+        TradeObservation,
+    )
+
+    # ---- the order gate ------------------------------------------------------
+    from ohlryn.application.live.orders import (
+        OrderAuthorization,
+        OrderGateDecision,
+        ReadOnlyExchange,
+        build_venue,
+        decide_order_gate,
+    )
+    from ohlryn.application.live.safety import (
+        UNINITIALIZED_INCIDENT_ID,
+        LedgerSafetyRepository,
+        SafetyArtifactStatus,
+        SafetyStateName,
+        SafetyStatus,
+    )
+    from ohlryn.application.live.shared_config import (
+        CLOSED_CANDLE_ONLY,
+        InstrumentUniverse,
+        ResolvedInstrumentUniverse,
+        SharedStrategyConfig,
+        StrategyDataRequirements,
+        strategy_settings,
+    )
+
+    # ---- the tick port -------------------------------------------------------
+    from ohlryn.application.live.tick import (
+        CancelOrder,
+        LiveContext,
+        LiveOrderBook,
+        OrderCommand,
+        SubmitOrder,
+        TickHandler,
+    )
+
 
 __all__ = [
     "Availability",
@@ -176,3 +183,80 @@ __all__ = [
     "resolve_credentials",
     "undriven_callbacks",
 ]
+
+_SOURCE_MODULES = {
+    "Availability": "ohlryn.application.live.observation",
+    "AvailabilityReason": "ohlryn.application.live.observation",
+    "CLOSED_CANDLE_ONLY": "ohlryn.application.live.shared_config",
+    "CostReconcileObservation": "ohlryn.application.live.observation",
+    "DRIVEN_CALLBACKS": "ohlryn.application.live.driven_capabilities",
+    "DRIVER_CAPABILITY": "ohlryn.application.live.driven_capabilities",
+    "UNDRIVEN_CALLBACKS": "ohlryn.application.live.driven_capabilities",
+    "UNDRIVEN_DECLARATIONS": "ohlryn.application.live.driven_capabilities",
+    "CancelOrder": "ohlryn.application.live.tick",
+    "EvidenceObservation": "ohlryn.application.live.observation",
+    "LiveApplicationError": "ohlryn.application.live.errors",
+    "LiveComposition": "ohlryn.application.live.composition",
+    "LiveConfigError": "ohlryn.application.live.errors",
+    "LiveCostLedger": "ohlryn.application.live.cost_ledger",
+    "LiveContext": "ohlryn.application.live.tick",
+    "LiveCredentialError": "ohlryn.application.live.errors",
+    "LiveOrderBook": "ohlryn.application.live.tick",
+    "LiveObservationSnapshot": "ohlryn.application.live.observation",
+    "LiveOrderPolicy": "ohlryn.application.live.bot_config",
+    "LivePluginError": "ohlryn.application.live.errors",
+    "LiveVerificationError": "ohlryn.application.live.errors",
+    "LiveRunConfig": "ohlryn.application.live.config",
+    "LiveRuntimeLockError": "ohlryn.application.live.errors",
+    "LiveStrategyDriver": "ohlryn.application.live.driver",
+    "InstrumentUniverse": "ohlryn.application.live.shared_config",
+    "OrderAuthorization": "ohlryn.application.live.orders",
+    "OrderCommand": "ohlryn.application.live.tick",
+    "OrderGateDecision": "ohlryn.application.live.orders",
+    "OrdersNotEnabledError": "ohlryn.application.live.errors",
+    "ManagedOrderObservation": "ohlryn.application.live.observation",
+    "ObservationValue": "ohlryn.application.live.observation",
+    "PositionObservation": "ohlryn.application.live.observation",
+    "ProcessObservation": "ohlryn.application.live.observation",
+    "ProcessStatus": "ohlryn.application.live.observation",
+    "ReadOnlyExchange": "ohlryn.application.live.orders",
+    "ResolvedInstrumentUniverse": "ohlryn.application.live.shared_config",
+    "SafetyArtifactStatus": "ohlryn.application.live.safety",
+    "SafetyControlError": "ohlryn.application.live.errors",
+    "SafetyObservation": "ohlryn.application.live.observation",
+    "SafetyStateName": "ohlryn.application.live.safety",
+    "SafetyStatus": "ohlryn.application.live.safety",
+    "SafetyTransitionError": "ohlryn.application.live.errors",
+    "SharedStrategyConfig": "ohlryn.application.live.shared_config",
+    "StrategyDataRequirements": "ohlryn.application.live.shared_config",
+    "StrategyDecreaseAdmission": "ohlryn.application.live.decrease_admission",
+    "SubmitOrder": "ohlryn.application.live.tick",
+    "StrategyObservation": "ohlryn.application.live.observation",
+    "TickHandler": "ohlryn.application.live.tick",
+    "TradeObservation": "ohlryn.application.live.observation",
+    "UNINITIALIZED_INCIDENT_ID": "ohlryn.application.live.safety",
+    "UndrivenCapabilityError": "ohlryn.application.live.driven_capabilities",
+    "build_venue": "ohlryn.application.live.orders",
+    "compose_live_run": "ohlryn.application.live.composition",
+    "decide_order_gate": "ohlryn.application.live.orders",
+    "decision_id": "ohlryn.application.live.driver",
+    "LedgerSafetyRepository": "ohlryn.application.live.safety",
+    "load_live_run_config": "ohlryn.application.live.config",
+    "strategy_settings": "ohlryn.application.live.shared_config",
+    "preflight_driven_strategy": "ohlryn.application.live.driven_capabilities",
+    "resolve_credentials": "ohlryn.application.live.account",
+    "undriven_callbacks": "ohlryn.application.live.driven_capabilities",
+}
+
+
+def __getattr__(name: str) -> Any:
+    module_name = _SOURCE_MODULES.get(name)
+    if module_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    value = getattr(import_module(module_name), name)
+    globals()[name] = value
+    return value
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(__all__))

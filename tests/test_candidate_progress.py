@@ -53,7 +53,7 @@ def test_redirected_progress_has_five_ordered_stages_and_sparse_updates():
     assert "\x1b" not in output.getvalue()
 
 
-def test_tty_updates_one_active_line_and_failure_is_explicit():
+def test_tty_clears_temporary_detail_and_keeps_finished_stage():
     output = io.StringIO()
     progress = CandidateProgress("demo", stream=output, tty=True)
     progress.start(3, "Running simulation")
@@ -67,8 +67,22 @@ def test_tty_updates_one_active_line_and_failure_is_explicit():
             "status": "running",
         }
     )
-    progress.fail(3, "local", "BTC/USDT 1h: missing candle")
+    progress.last_print = 0
+    progress.log("Building wheel...")
+    progress.done(3, "Local backtest verified")
     assert "\r" in output.getvalue()
+    assert "\x1b[1A" in output.getvalue()
+    assert "[3/5] Run local backtest" in output.getvalue()
+    assert "Building wheel..." in output.getvalue()
+    assert "Done · Local backtest verified" in output.getvalue()
+    assert "elapsed" in output.getvalue().splitlines()[-1]
+
+
+def test_tty_failure_is_explicit():
+    output = io.StringIO()
+    progress = CandidateProgress("demo", stream=output, tty=True)
+    progress.start(3, "Running simulation")
+    progress.fail(3, "local", "BTC/USDT 1h: missing candle")
     assert (
         "Failed at [3/5] Run local backtest: local: BTC/USDT 1h: missing candle"
         in output.getvalue()
@@ -116,6 +130,32 @@ def test_streamed_child_keeps_json_stdout_and_reports_live_stderr():
     ]
 
 
+def test_streamed_child_passes_diagnostics_to_temporary_display():
+    logs = []
+    script = "import sys; print('Building wheel...', file=sys.stderr, flush=True)"
+    run_streamed([sys.executable, "-c", script], lambda event: None, log=logs.append)
+    assert logs == ["Building wheel...\n"]
+
+
+def test_compact_performance_marks_unavailable_metric_without_inventing_zero():
+    from ohlryn.application.live.operator_summary import compact_performance_lines
+
+    summary = {
+        "reports": [
+            {
+                "definition_id": "generic-summary",
+                "metrics": {
+                    "mtm_mdd": {"state": "undefined", "reason": "no equity", "value": None},
+                    "trade_count": {"state": "present", "value": 0, "unit": "count"},
+                },
+            }
+        ]
+    }
+    assert compact_performance_lines(summary) == [
+        "Performance: CAGR n/a  |  MDD n/a (no equity)  |  Trades 0"
+    ]
+
+
 def test_streamed_child_failure_keeps_location_and_reason():
     script = (
         "import sys; print('candidate-data error: BTC/USDT 1h: missing', "
@@ -139,7 +179,7 @@ def test_streamed_child_non_utf8_stderr_does_not_stall():
     assert "�" in result.stderr
 
 
-def test_cli_completion_keeps_digest_metrics_and_next_plan(tmp_path, monkeypatch, capsys):
+def test_cli_completion_shows_key_metrics_data_and_next_plan(tmp_path, monkeypatch, capsys):
     from ohlryn.application.live.build_candidate import BuiltCandidate
     from ohlryn.cli import main
 
@@ -156,10 +196,18 @@ def test_cli_completion_keeps_digest_metrics_and_next_plan(tmp_path, monkeypatch
             {
                 "reports": [
                     {
-                        "definition_id": "performance",
+                        "definition_id": "growth-profile",
                         "definition_version": 1,
-                        "metrics": {"return": {"unit": "%", "state": "present", "value": 12}},
-                    }
+                        "metrics": {"cagr": {"unit": "percent", "state": "present", "value": 12}},
+                    },
+                    {
+                        "definition_id": "generic-summary",
+                        "definition_version": 1,
+                        "metrics": {
+                            "mtm_mdd": {"unit": "percent", "state": "present", "value": -8},
+                            "trade_count": {"unit": "count", "state": "present", "value": 42},
+                        },
+                    },
                 ]
             },
             {"data_digest": "local-digest", "files": {"one": "abc"}},
@@ -168,12 +216,20 @@ def test_cli_completion_keeps_digest_metrics_and_next_plan(tmp_path, monkeypatch
     argv = ["build-candidate", "--deploy", str(tmp_path / "deploy.toml"), "--bot", "demo"]
     assert main(argv) == 0
     captured = capsys.readouterr()
-    assert "candidate candidate-digest" in captured.out
-    assert "local data local-digest (1 files)" in captured.out
-    assert "return: 12 %" in captured.out
-    assert "Not deployed" in captured.out
+    assert "Candidate: candidate-digest" in captured.out
+    assert "Local: 1 files · local-diges" in captured.out
+    assert "CAGR 12%  |  MDD -8%  |  Trades 42" in captured.out
+    assert "not deployed" in captured.out
     assert "deploy plan" in captured.out
+    assert "Next: ohlryn deploy apply" in captured.out
+    assert "Optional preview: ohlryn deploy plan" in captured.out
+    assert "report growth-profile" not in captured.out
     assert "ohlryn-progress:" not in captured.out
+
+    assert main([*argv, "--verbose"]) == 0
+    verbose = capsys.readouterr().out
+    assert "Full report metrics:" in verbose
+    assert "cagr: 12 percent" in verbose
 
 
 def test_cli_failure_names_stage_and_refuses_seal(tmp_path, monkeypatch, capsys):

@@ -146,7 +146,9 @@ def upload_deploy_receipt(server: ServerSettings, receipt: dict[str, Any]) -> Pu
     return target
 
 
-def candidate_comparison(manifest: DeployManifest, plan: DeployPlan) -> list[str]:
+def candidate_comparison(
+    manifest: DeployManifest, plan: DeployPlan, *, compact: bool = False
+) -> list[str]:
     """Lines comparing this plan's candidate against the bot's last deployed one.
 
     "Last deployed" is read live from the target's own release registry (its
@@ -211,10 +213,37 @@ def candidate_comparison(manifest: DeployManifest, plan: DeployPlan) -> list[str
     # aborting here would do it before the receipt is even written.
     try:
         return _render_comparison(
-            bot.candidate_root, bot.config.name, previous_digest, previous, current, plan
+            bot.candidate_root,
+            bot.config.name,
+            previous_digest,
+            previous,
+            current,
+            plan,
+            compact=compact,
         )
     except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
         return [f"comparison unavailable: {exc}"]
+
+
+def candidate_review_lines(
+    manifest: DeployManifest, plan: DeployPlan, *, verbose: bool = False
+) -> list[str]:
+    """Show the same candidate review in read-only plan and pre-apply preview."""
+    lines = candidate_comparison(manifest, plan, compact=not verbose)
+    if any(line.lower().startswith("new candidate ") for line in lines):
+        return lines
+    bot = manifest.bot(plan.bot)
+    if bot.candidate_root is None or plan.candidate_digest is None:
+        return lines
+    lines.extend(
+        candidate_performance_lines(
+            bot.candidate_root,
+            plan.candidate_digest,
+            label="new" if verbose else "New",
+            compact=not verbose,
+        )
+    )
+    return lines
 
 
 def _render_comparison(
@@ -224,10 +253,44 @@ def _render_comparison(
     previous: dict[str, Any],
     current: dict[str, Any],
     plan: DeployPlan,
+    *,
+    compact: bool = False,
 ) -> list[str]:
     from ohlryn.deployment import local_store
 
     assert plan.candidate_digest is not None  # noqa: S101 - caller checked it
+    if compact:
+        old_capsule, new_capsule = previous["capsule"], current["capsule"]
+        old_engine = old_capsule["engine"]["git_ref"]
+        new_engine = new_capsule["engine"]["git_ref"]
+        lines = [f"Changes from active candidate {previous_digest[:12]}:"]
+        lines.append(f"  Engine: {old_engine[:12]} -> {new_engine[:12]}")
+        for label, title in (("source", "Strategy source"), ("dependencies", "Dependencies")):
+            state = "unchanged" if old_capsule.get(label) == new_capsule.get(label) else "changed"
+            lines.append(f"  {title}: {state}")
+        old_documents = old_capsule.get("documents", {})
+        new_documents = new_capsule.get("documents", {})
+        changed_documents = [
+            name
+            for name in sorted({*old_documents, *new_documents})
+            if old_documents.get(name) != new_documents.get(name)
+        ]
+        lines.append(
+            f"  Documents: {len(changed_documents)} changed"
+            + (f" ({', '.join(changed_documents[:3])})" if changed_documents else "")
+            + (f" and {len(changed_documents) - 3} more" if len(changed_documents) > 3 else "")
+        )
+        previous_summary = local_store.read_run_summary(candidate_root, previous_digest)
+        current_summary = local_store.read_run_summary(candidate_root, plan.candidate_digest)
+        old_period = previous_summary.get("period") if previous_summary else None
+        new_period = current_summary.get("period") if current_summary else None
+        if old_period is not None and new_period is not None and old_period != new_period:
+            lines.append("Backtest periods differ; performance is not a like-for-like comparison.")
+        for label, digest in (("Previous", previous_digest), ("New", plan.candidate_digest)):
+            lines.extend(
+                candidate_performance_lines(candidate_root, digest, label=label, compact=True)
+            )
+        return lines
     lines = [f"comparing against previous candidate {previous_digest[:12]}"]
     old_capsule, new_capsule = previous["capsule"], current["capsule"]
     old_engine, new_engine = old_capsule["engine"]["git_ref"], new_capsule["engine"]["git_ref"]
@@ -298,12 +361,14 @@ def _changed_fields(previous: object, current: object, prefix: str = "") -> list
     return [prefix] if previous != current else []
 
 
-def candidate_performance_lines(root: Path, digest: str, *, label: str = "new") -> list[str]:
+def candidate_performance_lines(
+    root: Path, digest: str, *, label: str = "new", compact: bool = False
+) -> list[str]:
     """The saved run's metrics and market-data identity for pre-apply review."""
 
     from ohlryn.deployment import local_store
 
-    lines = [f"{label} candidate {digest[:12]} performance:"]
+    lines = [f"{label} candidate {digest[:12]}" + (":" if compact else " performance:")]
     try:
         candidate = local_store.read_candidate(root, digest)
     except (OSError, UnicodeError, ValueError):
@@ -313,24 +378,39 @@ def candidate_performance_lines(root: Path, digest: str, *, label: str = "new") 
         execution = evidence["execution_capsule"]
         target = candidate["capsule"]
         check = evidence["target_check"]
-        lines.extend(
-            [
-                f"  verification: {evidence['mode']}",
-                "  performance execution: local "
-                f"{execution['dependencies']['target']['sys_platform']} "
-                f"capsule {execution['digest'][:12]}",
-                f"  target capsule: {target['digest'][:12]}; "
-                f"{check['check']} checked {check['checked_at']}",
-                f"  common engine wheel: {target['engine']['wheel']['sha256'][:12]}; "
-                f"strategy source: {candidate['attestation']['source_fingerprint'][:12]}",
-                "  target full backtest: not performed; local/server data and results may differ",
-            ]
-        )
-        for place, prepared in (("local", evidence["local_inputs"]), ("server", check["inputs"])):
-            lines.append(
-                f"  {place} market data: {prepared['data_digest'][:12]} "
-                f"(prepared {prepared['as_of']})"
+        if compact:
+            lines.append("  Verification: local backtest; server install and imports checked")
+            lines.append("  Server full backtest: not performed; data and results may differ")
+            for place, prepared in (
+                ("Local", evidence["local_inputs"]),
+                ("Server", check["inputs"]),
+            ):
+                lines.append(
+                    f"  {place} data: {prepared['data_digest'][:12]} (prepared {prepared['as_of']})"
+                )
+        else:
+            lines.extend(
+                [
+                    f"  verification: {evidence['mode']}",
+                    "  performance execution: local "
+                    f"{execution['dependencies']['target']['sys_platform']} "
+                    f"capsule {execution['digest'][:12]}",
+                    f"  target capsule: {target['digest'][:12]}; "
+                    f"{check['check']} checked {check['checked_at']}",
+                    f"  common engine wheel: {target['engine']['wheel']['sha256'][:12]}; "
+                    f"strategy source: {candidate['attestation']['source_fingerprint'][:12]}",
+                    "  target full backtest: not performed; "
+                    "local/server data and results may differ",
+                ]
             )
+            for place, prepared in (
+                ("local", evidence["local_inputs"]),
+                ("server", check["inputs"]),
+            ):
+                lines.append(
+                    f"  {place} market data: {prepared['data_digest'][:12]} "
+                    f"(prepared {prepared['as_of']})"
+                )
     try:
         summary = local_store.read_run_summary(root, digest)
     except (OSError, UnicodeError, ValueError, TypeError):
@@ -342,6 +422,11 @@ def candidate_performance_lines(root: Path, digest: str, *, label: str = "new") 
         )
     if not isinstance(summary, dict) or not isinstance(summary.get("reports"), list):
         lines.append("  (no run summary published)")
+        return lines
+    if compact:
+        from ohlryn.application.live.operator_summary import compact_performance_lines
+
+        lines.extend(compact_performance_lines(summary, indent="  "))
         return lines
     period = summary.get("period")
     if (

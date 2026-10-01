@@ -15,10 +15,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Thread
 
-from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
-from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.application.live.candidate_progress import emit_event
-from ohlryn.backtest.engine.data import resolve_data_file
+from ohlryn.backtest.data_paths import resolve_data_file, resolve_series_file
 from ohlryn.config import load_backtest_spec_file, parse_jsonc
 
 
@@ -93,6 +91,18 @@ def _heartbeat(label: str):
     finally:
         done.set()
         thread.join()
+
+
+def ensure_candle_coverage(*args, **kwargs):
+    from ohlryn.acquisition.coverage import ensure_candle_coverage as acquire_candles
+
+    return acquire_candles(*args, **kwargs)
+
+
+def ensure_funding_coverage(*args, **kwargs):
+    from ohlryn.acquisition.coverage import ensure_funding_coverage as acquire_funding
+
+    return acquire_funding(*args, **kwargs)
 
 
 def prepare_candidate_data(
@@ -190,9 +200,7 @@ def prepare_candidate_data(
             status="updated" if result.written else "unchanged",
         )
     for index, pair in enumerate(sorted(funded), len(candles) + 1):
-        path = resolve_series_destination(
-            pair, "8h", "funding_rate", data_dir=data_dir, venue=venue
-        )
+        path = resolve_series_file(pair, "8h", "funding_rate", data_dir=data_dir, exchange=venue)
         if not acquire:
             if not path.is_file():
                 raise ValueError(f"candidate funding data missing: {pair}: {path}")

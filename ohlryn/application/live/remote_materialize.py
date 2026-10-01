@@ -74,7 +74,11 @@ def probe_target_over_ssh(
     command = ("ssh", host, shlex.join(("python3", "-c", script)))
     if progress:
         output = run_streamed(
-            command, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+            command,
+            progress.event,
+            heartbeat=progress.tick,
+            log=progress.log,
+            verbose=progress.verbose,
         ).stdout
     else:
         output = subprocess.check_output(command, text=True)
@@ -163,6 +167,7 @@ _STRATEGY_IMPORT_CHECK = (
     "from ohlryn.deployment.candidate import require_local_run_binding\n"
     "from ohlryn.application.live.config import load_live_run_config\n"
     "from ohlryn.application.live.fingerprints import resolve_fingerprints\n"
+    "from ohlryn.server.deployment import serving_attachment\n"
     "config = load_live_run_config(Path(sys.argv[1]))\n"
     "for shared in config.strategies:\n"
     "    resolve_fingerprints(shared, config.workspace, config.execution_policy,\n"
@@ -198,7 +203,11 @@ def verify_capsule_over_ssh(
         for step in build_shipment_steps(server, capsule_directory, remote_directory):
             if progress:
                 run_streamed(
-                    step.argv, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+                    step.argv,
+                    progress.event,
+                    heartbeat=progress.tick,
+                    log=progress.log,
+                    verbose=progress.verbose,
                 )
             else:
                 subprocess.run(step.argv, check=True, capture_output=True, text=True)
@@ -212,7 +221,11 @@ def verify_capsule_over_ssh(
         if progress:
             progress.event({"activity": "Installing temporary server capsule", "status": "step"})
             result = run_streamed(
-                step.argv, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+                step.argv,
+                progress.event,
+                heartbeat=progress.tick,
+                log=progress.log,
+                verbose=progress.verbose,
             )
         else:
             result = subprocess.run(step.argv, check=True, capture_output=True, text=True)
@@ -242,7 +255,11 @@ def verify_capsule_over_ssh(
         )
         if progress:
             prepared = run_streamed(
-                data_command, progress.event, heartbeat=progress.tick, verbose=progress.verbose
+                data_command,
+                progress.event,
+                heartbeat=progress.tick,
+                log=progress.log,
+                verbose=progress.verbose,
             )
         else:
             prepared = subprocess.run(data_command, check=True, stdout=subprocess.PIPE, text=True)
@@ -266,6 +283,7 @@ def verify_capsule_over_ssh(
                 import_command,
                 progress.event,
                 heartbeat=progress.tick,
+                log=progress.log,
                 verbose=progress.verbose,
                 timeout=60,
             )

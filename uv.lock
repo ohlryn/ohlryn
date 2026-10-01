@@ -1406,15 +1406,15 @@ dependencies = [
 ]
 
 [package.optional-dependencies]
-dev = [
-    { name = "mypy" },
-    { name = "pre-commit" },
-]
-docs = [
-    { name = "mkdocs" },
-    { name = "mkdocs-material" },
-    { name = "mkdocs-static-i18n" },
-    { name = "pymdown-extensions" },
+deploy = [
+    { name = "aiohttp" },
+    { name = "cryptography" },
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "orjson" },
+    { name = "requests" },
+    { name = "uvicorn" },
+    { name = "websockets" },
 ]
 download = [
     { name = "httpx" },
@@ -1429,6 +1429,31 @@ live = [
 server = [
     { name = "fastapi" },
     { name = "uvicorn" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "aiohttp" },
+    { name = "cryptography" },
+    { name = "httpx" },
+    { name = "httpx2" },
+    { name = "jsonschema" },
+    { name = "mypy" },
+    { name = "orjson" },
+    { name = "pip" },
+    { name = "pre-commit" },
+    { name = "pymdown-extensions" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+    { name = "requests" },
+    { name = "uv" },
+    { name = "websockets" },
+]
+docs = [
+    { name = "mkdocs" },
+    { name = "mkdocs-material" },
+    { name = "mkdocs-static-i18n" },
+    { name = "pymdown-extensions" },
 ]
 test = [
     { name = "aiohttp" },
@@ -1449,41 +1474,63 @@ test = [
 [package.metadata]
 requires-dist = [
     { name = "aiohttp", marker = "extra == 'live'", specifier = ">=3.12,<4" },
-    { name = "aiohttp", marker = "extra == 'test'", specifier = ">=3.12,<4" },
     { name = "cryptography", marker = "extra == 'live'", specifier = ">=43,<47" },
-    { name = "cryptography", marker = "extra == 'test'", specifier = ">=43,<47" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.116,<1" },
     { name = "httpx", marker = "extra == 'download'", specifier = ">=0.28,<1" },
-    { name = "httpx", marker = "extra == 'test'", specifier = ">=0.28,<1" },
-    { name = "httpx2", marker = "extra == 'test'", specifier = ">=2,<3" },
     { name = "jsonschema", specifier = ">=4.22,<5" },
-    { name = "jsonschema", marker = "extra == 'test'", specifier = ">=4.22,<5" },
-    { name = "mkdocs", marker = "extra == 'docs'", specifier = ">=1.6,<2" },
-    { name = "mkdocs-material", marker = "extra == 'docs'", specifier = ">=9,<10" },
-    { name = "mkdocs-static-i18n", marker = "extra == 'docs'", specifier = ">=1.2,<2" },
-    { name = "mypy", marker = "extra == 'dev'", specifier = ">=2.3,<3" },
     { name = "numpy", specifier = ">=2,<3" },
+    { name = "ohlryn", extras = ["download", "live", "server"], marker = "extra == 'deploy'" },
     { name = "orjson", marker = "extra == 'live'", specifier = ">=3.11,<4" },
-    { name = "orjson", marker = "extra == 'test'", specifier = ">=3.11,<4" },
     { name = "packaging", specifier = ">=24,<27" },
     { name = "pandas", specifier = ">=3,!=3.0.4,<4" },
     { name = "pandas-market-calendars", specifier = ">=5,<6" },
-    { name = "pip", marker = "extra == 'test'", specifier = ">=25,<26" },
-    { name = "pre-commit", marker = "extra == 'dev'", specifier = ">=4,<5" },
     { name = "pyarrow", specifier = ">=21,<22" },
-    { name = "pymdown-extensions", marker = "extra == 'docs'", specifier = ">=10,<11" },
-    { name = "pymdown-extensions", marker = "extra == 'test'", specifier = ">=10,<11" },
-    { name = "pytest", marker = "extra == 'test'", specifier = ">=8,<9" },
-    { name = "pytest-asyncio", marker = "extra == 'test'", specifier = ">=1.3,<2" },
     { name = "requests", marker = "extra == 'live'", specifier = ">=2.32,<3" },
-    { name = "requests", marker = "extra == 'test'", specifier = ">=2.32,<3" },
     { name = "rich", specifier = ">=14.2.0,<15.0.0" },
-    { name = "uv", marker = "extra == 'test'", specifier = "==0.12.18" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.35,<1" },
     { name = "websockets", marker = "extra == 'live'", specifier = ">=15,<17" },
-    { name = "websockets", marker = "extra == 'test'", specifier = ">=15,<17" },
 ]
-provides-extras = ["download", "live", "test", "dev", "docs", "server"]
+provides-extras = ["download", "live", "server", "deploy"]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "aiohttp", specifier = ">=3.12,<4" },
+    { name = "cryptography", specifier = ">=43,<47" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "httpx2", specifier = ">=2,<3" },
+    { name = "jsonschema", specifier = ">=4.22,<5" },
+    { name = "mypy", specifier = ">=2.3,<3" },
+    { name = "orjson", specifier = ">=3.11,<4" },
+    { name = "pip", specifier = ">=25,<26" },
+    { name = "pre-commit", specifier = ">=4,<5" },
+    { name = "pymdown-extensions", specifier = ">=10,<11" },
+    { name = "pytest", specifier = ">=8,<9" },
+    { name = "pytest-asyncio", specifier = ">=1.3,<2" },
+    { name = "requests", specifier = ">=2.32,<3" },
+    { name = "uv", specifier = "==0.12.18" },
+    { name = "websockets", specifier = ">=15,<17" },
+]
+docs = [
+    { name = "mkdocs", specifier = ">=1.6,<2" },
+    { name = "mkdocs-material", specifier = ">=9,<10" },
+    { name = "mkdocs-static-i18n", specifier = ">=1.2,<2" },
+    { name = "pymdown-extensions", specifier = ">=10,<11" },
+]
+test = [
+    { name = "aiohttp", specifier = ">=3.12,<4" },
+    { name = "cryptography", specifier = ">=43,<47" },
+    { name = "httpx", specifier = ">=0.28,<1" },
+    { name = "httpx2", specifier = ">=2,<3" },
+    { name = "jsonschema", specifier = ">=4.22,<5" },
+    { name = "orjson", specifier = ">=3.11,<4" },
+    { name = "pip", specifier = ">=25,<26" },
+    { name = "pymdown-extensions", specifier = ">=10,<11" },
+    { name = "pytest", specifier = ">=8,<9" },
+    { name = "pytest-asyncio", specifier = ">=1.3,<2" },
+    { name = "requests", specifier = ">=2.32,<3" },
+    { name = "uv", specifier = "==0.12.18" },
+    { name = "websockets", specifier = ">=15,<17" },
+]
 
 [[package]]
 name = "orjson"

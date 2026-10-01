@@ -42,9 +42,17 @@ class EngineWheel:
 
 
 def _run(*args: object, cwd: Path | None = None) -> str:
-    return subprocess.check_output(
-        [str(arg) for arg in args], cwd=cwd, env=uv_environment(), text=True
-    ).strip()
+    try:
+        return subprocess.check_output(
+            [str(arg) for arg in args],
+            cwd=cwd,
+            env=uv_environment(),
+            text=True,
+            stderr=subprocess.PIPE,
+        ).strip()
+    except subprocess.CalledProcessError as exc:
+        reason = (exc.stderr or "").strip().splitlines()
+        raise ValueError(f"{args[0]} failed: {reason[-1] if reason else exc}") from exc
 
 
 def _sha(data: bytes) -> str:
@@ -184,6 +192,8 @@ def build_engine_wheel(
         for name, data in _archive(repository, revision, []).items():
             _write(source, name, data)
         built = source / ".built"
+        # The enclosing candidate progress renderer owns the terminal. uv's
+        # routine stderr would otherwise remain after its temporary stage ends.
         _run(uv, "--no-config", "build", "--wheel", "--out-dir", built, source)
         wheels = list(built.glob("*.whl"))
         if len(wheels) != 1:

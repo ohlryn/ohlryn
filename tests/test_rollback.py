@@ -108,7 +108,7 @@ def test_rollback_plan_checks_swaps_and_restarts_without_shipping(
     assert any(label.startswith("roll bot-a back to") for label in labels)
     assert "reload the service manager" in labels
     assert "restart the bot on the rolled-back release" in labels
-    assert "verify it is running" in labels
+    assert "verify the bot stays running for 10 seconds" in labels
     # Check before the pointer swap, the same "check before the promise"
     # order the deploy path holds to for activate.
     assert labels.index("assemble the new release without running it") < labels.index(

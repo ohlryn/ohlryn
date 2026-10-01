@@ -48,8 +48,8 @@ def test_plan_without_candidate_never_builds_or_writes(
         == 0
     )
     output = capsys.readouterr().out
-    assert "build required" in output
-    assert "not verified" in output
+    assert "build or selection required" in output
+    assert "No deployment verified or applied" in output
     assert not receipts.exists()
 
 
@@ -62,7 +62,9 @@ def test_plan_reports_unknown_remote_state_without_building(
         lambda *_args: (_ for _ in ()).throw(OSError("ssh unavailable")),
     )
     assert main(["deploy", "plan", "--deploy", str(manifest.path), "--bot", "bot_a"]) == 0
-    assert "remote state: unknown (read failed: ssh unavailable)" in capsys.readouterr().out
+    assert (
+        "Active candidate: unknown (remote read failed: ssh unavailable)" in capsys.readouterr().out
+    )
 
 
 def test_plan_reports_local_candidate_lookup_failure_as_unknown(
@@ -83,7 +85,7 @@ def test_plan_reports_local_candidate_lookup_failure_as_unknown(
         lambda *_args: None,
     )
     assert main(["deploy", "plan", "--deploy", str(manifest.path), "--bot", "bot_a"]) == 0
-    assert "candidate: local lookup failed: candidate store unreadable" in capsys.readouterr().out
+    assert "Candidate: local lookup failed: candidate store unreadable" in capsys.readouterr().out
 
 
 def test_plan_with_published_candidate_shows_exact_steps_without_writing(
@@ -121,11 +123,47 @@ def test_plan_with_published_candidate_shows_exact_steps_without_writing(
         == 0
     )
     output = capsys.readouterr().out
-    assert f"exact steps: {len(rollout.steps)}" in output
-    assert "remote state: active" in output
+    assert f"Actions: {len(rollout.steps)} exact steps" in output
+    assert "Active candidate: " + "a" * 64 in output
     assert "cannot compare" in output
     assert f"--candidate {candidate['digest']}" in output
+    assert "  1. refuse a competing" not in output
+    assert output.count("New candidate ") == 1
     assert not receipts.exists()
+
+
+def test_plan_verbose_shows_all_steps_without_running_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: None,
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.candidate_comparison",
+        candidate_comparison,
+    )
+    assert (
+        main(
+            [
+                "deploy",
+                "plan",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                "--verbose",
+            ]
+        )
+        == 0
+    )
+    output = capsys.readouterr().out
+    assert f"Actions: {len(rollout.steps)} exact steps" in output
+    assert "  1. refuse a competing Ohlryn unit" in output
+    assert "No changes applied" in output
 
 
 def test_plan_rejects_an_unpublished_selected_candidate(
@@ -180,6 +218,78 @@ def test_apply_without_yes_refuses_noninteractive_input_before_build(
     )
     assert "pass --yes" in capsys.readouterr().err
     assert not (tmp_path / "deploy-records").exists()
+
+
+def test_apply_shows_review_before_confirmation_and_cancel_writes_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    receipts = tmp_path / "receipts"
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+
+    def refuse(prompt: str) -> str:
+        preview = capsys.readouterr().out
+        assert "Deployment review:" in preview
+        assert f"New candidate: {candidate['digest']}" in preview
+        assert "Active candidate: none" in preview
+        assert "No changes have been made" in preview
+        assert "Deploy this candidate" in prompt
+        assert not receipts.exists()
+        return "n"
+
+    monkeypatch.setattr("builtins.input", refuse)
+    assert (
+        main(
+            [
+                "deploy",
+                "apply",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                "--receipt-dir",
+                str(receipts),
+            ]
+        )
+        == 0
+    )
+    assert "cancelled" in capsys.readouterr().out
+    assert not receipts.exists()
+
+
+def test_apply_refuses_if_active_candidate_changes_while_reviewing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    manifest, _rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    receipts = tmp_path / "receipts"
+    monkeypatch.setattr("sys.stdin.isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "y")
+    reads = iter((None, {"active": {"candidate_digest": "a" * 64}}))
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: next(reads),
+    )
+    assert (
+        main(
+            [
+                "deploy",
+                "apply",
+                "--deploy",
+                str(manifest.path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                "--receipt-dir",
+                str(receipts),
+            ]
+        )
+        == 2
+    )
+    assert "active candidate changed during review" in capsys.readouterr().err
+    assert not receipts.exists()
 
 
 def test_apply_requires_a_preverified_candidate_even_with_yes(
@@ -259,7 +369,7 @@ def test_plan_marks_malformed_remote_registry_unknown(
         lambda *_args: ["bad registry"],
     )
     assert main(["deploy", "plan", "--deploy", str(manifest.path), "--bot", "bot_a"]) == 0
-    assert "remote state: unknown" in capsys.readouterr().out
+    assert "Active candidate: unknown" in capsys.readouterr().out
 
 
 def test_apply_rechecks_remote_state_before_receipt_or_rollout(
@@ -295,7 +405,10 @@ def test_apply_rechecks_remote_state_before_receipt_or_rollout(
 
 @pytest.mark.parametrize("interactive", [False, True])
 def test_apply_selected_candidate_skips_build_and_keeps_rollout_order(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interactive: bool
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    interactive: bool,
 ) -> None:
     manifest, rollout, candidate = _deploy_cli_case(tmp_path, monkeypatch)
     monkeypatch.setattr(
@@ -336,3 +449,12 @@ def test_apply_selected_candidate_skips_build_and_keeps_rollout_order(
         == 0
     )
     assert calls == [step.argv for step in rollout.steps]
+    captured = capsys.readouterr()
+    assert "Deployment review:" in captured.out
+    assert "Deployment complete:" in captured.out
+    assert "Receipt:" in captured.out
+    assert "running 1:" not in captured.err
+    assert "[1/4] Ship release Done" in captured.err
+    assert "[4/4] Restart and verify Done" in captured.err
+    if not interactive:
+        assert "Confirmation skipped (--yes)" in captured.out

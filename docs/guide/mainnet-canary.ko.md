@@ -10,10 +10,10 @@ safety-control 초기화, 실제 circuit breaker threshold, rollback control은 
 
 ## 설치하고 알려진 runtime 하나만 등록하기
 
-live와 server extra를 설치한다.
+배포용 runtime extra를 설치한다.
 
 ```bash
-uv sync --extra live --extra server
+uv sync --extra deploy
 ```
 
 한 terminal에서 승인된 설정으로 live process를 시작한다. 일반적인 offline 형태는

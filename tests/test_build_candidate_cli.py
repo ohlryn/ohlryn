@@ -142,12 +142,18 @@ def test_editable_install_builds_the_local_commit_without_a_remote(
         _resolve_installed_engine(tmp_path / "dirty-build")
 
 
-def test_editable_engine_wheel_seals_a_capsule_without_git_source(tmp_path: Path) -> None:
+def test_editable_engine_wheel_seals_a_capsule_without_git_source(
+    tmp_path: Path, capfd: pytest.CaptureFixture[str]
+) -> None:
     engine_path = wheel(tmp_path / "wheel")
     engine = EngineWheel.from_path(engine_path, git_ref="a" * 40)
     dependency_project = _lock_candidate_runtime(
         tmp_path / "dependencies", engine_path.as_uri(), ()
     )
+    runtime_project = tomllib.loads((dependency_project / "pyproject.toml").read_text())
+    assert runtime_project["project"]["dependencies"] == [
+        f"ohlryn[deploy] @ {engine_path.as_uri()}"
+    ]
     lock = tomllib.loads((dependency_project / "uv.lock").read_text())
     locked_engine = next(package for package in lock["package"] if package["name"] == "ohlryn")
     assert "git" not in locked_engine["source"]
@@ -166,8 +172,12 @@ def test_editable_engine_wheel_seals_a_capsule_without_git_source(tmp_path: Path
     assert capsule["engine"]["git_ref"] == "a" * 40
     engine_path.unlink()
     materialized = materialize_capsule(
-        tmp_path / "capsule", tmp_path / "runtime", expected_digest=capsule["digest"]
+        tmp_path / "capsule",
+        tmp_path / "runtime",
+        expected_digest=capsule["digest"],
+        show_install_details=False,
     )
+    assert "Creating virtual environment" not in capfd.readouterr().err
     assert run(materialized["python"], "-c", "import ohlryn; print(ohlryn.LABEL)") == "first"
 
 

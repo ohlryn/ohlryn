@@ -19,6 +19,16 @@ import numpy as np
 import pandas as pd
 
 from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
+from ohlryn.backtest.data_paths import (
+    _DERIVATIVE_SERIES_DIR,
+    _pair_to_filename,
+)
+from ohlryn.backtest.data_paths import (
+    resolve_data_file as _resolve_data_file,
+)
+from ohlryn.backtest.data_paths import (
+    resolve_series_file as _resolve_series_file,
+)
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.sessions import normalize_session_name
 from ohlryn.calendar import get_calendar
@@ -36,12 +46,6 @@ from ohlryn.strategy.services import DataProvider as StrategyDataReads
 logger = logging.getLogger(__name__)
 
 _LATEST_UTC = datetime.max.replace(tzinfo=UTC)
-
-# Funding, open-interest and taker-volume series are published per venue, and
-# the venue a run reads is the one it declares. Pinning one venue here meant a
-# run on any other found nothing, and the absent file answered as an empty
-# series rather than as a missing input.
-_DERIVATIVE_SERIES_DIR = "futures"
 
 
 class StrategyDataProvider(StrategyDataReads, Protocol):
@@ -269,11 +273,6 @@ def normalize_ohlcv_dates_for_calendar(df: pd.DataFrame) -> pd.DataFrame:
     return result
 
 
-def _pair_to_filename(pair: str) -> str:
-    """``BTC/USDT:USDT`` -> ``BTC_USDT_USDT``."""
-    return pair.replace("/", "_").replace(":", "_")
-
-
 # How far a pair's last candle may trail the newest one before it is taken as
 # delisted rather than not yet updated. Policy, not mechanism: a store refreshed
 # pair by pair trails by minutes, a delisting by as long as the pair has been
@@ -366,20 +365,13 @@ def resolve_data_file(
     equity loader's legacy delimited-text fallback is outside this layout, so a
     ticker stored only that way loads but reports no extent.
     """
-    if MarketType(market_type) is MarketType.STOCK:
-        return data_dir / "stocks" / exchange / timeframe / f"{pair}.parquet"
-
-    if ":" in pair:
-        pair_name, currency = pair.split(":")
-    else:
-        pair_name, currency = pair, None
-
-    pair_name = pair_name.replace("/", "_")
-    datadir = data_dir / exchange
-
-    if currency:
-        return datadir / "futures" / f"{pair_name}_{currency}-{timeframe}-futures.feather"
-    return datadir / f"{pair_name}-{timeframe}.feather"
+    return _resolve_data_file(
+        pair,
+        timeframe,
+        data_dir=data_dir,
+        exchange=exchange,
+        market_type=MarketType(market_type).value,
+    )
 
 
 def _read_date_column(file_path: Path) -> pd.DataFrame:
@@ -566,11 +558,12 @@ def resolve_series_file(
 ) -> Path:
     """Where one non-price series for a pair lives, in the run's own venue."""
 
-    return (
-        data_dir
-        / exchange
-        / _DERIVATIVE_SERIES_DIR
-        / f"{_pair_to_filename(pair)}-{timeframe}-{kind}.feather"
+    return _resolve_series_file(
+        pair,
+        timeframe,
+        kind,
+        data_dir=data_dir,
+        exchange=exchange,
     )
 
 
