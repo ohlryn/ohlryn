@@ -286,3 +286,44 @@ reports cumulative `executedQty` and client order identity.
 
 Connector setup and parsing remain documented in
 [Live exchange access](live-exchange.md).
+
+## Live trade notifications
+
+The standalone application's built-in Telegram provider stores notification targets and
+progress in `telegram-receipts.sqlite3`, independently of execution outbox delivery.
+A fill is projected to the position ledger and durably queued for notification before
+execution delivery returns. Waiting for protection or commission never holds subsequent
+fills or protective execution.
+
+Messages use strategy name/ID and trade ID followed by `[체결]`, `[손익]` for exits,
+`[보호]`, `[비용]`, and `[사유]` sections. Protection and commission are collected for
+up to ten seconds from the first venue fill event. Additional fills, polling, and restart
+do not extend that deadline. A batch preserves quantity, average execution price, and
+its first-to-last event timestamps in KST to the second. The projection polls every
+0.5 seconds; an unavailable protection repository remains unconfirmed.
+
+Local protection requires a persisted successful strategy callback. Venue protection
+requires matching ownership, price and remaining quantity, an active order, and an
+independent venue observation. A create ACK alone never grants `거래소 ✓`. Unused TP
+is omitted; partial TP describes the active request's actual fraction. SL/TP executions
+appear as partial/full exit reasons rather than protection-change messages.
+
+Commission is confirmed only after execution history covers the owned fill quantity.
+Empty/incomplete history is retried by the existing cost worker. Confirmed zero differs
+from unknown; split notifications label an order's cumulative commission explicitly.
+Full exits report whole-trade commission and observed funding, leaving absent funding
+unknown. Existing `trade.pnl`, `pnl_pct`, and exit-icon calculations remain unchanged.
+Slippage compares average execution to the retained order reference price, with adverse
+execution positive for both buys and sells; no reference means unmeasured.
+
+Protection failures are announced without waiting for cost. Delayed confirmations and
+recoveries use small follow-up messages. Protection-only initial settings and breakeven
+moves are immediate; continuous changes use a fixed 60-second window from the first
+change. Trade-related protection changes stay in the trade message. Pending fills,
+change windows, and failure/recovery state survive restart.
+
+Dispatch receipts claim a local enqueue attempt **before** enqueueing; they prove
+neither Telegram delivery nor exactly-once sending. A crash between claim and enqueue,
+or transport retry exhaustion, can lose a message. Actual rendering and delivery need
+separate post-deployment acceptance. Shutdown before the deadline preserves pending
+notifications for the next start instead of forcing an early message.

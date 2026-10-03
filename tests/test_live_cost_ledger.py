@@ -68,8 +68,12 @@ class RefusingExecutionLedger(ExecutionLedger):
 
 class ZeroExecutionLedger(ExecutionLedger):
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
-        self.requests.append((symbol, order_id))
-        return []
+        from dataclasses import replace
+
+        return [
+            replace(execution, commission=0.0)
+            for execution in await super().get_executions(symbol, order_id)
+        ]
 
 
 class FundingLedger(ExecutionLedger):
@@ -502,3 +506,117 @@ async def test_backfill_does_not_complete_a_pending_order_after_the_requested_en
     ).fetchone()[0]
     assert status == "pending"
     store.close()
+
+
+async def test_empty_execution_history_remains_unknown_and_retries(tmp_path):
+    class EmptyLedger(ExecutionLedger):
+        async def get_executions(self, symbol, order_id):
+            return []
+
+    at = datetime(2026, 10, 3, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        await _one_terminal_fill(store, at=at)
+        costs = LiveCostLedger(
+            store, EmptyLedger(), commission_delay=timedelta(), jitter=lambda _: 0
+        )
+        await costs.reconcile_due_commissions(now=at)
+        snapshot = await store.cost_reconcile_snapshot()
+        assert snapshot.pending == 1
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") is None
+    finally:
+        store.close()
+
+
+async def test_late_fill_reopens_previously_confirmed_commission(tmp_path):
+    class LateLedger(ExecutionLedger):
+        complete = False
+
+        async def get_executions(self, symbol, order_id):
+            rows = await super().get_executions(symbol, order_id)
+            return rows if self.complete else rows[:1]
+
+    at = datetime(2026, 10, 3, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    exchange = LateLedger()
+    costs = LiveCostLedger(store, exchange, commission_delay=timedelta())
+    try:
+
+        async def apply(quantity, cumulative, event_id):
+            await ledger.apply_fill(
+                pair="BTC/USDT:USDT",
+                strategy_id="momentum",
+                side=OrderSide.BUY,
+                quantity=quantity,
+                price=100,
+                at=at,
+                order_id="venue-order-1",
+                client_order_id="managed-order-1",
+                event_id=event_id,
+                cumulative_filled_quantity=cumulative,
+                terminal=True,
+            )
+
+        await apply(0.4, 0.4, "first")
+        await costs.reconcile_due_commissions(now=at)
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") == 0.2
+        await apply(0.6, 1.0, "late")
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") is None
+        exchange.complete = True
+        await costs.reconcile_due_commissions(now=at)
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") == 0.5
+    finally:
+        store.close()
+
+
+async def test_late_fill_between_coverage_read_and_completion_keeps_reconciliation_pending(
+    tmp_path,
+):
+    class PartialHistory(ExecutionLedger):
+        complete = False
+
+        async def get_executions(self, symbol, order_id):
+            rows = await super().get_executions(symbol, order_id)
+            return rows if self.complete else rows[:1]
+
+    at = datetime(2026, 10, 3, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    exchange = PartialHistory()
+    costs = LiveCostLedger(store, exchange, commission_delay=timedelta())
+    try:
+
+        async def apply(quantity, cumulative, event_id):
+            await ledger.apply_fill(
+                pair="BTC/USDT:USDT",
+                strategy_id="momentum",
+                side=OrderSide.BUY,
+                quantity=quantity,
+                price=100,
+                at=at,
+                order_id="venue-order-1",
+                client_order_id="managed-order-1",
+                event_id=event_id,
+                cumulative_filled_quantity=cumulative,
+                terminal=True,
+            )
+
+        await apply(0.4, 0.4, "first")
+        read = store.commission_expected_quantity
+
+        async def read_then_deliver_late_fill(job):
+            expected = await read(job)
+            await apply(0.6, 1.0, "late")
+            return expected
+
+        store.commission_expected_quantity = read_then_deliver_late_fill
+        await costs.reconcile_due_commissions(now=at)
+        assert (await store.cost_reconcile_snapshot()).pending == 1
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") is None
+        store.commission_expected_quantity = read
+        exchange.complete = True
+        await costs.reconcile_due_commissions(now=at)
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") == 0.5
+    finally:
+        store.close()

@@ -1369,6 +1369,7 @@ class LiveExecutionCoordinator:
                 ExecutionEventKind.FILL_APPLIED,
                 fill_quantity=fill_delta,
                 fill_quote=max(0.0, next_quote - previous_quote),
+                occurred_at=update_time,
             )
         if order.order_id is not None and order.status in {
             ExecutionStatus.PENDING,
@@ -1429,6 +1430,7 @@ class LiveExecutionCoordinator:
         fill_quantity: float = 0.0,
         severity: ExecutionEventSeverity = ExecutionEventSeverity.INFO,
         fill_quote: float = 0.0,
+        occurred_at: datetime | None = None,
     ) -> None:
         order.event_sequence += 1
         self._pending_events.append(
@@ -1439,7 +1441,9 @@ class LiveExecutionCoordinator:
                 client_order_id=order.intent.client_order_id,
                 order_id=order.order_id,
                 symbol=order.intent.symbol,
-                occurred_at=require_utc_datetime(self._clock.now(), "execution clock now"),
+                occurred_at=require_utc_datetime(
+                    occurred_at or self._clock.now(), "execution event time"
+                ),
                 status=order.status,
                 cancel_requested=order.cancel_requested_at is not None,
                 strategy_id=order.intent.strategy_id,

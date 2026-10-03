@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import random
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
@@ -139,6 +140,16 @@ class LiveCostLedger:
                 self._exchange.get_executions(job.symbol, job.venue_order_id),
                 timeout=self._timeout.total_seconds(),
             )
+            expected_quantity = await self._store.commission_expected_quantity(job)
+            owned_quantity = sum(
+                execution.amount
+                for execution in executions
+                if execution.order_id == job.venue_order_id
+            )
+            if expected_quantity <= 0 or not math.isclose(
+                owned_quantity, expected_quantity, rel_tol=1e-8, abs_tol=1e-12
+            ):
+                raise ValueError("venue execution history does not cover the owned fills")
             events = [
                 _commission_event(self._exchange.name, execution, job.scheduled_at)
                 for execution in executions
@@ -148,6 +159,7 @@ class LiveCostLedger:
                 exchange=self._exchange.name,
                 events=events,
                 observed_at=now,
+                covered_quantity=owned_quantity,
             )
             if unmatched:
                 logger.warning(

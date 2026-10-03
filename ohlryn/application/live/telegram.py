@@ -3,29 +3,49 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sqlite3
+from collections.abc import Callable, Mapping
+from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
 
 from ohlryn.application.live.bot_config import TelegramSettings
 from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
 from ohlryn.application.live.telegram_transport import TelegramLoggingHandler, TelegramTransport
+from ohlryn.application.live.trade_notifications import (
+    NotificationJournal,
+    header,
+    instant,
+    number,
+    project_protection,
+    protection_state,
+    render_fill,
+)
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     EventSink,
     ExecutionEvent,
     ExecutionEventKind,
     ExecutionOrderRole,
+    ExecutionOrderSnapshot,
     ExecutionRepository,
     ExecutionStatus,
 )
-from ohlryn.models.trade import OrderType, PositionEffect
+from ohlryn.models.trade import OrderType, Trade
 
 
 class TelegramNotifier:
-    def __init__(self, runtime_directory: Path, settings: TelegramSettings) -> None:
+    def __init__(
+        self,
+        runtime_directory: Path,
+        settings: TelegramSettings,
+        *,
+        clock: Callable[[], datetime] | None = None,
+        strategy_names: Mapping[str, str] | None = None,
+    ) -> None:
         self.runtime_directory = runtime_directory
         self.transport = TelegramTransport(
             os.getenv(settings.token_env),
@@ -40,6 +60,12 @@ class TelegramNotifier:
         self._emit_lock = asyncio.Lock()
         self._started = False
         self._startup_failed = False
+        self._strategy_names = strategy_names or {}
+        self._clock = clock or (lambda: datetime.now(UTC))
+        self._journal = NotificationJournal(runtime_directory / "telegram-receipts.sqlite3")
+        self._worker: asyncio.Task[None] | None = None
+        self._stopping = asyncio.Event()
+        self._orders: tuple[ExecutionOrderSnapshot, ...] | None = None
 
     def connect_events(self, repository: ExecutionRepository, events: EventSink) -> EventSink:
         """Preserve the configured sink and use the runner's canonical repository."""
@@ -52,6 +78,8 @@ class TelegramNotifier:
             await self.transport.start()
             logging.getLogger().addHandler(self._handler)
             self._started = True
+            self._stopping.clear()
+            self._worker = asyncio.create_task(self._run_pending(), name="live-trade-notifications")
 
     async def notify(self, level: str, message: str) -> None:
         if level == "error":
@@ -81,7 +109,7 @@ class TelegramNotifier:
                 f"{event.client_order_id}:stop-recovery-alert"
                 if event.kind is ExecutionEventKind.RECOVERY_REQUIRED
                 and event.role is ExecutionOrderRole.PROTECTIVE
-                and event.order_type is OrderType.STOP_MARKET
+                and event.order_type in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
                 and event.client_order_id is not None
                 else event.event_id
             )
@@ -121,20 +149,10 @@ class TelegramNotifier:
         renderer = _MessageRenderer()
         if (
             event.role is ExecutionOrderRole.PROTECTIVE
-            and event.order_type is OrderType.STOP_MARKET
-            and event.kind is ExecutionEventKind.RECOVERY_REQUIRED
-        ):
-            renderer.send_error(
-                "Ohlryn venue stop",
-                f"{event.strategy_id or 'unknown strategy'} on {event.symbol}: "
-                f"stop {event.client_order_id or 'unknown order'} has an unknown venue state; "
-                "query the venue before retrying or replacing protection",
-            )
-        elif (
-            event.role is ExecutionOrderRole.PROTECTIVE
-            and event.order_type is OrderType.STOP_MARKET
+            and event.order_type in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
             and (
-                event.kind is ExecutionEventKind.SUBMISSION_REJECTED
+                event.kind
+                in {ExecutionEventKind.RECOVERY_REQUIRED, ExecutionEventKind.SUBMISSION_REJECTED}
                 or event.kind is ExecutionEventKind.TERMINAL_CONFIRMED
                 and (
                     event.status in {ExecutionStatus.REJECTED, ExecutionStatus.EXPIRED}
@@ -143,12 +161,45 @@ class TelegramNotifier:
                 )
             )
         ):
-            outcome = event.status.value if event.status else "rejected"
-            renderer.send_error(
-                "Ohlryn venue stop",
-                f"{event.strategy_id or 'unknown strategy'} on {event.symbol}: "
-                f"stop {event.client_order_id or 'unknown order'} was {outcome}; "
-                "verify the remaining strategy position and restore protection",
+            trade = None
+            if (self.runtime_directory / "trades.db").exists():
+                store = SqliteTradeStore(self.runtime_directory / "trades.db", read_only=True)
+                try:
+                    trades = await store.get_trades(
+                        pair=event.symbol, strategy_id=event.strategy_id, is_open=True
+                    )
+                    trade = trades[0] if len(trades) == 1 else None
+                finally:
+                    store.close()
+            label = "SL" if event.order_type is OrderType.STOP_MARKET else "TP"
+            if trade is not None:
+                state = await self._journal.protection(str(trade.id))
+                state.setdefault("failed", {})[label] = event.client_order_id
+                await self._journal.save_protection(str(trade.id), state)
+                title = header(trade, "🚨 보호 실패")
+                protection, _, _ = protection_state(trade, self._orders)
+            else:
+                title = (
+                    f"🚨 보호 실패 · {escape(event.symbol)}\n"
+                    f"{escape(event.strategy_id or '전략 미확인')} · 거래 미확인"
+                )
+                protection = f"{label} 거래소 상태 미확인"
+            outcome = (
+                "unknown venue state"
+                if event.kind is ExecutionEventKind.RECOVERY_REQUIRED
+                else event.status.value
+                if event.status
+                else "rejected"
+            )
+            return (
+                title
+                + "\n\n[보호]\n"
+                + protection
+                + f"\n{label} 실패"
+                + "\n\n[사유]\n"
+                + escape(f"{event.client_order_id}: {outcome}; verify and restore protection")
+                + "\n발생 "
+                + instant(event.occurred_at.isoformat())
             )
         elif (
             event.kind is ExecutionEventKind.ORDER_ACCEPTED and event.order_type is OrderType.LIMIT
@@ -214,15 +265,197 @@ class TelegramNotifier:
             if len(matches) != 1:
                 raise RuntimeError(f"fill has no unique trade/order for {event.event_id}")
             trade, order = matches[0]
-            if order.position_effect is PositionEffect.OPEN:
-                renderer.send_trade_entry(trade)
-            elif order.position_effect is PositionEffect.CLOSE:
-                renderer.send_trade_exit(trade)
-            else:
-                renderer.send_order_filled(order, trade)
+            if trade.strategy_id is not None and trade.strategy_id in self._strategy_names:
+                trade.set_custom_data(
+                    "live_notification_name", self._strategy_names[trade.strategy_id]
+                )
+            await self._journal.enqueue(event, trade, order)
+            return None
         return renderer.message
 
+    async def process_pending(self) -> None:
+        """One deterministic notification pass; execution never waits for readiness."""
+        if not (self.runtime_directory / "trades.db").exists():
+            return
+        # A configured repository may be unavailable. Never hold execution's
+        # emit lock while waiting for protection facts, or invent success.
+        try:
+            checkpoint = await asyncio.wait_for(self._repository.load_checkpoint(), timeout=0.25)
+            orders = checkpoint.orders if checkpoint is not None else None
+        except Exception:
+            orders = None
+        self._orders = orders
+        async with self._emit_lock:
+            rows = await self._journal.batches()
+            store = SqliteTradeStore(self.runtime_directory / "trades.db", read_only=True)
+            try:
+                trades = {trade.id: trade for trade in await store.get_trades()}
+                protection_confirmed: set[int] = set()
+                for row in rows:
+                    state = json.loads(row["state"])
+                    payload = json.loads(row["payload"])
+                    if payload.get("reference") is None and orders is not None:
+                        requested = next(
+                            (o for o in orders if o.client_order_id == payload["client_id"]), None
+                        )
+                        if (
+                            requested is not None
+                            and requested.price is not None
+                            and requested.price > 0
+                        ):
+                            payload["reference"] = requested.price
+                            await self._journal.payload(row["id"], payload)
+                    trade = trades.get(payload["trade_id"])
+                    if trade is None or trade.id is None:
+                        continue
+                    view = Trade.from_dict(payload["trade"])
+                    view.id = payload["trade_id"]
+                    # Keep the fill-time position/PnL while enriching protection.
+                    view.stop_loss = trade.stop_loss
+                    view.take_profit_request = trade.take_profit_request
+                    view.custom_data = {**view.custom_data, **trade.custom_data}
+                    name = self._strategy_names.get(trade.strategy_id or "")
+                    if name is not None:
+                        view.set_custom_data("live_notification_name", name)
+                    protection, ready, facts = protection_state(
+                        trade if trade.is_open else view, orders
+                    )
+                    fee = await store.notification_order_fee(
+                        trade.id, trade.pair, payload["order_id"] or ""
+                    )
+                    total_fee = (
+                        await store.notification_total_fee(trade.id)
+                        if payload["effect"] == "close"
+                        else fee
+                    )
+                    payload["total_fee"] = total_fee
+                    payload["funding"] = (
+                        await store.notification_funding(trade.id)
+                        if payload["effect"] == "close"
+                        else None
+                    )
+                    payload["protection_ready"] = ready
+                    if not state:
+                        if not (
+                            ready and total_fee is not None
+                        ) and self._clock() < datetime.fromisoformat(payload["deadline"]):
+                            continue
+                        payload["trade"] = view.to_dict()
+                        await self._journal.state(
+                            row["id"],
+                            {
+                                "sent": True,
+                                "protection": facts,
+                                "fee": fee,
+                                "done": ready and total_fee is not None,
+                                "total_fee": total_fee,
+                            },
+                        )
+                        self.transport._log_and_notify(render_fill(payload, protection, fee))
+                    else:
+                        sections = []
+                        prior = state.get("protection", {})
+                        resolved = [
+                            key
+                            for key, fact in facts.items()
+                            if fact["ready"] and not prior.get(key, {}).get("ready")
+                        ]
+                        followup_title = "✅ 지연 항목 확인"
+                        if resolved:
+                            protection_row = await self._journal.protection(str(trade.id))
+                            failed = protection_row.get("failed", {})
+                            recovered = [
+                                label for label in failed if facts.get(label, {}).get("ready")
+                            ]
+                            if recovered:
+                                for label in recovered:
+                                    failed.pop(label)
+                                protection_row["failed"] = failed
+                                await self._journal.save_protection(str(trade.id), protection_row)
+                                followup_title = "✅ 보호 복구"
+                            if trade.id not in protection_confirmed:
+                                sections.append("[보호]\n" + protection)
+                                protection_confirmed.add(trade.id)
+                            state["protection"] = facts
+                        confirmed = total_fee if payload["effect"] == "close" else fee
+                        previous_fee = (
+                            state.get("total_fee")
+                            if payload["effect"] == "close"
+                            else state.get("fee")
+                        )
+                        if previous_fee is None and confirmed is not None:
+                            asset = (
+                                trade.pair.split(":")[-1]
+                                if ":" in trade.pair
+                                else trade.pair.split("/")[-1]
+                            )
+                            fee_label = (
+                                "총 수수료"
+                                if payload["effect"] == "close"
+                                else "주문 누적 수수료"
+                                if payload.get("previous_batch")
+                                else "수수료"
+                            )
+                            sections.append(
+                                f"[비용]\n{fee_label} {number(confirmed)} {escape(asset)}"
+                            )
+                            state["fee"] = fee
+                            state["total_fee"] = total_fee
+                        state["done"] = ready and total_fee is not None
+                        await self._journal.state(row["id"], state)
+                        if sections:
+                            sections.insert(0, header(view, followup_title))
+                            sections.append("확인 " + instant(self._clock().isoformat()))
+                            self.transport._log_and_notify("\n\n".join(sections))
+                pending_ids = {json.loads(row["payload"])["trade_id"] for row in rows}
+                for trade in trades.values():
+                    if not trade.is_open and trade.id not in pending_ids:
+                        continue
+                    related = [
+                        row for row in rows if json.loads(row["payload"])["trade_id"] == trade.id
+                    ]
+                    suppress = trade.id in protection_confirmed or any(
+                        not json.loads(row["state"])
+                        or any(
+                            not fact.get("ready")
+                            for fact in json.loads(row["state"]).get("protection", {}).values()
+                        )
+                        for row in related
+                    )
+                    await project_protection(
+                        self._journal,
+                        trade,
+                        orders,
+                        self._clock(),
+                        self.transport._log_and_notify,
+                        suppress_change=suppress,
+                    )
+            finally:
+                store.close()
+
+    async def _run_pending(self) -> None:
+        while not self._stopping.is_set():
+            try:
+                await self.process_pending()
+            except Exception:
+                logging.getLogger("ohlryn.notification").exception("notification projection failed")
+            try:
+                await asyncio.wait_for(self._stopping.wait(), timeout=0.5)
+            except TimeoutError:
+                pass
+
     async def close(self) -> None:
+        self._stopping.set()
+        if self._worker is not None:
+            # Let outstanding SQLite thread calls finish before closing readers.
+            await self._worker
+            self._worker = None
+        try:
+            await self.process_pending()
+        except Exception:
+            logging.getLogger("ohlryn.notification").exception(
+                "final notification projection failed"
+            )
         try:
             if self._started:
                 await self.transport.stop()

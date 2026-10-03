@@ -515,6 +515,7 @@ class SqliteTradeStore:
                         trade,
                         client_order_id=projection[1],
                         scheduled_at=projection[3],
+                        new_fill=True,
                     )
             self._connection.execute("COMMIT")
         except BaseException:
@@ -577,6 +578,7 @@ class SqliteTradeStore:
         *,
         client_order_id: str,
         scheduled_at: str,
+        new_fill: bool = False,
     ) -> None:
         order = next(
             (
@@ -593,8 +595,24 @@ class SqliteTradeStore:
             "(venue_order_id, trade_id, symbol, status, scheduled_at, next_attempt_at) "
             "VALUES (?, ?, ?, 'pending', ?, ?) "
             "ON CONFLICT(symbol, venue_order_id) DO UPDATE SET "
-            "trade_id = excluded.trade_id, symbol = excluded.symbol",
-            (order.order_id, trade.id, trade.pair, scheduled_at, scheduled_at),
+            "trade_id = excluded.trade_id, symbol = excluded.symbol, "
+            "status = CASE WHEN ? THEN 'pending' ELSE commission_reconcile_jobs.status END, "
+            "scheduled_at = CASE WHEN ? THEN excluded.scheduled_at "
+            "ELSE commission_reconcile_jobs.scheduled_at END, "
+            "next_attempt_at = CASE WHEN ? THEN excluded.next_attempt_at "
+            "ELSE commission_reconcile_jobs.next_attempt_at END, "
+            "attempt_count = CASE WHEN ? THEN 0 ELSE commission_reconcile_jobs.attempt_count END",
+            (
+                order.order_id,
+                trade.id,
+                trade.pair,
+                scheduled_at,
+                scheduled_at,
+                new_fill,
+                new_fill,
+                new_fill,
+                new_fill,
+            ),
         )
 
     def _authoritative_trade_costs(self, trade_id: int | None) -> tuple[float, float] | None:
@@ -657,6 +675,72 @@ class SqliteTradeStore:
             (trade_id, order_id),
         ).fetchone()
         return float(row["total"])
+
+    async def commission_expected_quantity(self, job: CommissionReconcileJob) -> float:
+        async with self._lock:
+            return await asyncio.to_thread(self._commission_quantity, job)
+
+    def _commission_quantity(self, job: CommissionReconcileJob) -> float:
+        row = self._connection.execute(
+            "SELECT COALESCE(SUM(quantity), 0) AS quantity FROM ("
+            "SELECT COALESCE((SELECT MAX(cumulative_quantity) FROM managed_fill_projections "
+            "WHERE client_order_id = orders.client_order_id), orders.amount) AS quantity "
+            "FROM orders WHERE trade_id = ? AND symbol = ? AND order_id = ?)",
+            (job.trade_id, job.symbol, job.venue_order_id),
+        ).fetchone()
+        return float(row["quantity"])
+
+    async def notification_total_fee(self, trade_id: int) -> float | None:
+        async with self._lock:
+
+            def read():
+                if not self._commission_projection_complete(trade_id):
+                    return None
+                missing = self._connection.execute(
+                    "SELECT 1 FROM commission_reconcile_jobs job "
+                    "WHERE trade_id = ? AND NOT EXISTS ("
+                    "SELECT 1 FROM cost_ledger cost WHERE cost.trade_id = job.trade_id "
+                    "AND cost.symbol = job.symbol AND cost.venue_order_id = job.venue_order_id "
+                    "AND cost.event_type = 'commission' "
+                    "AND cost.attribution_status = 'owned') LIMIT 1",
+                    (trade_id,),
+                ).fetchone()
+                if missing is not None:
+                    return None
+                row = self._connection.execute(
+                    "SELECT SUM(amount) FROM cost_ledger WHERE trade_id = ? "
+                    "AND event_type = 'commission' AND attribution_status = 'owned'",
+                    (trade_id,),
+                ).fetchone()
+                return float(row[0]) if row[0] is not None else None
+
+            return await asyncio.to_thread(read)
+
+    async def notification_funding(self, trade_id: int) -> float | None:
+        rows = await self._read(
+            "SELECT SUM(amount) AS total FROM cost_ledger WHERE trade_id = ? "
+            "AND event_type = 'funding_fee' AND attribution_status = 'owned'",
+            (trade_id,),
+        )
+        return float(rows[0]["total"]) if rows[0]["total"] is not None else None
+
+    async def notification_order_fee(
+        self, trade_id: int, symbol: str, order_id: str
+    ) -> float | None:
+        """Confirmed order total; an empty venue response is not a zero fee fact."""
+        async with self._lock:
+
+            def read():
+                fee = self._authoritative_order_fee(trade_id, symbol, order_id)
+                count = self._connection.execute(
+                    "SELECT COUNT(*) FROM cost_ledger WHERE trade_id = ? AND symbol = ? "
+                    "AND event_type = 'commission' AND venue_order_id = ? "
+                    "AND attribution_status = 'owned'",
+                    (trade_id, symbol, order_id),
+                ).fetchone()[0]
+                return fee if count else None
+
+            return await asyncio.to_thread(read)
 
     async def get_trades(
         self,
@@ -769,6 +853,7 @@ class SqliteTradeStore:
         exchange: str,
         events: list[ObservedCostEvent],
         observed_at: datetime,
+        covered_quantity: float | None = None,
     ) -> tuple[int, int]:
         """Store one order lookup and rebuild its trade projection atomically."""
 
@@ -779,6 +864,7 @@ class SqliteTradeStore:
                 exchange,
                 events,
                 observed_at,
+                covered_quantity,
             )
 
     def _complete_commission_reconcile(
@@ -787,6 +873,7 @@ class SqliteTradeStore:
         exchange: str,
         events: list[ObservedCostEvent],
         observed_at: datetime,
+        covered_quantity: float | None = None,
     ) -> tuple[int, int]:
         inserted = 0
         unmatched = 0
@@ -797,6 +884,16 @@ class SqliteTradeStore:
         )
         self._connection.execute("BEGIN IMMEDIATE")
         try:
+            if covered_quantity is not None and not math.isclose(
+                self._commission_quantity(job),
+                covered_quantity,
+                rel_tol=1e-8,
+                abs_tol=1e-12,
+            ):
+                # A late fill reopened this job while the old lookup was in flight.
+                # Leave its new pending generation untouched for the next lease.
+                self._connection.execute("COMMIT")
+                return 0, 0
             for event in events:
                 owned = event.order_id == job.venue_order_id
                 unmatched += int(not owned)

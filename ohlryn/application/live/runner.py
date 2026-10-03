@@ -969,7 +969,15 @@ class LiveApplication:
         if telegram is not None:
             from ohlryn.application.live.telegram import TelegramNotifier
 
-            return TelegramNotifier(runtime.directory, telegram)
+            return TelegramNotifier(
+                runtime.directory,
+                telegram,
+                clock=self._clock.now,
+                strategy_names={
+                    shared.strategy_id: shared.class_name
+                    for shared in self._composition.config.strategies
+                },
+            )
         if self._composition.config.runtime.notifier is None:
             return SilentNotifier()
         return as_notifier(

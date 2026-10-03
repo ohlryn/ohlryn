@@ -2590,6 +2590,30 @@ class LiveStrategyDriver:
         if lifecycle_token is not None:
             position.set_custom_data("stop_loss_fill_lifecycle", lifecycle_token)
             changed = True
+        marker = {
+            "placement": self._stop_loss_placement,
+            "at": self._now.isoformat(),
+            "fill_count": len({order.client_order_id for order in position.orders}),
+            "quantity": position.current_amount,
+            "venue_price": float(context.market.round_price(symbol, position.stop_loss))
+            if position.stop_loss is not None and position.stop_loss > 0
+            else None,
+            "venue_amount": float(
+                context.market.round_amount_down(symbol, position.current_amount)
+            ),
+        }
+        previous = position.get_custom_data("live_notification_stop_loss")
+        if (
+            previous is None
+            or changed
+            or any(previous.get(key) != value for key, value in marker.items() if key != "at")
+        ):
+            position.set_custom_data("live_notification_stop_loss", marker)
+            position.set_custom_data("live_notification_name", type(self._strategy).__name__)
+            precision = getattr(context.market, "get_price_precision", None)
+            if callable(precision):
+                position.set_custom_data("live_notification_price_precision", precision(symbol))
+            changed = True
         if changed:
             await context.store.save_trade(position)
 
@@ -2806,6 +2830,9 @@ class LiveStrategyDriver:
             shortfall = f"{wanted}:{amount:.12g}"
             if position.get_custom_data(shortfall_key) != shortfall:
                 position.set_custom_data(shortfall_key, shortfall)
+                position.set_custom_data(
+                    f"live_notification_failure_at:{decision}", self._now.isoformat()
+                )
                 await context.store.save_trade(position)
                 logger.error(
                     "%s %s: venue %s unprotected; quantity %g is below the venue minimum",
@@ -2813,6 +2840,7 @@ class LiveStrategyDriver:
                     symbol,
                     decision,
                     amount,
+                    extra={"live_protection_notice": True},
                 )
             return ()
         if position.get_custom_data(shortfall_key) is not None:
@@ -2937,6 +2965,33 @@ class LiveStrategyDriver:
             changed = True
         if lifecycle_token is not None:
             position.set_custom_data("take_profit_fill_lifecycle", lifecycle_token)
+            changed = True
+        marker = {
+            "placement": self._take_profit_placement,
+            "at": self._now.isoformat(),
+            "fill_count": len({order.client_order_id for order in position.orders}),
+            "quantity": position.current_amount,
+            "venue_price": float(context.market.round_price(symbol, request.price))
+            if request is not None and request.price > 0
+            else None,
+            "venue_amount": float(
+                context.market.round_amount_down(
+                    symbol,
+                    _take_profit_amount(request, position) if request is not None else 0.0,
+                )
+            ),
+        }
+        previous = position.get_custom_data("live_notification_take_profit")
+        if (
+            previous is None
+            or changed
+            or any(previous.get(key) != value for key, value in marker.items() if key != "at")
+        ):
+            position.set_custom_data("live_notification_take_profit", marker)
+            position.set_custom_data("live_notification_name", type(self._strategy).__name__)
+            precision = getattr(context.market, "get_price_precision", None)
+            if callable(precision):
+                position.set_custom_data("live_notification_price_precision", precision(symbol))
             changed = True
         if changed:
             await context.store.save_trade(position)

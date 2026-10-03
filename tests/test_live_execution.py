@@ -2090,3 +2090,35 @@ async def test_a_resting_order_recovered_after_hours_follows_the_run_s_cadence()
     assert await _poll_once(recovered, exchange, clock) == clock.current + timedelta(minutes=5)
     recovered.poll_resting_every(None)
     assert await _poll_once(recovered, exchange, clock) == clock.current + timedelta(seconds=10)
+
+
+async def test_fill_event_preserves_venue_timestamp_when_delivery_is_late():
+    clock = MutableClock()
+    clock.current = NOW + timedelta(seconds=30)
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        RecordingExchange(),
+        InMemoryExecutionRepository(),
+        sink,
+        clock=clock,
+    )
+    await coordinator.submit(
+        OrderIntent(
+            client_order_id="client-1",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=10,
+            price=100,
+        )
+    )
+    await coordinator.on_exchange_update(
+        exchange_order(
+            status=OrderStatus.FILLED,
+            executed_quantity=10,
+            updated_at=NOW,
+        )
+    )
+    fills = [event for event in sink.events if event.kind is ExecutionEventKind.FILL_APPLIED]
+    assert len(fills) == 1
+    assert fills[0].occurred_at == NOW

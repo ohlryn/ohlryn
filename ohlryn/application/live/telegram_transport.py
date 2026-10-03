@@ -420,7 +420,9 @@ class TelegramLoggingHandler(logging.Handler):
         try:
             # Avoid recursion: Do not log if the record comes from TelegramNotifier itself
             # checking if record name starts with notification module
-            if record.name == __name__:
+            if record.name == __name__ or getattr(record, "live_protection_notice", False):
+                # The durable protection projection owns this alert's format
+                # and recovery; the ordinary logger still records the error.
                 return
 
             # Only send the message content, excluding the traceback

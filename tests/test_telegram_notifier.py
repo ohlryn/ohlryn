@@ -178,16 +178,15 @@ async def test_fill_lifecycle_fans_out_and_deduplicates_across_restart(tmp_path,
             )
             await sink.emit(terminal)
         texts = [p["text"] for p in telegram.payloads]
-        assert sum("<b>Entry:</b>" in text for text in texts) == 1
-        assert sum("Position Increased (Adjust)" in text for text in texts) == 1
-        assert sum("Position Reduced (Profit)" in text for text in texts) == 1
-        assert sum("<b>Trade Exit:</b>" in text for text in texts) == 1
-        assert any("<b>PnL:</b> 50.0000" in text and "Tag: grid-exit" in text for text in texts)
+        assert sum("진입 " in text for text in texts) == 1
+        assert sum("청산 완료" in text for text in texts) == 1
+        assert any("손익 50 USDT" in text and "grid-exit" in text for text in texts)
+        assert any("× 3 BTC" in text and "09:00:00 KST ~" in text for text in texts)
         assert all("[fixture-server]" in text for text in texts)
         async with provider(tmp_path) as adapter:
             for event in events:
                 await adapter.emit(event)
-        assert sum("<b>Entry:</b>" in p["text"] for p in telegram.payloads) == 1
+        assert sum("진입 " in p["text"] for p in telegram.payloads) == 1
         assert len(telegram.payloads) == len(texts) + 1  # shutdown only
         logged = [json.loads(line) for line in (tmp_path / "events.jsonl").read_text().splitlines()]
         assert [e["event_id"] for e in logged] == [e.event_id for e in events for _ in range(2)] + [
@@ -324,7 +323,7 @@ async def test_unprojected_fill_keeps_jsonl_evidence_and_retries_after_ledger_re
             assert (tmp_path / "events.jsonl").read_text().count("unprojected") == 1
             assert not telegram.payloads
             await LedgerFedSink(LivePositionLedger(store), adapter, {"grid": 5}).emit(event)
-        assert sum("<b>Entry:</b>" in p["text"] for p in telegram.payloads) == 1
+        assert sum("진입 " in p["text"] for p in telegram.payloads) == 1
     finally:
         store.close()
 
@@ -512,7 +511,7 @@ async def test_retired_limit_redelivery_does_not_block_later_fill_projection(tmp
         texts = [p["text"] for p in telegram.payloads]
         assert sum("LIMIT order details unavailable" in text for text in texts) == 1
         assert not any("Order Placed" in text for text in texts)
-        assert sum("<b>Entry:</b>" in text for text in texts) == 1
+        assert sum("진입 " in text for text in texts) == 1
         assert (await store.get_trades())[0].current_amount == 1
         logged = [
             json.loads(line)["event_id"]
@@ -815,7 +814,17 @@ def test_standalone_cli_automatically_projects_fills_to_telegram(tmp_path, teleg
     path.write_text(json.dumps(document))
     assert main(["live", "run", "--config", str(path), "--max-ticks", "1"]) == 0
     texts = [item["text"] for item in telegram.payloads]
-    assert sum("<b>Entry:</b>" in text for text in texts) == 1
+    assert not any("진입 " in text for text in texts)
+    # Stopping before readiness/deadline preserves the notification for restart.
+    import sqlite3
+
+    with sqlite3.connect(tmp_path / "runtime/telegram-receipts.sqlite3") as db:
+        assert (
+            db.execute("SELECT COUNT(*) FROM notification_batches WHERE state = '{}' ").fetchone()[
+                0
+            ]
+            == 1
+        )
     events = (tmp_path / "runtime/events.jsonl").read_text()
     assert '"kind": "fill_applied"' in events
     assert (tmp_path / "runtime/telegram-receipts.sqlite3").exists()
