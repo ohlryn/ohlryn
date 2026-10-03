@@ -5,8 +5,19 @@ from __future__ import annotations
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import Enum, StrEnum
 from typing import Any
+
+
+def _quantity_sum(held: float, change: float) -> float:
+    """Add a fill to a held quantity in decimal, so lot steps stay whole.
+
+    In floats 0.013 - 0.006 is 0.006999999999999999, which a venue floors to
+    one lot fewer than the position holds.
+    """
+
+    return float(Decimal(str(held)) + Decimal(str(change)))
 
 
 class PositionSide(Enum):
@@ -256,7 +267,7 @@ class Trade:
             total_value = (self.current_average_price * self.current_amount) + (
                 order.avg_price * order.amount
             )
-            self.current_amount += order.amount
+            self.current_amount = _quantity_sum(self.current_amount, order.amount)
             self.current_average_price = total_value / self.current_amount
             self.current_stake_amount = (
                 self.current_average_price * self.current_amount * self.multiplier / self.leverage
@@ -276,7 +287,7 @@ class Trade:
             )
             order.realized_pnl = realized_pnl
             self.pnl += realized_pnl
-            self.current_amount -= order.amount
+            self.current_amount = _quantity_sum(self.current_amount, -order.amount)
             # Remaining cost follows the entry basis, independent of exit proceeds.
             self.current_stake_amount = (
                 avg_price * self.current_amount * self.multiplier / self.leverage
@@ -299,7 +310,7 @@ class Trade:
             )
             order.realized_pnl = realized_pnl
             self.pnl += realized_pnl
-            self.current_amount -= order.amount
+            self.current_amount = _quantity_sum(self.current_amount, -order.amount)
             self.current_stake_amount = (
                 avg_price * self.current_amount * self.multiplier / self.leverage
             )

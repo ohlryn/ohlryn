@@ -44,7 +44,7 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Final
 from urllib.parse import urlencode
 
@@ -66,7 +66,12 @@ from ohlryn.live.errors import (
     InvalidClientOrderIdentity,
     LiveDependencyError,
 )
-from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
+from ohlryn.live.exchange.base import (
+    STEP_TOLERANCE,
+    IExchange,
+    UnsupportedOperation,
+    floor_to_step,
+)
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmission
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _loads
 from ohlryn.live.models import (
@@ -772,21 +777,23 @@ class BinanceFuturesClient(IExchange):
         return self._round_value(price, precision["price_tick"])
 
     def round_amount(self, symbol: str, amount: float) -> str:
-        """Floor a quantity to whole steps without exceeding the request."""
+        """Floor a quantity to whole steps, reading float residue as the step it misses."""
 
         precision = self._get_precision(symbol)
         if not precision:
             logger.warning("no precision for %s", symbol)
             return str(amount)
-        return self.round_amount_down(symbol, amount)
+        return self._floor_amount(symbol, amount, STEP_TOLERANCE)
 
     def round_amount_down(self, symbol: str, amount: float) -> str:
+        return self._floor_amount(symbol, amount, Decimal(0))
+
+    def _floor_amount(self, symbol: str, amount: float, tolerance: Decimal) -> str:
         precision = self._get_precision(symbol)
         if not precision or Decimal(precision["quantity_step"]) <= 0:
             raise UnsupportedOperation(f"quantity step unavailable for {symbol}")
         step = Decimal(precision["quantity_step"])
-        units = (Decimal(str(amount)) / step).quantize(Decimal("1"), rounding=ROUND_DOWN)
-        return f"{units * step:f}"
+        return f"{floor_to_step(amount, step, tolerance=tolerance):f}"
 
     def get_all_futures_pairs(self) -> list[str]:
         """Every trading USDT perpetual, in Ohlryn pair spelling."""

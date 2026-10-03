@@ -568,6 +568,12 @@ def test_instrument_info_pages_by_opaque_cursor_and_preserves_rounding() -> None
     assert client.round_amount("BTC/USDT:USDT", 0.0014) == "0.001"
     assert client.round_amount("BTC/USDT:USDT", 0.0016) == "0.001"
     assert client.round_amount_down("BTC/USDT:USDT", 0.0016) == "0.001"
+    # Float residue a hair below a whole step is that step when an order is
+    # placed, and still one fewer when a budget is sized.
+    assert client.round_amount("BTC/USDT:USDT", 0.013 - 0.006) == "0.007"
+    assert client.round_amount("BTC/USDT:USDT", 0.013 - 0.006 - 0.006) == "0.001"
+    assert client.round_amount("BTC/USDT:USDT", 0.0069) == "0.006"
+    assert client.round_amount_down("BTC/USDT:USDT", 0.013 - 0.006) == "0.006"
     with pytest.raises(UnsupportedOperation, match="quantity step"):
         client.round_amount_down("UNKNOWN", 0.0016)
     assert client.get_price_precision("UNKNOWN") is None

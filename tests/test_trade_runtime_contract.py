@@ -352,3 +352,42 @@ def test_order_spec_grid_and_take_profit_helpers_roundtrip():
         "filled": True,
     }
     assert GridEntry.from_dict(grid_entry.to_dict()) == grid_entry
+
+
+def test_trade_quantity_carries_no_float_residue_through_partial_exits():
+    """0.013 - 0.006 - 0.006 in floats is 0.0009999999999999992, a lot the venue floors to zero."""
+
+    trade = Trade(
+        pair="BTC/USDT:USDT",
+        entry_date=datetime(2024, 1, 1),
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=1.3,
+        amount=0.013,
+        leverage=1,
+    )
+
+    def fill(effect: PositionEffect, amount: float, day: int) -> None:
+        trade.add_order(
+            Order(
+                order_id=f"o{day}",
+                client_order_id=f"c{day}",
+                timestamp=datetime(2024, 1, day),
+                order_type=OrderType.MARKET,
+                position_effect=effect,
+                symbol="BTC/USDT:USDT",
+                side=PositionSide.SHORT,
+                price=110.0,
+                avg_price=110.0,
+                amount=amount,
+                stake_amount=amount * 110.0,
+            )
+        )
+
+    fill(PositionEffect.REDUCE, 0.006, 2)
+    assert trade.current_amount == 0.007
+    fill(PositionEffect.REDUCE, 0.006, 3)
+    assert trade.current_amount == 0.001
+    fill(PositionEffect.CLOSE, trade.current_amount, 4)
+    assert trade.current_amount == 0.0
+    assert not trade.is_open

@@ -67,6 +67,30 @@ def test_budget_rounding_is_downward_and_identical_through_read_only_gate(step, 
     assert client.round_amount("BTC/USDT:USDT", amount) == expected
 
 
+@pytest.mark.parametrize(
+    ("step", "amount", "submitted", "budgeted"),
+    [
+        ("0.001", 0.013 - 0.006, "0.007", "0.006"),
+        ("0.001", 0.013 - 0.006 - 0.006, "0.001", "0.000"),
+        ("1", 6.999999999999, "7", "6"),
+        ("1", 6.99999999, "6", "6"),
+        ("1", 6.9, "6", "6"),
+    ],
+)
+def test_order_rounding_reads_float_residue_as_the_step_but_budget_rounding_stays_down(
+    step, amount, submitted, budgeted
+):
+    """A held 0.006999999999999999 is seven lots; a budget that size buys six."""
+
+    client = with_instruments(
+        BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")),
+        exchange_info(step_size=step),
+    )
+    assert client.round_amount("BTC/USDT:USDT", amount) == submitted
+    assert ReadOnlyExchange(client).round_amount("BTC/USDT:USDT", amount) == submitted
+    assert client.round_amount_down("BTC/USDT:USDT", amount) == budgeted
+
+
 def test_budget_rounding_refuses_unknown_quantity_step():
     client = with_instruments(
         BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s")), exchange_info()

@@ -863,3 +863,72 @@ async def test_stop_below_venue_minimum_is_reported_without_submission(caplog):
         )
         == "90:0.1"
     )
+
+
+async def test_lot_step_stop_follows_partial_exits_down_to_the_last_lot():
+    """0.013 - 0.006 is 0.006999999999999999 in floats; the stop must still cover 0.007.
+
+    A float remainder floored to the venue step left one lot outside the stop,
+    and the last lot then read as dust the venue refused to close.
+    """
+
+    frame = fixture.candles()
+    venue = fixture.ReplayVenue(frame)
+    venue.price_override = 120.0
+    venue.round_amount_down = lambda _symbol, value: str(
+        Decimal(str(value)).quantize(Decimal("0.001"), rounding=ROUND_DOWN)
+    )
+    book = fixture._RestingBook()
+    ledger = fixture.LivePositionLedger(fixture.MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=0.013,
+        price=100.0,
+        at=fixture.EPOCH,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await fixture._started(
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="venue"
+    )
+    driver._strategy.stop_at = 90.0
+    now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    assert stop.intent.amount == 0.013
+
+    for step, remaining in enumerate((0.007, 0.001), start=1):
+        book.rest((stop,))
+        await ledger.apply_fill(
+            pair=fixture.PAIR,
+            strategy_id=fixture.STRATEGY_ID,
+            side=OrderSide.SELL,
+            quantity=0.006,
+            price=120.0,
+            at=now,
+            order_id=f"partial-exit-{step}",
+            client_order_id=f"partial-exit-{step}",
+        )
+        assert ledger.position(fixture.PAIR, fixture.STRATEGY_ID).current_amount == remaining
+        tick = now + timedelta(seconds=10 * step)
+        (cancel,) = await driver.on_tick(fixture._context(venue, book, tick, ledger=ledger))
+        assert isinstance(cancel, fixture.CancelOrder)
+        book.terminal(cancel.client_order_id, fixture.ExecutionStatus.CANCELED)
+        (stop,) = await driver.on_tick(
+            fixture._context(venue, book, tick + timedelta(seconds=1), ledger=ledger)
+        )
+        assert isinstance(stop, fixture.SubmitOrder)
+        assert stop.intent.amount == remaining
+
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.SELL,
+        quantity=0.001,
+        price=90.0,
+        at=now,
+        order_id="last-lot",
+        client_order_id=stop.intent.client_order_id,
+    )
+    assert ledger.position(fixture.PAIR, fixture.STRATEGY_ID) is None

@@ -29,6 +29,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from datetime import datetime
+from decimal import ROUND_CEILING, ROUND_DOWN, Decimal
 from typing import Any, ClassVar
 
 import pandas as pd
@@ -56,6 +57,27 @@ class UnsupportedOperation(LiveError):
     with an empty list — reports "this venue charged nothing" for "this venue
     was never asked", and the two are indistinguishable downstream.
     """
+
+
+# How far below a whole step a quantity may sit and still be that step. A held
+# quantity written as 0.013 - 0.006 in floats reads 0.006999999999999999, and
+# a closing order floored from it leaves one lot open.
+STEP_TOLERANCE = Decimal("1e-9")
+
+
+def floor_to_step(amount: float, step: Decimal, *, tolerance: Decimal = Decimal(0)) -> Decimal:
+    """Whole steps of ``amount`` rounded down.
+
+    With a ``tolerance``, a count that close below the next whole step is that
+    step. Sizing against a budget passes none: its amount sits a float step
+    under a lot on purpose, so the order never needs more margin than it has.
+    """
+
+    units = Decimal(str(amount)) / step
+    ceiling = units.quantize(Decimal("1"), rounding=ROUND_CEILING)
+    if ceiling - units <= tolerance:
+        return ceiling * step
+    return units.quantize(Decimal("1"), rounding=ROUND_DOWN) * step
 
 
 class IExchange(ABC):

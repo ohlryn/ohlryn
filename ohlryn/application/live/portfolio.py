@@ -461,7 +461,8 @@ class PortfolioRebalancer:
     @staticmethod
     def _held_amount(position: Trade) -> float:
         # Reconstruct the lot quantity from fills, not repeated binary arithmetic
-        # (e.g. 0.8 - 0.7). The persisted ledger and shared Trade stay untouched.
+        # (e.g. 0.8 - 0.7). Rows written before Trade summed fills in decimal
+        # still hold the binary result, so either total confirms the history.
         if not any(
             o.is_filled and o.position_effect is PositionEffect.OPEN for o in position.orders
         ):
@@ -477,7 +478,7 @@ class PortfolioRebalancer:
             elif order.position_effect in (PositionEffect.REDUCE, PositionEffect.CLOSE):
                 amount -= Decimal(str(order.amount))
                 recorded -= order.amount
-        if recorded != position.current_amount:
+        if position.current_amount not in (recorded, float(amount)):
             raise PortfolioTargetError(f"incomplete fill history for {position.pair}")
         return float(amount)
 
