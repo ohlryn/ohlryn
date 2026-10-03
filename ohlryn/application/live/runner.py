@@ -33,7 +33,11 @@ from ohlryn.application.accounts import AccountLock, account_fingerprint_of
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.control import ControlStore
-from ohlryn.application.live.control_runner import ControlRejection, OperatorControl
+from ohlryn.application.live.control_runner import (
+    CommandOwner,
+    ControlRejection,
+    OperatorControl,
+)
 from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.doctor import describe
@@ -425,6 +429,9 @@ class LiveApplication:
         # this with the result of its account/order observation.
         self._exposure_reconciliation_ready = True
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
+        # What undeclared strategy IDs were last reported as owning, so an
+        # audit repeats the alarm only when something new is left behind.
+        self._reported_undeclared_owners: frozenset[tuple[str, str, str]] = frozenset()
         self._instrument_symbols = InstrumentSymbols.passthrough()
         self._decrease_admission: StrategyDecreaseAdmission | None = None
         self._decrease_admission_ready = False
@@ -815,6 +822,7 @@ class LiveApplication:
             async with _venue_phase("reading the positions already open"):
                 observed = await venue.get_positions()
             await self._reconcile_positions(coordinator, ledger, observed)
+            self._report_undeclared_owners(coordinator, ledger, startup=True)
             costs = LiveCostLedger(store, venue, symbols=instruments)
             stack.push_async_callback(_bounded, costs.close, "the live cost ledger")
             await costs.start()
@@ -1340,6 +1348,66 @@ class LiveApplication:
             self._logged_position_evidence[symbol] = evidence
             ledger.report_disagreement(symbol, venue_position, now=observed_at)
 
+    def _report_undeclared_owners(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        ledger: LivePositionLedger,
+        *,
+        startup: bool = False,
+    ) -> None:
+        """Say when a strategy ID this config does not declare still owns something.
+
+        A renamed or removed strategy leaves its orders and positions behind
+        under the old ID. Nothing ticks for that ID any more, so its resting
+        orders can still fill and its positions have no exit -- and the run
+        would carry on looking healthy. Warned rather than refused: the
+        operator clears it with ``close_position``/``cancel_order`` naming the
+        old ID, which this run has to be up to accept.
+
+        At startup it is said whenever there is anything to say. After that,
+        only when an owner, instrument or kind appears that was not in the last
+        report, so a cleanup in progress does not repeat the alarm every audit.
+        """
+
+        declared = {strategy.strategy_id for strategy in self._composition.strategies}
+        orders: dict[tuple[str, str], int] = {}
+        for order in coordinator.orders():
+            if (
+                order.strategy_id is not None
+                and order.strategy_id not in declared
+                and not order.status.is_terminal
+            ):
+                key = (order.strategy_id, order.symbol)
+                orders[key] = orders.get(key, 0) + 1
+        positions = {
+            (trade.strategy_id, trade.pair): trade
+            for trade in ledger.positions()
+            if trade.strategy_id is not None and trade.strategy_id not in declared
+        }
+        found = frozenset(
+            {(sid, symbol, "orders") for sid, symbol in orders}
+            | {(sid, symbol, "position") for sid, symbol in positions}
+        )
+        previous, self._reported_undeclared_owners = self._reported_undeclared_owners, found
+        if not found:
+            if previous:
+                logger.info("no undeclared strategy ID owns orders or positions any more")
+            return
+        if not startup and found <= previous:
+            return
+        details = [
+            f"{sid} {symbol}: {count} open order(s)"
+            for (sid, symbol), count in sorted(orders.items())
+        ] + [
+            f"{sid} {symbol}: {trade.side.name} {trade.current_amount:g} (trade {trade.id})"
+            for (sid, symbol), trade in sorted(positions.items())
+        ]
+        logger.error(
+            "strategy IDs this config does not declare still own state that no strategy "
+            "manages: %s; clear it with close_position or cancel_order naming that strategy_id",
+            "; ".join(details),
+        )
+
     async def _observe(self, coordinator: LiveExecutionCoordinator) -> None:
         """Apply what the venue currently reports about every order still open.
 
@@ -1448,6 +1516,7 @@ class LiveApplication:
         await self._reconcile_positions(coordinator, ledger, observed_positions)
         if observed_orders is not None:
             self._remember_external_orders(coordinator, observed_orders)
+        self._report_undeclared_owners(coordinator, ledger)
 
     # ---- the loop --------------------------------------------------------
 
@@ -2603,7 +2672,7 @@ class LiveApplication:
 
     async def _breaches_limits(
         self,
-        strategy: TickHandler,
+        strategy: CommandOwner,
         command: OrderCommand,
         context: LiveContext,
     ) -> str | None:

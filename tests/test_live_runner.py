@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -963,6 +964,47 @@ def test_startup_position_reconciliation_becomes_durable_observation_evidence(
     assert reconciliations[-1]["observed_position_quantity"] == 1.5
 
 
+def test_startup_reports_a_position_owned_by_a_strategy_id_the_config_no_longer_declares(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    store = SqliteTradeStore(tmp_path / "runtime" / "trades.db")
+    asyncio.run(
+        store.save_trade(
+            Trade(
+                pair="BTC/USDT:USDT",
+                entry_date=datetime(2026, 8, 27, 5, 30, tzinfo=UTC),
+                entry_price=100,
+                side=PositionSide.LONG,
+                stake_amount=100,
+                amount=1,
+                leverage=1,
+                strategy_id="renamed_away",
+            )
+        )
+    )
+    store.close()
+    monkeypatch.setenv("OHLRYN_TEST_POSITION", "1")
+
+    with caplog.at_level(logging.INFO, logger="ohlryn.live"):
+        assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    messages = [record.getMessage() for record in caplog.records]
+    reports = [
+        index
+        for index, record in enumerate(caplog.records)
+        if record.levelno >= logging.ERROR and "does not declare" in record.getMessage()
+    ]
+    # Once, and before the run says it has started: the first audit would
+    # find it too, but a restart has to say it without waiting for one.
+    assert len(reports) == 1
+    assert "renamed_away BTC/USDT:USDT: LONG 1" in messages[reports[0]]
+    started = next(i for i, m in enumerate(messages) if m.startswith("live run started on "))
+    assert reports[0] < started
+
+
 def test_startup_reconciles_a_binance_wire_position_with_its_canonical_ledger_identity(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1217,6 +1259,7 @@ _RECORDING_VENUE = '''
 """The example venue, writing down the account calls it was asked to make."""
 
 import json
+import logging
 import os
 
 from demo_venue import DemoVenue
@@ -1346,6 +1389,7 @@ _PROBING_VENUE = '''
 """The example venue, plus a file that records whether it was closed."""
 
 import json
+import logging
 import os
 import sys
 
@@ -1404,6 +1448,7 @@ _REJECTING_CLOCK_VENUE = '''
 """A venue that rejects the run's clock the way Binance does, on the first call."""
 
 import json
+import logging
 import os
 import sys
 
@@ -2568,6 +2613,7 @@ async def test_the_tick_asks_about_the_account_in_the_mode_that_does_not_sleep(
 
     monkeypatch.setattr(application, "_reconcile_positions", reconciled)
     monkeypatch.setattr(application, "_remember_external_orders", lambda *args: None)
+    monkeypatch.setattr(application, "_report_undeclared_owners", lambda *args: None)
 
     await application._observe_account(SimpleNamespace(), SimpleNamespace())  # type: ignore[arg-type]
 
@@ -3593,6 +3639,7 @@ _RECORDING_NOTIFIER = '''
 """A notifier that writes what it was told to a file, and when."""
 
 import json
+import logging
 import os
 
 

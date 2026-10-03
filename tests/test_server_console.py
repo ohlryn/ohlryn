@@ -1023,6 +1023,39 @@ async def test_open_position_remains_visible_with_unconfirmed_commission(runtime
 
 
 @pytest.mark.asyncio
+async def test_position_of_an_undeclared_owner_is_listed_under_its_real_owner(runtime):
+    """설정에서 사라진 전략 ID 의 포지션은 그 ID 로 보여야 close 가 그 ID 를 보낼 수 있다."""
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.live import OrderSide
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        await LivePositionLedger(store).apply_fill(
+            pair="BTC/USDT:USDT",
+            strategy_id="renamed_away",
+            side=OrderSide.BUY,
+            quantity=1,
+            price=100,
+            at=now - timedelta(hours=1),
+            order_id="orphan",
+            client_order_id="orphan-client",
+        )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/console/positions")
+        assert response.status_code == 200, response.text
+        by_owner = {row["strategy_id"]: row for row in response.json()}
+        assert set(by_owner) == {"fixture", "renamed_away"}
+        assert by_owner["renamed_away"]["current_price"] == 110
+        assert by_owner["renamed_away"]["unrealized_pnl"] == 10
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("updating", [False, True])
 async def test_pause_projection_uses_only_the_public_control_reader(runtime, monkeypatch, updating):
     import sys

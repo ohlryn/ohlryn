@@ -5,9 +5,9 @@ from __future__ import annotations
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
@@ -36,8 +36,35 @@ logger = logging.getLogger("ohlryn.live")
 Route = Callable[
     [LiveExecutionCoordinator, LedgerSafetyRepository, OrderCommand, datetime], Awaitable[bool]
 ]
-Limits = Callable[[TickHandler, OrderCommand, LiveContext], Awaitable[str | None]]
 CommandHandler = Callable[[dict[str, Any], LiveContext], Awaitable[tuple[str, dict[str, Any]]]]
+
+#: Commands that only take risk off. These are the only ones that may name a
+#: strategy this config no longer declares.
+_CLEANUP_ACTIONS = frozenset({"close_position", "manual_reduce"})
+
+
+class CommandOwner(Protocol):
+    """Whose name an operator command is placed and recorded under."""
+
+    @property
+    def strategy_id(self) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class UndeclaredOwner:
+    """A strategy ID that still owns orders or positions this config no longer declares.
+
+    Renaming a strategy leaves what the old ID placed behind: the ledger and
+    the coordinator still attribute it to that ID, and no declared strategy may
+    touch it. This owner exists only so an operator can take that risk off in
+    the owner's own name -- a cancel, or a decrease the ledger books against
+    the owner's trade. It never ticks and never sizes an increase.
+    """
+
+    strategy_id: str
+
+
+Limits = Callable[[CommandOwner, OrderCommand, LiveContext], Awaitable[str | None]]
 
 
 class ControlRejection(ValueError):
@@ -65,7 +92,7 @@ class OperatorControl:
         self.safety = safety
         self.admission = admission
         self._waiting: dict[
-            str, tuple[list[tuple[TickHandler, OrderCommand]], list[dict[str, Any]], set[str]]
+            str, tuple[list[tuple[CommandOwner, OrderCommand]], list[dict[str, Any]], set[str]]
         ] = {}
 
     async def consume(
@@ -117,7 +144,7 @@ class OperatorControl:
                 )
                 continue
             blockers = set()
-            cancellations: dict[str, tuple[TickHandler, OrderCommand]] = {}
+            cancellations: dict[str, tuple[CommandOwner, OrderCommand]] = {}
             for strategy, command in plan:
                 if (
                     isinstance(command, SubmitOrder)
@@ -160,7 +187,7 @@ class OperatorControl:
     async def _execute(
         self,
         request_id: str,
-        plan: list[tuple[TickHandler, OrderCommand]],
+        plan: list[tuple[CommandOwner, OrderCommand]],
         outcomes: list[dict[str, Any]],
         blockers: set[str],
         context: LiveContext,
@@ -270,7 +297,7 @@ class OperatorControl:
         self.store.finish(request_id, status, result={"outcomes": outcomes})
 
     @staticmethod
-    def _outcome(strategy: TickHandler, command: OrderCommand, status: str) -> dict[str, Any]:
+    def _outcome(strategy: CommandOwner, command: OrderCommand, status: str) -> dict[str, Any]:
         return {
             "client_order_id": command.intent.client_order_id
             if isinstance(command, SubmitOrder)
@@ -281,28 +308,51 @@ class OperatorControl:
             "error": None,
         }
 
-    def _strategy(self, request: dict[str, Any], instrument: str | None = None) -> TickHandler:
+    def _strategy(
+        self,
+        request: dict[str, Any],
+        instrument: str | None = None,
+        *,
+        cleanup: LiveContext | None = None,
+    ) -> CommandOwner:
+        """The declared strategy a command names, or with ``cleanup`` an undeclared owner.
+
+        An undeclared ID is accepted only while it still owns a position or an
+        open order. One that owns nothing is refused exactly as before, so a
+        mistyped ID is still a rejection rather than a command that completes
+        having done nothing.
+        """
+
+        strategy_id = request.get("strategy_id")
         matches = [
             strategy
             for strategy in self.strategies
-            if (
-                request.get("strategy_id") is None or strategy.strategy_id == request["strategy_id"]
-            )
+            if (strategy_id is None or strategy.strategy_id == strategy_id)
             and (instrument is None or instrument in strategy.instrument_ids)
         ]
-        if len(matches) != 1:
-            raise ControlRejection("strategy_missing_or_ambiguous")
-        return matches[0]
+        if len(matches) == 1:
+            return matches[0]
+        if (
+            cleanup is not None
+            and isinstance(strategy_id, str)
+            and not any(strategy.strategy_id == strategy_id for strategy in self.strategies)
+            and (
+                cleanup.ledger.positions_of(strategy_id)
+                or self.coordinator.pending_orders(strategy_id=strategy_id, include_protective=True)
+            )
+        ):
+            return UndeclaredOwner(strategy_id)
+        raise ControlRejection("strategy_missing_or_ambiguous")
 
     async def _plan(
         self, request: dict[str, Any], context: LiveContext
-    ) -> list[tuple[TickHandler, OrderCommand]]:
+    ) -> list[tuple[CommandOwner, OrderCommand]]:
         action, instrument = request["action"], request.get("instrument_id")
         if action.startswith("cancel_"):
-            return self._cancellations(request)
+            return self._cancellations(request, context)
         if action == "close_all_positions":
             if request.get("strategy_id") is not None:
-                self._strategy(request)
+                self._strategy(request, cleanup=context)
             targets = [
                 position
                 for position in context.ledger.positions(instrument)
@@ -321,7 +371,9 @@ class OperatorControl:
             return plan
         if not isinstance(instrument, str):
             raise ControlRejection("instrument_required")
-        strategy = self._strategy(request, instrument)
+        strategy = self._strategy(
+            request, instrument, cleanup=context if action in _CLEANUP_ACTIONS else None
+        )
         position = context.ledger.position(instrument, strategy.strategy_id)
         leverage_for = getattr(strategy, "sizing_leverage_for", None)
         leverage = (
@@ -410,16 +462,21 @@ class OperatorControl:
         )
         return [(strategy, SubmitOrder(intent))]
 
-    def _cancellations(self, request: dict[str, Any]) -> list[tuple[TickHandler, OrderCommand]]:
+    def _cancellations(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> list[tuple[CommandOwner, OrderCommand]]:
         action = request["action"]
-        strategy_ids = {strategy.strategy_id for strategy in self.strategies}
-        if request.get("strategy_id") is not None:
-            strategy_ids = {self._strategy(request).strategy_id}
+        # Every order a strategy placed, declared or not: an order whose owner
+        # was renamed away is still this coordinator's, and nothing else will
+        # ever cancel it. Orders that name no strategy stay out.
         orders = [
             order
             for order in self.coordinator.orders(request.get("instrument_id"))
-            if order.strategy_id in strategy_ids and not order.status.is_terminal
+            if order.strategy_id is not None and not order.status.is_terminal
         ]
+        if request.get("strategy_id") is not None:
+            owner = self._strategy(request, cleanup=context).strategy_id
+            orders = [order for order in orders if order.strategy_id == owner]
         if action == "cancel_order":
             orders = [
                 order
@@ -450,6 +507,9 @@ class OperatorControl:
                 )
             ]
         return [
-            (self._strategy({"strategy_id": order.strategy_id}), CancelOrder(order.client_order_id))
+            (
+                self._strategy({"strategy_id": order.strategy_id}, cleanup=context),
+                CancelOrder(order.client_order_id),
+            )
             for order in orders
         ]

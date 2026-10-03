@@ -339,8 +339,18 @@ class _Runtime:
             for strategy in _value("market.strategies", market.strategies)
             for instrument in strategy.instruments
         }
+        # A position whose owner this config no longer declares has no row of
+        # its own. Any declared strategy quoting the same instrument prices it,
+        # so it is listed under its real owner -- the ID a close has to name.
+        by_instrument = {}
+        for (_strategy_id, instrument_id), instrument in instruments.items():
+            if instrument.current_price.availability is Availability.AVAILABLE:
+                by_instrument.setdefault(instrument_id, instrument)
+        declared = {strategy.strategy_id for strategy in self.config.strategies}
         for trade, cost in trades:
             instrument = instruments.get((trade.strategy_id, trade.pair))
+            if instrument is None and trade.strategy_id not in declared:
+                instrument = by_instrument.get(trade.pair)
             if instrument is None:
                 raise _unavailable("current_price", "instrument-not-recorded")
             mark = _value("current_price", instrument.current_price)

@@ -581,3 +581,286 @@ async def test_a_short_on_a_venue_that_holds_none_is_rejected_by_name(tmp_path):
     finally:
         type(venue).SHORT_SELLING_SUPPORTED = True
         store.close()
+
+
+async def _hold_undeclared(ledger, amount=137.0):
+    """What a renamed-away Grid ID left behind: one filled rung of its old ladder."""
+
+    from ohlryn.live import OrderSide
+    from ohlryn.models.trade import OrderType
+
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="redacted_880b8ec63dda8675",
+        side=OrderSide.BUY,
+        quantity=amount,
+        price=0.09,
+        at=NOW,
+        order_id="orphan-entry",
+        client_order_id="orphan-entry",
+        order_type=OrderType.LIMIT,
+    )
+
+
+async def test_close_of_an_undeclared_owner_decreases_in_its_name_and_closes_its_trade(tmp_path):
+    """설정에서 사라진 전략 ID 의 포지션은 그 이름으로만 줄이고, 체결이 그 trade 를 닫는다."""
+
+    from test_live_decrease_admission import _order
+
+    from ohlryn.live import OrderSide, OrderStatus, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    store, ledger, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        await _hold_undeclared(ledger)
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "close-orphan",
+                    "action": "close_position",
+                    "instrument_id": PAIR,
+                    "strategy_id": "redacted_880b8ec63dda8675",
+                }
+            )
+        )
+        await control.consume(context)
+        receipt = inbox.get("close-orphan")
+        assert receipt["status"] == "completed", receipt
+        outcome = receipt["result"]["outcomes"][0]
+        assert outcome["status"] == "submitted"
+        assert outcome["strategy_id"] == "redacted_880b8ec63dda8675"
+        submitted = coordinator.get_order(outcome["client_order_id"])
+        assert submitted.strategy_id == "redacted_880b8ec63dda8675"
+        assert submitted.logical_risk is StrategyRisk.DECREASE
+        assert venue.created[-1]["side"] == OrderSide.SELL.value
+        assert venue.created[-1]["amount"] == 137.0
+        # The declared strategy's position and protector are untouched.
+        assert venue.cancelled == []
+        assert ledger.position(PAIR, "strategy-a").current_amount == 1.0
+
+        await coordinator.on_exchange_update(
+            _order(
+                client_order_id=outcome["client_order_id"],
+                order_id="venue-2",
+                order_type=OrderType.MARKET,
+                status=OrderStatus.FILLED,
+                executed=137.0,
+                original=137.0,
+            )
+        )
+        assert ledger.position(PAIR, "redacted_880b8ec63dda8675") is None
+        (trade,) = await store.get_trades(pair=PAIR, strategy_id="redacted_880b8ec63dda8675")
+        assert not trade.is_open
+        assert ledger.position(PAIR, "strategy-a").current_amount == 1.0
+    finally:
+        store.close()
+
+
+async def test_undeclared_owner_is_cleanup_only_and_still_needs_ownership(tmp_path):
+    from ohlryn.live import OrderSide
+
+    store, ledger, venue, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        await _hold_undeclared(ledger)
+        requests = {
+            "entry": {"action": "manual_entry", "side": "long", "stake_amount": 10},
+            "add": {"action": "manual_add", "stake_amount": 10},
+            # The orphan holds BTC, not ETH, and the declared strategy's ETH
+            # position is not its to close.
+            "not-owned": {"action": "close_position", "instrument_id": "ETH/USDT:USDT"},
+            # An ID that owns nothing is refused as it always was -- a typo
+            # must not complete as a command that did nothing.
+            "unknown-close": {"action": "close_position", "strategy_id": "redacted_447d5ef37f48768d"},
+            "unknown-cancel": {"action": "cancel_all_orders", "strategy_id": "redacted_447d5ef37f48768d"},
+            "unknown-close-all": {"action": "close_all_positions", "strategy_id": "redacted_447d5ef37f48768d"},
+        }
+        for request_id, fields in requests.items():
+            inbox.accept(
+                parse_command(
+                    {
+                        "request_id": request_id,
+                        "instrument_id": PAIR,
+                        "strategy_id": "redacted_880b8ec63dda8675",
+                        **fields,
+                    }
+                )
+            )
+        # A declared ID stays bound to its declared instruments; the cleanup
+        # path is for IDs this config does not name at all.
+        await ledger.apply_fill(
+            pair="ETH/USDT:USDT",
+            strategy_id="strategy-a",
+            side=OrderSide.BUY,
+            quantity=1,
+            price=100,
+            at=NOW,
+            order_id="undeclared-instrument",
+            client_order_id="undeclared-instrument",
+        )
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "declared-elsewhere",
+                    "action": "close_position",
+                    "instrument_id": "ETH/USDT:USDT",
+                    "strategy_id": "strategy-a",
+                }
+            )
+        )
+        await control.consume(context)
+        assert inbox.get("entry")["error"]["code"] == "strategy_missing_or_ambiguous"
+        assert inbox.get("declared-elsewhere")["error"]["code"] == "strategy_missing_or_ambiguous"
+        assert inbox.get("add")["error"]["code"] == "strategy_missing_or_ambiguous"
+        assert inbox.get("not-owned")["error"]["code"] == "position_not_owned"
+        for request_id in ("unknown-close", "unknown-cancel", "unknown-close-all"):
+            assert inbox.get(request_id)["error"]["code"] == "strategy_missing_or_ambiguous"
+        assert len(venue.created) == 1
+    finally:
+        store.close()
+
+
+async def test_orders_of_an_undeclared_owner_can_be_cancelled(tmp_path):
+    from ohlryn.live import OrderIntent, OrderSide
+    from ohlryn.live._order_identity import compact_grid_order_id
+    from ohlryn.models.trade import OrderType
+
+    store, _, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        for client_id in ("orphan-limit", compact_grid_order_id("redacted_880b8ec63dda8675", PAIR, "c", "1")):
+            await coordinator.submit(
+                OrderIntent(
+                    client_id,
+                    PAIR,
+                    OrderSide.BUY,
+                    OrderType.LIMIT,
+                    0.1,
+                    price=80,
+                    rests=True,
+                    strategy_id="redacted_880b8ec63dda8675",
+                )
+            )
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "cancel-orphan",
+                    "action": "cancel_order",
+                    "client_order_id": "orphan-limit",
+                    "strategy_id": "redacted_880b8ec63dda8675",
+                }
+            )
+        )
+        await control.consume(context)
+        assert inbox.get("cancel-orphan")["status"] == "completed"
+        assert venue.cancelled == ["venue-2"]
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "grid-orphan",
+                    "action": "cancel_grid_orders",
+                    "strategy_id": "redacted_880b8ec63dda8675",
+                }
+            )
+        )
+        await control.consume(context)
+        assert inbox.get("grid-orphan")["status"] == "completed"
+        assert venue.cancelled == ["venue-2", "venue-3"]
+        # The declared strategy's protector was never a target.
+        assert coordinator.get_order("protector").status.is_terminal is False
+    finally:
+        store.close()
+
+
+async def test_undeclared_owner_state_is_reported_at_startup_and_on_change(tmp_path, caplog):
+    import logging
+
+    from ohlryn.live import OrderIntent, OrderSide
+    from ohlryn.models.trade import OrderType
+
+    store, ledger, _, coordinator, _, _, _, control = await setup_control(tmp_path)
+    try:
+        app = control.route.__self__
+        app._report_undeclared_owners(coordinator, ledger, startup=True)
+        assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
+
+        await _hold_undeclared(ledger)
+        await coordinator.submit(
+            OrderIntent(
+                "orphan-limit",
+                PAIR,
+                OrderSide.BUY,
+                OrderType.LIMIT,
+                0.1,
+                price=80,
+                rests=True,
+                strategy_id="redacted_880b8ec63dda8675",
+            )
+        )
+        with caplog.at_level(logging.INFO, logger="ohlryn.live"):
+            app._report_undeclared_owners(coordinator, ledger, startup=True)
+            errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+            assert len(errors) == 1
+            assert "redacted_880b8ec63dda8675 BTC/USDT:USDT: 1 open order(s)" in errors[0].getMessage()
+            assert "redacted_880b8ec63dda8675 BTC/USDT:USDT: LONG 137" in errors[0].getMessage()
+            # An audit that sees nothing new stays quiet.
+            app._report_undeclared_owners(coordinator, ledger)
+            assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
+            # A restart says it again, whatever was said before.
+            app._report_undeclared_owners(coordinator, ledger, startup=True)
+            assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 2
+    finally:
+        store.close()
+
+
+async def test_audit_reports_an_orphan_order_that_fills_into_a_new_orphan_position(
+    tmp_path, caplog
+):
+    """사고 그 자체: 옛 ID 사다리 한 단이 체결돼 새 고아 포지션이 생기면 감사가 다시 알린다."""
+
+    import logging
+
+    from test_live_decrease_admission import _order
+
+    from ohlryn.live import OrderIntent, OrderSide, OrderStatus
+    from ohlryn.models.trade import OrderType
+
+    store, ledger, venue, coordinator, _, _, _, control = await setup_control(tmp_path)
+    try:
+        app = control.route.__self__
+        await coordinator.submit(
+            OrderIntent(
+                "orphan-rung",
+                PAIR,
+                OrderSide.BUY,
+                OrderType.LIMIT,
+                137,
+                price=80,
+                rests=True,
+                strategy_id="redacted_880b8ec63dda8675",
+            )
+        )
+        app._report_undeclared_owners(coordinator, ledger, startup=True)
+        await coordinator.on_exchange_update(
+            _order(
+                client_order_id="orphan-rung",
+                order_id="venue-2",
+                order_type=OrderType.LIMIT,
+                side=OrderSide.BUY,
+                status=OrderStatus.FILLED,
+                executed=137,
+                original=137,
+            )
+        )
+        assert ledger.position(PAIR, "redacted_880b8ec63dda8675") is not None
+        app._composition.venue = SimpleNamespace(
+            get_positions=AsyncMock(return_value=[]),
+            get_open_orders=AsyncMock(return_value=[]),
+        )
+        app._reconcile_positions = AsyncMock()
+        app._remember_external_orders = lambda *args: None
+        caplog.clear()
+        with caplog.at_level(logging.ERROR, logger="ohlryn.live"):
+            await app._observe_account(coordinator, ledger)
+        (report,) = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+        assert "redacted_880b8ec63dda8675 BTC/USDT:USDT: LONG 137" in report
+    finally:
+        store.close()
