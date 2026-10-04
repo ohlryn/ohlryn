@@ -599,8 +599,9 @@ def test_parse_and_load_normalize_non_string_text_errors(text):
 def test_quantity_constraints_roundtrip_and_change_spec_identity():
     from dataclasses import replace
 
+    from test_engine_run_artifact import _spec
+
     from ohlryn.backtest.spec import InstrumentSpec, InstrumentType, SpecValidationError
-    from tests.test_engine_run_artifact import _spec
 
     spec = _spec()
     instrument = replace(

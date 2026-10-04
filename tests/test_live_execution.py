@@ -3,6 +3,25 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _execution_doubles import (
+    NOW,
+    MemoryEventSink,
+    MemoryRepository,
+    MutableClock,
+    RecordingExchange,
+    exchange_order,
+)
+from _unacknowledged_orders import (
+    GRACE,
+    LEDGER_LOT,
+    STUCK_CLOSE_ID,
+    account_agrees,
+    restored,
+    stuck_close,
+    stuck_entry,
+    tick_until,
+    venue_long,
+)
 
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.trade_store import SqliteTradeStore
@@ -13,12 +32,9 @@ from ohlryn.live import (
     ExchangePosition,
     ExchangePositionDirection,
     ExchangePositionSide,
-    ExecutionCheckpoint,
     ExecutionEventKind,
     ExecutionEventSeverity,
     ExecutionOrderRole,
-    ExecutionOrderSnapshot,
-    ExecutionPolicy,
     ExecutionStatus,
     InstrumentSymbols,
     InvalidClientOrderIdentity,
@@ -34,59 +50,6 @@ from ohlryn.live import (
     UnsupportedOperation,
 )
 from ohlryn.models.trade import OrderType
-
-NOW = datetime(2026, 8, 21, 1, tzinfo=UTC)
-
-
-def exchange_order(
-    *,
-    status: OrderStatus,
-    executed_quantity: float,
-    updated_at: datetime = NOW,
-    order_type: OrderType = OrderType.LIMIT,
-    average_price: float = 100.0,
-    executed_quote: float | None = None,
-) -> ExchangeOrder:
-    return ExchangeOrder(
-        order_id="venue-1",
-        client_order_id="client-1",
-        symbol="BTC/USDT:USDT",
-        status=status,
-        type=order_type,
-        side=OrderSide.BUY,
-        position_side=ExchangePositionSide.BOTH,
-        price=100.0,
-        avg_price=average_price if executed_quantity else 0.0,
-        orig_qty=10.0,
-        exec_qty=executed_quantity,
-        exec_quote=(
-            executed_quantity * average_price if executed_quote is None else executed_quote
-        ),
-        time_in_force=TimeInForce.GTC,
-        updated_at=updated_at,
-    )
-
-
-class RecordingExchange:
-    def __init__(self) -> None:
-        self.created = 0
-        self.cancelled = []
-        self.observations = []
-        self.order_reads = []
-        self.submissions = []
-
-    async def create_order(self, **kwargs: object) -> ExchangeOrder:
-        self.created += 1
-        self.submissions.append(kwargs)
-        return exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
-
-    async def cancel_order(self, **kwargs: object) -> dict[str, str]:
-        self.cancelled.append(kwargs)
-        return {"id": "venue-1", "status": "CANCELED"}
-
-    async def get_order(self, **kwargs: object) -> ExchangeOrder | None:
-        self.order_reads.append(kwargs)
-        return self.observations.pop(0) if self.observations else None
 
 
 class WireOrderExchange(RecordingExchange):
@@ -130,14 +93,6 @@ class InvalidIdentityCreateExchange(RecordingExchange):
         raise InvalidClientOrderIdentity("local client order id is invalid")
 
 
-class MutableClock:
-    def __init__(self, now: datetime = NOW) -> None:
-        self.current = now
-
-    def now(self) -> datetime:
-        return self.current
-
-
 class BlockingCreateExchange(RecordingExchange):
     def __init__(self) -> None:
         super().__init__()
@@ -151,25 +106,6 @@ class BlockingCreateExchange(RecordingExchange):
         return exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0)
 
 
-class InMemoryExecutionRepository:
-    def __init__(self) -> None:
-        self.checkpoint = None
-
-    async def load_checkpoint(self):
-        return self.checkpoint
-
-    async def save_checkpoint(self, checkpoint) -> None:
-        self.checkpoint = checkpoint
-
-
-class RecordingEventSink:
-    def __init__(self) -> None:
-        self.events = []
-
-    async def emit(self, event) -> None:
-        self.events.append(event)
-
-
 def doge_symbols() -> InstrumentSymbols:
     return InstrumentSymbols.bind(
         ("DOGE/USDT:USDT",),
@@ -177,7 +113,7 @@ def doge_symbols() -> InstrumentSymbols:
     )
 
 
-class FailingFillSink(RecordingEventSink):
+class FailingFillSink(MemoryEventSink):
     async def emit(self, event) -> None:
         if event.kind is ExecutionEventKind.FILL_APPLIED:
             raise RuntimeError("sink unavailable")
@@ -187,8 +123,8 @@ class FailingFillSink(RecordingEventSink):
 @pytest.mark.asyncio
 async def test_prepared_grid_attempt_is_adopted_from_venue_without_another_submit() -> None:
     exchange = RecordingExchange()
-    repository = InMemoryExecutionRepository()
-    sink = RecordingEventSink()
+    repository = MemoryRepository()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
@@ -227,8 +163,8 @@ async def test_prepared_grid_attempt_is_adopted_from_venue_without_another_submi
 async def test_prepared_grid_attempt_with_conflicting_venue_identity_is_not_adopted() -> None:
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
     )
     await coordinator.recover([])
     intent = OrderIntent(
@@ -264,8 +200,8 @@ async def test_adopting_an_offline_grid_fill_projects_it_once_to_the_trade_ledge
         ledger = LivePositionLedger(store)
         coordinator = LiveExecutionCoordinator(
             exchange=RecordingExchange(),  # type: ignore[arg-type]
-            repository=InMemoryExecutionRepository(),
-            event_sink=LedgerFedSink(ledger, RecordingEventSink(), {"grid": 1}),
+            repository=MemoryRepository(),
+            event_sink=LedgerFedSink(ledger, MemoryEventSink(), {"grid": 1}),
             clock=MutableClock(),
         )
         await coordinator.recover([])
@@ -293,14 +229,14 @@ async def test_adopting_an_offline_grid_fill_projects_it_once_to_the_trade_ledge
         store.close()
 
 
-class FailingCancelSink(RecordingEventSink):
+class FailingCancelSink(MemoryEventSink):
     async def emit(self, event) -> None:
         if event.kind is ExecutionEventKind.CANCEL_REQUESTED:
             raise RuntimeError("sink unavailable")
         await super().emit(event)
 
 
-class FailingPositionSink(RecordingEventSink):
+class FailingPositionSink(MemoryEventSink):
     async def emit(self, event) -> None:
         if event.kind is ExecutionEventKind.POSITION_RECONCILIATION_REQUIRED:
             raise RuntimeError("sink unavailable")
@@ -360,8 +296,8 @@ class FixedRiskManager:
 @pytest.mark.asyncio
 async def test_definitive_submit_rejection_is_durable_terminal_before_refusal_returns() -> None:
     exchange = RejectingCreateExchange()
-    repository = InMemoryExecutionRepository()
-    sink = RecordingEventSink()
+    repository = MemoryRepository()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
@@ -396,8 +332,8 @@ async def test_definitive_submit_rejection_is_durable_terminal_before_refusal_re
 
 @pytest.mark.asyncio
 async def test_ambiguous_submit_stays_recoverable_and_restart_queries_the_same_identity() -> None:
-    repository = InMemoryExecutionRepository()
-    sink = RecordingEventSink()
+    repository = MemoryRepository()
+    sink = MemoryEventSink()
     clock = MutableClock()
     first_exchange = AmbiguousCreateExchange()
     first = LiveExecutionCoordinator(
@@ -428,7 +364,7 @@ async def test_ambiguous_submit_stays_recoverable_and_restart_queries_the_same_i
     restarted = LiveExecutionCoordinator(
         exchange=restart_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await restarted.recover([])
@@ -448,10 +384,10 @@ async def test_ambiguous_submit_stays_recoverable_and_restart_queries_the_same_i
 @pytest.mark.asyncio
 async def test_local_identity_refusal_is_terminal_without_venue_recovery() -> None:
     exchange = InvalidIdentityCreateExchange()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
 
@@ -478,10 +414,10 @@ async def test_local_identity_refusal_is_terminal_without_venue_recovery() -> No
 
 @pytest.mark.asyncio
 async def test_ambiguous_submission_emits_acceptance_when_recovery_finds_the_order() -> None:
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=AmbiguousCreateExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
     intent = OrderIntent(
@@ -508,11 +444,11 @@ async def test_ambiguous_submission_emits_acceptance_when_recovery_finds_the_ord
 
 @pytest.mark.asyncio
 async def test_unmatched_wire_order_update_is_buffered_under_canonical_identity() -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         instrument_symbols=doge_symbols(),
         clock=MutableClock(),
     )
@@ -543,11 +479,11 @@ async def test_unmatched_wire_order_update_is_buffered_under_canonical_identity(
 async def test_restart_canonicalizes_a_legacy_wire_symbol_without_changing_order_ownership() -> (
     None
 ):
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
     )
     legacy_client_id = "legacy:doge:entry:1787868480"
     submitted = await first.submit(
@@ -564,7 +500,7 @@ async def test_restart_canonicalizes_a_legacy_wire_symbol_without_changing_order
     restarted = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         instrument_symbols=doge_symbols(),
     )
     (restored,) = await restarted.recover([])
@@ -577,11 +513,11 @@ async def test_restart_canonicalizes_a_legacy_wire_symbol_without_changing_order
 @pytest.mark.asyncio
 async def test_submit_ack_and_poll_keep_wire_order_observations_canonical() -> None:
     exchange = WireOrderExchange()
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         instrument_symbols=doge_symbols(),
         clock=MutableClock(),
     )
@@ -611,11 +547,11 @@ async def test_submit_ack_and_poll_keep_wire_order_observations_canonical() -> N
 
 @pytest.mark.asyncio
 async def test_startup_recovery_applies_a_wire_observation_by_venue_order_id() -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=WireOrderExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         instrument_symbols=doge_symbols(),
     )
     await first.submit(
@@ -636,7 +572,7 @@ async def test_startup_recovery_applies_a_wire_observation_by_venue_order_id() -
     restarted = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         instrument_symbols=doge_symbols(),
     )
 
@@ -650,8 +586,8 @@ async def test_startup_recovery_applies_a_wire_observation_by_venue_order_id() -
 async def test_order_ids_remain_authoritative_and_external_orders_are_not_adopted() -> None:
     coordinator = LiveExecutionCoordinator(
         exchange=WireOrderExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
         instrument_symbols=doge_symbols(),
     )
     await coordinator.submit(
@@ -687,10 +623,10 @@ async def test_order_ids_remain_authoritative_and_external_orders_are_not_adopte
 
 @pytest.mark.asyncio
 async def test_ambiguous_market_partial_recovery_still_emits_acceptance() -> None:
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=AmbiguousCreateExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
     with pytest.raises(AmbiguousOrderSubmission):
@@ -723,10 +659,10 @@ async def test_ambiguous_market_partial_recovery_still_emits_acceptance() -> Non
 async def test_one_legacy_identity_does_not_stop_other_order_reconciliation() -> None:
     exchange = LegacyIdentityQueryExchange()
     clock = MutableClock()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
         clock=clock,
     )
@@ -753,8 +689,8 @@ async def test_one_legacy_identity_does_not_stop_other_order_reconciliation() ->
 
 @pytest.mark.asyncio
 async def test_out_of_order_cumulative_fill_cannot_move_the_public_watermark_backwards() -> None:
-    repository = InMemoryExecutionRepository()
-    sink = RecordingEventSink()
+    repository = MemoryRepository()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
@@ -807,8 +743,8 @@ async def test_out_of_order_cumulative_fill_cannot_move_the_public_watermark_bac
 async def test_stale_fill_price_cannot_advance_the_cumulative_quote_watermark() -> None:
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
     )
     await coordinator.submit(
         OrderIntent(
@@ -847,10 +783,10 @@ async def test_stale_fill_price_cannot_advance_the_cumulative_quote_watermark() 
 @pytest.mark.asyncio
 async def test_cancel_ack_waits_for_a_terminal_exchange_observation() -> None:
     exchange = RecordingExchange()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
     await coordinator.submit(
@@ -900,8 +836,8 @@ async def test_repeated_cancel_waits_for_confirmation_without_moving_its_deadlin
     clock = MutableClock()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await coordinator.submit(
@@ -937,8 +873,8 @@ async def test_unconfirmed_resting_cancel_retries_after_observing_an_open_order(
     clock = MutableClock()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await coordinator.submit(
@@ -977,13 +913,13 @@ async def test_unconfirmed_resting_cancel_retries_after_observing_an_open_order(
 async def test_recovered_cancel_ack_is_confirmed_before_another_cancel_request(
     terminal_status: OrderStatus, filled_quantity: float, expected_status: ExecutionStatus
 ) -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     clock = MutableClock()
     first_exchange = RecordingExchange()
     first = LiveExecutionCoordinator(
         exchange=first_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await first.submit(
@@ -1006,7 +942,7 @@ async def test_recovered_cancel_ack_is_confirmed_before_another_cancel_request(
     recovered = LiveExecutionCoordinator(
         exchange=recovered_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await recovered.recover([])
@@ -1029,8 +965,8 @@ async def test_timeout_cancels_once_and_never_creates_a_semantic_retry() -> None
     clock = MutableClock()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await coordinator.submit(
@@ -1069,11 +1005,11 @@ async def test_timeout_cancels_once_and_never_creates_a_semantic_retry() -> None
 @pytest.mark.asyncio
 async def test_limit_time_in_force_is_preserved_on_the_wire_and_checkpoint() -> None:
     exchange = RecordingExchange()
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
     )
 
     snapshot = await coordinator.submit(
@@ -1096,8 +1032,8 @@ async def test_limit_time_in_force_is_preserved_on_the_wire_and_checkpoint() -> 
 @pytest.mark.asyncio
 async def test_order_id_only_stream_fill_is_replayed_after_rest_ack() -> None:
     exchange = BlockingCreateExchange()
-    repository = InMemoryExecutionRepository()
-    sink = RecordingEventSink()
+    repository = MemoryRepository()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
@@ -1138,11 +1074,11 @@ async def test_order_id_only_stream_fill_is_replayed_after_rest_ack() -> None:
 
 @pytest.mark.asyncio
 async def test_recovery_resumes_from_the_durable_watermark_and_applies_only_the_delta() -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
     )
     await first.submit(
         OrderIntent(
@@ -1158,7 +1094,7 @@ async def test_recovery_resumes_from_the_durable_watermark_and_applies_only_the_
         exchange_order(status=OrderStatus.PARTIALLY_FILLED, executed_quantity=4.0)
     )
 
-    recovered_sink = RecordingEventSink()
+    recovered_sink = MemoryEventSink()
     recovered = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
@@ -1197,8 +1133,8 @@ async def test_zero_delta_terminal_after_partial_fill_schedules_one_durable_cost
     ledger = LivePositionLedger(store)
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=LedgerFedSink(ledger, RecordingEventSink(), {"momentum": 1}),
+        repository=MemoryRepository(),
+        event_sink=LedgerFedSink(ledger, MemoryEventSink(), {"momentum": 1}),
         clock=MutableClock(),
     )
     await coordinator.submit(
@@ -1253,7 +1189,7 @@ async def test_zero_delta_terminal_after_partial_fill_schedules_one_durable_cost
 
 @pytest.mark.asyncio
 async def test_recovery_redelivers_a_checkpointed_event_with_the_same_id() -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
@@ -1276,7 +1212,7 @@ async def test_recovery_redelivers_a_checkpointed_event_with_the_same_id() -> No
 
     (pending_event,) = repository.checkpoint.pending_events
     assert pending_event.event_id == "client-1:3"
-    recovered_sink = RecordingEventSink()
+    recovered_sink = MemoryEventSink()
     recovered = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
@@ -1294,10 +1230,10 @@ async def test_recovery_redelivers_a_checkpointed_event_with_the_same_id() -> No
 
 @pytest.mark.asyncio
 async def test_market_partial_is_deferred_until_the_cumulative_terminal_fill() -> None:
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
     await coordinator.submit(
@@ -1342,10 +1278,10 @@ async def test_market_partial_is_deferred_until_the_cumulative_terminal_fill() -
 @pytest.mark.asyncio
 async def test_missing_position_is_deferred_during_the_recent_fill_grace() -> None:
     clock = MutableClock()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
         clock=clock,
     )
@@ -1392,8 +1328,8 @@ async def test_missing_position_is_deferred_during_the_recent_fill_grace() -> No
 async def test_pending_query_can_exclude_protective_orders_and_filter_strategy_owner() -> None:
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
     )
     await coordinator.submit(
         OrderIntent(
@@ -1431,11 +1367,11 @@ async def test_pending_query_can_exclude_protective_orders_and_filter_strategy_o
 @pytest.mark.asyncio
 async def test_unowned_exchange_update_is_not_absorbed_into_the_canonical_checkpoint() -> None:
     clock = MutableClock()
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     unmatched = exchange_order(status=OrderStatus.FILLED, executed_quantity=1.0)
@@ -1448,11 +1384,11 @@ async def test_unowned_exchange_update_is_not_absorbed_into_the_canonical_checkp
 @pytest.mark.asyncio
 async def test_owned_pair_unmatched_replay_buffer_expires_on_tick() -> None:
     clock = MutableClock()
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await coordinator.submit(
@@ -1481,11 +1417,11 @@ async def test_owned_pair_unmatched_replay_buffer_expires_on_tick() -> None:
 @pytest.mark.asyncio
 async def test_terminal_order_identity_is_retained_only_for_the_late_fill_window() -> None:
     clock = MutableClock()
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await coordinator.submit(
@@ -1512,10 +1448,10 @@ async def test_terminal_order_identity_is_retained_only_for_the_late_fill_window
 
 @pytest.mark.asyncio
 async def test_terminal_status_is_immutable_while_a_greater_late_fill_advances() -> None:
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
     await coordinator.submit(
@@ -1549,11 +1485,11 @@ async def test_terminal_status_is_immutable_while_a_greater_late_fill_advances()
 
 @pytest.mark.asyncio
 async def test_recovery_does_not_treat_absence_from_open_snapshot_as_terminal() -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
     )
     await first.submit(
         OrderIntent(
@@ -1569,7 +1505,7 @@ async def test_recovery_does_not_treat_absence_from_open_snapshot_as_terminal() 
     recovered = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
     )
     await recovered.recover([])
 
@@ -1582,7 +1518,7 @@ async def test_recovery_does_not_treat_absence_from_open_snapshot_as_terminal() 
 @pytest.mark.asyncio
 async def test_cancel_sink_failure_does_not_prevent_the_durable_cancel_command() -> None:
     exchange = RecordingExchange()
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
@@ -1610,13 +1546,13 @@ async def test_cancel_sink_failure_does_not_prevent_the_durable_cancel_command()
 
 @pytest.mark.asyncio
 async def test_recovery_reissues_an_unconfirmed_cancel_transport_command() -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first_exchange = FailsFirstCancelExchange()
     clock = MutableClock()
     first = LiveExecutionCoordinator(
         exchange=first_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await first.submit(
@@ -1640,7 +1576,7 @@ async def test_recovery_reissues_an_unconfirmed_cancel_transport_command() -> No
     recovered = LiveExecutionCoordinator(
         exchange=recovered_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await recovered.recover([])
@@ -1654,11 +1590,11 @@ async def test_recovery_reissues_an_unconfirmed_cancel_transport_command() -> No
 @pytest.mark.asyncio
 async def test_first_post_recovery_identity_observation_replays_checkpointed_fill() -> None:
     exchange = BlockingCreateExchange()
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
     )
     submission = asyncio.create_task(
         first.submit(
@@ -1683,7 +1619,7 @@ async def test_first_post_recovery_identity_observation_replays_checkpointed_fil
     recovered = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
     )
     await recovered.recover([])
     await recovered.on_exchange_update(
@@ -1701,8 +1637,8 @@ async def test_symbol_aliases_share_one_pair_lock() -> None:
     exchange = AliasConcurrencyExchange()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
     )
     submissions = [
         asyncio.create_task(
@@ -1730,8 +1666,8 @@ async def test_symbol_aliases_share_one_pair_lock() -> None:
 def test_live_execution_consumes_the_existing_risk_manager_protocol() -> None:
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
         risk_manager=FixedRiskManager(),
     )
 
@@ -1741,10 +1677,10 @@ def test_live_execution_consumes_the_existing_risk_manager_protocol() -> None:
 
 @pytest.mark.asyncio
 async def test_position_mismatch_emits_a_canonical_info_event_with_context() -> None:
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
     expected = PositionExpectation(
@@ -1803,10 +1739,10 @@ async def test_observed_position_divergences_share_the_canonical_event_boundary(
         (expected, observed_short, PositionReconciliationKind.SIDE_CHANGED),
     )
     for expected_position, observed_position, expected_kind in cases:
-        sink = RecordingEventSink()
+        sink = MemoryEventSink()
         coordinator = LiveExecutionCoordinator(
             exchange=RecordingExchange(),  # type: ignore[arg-type]
-            repository=InMemoryExecutionRepository(),
+            repository=MemoryRepository(),
             event_sink=sink,
         )
 
@@ -1823,10 +1759,10 @@ async def test_observed_position_divergences_share_the_canonical_event_boundary(
 
 @pytest.mark.asyncio
 async def test_position_dust_is_absent_without_emitting_a_mismatch() -> None:
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
+        repository=MemoryRepository(),
         event_sink=sink,
     )
     dust = ExchangePosition(
@@ -1855,7 +1791,7 @@ async def test_position_dust_is_absent_without_emitting_a_mismatch() -> None:
 
 @pytest.mark.asyncio
 async def test_position_event_keeps_its_id_across_sink_failure_and_recovery() -> None:
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     first = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
@@ -1869,7 +1805,7 @@ async def test_position_event_keeps_its_id_across_sink_failure_and_recovery() ->
     await first.reconcile_position(expected, None, now=NOW)
     (pending_event,) = repository.checkpoint.pending_events
 
-    recovered_sink = RecordingEventSink()
+    recovered_sink = MemoryEventSink()
     recovered = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
@@ -1924,8 +1860,8 @@ async def test_a_conditional_order_is_cancelled_where_that_venue_keeps_it() -> N
     venue = ConditionalOrderExchange()
     coordinator = LiveExecutionCoordinator(
         exchange=venue,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
     )
     await coordinator.submit(
         OrderIntent(
@@ -1951,8 +1887,8 @@ async def test_a_venue_with_one_order_book_cancels_a_stop_the_ordinary_way() -> 
     venue = ConditionalOrderExchange(keeps_conditional_apart=False)
     coordinator = LiveExecutionCoordinator(
         exchange=venue,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
     )
     await coordinator.submit(
         OrderIntent(
@@ -1976,8 +1912,8 @@ async def _resting(clock: MutableClock) -> tuple[LiveExecutionCoordinator, Recor
     exchange = RecordingExchange()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await coordinator.submit(
@@ -2055,12 +1991,12 @@ async def test_a_resting_order_recovered_after_hours_follows_the_run_s_cadence()
     polled every six hours, on the safety net and with the stream down alike.
     """
 
-    repository = InMemoryExecutionRepository()
+    repository = MemoryRepository()
     clock = MutableClock()
     first = LiveExecutionCoordinator(
         exchange=RecordingExchange(),  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await first.submit(
@@ -2086,7 +2022,7 @@ async def test_a_resting_order_recovered_after_hours_follows_the_run_s_cadence()
     recovered = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=RecordingEventSink(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     await recovered.recover([])
@@ -2100,10 +2036,10 @@ async def test_a_resting_order_recovered_after_hours_follows_the_run_s_cadence()
 async def test_fill_event_preserves_venue_timestamp_when_delivery_is_late():
     clock = MutableClock()
     clock.current = NOW + timedelta(seconds=30)
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         RecordingExchange(),
-        InMemoryExecutionRepository(),
+        MemoryRepository(),
         sink,
         clock=clock,
     )
@@ -2172,8 +2108,8 @@ async def test_a_refusal_before_sending_is_terminal_and_frees_the_decision(
     """
 
     exchange = RefusesBeforeSendingExchange(refusal)
-    repository = InMemoryExecutionRepository()
-    sink = RecordingEventSink()
+    repository = MemoryRepository()
+    sink = MemoryEventSink()
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=repository,
@@ -2216,8 +2152,8 @@ async def test_an_unclassified_connector_failure_still_stays_recoverable() -> No
 
     coordinator = LiveExecutionCoordinator(
         exchange=RefusesBeforeSendingExchange(RuntimeError("bug")),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
     )
 
     with pytest.raises(RuntimeError):
@@ -2234,105 +2170,6 @@ async def test_an_unclassified_connector_failure_still_stays_recoverable() -> No
     assert coordinator.get_order("client-1").status is ExecutionStatus.SUBMITTING
 
 
-#: What a live checkpoint held from 2026-10-02 14:34 UTC: a local stop
-#: close registered, refused by the connector before sending, and never closed.
-STUCK_CLOSE_ID = "oh1_b4197efbc4d04933a9dd2c71fcddc5b4"
-
-
-def stuck_close(**changes: object) -> ExecutionOrderSnapshot:
-    created = NOW - timedelta(days=1)
-    snapshot = ExecutionOrderSnapshot(
-        client_order_id=STUCK_CLOSE_ID,
-        order_id=None,
-        symbol="BTC/USDT:USDT",
-        side=OrderSide.SELL,
-        order_type=OrderType.MARKET,
-        amount=0.0009999999999999992,
-        price=None,
-        reduce_only=False,
-        role=ExecutionOrderRole.PRIMARY,
-        strategy_id="redacted_5ce9663a95ea5cec",
-        status=ExecutionStatus.SUBMITTING,
-        cumulative_filled_quantity=0.0,
-        cumulative_filled_quote=0.0,
-        average_fill_price=0.0,
-        created_at=created,
-        updated_at=created,
-        deadline=created + timedelta(seconds=10),
-        cancel_requested_at=None,
-        last_fill_at=None,
-        event_sequence=1,
-        logical_risk=StrategyRisk.DECREASE,
-        tag="stop_loss",
-    )
-    return replace(snapshot, **changes)
-
-
-async def restored(
-    snapshot: ExecutionOrderSnapshot,
-    exchange: RecordingExchange,
-    clock: MutableClock,
-    sink: RecordingEventSink | None = None,
-) -> LiveExecutionCoordinator:
-    repository = InMemoryExecutionRepository()
-    repository.checkpoint = ExecutionCheckpoint(
-        revision=7,
-        saved_at=snapshot.updated_at,
-        orders=(snapshot,),
-        unmatched_updates=(),
-        pending_events=(),
-        position_event_sequence=0,
-    )
-    coordinator = LiveExecutionCoordinator(
-        exchange=exchange,  # type: ignore[arg-type]
-        repository=repository,
-        event_sink=sink or RecordingEventSink(),
-        clock=clock,
-    )
-    await coordinator.recover([])
-    return coordinator
-
-
-async def tick_until(
-    coordinator: LiveExecutionCoordinator, clock: MutableClock, until: datetime
-) -> None:
-    """Tick every second, which is more often than any order comes due."""
-
-    while clock.current < until:
-        clock.current = min(clock.current + timedelta(seconds=1), until)
-        await coordinator.tick(clock.current)
-
-
-GRACE = ExecutionPolicy().unacknowledged_order_grace
-
-#: That account's ledger for the lot, float residue and all.
-LEDGER_LOT = PositionExpectation(
-    symbol="BTC/USDT:USDT",
-    direction=ExchangePositionDirection.LONG,
-    quantity=0.0009999999999999992,
-)
-
-
-def venue_long(quantity: float) -> ExchangePosition:
-    return ExchangePosition(
-        symbol="BTC/USDT:USDT",
-        leverage=1.0,
-        mark_price=85_000.0,
-        avg_price=85_000.0,
-        position_side=ExchangePositionSide.BOTH,
-        direction=ExchangePositionDirection.LONG,
-        position_amount=quantity,
-        initial_margin=85.0,
-        maintenance_margin=1.0,
-        unrealized_pnl=0.0,
-    )
-
-
-async def account_agrees(coordinator: LiveExecutionCoordinator, at: datetime) -> None:
-    result = await coordinator.reconcile_position(LEDGER_LOT, venue_long(0.001), now=at)
-    assert result.kind is PositionReconciliationKind.MATCHED
-
-
 @pytest.mark.asyncio
 async def test_a_restored_unacknowledged_market_order_closes_after_a_steady_denial():
     """The venue that carries our label says it has never seen it, for minutes.
@@ -2344,7 +2181,7 @@ async def test_a_restored_unacknowledged_market_order_closes_after_a_steady_deni
 
     clock = MutableClock()
     exchange = RecordingExchange()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = await restored(stuck_close(), exchange, clock, sink)
 
     await coordinator.tick(NOW)
@@ -2388,7 +2225,7 @@ async def test_the_grace_counts_from_the_first_denial_this_process_saw_not_the_o
 async def test_a_fill_the_venue_reports_within_the_grace_is_applied_not_rejected():
     clock = MutableClock()
     exchange = RecordingExchange()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = await restored(stuck_close(), exchange, clock, sink)
 
     await coordinator.tick(NOW)
@@ -2485,8 +2322,8 @@ async def test_an_ambiguous_market_submission_is_kept_through_the_grace() -> Non
     clock = MutableClock()
     first = LiveExecutionCoordinator(
         exchange=AmbiguousCreateExchange(),  # type: ignore[arg-type]
-        repository=InMemoryExecutionRepository(),
-        event_sink=RecordingEventSink(),
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
         clock=clock,
     )
     with pytest.raises(AmbiguousOrderSubmission):
@@ -2549,7 +2386,7 @@ async def test_a_denied_close_stays_while_the_account_disagrees_with_the_ledger(
 
     clock = MutableClock()
     exchange = RecordingExchange()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = await restored(stuck_close(), exchange, clock, sink)
 
     await coordinator.tick(NOW)
@@ -2630,10 +2467,10 @@ async def test_partial_fills_reach_the_ledger_as_whole_lots(tmp_path) -> None:
     store = SqliteTradeStore(tmp_path / "trades.db")
     try:
         ledger = LivePositionLedger(store)
-        sink = RecordingEventSink()
+        sink = MemoryEventSink()
         coordinator = LiveExecutionCoordinator(
             exchange=LabelEchoExchange(),  # type: ignore[arg-type]
-            repository=InMemoryExecutionRepository(),
+            repository=MemoryRepository(),
             event_sink=LedgerFedSink(ledger, sink, {"grid": 1}),
             clock=MutableClock(),
         )
@@ -2684,17 +2521,6 @@ async def test_partial_fills_reach_the_ledger_as_whole_lots(tmp_path) -> None:
         store.close()
 
 
-def stuck_entry() -> ExecutionOrderSnapshot:
-    """An entry registered and never acknowledged, in the shape of the stuck close."""
-
-    return stuck_close(
-        side=OrderSide.BUY,
-        amount=0.001,
-        logical_risk=StrategyRisk.INCREASE,
-        tag="entry",
-    )
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("snapshot", "ledger", "account"),
@@ -2714,7 +2540,7 @@ async def test_a_filled_order_the_venue_is_slow_to_show_is_never_closed(
 
     clock = MutableClock()
     exchange = RecordingExchange()
-    sink = RecordingEventSink()
+    sink = MemoryEventSink()
     coordinator = await restored(snapshot(), exchange, clock, sink)
 
     await coordinator.tick(NOW)

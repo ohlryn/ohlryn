@@ -2648,7 +2648,7 @@ async def test_an_addition_below_the_venues_minimum_order_is_skipped() -> None:
 @pytest.mark.parametrize("stake", [16.0, -16.0])
 @pytest.mark.parametrize("minimum", ["quantity", "notional"])
 async def test_an_adjustment_that_floors_below_the_minimum_is_skipped(stake, minimum) -> None:
-    from tests._live_fixtures import client_with, exchange_info, with_instruments
+    from _live_fixtures import client_with, exchange_info, with_instruments
 
     quantizer, _ = client_with()
     with_instruments(quantizer, exchange_info(symbol="EXAMPLEUSDT", step_size="0.1"))

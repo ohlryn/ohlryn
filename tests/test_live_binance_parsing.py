@@ -9,6 +9,7 @@ change when the venue changes a response.
 from __future__ import annotations
 
 import pytest
+from _live_fixtures import exchange_info, order_trade_update, with_instruments
 
 from ohlryn.application.live.orders import ReadOnlyExchange
 from ohlryn.live import (
@@ -20,7 +21,6 @@ from ohlryn.live import (
     UnsupportedOperation,
 )
 from ohlryn.live.exchange.binance._stream import _parse_order_stream_payload
-from tests._live_fixtures import exchange_info, order_trade_update, with_instruments
 
 # ---------------------------------------------------------------------------
 # Instrument constraints and quantization

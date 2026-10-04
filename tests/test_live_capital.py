@@ -189,7 +189,7 @@ async def test_capital_import_rejects_wrong_identity_late_full_history_and_confl
 async def test_capital_import_runs_only_in_runner_and_replays_one_receipt(tmp_path):
     from types import SimpleNamespace
 
-    from test_live_operator_control import setup_control
+    from _control_fixtures import setup_control
 
     from ohlryn.application.live.capital import capital_evidence_digest
     from ohlryn.application.live.control import parse_command

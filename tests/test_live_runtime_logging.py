@@ -100,7 +100,7 @@ def test_a_notifier_token_is_a_credential_too(tmp_path: Path, monkeypatch, resto
         monkeypatch,
         runtime={
             "directory": "runtime",
-            "tick_interval_seconds": 1,
+            "tick_interval_seconds": 0.001,
             "orders": "disabled",
             "notifier": {
                 "type": "telegram",

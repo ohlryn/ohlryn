@@ -2,10 +2,10 @@ from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pandas as pd
+from _live_driver_fixtures import MemoryTradeStore
 
 from ohlryn.models.trade import PositionSide
 from ohlryn.strategy.portfolio import PortfolioWeight, prepare_portfolio_target
-from tests._live_driver_fixtures import MemoryTradeStore
 
 
 class CandleStrategy:

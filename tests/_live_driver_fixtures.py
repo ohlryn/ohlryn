@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
+from _execution_doubles import MemoryEventSink, MemoryRepository  # noqa: F401 - re-exported
 
 from ohlryn.live import (
     AccountBalance,
@@ -420,29 +421,6 @@ class ReplayVenue(IExchange):
 
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
         return []
-
-
-class MemoryRepository:
-    """A checkpoint that lives for one test."""
-
-    def __init__(self) -> None:
-        self.checkpoint = None
-
-    async def load_checkpoint(self):
-        return self.checkpoint
-
-    async def save_checkpoint(self, checkpoint) -> None:
-        self.checkpoint = checkpoint
-
-
-class MemoryEventSink:
-    """Every event a run emitted, in order."""
-
-    def __init__(self) -> None:
-        self.events: list = []
-
-    async def emit(self, event) -> None:
-        self.events.append(event)
 
 
 class MemoryTradeStore:

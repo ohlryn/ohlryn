@@ -11,6 +11,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 from _bot_configs import SERVING, with_strategy, write_bot, write_manifest, write_split_bot
 from _safety_state import raw_safety_state, safety_state
 
@@ -191,6 +192,7 @@ def _offline_split_run(tmp_path: Path, **live_changes) -> tuple[Path, Path]:
     return write_split_bot(tmp_path, document, live_directory=tmp_path / "deploy", **live_changes)
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_run_logs_where_the_bot_document_says(tmp_path: Path, monkeypatch) -> None:
     """런타임 디렉터리를 라이브 문서가 소유하므로 로그도 그 문서를 따라간다.
 
@@ -201,8 +203,6 @@ def test_live_run_logs_where_the_bot_document_says(tmp_path: Path, monkeypatch) 
 
     from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
     document["runtime"]["directory"] = str(tmp_path / "state")
@@ -244,11 +244,10 @@ def _deployed(tmp_path: Path, **serving) -> Path:
     )
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_run_without_a_manifest_serves_nothing(tmp_path: Path, monkeypatch) -> None:
     """서빙은 요청해야 생긴다 -- --config 하나로 돌던 실행이 갑자기 포트를 열지 않는다."""
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
 
     def _refuse(*args, **kwargs):
@@ -353,6 +352,7 @@ def test_live_safety_refuses_the_pair_live_run_would_refuse(tmp_path: Path) -> N
     assert main(["live", "run", "--config", str(strategy), "--live", str(live)]) == 2
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_refuses_a_split_pair(tmp_path: Path, monkeypatch, capsys) -> None:
     """두 문서로 나뉘어도 doctor 의 답은 같고, 어느 계좌였는지 보고에 남는다.
 
@@ -360,8 +360,6 @@ def test_live_doctor_refuses_a_split_pair(tmp_path: Path, monkeypatch, capsys) -
     수 없다. 두 번째 파일이 존재하는 이유가 바로 그 구분이다.
     """
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     strategy, live = _offline_split_run(tmp_path)
 
     assert main(["live", "doctor", "--config", str(strategy), "--live", str(live)]) == 1
@@ -373,11 +371,10 @@ def test_live_doctor_refuses_a_split_pair(tmp_path: Path, monkeypatch, capsys) -
     assert "demo-secret" not in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_run_refuses_a_split_pair(tmp_path: Path, monkeypatch) -> None:
     """나뉜 두 문서로 실제로 틱이 돈다. 설정값 플래그는 필요하지 않다."""
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     strategy, live = _offline_split_run(tmp_path)
 
     exit_code = main(
@@ -558,6 +555,7 @@ def test_concurrent_operator_processes_do_not_lose_a_newer_halt(tmp_path: Path) 
     assert state["state"] == "entry-halted"
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_answers_for_a_config_without_reaching_a_venue(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -567,8 +565,6 @@ def test_live_doctor_answers_for_a_config_without_reaching_a_venue(
     네트워크·주문·secret 없이 config, 전략, 계좌 참조, 주문 모드를 확인한다.
     """
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
 
     assert main(["live", "doctor", "--config", str(config)]) == 0
@@ -583,11 +579,10 @@ def test_live_doctor_answers_for_a_config_without_reaching_a_venue(
     assert "demo-secret" not in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_reports_a_supported_limit_policy_without_opening_the_venue(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(
         tmp_path,
         config={
@@ -607,11 +602,10 @@ def test_live_doctor_reports_a_supported_limit_policy_without_opening_the_venue(
     assert "primary orders LIMIT/GTC, timeout 60s; no retry or MARKET fallback" in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_reports_each_strategy_effective_order_policy(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(
         tmp_path,
         config={
@@ -648,11 +642,10 @@ def test_live_doctor_reports_each_strategy_effective_order_policy(
     assert "effective primary orders MARKET, timeout 60s" in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_validates_each_strategy_policy_against_the_venue(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(
         tmp_path,
         config={
@@ -678,11 +671,10 @@ def test_live_doctor_validates_each_strategy_policy_against_the_venue(
     assert "does not support LIMIT/FOK" in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_refuses_an_unsupported_limit_tif_before_any_order(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(
         tmp_path,
         config={
@@ -701,11 +693,10 @@ def test_live_doctor_refuses_an_unsupported_limit_tif_before_any_order(
     assert "does not support LIMIT/FOK" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_accepts_a_dynamic_universe_without_querying_the_exchange(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
     strategy = document["strategies"][0]
@@ -726,11 +717,10 @@ def test_live_doctor_accepts_a_dynamic_universe_without_querying_the_exchange(
     assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_refuses_an_invalid_parameter_schedule_before_runtime(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
     document["strategies"][0]["parameter_schedule"] = [
@@ -746,6 +736,7 @@ def test_live_doctor_refuses_an_invalid_parameter_schedule_before_runtime(
     assert "must start before it ends" in capsys.readouterr().out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_says_what_verifying_a_run_did_not_prove(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -757,8 +748,6 @@ def test_live_doctor_says_what_verifying_a_run_did_not_prove(
     'verified'는 운영자가 검증한 실행을 가리켰다는 뜻이다.
     """
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     run = tmp_path / "runs" / "verified"
     run.mkdir(parents=True)
     config = _offline_run(tmp_path)
@@ -776,6 +765,7 @@ def test_live_doctor_says_what_verifying_a_run_did_not_prove(
     assert "status: error" in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_a_dependency_the_host_does_not_have_is_named_as_the_reason(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -787,8 +777,6 @@ def test_a_dependency_the_host_does_not_have_is_named_as_the_reason(
     백테스트 쪽(`assembly.py`)은 같은 진단을 읽고 이유를 말한다.
     """
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
     strategy = tmp_path / "workspace" / "strategies" / "demo_strategy.py"
     lines = strategy.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -806,6 +794,7 @@ def test_a_dependency_the_host_does_not_have_is_named_as_the_reason(
     assert "status: error" in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_a_file_for_another_bot_that_does_not_import_is_named_but_not_fatal(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
@@ -816,8 +805,6 @@ def test_a_file_for_another_bot_that_does_not_import_is_named_but_not_fatal(
     하는데, 거기서는 모든 소스가 조립 중인 그 실행의 것이다.
     """
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
     other = tmp_path / "workspace" / "strategies" / "another_bots_strategy.py"
     other.write_text("import a_library_nobody_installed  # noqa\n", encoding="utf-8")
@@ -828,13 +815,12 @@ def test_a_file_for_another_bot_that_does_not_import_is_named_but_not_fatal(
     assert "status: ok" in out
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_live_doctor_refuses_a_loader_that_does_not_name_a_strategy(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:
     """workspace에 없는 클래스를 가리키면 첫 tick이 아니라 여기서 알아야 한다."""
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     config = _offline_run(tmp_path)
     document = json.loads(config.read_text(encoding="utf-8"))
     document["strategies"][0]["class_name"] = "NotAStrategy"

@@ -16,16 +16,7 @@ from datetime import UTC, date, datetime, timedelta
 import httpx
 import pandas as pd
 import pytest
-
-from ohlryn.acquisition import AcquisitionError, TransferPolicy
-from ohlryn.acquisition.binance._archive import (
-    ArchiveSegment,
-    plan_archive_segments,
-    read_archive_frame,
-    verify_checksum,
-)
-from ohlryn.acquisition.binance._rest import SPOT_KLINES_URL, fetch_klines
-from tests._binance_fixtures import (
+from _binance_fixtures import (
     CAPTURED_ARCHIVES,
     FIXTURES,
     CapturedArchive,
@@ -36,6 +27,15 @@ from tests._binance_fixtures import (
     checksum_body,
     responding,
 )
+
+from ohlryn.acquisition import AcquisitionError, TransferPolicy
+from ohlryn.acquisition.binance._archive import (
+    ArchiveSegment,
+    plan_archive_segments,
+    read_archive_frame,
+    verify_checksum,
+)
+from ohlryn.acquisition.binance._rest import SPOT_KLINES_URL, fetch_klines
 
 _DAY = timedelta(days=1)
 _NO_WAIT = TransferPolicy(initial_backoff=0.0, max_backoff=0.0)

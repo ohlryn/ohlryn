@@ -2,7 +2,8 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
-from test_live_execution import MutableClock, RecordingEventSink, RecordingExchange, exchange_order
+from _control_fixtures import venue_order
+from _execution_doubles import MemoryEventSink, MutableClock, RecordingExchange, exchange_order
 
 from ohlryn.application.live.persistence import FileExecutionRepository
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
@@ -17,7 +18,7 @@ async def test_per_order_sizing_survives_checkpoint_and_late_fill_with_changed_d
     store = SqliteTradeStore(tmp_path / "trades.db")
     ledger = LivePositionLedger(store)
     repository = FileExecutionRepository(tmp_path / "checkpoint.json")
-    events = RecordingEventSink()
+    events = MemoryEventSink()
     venue = RecordingExchange()
     coordinator = LiveExecutionCoordinator(
         venue, repository, LedgerFedSink(ledger, events, {"alpha": 1}), clock=MutableClock(NOW)
@@ -53,7 +54,7 @@ async def test_per_order_sizing_survives_checkpoint_and_late_fill_with_changed_d
 async def _risk_app(tmp_path, decision):
     from unittest.mock import AsyncMock
 
-    from test_live_operator_control import setup_control
+    from _control_fixtures import setup_control
 
     from ohlryn.application.live.runner import LiveApplication
 
@@ -213,8 +214,6 @@ async def test_only_ordinary_entry_is_scaled_before_venue_precision(tmp_path):
 async def test_risk_close_waits_for_pending_increase_fill_then_closes_latest_owned_quantity(
     tmp_path,
 ):
-    from test_live_decrease_admission import _order
-
     from ohlryn.application.live.risk import LiveRiskDecision
 
     app, _, setup = await _risk_app(
@@ -235,7 +234,7 @@ async def test_risk_close_waits_for_pending_increase_fill_then_closes_latest_own
     await app._converge_risk(coordinator, control.safety, context)
     assert venue.cancelled == ["venue-2"]
     assert admission.deferred_request_id("BTC/USDT:USDT", "strategy-a") is None
-    update = _order(
+    update = venue_order(
         client_order_id="pending-add",
         order_id="venue-2",
         order_type=OrderType.LIMIT,
@@ -248,7 +247,7 @@ async def test_risk_close_waits_for_pending_increase_fill_then_closes_latest_own
     assert ledger.position("BTC/USDT:USDT", "strategy-a").current_amount == 1.5
     await app._converge_risk(coordinator, control.safety, context)
     assert venue.cancelled[-1] == "venue-1"
-    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+    await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
     await admission.on_projection("BTC/USDT:USDT")
     assert venue.created[-1]["amount"] == 1.5
     close_id = venue.created[-1]["client_order_id"]
@@ -294,19 +293,17 @@ async def test_submitted_risk_close_is_not_retransmitted_after_terminal_checkpoi
 ):
     from datetime import timedelta
 
-    from test_live_decrease_admission import _order
-
     from ohlryn.application.live.risk import LiveRiskDecision
 
     app, _, setup = await _risk_app(
         tmp_path, LiveRiskDecision("strategy-a", True, "blocked", 0, True, NOW)
     )
     store, _, venue, coordinator, admission, context, _, control = setup
-    await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+    await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
     await app._converge_risk(coordinator, control.safety, context)
     close_id = venue.created[-1]["client_order_id"]
     await coordinator.on_exchange_update(
-        _order(
+        venue_order(
             client_order_id=close_id,
             order_id="venue-2",
             order_type=OrderType.MARKET,

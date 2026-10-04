@@ -4,42 +4,10 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from test_live_decrease_admission import NOW, PAIR, _setup
+from _control_fixtures import NOW, PAIR, setup_control, venue_order
 
 from ohlryn.application.live.control import ControlStore, parse_command
-from ohlryn.application.live.control_runner import OperatorControl
 from ohlryn.application.live.runner import LiveApplication
-from ohlryn.application.live.safety import LedgerSafetyRepository
-from ohlryn.application.live.tick import LiveContext, LiveOrderBook
-
-
-async def setup_control(tmp_path):
-    store, ledger, venue, repository, coordinator, admission, _ = await _setup(tmp_path)
-    strategy = SimpleNamespace(strategy_id="strategy-a", instrument_ids=(PAIR,), sizing_leverage=1)
-    composition = SimpleNamespace(
-        strategies=(strategy,),
-        config=SimpleNamespace(
-            strategies=(), runtime=SimpleNamespace(directory=tmp_path / "runtime")
-        ),
-        gate=SimpleNamespace(orders_enabled=True),
-    )
-    app = LiveApplication(composition, clock=SimpleNamespace(now=lambda: NOW))
-    app._decrease_admission = admission
-    context = LiveContext(
-        NOW,
-        SimpleNamespace(get_current_price=AsyncMock(return_value=100)),
-        LiveOrderBook(coordinator),
-        True,
-        store,
-        ledger,
-    )
-    safety = LedgerSafetyRepository(tmp_path / "runtime")
-    await safety.rearm((await safety.status()).incident_id)
-    inbox = ControlStore(tmp_path / "runtime")
-    control = OperatorControl(
-        inbox, (strategy,), coordinator, app._route, app._breaches_limits, safety, admission
-    )
-    return store, ledger, venue, coordinator, admission, context, inbox, control
 
 
 async def test_close_is_deferred_behind_owned_protector_and_idempotent(tmp_path):
@@ -149,8 +117,6 @@ async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_
 async def test_close_waits_for_increase_cancellation_before_sizing_latest_position(
     tmp_path, close_fields
 ):
-    from test_live_decrease_admission import _order
-
     from ohlryn.live import OrderIntent, OrderSide, OrderStatus
     from ohlryn.models.trade import OrderType
 
@@ -158,7 +124,7 @@ async def test_close_waits_for_increase_cancellation_before_sizing_latest_positi
         tmp_path
     )
     try:
-        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
         await coordinator.submit(
             OrderIntent(
                 "pending-add",
@@ -180,7 +146,7 @@ async def test_close_waits_for_increase_cancellation_before_sizing_latest_positi
         assert control.blocks_increase("strategy-a", PAIR)
         assert len(venue.created) == 2
         await coordinator.on_exchange_update(
-            _order(
+            venue_order(
                 client_order_id="pending-add",
                 order_id="venue-2",
                 order_type=OrderType.LIMIT,
@@ -200,8 +166,6 @@ async def test_close_waits_for_increase_cancellation_before_sizing_latest_positi
 
 
 async def test_manual_entry_uses_default_stake_and_owned_add_reduce_are_sized(tmp_path):
-    from test_live_decrease_admission import _order
-
     from ohlryn.live import OrderSide, OrderStatus
     from ohlryn.models.trade import PositionSide
 
@@ -210,7 +174,7 @@ async def test_manual_entry_uses_default_stake_and_owned_add_reduce_are_sized(tm
     )
     try:
         strategy = control.strategies[0]
-        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
         add = await control._plan(
             parse_command(
                 {
@@ -327,13 +291,12 @@ async def test_trade_controls_do_not_bypass_orders_gate_or_safety_halt(tmp_path)
         store.close()
 
 
+@pytest.mark.usefixtures("demo_credentials")
 def test_a_queued_pause_is_consumed_without_stopping_the_process(tmp_path, monkeypatch):
     from test_live_runner import _example
 
     from ohlryn.cli import main
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     inbox = ControlStore(tmp_path / "runtime")
     inbox.accept(parse_command({"request_id": "initial-pause", "action": "stop"}))
     assert main(["live", "run", *_example(tmp_path)]) == 0
@@ -446,8 +409,6 @@ async def test_venue_failure_is_durable_and_not_silently_reported_as_submitted(t
 
 
 async def test_deferred_close_fences_strategy_increases_until_primary_close_is_terminal(tmp_path):
-    from test_live_decrease_admission import _order
-
     from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, OrderStatus
     from ohlryn.models.trade import OrderType
@@ -484,12 +445,12 @@ async def test_deferred_close_fences_strategy_increases_until_primary_close_is_t
             allow_increase=True,
         )
         assert len(venue.created) == 1
-        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
         assert await admission.on_projection(PAIR) == 1
         assert control.blocks_increase("strategy-a", PAIR)
         client_id = inbox.get("fenced-close")["result"]["outcomes"][0]["client_order_id"]
         await coordinator.on_exchange_update(
-            _order(
+            venue_order(
                 client_order_id=client_id,
                 order_id="venue-2",
                 order_type=OrderType.MARKET,
@@ -643,7 +604,7 @@ async def test_an_order_the_connector_refuses_before_sending_is_rejected_by_name
 async def test_a_close_below_the_venue_minimum_is_rejected_by_name(tmp_path):
     """주문이 안 되는 dust 는 `admission_refused` 가 아니라 이유를 붙여 거절한다."""
 
-    from test_live_decrease_admission import _order, _VenueWithMinimums
+    from _control_fixtures import VenueWithMinimums, venue_order
 
     from ohlryn.live import OrderSide, OrderStatus
 
@@ -652,7 +613,7 @@ async def test_a_close_below_the_venue_minimum_is_rejected_by_name(tmp_path):
     )
     try:
         # The fixture's protector is gone and all but 0.0004 has been sold.
-        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.0))
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0.0))
         await ledger.apply_fill(
             pair=PAIR,
             strategy_id="strategy-a",
@@ -663,7 +624,7 @@ async def test_a_close_below_the_venue_minimum_is_rejected_by_name(tmp_path):
             order_id="most",
             client_order_id="most",
         )
-        admission._venue = _VenueWithMinimums(price=100.0, account=("LONG", 0.0004))
+        admission._venue = VenueWithMinimums(price=100.0, account=("LONG", 0.0004))
         inbox.accept(
             parse_command({"request_id": "dust", "action": "close_position", "instrument_id": PAIR})
         )
@@ -691,14 +652,14 @@ async def test_a_close_below_the_venue_minimum_is_rejected_by_name(tmp_path):
 async def test_an_operator_reduce_leaves_no_remainder_the_venue_cannot_close(
     tmp_path, requested, sent
 ):
-    from test_live_decrease_admission import _order, _VenueWithMinimums
+    from _control_fixtures import VenueWithMinimums, venue_order
 
     from ohlryn.live import OrderStatus
 
     store, _, venue, coordinator, admission, context, inbox, control = await setup_control(tmp_path)
     try:
-        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.0))
-        minimums = _VenueWithMinimums(price=85_000.0)
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0.0))
+        minimums = VenueWithMinimums(price=85_000.0)
         minimums.created = venue.created
         admission._venue = minimums
         inbox.accept(
@@ -741,8 +702,6 @@ async def _hold_undeclared(ledger, amount=137.0):
 async def test_close_of_an_undeclared_owner_decreases_in_its_name_and_closes_its_trade(tmp_path):
     """설정에서 사라진 전략 ID 의 포지션은 그 이름으로만 줄이고, 체결이 그 trade 를 닫는다."""
 
-    from test_live_decrease_admission import _order
-
     from ohlryn.live import OrderSide, OrderStatus, StrategyRisk
     from ohlryn.models.trade import OrderType
 
@@ -775,7 +734,7 @@ async def test_close_of_an_undeclared_owner_decreases_in_its_name_and_closes_its
         assert ledger.position(PAIR, "strategy-a").current_amount == 1.0
 
         await coordinator.on_exchange_update(
-            _order(
+            venue_order(
                 client_order_id=outcome["client_order_id"],
                 order_id="venue-2",
                 order_type=OrderType.MARKET,
@@ -954,8 +913,6 @@ async def test_audit_reports_an_orphan_order_that_fills_into_a_new_orphan_positi
 
     import logging
 
-    from test_live_decrease_admission import _order
-
     from ohlryn.live import OrderIntent, OrderSide, OrderStatus
     from ohlryn.models.trade import OrderType
 
@@ -976,7 +933,7 @@ async def test_audit_reports_an_orphan_order_that_fills_into_a_new_orphan_positi
         )
         app._report_undeclared_owners(coordinator, ledger, startup=True)
         await coordinator.on_exchange_update(
-            _order(
+            venue_order(
                 client_order_id="orphan-rung",
                 order_id="venue-2",
                 order_type=OrderType.LIMIT,

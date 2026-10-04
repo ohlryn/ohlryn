@@ -2,12 +2,12 @@ from datetime import timedelta
 from types import SimpleNamespace
 
 import pytest
+from _live_driver_fixtures import EPOCH, CrossoverStrategy, candles
 
 from ohlryn.backtest.engine import Backtester, StrategyRun
 from ohlryn.backtest.engine.data import HistoricalDataSource
 from ohlryn.models.trade import PositionSide
 from ohlryn.strategy.portfolio import PortfolioRequest, PortfolioWeight
-from tests._live_driver_fixtures import EPOCH, CrossoverStrategy, candles
 
 PAIRS = ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT")
 

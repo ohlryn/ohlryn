@@ -19,6 +19,10 @@ from ohlryn.cli import main
 from ohlryn.deployment import EngineWheel, local_store, read_artifact, runtime_target
 from ohlryn.deployment.contract import TARGET_IMPORT_CHECK
 
+# Builds the repository's own wheel and locks `ohlryn[deploy]`: the build
+# backend and every runtime dependency come from the public index.
+pytestmark = pytest.mark.network
+
 
 @pytest.fixture(scope="module")
 def current_engine(tmp_path_factory):

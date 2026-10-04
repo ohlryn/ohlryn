@@ -19,7 +19,7 @@ import tomllib
 from pathlib import Path
 
 import pytest
-from _deployment_fixtures import commit, project, run, wheel
+from _deployment_fixtures import INDEX_DEPENDENCY, commit, project, run, wheel
 
 import ohlryn.project_init as project_init
 from ohlryn.application.live.build_candidate import (
@@ -142,10 +142,11 @@ def test_editable_install_builds_the_local_commit_without_a_remote(
         _resolve_installed_engine(tmp_path / "dirty-build")
 
 
+@pytest.mark.network
 def test_editable_engine_wheel_seals_a_capsule_without_git_source(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:
-    engine_path = wheel(tmp_path / "wheel")
+    engine_path = wheel(tmp_path / "wheel", dependencies=(INDEX_DEPENDENCY,))
     engine = EngineWheel.from_path(engine_path, git_ref="a" * 40)
     dependency_project = _lock_candidate_runtime(
         tmp_path / "dependencies", engine_path.as_uri(), ()

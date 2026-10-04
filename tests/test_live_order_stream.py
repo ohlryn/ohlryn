@@ -12,6 +12,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _execution_doubles import MemoryRepository, NullEventSink
 from _live_driver_fixtures import ReplayVenue, candles
 
 from ohlryn.application.live.streams import (
@@ -105,22 +106,6 @@ class _Coordinator:
         return None
 
 
-class _Repository:
-    def __init__(self) -> None:
-        self.checkpoint = None
-
-    async def load_checkpoint(self):
-        return self.checkpoint
-
-    async def save_checkpoint(self, checkpoint) -> None:
-        self.checkpoint = checkpoint
-
-
-class _Sink:
-    async def emit(self, event) -> None:
-        return None
-
-
 class _PendingExchange:
     async def create_order(self, **kwargs) -> ExchangeOrder:
         return ExchangeOrder(
@@ -160,8 +145,8 @@ def _doge_symbols() -> InstrumentSymbols:
 async def _managed_doge(order_type: OrderType = OrderType.MARKET) -> LiveExecutionCoordinator:
     coordinator = LiveExecutionCoordinator(
         exchange=_PendingExchange(),  # type: ignore[arg-type]
-        repository=_Repository(),
-        event_sink=_Sink(),
+        repository=MemoryRepository(),
+        event_sink=NullEventSink(),
         instrument_symbols=_doge_symbols(),
     )
     await coordinator.submit(

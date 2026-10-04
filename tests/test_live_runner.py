@@ -41,10 +41,7 @@ _EXAMPLE = Path(__file__).parents[1] / "examples" / "live-walkthrough"
 _DIGEST = "f" * 64
 
 
-@pytest.fixture(autouse=True)
-def _demo_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+pytestmark = pytest.mark.usefixtures("demo_credentials")
 
 
 def _release_lock(tmp_path: Path, *, package_version: str = __version__) -> Path:
@@ -1525,7 +1522,7 @@ def _enabled_config(
     document["venue"] = {**document["venue"], "connector": connector}
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
-        "tick_interval_seconds": 1,
+        "tick_interval_seconds": 0.001,
         # Audited every tick unless a test says otherwise: these runs are about
         # what the audit finds, not about how often it runs.
         "account_audit_interval_seconds": 0.001 if audit_interval is None else audit_interval,
@@ -1592,7 +1589,7 @@ def _fixture_config(
     }
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
-        "tick_interval_seconds": 1,
+        "tick_interval_seconds": 0.001,
         "orders": "disabled",
     }
     return write_bot(tmp_path, document, name=name)
@@ -1763,7 +1760,7 @@ def _testnet_config(tmp_path: Path, connector: str, source: str | None = None) -
     document["venue"] = {**document["venue"], "connector": connector, "testnet": True}
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
-        "tick_interval_seconds": 1,
+        "tick_interval_seconds": 0.001,
         "orders": "disabled",
     }
     return write_bot(tmp_path, document, name=f"testnet-{connector.split(':')[0]}.jsonc")
@@ -1926,12 +1923,7 @@ async def test_a_dust_close_the_venue_would_refuse_never_trips_the_refusal_safet
 
     from dataclasses import replace
 
-    from test_live_decrease_admission import (
-        PAIR,
-        _decrease,
-        _holding,
-        _VenueWithMinimums,
-    )
+    from _control_fixtures import PAIR, VenueWithMinimums, admission_holding, decrease_intent
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
@@ -1947,9 +1939,9 @@ async def test_a_dust_close_the_venue_would_refuse_never_trips_the_refusal_safet
     composition = compose_live_run(load_live_run_config(config))
     application = LiveApplication(composition, clock=SystemClock())
     safety = LedgerSafetyRepository(tmp_path / "runtime")
-    venue = _VenueWithMinimums(price=85_000.0, account=("LONG", 0.0004))
+    venue = VenueWithMinimums(price=85_000.0, account=("LONG", 0.0004))
     (tmp_path / "dust").mkdir()
-    store, admission = await _holding(tmp_path / "dust", venue, 0.0004)
+    store, admission = await admission_holding(tmp_path / "dust", venue, 0.0004)
     application._decrease_admission = admission
     try:
         for tick in range(3):
@@ -1957,7 +1949,7 @@ async def test_a_dust_close_the_venue_would_refuse_never_trips_the_refusal_safet
                 admission._coordinator,
                 safety,
                 composition.strategies[0],
-                (SubmitOrder(replace(_decrease(f"dust-{tick}", 0.0004), symbol=PAIR)),),
+                (SubmitOrder(replace(decrease_intent(f"dust-{tick}", 0.0004), symbol=PAIR)),),
                 datetime.now(UTC),
                 None,
                 allow_increase=True,
@@ -1982,12 +1974,10 @@ async def test_the_account_audit_covers_a_flat_instrument_with_an_unacknowledged
     would enter again and double the position.
     """
 
-    from test_live_execution import (
+    from _execution_doubles import NOW, MutableClock, RecordingExchange
+    from _unacknowledged_orders import (
         GRACE,
-        NOW,
         STUCK_CLOSE_ID,
-        MutableClock,
-        RecordingExchange,
         restored,
         stuck_entry,
         tick_until,
@@ -3961,11 +3951,12 @@ async def test_shared_symbol_leverage_conflict_is_rejected_before_any_venue_writ
 async def test_runner_assures_account_margin_before_leverage_and_orders(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from _bybit_fixtures import client_with, ok
+
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
-    from tests.test_live_bybit import client_with, ok
 
     client, session = client_with(ok({"unifiedMarginStatus": 5, "marginMode": "REGULAR_MARGIN"}))
     composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
@@ -4055,12 +4046,13 @@ async def test_account_margin_failure_stops_runner_before_leverage_recovery_or_o
 ) -> None:
     from unittest.mock import AsyncMock
 
+    from _bybit_fixtures import FakeResponse, client_with, ok
+
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.errors import LiveApplicationError
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
-    from tests.test_live_bybit import FakeResponse, client_with, ok
 
     response = {
         "mismatch": ok({"unifiedMarginStatus": 5, "marginMode": "ISOLATED_MARGIN"}),
@@ -4119,11 +4111,12 @@ async def test_multiple_symbols_share_one_account_assurance_before_any_leverage(
 ) -> None:
     from dataclasses import replace
 
+    from _bybit_fixtures import client_with, ok
+
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
-    from tests.test_live_bybit import client_with, ok
 
     class Handler:
         strategy_id = "multi"

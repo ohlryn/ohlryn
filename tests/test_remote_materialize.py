@@ -11,7 +11,7 @@ import json
 from pathlib import Path, PurePosixPath
 
 import pytest
-from _deployment_fixtures import project, wheel
+from _deployment_fixtures import project, reused_capsule, wheel
 
 from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.remote_materialize import (
@@ -40,21 +40,23 @@ _SERVER = ServerSettings(
 )
 
 
-def _capsule(tmp_path: Path) -> Path:
-    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
-    strategy = wheel(tmp_path / "strategy", "external", name="sample_strategy", version="1.0.0")
-    source = project(tmp_path / "project", engine.path)
-    output = tmp_path / "capsule"
-    build_capsule(
-        source,
-        output,
-        engine=engine,
-        target=runtime_target(),
-        source_roots=[],
-        strategy_wheel=strategy,
-        documents=["strategy.json"],
-    )
-    return output
+def _capsule(tmp_path: Path, strategy_label: str = "external") -> Path:
+    def build(root: Path) -> Path:
+        engine = EngineWheel.from_path(wheel(root / "engine"), git_ref="a" * 40)
+        strategy = wheel(root / "strategy", strategy_label, name="sample_strategy", version="1.0.0")
+        build_capsule(
+            project(root / "project", engine.path),
+            root / "capsule",
+            engine=engine,
+            target=runtime_target(),
+            source_roots=[],
+            strategy_wheel=strategy,
+            documents=["strategy.json"],
+        )
+        return root / "capsule"
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    return reused_capsule(tmp_path / "capsule", ("remote-strategy", strategy_label), build)
 
 
 def _digest(capsule_directory: Path) -> str:
@@ -309,7 +311,7 @@ def test_candidate_deploy_plan_refuses_a_candidate_for_a_different_capsule(
     tmp_path: Path,
 ) -> None:
     capsule_directory = _capsule(tmp_path)
-    other_capsule_directory = _capsule(tmp_path / "other")
+    other_capsule_directory = _capsule(tmp_path / "other", strategy_label="another")
     candidate_path = _candidate_for(tmp_path, other_capsule_directory)
 
     with pytest.raises(ValueError, match="does not describe this capsule"):

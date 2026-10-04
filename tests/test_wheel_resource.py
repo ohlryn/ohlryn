@@ -6,7 +6,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+import pytest
 
+
+# `pip wheel` builds in isolation, fetching the build backend from the public index.
+@pytest.mark.network
 def test_built_wheel_exposes_the_validated_public_resources(tmp_path):
     repository = Path(__file__).parents[1]
     wheel_dir = tmp_path / "wheel"

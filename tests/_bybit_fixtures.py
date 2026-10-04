@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from ohlryn.live import Secret
+from ohlryn.live import BybitFuturesClient, Secret
 
 
 class FakeResponse:
@@ -87,3 +87,17 @@ class FakeSyncSession:
 
 def secret_pair() -> tuple[Secret, Secret]:
     return Secret("test-key"), Secret("test-secret")
+
+
+def client_with(*responses: FakeResponse) -> tuple[BybitFuturesClient, FakeSession]:
+    """A Bybit client whose transport answers with ``responses``, in order."""
+
+    api_key, secret_key = secret_pair()
+    client = BybitFuturesClient(api_key=api_key, secret_key=secret_key)
+    session = FakeSession(list(responses))
+    client.async_session = session
+    return client, session
+
+
+def ok(result: dict) -> FakeResponse:
+    return FakeResponse({"retCode": 0, "retMsg": "OK", "result": result})

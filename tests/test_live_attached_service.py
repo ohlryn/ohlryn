@@ -21,11 +21,7 @@ from ohlryn.application.live.errors import LiveApplicationError
 from ohlryn.application.live.runner import LiveApplication
 from ohlryn.live import SystemClock
 
-
-@pytest.fixture(autouse=True)
-def _demo_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+pytestmark = pytest.mark.usefixtures("demo_credentials")
 
 
 def _application(tmp_path: Path) -> LiveApplication:

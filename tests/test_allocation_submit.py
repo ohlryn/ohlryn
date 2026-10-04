@@ -6,10 +6,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import pytest
-
-from ohlryn.allocation.models import PlanStatus
-from ohlryn.live import AmbiguousOrderSubmission, DefinitiveOrderRejection
-from tests.test_allocation_kis import (  # noqa: F401 - 픽스처 재사용
+from test_allocation_kis import (  # noqa: F401 - 픽스처 재사용
     FakeConnector,
     _dry_run_request,
     _EqualWeight,
@@ -17,6 +14,9 @@ from tests.test_allocation_kis import (  # noqa: F401 - 픽스처 재사용
     _order,
     _position,
 )
+
+from ohlryn.allocation.models import PlanStatus
+from ohlryn.live import AmbiguousOrderSubmission, DefinitiveOrderRejection
 
 
 class FakeTrader(FakeConnector):

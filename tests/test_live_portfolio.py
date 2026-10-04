@@ -3,6 +3,15 @@ from dataclasses import replace
 from datetime import datetime, timedelta
 
 import pytest
+from _live_driver_fixtures import (
+    CrossoverStrategy,
+    FixedClock,
+    MemoryEventSink,
+    MemoryRepository,
+    MemoryTradeStore,
+    ReplayVenue,
+    candles,
+)
 
 from ohlryn.application.live.driver import LiveStrategyDriver
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
@@ -12,15 +21,6 @@ from ohlryn.live import AccountBalance, LiveExecutionCoordinator, OrderSide
 from ohlryn.live.exchange.binance._rest import BinanceFuturesClient
 from ohlryn.models.trade import PositionSide
 from ohlryn.strategy.portfolio import PortfolioRequest, PortfolioWeight
-from tests._live_driver_fixtures import (
-    CrossoverStrategy,
-    FixedClock,
-    MemoryEventSink,
-    MemoryRepository,
-    MemoryTradeStore,
-    ReplayVenue,
-    candles,
-)
 
 PAIRS = tuple(f"P{i}/USDT:USDT" for i in range(10))
 

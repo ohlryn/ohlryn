@@ -2,6 +2,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 
 import pytest
+from _live_driver_fixtures import MemoryTradeStore
 
 from ohlryn.models.trade import PositionSide
 from ohlryn.strategy.portfolio import (
@@ -10,7 +11,6 @@ from ohlryn.strategy.portfolio import (
     PortfolioWeight,
     prepare_portfolio_target,
 )
-from tests._live_driver_fixtures import MemoryTradeStore
 
 
 async def test_a_restart_reuses_the_durable_target_without_ranking_again():

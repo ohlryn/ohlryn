@@ -12,6 +12,15 @@ from pathlib import Path
 from unittest.mock import AsyncMock
 
 import pytest
+from _bybit_fixtures import (
+    FakeResponse,
+    FakeSession,
+    FakeSyncResponse,
+    FakeSyncSession,
+    client_with,
+    ok,
+    secret_pair,
+)
 from aiohttp import ClientConnectionError, ClientRequest, web
 from yarl import URL
 
@@ -32,29 +41,10 @@ from ohlryn.live import (
     UnsupportedOperation,
 )
 from ohlryn.models.trade import OrderType
-from tests._bybit_fixtures import (
-    FakeResponse,
-    FakeSession,
-    FakeSyncResponse,
-    FakeSyncSession,
-    secret_pair,
-)
 
 _SUBMISSION_FIXTURES = json.loads(
     (Path(__file__).parent / "fixtures" / "live_order_submission_outcomes.json").read_text()
 )
-
-
-def client_with(*responses: FakeResponse) -> tuple[BybitFuturesClient, FakeSession]:
-    api_key, secret_key = secret_pair()
-    client = BybitFuturesClient(api_key=api_key, secret_key=secret_key)
-    session = FakeSession(list(responses))
-    client.async_session = session
-    return client, session
-
-
-def ok(result: dict) -> FakeResponse:
-    return FakeResponse({"retCode": 0, "retMsg": "OK", "result": result})
 
 
 def timestamp_error() -> FakeResponse:

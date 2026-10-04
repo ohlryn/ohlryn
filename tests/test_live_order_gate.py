@@ -27,10 +27,7 @@ _EXAMPLE = Path(__file__).parents[1] / "examples" / "live-walkthrough"
 _DIGEST = "b" * 64
 
 
-@pytest.fixture(autouse=True)
-def _demo_credentials(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
+pytestmark = pytest.mark.usefixtures("demo_credentials")
 
 
 def _gate(*, config: bool, verified: bool) -> object:
@@ -330,8 +327,6 @@ def test_even_an_authorized_run_hands_what_it_drives_a_read_only_venue(
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
-    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
-    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")
     composition = _authorized_composition(tmp_path)
     probe = _ProbingHandler("BTC/USDT:USDT")
 

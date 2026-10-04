@@ -1,8 +1,7 @@
 """A monitor credential reads; an operator credential commands."""
 
-from _hosted_observation import hosted_app
+from _hosted_observation import basic, hosted_app
 from fastapi.testclient import TestClient
-from test_server_basic_auth import basic
 
 TOKEN = "monitor-access-token-for-tests-32"
 
@@ -147,8 +146,7 @@ def test_huge_numeric_payload_and_oversized_body_are_refused(tmp_path):
 
 
 async def test_http_receipt_runs_real_canonical_cancel_and_deferred_close(tmp_path):
-    from test_live_decrease_admission import PAIR, _order
-    from test_live_operator_control import setup_control
+    from _control_fixtures import PAIR, setup_control, venue_order
 
     from ohlryn.live import OrderStatus
     from ohlryn.models.trade import OrderType
@@ -179,11 +177,11 @@ async def test_http_receipt_runs_real_canonical_cancel_and_deferred_close(tmp_pa
         assert receipt["result"]["outcomes"][0]["status"] == "deferred"
         assert venue.cancelled == ["venue-1"]
         assert ledger.position(PAIR, "strategy-a").current_amount == 1
-        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0))
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
         assert await admission.on_projection(PAIR) == 1
         client_id = receipt["result"]["outcomes"][0]["client_order_id"]
         await coordinator.on_exchange_update(
-            _order(
+            venue_order(
                 client_order_id=client_id,
                 order_id="venue-2",
                 order_type=OrderType.MARKET,

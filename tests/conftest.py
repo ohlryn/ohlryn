@@ -114,3 +114,39 @@ def _fresh_request_budgets(monkeypatch: pytest.MonkeyPatch) -> None:
     for budget in (FUNDING_RATE_BUDGET, BYBIT_BUDGET):
         monkeypatch.setattr(budget, "_calls", deque())
         monkeypatch.setattr(budget, "spacing", 0.0)
+
+
+_INDEX_HOST = ("pypi.org", 443)
+_index_reachable: bool | None = None
+
+
+def _can_reach_the_index() -> bool:
+    """Once per session: whether the public package index answers at all."""
+
+    global _index_reachable
+    if _index_reachable is None:
+        import os
+        import socket
+
+        if os.environ.get("UV_OFFLINE", "").lower() in {"1", "true", "yes"}:
+            _index_reachable = False
+        else:
+            try:
+                socket.create_connection(_INDEX_HOST, timeout=3).close()
+                _index_reachable = True
+            except OSError:
+                _index_reachable = False
+    return _index_reachable
+
+
+def pytest_runtest_setup(item: pytest.Item) -> None:
+    if item.get_closest_marker("network") and not _can_reach_the_index():
+        pytest.skip("needs the public package index (pypi.org), which cannot be reached")
+
+
+@pytest.fixture
+def demo_credentials(monkeypatch) -> None:
+    """The demo venue credentials the shared bot documents name (`_bot_configs`)."""
+
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "demo-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "demo-secret")

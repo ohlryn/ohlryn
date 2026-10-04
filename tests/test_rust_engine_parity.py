@@ -12,8 +12,7 @@ from __future__ import annotations
 import json
 
 import pytest
-
-from tests._rust_engine_parity import (
+from _rust_engine_parity import (
     FIXTURE_PATH,
     FIXTURE_VERSION,
     SCENARIOS,

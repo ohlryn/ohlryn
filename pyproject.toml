@@ -128,6 +128,12 @@ pythonpath = ["."]
 # coroutine test someone forgets to mark is collected and never awaited — it
 # reports as passing without having run, which is the failure worth avoiding.
 asyncio_mode = "auto"
+# A test that needs the public package index says so, and is skipped with that
+# reason when the index cannot be reached, rather than failing as if the code
+# under test were broken. Everything else runs offline.
+markers = [
+  "network: needs the public package index (pypi.org); skipped when it cannot be reached",
+]
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.mypy]

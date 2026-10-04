@@ -13,13 +13,14 @@ rather than writing local receipt files.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from _bot_configs import write_manifest, write_split_bot
-from _deployment_fixtures import project, verification_run, wheel
+from _deployment_fixtures import project, reused_capsule, verification_run, wheel
 from test_deployment_contract import attestation_fixture
 
 from ohlryn.application.live.deploy import DeployManifest, load_deploy_manifest
@@ -70,34 +71,37 @@ def _candidate_into(store: Path, build_root: Path, *, stake_amount: float) -> di
     """A capsule+candidate built with a distinctly different strategy document,
     published into ``store`` alongside whatever else already lives there."""
 
-    engine = EngineWheel.from_path(wheel(build_root / "engine"), git_ref="a" * 40)
-    strategy = wheel(build_root / "strategy", "external", name="sample_strategy", version="1.0.0")
-    source = project(build_root / "project", engine.path)
-    runtime = {
-        "directory": str(_runtime_directory(build_root)),
-        "tick_interval_seconds": 1,
-        "orders": "disabled",
-    }
-    write_split_bot(source, name="strategy-run.jsonc", live_name="live-a.jsonc", runtime=runtime)
-    # Give each build a distinct strategy_params so the two capsules -- and so
-    # their candidates -- are never byte-identical.
-    import json as _json
+    def build(root: Path) -> Path:
+        engine = EngineWheel.from_path(wheel(root / "engine"), git_ref="a" * 40)
+        strategy = wheel(root / "strategy", "external", name="sample_strategy", version="1.0.0")
+        source = project(root / "project", engine.path)
+        runtime = {
+            "directory": str(_runtime_directory(root)),
+            "tick_interval_seconds": 1,
+            "orders": "disabled",
+        }
+        write_split_bot(
+            source, name="strategy-run.jsonc", live_name="live-a.jsonc", runtime=runtime
+        )
+        # Give each build a distinct strategy_params so the two capsules -- and
+        # so their candidates -- are never byte-identical.
+        strategy_path = source / "strategy-run.jsonc"
+        document = json.loads(strategy_path.read_text())
+        document["strategies"][0]["strategy_params"]["stake_amount"] = stake_amount
+        strategy_path.write_text(json.dumps(document))
+        build_capsule(
+            source,
+            root / "built-capsule",
+            engine=engine,
+            target=runtime_target(),
+            source_roots=[],
+            strategy_wheel=strategy,
+            documents=["strategy-run.jsonc", "live-a.jsonc"],
+        )
+        return root / "built-capsule"
 
-    strategy_path = source / "strategy-run.jsonc"
-    document = _json.loads(strategy_path.read_text())
-    document["strategies"][0]["strategy_params"]["stake_amount"] = stake_amount
-    strategy_path.write_text(_json.dumps(document))
-
-    built = build_root / "built-capsule"
-    build_capsule(
-        source,
-        built,
-        engine=engine,
-        target=runtime_target(),
-        source_roots=[],
-        strategy_wheel=strategy,
-        documents=["strategy-run.jsonc", "live-a.jsonc"],
-    )
+    build_root.mkdir(parents=True, exist_ok=True)
+    built = reused_capsule(build_root / "built-capsule", ("split-bot", stake_amount), build)
     capsule = read_artifact(built / "capsule.json")
     run, run_files = verification_run(build_root / "run")
     candidate = seal(

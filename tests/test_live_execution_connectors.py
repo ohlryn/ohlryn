@@ -6,6 +6,16 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+from _bybit_fixtures import FakeResponse as BybitResponse
+from _bybit_fixtures import FakeSession as BybitSession
+from _execution_doubles import MemoryRepository, NullEventSink
+from _live_fixtures import client_with as binance_with
+from _live_fixtures import error as binance_error
+from _live_fixtures import exchange_info as binance_exchange_info
+from _live_fixtures import order_row as binance_order
+from _live_fixtures import order_trade_update
+from _live_fixtures import user_trade as binance_trade
+from _live_fixtures import with_instruments as binance_with_instruments
 
 from ohlryn.live import (
     AsyncRateLimiter,
@@ -25,33 +35,8 @@ from ohlryn.live import (
     StreamType,
 )
 from ohlryn.models.trade import OrderType
-from tests._bybit_fixtures import FakeResponse as BybitResponse
-from tests._bybit_fixtures import FakeSession as BybitSession
-from tests._live_fixtures import client_with as binance_with
-from tests._live_fixtures import error as binance_error
-from tests._live_fixtures import exchange_info as binance_exchange_info
-from tests._live_fixtures import order_row as binance_order
-from tests._live_fixtures import order_trade_update
-from tests._live_fixtures import user_trade as binance_trade
-from tests._live_fixtures import with_instruments as binance_with_instruments
 
 _CLIENT_ORDER_ID = "oh1_" + "a" * 32
-
-
-class MemoryRepository:
-    def __init__(self) -> None:
-        self.checkpoint = None
-
-    async def load_checkpoint(self):
-        return self.checkpoint
-
-    async def save_checkpoint(self, checkpoint) -> None:
-        self.checkpoint = checkpoint
-
-
-class NullSink:
-    async def emit(self, _event) -> None:
-        return None
 
 
 class SubmissionExchange:
@@ -163,7 +148,7 @@ async def test_binance_and_bybit_observations_share_one_cumulative_lifecycle_con
         checkpoint_source = LiveExecutionCoordinator(
             exchange=SubmissionExchange(observation),  # type: ignore[arg-type]
             repository=repository,
-            event_sink=NullSink(),
+            event_sink=NullEventSink(),
         )
         intent = OrderIntent(
             client_order_id=_CLIENT_ORDER_ID,
@@ -178,7 +163,7 @@ async def test_binance_and_bybit_observations_share_one_cumulative_lifecycle_con
         coordinator = LiveExecutionCoordinator(
             exchange=SubmissionExchange(observation),  # type: ignore[arg-type]
             repository=repository,
-            event_sink=NullSink(),
+            event_sink=NullEventSink(),
         )
         await coordinator.recover([observation])
 
@@ -215,7 +200,7 @@ async def test_pre_ack_algo_checkpoint_recovers_by_the_owned_client_id_without_r
     first = LiveExecutionCoordinator(
         exchange=blocked_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=NullSink(),
+        event_sink=NullEventSink(),
     )
     submission = asyncio.create_task(
         first.submit(
@@ -238,7 +223,7 @@ async def test_pre_ack_algo_checkpoint_recovers_by_the_owned_client_id_without_r
     recovered = LiveExecutionCoordinator(
         exchange=recovery_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=NullSink(),
+        event_sink=NullEventSink(),
     )
     await recovered.recover([open_algo])
 
@@ -289,7 +274,7 @@ async def test_bybit_pre_ack_stop_recovers_from_open_order_without_resubmission(
 
     repository = MemoryRepository()
     blocked = BlockingSubmissionExchange(open_stop)
-    first = LiveExecutionCoordinator(blocked, repository, NullSink())  # type: ignore[arg-type]
+    first = LiveExecutionCoordinator(blocked, repository, NullEventSink())  # type: ignore[arg-type]
     pending = asyncio.create_task(
         first.submit(
             OrderIntent(
@@ -315,7 +300,7 @@ async def test_bybit_pre_ack_stop_recovers_from_open_order_without_resubmission(
     recovered = LiveExecutionCoordinator(
         recovered_exchange,
         repository,
-        NullSink(),  # type: ignore[arg-type]
+        NullEventSink(),  # type: ignore[arg-type]
     )
     await recovered.recover([open_stop])
     snapshot = recovered.get_order(_CLIENT_ORDER_ID)
@@ -345,7 +330,7 @@ async def test_restart_requires_a_fresh_venue_observation_before_reporting_stop_
     )
     repository = MemoryRepository()
     exchange = SubmissionExchange(observed)
-    first = LiveExecutionCoordinator(exchange, repository, NullSink())  # type: ignore[arg-type]
+    first = LiveExecutionCoordinator(exchange, repository, NullEventSink())  # type: ignore[arg-type]
     await first.submit(
         OrderIntent(
             client_order_id=_CLIENT_ORDER_ID,
@@ -363,7 +348,7 @@ async def test_restart_requires_a_fresh_venue_observation_before_reporting_stop_
     await first.on_exchange_update(observed)
     assert first.get_order(_CLIENT_ORDER_ID).last_venue_observed_at is not None
 
-    restarted = LiveExecutionCoordinator(exchange, repository, NullSink())  # type: ignore[arg-type]
+    restarted = LiveExecutionCoordinator(exchange, repository, NullEventSink())  # type: ignore[arg-type]
     await restarted.recover([])
     pending = restarted.get_order(_CLIENT_ORDER_ID)
     assert pending is not None
@@ -383,7 +368,7 @@ async def test_binance_missing_trigger_rejection_is_terminal_without_a_phantom_c
     coordinator = LiveExecutionCoordinator(
         exchange=client,
         repository=MemoryRepository(),
-        event_sink=NullSink(),
+        event_sink=NullEventSink(),
     )
 
     with pytest.raises(DefinitiveOrderRejection):
@@ -451,7 +436,7 @@ async def test_pre_ack_algo_stream_update_correlates_by_client_algo_id_without_r
     first = LiveExecutionCoordinator(
         exchange=blocked_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=NullSink(),
+        event_sink=NullEventSink(),
     )
     submission = asyncio.create_task(
         first.submit(
@@ -474,7 +459,7 @@ async def test_pre_ack_algo_stream_update_correlates_by_client_algo_id_without_r
     recovered = LiveExecutionCoordinator(
         exchange=recovery_exchange,  # type: ignore[arg-type]
         repository=repository,
-        event_sink=NullSink(),
+        event_sink=NullEventSink(),
     )
     await recovered.recover([])
 
@@ -513,7 +498,7 @@ async def test_finished_algo_partial_child_becomes_terminal_on_the_next_poll() -
     coordinator = LiveExecutionCoordinator(
         exchange=exchange,  # type: ignore[arg-type]
         repository=MemoryRepository(),
-        event_sink=NullSink(),
+        event_sink=NullEventSink(),
     )
     await coordinator.submit(
         OrderIntent(
@@ -611,7 +596,7 @@ async def test_binance_and_bybit_stream_duplicates_and_reordering_cannot_reapply
         coordinator = LiveExecutionCoordinator(
             exchange=SubmissionExchange(updates[0]),  # type: ignore[arg-type]
             repository=repository,
-            event_sink=NullSink(),
+            event_sink=NullEventSink(),
         )
         await coordinator.submit(
             OrderIntent(

@@ -45,7 +45,7 @@ BOT: dict[str, Any] = {
     "data": {"exchange": "demo"},
     "runtime": {
         "directory": "runtime",
-        "tick_interval_seconds": 1,
+        "tick_interval_seconds": 0.001,
         "orders": "disabled",
     },
     "strategies": [

@@ -13,6 +13,13 @@ from datetime import UTC, datetime, timedelta
 import httpx
 import pandas as pd
 import pytest
+from _venue_fixtures import (
+    captured,
+    captured_bytes,
+    recording,
+    replaying,
+    windowed,
+)
 
 from ohlryn.acquisition import AcquisitionError, TransferPolicy
 from ohlryn.acquisition.binance._rest import _rows_to_frame as _binance_rows_to_frame
@@ -29,13 +36,6 @@ from ohlryn.acquisition.hyperliquid import (
 )
 from ohlryn.acquisition.okx import base_volume_column, inst_id_for_pair, okx_bar, read_candles
 from ohlryn.acquisition.pipeline import request_windows
-from tests._venue_fixtures import (
-    captured,
-    captured_bytes,
-    recording,
-    replaying,
-    windowed,
-)
 
 _DAY = timedelta(days=1)
 _HOUR = timedelta(hours=1)

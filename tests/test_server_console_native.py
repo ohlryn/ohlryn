@@ -3,21 +3,21 @@
 from datetime import timedelta
 
 import pytest
-
-from tests.test_server_console import (
+from test_server_console import (
     client_for,
     publish_market,
 )
-from tests.test_server_console import (
+from test_server_console import (
     runtime as runtime,
 )
 
 
 @pytest.mark.asyncio
 async def test_native_publication_reaches_http_without_mutating_runtime(runtime):  # noqa: F811 - shared pytest fixture
+    from test_server_console import _CURRENT, _SOURCES, rows_accessor
+
     from ohlryn.application.live.operator_observation import json_value
     from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
-    from tests.test_server_console import _CURRENT, _SOURCES, rows_accessor
 
     path, root, now = runtime
     await publish_market(root, now)
@@ -102,8 +102,9 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
 
 @pytest.mark.asyncio
 async def test_native_capital_window_reaches_performance_with_no_lifetime_denominator(runtime):  # noqa: F811
+    from test_server_console import fill_trade
+
     from ohlryn.application.live.trade_store import SqliteTradeStore
-    from tests.test_server_console import fill_trade
 
     path, root, now = runtime
     await fill_trade(root, now, close=True)
@@ -149,9 +150,10 @@ async def test_native_capital_window_reaches_performance_with_no_lifetime_denomi
 
 @pytest.mark.asyncio
 async def test_native_import_restores_only_the_certified_capital_scope(runtime):  # noqa: F811
+    from test_server_console import fill_trade
+
     from ohlryn.application.live.capital import capital_evidence_digest
     from ohlryn.application.live.trade_store import SqliteTradeStore
-    from tests.test_server_console import fill_trade
 
     path, root, now = runtime
     await publish_market(root, now)

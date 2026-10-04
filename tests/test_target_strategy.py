@@ -3,6 +3,8 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from _live_driver_fixtures import MemoryTradeStore
+from test_candle_portfolio_request import frames
 
 from ohlryn.models.trade import PositionSide
 from ohlryn.strategy import (
@@ -13,8 +15,6 @@ from ohlryn.strategy import (
     TargetDecision,
 )
 from ohlryn.strategy.portfolio import prepare_portfolio_target
-from tests._live_driver_fixtures import MemoryTradeStore
-from tests.test_candle_portfolio_request import frames
 
 NOW = datetime(2026, 9, 22, tzinfo=UTC)
 
@@ -291,7 +291,7 @@ async def test_local_calendar_boundary_reads_latest_closed_utc_candle():
 
 
 async def test_pure_target_strategy_runs_through_live_driver_and_restart(monkeypatch):
-    import tests.test_live_portfolio as live
+    import test_live_portfolio as live
 
     class Pure(PortfolioStrategy):
         data = PortfolioData(history_bars=3)

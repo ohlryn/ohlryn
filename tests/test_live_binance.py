@@ -19,6 +19,19 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
+from _live_fixtures import (
+    FakeResponse,
+    FakeSyncResponse,
+    FakeSyncSession,
+    client_with,
+    error,
+    exchange_info,
+    funding_income,
+    order_row,
+    position_row,
+    user_trade,
+    with_instruments,
+)
 from aiohttp import ClientConnectionError, web
 
 from ohlryn.live import (
@@ -40,19 +53,6 @@ from ohlryn.live import (
     UnsupportedOperation,
 )
 from ohlryn.models.trade import OrderType
-from tests._live_fixtures import (
-    FakeResponse,
-    FakeSyncResponse,
-    FakeSyncSession,
-    client_with,
-    error,
-    exchange_info,
-    funding_income,
-    order_row,
-    position_row,
-    user_trade,
-    with_instruments,
-)
 
 _A_DAY = (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC))
 
@@ -1113,7 +1113,7 @@ async def test_timestamp_recovery_uses_the_generation_of_the_rejected_attempt(
 async def test_the_venues_own_usage_counters_are_kept() -> None:
     """Weight headers are how an operator sees a ban coming."""
 
-    from tests._live_fixtures import FakeResponse
+    from _live_fixtures import FakeResponse
 
     client, _ = client_with(FakeResponse([position_row()], headers={"X-MBX-USED-WEIGHT-1M": "42"}))
 

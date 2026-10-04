@@ -1,27 +1,38 @@
 import json
 import subprocess
+from functools import partial
 
-from _deployment_fixtures import project, wheel
+import pytest
+from _deployment_fixtures import INDEX_DEPENDENCY, project, reused_capsule
+from _deployment_fixtures import wheel as _wheel
+
+# A materialized environment is checked from inside itself with `packaging`, as
+# every real engine depends on it. Installing that dependency is what these
+# tests are about, and it comes from the public index.
+pytestmark = pytest.mark.network
+wheel = partial(_wheel, dependencies=(INDEX_DEPENDENCY,))
 
 
 def capsule(tmp_path, label="first"):
-    from ohlryn.deployment import EngineWheel, build_capsule, runtime_target
+    from ohlryn.deployment import EngineWheel, build_capsule, read_artifact, runtime_target
 
-    engine = EngineWheel.from_path(
-        wheel(tmp_path / ("engine-" + label), label),
-        git_ref=("a" if label == "first" else "b") * 40,
-    )
-    source = project(tmp_path / ("project-" + label), engine.path)
-    output = tmp_path / ("capsule-" + label)
-    manifest = build_capsule(
-        source,
-        output,
-        engine=engine,
-        target=runtime_target(),
-        source_roots=["workspace"],
-        documents=["strategy.json"],
-    )
-    return output, manifest
+    def build(root):
+        engine = EngineWheel.from_path(
+            wheel(root / ("engine-" + label), label),
+            git_ref=("a" if label == "first" else "b") * 40,
+        )
+        build_capsule(
+            project(root / ("project-" + label), engine.path),
+            root / ("capsule-" + label),
+            engine=engine,
+            target=runtime_target(),
+            source_roots=["workspace"],
+            documents=["strategy.json"],
+        )
+        return root / ("capsule-" + label)
+
+    output = reused_capsule(tmp_path / ("capsule-" + label), ("host", label), build)
+    return output, read_artifact(output / "capsule.json")
 
 
 def test_cold_host_installs_and_runs_exact_wheel_without_existing_ohlryn(tmp_path):

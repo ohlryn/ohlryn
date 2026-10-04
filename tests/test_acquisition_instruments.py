@@ -21,6 +21,16 @@ from pathlib import Path
 
 import httpx
 import pytest
+from _instrument_fixtures import (
+    binance_spot_body,
+    bybit_body,
+    captured,
+    default_client,
+    entry,
+    handler_for,
+    replayed,
+    serving,
+)
 
 from ohlryn.acquisition import (
     AcquisitionDependencyError,
@@ -32,16 +42,6 @@ from ohlryn.acquisition import (
     read_stored_snapshots,
     record_snapshot,
     resolve_instrument_destination,
-)
-from tests._instrument_fixtures import (
-    binance_spot_body,
-    bybit_body,
-    captured,
-    default_client,
-    entry,
-    handler_for,
-    replayed,
-    serving,
 )
 
 _NO_WAIT = TransferPolicy(initial_backoff=0.0, max_backoff=0.0)

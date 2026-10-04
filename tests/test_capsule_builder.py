@@ -1,6 +1,7 @@
 from pathlib import Path
 
-from _deployment_fixtures import commit, project, run, wheel
+import pytest
+from _deployment_fixtures import INDEX_DEPENDENCY, commit, project, run, wheel
 
 
 def _ungoverned_project(root: Path, engine_wheel: Path) -> Path:
@@ -50,9 +51,8 @@ def test_capsule_contains_only_declared_tracked_source_and_locked_payload(tmp_pa
         (output / "payload/workspace/strategies/sample.py").read_text().startswith("import ohlryn")
     )
     assert not (output / "payload/.git").exists()
-    assert manifest["dependencies"]["packages"] == [
-        {"name": "packaging", "version": "==26.0", "source": "https://pypi.org/simple"}
-    ]
+    # The fixture engine has no dependencies; recording one is checked below.
+    assert manifest["dependencies"]["packages"] == []
     assert "bootstrap/host.pyz" in manifest["bootstrap"]
     assert "schema_version" not in manifest
     assert "schema_version" not in manifest["dependencies"]
@@ -288,3 +288,26 @@ def test_dirty_source_roots_are_still_refused_even_with_clean_documents(tmp_path
             documents=["strategy.json"],
         )
     assert not (tmp_path / "capsule").exists()
+
+
+@pytest.mark.network
+def test_capsule_records_each_index_dependency_with_its_source(tmp_path):
+    """A binary dependency is pinned by name, exact version and the index it comes from."""
+
+    from ohlryn.deployment import EngineWheel, build_capsule, runtime_target
+
+    engine = EngineWheel.from_path(
+        wheel(tmp_path / "engine", dependencies=(INDEX_DEPENDENCY,)), git_ref="a" * 40
+    )
+    manifest = build_capsule(
+        project(tmp_path / "project", engine.path),
+        tmp_path / "capsule",
+        engine=engine,
+        target=runtime_target(),
+        source_roots=["workspace"],
+        documents=["strategy.json"],
+    )
+
+    assert manifest["dependencies"]["packages"] == [
+        {"name": "packaging", "version": "==26.0", "source": "https://pypi.org/simple"}
+    ]

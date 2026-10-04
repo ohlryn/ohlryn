@@ -16,6 +16,13 @@ from pathlib import Path
 
 import pandas as pd
 import pytest
+from _binance_fixtures import (
+    CAPTURED_ARCHIVES,
+    FakeBinance,
+    archive_payload,
+    archive_payload_from_open_times,
+    checksum_body,
+)
 
 from ohlryn.acquisition import (
     AcquisitionDependencyError,
@@ -33,13 +40,6 @@ from ohlryn.acquisition import (
 from ohlryn.acquisition.transfer import require_httpx
 from ohlryn.backtest.engine.assembly import build_engine
 from ohlryn.config import load_backtest_spec
-from tests._binance_fixtures import (
-    CAPTURED_ARCHIVES,
-    FakeBinance,
-    archive_payload,
-    archive_payload_from_open_times,
-    checksum_body,
-)
 
 _SPOT_2025 = next(
     a for a in CAPTURED_ARCHIVES if a.market_segment == "spot" and a.epoch_unit == "us"

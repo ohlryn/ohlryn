@@ -303,7 +303,7 @@ async def test_an_unprojected_fill_never_refuses_an_entry_that_changes_no_levera
     가드는 flat 판정을 읽는 변경 경로의 것이다. 그 경로를 타지 않는 진입까지
     막으면 주문이 `refused`로 집계되고, 연속 거부는 safety를 트립시킨다.
     """
-    from test_live_operator_control import setup_control
+    from _control_fixtures import setup_control
 
     from ohlryn.application.live.leverage import LeverageAdmission
     from ohlryn.application.live.runner import LiveApplication

@@ -1,11 +1,15 @@
 """Small real wheels and Git projects; no trading account or remote host."""
 
+import atexit
 import base64
 import csv
 import hashlib
 import io
+import shutil
 import subprocess
+import tempfile
 import zipfile
+from collections.abc import Callable, Hashable
 from pathlib import Path
 
 
@@ -42,9 +46,27 @@ def verification_run(directory):
     return directory, {"manifest.json": digest}
 
 
+#: A real third-party dependency, for the tests that are about installing one.
+#: Locking it needs the public index, so a test that passes it is `network`.
+INDEX_DEPENDENCY = "packaging==26.0"
+
+
 def wheel(
-    root: Path, label="first", *, name="ohlryn", version="0.0.1a0", requires_python=">=3.12"
+    root: Path,
+    label="first",
+    *,
+    name="ohlryn",
+    version="0.0.1a0",
+    requires_python=">=3.12",
+    dependencies: tuple[str, ...] = (),
 ) -> Path:
+    """A minimal wheel built in-process.
+
+    No dependencies unless asked for: the deployment contract takes binary
+    dependencies only from the public index, so one dependency makes every
+    capsule built from this wheel need the network to lock.
+    """
+
     root.mkdir(parents=True, exist_ok=True)
     info = f"{name}-{version}.dist-info"
     contents = {
@@ -52,7 +74,8 @@ def wheel(
         f"{name}/cli.py": f"def main():\n    print({label!r})\n".encode(),
         f"{info}/METADATA": (
             f"Metadata-Version: 2.3\nName: {name}\nVersion: {version}\n"
-            f"Requires-Python: {requires_python}\nRequires-Dist: packaging==26.0\n"
+            f"Requires-Python: {requires_python}\n"
+            + "".join(f"Requires-Dist: {dependency}\n" for dependency in dependencies)
         ).encode(),
         f"{info}/WHEEL": b"Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
     }
@@ -84,3 +107,30 @@ def project(root, engine_wheel):
     run("uv", "lock", "--directory", root)
     commit(root)
     return root
+
+
+_BUILT_CAPSULES: dict[Hashable, Path] = {}
+
+
+def reused_capsule(output: Path, key: Hashable, build: Callable[[Path], Path]) -> Path:
+    """Copy to ``output`` the capsule ``build`` makes for ``key``, building it once.
+
+    A capsule is a pure function of its inputs, and building one -- a Git
+    project, a `uv lock`, two `uv export` runs -- is most of what a deployment
+    test used to spend. Tests that only need *a* capsule to plan, register or
+    roll back share one build per distinct input set; each still gets its own
+    copy to read or tamper with. ``build(root)`` builds under the empty
+    directory ``root`` and returns the capsule directory it made.
+
+    Two calls with one key get byte-identical capsules. A test that needs two
+    different capsules has to say how they differ, in the key and in what
+    ``build`` writes -- not rely on the build directory leaking into the lock.
+    """
+
+    built = _BUILT_CAPSULES.get(key)
+    if built is None:
+        root = Path(tempfile.mkdtemp(prefix="ohlryn-test-capsule-"))
+        atexit.register(shutil.rmtree, root, True)
+        built = _BUILT_CAPSULES[key] = build(root)
+    shutil.copytree(built, output)
+    return output

@@ -221,6 +221,9 @@ async def test_a_resting_order_blocks_the_plan_rather_than_being_ignored() -> No
 # ---- 프로세스 락 ---------------------------------------------------------
 
 
+# 잠금 자체(계좌별 분리, 해제, 이름 검증)는 test_account_lock이 AccountLock에 대해
+# 확인한다. AllocationAccountLock은 그 얇은 이름 층이라 여기서는 거절이 allocation의
+# 이름으로 번역되는지만 본다.
 def test_one_account_cannot_be_planned_twice_at_once(tmp_path: Path) -> None:
     with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
         # 둘을 동시에 돌리면 운영자가 두 계획 중 어느 것이 계좌의 상태인지
@@ -228,27 +231,6 @@ def test_one_account_cannot_be_planned_twice_at_once(tmp_path: Path) -> None:
         with pytest.raises(AllocationRunInProgress):
             with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
                 pass
-
-
-def test_two_accounts_do_not_wait_for_each_other(tmp_path: Path) -> None:
-    with (
-        AllocationAccountLock("a" * 64, root=tmp_path),
-        AllocationAccountLock("b" * 64, root=tmp_path),
-    ):
-        pass
-
-
-def test_the_lock_is_released_for_the_next_run(tmp_path: Path) -> None:
-    with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
-        pass
-    with AllocationAccountLock(_FINGERPRINT, root=tmp_path):
-        pass
-
-
-def test_a_fingerprint_that_is_not_a_directory_name_is_refused(tmp_path: Path) -> None:
-    # 상태 루트 밖으로 걸어 나가는 값을 디렉터리 이름으로 쓰지 않는다.
-    with pytest.raises(ValueError, match="directory name"):
-        AllocationAccountLock("../escape", root=tmp_path)
 
 
 # ---- 문서와 CLI ---------------------------------------------------------

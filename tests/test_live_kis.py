@@ -13,6 +13,17 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _execution_doubles import MemoryRepository, NullEventSink
+from _kis_fixtures import (
+    WRITE_PATHS,
+    FakeKisSession,
+    FakeResponse,
+    VenueWriteAttempted,
+    client,
+    initialized_client,
+    load,
+    refusal,
+)
 
 from ohlryn.live import (
     AmbiguousOrderSubmission,
@@ -42,16 +53,6 @@ from ohlryn.live.exchange.kis._auth import KisAuth, KisAuthError
 from ohlryn.live.exchange.kis._master import EXCHANGE_LONG_CODES
 from ohlryn.live.exchange.kis._stream import KisStreamManager, KisSubscriptionLimitReached
 from ohlryn.live.models import OrderType as VenueOrderType
-from tests._kis_fixtures import (
-    WRITE_PATHS,
-    FakeKisSession,
-    FakeResponse,
-    VenueWriteAttempted,
-    client,
-    initialized_client,
-    load,
-    refusal,
-)
 
 BALANCE = "/uapi/overseas-stock/v1/trading/inquire-balance"
 PSAMOUNT = "/uapi/overseas-stock/v1/trading/inquire-psamount"
@@ -699,17 +700,6 @@ def sent_ids(coordinator) -> list[object]:
     return [value for value in coordinator._exchange.received if value is not None]
 
 
-class _Repo:
-    def __init__(self, checkpoint=None) -> None:
-        self.checkpoint = checkpoint
-
-    async def load_checkpoint(self):
-        return self.checkpoint
-
-    async def save_checkpoint(self, checkpoint):
-        self.checkpoint = checkpoint
-
-
 class _Sink:
     def __init__(self) -> None:
         self.events: list[object] = []
@@ -723,7 +713,7 @@ def _coordinator(venue, repository=None, sink=None):
 
     return LiveExecutionCoordinator(
         venue,  # type: ignore[arg-type]
-        repository or _Repo(),  # type: ignore[arg-type]
+        repository or MemoryRepository(),  # type: ignore[arg-type]
         sink or _Sink(),  # type: ignore[arg-type]
         policy=ExecutionPolicy(),
     )
@@ -818,7 +808,7 @@ async def test_a_submission_interrupted_before_the_venue_answered_is_loud() -> N
     from ohlryn.live.execution import ExecutionEventKind, ExecutionStatus
 
     venue = _NoLabelVenue()
-    repo = _Repo()
+    repo = MemoryRepository()
     sink = _Sink()
     first = _coordinator(venue, repo, sink)
 
@@ -830,7 +820,7 @@ async def test_a_submission_interrupted_before_the_venue_answered_is_loud() -> N
     stored = repo.checkpoint.orders[0]
     assert stored.order_id is None and stored.status is ExecutionStatus.SUBMITTING
 
-    revived = _coordinator(_NoLabelVenue(), _Repo(repo.checkpoint), sink := _Sink())
+    revived = _coordinator(_NoLabelVenue(), MemoryRepository(repo.checkpoint), sink := _Sink())
     await revived.recover([])
 
     kinds = [getattr(event, "kind", None) for event in sink.events]
@@ -859,7 +849,7 @@ async def test_a_labelled_venue_does_not_buffer_other_peoples_orders() -> None:
     class Carries(_NoLabelVenue):
         CLIENT_ORDER_ID_SUPPORTED = True
 
-    coordinator = _coordinator(Carries(), repo := _Repo())
+    coordinator = _coordinator(Carries(), repo := MemoryRepository())
     await coordinator.submit(_intent())
 
     foreign = _venue_order("AAPL", 1.0, 100.0, OrderStatus.PENDING)
@@ -921,21 +911,10 @@ async def test_the_coordinator_submits_through_kis_end_to_end() -> None:
     connector, fake = await _order_client()
     fake.queue(ORDER, _accepted())
 
-    class _Repo:
-        async def load_checkpoint(self):
-            return None
-
-        async def save_checkpoint(self, checkpoint):
-            return None
-
-    class _Sink:
-        async def emit(self, *a, **k):
-            return None
-
     coordinator = LiveExecutionCoordinator(
         connector,
-        _Repo(),
-        _Sink(),
+        MemoryRepository(),
+        NullEventSink(),
         policy=ExecutionPolicy(),  # type: ignore[arg-type]
     )
     intent = OrderIntent(

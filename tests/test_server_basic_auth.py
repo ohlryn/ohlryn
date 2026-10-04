@@ -3,14 +3,9 @@
 import base64
 
 import pytest
-from _hosted_observation import hosted_app
+from _hosted_observation import basic, hosted_app
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
-
-
-def basic(username="operator", password="fixture:password"):
-    encoded = base64.b64encode(f"{username}:{password}".encode()).decode()
-    return {"Authorization": f"Basic {encoded}"}
 
 
 def test_basic_credentials_authorize_read_only_api_alongside_bearer(tmp_path):

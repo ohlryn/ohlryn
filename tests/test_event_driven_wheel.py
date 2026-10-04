@@ -15,15 +15,18 @@ import zipfile
 from pathlib import Path
 
 import pandas as pd
+import pytest
 
 
+# Building the wheel fetches the build backend from the public index.
+@pytest.mark.network
 def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity(
     tmp_path: Path,
 ) -> None:
     repository = Path(__file__).parents[1]
     wheel_dir = tmp_path / "wheel"
     subprocess.run(
-        ["uv", "build", "--offline", "--wheel", "--out-dir", str(wheel_dir), str(repository)],
+        ["uv", "build", "--wheel", "--out-dir", str(wheel_dir), str(repository)],
         check=True,
         capture_output=True,
         text=True,

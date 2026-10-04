@@ -59,3 +59,12 @@ def hosted_app(
 
 
 __all__ = ["HeldMarket", "hosted_app"]
+
+
+def basic(username="operator", password="fixture:password"):
+    """An HTTP Basic ``Authorization`` header."""
+
+    import base64
+
+    encoded = base64.b64encode(f"{username}:{password}".encode()).decode()
+    return {"Authorization": f"Basic {encoded}"}

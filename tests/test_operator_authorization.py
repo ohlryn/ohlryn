@@ -1,8 +1,7 @@
 import pytest
-from _hosted_observation import hosted_app
+from _hosted_observation import basic, hosted_app
 from fastapi import Depends
 from fastapi.testclient import TestClient
-from test_server_basic_auth import basic
 
 from ohlryn.server import require_operator
 

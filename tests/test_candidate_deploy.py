@@ -12,7 +12,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from _bot_configs import BOT, write_bot
-from _deployment_fixtures import project, verification_run, wheel
+from _deployment_fixtures import project, reused_capsule, verification_run, wheel
 from test_deployment_contract import attestation_fixture
 
 from ohlryn.application.live.deploy import (
@@ -42,19 +42,26 @@ def _remove_cli_logging_handler_after_test():
 
 
 def _candidate(tmp_path: Path, document: dict | None = None) -> tuple[Path, dict]:
-    engine = EngineWheel.from_path(wheel(tmp_path / "engine"), git_ref="a" * 40)
-    strategy = wheel(tmp_path / "strategy", "external", name="sample_strategy", version="1")
-    source = project(tmp_path / "project", engine.path)
-    write_bot(source, BOT if document is None else document, name="bot.json")
-    built = tmp_path / "capsule"
-    build_capsule(
-        source,
-        built,
-        engine=engine,
-        target=runtime_target(),
-        source_roots=[],
-        strategy_wheel=strategy,
-        documents=["bot.json"],
+    document = BOT if document is None else document
+
+    def build(root: Path) -> Path:
+        engine = EngineWheel.from_path(wheel(root / "engine"), git_ref="a" * 40)
+        strategy = wheel(root / "strategy", "external", name="sample_strategy", version="1")
+        source = project(root / "project", engine.path)
+        write_bot(source, document, name="bot.json")
+        build_capsule(
+            source,
+            root / "capsule",
+            engine=engine,
+            target=runtime_target(),
+            source_roots=[],
+            strategy_wheel=strategy,
+            documents=["bot.json"],
+        )
+        return root / "capsule"
+
+    built = reused_capsule(
+        tmp_path / "capsule", ("deploy-bot", json.dumps(document, sort_keys=True)), build
     )
     capsule = read_artifact(built / "capsule.json")
     run, run_files = verification_run(tmp_path / "run")
