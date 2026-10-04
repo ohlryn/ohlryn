@@ -10,6 +10,7 @@ import asyncio
 import json
 import math
 import sqlite3
+import threading
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -137,12 +138,17 @@ def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | N
 class NotificationJournal:
     def __init__(self, path: Path):
         self.path = path
+        # Opened once and schema-checked once: the worker reads it every half
+        # second. Calls run on worker threads, one at a time behind this lock.
+        self._db: sqlite3.Connection | None = None
+        self._lock = threading.Lock()
 
-    async def run(self, action: Callable):
-        def execute():
+    def _connection(self) -> sqlite3.Connection:
+        if self._db is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            with sqlite3.connect(self.path) as db:
-                db.row_factory = sqlite3.Row
+            db = sqlite3.connect(self.path, check_same_thread=False)
+            db.row_factory = sqlite3.Row
+            try:
                 db.executescript("""
                     CREATE TABLE IF NOT EXISTS notification_events(event_id TEXT PRIMARY KEY);
                     CREATE TABLE IF NOT EXISTS notification_cumulative(
@@ -152,9 +158,26 @@ class NotificationJournal:
                     CREATE TABLE IF NOT EXISTS notification_protection(
                         trade_key TEXT PRIMARY KEY, payload TEXT);
                 """)
-                return action(db)
+            except BaseException:
+                db.close()
+                raise
+            self._db = db
+        return self._db
+
+    async def run(self, action: Callable):
+        def execute():
+            with self._lock:
+                db = self._connection()
+                with db:
+                    return action(db)
 
         return await asyncio.to_thread(execute)
+
+    def close(self) -> None:
+        with self._lock:
+            if self._db is not None:
+                self._db.close()
+                self._db = None
 
     async def enqueue(
         self, event: ExecutionEvent, trade: Trade, order, *, reference: float | None = None

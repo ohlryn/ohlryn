@@ -797,6 +797,12 @@ class LiveApplication:
             # pushed while the strict open-book read is in flight has nothing
             # to match and can be lost before per-order recovery begins.
             await coordinator.recover([])
+            # Only now does the book hold what the last run left, so a notifier
+            # that reads order facts gets it here rather than re-reading the
+            # checkpoint file on its own schedule.
+            observe_orders = getattr(notifier, "observe_orders", None)
+            if callable(observe_orders):
+                observe_orders(coordinator.orders)
             # Opened before recovery reads the venue, so an order that fills
             # while the run is still starting is heard rather than waited for.
             # The teardown is promised before the socket exists, for the reason

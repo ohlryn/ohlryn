@@ -65,7 +65,32 @@ class TelegramNotifier:
         self._journal = NotificationJournal(runtime_directory / "telegram-receipts.sqlite3")
         self._worker: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
-        self._orders: tuple[ExecutionOrderSnapshot, ...] | None = None
+        self._order_source: Callable[[], tuple[ExecutionOrderSnapshot, ...]] | None = None
+
+    def observe_orders(self, source: Callable[[], tuple[ExecutionOrderSnapshot, ...]]) -> None:
+        """Read protection facts from the coordinator's own book.
+
+        Bound by the run once the coordinator has recovered. Until then every
+        order fact is unknown rather than empty: a book not yet restored is not
+        evidence that no protective order rests.
+
+        A caller that uses this notifier outside the live runner binds it
+        itself, typically ``notifier.observe_orders(coordinator.orders)`` after
+        recovery. Unbound, venue protection and post-exit cleanup stay
+        "확인 중" in every message (bot-local protection does not need the
+        book), and slippage is never measured, because the order reference
+        price comes from the same book. Those batches never complete either,
+        so they stay queued and their trades are re-read on every pass.
+        """
+        self._order_source = source
+
+    def _book(self) -> tuple[ExecutionOrderSnapshot, ...] | None:
+        """The coordinator's orders now, or ``None`` before the run binds them.
+
+        Read where a decision is made: an order can change while the ledger is
+        read, and the coordinator updates its book before it emits the event.
+        """
+        return self._order_source() if self._order_source is not None else None
 
     def connect_events(self, repository: ExecutionRepository, events: EventSink) -> EventSink:
         """Preserve the configured sink and use the runner's canonical repository."""
@@ -177,7 +202,7 @@ class TelegramNotifier:
                 state.setdefault("failed", {})[label] = event.client_order_id
                 await self._journal.save_protection(str(trade.id), state)
                 title = header(trade, "🚨 보호 실패")
-                protection, _, _ = protection_state(trade, self._orders)
+                protection, _, _ = protection_state(trade, self._book())
             else:
                 title = (
                     f"🚨 보호 실패 · {escape(event.symbol)}\n"
@@ -274,164 +299,179 @@ class TelegramNotifier:
         return renderer.message
 
     async def process_pending(self) -> None:
-        """One deterministic notification pass; execution never waits for readiness."""
+        """One deterministic notification pass; execution never waits for the ledger.
+
+        `emit` enqueues fills under `_emit_lock`, and the coordinator awaits
+        `emit` while it holds its checkpoint lock. So the ledger is read with
+        that lock released, and the lock covers only the journal: reading the
+        pending batches, then deciding and recording each one. A batch is acted
+        on only if it is unchanged since the costs for it were read. A fill
+        that landed on it in between changed its payload, and those costs may
+        not cover that fill, so it waits for the next pass instead of being
+        sent and closed without it.
+        """
         if not (self.runtime_directory / "trades.db").exists():
             return
-        # A configured repository may be unavailable. Never hold execution's
-        # emit lock while waiting for protection facts, or invent success.
-        try:
-            checkpoint = await asyncio.wait_for(self._repository.load_checkpoint(), timeout=0.25)
-            orders = checkpoint.orders if checkpoint is not None else None
-        except Exception:
-            orders = None
-        self._orders = orders
         async with self._emit_lock:
-            rows = await self._journal.batches()
-            store = SqliteTradeStore(self.runtime_directory / "trades.db", read_only=True)
-            try:
-                trades = {trade.id: trade for trade in await store.get_trades()}
-                protection_confirmed: set[int] = set()
-                for row in rows:
-                    state = json.loads(row["state"])
-                    payload = json.loads(row["payload"])
-                    if payload.get("reference") is None and orders is not None:
-                        requested = next(
-                            (o for o in orders if o.client_order_id == payload["client_id"]), None
-                        )
-                        if (
-                            requested is not None
-                            and requested.price is not None
-                            and requested.price > 0
-                        ):
-                            payload["reference"] = requested.price
-                            await self._journal.payload(row["id"], payload)
-                    trade = trades.get(payload["trade_id"])
-                    if trade is None or trade.id is None:
+            read = await self._journal.batches()
+        store = SqliteTradeStore(self.runtime_directory / "trades.db", read_only=True)
+        try:
+            # Open trades are watched for protection changes; a closed one only
+            # while a batch for it still waits. The rest of the ledger is history.
+            trades = {trade.id: trade for trade in await store.get_trades(is_open=True)}
+            waiting = {json.loads(row["payload"])["trade_id"] for row in read}
+            trades.update(
+                (trade.id, trade) for trade in await store.get_trades_by_id(waiting - trades.keys())
+            )
+            costs: dict[int, tuple[float | None, float | None, float | None]] = {}
+            for row in read:
+                payload = json.loads(row["payload"])
+                trade = trades.get(payload["trade_id"])
+                if trade is None or trade.id is None:
+                    continue
+                fee = await store.notification_order_fee(
+                    trade.id, trade.pair, payload["order_id"] or ""
+                )
+                closing = payload["effect"] == "close"
+                costs[row["id"]] = (
+                    fee,
+                    await store.notification_total_fee(trade.id) if closing else fee,
+                    await store.notification_funding(trade.id) if closing else None,
+                )
+        finally:
+            store.close()
+        async with self._emit_lock:
+            # The coordinator's memory, not checkpoint.json, and read now rather
+            # than before the ledger: a protective order canceled meanwhile has
+            # already reached this book and, through `emit`, the failure record.
+            orders = self._book()
+            pending = await self._journal.batches()
+            unchanged = {row["id"]: row for row in read}
+            rows = [row for row in pending if unchanged.get(row["id"]) == row]
+            protection_confirmed: set[int] = set()
+            for row in rows:
+                state = json.loads(row["state"])
+                payload = json.loads(row["payload"])
+                if payload.get("reference") is None and orders is not None:
+                    requested = next(
+                        (o for o in orders if o.client_order_id == payload["client_id"]), None
+                    )
+                    if (
+                        requested is not None
+                        and requested.price is not None
+                        and requested.price > 0
+                    ):
+                        payload["reference"] = requested.price
+                        await self._journal.payload(row["id"], payload)
+                trade = trades.get(payload["trade_id"])
+                if trade is None or trade.id is None:
+                    continue
+                view = Trade.from_dict(payload["trade"])
+                view.id = payload["trade_id"]
+                # Keep the fill-time position/PnL while enriching protection.
+                view.stop_loss = trade.stop_loss
+                view.take_profit_request = trade.take_profit_request
+                view.custom_data = {**view.custom_data, **trade.custom_data}
+                name = self._strategy_names.get(trade.strategy_id or "")
+                if name is not None:
+                    view.set_custom_data("live_notification_name", name)
+                protection, ready, facts = protection_state(
+                    trade if trade.is_open else view, orders
+                )
+                fee, total_fee, payload["funding"] = costs[row["id"]]
+                payload["total_fee"] = total_fee
+                payload["protection_ready"] = ready
+                if not state:
+                    if not (
+                        ready and total_fee is not None
+                    ) and self._clock() < datetime.fromisoformat(payload["deadline"]):
                         continue
-                    view = Trade.from_dict(payload["trade"])
-                    view.id = payload["trade_id"]
-                    # Keep the fill-time position/PnL while enriching protection.
-                    view.stop_loss = trade.stop_loss
-                    view.take_profit_request = trade.take_profit_request
-                    view.custom_data = {**view.custom_data, **trade.custom_data}
-                    name = self._strategy_names.get(trade.strategy_id or "")
-                    if name is not None:
-                        view.set_custom_data("live_notification_name", name)
-                    protection, ready, facts = protection_state(
-                        trade if trade.is_open else view, orders
+                    payload["trade"] = view.to_dict()
+                    await self._journal.state(
+                        row["id"],
+                        {
+                            "sent": True,
+                            "protection": facts,
+                            "fee": fee,
+                            "done": ready and total_fee is not None,
+                            "total_fee": total_fee,
+                        },
                     )
-                    fee = await store.notification_order_fee(
-                        trade.id, trade.pair, payload["order_id"] or ""
-                    )
-                    total_fee = (
-                        await store.notification_total_fee(trade.id)
-                        if payload["effect"] == "close"
-                        else fee
-                    )
-                    payload["total_fee"] = total_fee
-                    payload["funding"] = (
-                        await store.notification_funding(trade.id)
-                        if payload["effect"] == "close"
-                        else None
-                    )
-                    payload["protection_ready"] = ready
-                    if not state:
-                        if not (
-                            ready and total_fee is not None
-                        ) and self._clock() < datetime.fromisoformat(payload["deadline"]):
-                            continue
-                        payload["trade"] = view.to_dict()
-                        await self._journal.state(
-                            row["id"],
-                            {
-                                "sent": True,
-                                "protection": facts,
-                                "fee": fee,
-                                "done": ready and total_fee is not None,
-                                "total_fee": total_fee,
-                            },
-                        )
-                        self.transport._log_and_notify(render_fill(payload, protection, fee))
-                    else:
-                        sections = []
-                        prior = state.get("protection", {})
-                        resolved = [
-                            key
-                            for key, fact in facts.items()
-                            if fact["ready"] and not prior.get(key, {}).get("ready")
-                        ]
-                        followup_title = "✅ 지연 항목 확인"
-                        if resolved:
-                            protection_row = await self._journal.protection(str(trade.id))
-                            failed = protection_row.get("failed", {})
-                            recovered = [
-                                label for label in failed if facts.get(label, {}).get("ready")
-                            ]
-                            if recovered:
-                                for label in recovered:
-                                    failed.pop(label)
-                                protection_row["failed"] = failed
-                                await self._journal.save_protection(str(trade.id), protection_row)
-                                followup_title = "✅ 보호 복구"
-                            if trade.id not in protection_confirmed:
-                                sections.append("[보호]\n" + protection)
-                                protection_confirmed.add(trade.id)
-                            state["protection"] = facts
-                        confirmed = total_fee if payload["effect"] == "close" else fee
-                        previous_fee = (
-                            state.get("total_fee")
-                            if payload["effect"] == "close"
-                            else state.get("fee")
-                        )
-                        if previous_fee is None and confirmed is not None:
-                            asset = (
-                                trade.pair.split(":")[-1]
-                                if ":" in trade.pair
-                                else trade.pair.split("/")[-1]
-                            )
-                            fee_label = (
-                                "총 수수료"
-                                if payload["effect"] == "close"
-                                else "주문 누적 수수료"
-                                if payload.get("previous_batch")
-                                else "수수료"
-                            )
-                            sections.append(
-                                f"[비용]\n{fee_label} {number(confirmed)} {escape(asset)}"
-                            )
-                            state["fee"] = fee
-                            state["total_fee"] = total_fee
-                        state["done"] = ready and total_fee is not None
-                        await self._journal.state(row["id"], state)
-                        if sections:
-                            sections.insert(0, header(view, followup_title))
-                            sections.append("확인 " + instant(self._clock().isoformat()))
-                            self.transport._log_and_notify("\n\n".join(sections))
-                pending_ids = {json.loads(row["payload"])["trade_id"] for row in rows}
-                for trade in trades.values():
-                    if not trade.is_open and trade.id not in pending_ids:
-                        continue
-                    related = [
-                        row for row in rows if json.loads(row["payload"])["trade_id"] == trade.id
+                    self.transport._log_and_notify(render_fill(payload, protection, fee))
+                else:
+                    sections = []
+                    prior = state.get("protection", {})
+                    resolved = [
+                        key
+                        for key, fact in facts.items()
+                        if fact["ready"] and not prior.get(key, {}).get("ready")
                     ]
-                    suppress = trade.id in protection_confirmed or any(
-                        not json.loads(row["state"])
-                        or any(
-                            not fact.get("ready")
-                            for fact in json.loads(row["state"]).get("protection", {}).values()
+                    followup_title = "✅ 지연 항목 확인"
+                    if resolved:
+                        protection_row = await self._journal.protection(str(trade.id))
+                        failed = protection_row.get("failed", {})
+                        recovered = [label for label in failed if facts.get(label, {}).get("ready")]
+                        if recovered:
+                            for label in recovered:
+                                failed.pop(label)
+                            protection_row["failed"] = failed
+                            await self._journal.save_protection(str(trade.id), protection_row)
+                            followup_title = "✅ 보호 복구"
+                        if trade.id not in protection_confirmed:
+                            sections.append("[보호]\n" + protection)
+                            protection_confirmed.add(trade.id)
+                        state["protection"] = facts
+                    confirmed = total_fee if payload["effect"] == "close" else fee
+                    previous_fee = (
+                        state.get("total_fee") if payload["effect"] == "close" else state.get("fee")
+                    )
+                    if previous_fee is None and confirmed is not None:
+                        asset = (
+                            trade.pair.split(":")[-1]
+                            if ":" in trade.pair
+                            else trade.pair.split("/")[-1]
                         )
-                        for row in related
+                        fee_label = (
+                            "총 수수료"
+                            if payload["effect"] == "close"
+                            else "주문 누적 수수료"
+                            if payload.get("previous_batch")
+                            else "수수료"
+                        )
+                        sections.append(f"[비용]\n{fee_label} {number(confirmed)} {escape(asset)}")
+                        state["fee"] = fee
+                        state["total_fee"] = total_fee
+                    state["done"] = ready and total_fee is not None
+                    await self._journal.state(row["id"], state)
+                    if sections:
+                        sections.insert(0, header(view, followup_title))
+                        sections.append("확인 " + instant(self._clock().isoformat()))
+                        self.transport._log_and_notify("\n\n".join(sections))
+            # Every waiting batch, including one held back above: a fill
+            # not yet announced still suppresses a protection change.
+            pending_ids = {json.loads(row["payload"])["trade_id"] for row in pending}
+            for trade in trades.values():
+                if not trade.is_open and trade.id not in pending_ids:
+                    continue
+                related = [
+                    row for row in pending if json.loads(row["payload"])["trade_id"] == trade.id
+                ]
+                suppress = trade.id in protection_confirmed or any(
+                    not json.loads(row["state"])
+                    or any(
+                        not fact.get("ready")
+                        for fact in json.loads(row["state"]).get("protection", {}).values()
                     )
-                    await project_protection(
-                        self._journal,
-                        trade,
-                        orders,
-                        self._clock(),
-                        self.transport._log_and_notify,
-                        suppress_change=suppress,
-                    )
-            finally:
-                store.close()
+                    for row in related
+                )
+                await project_protection(
+                    self._journal,
+                    trade,
+                    orders,
+                    self._clock(),
+                    self.transport._log_and_notify,
+                    suppress_change=suppress,
+                )
 
     async def _run_pending(self) -> None:
         while not self._stopping.is_set():
@@ -462,6 +502,7 @@ class TelegramNotifier:
         finally:
             logging.getLogger().removeHandler(self._handler)
             self._handler.close()
+            self._journal.close()
             self._started = False
 
 

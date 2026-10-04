@@ -763,6 +763,22 @@ class SqliteTradeStore:
         rows = await self._read(
             f"SELECT * FROM trades{where} ORDER BY entry_date, id", tuple(arguments)
         )
+        return await self._with_orders(rows)
+
+    async def get_trades_by_id(self, trade_ids: Iterable[int]) -> list[Trade]:
+        """These trades, open or closed, oldest entry first; an unknown id is absent."""
+
+        ids = sorted(set(trade_ids))
+        if not ids:
+            return []
+        rows = await self._read(
+            f"SELECT * FROM trades WHERE id IN ({', '.join('?' for _ in ids)}) "
+            "ORDER BY entry_date, id",
+            tuple(ids),
+        )
+        return await self._with_orders(rows)
+
+    async def _with_orders(self, rows: list[sqlite3.Row]) -> list[Trade]:
         trades = [_trade_of(row) for row in rows]
         for trade in trades:
             # Assigned rather than added: ``add_order`` would replay each fill's

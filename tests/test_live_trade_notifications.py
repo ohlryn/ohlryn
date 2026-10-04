@@ -202,8 +202,7 @@ async def test_restart_keeps_first_deadline_merges_fills_and_confirms_cost_later
 
 
 async def test_create_ack_does_not_confirm_venue_protection_but_observation_does(tmp_path):
-    from ohlryn.application.live.persistence import FileExecutionRepository
-    from ohlryn.live import ExecutionCheckpoint, ExecutionOrderRole, ExecutionOrderSnapshot
+    from ohlryn.live import ExecutionOrderRole, ExecutionOrderSnapshot
 
     clock, messages = Clock(), []
     store = SqliteTradeStore(tmp_path / "trades.db")
@@ -240,17 +239,14 @@ async def test_create_ack_does_not_confirm_venue_protection_but_observation_does
             last_fill_at=None,
             event_sequence=1,
         )
-        repository = FileExecutionRepository(tmp_path / "checkpoint.json")
-        checkpoint = ExecutionCheckpoint(1, clock.now(), (order,), (), (), 0)
-        await repository.save_checkpoint(checkpoint)
+        book = [order]
+        adapter.observe_orders(lambda: tuple(book))
         await adapter.process_pending()
         assert not messages
         clock.advance(10)
         await adapter.process_pending()
         assert "봇 ✓ / 거래소 확인 중" in messages[0]
-        await repository.save_checkpoint(
-            replace(checkpoint, orders=(replace(order, last_venue_observed_at=clock.now()),))
-        )
+        book[0] = replace(order, last_venue_observed_at=clock.now())
         await adapter.process_pending()
         assert len(messages) == 2
         assert "봇 ✓ / 거래소 ✓" in messages[1]
@@ -336,15 +332,13 @@ async def test_protection_only_changes_first_and_breakeven_immediate_trailing_fi
 
 
 async def test_reference_price_measures_slippage_and_close_keeps_pnl_icon_contract(tmp_path):
-    from ohlryn.application.live.persistence import FileExecutionRepository
-    from ohlryn.live import ExecutionCheckpoint, ExecutionOrderRole, ExecutionOrderSnapshot
+    from ohlryn.live import ExecutionOrderRole, ExecutionOrderSnapshot
 
     clock, messages = Clock(), []
     store = SqliteTradeStore(tmp_path / "trades.db")
     adapter = notifier(tmp_path, clock, messages)
     ledger = LivePositionLedger(store)
     sink = LedgerFedSink(ledger, adapter, {"breakout": 1})
-    repository = FileExecutionRepository(tmp_path / "checkpoint.json")
     try:
         order = ExecutionOrderSnapshot(
             client_order_id="entry",
@@ -368,7 +362,7 @@ async def test_reference_price_measures_slippage_and_close_keeps_pnl_icon_contra
             last_fill_at=clock.now(),
             event_sequence=1,
         )
-        await repository.save_checkpoint(ExecutionCheckpoint(1, clock.now(), (order,), (), (), 0))
+        adapter.observe_orders(lambda: (order,))
         await sink.emit(fill(clock, order_type=OrderType.LIMIT))
         await confirm_fee(store, clock, 0.2)
         await apply_local_protection(store, clock.now())
@@ -596,5 +590,364 @@ async def test_close_cleanup_without_checkpoint_is_unconfirmed(tmp_path):
         assert len(closed) == 1 and closed[0].startswith("❌")
         assert "정리 확인 중" in closed[0] and "정리 ✓" not in closed[0]
         assert "[사유]\n손절" in closed[0]
+    finally:
+        store.close()
+
+
+class Discard:
+    async def emit(self, event):
+        return None
+
+
+class CountingRepository:
+    def __init__(self):
+        self.loads = 0
+
+    async def load_checkpoint(self):
+        self.loads += 1
+        return None
+
+
+def held_ledger_read(monkeypatch, name="get_trades", *, after=False):
+    """Hold one worker ledger read, before or after it answers, until released."""
+    import asyncio
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    read = getattr(SqliteTradeStore, name)
+
+    async def hold():
+        if not release.is_set():
+            entered.set()
+            await release.wait()
+
+    async def held(self, *args, **kwargs):
+        # A fill's own trade lookup names its pair; the worker's never does.
+        worker = name != "get_trades" or ("pair" not in kwargs and not args)
+        if worker and not after:
+            await hold()
+        result = await read(self, *args, **kwargs)
+        if worker and after:
+            await hold()
+        return result
+
+    monkeypatch.setattr(SqliteTradeStore, name, held)
+    return entered, release
+
+
+async def test_one_pass_reads_neither_closed_trades_nor_the_checkpoint(tmp_path, monkeypatch):
+    from ohlryn.application.live.persistence import JsonlEventSink
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    adapter = notifier(tmp_path, clock, messages)
+    repository = CountingRepository()
+    adapter.connect_events(repository, JsonlEventSink(tmp_path / "events.jsonl"))
+    loaded: list[int] = []
+
+    def spy(read):
+        async def recorded(self, *args, **kwargs):
+            trades = await read(self, *args, **kwargs)
+            loaded.extend(trade.id for trade in trades)
+            return trades
+
+        return recorded
+
+    try:
+        # A finished trade the ledger keeps forever, with nothing left to announce.
+        quiet = LedgerFedSink(ledger, Discard(), {"breakout": 1})
+        await quiet.emit(fill(clock, event_id="old:1", client_order_id="old", order_id="v-old"))
+        await quiet.emit(
+            fill(
+                clock,
+                event_id="old:2",
+                client_order_id="old-exit",
+                order_id="v-old-exit",
+                side=OrderSide.SELL,
+            )
+        )
+        closed = await store.get_trades(is_open=False)
+        assert len(closed) == 1
+        await LedgerFedSink(ledger, adapter, {"breakout": 1}).emit(fill(clock))
+        for name in ("get_trades", "get_trades_by_id"):
+            monkeypatch.setattr(SqliteTradeStore, name, spy(getattr(SqliteTradeStore, name)))
+        clock.advance(10)
+        await adapter.process_pending()
+        assert len(messages) == 1 and "진입" in messages[0]
+        assert loaded and closed[0].id not in loaded
+        assert repository.loads == 0
+    finally:
+        store.close()
+
+
+async def test_fill_delivery_does_not_wait_for_the_worker_ledger_read(tmp_path, monkeypatch):
+    import asyncio
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 10})
+    entered, release = held_ledger_read(monkeypatch)
+    worker = asyncio.create_task(adapter.process_pending())
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        # The coordinator awaits this inside its checkpoint lock.
+        await asyncio.wait_for(sink.emit(fill(clock)), timeout=1)
+        release.set()
+        await worker
+        clock.advance(10)
+        await adapter.process_pending()
+        assert len(messages) == 1 and "진입" in messages[0]
+    finally:
+        release.set()
+        await asyncio.gather(worker, return_exceptions=True)
+        store.close()
+
+
+async def test_fill_landing_after_a_pass_read_costs_waits_for_the_next_pass(tmp_path, monkeypatch):
+    """Why the lock may be released while the ledger is read.
+
+    A fill on the same order resets its commission to unconfirmed and joins
+    the waiting batch. Costs read before that fill must not be sent as
+    covering it; the batch waits a pass, and every fill is announced once.
+    """
+    import asyncio
+    import re
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 10})
+    try:
+        await sink.emit(fill(clock))
+        await confirm_fee(store, clock, 0.1)
+        clock.advance(10)
+        entered, release = held_ledger_read(monkeypatch, "notification_order_fee", after=True)
+        worker = asyncio.create_task(adapter.process_pending())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        emitted = asyncio.create_task(
+            sink.emit(
+                fill(
+                    clock,
+                    event_id="entry:2",
+                    cumulative_filled_quantity=2,
+                    cumulative_filled_quote=200,
+                )
+            )
+        )
+        await asyncio.sleep(0.05)
+        release.set()
+        await asyncio.gather(worker, emitted)
+        for _ in range(3):
+            clock.advance(10)
+            await adapter.process_pending()
+        fills = [
+            (float(quantity), message)
+            for message in messages
+            for quantity in re.findall(r"\[체결\]\n[\d,.]+ × ([\d.]+) BTC", message)
+        ]
+        assert sum(quantity for quantity, _ in fills) == 2, messages
+        assert all("수수료 미확인" in message for quantity, message in fills if quantity == 2), (
+            messages
+        )
+    finally:
+        store.close()
+
+
+async def test_book_is_unknown_until_the_run_binds_it_even_with_a_checkpoint_on_disk(tmp_path):
+    """Restart window: the notifier starts before the coordinator has recovered.
+
+    A checkpoint left by the previous process is not read. Until the run binds
+    the recovered book, cleanup stays unconfirmed; once bound, a follow-up
+    confirms it.
+    """
+    from ohlryn.application.live.persistence import FileExecutionRepository
+    from ohlryn.live import ExecutionCheckpoint
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 1})
+    await FileExecutionRepository(tmp_path / "checkpoint.json").save_checkpoint(
+        ExecutionCheckpoint(1, clock.now(), (), (), (), 0)
+    )
+    try:
+        await sink.emit(fill(clock))
+        await sink.emit(
+            fill(
+                clock,
+                event_id="close:1",
+                client_order_id="close",
+                order_id="venue-close",
+                side=OrderSide.SELL,
+            )
+        )
+        await confirm_fee(store, clock)
+        clock.advance(10)
+        await adapter.process_pending()
+        (closed,) = [message for message in messages if "청산 완료" in message]
+        assert "정리 확인 중" in closed
+        adapter.observe_orders(lambda: ())
+        await adapter.process_pending()
+        assert messages[-1].startswith("✅ 지연 항목 확인") and "정리 ✓" in messages[-1]
+    finally:
+        store.close()
+
+
+async def test_journal_opens_one_connection_across_passes(tmp_path, monkeypatch):
+    import sqlite3
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    journal = tmp_path / "telegram-receipts.sqlite3"
+    opened: list[object] = []
+    connect = sqlite3.connect
+
+    def counted(target, *args, **kwargs):
+        if str(target) == str(journal):
+            opened.append(target)
+        return connect(target, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", counted)
+    try:
+        await LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 10}).emit(fill(clock))
+        before = len(opened)
+        for _ in range(3):
+            clock.advance(5)
+            await adapter.process_pending()
+        assert messages
+        assert len(opened) == before
+    finally:
+        store.close()
+
+
+async def test_protection_failure_during_a_pass_is_not_followed_by_a_false_recovery(
+    tmp_path, monkeypatch
+):
+    """The book is read where it is used, under the lock, not before the ledger read.
+
+    The venue cancels a stop while the worker reads the ledger. The coordinator
+    updates its book, then emits; the failure is recorded. A book read before
+    that would still show the stop resting and announce it recovered, clearing
+    the failure for good.
+    """
+    import asyncio
+
+    from ohlryn.live import ExecutionOrderRole, ExecutionOrderSnapshot
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 10})
+    try:
+        await sink.emit(fill(clock))
+        await confirm_fee(store, clock)
+        await apply_local_protection(store, clock.now())
+        trade = (await store.get_trades())[0]
+        trade.custom_data["live_notification_stop_loss"]["placement"] = "venue"
+        trade.set_custom_data("live_position_order_id:vsl", "stop")
+        await store.save_trade(trade)
+        stop = ExecutionOrderSnapshot(
+            client_order_id="stop",
+            order_id="venue-stop",
+            symbol=trade.pair,
+            side=OrderSide.SELL,
+            order_type=OrderType.STOP_MARKET,
+            amount=1,
+            price=90,
+            reduce_only=False,
+            role=ExecutionOrderRole.PROTECTIVE,
+            strategy_id="breakout",
+            status=ExecutionStatus.PENDING,
+            cumulative_filled_quantity=0,
+            cumulative_filled_quote=0,
+            average_fill_price=0,
+            created_at=clock.now(),
+            updated_at=clock.now(),
+            deadline=clock.now() + timedelta(hours=1),
+            cancel_requested_at=None,
+            last_fill_at=None,
+            event_sequence=1,
+            last_venue_observed_at=clock.now(),
+        )
+        book = [stop]
+        adapter.observe_orders(lambda: tuple(book))
+        clock.advance(10)
+        await adapter.process_pending()
+        sent = len(messages)
+        entered, release = held_ledger_read(monkeypatch)
+        worker = asyncio.create_task(adapter.process_pending())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        book[0] = replace(stop, status=ExecutionStatus.CANCELED)
+        await adapter.emit(
+            fill(
+                clock,
+                event_id="stop:canceled",
+                client_order_id="stop",
+                order_id="venue-stop",
+                kind=ExecutionEventKind.TERMINAL_CONFIRMED,
+                role=ExecutionOrderRole.PROTECTIVE,
+                status=ExecutionStatus.CANCELED,
+                order_type=OrderType.STOP_MARKET,
+                fill_quantity=0,
+            )
+        )
+        release.set()
+        await worker
+        await adapter.process_pending()
+        later = messages[sent:]
+        (failure,) = [message for message in later if "🚨 보호 실패" in message]
+        # The failure's own [보호] reads the current book, not the last pass's.
+        assert "거래소 ✓" not in failure
+        assert not any("✅ 보호 복구" in message for message in later), later
+    finally:
+        store.close()
+
+
+async def test_a_held_back_fill_still_suppresses_a_protection_change(tmp_path, monkeypatch):
+    """A batch deferred to the next pass still counts as an unannounced fill.
+
+    The pass reads the trade after its stop is first set, then the same order
+    fills again and the batch is held back. The stop belongs in that fill's
+    message; announcing it on its own first would put the change ahead of the
+    fill that explains it.
+    """
+    import asyncio
+    import re
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 10})
+    try:
+        await sink.emit(fill(clock))
+        await adapter.process_pending()
+        assert messages == []
+        await apply_local_protection(store, clock.now())
+        entered, release = held_ledger_read(monkeypatch, "get_trades", after=True)
+        worker = asyncio.create_task(adapter.process_pending())
+        await asyncio.wait_for(entered.wait(), timeout=1)
+        await sink.emit(
+            fill(
+                clock,
+                event_id="entry:2",
+                cumulative_filled_quantity=2,
+                cumulative_filled_quote=200,
+            )
+        )
+        release.set()
+        await worker
+        assert messages == []
+        for _ in range(2):
+            clock.advance(10)
+            await adapter.process_pending()
+        assert not any("🛡" in message for message in messages), messages
+        quantities = [
+            float(quantity)
+            for message in messages
+            for quantity in re.findall(r"\[체결\]\n[\d,.]+ × ([\d.]+) BTC", message)
+        ]
+        assert quantities == [2], messages
     finally:
         store.close()

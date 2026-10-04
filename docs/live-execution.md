@@ -356,7 +356,15 @@ Messages use strategy name/ID and trade ID followed by `[체결]`, `[손익]` fo
 up to ten seconds from the first venue fill event. Additional fills, polling, and restart
 do not extend that deadline. A batch preserves quantity, average execution price, and
 its first-to-last event timestamps in KST to the second. The projection polls every
-0.5 seconds; an unavailable protection repository remains unconfirmed.
+0.5 seconds. Each pass reads only open trades and trades with a waiting notification
+from the ledger, and never holds fill delivery while it does. Order facts come from the
+execution coordinator's in-memory book; until that book is recovered at startup,
+protection remains unconfirmed.
+A caller that uses `TelegramNotifier` outside the live runner binds the book itself with
+`notifier.observe_orders(coordinator.orders)` after recovery. Unbound, venue protection and
+post-exit cleanup stay unconfirmed in every message (bot-local protection needs no book), and
+slippage stays unmeasured for lack of a reference price. Those notifications never complete,
+so they stay queued and their trades are re-read on every pass.
 
 Local protection requires a persisted successful strategy callback. Venue protection
 requires matching ownership, price and remaining quantity, an active order, and an

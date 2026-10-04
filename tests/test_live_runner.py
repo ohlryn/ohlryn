@@ -765,6 +765,106 @@ async def test_read_only_run_isolates_one_legacy_order_identity(
     assert observed == [legacy_client_id, healthy_client_id] * 2
 
 
+@pytest.mark.asyncio
+async def test_the_notifier_reads_orders_from_the_recovered_coordinator_book(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """알림기는 checkpoint 파일이 아니라 복구를 마친 코디네이터 장부를 받는다."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import (
+        ExchangeOrder,
+        ExchangePositionSide,
+        LiveExecutionCoordinator,
+        OrderIntent,
+        OrderSide,
+        OrderStatus,
+        Secret,
+        SystemClock,
+        TimeInForce,
+    )
+    from ohlryn.models.trade import OrderType
+
+    sys.path.insert(0, str(_EXAMPLE / "workspace"))
+    try:
+        from demo_venue import make_connector
+    finally:
+        sys.path.remove(str(_EXAMPLE / "workspace"))
+
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    composition = compose_live_run(load_live_run_config(config))
+    seed_venue = make_connector(api_key=Secret("seed-key"), secret_key=Secret("seed-secret"))
+
+    async def accept_pending(**kwargs):
+        return ExchangeOrder(
+            order_id=f"seed-{kwargs['client_order_id']}",
+            client_order_id=kwargs["client_order_id"],
+            symbol=kwargs["symbol"],
+            status=OrderStatus.PENDING,
+            type=OrderType(kwargs["order_type"]),
+            side=OrderSide(kwargs["side"]),
+            position_side=ExchangePositionSide.BOTH,
+            price=kwargs["price"],
+            avg_price=0.0,
+            orig_qty=kwargs["amount"],
+            exec_qty=0.0,
+            exec_quote=0.0,
+            time_in_force=TimeInForce.GTC,
+            updated_at=datetime.now(UTC),
+        )
+
+    seed_venue.create_order = accept_pending  # type: ignore[method-assign]
+    await LiveExecutionCoordinator(
+        seed_venue,
+        FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json"),
+        JsonlEventSink(tmp_path / "runtime" / "events.jsonl"),
+    ).submit(
+        OrderIntent(
+            client_order_id="resting",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=1.0,
+            price=100.0,
+        )
+    )
+
+    class Recorder:
+        def __init__(self) -> None:
+            self.at_bind: list[list[str]] = []
+
+        async def start(self) -> None:
+            return None
+
+        async def notify(self, level: str, message: str) -> None:
+            return None
+
+        async def drain(self, timeout: float) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        def connect_events(self, repository, events):
+            return events
+
+        def observe_orders(self, source) -> None:
+            self.at_bind.append([order.client_order_id for order in source()])
+
+    recorder = Recorder()
+    monkeypatch.setattr(LiveApplication, "_notifier", lambda self, runtime: recorder)
+
+    summary = await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+
+    assert summary.ticks == 1
+    # Bound once, and only after recovery restored what the last run left.
+    assert recorder.at_bind == [["resting"]]
+
+
 def test_a_read_only_venue_refuses_an_order_write_rather_than_ignoring_it(
     tmp_path: Path,
 ) -> None:
