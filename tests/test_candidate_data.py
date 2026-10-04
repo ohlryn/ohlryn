@@ -172,6 +172,7 @@ def _skip_fixture(
     strategies: list[dict],
     unavailable: dict,
     answered: frozenset[str] = frozenset(),
+    venue: str = "binance",
 ):
     """A candidate document plus fake acquisition answering per pair.
 
@@ -186,7 +187,7 @@ def _skip_fixture(
     )
     monkeypatch.setattr(
         "ohlryn.application.live.candidate_data.load_backtest_spec_file",
-        lambda _path: SimpleNamespace(data={"exchange": "binance", "market_type": "crypto"}),
+        lambda _path: SimpleNamespace(data={"exchange": venue, "market_type": "crypto"}),
     )
     first = datetime(2024, 1, 1, tzinfo=UTC)
     calls: list[str] = []
@@ -574,3 +575,308 @@ def test_a_hole_the_exchange_leaves_is_excluded_through_the_real_acquisition_pat
     err = capsys.readouterr().err
     assert f"WARNING excluded {_ENDED_PAIR} 1d" in err
     assert "no candles for 2024-01-02..2024-01-09" in err
+
+
+def _three_pair_config(tmp_path: Path, monkeypatch, *, venue: str = "bybit") -> Path:
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps(
+            {
+                "cost_model": {"funding": True},
+                "strategies": [
+                    {
+                        "id": "one",
+                        "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
+                        "timeframe": "15m",
+                        "live": {"informative_timeframes": ["1h"]},
+                    }
+                ],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(data={"exchange": venue, "market_type": "crypto"}),
+    )
+    return config
+
+
+def _write_feather(path: Path, frame: pd.DataFrame) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    replacement = path.with_suffix(".new")
+    frame.to_feather(replacement)
+    replacement.replace(path)
+
+
+def _stores(started: dict[str, datetime], funding_starts: dict[str, datetime], *, delay=None):
+    """가짜 거래소: 시리즈마다 첫 봉이 다르고, 펀딩은 받은 시작점을 기록한다."""
+
+    import time
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+        if delay is not None:
+            time.sleep(delay(pair, timeframe))
+        first = started[f"{pair} {timeframe}"]
+        frame = pd.DataFrame({"date": [pd.Timestamp(first)], "close": [float(len(pair))]})
+        _write_feather(
+            resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue), frame
+        )
+        return SimpleNamespace(frame=frame, complete=True, written=True)
+
+    def funding(pair, *, data_dir, venue, start, end, as_of):
+        funding_starts[pair] = start
+        _write_feather(
+            resolve_series_destination(pair, "8h", "funding_rate", data_dir=data_dir, venue=venue),
+            pd.DataFrame({"date": [pd.Timestamp(start)], "funding_rate": [0.001]}),
+        )
+        return SimpleNamespace(complete=True, written=True)
+
+    return candle, funding
+
+
+def test_candidate_series_are_checked_concurrently(tmp_path: Path, monkeypatch) -> None:
+    """시리즈 확인이 실제로 겹친다 — 순차라면 두 시리즈가 장벽에서 만나지 못한다."""
+
+    import threading
+
+    config = _three_pair_config(tmp_path, monkeypatch)
+    meeting = threading.Barrier(2, timeout=5)
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+        meeting.wait()
+        frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
+        _write_feather(
+            resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue), frame
+        )
+        return SimpleNamespace(frame=frame, complete=True, written=True)
+
+    _unused, funding = _stores({}, {})
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
+
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert len(result["files"]) == 9
+
+
+def test_concurrent_preparation_gives_the_sequential_identity(tmp_path: Path, monkeypatch) -> None:
+    """동시성과 완료 순서가 data_digest·파일·펀딩 시작점을 바꾸지 않는다."""
+
+    config = _three_pair_config(tmp_path, monkeypatch)
+    started = {
+        "BTC/USDT:USDT 15m": datetime(2020, 3, 1, tzinfo=UTC),
+        "BTC/USDT:USDT 1h": datetime(2020, 1, 1, tzinfo=UTC),
+        "ETH/USDT:USDT 15m": datetime(2021, 1, 1, tzinfo=UTC),
+        "ETH/USDT:USDT 1h": datetime(2021, 6, 1, tzinfo=UTC),
+        "SOL/USDT:USDT 15m": datetime(2022, 2, 1, tzinfo=UTC),
+        "SOL/USDT:USDT 1h": datetime(2022, 1, 1, tzinfo=UTC),
+    }
+    # 정렬 순서가 앞선 시리즈일수록 늦게 끝나, 동시 실행의 완료 순서가 정렬 순서와 반대가 된다.
+    order = sorted(started)
+
+    def prepared(concurrency: int) -> tuple[dict[str, object], dict[str, datetime]]:
+        funding_starts: dict[str, datetime] = {}
+        candle, funding = _stores(
+            started,
+            funding_starts,
+            delay=lambda pair, tf: 0.02 * (len(order) - order.index(f"{pair} {tf}")),
+        )
+        monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+        monkeypatch.setattr(
+            "ohlryn.application.live.candidate_data.ensure_funding_coverage", funding
+        )
+        monkeypatch.setattr(
+            "ohlryn.application.live.candidate_data.SERIES_CONCURRENCY", concurrency
+        )
+        result = prepare_candidate_data(
+            config,
+            data_dir=tmp_path / f"data-{concurrency}",
+            as_of=datetime(2024, 1, 2, tzinfo=UTC),
+        )
+        return result, funding_starts
+
+    sequential, sequential_starts = prepared(1)
+    concurrent, concurrent_starts = prepared(4)
+
+    assert concurrent["files"] == sequential["files"]
+    assert concurrent["data_digest"] == sequential["data_digest"]
+    assert (
+        concurrent_starts
+        == sequential_starts
+        == {
+            "BTC/USDT:USDT": datetime(2020, 1, 1, tzinfo=UTC),
+            "ETH/USDT:USDT": datetime(2021, 1, 1, tzinfo=UTC),
+            "SOL/USDT:USDT": datetime(2022, 1, 1, tzinfo=UTC),
+        }
+    )
+
+
+def test_the_first_failing_series_in_order_is_the_one_reported(tmp_path: Path, monkeypatch) -> None:
+    """뒤 순서가 먼저 실패해도, 순차일 때처럼 앞 순서의 실패를 보고한다."""
+
+    import time
+
+    config = _three_pair_config(tmp_path, monkeypatch)
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+        if (pair, timeframe) == ("BTC/USDT:USDT", "15m"):
+            time.sleep(0.2)
+            raise RuntimeError("first series failed")
+        if (pair, timeframe) == ("ETH/USDT:USDT", "15m"):
+            raise RuntimeError("a later instrument failed first")
+        frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
+        return SimpleNamespace(frame=frame, complete=True, written=False)
+
+    def funding(*_args, **_kwargs):
+        raise AssertionError("funding is not asked for once a candle series failed")
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.SERIES_CONCURRENCY", 4)
+
+    with pytest.raises(RuntimeError, match="first series failed"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_progress_counts_only_rise_while_series_run_concurrently(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    from ohlryn.application.live.candidate_progress import EVENT_PREFIX
+
+    config = _three_pair_config(tmp_path, monkeypatch)
+    started = {
+        f"{pair} {timeframe}": datetime(2020, 1, 1, tzinfo=UTC)
+        for pair in ("BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT")
+        for timeframe in ("15m", "1h")
+    }
+    candle, funding = _stores(started, {}, delay=lambda pair, timeframe: 0.01 * len(timeframe))
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
+    monkeypatch.setenv("OHLRYN_PROGRESS", "jsonl")
+
+    prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    events = [
+        json.loads(line.removeprefix(EVENT_PREFIX))
+        for line in capsys.readouterr().err.splitlines()
+        if line.startswith(EVENT_PREFIX)
+    ]
+    finished = [event["current"] for event in events if event.get("status") == "updated"]
+    assert finished == list(range(1, 10))
+    checking = [event["current"] for event in events if event.get("status") == "checking"]
+    assert all(0 <= value < 9 for value in checking)
+
+
+def test_instruments_checked_together_ask_the_venue_listing_once(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """동시에 확인되는 두 종목이 모두 상장 목록을 필요로 해도 한 번만 묻는다."""
+
+    import time
+
+    other_ended = "OLDCOIN/USDT:USDT"
+    tail = ((datetime(2022, 4, 12, tzinfo=UTC), datetime(2024, 1, 1, tzinfo=UTC)),)
+    config, _calls, funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_ENDED_PAIR, other_ended, _LIVE_PAIR)],
+        unavailable={_ENDED_PAIR: ((), tail), other_ended: ((), tail)},
+        venue="bybit",
+    )
+    asked: list[list[str]] = []
+
+    def slow_listing(_venue, requested):
+        asked.append(list(requested))
+        time.sleep(0.2)
+        return frozenset({_LIVE_PAIR})
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.trading_pairs", slow_listing)
+
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert len(asked) == 1
+    assert funded == [_LIVE_PAIR]
+    assert all("1000BTTC" not in name and "OLDCOIN" not in name for name in result["files"])
+
+
+def test_a_binance_candidate_is_still_checked_one_instrument_at_a_time(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Binance klines REST shares no request budget, so its candidates do not overlap."""
+
+    import threading
+    import time
+
+    config = _three_pair_config(tmp_path, monkeypatch, venue="binance")
+    inside = {"now": 0, "most": 0}
+    lock = threading.Lock()
+    _unused, funding = _stores({}, {})
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+        with lock:
+            inside["now"] += 1
+            inside["most"] = max(inside["most"], inside["now"])
+        time.sleep(0.02)
+        with lock:
+            inside["now"] -= 1
+        frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
+        _write_feather(
+            resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue), frame
+        )
+        return SimpleNamespace(frame=frame, complete=True, written=True)
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
+
+    prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert inside["most"] == 1
+
+
+def test_instruments_not_yet_started_when_one_fails_are_never_started(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A failure stops the queue, as the single walk stopped at the failing series."""
+
+    import time
+
+    pairs = [f"{name}/USDT:USDT" for name in ("AAA", "BBB", "CCC", "DDD", "EEE", "FFF")]
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps({"strategies": [{"id": "one", "instruments": pairs, "timeframe": "15m"}]})
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(data={"exchange": "bybit", "market_type": "crypto"}),
+    )
+    asked: list[str] = []
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+        asked.append(pair)
+        if pair == pairs[0]:
+            raise RuntimeError("the first instrument failed")
+        time.sleep(0.3)
+        frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
+        return SimpleNamespace(frame=frame, complete=True, written=False)
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.SERIES_CONCURRENCY", 2)
+
+    with pytest.raises(RuntimeError, match="the first instrument failed"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+    # Two workers: the failing one and its neighbour, plus at most the one the
+    # freed worker picked up before the queue was cancelled.
+    assert set(asked) <= set(pairs[:3])

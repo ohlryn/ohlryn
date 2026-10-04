@@ -9,15 +9,25 @@ import os
 import shutil
 import sys
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 from ohlryn.application.live.candidate_progress import emit_event
 from ohlryn.backtest.data_paths import resolve_data_file, resolve_series_file
 from ohlryn.config import load_backtest_spec_file, parse_jsonc
+
+#: Instruments checked at once, on a venue whose request budget every download in
+#: the process shares. There the budget, not this, bounds how fast the venue is
+#: asked, so this only bounds how much reading, validating and waiting overlaps.
+SERIES_CONCURRENCY = 4
+#: Venues whose every candle and funding read goes through one shared budget.
+#: Binance klines REST does not, so a Binance candidate stays one instrument at a
+#: time rather than multiplying requests on an address the live bots share.
+_BUDGETED_VENUES = frozenset({"bybit"})
 
 
 def _progress(message: str, **event: object) -> None:
@@ -132,6 +142,47 @@ def trading_pairs(venue: str, pairs: list[str]) -> frozenset[str]:
     return {"binance": trading_binance_pairs, "bybit": trading_bybit_pairs}[venue](pairs)
 
 
+def _each_concurrently[Item, Result](
+    work: Callable[[Item], Result], items: Sequence[Item], *, workers: int
+) -> list[Result]:
+    """Run ``work`` over ``items`` a few at a time, answering in item order.
+
+    The first failure in item order is the one raised, as it was when the series
+    were checked one after another; series not yet started when it is reached
+    are not started.
+    """
+
+    if not items:
+        return []
+    with ThreadPoolExecutor(max_workers=min(workers, len(items))) as pool:
+        futures = [pool.submit(work, item) for item in items]
+        try:
+            return [future.result() for future in futures]
+        except BaseException:
+            for future in futures:
+                future.cancel()
+            raise
+
+
+class _Completed:
+    """How many series have finished, for a progress count that only rises."""
+
+    def __init__(self) -> None:
+        self._count = 0
+        self._lock = Lock()
+
+    def now(self) -> int:
+        with self._lock:
+            return self._count
+
+    def report(self, message: str, **event: object) -> None:
+        """Count one more finished series and say so, in the order they finish."""
+
+        with self._lock:
+            self._count += 1
+            _progress(message, current=self._count, **event)
+
+
 def prepare_candidate_data(
     config: Path,
     *,
@@ -168,136 +219,165 @@ def prepare_candidate_data(
     # positive evidence that nothing can fill it (see ``unfillable`` below).
     skippable = set().union(*universes) - fixed
     excluded: dict[str, str] = {}
-    listing: frozenset[str] | None = None
     paths: set[Path] = set()
-    files_of: dict[str, set[Path]] = {}
     first_by_pair: dict[str, datetime] = {}
     tasks = len(candles) + len(funded)
+    location = os.environ.get("OHLRYN_PROGRESS_LOCATION", "local")
     _progress(
         f"data: {venue} {tasks} series, start={start.isoformat()}, "
         f"end={end.isoformat()}, mode={'acquire' if acquire else 'existing'}",
-        location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+        location=location,
         activity="Checking market data",
         current=0,
         total=tasks,
         status="running",
     )
+    completed = _Completed()
+    workers = SERIES_CONCURRENCY if venue in _BUDGETED_VENUES else 1
+    listing: list[frozenset[str]] = []
+    listing_lock = Lock()
+
+    def listed() -> frozenset[str]:
+        # Asked at most once, by whichever instrument first needs it.
+        with listing_lock:
+            if not listing:
+                listing.append(trading_pairs(venue, sorted(skippable)))
+            return listing[0]
+
+    # An instrument's timeframes are walked in order by one worker, so one that
+    # is excluded stops its later timeframes exactly as the single walk did, and
+    # the first failure in instrument order is the first failure in series order.
+    series_of: dict[str, list[tuple[int, str]]] = {}
     for index, (pair, timeframe) in enumerate(candles, 1):
-        if pair in excluded:
-            continue
-        path = resolve_data_file(
-            pair,
-            timeframe,
-            data_dir=data_dir,
-            exchange=venue,
-            market_type=market_type,
-        )
-        if not acquire:
-            if not path.is_file():
-                raise ValueError(f"candidate candle data missing: {pair} {timeframe}: {path}")
-            paths.add(path)
+        series_of.setdefault(pair, []).append((index, timeframe))
+
+    def check_candles(
+        item: tuple[str, list[tuple[int, str]]],
+    ) -> tuple[set[Path], datetime | None, str | None]:
+        pair, series = item
+        pair_paths: set[Path] = set()
+        pair_first: datetime | None = None
+        for index, timeframe in series:
+            path = resolve_data_file(
+                pair,
+                timeframe,
+                data_dir=data_dir,
+                exchange=venue,
+                market_type=market_type,
+            )
+            if not acquire:
+                if not path.is_file():
+                    raise ValueError(f"candidate candle data missing: {pair} {timeframe}: {path}")
+                pair_paths.add(path)
+                completed.report(
+                    f"data {index}/{tasks}: {pair} {timeframe} ready (existing)",
+                    location=location,
+                    activity=f"{pair} {timeframe}",
+                    total=tasks,
+                    status="existing",
+                )
+                continue
             _progress(
-                f"data {index}/{tasks}: {pair} {timeframe} ready (existing)",
-                location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+                f"data {index}/{tasks}: {venue} {pair} {timeframe} checking",
+                location=location,
                 activity=f"{pair} {timeframe}",
-                current=index,
+                current=completed.now(),
                 total=tasks,
-                status="existing",
+                status="checking",
             )
-            continue
-        _progress(
-            f"data {index}/{tasks}: {venue} {pair} {timeframe} checking",
-            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
-            activity=f"{pair} {timeframe}",
-            current=index - 1,
-            total=tasks,
-            status="checking",
-        )
-        with _heartbeat(f"{pair} {timeframe}"):
-            result = ensure_candle_coverage(
-                pair, timeframe, data_dir=data_dir, venue=venue, as_of=end, start=start
-            )
-        if not result.complete or result.frame.empty:
-            reason = None
-            if pair in skippable:
-                if any(segment.unlisted for segment in result.unavailable_segments):
-                    reason = "the source reports the symbol does not exist"
-                elif (
-                    result.source_answered_gaps
-                    and result.remaining_gaps
-                    and not result.unavailable_segments
-                    and not result.frame.empty
-                ):
-                    # The source was asked for every empty span and answered
-                    # nothing, so no later run can fill them either.
-                    shown = [
-                        f"{low:%Y-%m-%d}..{high:%Y-%m-%d}" for low, high in result.remaining_gaps
-                    ]
-                    spans = ", ".join(shown[:3]) + (
-                        f" and {len(shown) - 3} more" if len(shown) > 3 else ""
-                    )
-                    reason = (
-                        f"the source has no candles for {spans}, so its history cannot be completed"
-                    )
-                else:
+            with _heartbeat(f"{pair} {timeframe}"):
+                result = ensure_candle_coverage(
+                    pair, timeframe, data_dir=data_dir, venue=venue, as_of=end, start=start
+                )
+            if not result.complete or result.frame.empty:
+                reason = None
+                if pair in skippable:
+                    if any(segment.unlisted for segment in result.unavailable_segments):
+                        reason = "the source reports the symbol does not exist"
+                    elif (
+                        result.source_answered_gaps
+                        and result.remaining_gaps
+                        and not result.unavailable_segments
+                        and not result.frame.empty
+                    ):
+                        # The source was asked for every empty span and answered
+                        # nothing, so no later run can fill them either.
+                        shown = [
+                            f"{low:%Y-%m-%d}..{high:%Y-%m-%d}"
+                            for low, high in result.remaining_gaps
+                        ]
+                        spans = ", ".join(shown[:3]) + (
+                            f" and {len(shown) - 3} more" if len(shown) > 3 else ""
+                        )
+                        reason = (
+                            f"the source has no candles for {spans}, "
+                            "so its history cannot be completed"
+                        )
                     # An ended market still serves its old candles, so the
                     # source never says "invalid symbol". The venue's own
                     # listing then says whether anything could ever fill it.
-                    if listing is None:
-                        listing = trading_pairs(venue, sorted(skippable))
-                    if pair not in listing:
+                    elif pair not in listed():
                         reason = f"{venue} no longer trades it, so its history cannot be completed"
-            if reason is None:
-                raise ValueError(
-                    f"candidate candle data incomplete: {pair} {timeframe}: "
-                    f"{result.unavailable_segments} {result.remaining_gaps}"
+                if reason is None:
+                    raise ValueError(
+                        f"candidate candle data incomplete: {pair} {timeframe}: "
+                        f"{result.unavailable_segments} {result.remaining_gaps}"
+                    )
+                completed.report(
+                    f"data {index}/{tasks}: WARNING excluded {pair} {timeframe}: {reason}; "
+                    "the candidate is verified without it",
+                    location=location,
+                    activity=f"{pair} {timeframe}",
+                    total=tasks,
+                    status="excluded",
                 )
-            excluded[pair] = reason
-            paths -= files_of.pop(pair, set())
-            first_by_pair.pop(pair, None)
-            _progress(
-                f"data {index}/{tasks}: WARNING excluded {pair} {timeframe}: {reason}; "
-                "the candidate is verified without it",
-                location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+                return set(), None, reason
+            first = result.frame["date"].min().to_pydatetime()
+            pair_first = first if pair_first is None else min(first, pair_first)
+            pair_paths.add(path)
+            completed.report(
+                f"data {index}/{tasks}: {pair} {timeframe} ready "
+                f"({len(result.frame)} candles, {'updated' if result.written else 'unchanged'})",
+                location=location,
                 activity=f"{pair} {timeframe}",
-                current=index,
                 total=tasks,
-                status="excluded",
+                status="updated" if result.written else "unchanged",
             )
+        return pair_paths, pair_first, None
+
+    # A funding series starts at its instrument's first candle, so every candle
+    # series is settled before any funding one is asked for.
+    for pair, (pair_paths, pair_first, reason) in zip(
+        series_of,
+        _each_concurrently(check_candles, list(series_of.items()), workers=workers),
+        strict=True,
+    ):
+        if reason is not None:
+            excluded[pair] = reason
             continue
-        first = result.frame["date"].min().to_pydatetime()
-        first_by_pair[pair] = min(first, first_by_pair.get(pair, first))
-        paths.add(path)
-        files_of.setdefault(pair, set()).add(path)
-        _progress(
-            f"data {index}/{tasks}: {pair} {timeframe} ready "
-            f"({len(result.frame)} candles, {'updated' if result.written else 'unchanged'})",
-            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
-            activity=f"{pair} {timeframe}",
-            current=index,
-            total=tasks,
-            status="updated" if result.written else "unchanged",
-        )
-    for index, pair in enumerate(sorted(funded - excluded.keys()), len(candles) + 1):
+        paths |= pair_paths
+        if pair_first is not None:
+            first_by_pair[pair] = pair_first
+
+    def check_funding(item: tuple[int, str]) -> Path:
+        index, pair = item
         path = resolve_series_file(pair, "8h", "funding_rate", data_dir=data_dir, exchange=venue)
         if not acquire:
             if not path.is_file():
                 raise ValueError(f"candidate funding data missing: {pair}: {path}")
-            paths.add(path)
-            _progress(
+            completed.report(
                 f"data {index}/{tasks}: {pair} funding ready (existing)",
-                location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+                location=location,
                 activity=f"{pair} funding",
-                current=index,
                 total=tasks,
                 status="existing",
             )
-            continue
+            return path
         _progress(
             f"data {index}/{tasks}: {venue} {pair} funding checking",
-            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            location=location,
             activity=f"{pair} funding",
-            current=index - 1,
+            current=completed.now(),
             total=tasks,
             status="checking",
         )
@@ -314,16 +394,18 @@ def prepare_candidate_data(
             raise ValueError(
                 f"candidate funding data incomplete: {pair}: {result.unavailable_segments}"
             )
-        paths.add(path)
-        _progress(
+        completed.report(
             f"data {index}/{tasks}: {pair} funding ready "
             f"({'updated' if result.written else 'unchanged'})",
-            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            location=location,
             activity=f"{pair} funding",
-            current=index,
             total=tasks,
             status="updated" if result.written else "unchanged",
         )
+        return path
+
+    funding_series = list(enumerate(sorted(funded - excluded.keys()), len(candles) + 1))
+    paths.update(_each_concurrently(check_funding, funding_series, workers=workers))
     for members in universes:
         if members <= excluded.keys():
             raise ValueError(
