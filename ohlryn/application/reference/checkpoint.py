@@ -43,6 +43,7 @@ class ReferenceExecution:
     engine_seconds: float = 0.0
     last_audit_at: str | None = None
     audit: dict | None = None
+    flat_point: dict | None = None
 
 
 def checkpoint_path(reference_path: Path, generation: str) -> Path:
@@ -105,6 +106,7 @@ def run_checkpointed(
         warmup_events=result.warmup_events,
         warmup=result.warmup,
         engine_seconds=result.elapsed_seconds,
+        flat_point=result.flat_point,
     )
 
 

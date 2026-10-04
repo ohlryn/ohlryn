@@ -35,9 +35,12 @@ from functools import partial
 from pathlib import Path
 from typing import Literal
 
+import pandas as pd
+
 from ohlryn.acquisition.binance import BinanceFundingBatch, trading_binance_pairs
 from ohlryn.acquisition.bybit import trading_bybit_pairs
 from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
+from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
 from ohlryn.application.reference.checkpoint import (
     ReferenceExecution,
@@ -319,6 +322,64 @@ def _reference_input_fingerprint(coverage: dict, data_end: datetime) -> str:
         },
     }
     return _producer_fingerprint(payload)
+
+
+def _history_fingerprint(
+    pairs: list[str],
+    timeframes: list[str],
+    funded: list[str],
+    *,
+    data_dir: Path,
+    venue: str,
+    through: datetime,
+) -> str:
+    """Fingerprint every stored candle and funding row opening at or before ``through``.
+
+    A run restarted at a flat point keeps the history published before it and
+    reads its warmup from the same span, so a correction anywhere in it voids
+    both. Read from the store rather than from what this run loaded: a later
+    refresh can then check it before deciding what to run.
+
+    The files are hashed as stored, without the canonical validation a backtest
+    read applies: the run that just succeeded already read them that way, and
+    on a wide universe validating them again costs more than the hashing.
+    """
+
+    def digest(path: Path) -> dict | None:
+        if not path.exists():
+            return None
+        frame = pd.read_feather(path)
+        prefix = frame.loc[pd.to_datetime(frame["date"], utc=True) <= through]
+        prefix = prefix.reset_index(drop=True)
+        return {
+            "columns": list(prefix.columns),
+            "rows": len(prefix),
+            "sha256": hashlib.sha256(
+                pd.util.hash_pandas_object(prefix, index=False).values.tobytes()
+            ).hexdigest(),
+        }
+
+    candles = [
+        [
+            pair,
+            timeframe,
+            digest(resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)),
+        ]
+        for pair in pairs
+        for timeframe in timeframes
+    ]
+    funding = [
+        [
+            pair,
+            digest(
+                resolve_series_destination(
+                    pair, "8h", "funding_rate", data_dir=data_dir, venue=venue
+                )
+            ),
+        ]
+        for pair in funded
+    ]
+    return _producer_fingerprint({"candles": candles, "funding": funding})
 
 
 def atomic_json(path: Path, document: dict) -> None:
@@ -816,6 +877,25 @@ def _refresh_bot(
                 trades, equity, mdd = run(spec, config_root=config_root, data_dir=resolved_data_dir)
                 execution = ReferenceExecution(trades, equity, mdd, reason=plan.reason)
             trades, equity, mdd = execution.trades, execution.equity, execution.mdd
+            # Where a later refresh could restart instead of replaying everything;
+            # None when the run had no such bar (see FlatPointObserver).
+            flat_point = None
+            if execution.flat_point is not None:
+                flat_point = {
+                    **execution.flat_point,
+                    "producer_fingerprint": producer["fingerprint"],
+                    "identity_fingerprint": identity["fingerprint"],
+                    "history_fingerprint": _history_fingerprint(
+                        pairs,
+                        timeframes,
+                        [pair for pair in pairs if ":" in pair]
+                        if spec.cost_model.funding.enabled
+                        else [],
+                        data_dir=resolved_data_dir,
+                        venue=venue,
+                        through=_timestamp(execution.flat_point["timestamp"]),
+                    ),
+                }
             published_at = current_time()
             artifact = {
                 "schema_version": REFERENCE_ARTIFACT_SCHEMA_VERSION,
@@ -837,6 +917,7 @@ def _refresh_bot(
                     "warmup": execution.warmup,
                     "engine_seconds": execution.engine_seconds,
                     "audit": execution.audit,
+                    "flat_point": flat_point,
                 },
                 "coverage": coverage,
                 "trades": trades,

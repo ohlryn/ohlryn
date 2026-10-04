@@ -1336,7 +1336,12 @@ class Backtester:
         return asyncio.run(self.run_async(progress_callback, status_callback))
 
     async def run_async(
-        self, progress_callback=None, status_callback=None, *, _checkpoint_session=None
+        self,
+        progress_callback=None,
+        status_callback=None,
+        *,
+        _checkpoint_session=None,
+        _flat_points=None,
     ) -> tuple[list[Trade], pd.DataFrame]:
         self._has_run = True
         session = _checkpoint_session
@@ -2396,6 +2401,8 @@ class Backtester:
                 high_prices=high_prices,
                 portfolio_margin=self.portfolio_margin,
             )
+            if _flat_points is not None:
+                _flat_points.observe(self, current_time, ci, cache.valid)
 
         if session:
             session.capture(common_timestamps)

@@ -197,6 +197,61 @@ class CheckpointRunResult:
     warmup_events: int
     warmup: tuple[dict[str, Any], ...]
     elapsed_seconds: float
+    flat_point: dict[str, Any] | None = None
+
+
+class FlatPointObserver:
+    """The last bar a run could be restarted from and replay the rest unchanged.
+
+    A restart from bar T opens with T as its first instant, which it does not
+    process, and its next bar reads no signal from T: the loop never treats a
+    run's first instant as a previous candle. So T qualifies only when the run
+    held no position after T and after the next bar every strategy acts on,
+    with nothing filled between them -- the bar the restart treats differently
+    is then one where nothing happened. Its equity, all realized, is the
+    restart's cash. Whether the strategy objects themselves carry nothing a
+    fresh one lacks is not knowable here; the reference's own audit checks that.
+
+    Resting orders are not part of the test. With no position the loop asks a
+    grid strategy for its ladder again on the pair's next candle rather than
+    carrying the one it last computed.
+    """
+
+    def __init__(self, engine):
+        self._runs = [
+            [(pair, run.strategy_id or f"strategy_{index}") for pair in run.pairs]
+            for index, run in enumerate(engine.strategy_runs)
+        ]
+        # (bar, equity, closed trades) of the last bar that ended flat.
+        self._candidate: tuple[pd.Timestamp, float, int] | None = None
+        self.timestamp: pd.Timestamp | None = None
+        self.equity: float | None = None
+
+    def observe(self, engine, current_time, index, valid) -> None:
+        """Called once the event at ``current_time`` has marked equity."""
+        if engine.executor.get_all_positions():
+            return
+        # A funding settlement or another timeframe's candle is not a boundary
+        # of the bars every strategy acts on.
+        if not all(any(key in valid and valid[key][index] for key in keys) for keys in self._runs):
+            return
+        # Any position opened since the candidate has closed by now, and left a
+        # trade behind.
+        closed = len(engine.repository.trades)
+        if self._candidate is not None and self._candidate[2] == closed:
+            self.timestamp, self.equity = self._candidate[:2]
+        moment = pd.Timestamp(current_time)
+        # With nothing open the mark is the realized balance.
+        self._candidate = (
+            moment.tz_localize("UTC") if moment.tzinfo is None else moment,
+            float(engine.executor.equity_curve[-1]["equity"]),
+            closed,
+        )
+
+    def point(self) -> dict[str, Any] | None:
+        if self.timestamp is None:
+            return None
+        return {"timestamp": self.timestamp.isoformat(), "equity": self.equity}
 
 
 def _identity(engine) -> str:
@@ -565,7 +620,10 @@ async def run_checkpointed_async(
                 fresh = copy.deepcopy(engine._constructor_arguments)
             except Exception as exc:
                 raise CheckpointError("source_cannot_prepare_fresh_fallback") from exc
-        trades, equity = await engine.run_async(_checkpoint_session=session)
+        flat_points = FlatPointObserver(engine)
+        trades, equity = await engine.run_async(
+            _checkpoint_session=session, _flat_points=flat_points
+        )
     except (CheckpointError, CheckpointDataError) as exc:
         if checkpoint is None:
             raise
@@ -574,7 +632,10 @@ async def run_checkpointed_async(
         if getattr(engine, "_has_run", False):
             engine.__init__(**fresh)
         session = CheckpointSession(engine, producer_fingerprint, generation_id, None, None)
-        trades, equity = await engine.run_async(_checkpoint_session=session)
+        flat_points = FlatPointObserver(engine)
+        trades, equity = await engine.run_async(
+            _checkpoint_session=session, _flat_points=flat_points
+        )
     logger.info(
         "backtest mode=%s reason=%s active_events=%s warmup_events=%s elapsed_seconds=%.3f",
         "fallback_full" if fallback_reason else ("resume" if session.saved else "full"),
@@ -593,4 +654,5 @@ async def run_checkpointed_async(
         session.warmup_events,
         tuple(session.warmup),
         time.monotonic() - started,
+        flat_points.point(),
     )

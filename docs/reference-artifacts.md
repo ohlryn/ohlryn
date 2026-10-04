@@ -58,6 +58,25 @@ only their missing suffix. Failed queries never extend observation coverage,
 and changed file contents invalidate the evidence. No paid data acquisition is
 part of this change.
 
+## Flat point
+
+`refresh.flat_point` records where a later refresh could restart rather than
+replay the whole history. It is the latest bar every strategy acts on after
+which the run held no position, and after whose next such bar it still held
+none, with nothing filled in between. The second condition exists because a
+restart does not read its first bar's signal: the bar after it must be one
+where nothing happened. A grid ladder resting while flat does not count as
+open: with no position the engine computes the ladder again on the next candle.
+
+The record holds that bar's `timestamp` (its open), the account `equity` there
+(all realized), and what restarting there assumes: `producer_fingerprint`
+(engine, runner and strategy source), `identity_fingerprint` (simulation
+settings) and `history_fingerprint`, a digest of every stored candle and funding
+row opening at or before `timestamp`. `null` means the run had no such bar, for
+example a position held from its second bar to the end, or a checkpoint resume
+that held one through all it replayed. Readers that do not know the field
+ignore it. Refreshes record it; none restarts from it yet.
+
 ## Dynamic historical universe
 
 sampletrend uses the current strategy parameters and selector, with a historical
