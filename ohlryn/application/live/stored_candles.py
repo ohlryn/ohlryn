@@ -14,15 +14,23 @@ live run cannot drift apart.
 
 from __future__ import annotations
 
+import logging
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import numpy as np
+
+from ohlryn._validation import SpecValidationError
 from ohlryn.backtest.engine.data import resolve_data_file
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.calendar import TradingCalendar
 from ohlryn.data.candles import CandleFrame
 from ohlryn.data.sources.tabular import NoCandlesOpen, load_local_tabular_candle_frame
+
+logger = logging.getLogger(__name__)
 
 #: What each market type's candle files are written as, which is the format the
 #: backtest loader reads them back in.
@@ -30,6 +38,26 @@ _STORAGE_FORMATS = {
     MarketType.STOCK: "parquet",
 }
 _DEFAULT_STORAGE_FORMAT = "feather"
+
+#: The whole normalized frame of each file a range read has opened, keyed by
+#: (path, its stat, instrument, timeframe). A console scroll re-reads the
+#: same file on every page; this is what stops it re-normalizing a stored
+#: file -- a BTC 15m file can hold hundreds of thousands of rows -- on each
+#: one. Bounded to a couple of series resident at a time, LRU by last touch.
+_RANGE_FRAME_CACHE: OrderedDict[tuple, CandleFrame] = OrderedDict()
+_RANGE_FRAME_CACHE_MAX = 2
+#: Several `asyncio.to_thread` workers can call `read_range` at once, as real
+#: OS threads -- not coroutines an event loop interleaves on its own, so an
+#: `asyncio.Lock` would not serialize them. Guards the whole lookup-load-
+#: evict sequence: a miss that is not serialized can have two threads load
+#: and insert the same key, and `move_to_end`/`popitem` racing on the same
+#: dict is a `KeyError` the route's `except` clause does not expect.
+_RANGE_FRAME_CACHE_LOCK = threading.Lock()
+
+
+def _file_stamp(path: Path) -> tuple[int, int, int, int]:
+    status = path.stat()
+    return (status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size)
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,6 +121,79 @@ class LocalCandleStore:
             # A file with nothing the calendar opens for has no head start to
             # give, which is what a file the store never had says too.
             return None
+
+    def read_range(
+        self,
+        instrument_id: str,
+        label: str,
+        timeframe: timedelta,
+        *,
+        start: datetime,
+        end: datetime,
+    ) -> CandleFrame | None:
+        """Stored candles with open time in ``[start, end)``, OHLCV only.
+
+        ``None`` is a missing file, an unreadable one (logged, not raised --
+        this is a console read off a run's own seed file, not a backtest's
+        declared data; one bad or absent file answers an empty window rather
+        than a 500), or a window this file simply holds nothing in -- a caller
+        reads all three the same way: there is nothing to add from the file.
+
+        The file is normalized once per (path, stat) and kept cached; a range
+        read slices that cached frame rather than reopening the file, so a
+        scroll back through history pays the file cost on its first page only.
+        """
+
+        path = resolve_data_file(
+            instrument_id,
+            label,
+            data_dir=self.directory,
+            exchange=self.exchange,
+            market_type=self.market_type,
+        )
+        if not path.is_file():
+            return None
+        try:
+            stamp = _file_stamp(path)
+        except OSError as exc:
+            logger.warning("stored candle file unreadable for %s %s: %s", instrument_id, label, exc)
+            return None
+        key = (path, stamp, instrument_id, timeframe)
+        with _RANGE_FRAME_CACHE_LOCK:
+            frame = _RANGE_FRAME_CACHE.get(key)
+            if frame is None:
+                try:
+                    storage_format = _STORAGE_FORMATS.get(self.market_type, _DEFAULT_STORAGE_FORMAT)
+                    frame = load_local_tabular_candle_frame(
+                        path,
+                        storage_format=storage_format,
+                        instrument_id=instrument_id,
+                        timeframe=timeframe,
+                    )
+                except (SpecValidationError, OSError, ValueError) as exc:
+                    logger.warning(
+                        "stored candle file unreadable for %s %s: %s", instrument_id, label, exc
+                    )
+                    return None
+                _RANGE_FRAME_CACHE[key] = frame
+                while len(_RANGE_FRAME_CACHE) > _RANGE_FRAME_CACHE_MAX:
+                    _RANGE_FRAME_CACHE.popitem(last=False)
+            _RANGE_FRAME_CACHE.move_to_end(key)
+        start_us = np.datetime64(start.astimezone(UTC).replace(tzinfo=None), "us")
+        end_us = np.datetime64(end.astimezone(UTC).replace(tzinfo=None), "us")
+        lo = int(np.searchsorted(frame.open_time, start_us, side="left"))
+        hi = int(np.searchsorted(frame.open_time, end_us, side="left"))
+        if hi <= lo:
+            return None
+        return CandleFrame.from_columns(
+            instrument_id,
+            timeframe,
+            frame.open_time[lo:hi],
+            {
+                name: getattr(frame, name)[lo:hi]
+                for name in ("open", "high", "low", "close", "volume")
+            },
+        )
 
 
 __all__ = ["LocalCandleStore"]

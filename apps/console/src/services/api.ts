@@ -133,17 +133,48 @@ export const getCandles = async (
     return response.data;
 };
 
+/**
+ * A scroll-back page of candles: `[start, end)`, memory with indicators where
+ * retained, the run's stored seed file (no indicators) before that. A
+ * different request shape from `getCandles`' `since`/`limit` -- the server
+ * answers it with `{candles, truncated}` rather than a bare array.
+ */
+export const getCandlesPeriod = async (
+    connection: BotConnection,
+    pair: string,
+    start: number,
+    end: number,
+    configName?: string,
+    signal?: AbortSignal,
+): Promise<{ candles: import('../types').Candle[]; truncated: boolean }> => {
+    const api = getApi(connection);
+    const encodedPair = encodeURIComponent(pair);
+    const params = new URLSearchParams({ start: String(start), end: String(end) });
+    if (configName) params.set('config', configName);
+    const response = await api.get(`/${encodedPair}/candles?${params.toString()}`, { signal });
+    const data = response.data;
+    // A server that does not know `start`/`end` ignores them rather than
+    // rejecting the request, and answers in its old shape -- a bare array --
+    // not the wrapper this mode expects. Normalized here, once, rather than
+    // every caller having to guard against both shapes.
+    return Array.isArray(data) ? { candles: data, truncated: false } : data;
+};
+
 export const getTrades = async (
     connection: BotConnection,
     pair: string,
     limit: number = 100,
     configName?: string,
     signal?: AbortSignal,
+    start?: number,
+    end?: number,
 ): Promise<import('../types').TradeHistory[]> => {
     const api = getApi(connection);
     const encodedPair = encodeURIComponent(pair);
     const params = new URLSearchParams({ limit: String(limit) });
     if (configName) params.set('config', configName);
+    if (start !== undefined) params.set('start', String(start));
+    if (end !== undefined) params.set('end', String(end));
     const response = await api.get(`/${encodedPair}/trades?${params.toString()}`, { signal });
     return response.data;
 };
@@ -274,11 +305,15 @@ export const getRiskStatusByConfig = async (
     pair?: string,
     includeTrades?: 'step1' | 'step2' | 'both',
     signal?: AbortSignal,
+    start?: number,
+    end?: number,
 ): Promise<import('../types').RiskStatus> => {
     const api = getApi(connection);
     const params = new URLSearchParams({ config });
     if (pair) params.set('pair', pair);
     if (includeTrades) params.set('include_trades', includeTrades);
+    if (start !== undefined) params.set('start', String(start));
+    if (end !== undefined) params.set('end', String(end));
     const response = await api.get(`/risk_status?${params.toString()}`, { signal });
     return response.data;
 };

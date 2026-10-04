@@ -34,3 +34,22 @@ export function mergeCandles(existing: Candle[], incoming: Candle[]): Candle[] {
     }
     return [...existing.slice(0, keep), ...incoming];
 }
+
+/**
+ * `existing` with `older` bars laid in front of its head.
+ *
+ * A scroll-back page is asked for strictly before the earliest bar already
+ * held, so only bars that are still earlier than that are kept -- a server
+ * too old to know `start`/`end` answers with its usual recent window, which
+ * this drops in full rather than splice in as something older. Nothing to
+ * add returns `existing` itself, the same "no bar, no render" contract
+ * `mergeCandles` keeps for a poll that found nothing new.
+ */
+export function prependCandles(existing: Candle[], older: Candle[]): Candle[] {
+    if (older.length === 0) return existing;
+    if (existing.length === 0) return older;
+    const before = existing[0].time;
+    const leading = older.filter(candle => candle.time < before);
+    if (leading.length === 0) return existing;
+    return [...leading, ...existing];
+}

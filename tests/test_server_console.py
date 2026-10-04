@@ -1,5 +1,6 @@
 """Existing UI DTOs read real canonical artifacts without opening a writer."""
 
+import contextlib
 import json
 from datetime import UTC, datetime, timedelta
 
@@ -2657,10 +2658,10 @@ def test_risk_trades_answer_is_the_one_whose_key_matched(runtime, monkeypatch):
 
     class SwapsWhileComparing(Matches):
         def __eq__(self, _other):
-            slot[0] = ((Matches(),) * 4, other)
+            slot[0] = ((Matches(),) * 6, other)
             return True
 
-    slot[0] = ((SwapsWhileComparing(), Matches(), Matches(), Matches()), matched)
+    slot[0] = ((SwapsWhileComparing(), *((Matches(),) * 5)), matched)
     status = read_reference_status_for(references, identity, pair="BTCUSDT")
 
     assert (status["vanilla_trades"], status["simulated_trades"]) == (["matched"], ["matched"])
@@ -2674,3 +2675,527 @@ def read_reference_status_for(references, identity, **kwargs):
     )
     assert status["availability"]["reference"] == "available", status["reference_reason"]
     return status
+
+
+# --- C6: period-windowed candles, trades and reference trades ---------------
+
+
+@contextlib.contextmanager
+def _analyzed_fixture_btc(rows):
+    """Publish an operator document for `fixture`/BTC and these analysed rows.
+
+    The candle route refuses before it ever asks `analyzed_rows` unless the
+    run has published at least one tick (`history`/`history_window` both read
+    `operator()` first) -- so a period-window test needs this too, not just
+    the accessor `operator_history`/`operator_reader` wire for the plain path.
+    """
+
+    data = {
+        "strategies": [
+            {
+                "strategy_id": "fixture",
+                "charts": {},
+                "instruments": [{"instrument_id": "BTC/USDT:USDT", "analyzed": True}],
+                "selection": {
+                    "capability": "candle",
+                    "instruments": ["BTC/USDT:USDT"],
+                    "candidates": [],
+                    "selected": [],
+                    "held": [],
+                },
+            }
+        ],
+        "streams": {},
+        "risk": {"enabled": False, "strategies": []},
+    }
+    _CURRENT["document"] = data
+    _SOURCES["analyzed_rows"] = rows_accessor({("fixture", "BTC/USDT:USDT"): rows})
+    try:
+        yield
+    finally:
+        _CURRENT["document"] = None
+        _SOURCES["analyzed_rows"] = None
+
+
+def _write_stored_candles(data_dir, instrument_id, label, opened, closes):
+    """A stored seed file at the same path the live run's own seed reads."""
+
+    import pandas as pd
+
+    from ohlryn.backtest.engine.data import resolve_data_file
+    from ohlryn.backtest.engine.market import MarketType
+
+    file_path = resolve_data_file(
+        instrument_id, label, data_dir=data_dir, exchange="binance", market_type=MarketType.CRYPTO
+    )
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "date": opened,
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [1.0] * len(closes),
+        }
+    ).to_feather(file_path)
+    return file_path
+
+
+@pytest.mark.asyncio
+async def test_candles_period_window_merges_file_and_memory_with_memory_winning_at_the_boundary(
+    runtime, monkeypatch, tmp_path
+):
+    """메모리가 비지 않은 뒤쪽은 메모리에서, 그 앞은 저장 파일에서 받아 하나로 잇는다."""
+
+    import pandas as pd
+
+    path, root, now = runtime
+    monkeypatch.setenv("OHLRYN_ROOT", str(tmp_path / "ohlryn_root"))
+
+    memory_start = datetime(2024, 1, 2, 21, tzinfo=UTC)
+    # Memory retains hours 21-24; the request only covers up to (not including)
+    # hour 24, so that last row must not survive the period's own end bound --
+    # `since` alone would not stop it, as nothing asked memory for an upper one.
+    memory_rows = [
+        {
+            "date": (memory_start + timedelta(hours=i)).isoformat(),
+            "open": 200 + i,
+            "high": 200 + i,
+            "low": 200 + i,
+            "close": 200 + i,
+            "volume": 1,
+        }
+        for i in range(4)
+    ]
+    # The file covers hours 18-23; memory covers 21-23, so the file is only
+    # asked for the 18-21 gap and the overlapping file rows must not survive.
+    file_opened = pd.date_range(
+        datetime(2024, 1, 2, 18, tzinfo=UTC), periods=6, freq="1h", tz="UTC"
+    )
+    file_closes = [float(100 + i) for i in range(6)]
+    _write_stored_candles(
+        tmp_path / "ohlryn_root" / "data", "BTC/USDT:USDT", "1h", file_opened, file_closes
+    )
+
+    start = int(file_opened[0].timestamp())
+    end = int((memory_start + timedelta(hours=3)).timestamp())
+
+    with _analyzed_fixture_btc(memory_rows):
+        async with client_for(path) as client:
+            response = await client.get(
+                f"/api/v1/console/BTCUSDT/candles?config=fixture&start={start}&end={end}"
+            )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["truncated"] is False
+    rows = body["candles"]
+    times = [row["time"] for row in rows]
+    assert times == sorted(times)
+    assert len(times) == len(set(times)), "memory and file rows duplicated at the boundary"
+    assert len(rows) == 6
+    assert times[0] == int(file_opened[0].timestamp())
+    assert times[-1] == int((memory_start + timedelta(hours=2)).timestamp())
+    # File-only bars (before memory's reach) have no indicators.
+    assert rows[0]["indicators"] == {}
+    # The boundary bar at hour 21 came from memory (close=200), not the file's
+    # overlapping row at the same hour (close=103).
+    boundary = next(row for row in rows if row["time"] == int(memory_start.timestamp()))
+    assert boundary["close"] == 200
+
+
+@pytest.mark.asyncio
+async def test_candles_period_with_no_file_and_nothing_retained_there_is_just_empty(
+    runtime, monkeypatch, tmp_path
+):
+    """저장 파일이 없으면 그 구간은 빈 목록으로 답한다. 500이 아니다."""
+
+    path, root, now = runtime
+    monkeypatch.setenv("OHLRYN_ROOT", str(tmp_path / "ohlryn_root"))
+    memory_start = datetime(2024, 1, 2, 21, tzinfo=UTC)
+
+    start = int((memory_start - timedelta(hours=10)).timestamp())
+    end = int(memory_start.timestamp())
+    with _analyzed_fixture_btc([]):
+        async with client_for(path) as client:
+            response = await client.get(
+                f"/api/v1/console/BTCUSDT/candles?config=fixture&start={start}&end={end}"
+            )
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"candles": [], "truncated": False}
+
+
+@pytest.mark.asyncio
+async def test_candles_period_truncates_at_the_ceiling_and_says_so(runtime, monkeypatch, tmp_path):
+    """기간 안의 메모리 행이 5,000을 넘으면 잘렸다고 응답에서 알린다."""
+
+    path, root, now = runtime
+    monkeypatch.setenv("OHLRYN_ROOT", str(tmp_path / "ohlryn_root"))
+    window_start = datetime(2024, 1, 1, tzinfo=UTC)
+    many_rows = [
+        {
+            "date": (window_start + timedelta(minutes=i)).isoformat(),
+            "open": 1,
+            "high": 1,
+            "low": 1,
+            "close": 1,
+            "volume": 1,
+        }
+        for i in range(5001)
+    ]
+    start = int(window_start.timestamp())
+    end = int((window_start + timedelta(minutes=6000)).timestamp())
+    with _analyzed_fixture_btc(many_rows):
+        async with client_for(path) as client:
+            response = await client.get(
+                f"/api/v1/console/BTCUSDT/candles?config=fixture&start={start}&end={end}"
+            )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["truncated"] is True
+    rows = body["candles"]
+    assert len(rows) == 5000
+    # Kept from the recent (end-ward) side -- the same side a truncated
+    # stored-file gap keeps -- so the dropped bar is the period's oldest one.
+    assert rows[0]["time"] == int((window_start + timedelta(minutes=1)).timestamp())
+    assert rows[-1]["time"] == int((window_start + timedelta(minutes=5000)).timestamp())
+
+
+@pytest.mark.asyncio
+async def test_candles_period_reaches_memory_rows_at_the_start_of_a_long_retained_window(
+    runtime, monkeypatch, tmp_path
+):
+    """메모리 보관이 5,000봉을 넘게 길어도 start 쪽 구간의 메모리 행을 놓치지 않는다 (C6-R S-M2).
+
+    `analyzed_rows(since=start, limit=N)`은 since 이후 "최신" N개를 준다 --
+    기간의 끝(end)이 아니라 지금(now)에 가까운 쪽이다. 보관이 요청 구간보다
+    길면 그 N개가 통째로 end 밖에 있어 기간 안의 메모리 행이 사라진다.
+    """
+
+    path, root, now = runtime
+    monkeypatch.setenv("OHLRYN_ROOT", str(tmp_path / "ohlryn_root"))
+    window_start = datetime(2024, 1, 1, tzinfo=UTC)
+    # Memory retains 6,000 hourly bars -- more than the request ceiling --
+    # reaching well past the 1,000-hour period this request actually asks for.
+    long_memory = [
+        {
+            "date": (window_start + timedelta(hours=i)).isoformat(),
+            "open": i,
+            "high": i,
+            "low": i,
+            "close": i,
+            "volume": 1,
+        }
+        for i in range(6000)
+    ]
+    start = int(window_start.timestamp())
+    end = int((window_start + timedelta(hours=1000)).timestamp())
+    with _analyzed_fixture_btc(long_memory):
+        async with client_for(path) as client:
+            response = await client.get(
+                f"/api/v1/console/BTCUSDT/candles?config=fixture&start={start}&end={end}"
+            )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    rows = body["candles"]
+    assert body["truncated"] is False
+    assert len(rows) == 1000
+    assert rows[0]["time"] == int(window_start.timestamp())
+    assert rows[-1]["time"] == int((window_start + timedelta(hours=999)).timestamp())
+
+
+@pytest.mark.asyncio
+async def test_candles_period_caps_the_file_side_too_and_keeps_the_recent_end(
+    runtime, monkeypatch, tmp_path
+):
+    """파일 구간도 남은 예산으로 자르고, 메모리에 가까운(최근) 쪽을 남긴다 (C6-R S-C1).
+
+    고친 전에는 파일 쪽 변환에 상한이 없어, 큰 기간 요청 하나로 파일의 수십만
+    행이 이벤트 루프 위에서(스레드로 나가는 것은 읽기뿐) dict로 변환됐다.
+    """
+
+    import pandas as pd
+
+    path, root, now = runtime
+    monkeypatch.setenv("OHLRYN_ROOT", str(tmp_path / "ohlryn_root"))
+
+    memory_start = datetime(2025, 1, 1, tzinfo=UTC)
+    memory_rows = [
+        {
+            "date": (memory_start + timedelta(hours=i)).isoformat(),
+            "open": 900 + i,
+            "high": 900 + i,
+            "low": 900 + i,
+            "close": 900 + i,
+            "volume": 1,
+        }
+        for i in range(100)
+    ]
+    # The file holds far more than the 4,900-bar budget remaining after
+    # memory's 100 rows -- the requested period spans all 6,000 of its bars.
+    file_opened = pd.date_range(
+        memory_start - timedelta(hours=6000), periods=6000, freq="1h", tz="UTC"
+    )
+    file_closes = [float(i) for i in range(6000)]
+    _write_stored_candles(
+        tmp_path / "ohlryn_root" / "data", "BTC/USDT:USDT", "1h", file_opened, file_closes
+    )
+
+    start = int(file_opened[0].timestamp())
+    end = int((memory_start + timedelta(hours=100)).timestamp())
+    with _analyzed_fixture_btc(memory_rows):
+        async with client_for(path) as client:
+            response = await client.get(
+                f"/api/v1/console/BTCUSDT/candles?config=fixture&start={start}&end={end}"
+            )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    rows = body["candles"]
+    assert body["truncated"] is True
+    assert len(rows) == 5000
+    file_only = rows[: len(rows) - len(memory_rows)]
+    assert len(file_only) == 4900
+    # The kept file rows are the 4,900 most recent ones -- right up against
+    # where memory begins -- not the 4,900 oldest.
+    assert file_only[-1]["time"] == int((memory_start - timedelta(hours=1)).timestamp())
+    assert file_only[0]["time"] == int((memory_start - timedelta(hours=4900)).timestamp())
+
+
+@pytest.mark.asyncio
+async def test_candles_period_skips_the_file_read_when_memory_alone_fills_the_ceiling(
+    runtime, monkeypatch, tmp_path, caplog
+):
+    """메모리만으로 이미 상한을 채우면 파일을 읽지 않고도 잘렸음을 안다 (C6-R S-C1).
+
+    파일을 실제로 읽었는지는 깨진 파일을 둬서 간접적으로 확인한다: 읽혔다면
+    경고 로그가 남고, 건너뛰었다면 남지 않는다.
+    """
+
+    from ohlryn.backtest.engine.data import resolve_data_file
+    from ohlryn.backtest.engine.market import MarketType
+
+    path, root, now = runtime
+    monkeypatch.setenv("OHLRYN_ROOT", str(tmp_path / "ohlryn_root"))
+
+    memory_start = datetime(2025, 1, 1, tzinfo=UTC)
+    full_memory = [
+        {
+            "date": (memory_start + timedelta(hours=i)).isoformat(),
+            "open": i,
+            "high": i,
+            "low": i,
+            "close": i,
+            "volume": 1,
+        }
+        for i in range(5000)
+    ]
+    broken_path = resolve_data_file(
+        "BTC/USDT:USDT",
+        "1h",
+        data_dir=tmp_path / "ohlryn_root" / "data",
+        exchange="binance",
+        market_type=MarketType.CRYPTO,
+    )
+    broken_path.parent.mkdir(parents=True, exist_ok=True)
+    broken_path.write_bytes(b"not a feather file")
+
+    start = int((memory_start - timedelta(hours=10)).timestamp())
+    end = int((memory_start + timedelta(hours=5000)).timestamp())
+    with _analyzed_fixture_btc(full_memory), caplog.at_level("WARNING"):
+        async with client_for(path) as client:
+            response = await client.get(
+                f"/api/v1/console/BTCUSDT/candles?config=fixture&start={start}&end={end}"
+            )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["truncated"] is True
+    assert len(body["candles"]) == 5000
+    assert "unreadable" not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_candles_rejects_a_since_that_is_explicitly_zero_combined_with_a_period(runtime):
+    """`since=0`도 명시적으로 준 것이라 기간과 함께 오면 422다."""
+
+    path, root, now = runtime
+    with _analyzed_fixture_btc([]):
+        async with client_for(path) as client:
+            response = await client.get(
+                "/api/v1/console/BTCUSDT/candles?config=fixture&since=0&start=1&end=2"
+            )
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+async def test_candles_rejects_an_end_outside_what_a_datetime_can_hold(runtime):
+    """감당 못 할 epoch 값은 422다 -- fromtimestamp 오버플로로 500이 나지 않는다."""
+
+    path, root, now = runtime
+    with _analyzed_fixture_btc([]):
+        async with client_for(path) as client:
+            response = await client.get(
+                "/api/v1/console/BTCUSDT/candles?config=fixture&start=0&end=99999999999999999999"
+            )
+    assert response.status_code == 422, response.text
+
+
+@pytest.mark.asyncio
+async def test_candles_period_rejects_since_and_a_one_sided_or_backwards_range(runtime):
+    path, root, now = runtime
+    with _analyzed_fixture_btc([]):
+        async with client_for(path) as client:
+            combined = await client.get(
+                "/api/v1/console/BTCUSDT/candles?config=fixture&since=1&start=1&end=2"
+            )
+            assert combined.status_code == 422, combined.text
+
+            one_sided = await client.get("/api/v1/console/BTCUSDT/candles?config=fixture&start=1")
+            assert one_sided.status_code == 422, one_sided.text
+
+            backwards = await client.get(
+                "/api/v1/console/BTCUSDT/candles?config=fixture&start=10&end=5"
+            )
+            assert backwards.status_code == 422, backwards.text
+
+            # No period params at all is still the legacy, unwrapped shape.
+            legacy = await client.get("/api/v1/console/BTCUSDT/candles?config=fixture")
+            assert legacy.status_code == 200, legacy.text
+            assert legacy.json() == []
+
+
+@pytest.mark.asyncio
+async def test_pair_trades_period_keeps_only_trades_overlapping_it_including_open_ones(runtime):
+    """기간과 겹치는 거래만 준다: 가로지르는 거래와 미청산 거래도 포함."""
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.models.trade import PositionSide, Trade
+
+    path, root, now = runtime
+    period_start = now - timedelta(days=10)
+    period_end = now - timedelta(days=5)
+
+    def closed(entry_offset_days, exit_offset_days, pnl):
+        return Trade(
+            pair="BTC/USDT:USDT",
+            strategy_id="fixture",
+            side=PositionSide.LONG,
+            entry_date=now - timedelta(days=entry_offset_days),
+            entry_price=100,
+            stake_amount=100,
+            amount=1,
+            leverage=1,
+            is_open=False,
+            exit_date=now - timedelta(days=exit_offset_days),
+            exit_price=110,
+            pnl=pnl,
+        )
+
+    before_period = closed(20, 15, 1)  # entirely before the period: excluded
+    crosses_into_start = closed(12, 7, 2)  # exits inside the period: kept
+    inside_period = closed(8, 6, 3)  # entirely inside the period: kept
+    crosses_out_of_end = closed(6, 2, 4)  # enters inside, exits after: kept
+    after_period = closed(3, 1, 5)  # entirely after the period: excluded
+
+    def opened_at(entry_offset_days):
+        return Trade(
+            pair="BTC/USDT:USDT",
+            strategy_id="fixture",
+            side=PositionSide.LONG,
+            entry_date=now - timedelta(days=entry_offset_days),
+            entry_price=100,
+            stake_amount=100,
+            amount=1,
+            leverage=1,
+            is_open=True,
+        )
+
+    open_inside_period = opened_at(9)  # entered inside the period, never exited: kept
+    open_after_period = opened_at(1)  # entered after the period ends: excluded
+
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        for trade in (
+            before_period,
+            crosses_into_start,
+            inside_period,
+            crosses_out_of_end,
+            after_period,
+            open_inside_period,
+            open_after_period,
+        ):
+            await store.save_trade(trade)
+    finally:
+        store.close()
+
+    start = int(period_start.timestamp())
+    end = int(period_end.timestamp())
+    async with client_for(path) as client:
+        response = await client.get(
+            f"/api/v1/console/BTCUSDT/trades?config=fixture&start={start}&end={end}"
+        )
+
+    assert response.status_code == 200, response.text
+    entry_times = {row["entry_time"] for row in response.json()}
+    assert entry_times == {
+        crosses_into_start.entry_date.isoformat(),
+        inside_period.entry_date.isoformat(),
+        crosses_out_of_end.entry_date.isoformat(),
+        open_inside_period.entry_date.isoformat(),
+    }
+
+
+@pytest.mark.asyncio
+async def test_risk_status_period_keeps_only_overlapping_reference_trades(runtime):
+    """백테스트 거래도 기간과 겹치는 것만 준다. 기간이 없으면 전체를 그대로 준다."""
+
+    from ohlryn.models.trade import PositionSide, Trade
+
+    path, root, now = runtime
+    references = root.parent / "references"
+    references.mkdir()
+
+    def trade(entry_offset_days):
+        return Trade(
+            pair="BTC/USDT:USDT",
+            strategy_id="fixture",
+            side=PositionSide.LONG,
+            entry_date=now - timedelta(days=entry_offset_days),
+            entry_price=100,
+            stake_amount=100,
+            amount=1,
+            leverage=1,
+            is_open=False,
+            exit_date=now - timedelta(days=entry_offset_days - 1),
+            exit_price=110,
+            pnl=entry_offset_days,
+        )
+
+    inside = trade(8)
+    outside = trade(20)
+    document = {**reference_metadata(path, now), "trades": [inside.to_dict(), outside.to_dict()]}
+    (references / "fixture.ref.json").write_text(json.dumps(document))
+
+    period_start = now - timedelta(days=10)
+    period_end = now - timedelta(days=5)
+    async with client_for(path, reference_directory=references) as client:
+        windowed = await client.get(
+            "/api/v1/console/risk_status"
+            f"?config=fixture&pair=BTCUSDT&include_trades=step1"
+            f"&start={int(period_start.timestamp())}&end={int(period_end.timestamp())}"
+        )
+        assert windowed.status_code == 200, windowed.text
+        windowed_pnls = {t["pnl"] for t in windowed.json()["vanilla_trades"]}
+        assert windowed_pnls == {8}
+
+        unwindowed = await client.get(
+            "/api/v1/console/risk_status?config=fixture&pair=BTCUSDT&include_trades=step1"
+        )
+        assert unwindowed.status_code == 200, unwindowed.text
+        unwindowed_pnls = {t["pnl"] for t in unwindowed.json()["vanilla_trades"]}
+        assert unwindowed_pnls == {8, 20}

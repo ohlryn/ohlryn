@@ -1,12 +1,12 @@
 import { create } from 'zustand';
 import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance } from '../types';
-import { getBots, getBotDetail, controlBot, controlTrader, getCandles, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
+import { getBots, getBotDetail, controlBot, controlTrader, getCandles, getCandlesPeriod, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
 import { useConnectionStore } from './connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
 import { getApiErrorDetail, getErrorCode, getErrorMessage, getHttpStatus, isAbortError } from '../utils/errors';
 import { startVisiblePolling } from '../utils/pageVisibility';
 import { commandKey, type CommandStates } from '../utils/commands';
-import { mergeCandles } from '../utils/candles';
+import { mergeCandles, prependCandles } from '../utils/candles';
 
 export interface BotStatusWithConnection extends BotStatus {
     connectionId: string;
@@ -43,6 +43,16 @@ interface BotState {
     stopPolling: () => void;
     selectBot: (connectionId: string, pair: string, configName?: string) => Promise<void>;
     refreshBot: (connectionId: string, pair: string, configName?: string) => Promise<void>;
+    /**
+     * One scroll-back page of candles for the current selection: `[start, end)`,
+     * laid in front of what is already held. Resolves to whether any bar was
+     * actually added -- false for an empty answer or one a stale/aborted or
+     * since-switched-away request must not apply.
+     */
+    fetchOlderCandles: (
+        connectionId: string, pair: string, configName: string | undefined,
+        start: number, end: number, signal: AbortSignal,
+    ) => Promise<boolean>;
     cancelInflight: () => void;
     startBot: (connectionId: string) => Promise<void>;
     stopBot: (connectionId: string) => Promise<void>;
@@ -251,7 +261,12 @@ export const useBotStore = create<BotState>((set, get) => ({
                     });
                 }),
                 getCandles(conn, pair, INITIAL_CANDLE_LIMIT, remembered.at(-1)?.time ?? 0, controller.signal, configName).then(candles => {
-                    if (!controller.signal.aborted) set({ selectedBotCandles: mergeCandles(remembered, candles) });
+                    // Merged against current state, not the `remembered` snapshot:
+                    // the same staleness this selection's own detail/candle load
+                    // cannot yet race (nothing is interactive before it resolves),
+                    // but keeping the same shape as `loadRefresh` avoids the bug
+                    // reappearing if this ever starts racing another writer.
+                    if (!controller.signal.aborted) set(state => ({ selectedBotCandles: mergeCandles(state.selectedBotCandles, candles) }));
                 }),
             ]);
         } catch (err) {
@@ -291,6 +306,30 @@ export const useBotStore = create<BotState>((set, get) => ({
         });
         queuedRefresh = queued;
         return queued.promise;
+    },
+
+    fetchOlderCandles: async (connectionId, pair, configName, start, end, signal) => {
+        const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
+        if (!conn) return false;
+        const key = selectionKey(connectionId, pair, configName);
+        try {
+            const { candles } = await getCandlesPeriod(conn, pair, start, end, configName, signal);
+            if (signal.aborted || key !== selectedKey || candles.length === 0) return false;
+            let added = false;
+            set(state => {
+                const merged = prependCandles(state.selectedBotCandles, candles);
+                added = merged !== state.selectedBotCandles;
+                return added ? { selectedBotCandles: merged } : {};
+            });
+            return added;
+        } catch (err) {
+            if (isAbortError(err)) return false;
+            // A real failure (timeout, 5xx) is not the same answer as "this
+            // period has no bars": a caller counting empties toward "no more
+            // history" must not count this with them, or a transient failure
+            // permanently stops the scroll where a retry would have worked.
+            throw err;
+        }
     },
 
     cancelInflight: () => {
@@ -486,15 +525,19 @@ async function loadRefresh({ connectionId, pair, configName }: RefreshTarget): P
         const current = get().selectedBotDetail;
         if (!isCurrentBotSelection(current, pair, configName)) return;
 
-        set({
+        set(state => ({
             selectedBotDetail: detail,
-            selectedBotCandles: mergeCandles(existing, newCandles),
+            // Merged against the *current* candles, not the snapshot taken
+            // before this request started: a scroll-back page can have
+            // prepended older bars while this was in flight, and merging
+            // against the stale snapshot would silently drop them.
+            selectedBotCandles: mergeCandles(state.selectedBotCandles, newCandles),
             error: null,
             connectionStatuses: {
-                ...get().connectionStatuses,
+                ...state.connectionStatuses,
                 [connectionId]: { status: 'connected', lastSeen: Date.now() },
             },
-        });
+        }));
     } catch (err) {
         if (isAbortError(err)) return;
         set({

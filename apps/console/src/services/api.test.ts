@@ -1,7 +1,7 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, deleteManualCashFlowWindow } from './api';
+import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, deleteManualCashFlowWindow, getCandlesPeriod } from './api';
 
 const connection = { id: 'surface-test', name: 'Bot A', url: 'http://localhost:18010', username: 'operator', password: 'fixture' };
 const adapter = axios.defaults.adapter;
@@ -142,4 +142,24 @@ it('fresh 요청은 이미 진행 중인 요청과 합치지 않는다', async (
     await Promise.all([getAllPositions(connection), getAllPositions(connection, undefined, { fresh: true })]);
 
     expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it('기간 캔들 요청에 구버전 서버가 기간을 무시한 맨 배열로 답해도 깨지지 않는다(C6-R Minor)', async () => {
+    // A server that does not know start/end ignores them and answers in its
+    // old shape -- a bare array, never the {candles, truncated} wrapper.
+    const legacyCandles = [{ time: 1, open: 1, high: 1, low: 1, close: 1, volume: 1 }];
+    axios.defaults.adapter = async config => reply(config, legacyCandles);
+
+    const result = await getCandlesPeriod(connection, 'BTC/USDT:USDT', 0, 100);
+
+    expect(result).toEqual({ candles: legacyCandles, truncated: false });
+});
+
+it('기간 캔들 요청에 새 서버가 {candles, truncated}로 답하면 그대로 돌려준다', async () => {
+    const body = { candles: [{ time: 1, open: 1, high: 1, low: 1, close: 1, volume: 1 }], truncated: true };
+    axios.defaults.adapter = async config => reply(config, body);
+
+    const result = await getCandlesPeriod(connection, 'BTC/USDT:USDT', 0, 100);
+
+    expect(result).toEqual(body);
 });

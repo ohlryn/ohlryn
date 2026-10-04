@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
@@ -40,6 +41,7 @@ from ohlryn.application.live.observation import Availability, ObservationValue, 
 from ohlryn.application.live.performance import read_funding_availability
 from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
 from ohlryn.application.live.trade_store import read_live_trade_snapshot
+from ohlryn.data import parse_timeframe
 from ohlryn.live import is_compact_grid_order_id
 from ohlryn.reference import build_reference_identity
 from ohlryn.server.console.capital import with_capital
@@ -81,6 +83,8 @@ AnalyzedRows = Callable[..., list[dict[str, Any]] | None]
 #: window" is bounded by the maximum this route already declares it will serve.
 _MAX_ANALYSED_BARS = 5000
 
+logger = logging.getLogger(__name__)
+
 #: What the screen rounds a price with when the venue has not said how. Two,
 #: which is what the pre-Ohlryn path defaulted to. It is a display choice, not
 #: a claim about the instrument -- the engine reports `None` and this decides
@@ -92,6 +96,51 @@ def _unavailable(section: str, reason: str) -> HTTPException:
     return HTTPException(
         503, detail={"availability": "unavailable", "section": section, "reason": reason}
     )
+
+
+def _epoch_to_utc(value: int, *, field: str) -> datetime:
+    """`value` as a UTC instant, refused as 422 rather than overflowing to 500.
+
+    `datetime.fromtimestamp` raises `OverflowError`/`OSError`/`ValueError` for
+    an epoch second outside what a `datetime` can hold; a caller-supplied
+    period bound is exactly the kind of value nothing upstream already
+    bounded, so the refusal belongs to the request, not to the handler.
+    """
+
+    try:
+        return datetime.fromtimestamp(value, UTC)
+    except (OverflowError, OSError, ValueError) as exc:
+        raise HTTPException(422, f"{field}: not a valid epoch second") from exc
+
+
+def _read_stored_file_rows(store, instrument_id, label, start, end, limit):
+    """The stored file's OHLCV rows in ``[start, end)``, bounded to the most
+    recent ``limit`` of them -- the side nearer memory, which is what a
+    truncated period keeps everywhere else in this route.
+
+    Runs entirely off the loop (`asyncio.to_thread` wraps this whole
+    function, not just the read): the frame this slices can hold hundreds of
+    thousands of rows, and converting even a bounded slice of it to dicts is
+    synchronous work the trading tick must not wait on.
+    """
+
+    frame = store.read_range(instrument_id, label, parse_timeframe(label), start=start, end=end)
+    if frame is None:
+        return [], False
+    truncated = len(frame) > limit
+    lo = len(frame) - limit if truncated else 0
+    rows = [
+        {
+            "date": frame.open_time_at(i).isoformat(),
+            "open": float(frame.open[i]),
+            "high": float(frame.high[i]),
+            "low": float(frame.low[i]),
+            "close": float(frame.close[i]),
+            "volume": float(frame.volume[i]),
+        }
+        for i in range(lo, len(frame))
+    ]
+    return rows, truncated
 
 
 def _value(section: str, value: ObservationValue):
@@ -107,7 +156,28 @@ def _balance(account):
     }
 
 
-def _matching(rows, *, pair=None, strategy_id=None, is_open=None, pairs=(), strategy_ids=()):
+def _overlaps_period(trade, start, end) -> bool:
+    """Whether a trade's lifetime touches ``[start, end)``: entered before
+    `end`, and either still open or exited no earlier than `start`."""
+
+    if end is not None and trade.entry_date >= end:
+        return False
+    if start is not None and trade.exit_date is not None and trade.exit_date < start:
+        return False
+    return True
+
+
+def _matching(
+    rows,
+    *,
+    pair=None,
+    strategy_id=None,
+    is_open=None,
+    pairs=(),
+    strategy_ids=(),
+    start=None,
+    end=None,
+):
     return [
         (trade, cost)
         for trade, cost in rows
@@ -116,6 +186,7 @@ def _matching(rows, *, pair=None, strategy_id=None, is_open=None, pairs=(), stra
         and (is_open is None or trade.is_open == is_open)
         and (not pairs or trade.pair in pairs)
         and (not strategy_ids or trade.strategy_id in strategy_ids)
+        and (start is None and end is None or _overlaps_period(trade, start, end))
     ]
 
 
@@ -198,6 +269,67 @@ class _Runtime:
         )
         return rows, charts
 
+    async def history_window(self, strategy, symbol, *, start, end):
+        """Candles in ``[start, end)``: memory with indicators where retained,
+        the run's stored seed file (OHLCV only, no indicators) before that.
+
+        The run always retains a *suffix* of history -- its newest bars -- so
+        asking the same accessor `history` uses for everything from `start`
+        onward, then keeping only what is still before `end`, already answers
+        where memory's coverage of this window begins: at the first row it
+        hands back, or not at all if it hands back nothing. Anything earlier
+        than that, down to `start`, is the gap the stored file is asked to
+        fill -- without a second accessor for "how far back does memory go".
+
+        Returns ``(rows, charts, truncated)``. `truncated` says the memory
+        slice alone reached the request ceiling, so the period's oldest bars
+        were not reached from memory (the caller still asks the file for the
+        file-side gap it can compute from what did come back).
+        """
+
+        snapshot = await self.operator()
+        observed = self.operator_strategy(snapshot, strategy.strategy_id) if snapshot else None
+        charts = charts_for(observed, symbol) if observed else {}
+        memory_rows: list[dict[str, Any]] = []
+        truncated = False
+        if self._analyzed_rows is not None:
+            # Unbounded from `start`, not capped at the accessor: a bounded
+            # `limit` takes the *newest* rows after `start`, the wrong end for
+            # a request asking for the window right after `start`. A run
+            # retaining more than the ceiling would otherwise answer with rows
+            # nobody asked for while silently dropping the ones that were.
+            fetched = await asyncio.to_thread(
+                self._analyzed_rows, strategy.strategy_id, symbol, since=start, limit=0
+            )
+            if fetched:
+                # Filtered to the period before the cap, not after: the cap
+                # has to bound what is actually inside `[start, end)`, not an
+                # arbitrary prefix of everything retained from `start` on
+                # (which usually reaches past `end`, into bars nobody asked
+                # for). Kept from the recent end when it still overflows --
+                # the same side the stored-file gap below keeps, so a period
+                # too wide for either source is truncated the same way on
+                # both.
+                in_period = [row for row in fetched if datetime.fromisoformat(row["date"]) < end]
+                truncated = len(in_period) > _MAX_ANALYSED_BARS
+                memory_rows = in_period[-_MAX_ANALYSED_BARS:] if truncated else in_period
+        gap_end = datetime.fromisoformat(memory_rows[0]["date"]) if memory_rows else end
+        file_rows: list[dict[str, Any]] = []
+        store = self.config.candle_store
+        remaining = _MAX_ANALYSED_BARS - len(memory_rows)
+        if store is not None and gap_end > start:
+            if remaining <= 0:
+                # The memory side alone already reached the ceiling; the file
+                # read is skipped rather than paid for and then discarded.
+                truncated = True
+            else:
+                label = strategy.requirements.primary_timeframe
+                file_rows, file_truncated = await asyncio.to_thread(
+                    _read_stored_file_rows, store, symbol, label, start, gap_end, remaining
+                )
+                truncated = truncated or file_truncated
+        return [*file_rows, *memory_rows], charts, truncated
+
     async def has_analysis(self, strategy_id, instrument_id):
         """Whether this run holds at least one analysed row for this instrument.
 
@@ -254,7 +386,17 @@ class _Runtime:
         except (OSError, ValueError):
             raise _unavailable("control", "control-state-unreadable") from None
 
-    async def trades(self, *, pair=None, strategy_id=None, is_open=None, pairs=(), strategy_ids=()):
+    async def trades(
+        self,
+        *,
+        pair=None,
+        strategy_id=None,
+        is_open=None,
+        pairs=(),
+        strategy_ids=(),
+        start=None,
+        end=None,
+    ):
         """Closed and open trades, read straight from the ledger that records them.
 
         Nothing here asks the process what it is doing first. Three checks used
@@ -307,6 +449,8 @@ class _Runtime:
             is_open=is_open,
             pairs=pairs,
             strategy_ids=strategy_ids,
+            start=start,
+            end=end,
         )
 
     async def positions(
@@ -650,7 +794,19 @@ def create_router(
         config: str | None = None,
         pair: str | None = None,
         include_trades: Literal["step1", "step2", "both"] | None = None,
+        start: int | None = Query(None, ge=0),
+        end: int | None = Query(None, ge=0),
     ):
+        if (start is None) != (end is None):
+            raise HTTPException(422, "risk_status: start and end must both be given")
+        if start is not None and end is not None and end <= start:
+            raise HTTPException(422, "risk_status: end must be after start")
+        # Validated before the per-strategy loop below, whose own try/except
+        # exists for an unreadable reference file -- not for a bad request
+        # param, which it would otherwise swallow into a misleading
+        # "reference-artifact-unreadable" answer instead of a 422.
+        start_at = _epoch_to_utc(start, field="start") if start is not None else None
+        end_at = _epoch_to_utc(end, field="end") if end is not None else None
         selected = [
             s for s in runtime.config.strategies if config is None or s.strategy_id == config
         ]
@@ -666,6 +822,8 @@ def create_router(
                     reference_directory,
                     pair=pair,
                     include_trades=include_trades,
+                    start=start_at,
+                    end=end_at,
                     expected_identity=build_reference_identity(
                         reference_document, registered.id, strategy.strategy_id
                     ),
@@ -761,13 +919,34 @@ def create_router(
         pair: str,
         config: str | None = None,
         limit: int = Query(1000, ge=0, le=5000),
-        since: int = Query(0, ge=0),
+        since: int | None = Query(None, ge=0),
+        start: int | None = Query(None, ge=0),
+        end: int | None = Query(None, ge=0),
     ):
+        if (start is not None or end is not None) and since is not None:
+            raise HTTPException(422, "candles: start/end cannot combine with since")
+        if (start is None) != (end is None):
+            raise HTTPException(422, "candles: start and end must both be given")
+        if start is not None and end is not None and end <= start:
+            raise HTTPException(422, "candles: end must be after start")
         strategy, symbol = await runtime.selection(pair, config)
+        if start is not None and end is not None:
+            # A period request is a different mode from the legacy `since`
+            # window: it reaches past memory into the run's stored seed file,
+            # which `since` never did, and says so when the 5,000-bar ceiling
+            # cut the period short. The legacy shape (a bare array) is left
+            # alone below for callers that never ask for a period.
+            rows, charts, truncated = await runtime.history_window(
+                strategy,
+                symbol,
+                start=_epoch_to_utc(start, field="start"),
+                end=_epoch_to_utc(end, field="end"),
+            )
+            return {"candles": operator_candles(rows, charts), "truncated": truncated}
         rows, charts = await runtime.history(
             strategy,
             symbol,
-            since=datetime.fromtimestamp(since, UTC) if since else None,
+            since=_epoch_to_utc(since, field="since") if since else None,
             # `limit=0` is unbounded to the accessor, and the run retains more
             # than this route will serve. Bounded to the ceiling already in the
             # signature rather than left open.
@@ -839,11 +1018,24 @@ def create_router(
 
     @router.get("/{pair:path}/trades")
     async def pair_trades(
-        pair: str, config: str | None = None, limit: int = Query(100, ge=0, le=10000)
+        pair: str,
+        config: str | None = None,
+        limit: int = Query(100, ge=0, le=10000),
+        start: int | None = Query(None, ge=0),
+        end: int | None = Query(None, ge=0),
     ):
+        if (start is None) != (end is None):
+            raise HTTPException(422, "trades: start and end must both be given")
+        if start is not None and end is not None and end <= start:
+            raise HTTPException(422, "trades: end must be after start")
         strategy, symbol = await runtime.selection(pair, config)
         rows = sorted(
-            await runtime.trades(pair=symbol, strategy_id=strategy.strategy_id),
+            await runtime.trades(
+                pair=symbol,
+                strategy_id=strategy.strategy_id,
+                start=_epoch_to_utc(start, field="start") if start is not None else None,
+                end=_epoch_to_utc(end, field="end") if end is not None else None,
+            ),
             key=lambda row: row[0].entry_date,
             reverse=True,
         )

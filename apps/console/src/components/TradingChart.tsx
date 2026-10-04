@@ -22,7 +22,12 @@ interface TradingChartProps {
     referenceTrades?: RiskReferenceTrade[];
     referenceMode?: ReferenceMode;
     diffOnly?: boolean;
+    /** The visible range's left edge is within `NEAR_HISTORY_START_BARS` of the oldest loaded bar. */
+    onNearHistoryStart?: () => void;
 }
+
+/** How close to the left edge of what is loaded triggers a scroll-back page. */
+const NEAR_HISTORY_START_BARS = 100;
 
 // Map CSS color names to hex colors that render well on dark backgrounds
 const COLOR_MAP: Record<string, string> = {
@@ -35,7 +40,7 @@ const resolveColor = (color?: string): string => {
     return COLOR_MAP[color.toLowerCase()] || color;
 };
 
-export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trades, gridOrders, position, activeOrders, pricePrecision = 2, onTradeClick, onRefTradeClick, referenceTrades, referenceMode = 'none', diffOnly = false }: TradingChartProps) => {
+export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trades, gridOrders, position, activeOrders, pricePrecision = 2, onTradeClick, onRefTradeClick, referenceTrades, referenceMode = 'none', diffOnly = false, onNearHistoryStart }: TradingChartProps) => {
     const mainChartContainerRef = useRef<HTMLDivElement>(null);
     const subChartContainersRef = useRef<Map<string, HTMLDivElement>>(new Map());
     const chartRef = useRef<IChartApi | null>(null);
@@ -48,6 +53,10 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
     const [chartVersion, setChartVersion] = useState(0);
     const lastFitVersionRef = useRef(-1);
     const visibleLogicalRangeRef = useRef<LogicalRange | null>(null);
+    // Read from inside the time-scale handler below without that handler's
+    // effect depending on (and re-subscribing over) the caller's own identity.
+    const onNearHistoryStartRef = useRef(onNearHistoryStart);
+    useEffect(() => { onNearHistoryStartRef.current = onNearHistoryStart; }, [onNearHistoryStart]);
 
     // Serialize chartConfig once per render for stable dependency comparison
     const configKey = JSON.stringify(chartConfig ?? null);
@@ -288,6 +297,10 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                     try { other.timeScale().setVisibleLogicalRange(range); } catch { /* noop */ }
                 }
                 isSyncing = false;
+                // Only the main chart triggers this -- every chart is kept on
+                // the same range by the sync above, so one check per range
+                // change is enough.
+                if (i === 0 && range.from <= NEAR_HISTORY_START_BARS) onNearHistoryStartRef.current?.();
             };
             c.timeScale().subscribeVisibleLogicalRangeChange(handler);
             unsubscribers.push(() => c.timeScale().unsubscribeVisibleLogicalRangeChange(handler));
@@ -356,6 +369,19 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             && sortedData.length >= drawn.candles.length
             && changedFrom >= Math.max(1, drawn.candles.length - 1);
 
+        // A scroll-back page (C6): the held bars reappear unchanged as a suffix
+        // of the new window, with only leading bars added. Checked by identity,
+        // the same contract `prependCandles` already keeps for its caller.
+        const prependedCount = (() => {
+            if (freshChart) return 0;
+            const diff = sortedData.length - drawn.candles.length;
+            if (diff <= 0) return 0;
+            for (let i = 0; i < drawn.candles.length; i++) {
+                if (sortedData[diff + i] !== drawn.candles[i]) return 0;
+            }
+            return diff;
+        })();
+
         const columnOf = (key: string) => key.split(':').at(-1) as string;
         const drawFull = () => {
             candlestickSeriesRef.current?.setData(sortedData.map(c => ({
@@ -391,7 +417,20 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
         if (appendOnly) {
             try { drawTail(); } catch { drawFull(); }
         } else {
+            // Bar count is about to shift under the visible window by exactly
+            // `prependedCount`; captured before the redraw moves everything.
+            const rangeBeforePrepend = prependedCount > 0
+                ? chartRef.current?.timeScale().getVisibleLogicalRange() ?? null
+                : null;
             drawFull();
+            if (prependedCount > 0 && rangeBeforePrepend && chartRef.current) {
+                try {
+                    chartRef.current.timeScale().setVisibleLogicalRange({
+                        from: rangeBeforePrepend.from + prependedCount,
+                        to: rangeBeforePrepend.to + prependedCount,
+                    });
+                } catch { /* noop: falls back to whatever the redraw left visible */ }
+            }
         }
         drawnRef.current = { candles: sortedData, version: chartVersion };
 
@@ -833,6 +872,24 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                         });
                     }
                 }
+            });
+        }
+
+        // 5. Memory/stored-file boundary: scrolled-in history has no indicators
+        // (C6). Marks where that stops and analysed data (with indicators)
+        // begins, so a bare stretch of candles on the left reads as "older
+        // history", not as a broken chart.
+        const historyBoundary = sortedData.find(
+            c => c.indicators && Object.keys(c.indicators).length > 0
+        );
+        if (historyBoundary && historyBoundary !== sortedData[0]) {
+            result.push({
+                time: historyBoundary.time as UTCTimestamp,
+                position: 'inBar',
+                color: '#6b7280',
+                shape: 'circle',
+                text: 'history',
+                size: 0.3,
             });
         }
 

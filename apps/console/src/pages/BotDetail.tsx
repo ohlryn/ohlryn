@@ -22,7 +22,7 @@ import { useExchangeStream } from '../hooks/useExchangeStream';
 import { CommandFailure } from '../components/CommandFailure';
 import { commandKey, failureOf, isPending } from '../utils/commands';
 import { usePolling } from '../hooks/usePolling';
-import { getBalance, getRiskStatus, getRiskStatusByConfig, getTrades } from '../services/api';
+import { getBalance, getRiskStatus, getRiskStatusByConfig, getTrades, INITIAL_CANDLE_LIMIT } from '../services/api';
 import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade } from '../types';
 import { RiskBadge } from '../components/RiskBadge';
 import { ChartLegend } from '../components/charts/ChartLegend';
@@ -31,6 +31,13 @@ import { TradePopover } from '../components/TradePopover';
 // The endpoint answers for every strategy and this screen reads one, so it is
 // asked slowly. The screen's own state moves through the 5-second detail poll.
 const RISK_STATUS_POLL_MS = 30_000;
+
+// A generous but finite cap for a period-bounded trades request, never 0
+// ("unbounded"). A server too old to know `start`/`end` ignores them and
+// answers `limit` from its own full ledger for the pair -- `limit=0` there
+// means "everything", which is exactly the unbounded first-load C6 was
+// built to avoid, and every live bot is still that old server today.
+const TRADES_PERIOD_LIMIT = 2000;
 
 const botKey = (bot: { pair: string; config_name: string }) => `${bot.pair}::${bot.config_name}`;
 
@@ -60,7 +67,7 @@ export const BotDetail = () => {
         bots, fetchBots,
         selectedBotDetail, selectedBotCandles, connectionStatuses, streamStatuses: allStreamStatuses,
         globalPositions, globalTrades, globalTradesConnectionId, globalGridOrders, fetchGlobalData, fetchGlobalTrades,
-        selectBot, refreshBot, cancelInflight,
+        selectBot, refreshBot, cancelInflight, fetchOlderCandles,
         startBot, stopBot, closePosition, cancelPairOrders, cancelOrder, cancelGridOrders, closeAllPositions,
         manualEntry, manualAdd, manualReduce,
         error, clearError, isLoading, commands
@@ -68,6 +75,13 @@ export const BotDetail = () => {
 
     const connStatus = connectionId ? connectionStatuses[connectionId] : undefined;
     const isDisconnected = connStatus?.status === 'error';
+
+    // The full loaded candle window, read without making callbacks below
+    // depend on it directly -- `selectedBotCandles` changes on every 5s poll
+    // and every scroll-back page, and a dependency on it would re-trigger
+    // those callbacks' own effects that often.
+    const selectedBotCandlesRef = useRef(selectedBotCandles);
+    useEffect(() => { selectedBotCandlesRef.current = selectedBotCandles; }, [selectedBotCandles]);
 
     const [activeTab, setActiveTab] = useState<'positions' | 'grid' | 'history'>('positions');
     const [selectedTrade, setSelectedTrade] = useState<TradeHistory | null>(null);
@@ -144,11 +158,28 @@ export const BotDetail = () => {
 
     const fetchSelectedTrades = useCallback(async () => {
         if (!connection || !pair) return;
+        // Bounded to the whole candle window currently on screen, not just a
+        // fixed recent count: the window already reaches back over whatever
+        // a scroll has prepended, so re-asking for exactly that range both
+        // picks up more than a fixed cap's worth of trades when the window
+        // holds that many and re-covers any older trades a scroll already
+        // brought in -- a later re-fetch (position changed, etc.) replacing
+        // the whole state is no longer a way to lose them.
+        //
+        // Nothing is asked before a window exists: on first entry, or a pair
+        // switch with no cached candles, this runs before the candle load
+        // resolves, and a period-less request here is the pair-wide one C6
+        // was built to remove. The effect below re-triggers once a window
+        // (`selectedBotCandles.length > 0`) appears.
+        const candles = selectedBotCandlesRef.current;
+        if (candles.length === 0) return;
         selectedTradesAbortRef.current?.abort();
         const controller = new AbortController();
         selectedTradesAbortRef.current = controller;
+        const windowStart = candles[0].time;
+        const windowEnd = candles[candles.length - 1].time + 1;
         try {
-            const trades = await getTrades(connection, pair, 100, selectedConfig, controller.signal);
+            const trades = await getTrades(connection, pair, TRADES_PERIOD_LIMIT, selectedConfig, controller.signal, windowStart, windowEnd);
             if (!controller.signal.aborted) {
                 setSelectedTradesState({ key: selectedTradesKey, trades });
             }
@@ -162,6 +193,11 @@ export const BotDetail = () => {
 
     // Load marker trades on selection changes and refresh after position changes.
     const selectedPairPositionCount = globalPositions.filter(position => position.pair === pair).length;
+    // Flips false -> true once, the moment a window first exists for this
+    // selection (cached candles count too) -- re-running this effect so the
+    // request `fetchSelectedTrades` skipped while there was nothing to bound
+    // it to runs again now that there is.
+    const hasBotCandles = selectedBotCandles.length > 0;
     useEffect(() => {
         if (!connection || !pair) return;
         const timer = setTimeout(() => { void fetchSelectedTrades(); }, 0);
@@ -170,7 +206,7 @@ export const BotDetail = () => {
             selectedTradesAbortRef.current?.abort();
             selectedTradesAbortRef.current = null;
         };
-    }, [connection, pair, selectedConfig, selectedTradesKey, selectedPairPositionCount, fetchSelectedTrades]);
+    }, [connection, pair, selectedConfig, selectedTradesKey, selectedPairPositionCount, hasBotCandles, fetchSelectedTrades]);
 
     // Slow polling: detail + candles + positions/grid (5s, completion-based)
     const pollDetail = useCallback(async () => {
@@ -296,7 +332,13 @@ export const BotDetail = () => {
         }
         if (!connection || !configName) return;
         try {
-            const rs = await getRiskStatusByConfig(connection, configName, pair, step);
+            // Bounded to the window already on screen, not the whole pair: a
+            // pair's full backtest trade list is the request C6 removed.
+            const rs = await getRiskStatusByConfig(
+                connection, configName, pair, step, undefined,
+                selectedBotCandles[0]?.time,
+                selectedBotCandles.length ? selectedBotCandles[selectedBotCandles.length - 1].time + 1 : undefined,
+            );
             if (refTradeCache.current.key !== referenceKey || referenceRequestId.current !== requestId) return;
             setAllRiskStatuses(previous => previous.map(status => status.strategy_id === configName ? rs : status));
             const key = `${selectionKey}:${rs.ref_generated_at ?? ''}:${rs.availability?.reference ?? ''}`;
@@ -308,7 +350,130 @@ export const BotDetail = () => {
             refTradeCache.current = { key, trades: { ...(refTradeCache.current.key === key ? refTradeCache.current.trades : {}), [step]: trades } };
             setReferenceState({ key, mode, trades });
         } catch { /* non-critical: leave referenceTrades empty */ }
-    }, [connection, configName, pair, selectionKey, referenceKey]);
+    }, [connection, configName, pair, selectionKey, referenceKey, selectedBotCandles]);
+
+    // C6: one scroll-back page of candles, real trades and (if a reference
+    // mode is on) backtest trades, bundled under one abort and one retry
+    // chain. Candles live in the store; trades are this screen's own state,
+    // same as the rest of this file already splits them.
+    const olderAbortRef = useRef<AbortController | null>(null);
+    const olderStateRef = useRef<{ key: string; fetching: boolean; exhausted: boolean }>({
+        key: selectionKey, fetching: false, exhausted: false,
+    });
+    // A different selection cancels the whole in-flight bundle (candles +
+    // both trade fetches share this one controller), matching selectBot's
+    // own cancelInflight() just above for the detail/candle request.
+    useEffect(() => () => { olderAbortRef.current?.abort(); }, [connectionId, pair, selectedConfig]);
+
+    const fetchOlderSelectedTrades = useCallback(async (start: number, end: number, signal: AbortSignal) => {
+        if (!connection || !pair) return;
+        try {
+            const older = await getTrades(connection, pair, TRADES_PERIOD_LIMIT, selectedConfig, signal, start, end);
+            if (signal.aborted) return;
+            setSelectedTradesState(current => {
+                if (current.key !== selectedTradesKey) return current;
+                const known = new Set(current.trades.map(t => t.trade_id));
+                const additions = older.filter(t => !known.has(t.trade_id));
+                return additions.length === 0 ? current : { key: selectedTradesKey, trades: [...additions, ...current.trades] };
+            });
+        } catch (err) {
+            const code = getErrorCode(err);
+            if (!signal.aborted && code !== 'ERR_CANCELED') console.error('Failed to fetch older trades', err);
+        }
+    }, [connection, pair, selectedConfig, selectedTradesKey]);
+
+    const fetchOlderReferenceTrades = useCallback(async (start: number, end: number, signal: AbortSignal) => {
+        if (!connection || !configName || referenceMode === 'none') return;
+        const step = referenceMode === 'fullbt' ? 'step1' : 'step2';
+        try {
+            const rs = await getRiskStatusByConfig(connection, configName, pair, step, signal, start, end);
+            if (signal.aborted || refTradeCache.current.key !== referenceKey) return;
+            const older = step === 'step1' ? (rs.vanilla_trades ?? []) : (rs.simulated_trades ?? []);
+            const existing = refTradeCache.current.trades[step] ?? [];
+            const identity = (t: RiskReferenceTrade) => `${t.entry_date}|${t.pair}|${t.side}`;
+            const seen = new Set(existing.map(identity));
+            const additions = older.filter(t => !seen.has(identity(t)));
+            if (additions.length === 0) return;
+            const merged = [...additions, ...existing];
+            refTradeCache.current = { key: referenceKey, trades: { ...refTradeCache.current.trades, [step]: merged } };
+            setReferenceState(current => current.key === referenceKey ? { ...current, trades: merged } : current);
+        } catch (err) {
+            const code = getErrorCode(err);
+            if (!signal.aborted && code !== 'ERR_CANCELED') console.error('Failed to fetch older reference trades', err);
+        }
+    }, [connection, configName, pair, referenceMode, referenceKey]);
+
+    // Chained up to two periods: a symbol that only started trading partway
+    // through a page's span answers one empty period honestly, and the page
+    // before it is the one that actually tells "no more" from "not yet here".
+    const MAX_EMPTY_PERIODS = 2;
+    const handleNearHistoryStart = useCallback(() => {
+        if (!connectionId || !pair || selectedBotCandles.length < 2) return;
+        const state = olderStateRef.current;
+        if (state.key !== selectionKey) {
+            olderStateRef.current = { key: selectionKey, fetching: false, exhausted: false };
+        } else if (state.fetching || state.exhausted) {
+            return;
+        }
+        olderStateRef.current = { ...olderStateRef.current, fetching: true };
+        olderAbortRef.current?.abort();
+        const controller = new AbortController();
+        olderAbortRef.current = controller;
+
+        void (async () => {
+            const barSeconds = selectedBotCandles[1].time - selectedBotCandles[0].time;
+            let cursor = selectedBotCandles[0].time;
+            let progressed = false;
+            let failed = false;
+            try {
+                for (let attempt = 0; attempt < MAX_EMPTY_PERIODS && !progressed; attempt++) {
+                    const start = cursor - barSeconds * INITIAL_CANDLE_LIMIT;
+                    const end = cursor;
+                    let added: boolean;
+                    try {
+                        [added] = await Promise.all([
+                            fetchOlderCandles(connectionId, pair, selectedConfig, start, end, controller.signal),
+                            fetchOlderSelectedTrades(start, end, controller.signal),
+                            fetchOlderReferenceTrades(start, end, controller.signal),
+                        ]);
+                    } catch (err) {
+                        // A real failure (timeout, 5xx) is not "this period is
+                        // empty": it must not count toward the end-of-history
+                        // verdict below, or a transient error would stop this
+                        // selection's scroll for good.
+                        if (!controller.signal.aborted) {
+                            const code = getErrorCode(err);
+                            if (code !== 'ERR_CANCELED') console.error('Failed to fetch older history', err);
+                        }
+                        failed = true;
+                        break;
+                    }
+                    if (controller.signal.aborted) return;
+                    progressed = added;
+                    cursor = start;
+                }
+            } finally {
+                // Only the attempt still current writes a verdict: one a
+                // newer call (same key revisited, or this selection's own
+                // retry) has already superseded leaves that newer attempt's
+                // state alone, and one cancelled by switching away clears its
+                // own `fetching` without claiming an end-of-history verdict
+                // it never actually reached.
+                const isCurrent = olderAbortRef.current === controller;
+                if (isCurrent) olderAbortRef.current = null;
+                if (isCurrent) {
+                    olderStateRef.current = {
+                        key: selectionKey,
+                        fetching: false,
+                        exhausted: controller.signal.aborted || failed ? false : !progressed,
+                    };
+                }
+            }
+        })();
+    }, [
+        connectionId, pair, selectedConfig, selectionKey, selectedBotCandles,
+        fetchOlderCandles, fetchOlderSelectedTrades, fetchOlderReferenceTrades,
+    ]);
 
     const starting = isPending(commands, commandKey.start);
     const stopping = isPending(commands, commandKey.stop);
@@ -670,6 +835,7 @@ export const BotDetail = () => {
                                         referenceTrades={referenceTrades}
                                         referenceMode={referenceMode}
                                         diffOnly={diffOnly}
+                                        onNearHistoryStart={handleNearHistoryStart}
                                     />
                                 ) : (
                                     <div className="h-full flex items-center justify-center text-gray-600">

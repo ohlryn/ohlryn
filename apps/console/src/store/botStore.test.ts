@@ -5,6 +5,7 @@ import { setPageVisibility } from '../test/pageVisibility';
 const getBots = vi.fn();
 const getBotDetail = vi.fn();
 const getCandles = vi.fn();
+const getCandlesPeriod = vi.fn();
 const getAllPositions = vi.fn();
 const getAllGridOrders = vi.fn();
 const closeAllPositions = vi.fn();
@@ -19,6 +20,7 @@ vi.mock('../services/api', async (importOriginal) => ({
     closeAllPositions: (...args: unknown[]) => closeAllPositions(...args),
     getBots: (...args: unknown[]) => getBots(...args),
     getCandles: (...args: unknown[]) => getCandles(...args),
+    getCandlesPeriod: (...args: unknown[]) => getCandlesPeriod(...args),
     getBotDetail: (...args: unknown[]) => getBotDetail(...args),
 }));
 
@@ -355,6 +357,28 @@ describe('화면을 유지하는 갱신', () => {
         expect((useBotStore.getState().selectedBotDetail as unknown as { tag: string }).tag).toBe('after-command');
     });
 
+    it('진행 중인 refresh가 그 사이 스크롤로 붙은 과거 봉을 지우지 않는다(C6-R F-M1)', async () => {
+        await openScreen('alpha');
+        const pendingRefreshCandles = deferred<Candle[]>();
+        getBotDetail.mockResolvedValue(detail('alpha', 'refreshed'));
+        getCandles.mockReturnValueOnce(pendingRefreshCandles.promise);
+
+        const poll = useBotStore.getState().refreshBot('fast', PAIR, 'alpha');
+        await vi.waitFor(() => expect(getCandles).toHaveBeenCalledTimes(1));
+
+        getCandlesPeriod.mockResolvedValue({ candles: [candle(50), candle(75)], truncated: false });
+        const added = await useBotStore.getState().fetchOlderCandles(
+            'fast', PAIR, 'alpha', 0, 100, new AbortController().signal,
+        );
+        expect(added).toBe(true);
+        expect(useBotStore.getState().selectedBotCandles.map(c => c.time)).toEqual([50, 75, 100, 200]);
+
+        pendingRefreshCandles.resolve([]);
+        await poll;
+
+        expect(useBotStore.getState().selectedBotCandles.map(c => c.time)).toEqual([50, 75, 100, 200]);
+    });
+
     it('겹친 요청이 여럿이어도 뒤에서 한 번만 다시 읽는다', async () => {
         await openScreen('alpha');
         const inFlight = deferred<Detail>();
@@ -567,5 +591,92 @@ describe('캔들 읽기', () => {
         } finally {
             vi.useRealTimers();
         }
+    });
+});
+
+describe('fetchOlderCandles', () => {
+    type Candle = import('../types').Candle;
+    const PAIR = 'BTC/USDT:USDT';
+    const bar = (time: number, close = 1) => ({ time, open: close, high: close, low: close, close, volume: 1 }) as Candle;
+
+    beforeEach(() => {
+        getBotDetail.mockReset();
+        getCandles.mockReset();
+        getCandlesPeriod.mockReset();
+        useConnectionStore.setState({ connections: [connection('fast')] });
+        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, error: null });
+    });
+
+    async function select(config: string, candles: Candle[]) {
+        getBotDetail.mockResolvedValue({ status: { pair: PAIR, config_name: config } });
+        getCandles.mockResolvedValueOnce(candles);
+        await useBotStore.getState().selectBot('fast', PAIR, config);
+    }
+
+    it('과거 봉을 앞에 붙이고 추가됐음을 알린다', async () => {
+        await select('a', [bar(100), bar(200)]);
+        getCandlesPeriod.mockResolvedValue({ candles: [bar(50), bar(75)], truncated: false });
+        const controller = new AbortController();
+
+        const added = await useBotStore.getState().fetchOlderCandles('fast', PAIR, 'a', 0, 100, controller.signal);
+
+        expect(added).toBe(true);
+        expect(useBotStore.getState().selectedBotCandles.map(c => c.time)).toEqual([50, 75, 100, 200]);
+        expect(getCandlesPeriod).toHaveBeenCalledWith(
+            expect.objectContaining({ id: 'fast' }), PAIR, 0, 100, 'a', controller.signal,
+        );
+    });
+
+    it('빈 응답이면 추가 없음을 알리고 배열을 바꾸지 않는다', async () => {
+        await select('a', [bar(100), bar(200)]);
+        const held = useBotStore.getState().selectedBotCandles;
+        getCandlesPeriod.mockResolvedValue({ candles: [], truncated: false });
+
+        const added = await useBotStore.getState().fetchOlderCandles('fast', PAIR, 'a', 0, 100, new AbortController().signal);
+
+        expect(added).toBe(false);
+        expect(useBotStore.getState().selectedBotCandles).toBe(held);
+    });
+
+    it('구버전 서버가 기간을 무시한 응답(이미 가진 것과 겹침만)은 추가 없음으로 본다', async () => {
+        await select('a', [bar(100), bar(200)]);
+        const held = useBotStore.getState().selectedBotCandles;
+        getCandlesPeriod.mockResolvedValue({ candles: [bar(100), bar(200)], truncated: false });
+
+        const added = await useBotStore.getState().fetchOlderCandles('fast', PAIR, 'a', 0, 100, new AbortController().signal);
+
+        expect(added).toBe(false);
+        expect(useBotStore.getState().selectedBotCandles).toBe(held);
+    });
+
+    it('취소된 요청은 늦게 와도 붙이지 않는다', async () => {
+        await select('a', [bar(100), bar(200)]);
+        const held = useBotStore.getState().selectedBotCandles;
+        const controller = new AbortController();
+        const pending = deferred<{ candles: Candle[]; truncated: boolean }>();
+        getCandlesPeriod.mockReturnValue(pending.promise);
+
+        const call = useBotStore.getState().fetchOlderCandles('fast', PAIR, 'a', 0, 100, controller.signal);
+        controller.abort();
+        pending.resolve({ candles: [bar(50)], truncated: false });
+        const added = await call;
+
+        expect(added).toBe(false);
+        expect(useBotStore.getState().selectedBotCandles).toBe(held);
+    });
+
+    it('응답이 오기 전에 다른 선택으로 바뀌면 그 선택에는 붙이지 않는다', async () => {
+        await select('a', [bar(100), bar(200)]);
+        const pending = deferred<{ candles: Candle[]; truncated: boolean }>();
+        getCandlesPeriod.mockReturnValue(pending.promise);
+        const call = useBotStore.getState().fetchOlderCandles('fast', PAIR, 'a', 0, 100, new AbortController().signal);
+
+        await select('b', [bar(500)]);
+        const heldB = useBotStore.getState().selectedBotCandles;
+        pending.resolve({ candles: [bar(50)], truncated: false });
+        const added = await call;
+
+        expect(added).toBe(false);
+        expect(useBotStore.getState().selectedBotCandles).toBe(heldB);
     });
 });

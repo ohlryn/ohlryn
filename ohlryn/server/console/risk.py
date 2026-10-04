@@ -201,15 +201,30 @@ class _Opened:
         # before there was a summary to keep.
         return summary.figures or _figures(self.document())
 
-    def trades(self, pair, include_trades) -> tuple[list | None, list | None]:
-        key = (self.path, self.stamp, None if pair is None else _clean(pair), include_trades)
+    def trades(
+        self, pair, include_trades, *, start=None, end=None
+    ) -> tuple[list | None, list | None]:
+        key = (
+            self.path,
+            self.stamp,
+            None if pair is None else _clean(pair),
+            include_trades,
+            start,
+            end,
+        )
         last = _LAST_TRADES[0]
         if pair is not None and last is not None and last[0] == key:
             return last[1]
         document = self.document()
 
         def selected(trade):
-            return pair is None or _clean(trade.pair) == _clean(pair)
+            if pair is not None and _clean(trade.pair) != _clean(pair):
+                return False
+            if end is not None and trade.entry_date >= end:
+                return False
+            if start is not None and trade.exit_date is not None and trade.exit_date < start:
+                return False
+            return True
 
         answer = (
             [_trade(t, simulated=False) for t in _read_trades(document["trades"]) if selected(t)]
@@ -234,6 +249,8 @@ def read_reference_status(
     *,
     pair=None,
     include_trades=None,
+    start=None,
+    end=None,
     expected_identity=None,
 ):
     """Keep historical reference facts separate from unpublished decision state."""
@@ -320,7 +337,11 @@ def read_reference_status(
         if state != "available":
             return result
         figures = opened.figures(summary)
-        vanilla, simulated = opened.trades(pair, include_trades) if include_trades else (None, None)
+        vanilla, simulated = (
+            opened.trades(pair, include_trades, start=start, end=end)
+            if include_trades
+            else (None, None)
+        )
     result.update(
         has_reference=True,
         has_simulated=figures.has_simulated,

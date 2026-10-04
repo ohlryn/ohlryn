@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Candle } from '../types';
-import { mergeCandles } from './candles';
+import { mergeCandles, prependCandles } from './candles';
 
 const bar = (time: number, close: number, indicators?: Candle['indicators']): Candle =>
     ({ time, open: close, high: close, low: close, close, volume: 1, indicators }) as Candle;
@@ -43,5 +43,43 @@ describe('mergeCandles', () => {
         expect(merged).not.toBe(held);
         expect(merged.map(c => c.time)).toEqual([1, 2, 3]);
         expect(merged[0]).toBe(held[0]);
+    });
+});
+
+describe('prependCandles', () => {
+    it('받은 과거 봉이 없으면 가진 배열 그대로다', () => {
+        const held = [bar(10, 1)];
+        expect(prependCandles(held, [])).toBe(held);
+    });
+
+    it('가진 것이 없으면 받은 것이 전부다', () => {
+        const older = [bar(1, 1), bar(2, 2)];
+        expect(prependCandles([], older)).toBe(older);
+    });
+
+    it('받은 과거 봉을 앞에 붙이고 기존 객체는 그대로 유지한다', () => {
+        const held = [bar(10, 10), bar(11, 11)];
+        const older = [bar(8, 8), bar(9, 9)];
+        const merged = prependCandles(held, older);
+
+        expect(merged.map(c => c.time)).toEqual([8, 9, 10, 11]);
+        expect(merged[2]).toBe(held[0]);
+        expect(merged[3]).toBe(held[1]);
+    });
+
+    it('이미 가진 머리 시각 이상인 받은 봉은 버린다 -- 겹치는 부분은 기존 것이 이긴다', () => {
+        const held = [bar(10, 10), bar(11, 11)];
+        const older = [bar(9, 9), bar(10, 999), bar(11, 999)];
+        const merged = prependCandles(held, older);
+
+        expect(merged.map(c => [c.time, c.close])).toEqual([[9, 9], [10, 10], [11, 11]]);
+        expect(merged[1]).toBe(held[0]);
+        expect(merged[2]).toBe(held[1]);
+    });
+
+    it('구버전 서버가 기간을 무시하고 최근 봉을 돌려주면(모두 머리 시각 이상) 가진 배열 그대로다', () => {
+        const held = [bar(10, 10), bar(11, 11)];
+        const legacyResponse = [bar(10, 10), bar(11, 11)];
+        expect(prependCandles(held, legacyResponse)).toBe(held);
     });
 });

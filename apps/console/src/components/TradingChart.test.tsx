@@ -20,7 +20,7 @@ const chartMocks = vi.hoisted(() => {
     const markerApi = { setMarkers: vi.fn(), markers: vi.fn(() => []) };
     const timeScale = {
         fitContent: vi.fn(),
-        getVisibleLogicalRange: vi.fn(() => null),
+        getVisibleLogicalRange: vi.fn((): { from: number; to: number } | null => null),
         setVisibleLogicalRange: vi.fn(),
         subscribeVisibleLogicalRangeChange: vi.fn(),
         unsubscribeVisibleLogicalRangeChange: vi.fn(),
@@ -38,6 +38,7 @@ const chartMocks = vi.hoisted(() => {
         lineSeries,
         markerApi,
         chart,
+        timeScale,
         createChart: vi.fn(() => chart),
         createSeriesMarkers: vi.fn(() => markerApi),
     };
@@ -167,6 +168,81 @@ describe('TradingChart — Lightweight Charts v5', () => {
             rerender(<TradingChart data={[...base, bar(400, 14)]} currentPrice={null} />);
 
             expect(chartMocks.candleSeries.setData).toHaveBeenCalledTimes(2);
+        });
+    });
+
+    describe('과거 봉 스크롤(C6)', () => {
+        const barWithIndicators = (time: number, close: number, indicators?: Candle['indicators']): Candle =>
+            ({ time, open: close, high: close + 1, low: close - 1, close, volume: 1, indicators });
+
+        it('지표 없는 과거 구간과 지표 있는 구간의 경계에 표시를 둔다', async () => {
+            const data = [
+                barWithIndicators(100, 10), // stored-file bar, no indicators
+                barWithIndicators(200, 11), // stored-file bar, no indicators
+                barWithIndicators(300, 12, { sma: 1 }), // memory bar, has indicators
+                barWithIndicators(400, 13, { sma: 2 }),
+            ];
+            render(<TradingChart data={data} currentPrice={null} />);
+
+            await waitFor(() => {
+                expect(chartMocks.markerApi.setMarkers).toHaveBeenCalledWith(expect.arrayContaining([
+                    expect.objectContaining({ time: 300, text: 'history' }),
+                ]));
+            });
+        });
+
+        it('모든 봉이 지표를 가지면(또는 전부 없으면) 경계 표시를 두지 않는다', async () => {
+            const allHaveIndicators = [
+                barWithIndicators(100, 10, { sma: 1 }),
+                barWithIndicators(200, 11, { sma: 2 }),
+            ];
+            render(<TradingChart data={allHaveIndicators} currentPrice={null} />);
+
+            await waitFor(() => expect(chartMocks.markerApi.setMarkers).toHaveBeenCalled());
+            const calls = chartMocks.markerApi.setMarkers.mock.calls as Array<[{ text?: string }[]]>;
+            expect(calls.every(([markers]) => markers.every(m => m.text !== 'history'))).toBe(true);
+        });
+
+        it('과거 봉이 앞에 붙으면 보이는 범위를 붙은 수만큼 옮겨 같은 봉을 계속 보여준다', () => {
+            const bar = (time: number, close: number): Candle => ({ time, open: close, high: close + 1, low: close - 1, close, volume: 1 });
+            const held = [bar(200, 11), bar(300, 12)];
+            chartMocks.timeScale.getVisibleLogicalRange.mockReturnValue({ from: 0, to: 1 });
+            const { rerender } = render(<TradingChart data={held} currentPrice={null} />);
+
+            rerender(<TradingChart data={[bar(100, 10), ...held]} currentPrice={null} />);
+
+            expect(chartMocks.timeScale.setVisibleLogicalRange).toHaveBeenCalledWith({ from: 1, to: 2 });
+        });
+
+        it('앞에 붙은 봉이 없으면(전환·새 창) 범위를 옮기지 않는다', () => {
+            const bar = (time: number, close: number): Candle => ({ time, open: close, high: close + 1, low: close - 1, close, volume: 1 });
+            chartMocks.timeScale.getVisibleLogicalRange.mockReturnValue({ from: 0, to: 1 });
+            const { rerender } = render(<TradingChart data={[bar(200, 11), bar(300, 12)]} currentPrice={null} />);
+            chartMocks.timeScale.setVisibleLogicalRange.mockClear();
+
+            rerender(<TradingChart data={[bar(500, 1), bar(600, 2)]} currentPrice={null} />);
+
+            expect(chartMocks.timeScale.setVisibleLogicalRange).not.toHaveBeenCalled();
+        });
+
+        it('왼쪽 끝 100봉 안쪽으로 보이는 범위가 들어오면 onNearHistoryStart를 부른다', () => {
+            const onNearHistoryStart = vi.fn();
+            render(<TradingChart data={candles} currentPrice={null} onNearHistoryStart={onNearHistoryStart} />);
+            const handler = chartMocks.timeScale.subscribeVisibleLogicalRangeChange.mock.calls[0][0] as (range: { from: number; to: number } | null) => void;
+
+            handler({ from: 50, to: 150 });
+
+            expect(onNearHistoryStart).toHaveBeenCalledTimes(1);
+        });
+
+        it('왼쪽 끝에서 100봉보다 멀면 onNearHistoryStart를 부르지 않는다', () => {
+            const onNearHistoryStart = vi.fn();
+            render(<TradingChart data={candles} currentPrice={null} onNearHistoryStart={onNearHistoryStart} />);
+            const handler = chartMocks.timeScale.subscribeVisibleLogicalRangeChange.mock.calls[0][0] as (range: { from: number; to: number } | null) => void;
+
+            handler({ from: 500, to: 600 });
+
+            expect(onNearHistoryStart).not.toHaveBeenCalled();
         });
     });
 });

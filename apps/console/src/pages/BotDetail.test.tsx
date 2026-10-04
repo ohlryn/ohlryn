@@ -22,6 +22,7 @@ const mockStore = vi.hoisted(() => ({
     fetchGlobalTrades: vi.fn(),
     selectBot: vi.fn(),
     refreshBot: vi.fn(),
+    fetchOlderCandles: vi.fn(),
     cancelInflight: vi.fn(),
     startBot: vi.fn(),
     stopBot: vi.fn(),
@@ -82,10 +83,13 @@ vi.mock('../hooks/usePolling', () => ({
 }));
 
 vi.mock('../components/TradingChart', () => ({
-    TradingChart: ({ trades = [], referenceTrades = [] }: { trades?: TradeHistory[]; referenceTrades?: RiskReferenceTrade[] }) => (
+    TradingChart: ({ trades = [], referenceTrades = [], onNearHistoryStart }: {
+        trades?: TradeHistory[]; referenceTrades?: RiskReferenceTrade[]; onNearHistoryStart?: () => void;
+    }) => (
         <>
             <div data-testid="chart-trades">{trades.map(t => t.pair).join(',')}</div>
             <div data-testid="chart-reference-trades">{referenceTrades.map(t => t.flags.join(':')).join(',')}</div>
+            <button type="button" onClick={() => onNearHistoryStart?.()}>Scroll near history start</button>
         </>
     ),
 }));
@@ -101,6 +105,7 @@ vi.mock('../services/api', () => ({
     getRiskStatus: (...args: unknown[]) => mockStore.getRiskStatus(...args),
     getRiskStatusByConfig: (...args: unknown[]) => mockStore.getRiskStatusByConfig(...args),
     getTrades: (...args: unknown[]) => mockStore.getTrades(...args),
+    INITIAL_CANDLE_LIMIT: 1000,
 }));
 
 const makeTrade = (pair: string, id: number): TradeHistory => ({
@@ -217,6 +222,7 @@ const botStoreState = {
     fetchGlobalTrades: mockStore.fetchGlobalTrades,
     selectBot: mockStore.selectBot,
     refreshBot: mockStore.refreshBot,
+    fetchOlderCandles: mockStore.fetchOlderCandles,
     cancelInflight: mockStore.cancelInflight,
     startBot: mockStore.startBot,
     stopBot: mockStore.stopBot,
@@ -237,9 +243,14 @@ const botStoreState = {
 const ConfigSwitcher = () => {
     const navigate = useNavigate();
     return (
-        <button type="button" onClick={() => navigate('/bot/conn-1/BTC%2FUSDT%3AUSDT?config=beta')}>
-            Switch config
-        </button>
+        <>
+            <button type="button" onClick={() => navigate('/bot/conn-1/BTC%2FUSDT%3AUSDT?config=beta')}>
+                Switch config
+            </button>
+            <button type="button" onClick={() => navigate('/bot/conn-1/BTC%2FUSDT%3AUSDT?config=btc_breakout')}>
+                Switch back
+            </button>
+        </>
     );
 };
 
@@ -536,6 +547,9 @@ describe('BotDetail trade history', () => {
             'beta',
             'BTC/USDT:USDT',
             'step1',
+            undefined,
+            1,
+            2,
         );
     });
 
@@ -619,4 +633,205 @@ describe('BotDetail trade history', () => {
         expect(screen.getByText(/reference-data-stale/)).toBeInTheDocument();
     });
 
+    describe('C6: 과거 봉·거래 스크롤', () => {
+        const olderBar = (time: number) => ({ time, open: 1, high: 1, low: 1, close: 1, volume: 1 });
+
+        beforeEach(() => {
+            botStoreState.selectedBotCandles = [olderBar(1000), olderBar(1100)];
+        });
+
+        it('비취소 오류는 빈 응답으로 세지 않고, 다음 트리거에서 다시 시도한다(C6-R Minor)', async () => {
+            mockStore.fetchOlderCandles.mockRejectedValueOnce(new Error('network error'));
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+
+            const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            await waitFor(() => expect(mockStore.fetchOlderCandles).toHaveBeenCalledTimes(1));
+            errorSpy.mockRestore();
+
+            // A later trigger is not permanently blocked by that failure.
+            mockStore.fetchOlderCandles.mockClear();
+            mockStore.fetchOlderCandles.mockResolvedValue(true);
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+
+            await waitFor(() => expect(mockStore.fetchOlderCandles).toHaveBeenCalled());
+        });
+
+        it('취소된 요청 묶음은 이전 선택을 끝으로 기록하지 않는다(C6-R F-M3)', async () => {
+            const pendingFirst = deferred<boolean>();
+            mockStore.fetchOlderCandles.mockReturnValueOnce(pendingFirst.promise);
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+
+            // A's scroll starts and is still in flight when the user switches away.
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
+
+            // The abandoned request answers late, after the switch -- its
+            // own finally-block must not write an "exhausted" verdict for A.
+            pendingFirst.resolve(false);
+            await act(async () => { await Promise.resolve(); await Promise.resolve(); });
+
+            // Back to A: its scroll must still work, not be stuck exhausted.
+            await userEvent.click(screen.getByRole('button', { name: 'Switch back' }));
+            mockStore.fetchOlderCandles.mockClear();
+            mockStore.fetchOlderCandles.mockResolvedValue(true);
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+
+            await waitFor(() => expect(mockStore.fetchOlderCandles).toHaveBeenCalled());
+        });
+
+        it('캔들 창이 아직 없으면 실거래를 요청하지 않는다(C6-R2 N-M1)', async () => {
+            botStoreState.selectedBotCandles = [];
+            renderBotDetail();
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+            expect(mockStore.getTrades).not.toHaveBeenCalled();
+        });
+
+        it('첫 캔들이 도착하면 그 창으로 실거래를 요청한다(C6-R2 N-M1)', async () => {
+            botStoreState.selectedBotCandles = [];
+            const view = renderBotDetail();
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+            expect(mockStore.getTrades).not.toHaveBeenCalled();
+
+            botStoreState.selectedBotCandles = [olderBar(1000), olderBar(1100)];
+            view.rerenderRoute();
+
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+            expect(mockStore.getTrades).toHaveBeenCalledWith(
+                expect.anything(), 'BTC/USDT:USDT', 2000, 'btc_breakout', expect.anything(), 1000, 1101,
+            );
+        });
+
+        it('실거래 조회가 pair 전체가 아니라 화면에 실린 캔들 구간을 담는다(C6-R F-M2)', async () => {
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+
+            // [limit, config, signal, start, end] -- a generous but finite
+            // cap (never 0/"unbounded", C6-R2 N-M1), and start/end match the
+            // candle window already on screen (1000-1100), not a fixed
+            // recent count.
+            expect(mockStore.getTrades).toHaveBeenCalledWith(
+                expect.anything(), 'BTC/USDT:USDT', 2000, 'btc_breakout', expect.anything(), 1000, 1101,
+            );
+        });
+
+        it('과거 봉이 붙어 창이 넓어지면 이후 재조회도 그 넓어진 구간을 담는다(C6-R F-M2)', async () => {
+            const view = renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+
+            // A scroll-back page widens the candle window (simulated directly,
+            // the way the store's own prepend would).
+            botStoreState.selectedBotCandles = [olderBar(800), ...botStoreState.selectedBotCandles];
+            mockStore.getTrades.mockClear();
+            // A position count change (for this pair) re-triggers fetchSelectedTrades.
+            botStoreState.globalPositions = [{
+                pair: 'BTC/USDT:USDT', strategy_id: 'btc_breakout', side: 'LONG',
+                amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
+                unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
+                stop_loss: null, take_profit: null, take_profit_percent: null,
+            }];
+            view.rerenderRoute();
+
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalled());
+            const [, , , , , start] = mockStore.getTrades.mock.calls.at(-1)!;
+            expect(start).toBe(800);
+        });
+
+        it('왼쪽 끝 근처 범위 이벤트가 겹쳐 와도 봉·실거래 요청 묶음은 한 번만 나간다', async () => {
+            const pendingOlder = deferred<boolean>();
+            mockStore.fetchOlderCandles.mockReturnValue(pendingOlder.promise);
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+            mockStore.getTrades.mockClear();
+
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+
+            expect(mockStore.fetchOlderCandles).toHaveBeenCalledTimes(1);
+            expect(mockStore.getTrades).toHaveBeenCalledTimes(1);
+
+            pendingOlder.resolve(true);
+            await act(async () => { await pendingOlder.promise; });
+        });
+
+        it('연속 두 번 빈 응답이면 끝으로 보고 다음 트리거에서 더 묻지 않는다', async () => {
+            mockStore.fetchOlderCandles.mockResolvedValue(false);
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            await waitFor(() => expect(mockStore.fetchOlderCandles).toHaveBeenCalledTimes(2));
+
+            mockStore.fetchOlderCandles.mockClear();
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            await act(async () => { await Promise.resolve(); });
+            expect(mockStore.fetchOlderCandles).not.toHaveBeenCalled();
+        });
+
+        it('과거 실거래 응답이 이미 가진 거래와 id로 겹치면 중복 없이 앞에 붙인다', async () => {
+            const newOlderTrade = { ...btcTrade, trade_id: 42 };
+            mockStore.fetchOlderCandles.mockResolvedValue(true);
+            mockStore.getTrades
+                .mockResolvedValueOnce([btcTrade]) // initial load
+                .mockResolvedValueOnce([btcTrade, newOlderTrade]); // scroll-triggered older fetch, overlapping
+            renderBotDetail();
+            await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('BTC/USDT:USDT'));
+
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(2));
+
+            const shown = screen.getByTestId('chart-trades').textContent?.split(',') ?? [];
+            expect(shown.filter(p => p === 'BTC/USDT:USDT')).toHaveLength(2);
+        });
+
+        it('전환 전에 보낸 과거 거래 요청이 늦게 와도 새 선택 화면에는 붙지 않는다', async () => {
+            mockStore.fetchOlderCandles.mockResolvedValue(true);
+            const pendingOlderTrades = deferred<TradeHistory[]>();
+            mockStore.getTrades
+                .mockResolvedValueOnce([btcTrade]) // initial load for the first selection
+                .mockReturnValueOnce(pendingOlderTrades.promise); // the scroll-triggered older fetch
+            renderBotDetail();
+            await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('BTC/USDT:USDT'));
+
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+
+            mockStore.getTrades.mockResolvedValue([ethTrade]); // the new selection's own initial load
+            await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
+            await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('ETH/USDT:USDT'));
+
+            pendingOlderTrades.resolve([{ ...btcTrade, trade_id: 999 }]);
+            await act(async () => { await pendingOlderTrades.promise; });
+
+            expect(screen.getByTestId('chart-trades')).toHaveTextContent('ETH/USDT:USDT');
+            expect(screen.getByTestId('chart-trades')).not.toHaveTextContent('BTC/USDT:USDT');
+        });
+
+        it('선택을 전환하면 진행 중인 과거 요청 묶음의 신호를 취소한다', async () => {
+            mockStore.fetchOlderCandles.mockResolvedValue(true);
+            const pendingOlderTrades = deferred<TradeHistory[]>();
+            let capturedSignal: AbortSignal | undefined;
+            mockStore.getTrades
+                .mockResolvedValueOnce([btcTrade]) // initial load for the first selection
+                .mockImplementationOnce((...args: unknown[]) => {
+                    capturedSignal = args[4] as AbortSignal;
+                    return pendingOlderTrades.promise;
+                });
+            renderBotDetail();
+            await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('BTC/USDT:USDT'));
+
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            expect(capturedSignal?.aborted).toBe(false);
+
+            mockStore.getTrades.mockResolvedValue([ethTrade]);
+            await userEvent.click(screen.getByRole('button', { name: 'Switch config' }));
+            await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('ETH/USDT:USDT'));
+
+            expect(capturedSignal?.aborted).toBe(true);
+            pendingOlderTrades.resolve([]);
+            await act(async () => { await pendingOlderTrades.promise; });
+        });
+    });
 });
