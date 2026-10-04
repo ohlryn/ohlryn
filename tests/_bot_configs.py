@@ -10,8 +10,11 @@ from __future__ import annotations
 
 import copy
 import json
+from importlib import import_module
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 _EXAMPLE = Path(__file__).parents[1] / "examples" / "live-walkthrough"
 
@@ -258,3 +261,17 @@ SERVING: dict[str, Any] = {
     "port": 8014,
     "auth": {"token_env": "OHLRYN_CONSOLE_TOKEN"},
 }
+
+
+def demo_venue_class(monkeypatch: pytest.MonkeyPatch) -> type:
+    """The example's demo connector class -- the one a composed run loads.
+
+    A run puts its workspace on the import path only while it resolves the
+    connector, so ``demo_venue`` was importable here only when an earlier test
+    on the same worker had composed a run first: alone, or first on its xdist
+    worker, the import failed. The workspace goes on the path for this test,
+    and the module this returns is the one composition then finds cached.
+    """
+
+    monkeypatch.syspath_prepend(str(_EXAMPLE / "workspace"))
+    return import_module("demo_venue").DemoVenue

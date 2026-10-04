@@ -11,11 +11,10 @@ agree.
 from __future__ import annotations
 
 import json
-from importlib import import_module
 from pathlib import Path
 
 import pytest
-from _bot_configs import with_strategy, write_bot
+from _bot_configs import demo_venue_class, with_strategy, write_bot
 
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
@@ -97,16 +96,12 @@ def test_composition_accepts_strategy_sizing_at_the_ceiling_or_without_one(
     assert composition.strategies[0].sizing_leverage == 20
 
 
-def _demo_venue_class():
-    return import_module("demo_venue").DemoVenue
-
-
 def test_a_venue_ceiling_applies_when_the_operator_states_none(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """현금 계좌에서 운영자가 상한을 안 적어도 검사가 사라지지 않는다."""
 
-    monkeypatch.setattr(_demo_venue_class(), "MAX_ACCOUNT_LEVERAGE", 1)
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "MAX_ACCOUNT_LEVERAGE", 1)
     document = with_strategy(strategy_params={"custom_leverage": 3})
     document["account"]["margin"]["max_leverage"] = None
 
@@ -121,7 +116,7 @@ def test_a_venue_ceiling_applies_when_the_operator_states_none(
 def test_a_strategy_within_the_venue_ceiling_still_assembles(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_demo_venue_class(), "MAX_ACCOUNT_LEVERAGE", 1)
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "MAX_ACCOUNT_LEVERAGE", 1)
     document = with_strategy(strategy_params={"custom_leverage": 1})
     document["account"]["margin"]["max_leverage"] = None
 
@@ -135,7 +130,7 @@ def test_a_config_asking_for_more_than_the_venue_allows_is_a_contradiction(
 ) -> None:
     """3 을 1 로 조용히 조이지 않는다 -- 운영자의 오해가 그대로 남는다."""
 
-    monkeypatch.setattr(_demo_venue_class(), "MAX_ACCOUNT_LEVERAGE", 1)
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "MAX_ACCOUNT_LEVERAGE", 1)
     document = with_strategy(strategy_params={"custom_leverage": 1})
     document["account"]["margin"]["max_leverage"] = 3
 
@@ -149,7 +144,7 @@ def test_a_config_asking_for_more_than_the_venue_allows_is_a_contradiction(
 def test_a_config_may_tighten_what_the_venue_allows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_demo_venue_class(), "MAX_ACCOUNT_LEVERAGE", 10)
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "MAX_ACCOUNT_LEVERAGE", 10)
     document = with_strategy(strategy_params={"custom_leverage": 20})
     document["account"]["margin"]["max_leverage"] = 5
 
@@ -158,11 +153,11 @@ def test_a_config_may_tighten_what_the_venue_allows(
 
 
 def test_a_venue_stating_no_ceiling_leaves_the_existing_judgement_alone(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """크립토 venue 는 계좌 상한을 선언하지 않는다 -- 기존 판정이 그대로다."""
 
-    assert _demo_venue_class().MAX_ACCOUNT_LEVERAGE is None
+    assert demo_venue_class(monkeypatch).MAX_ACCOUNT_LEVERAGE is None
     document = with_strategy(strategy_params={"custom_leverage": 20})
     document["account"]["margin"]["max_leverage"] = None
 
@@ -176,7 +171,7 @@ def test_a_venue_that_cannot_short_does_not_refuse_a_strategy_that_declares_it(
 ) -> None:
     """can_short 는 기본값이 참이라, 선언으로 막으면 숏을 안 쓰는 전략까지 막힌다."""
 
-    monkeypatch.setattr(_demo_venue_class(), "SHORT_SELLING_SUPPORTED", False)
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "SHORT_SELLING_SUPPORTED", False)
 
     composition = compose_live_run(load_live_run_config(write_bot(tmp_path)))
 
@@ -253,8 +248,7 @@ def test_composition_checks_configured_overrides_before_dynamic_universe_resolut
         "refresh_interval_seconds": 300,
     }
     document["account"]["margin"]["max_leverage"] = 10
-    monkeypatch.syspath_prepend(str(_EXAMPLE / "workspace"))
-    monkeypatch.setattr(import_module("demo_venue").DemoVenue, "INSTRUMENT_CATALOG_SUPPORTED", True)
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "INSTRUMENT_CATALOG_SUPPORTED", True)
 
     with pytest.raises(
         LiveConfigError,

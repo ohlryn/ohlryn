@@ -22,7 +22,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from _bot_configs import resolved_manifest_spec, with_strategy, write_bot
+from _bot_configs import demo_venue_class, resolved_manifest_spec, with_strategy, write_bot
 from _safety_state import (
     raw_safety_state,
     safety_state,
@@ -4336,14 +4336,12 @@ async def test_a_venue_without_margin_binds_neither_mode_nor_leverage(
 ) -> None:
     """현금 계좌에는 바인딩할 마진 모드도 레버리지도 없다."""
 
-    from importlib import import_module
-
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
-    monkeypatch.setattr(import_module("demo_venue").DemoVenue, "MARGIN_SUPPORTED", False)
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "MARGIN_SUPPORTED", False)
     composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
     venue = composition.venue
 
@@ -4368,14 +4366,12 @@ async def test_a_venue_with_margin_is_still_bound_as_before(
 ) -> None:
     """생략이 어댑터의 조용한 no-op 이 아니라 선언에서 나온 것임을 가른다."""
 
-    from importlib import import_module
-
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
-    assert import_module("demo_venue").DemoVenue.MARGIN_SUPPORTED is True
+    assert demo_venue_class(monkeypatch).MARGIN_SUPPORTED is True
     composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
     venue = composition.venue
     assured: list[object] = []
