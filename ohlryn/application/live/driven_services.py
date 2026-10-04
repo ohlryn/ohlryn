@@ -210,15 +210,21 @@ class VenueCandleSource:
         Trimmed to the declared budget for the same reason a full venue read
         is: a store that holds more than the strategy asked for would otherwise
         hand a live run a longer history than its research ran on. The store
-        trims before it builds candles, so only the window is held to the
-        candle contract here; rows before it are left to whoever reads them.
+        filters by the calendar first and trims after, so the budget counts
+        the bars the backtest would have loaded -- not closed intervals a file
+        written around the clock also holds. It trims before it builds
+        candles, so only the window is held to the candle contract here; rows
+        before it are left to whoever reads them.
         """
 
         assert self._store is not None  # noqa: S101 - narrowed by the caller
-        stored = self._store.read(instrument_id, label, timeframe, last=limit)
+        stored = self._store.read(
+            instrument_id, label, timeframe, last=limit, calendar=self._calendar
+        )
         if stored is None:
             return None
-        # The store has already cut the frame to its newest ``limit`` candles.
+        # The store has already filtered by the calendar and cut the frame to
+        # its newest ``limit`` candles.
         return pd.DataFrame(
             {
                 "date": pd.to_datetime(stored.open_time, utc=True),

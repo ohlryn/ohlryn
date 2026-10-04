@@ -1463,3 +1463,188 @@ def test_a_declared_store_resolves_beside_the_document(tmp_path) -> None:
     assert store is not None
     assert store.directory == (tmp_path / "data").resolve()
     assert store.exchange == "binance"
+
+
+# --- 저장소 시드는 휴장 봉을 뺀 뒤에 예산을 센다 ---
+
+
+def _calendar_store(tmp_path):
+    from ohlryn.application.live.stored_candles import LocalCandleStore
+    from ohlryn.backtest.engine.market import MarketType
+
+    return LocalCandleStore(
+        directory=tmp_path / "data", exchange="binance", market_type=MarketType.CRYPTO
+    )
+
+
+def _calendar_source(tmp_path, calendar_id, step, label, limit, *, clock=None, venue=None):
+    calendar = get_calendar(calendar_id)
+    table = _store_table(1, step=step)
+    return VenueCandleSource(
+        venue or ReplayVenue(table.set_index("date", drop=False), step=step),
+        limits={step: limit},
+        labels={step: label},
+        calendar=calendar,
+        clock=clock or (lambda: datetime.now(UTC)),
+        store=_calendar_store(tmp_path),
+    )
+
+
+def test_a_calendar_seed_fills_the_budget_after_closed_bars_are_dropped(tmp_path) -> None:
+    """24시간 저장 파일에서 휴장 봉을 뺀 뒤 정확히 limit개를 남긴다.
+
+    limit개를 먼저 자르고 휴장 봉을 빼면 캘린더가 있는 전략은 예산보다 훨씬
+    적게 받는다. 백테스트의 warmup_start는 캘린더 기준으로 예산을 채우므로
+    첫 봉도 그 시작 봉과 같아야 한다.
+    """
+
+    from ohlryn.backtest.engine.sessions import warmup_start
+
+    step = timedelta(minutes=15)
+    limit = 1500
+    table = _store_table(4000, step=step)
+    _write_store_table(tmp_path, "15m", table)
+    source = _calendar_source(tmp_path, "cme_globex", step, "15m", limit)
+
+    seeded = source._seed("BTC/USDT:USDT", "15m", step, limit)
+
+    assert seeded is not None
+    assert len(seeded) == limit
+    last_open = table["date"].max().to_pydatetime()
+    expected_first = warmup_start(last_open + step, "15m", limit, "cme_globex")
+    assert seeded["date"].iloc[0].to_pydatetime() == expected_first
+    assert seeded["date"].iloc[-1].to_pydatetime() <= last_open
+    kept = intervals_overlap_open(
+        get_calendar("cme_globex"), pd.DatetimeIndex(seeded["date"]), step
+    )
+    assert kept.all()
+
+
+async def test_a_calendar_seed_fills_the_budget_when_the_file_has_a_hole_in_a_closed_span(
+    tmp_path,
+) -> None:
+    """휴장 구간의 구멍은 연속성 확인을 통과하고, 읽기 결과는 정확히 limit개다."""
+
+    from ohlryn.backtest.engine.sessions import warmup_start
+
+    step = timedelta(minutes=15)
+    limit = 1500
+    table = _store_table(4000, step=step)
+    closed = ~intervals_overlap_open(
+        get_calendar("cme_globex"), pd.DatetimeIndex(table["date"]), step
+    ).astype(bool)
+    closed_rows = table.index[closed]
+    hole = closed_rows[(closed_rows > 2000) & (closed_rows < 3000)][:20]
+    assert len(hole) == 20
+    _write_store_table(tmp_path, "15m", table.drop(hole))
+    last_open = table["date"].max().to_pydatetime()
+    now = last_open + step + timedelta(minutes=1)
+
+    class SilentVenue(ReplayVenue):
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            return pd.DataFrame()
+
+    source = _calendar_source(
+        tmp_path,
+        "cme_globex",
+        step,
+        "15m",
+        limit,
+        clock=lambda: now,
+        venue=SilentVenue(table.set_index("date", drop=False), step=step),
+    )
+
+    loaded = await source.fetch_candles("BTC/USDT:USDT", step)
+
+    assert loaded is not None
+    assert len(loaded) == limit
+    assert loaded.open_time_at(0) == warmup_start(last_open + step, "15m", limit, "cme_globex")
+
+
+async def test_a_calendar_seed_still_refuses_a_hole_inside_a_session(tmp_path) -> None:
+    """구멍이 세션 안이면 이전처럼 연속성 확인에서 거부된다."""
+
+    step = timedelta(minutes=15)
+    limit = 1500
+    table = _store_table(4000, step=step)
+    open_rows = table.index[
+        intervals_overlap_open(
+            get_calendar("cme_globex"), pd.DatetimeIndex(table["date"]), step
+        ).astype(bool)
+    ]
+    hole = open_rows[(open_rows > 3000) & (open_rows < 3500)][100:103]
+    _write_store_table(tmp_path, "15m", table.drop(hole))
+    now = table["date"].max().to_pydatetime() + step + timedelta(minutes=1)
+
+    class SilentVenue(ReplayVenue):
+        async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
+            return pd.DataFrame()
+
+    source = _calendar_source(
+        tmp_path,
+        "cme_globex",
+        step,
+        "15m",
+        limit,
+        clock=lambda: now,
+        venue=SilentVenue(table.set_index("date", drop=False), step=step),
+    )
+
+    with pytest.raises(LiveConfigError, match="not contiguous"):
+        await source.fetch_candles("BTC/USDT:USDT", step)
+
+
+def test_a_seed_from_a_file_without_closed_bars_still_fills_the_budget(tmp_path) -> None:
+    """휴장 봉이 원래 없는 저장 파일(주식 캘린더)도 limit개를 채운다."""
+
+    step = timedelta(minutes=15)
+    limit = 600
+    calendar = get_calendar("us_rth")
+    table = _store_table(6000, step=step)
+    visible = intervals_overlap_open(calendar, pd.DatetimeIndex(table["date"]), step)
+    table = table[visible.astype(bool)]
+    assert len(table) > limit
+    _write_store_table(tmp_path, "15m", table)
+    source = _calendar_source(tmp_path, "us_rth", step, "15m", limit)
+
+    seeded = source._seed("BTC/USDT:USDT", "15m", step, limit)
+
+    assert seeded is not None
+    assert len(seeded) == limit
+    pd.testing.assert_frame_equal(
+        seeded,
+        table.sort_values("date").iloc[-limit:].reset_index(drop=True),
+        check_dtype=False,
+    )
+
+
+def test_a_calendar_seed_from_a_short_file_keeps_what_it_has(tmp_path) -> None:
+    """필터 후에도 limit보다 짧으면 있는 만큼만 쓴다."""
+
+    step = timedelta(minutes=15)
+    table = _store_table(1000, step=step)
+    _write_store_table(tmp_path, "15m", table)
+    source = _calendar_source(tmp_path, "cme_globex", step, "15m", 6000)
+
+    seeded = source._seed("BTC/USDT:USDT", "15m", step, 6000)
+
+    expected = table[
+        intervals_overlap_open(
+            get_calendar("cme_globex"), pd.DatetimeIndex(table["date"]), step
+        ).astype(bool)
+    ]
+    assert seeded is not None
+    assert len(seeded) == len(expected) < 1000
+
+
+def test_a_seed_from_a_file_the_calendar_closes_entirely_is_none(tmp_path) -> None:
+    """저장 파일이 전부 휴장 봉이면 저장소가 없을 때와 같이 거래소가 답한다."""
+
+    step = timedelta(minutes=15)
+    saturday = pd.date_range("2024-01-06", periods=8, freq=step, tz="UTC")
+    table = _store_table(8, step=step)
+    table["date"] = saturday
+    _write_store_table(tmp_path, "15m", table)
+    source = _calendar_source(tmp_path, "cme_globex", step, "15m", 100)
+
+    assert source._seed("BTC/USDT:USDT", "15m", step, 100) is None

@@ -10,7 +10,9 @@ import numpy as np
 import pandas as pd
 
 from ohlryn._validation import SpecValidationError
+from ohlryn.calendar import TradingCalendar
 from ohlryn.data.candles import CandleFrame, candle_columns_fingerprint
+from ohlryn.data.pipeline import filter_calendar_overlaps
 from ohlryn.data.series import MarketSeriesFrame
 
 _OHLCV = ("open", "high", "low", "close", "volume")
@@ -18,6 +20,16 @@ _TABULAR_READERS = {
     "feather": pd.read_feather,
     "parquet": pd.read_parquet,
 }
+
+
+class NoCandlesOpen(SpecValidationError):
+    """A calendar left a table with no bar to load.
+
+    A candle frame holds at least one candle, so a table whose every bar falls
+    outside the calendar cannot be answered with an empty one. It is its own
+    error so a caller that can do without the table -- a head-start store --
+    can tell it from a table that is malformed.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,7 +58,12 @@ class DataFrameCandleSource:
             {name: values[name].to_numpy() for name in _OHLCV},
         )
 
-    def load_candles(self, *, last: int | None = None) -> CandleFrame:
+    def load_candles(
+        self,
+        *,
+        last: int | None = None,
+        calendar: TradingCalendar | None = None,
+    ) -> CandleFrame:
         """The table as a candle frame, or only its newest ``last`` rows.
 
         The whole table is normalized either way -- UTC open times, a stable
@@ -54,9 +71,20 @@ class DataFrameCandleSource:
         full frame would. Only the rows kept become candles and are held to the
         candle contract; a caller that asks for the tail is not told about a
         malformed row before it.
+
+        ``calendar`` drops the bars no open instant overlaps, before ``last``
+        counts. A table that holds every interval around the clock would
+        otherwise spend part of its newest ``last`` rows on bars the backtest
+        never sees, and hand back fewer than it was asked for.
         """
 
         values = self._normalized()
+        if calendar is not None:
+            values = filter_calendar_overlaps(
+                values, calendar, self.timeframe, open_time_column=self.open_time_column
+            )
+            if values.empty:
+                raise NoCandlesOpen("no candle in the table overlaps an open instant")
         if last is not None:
             values = values.iloc[-last:]
         # Open times finer than a microsecond are cut to the microsecond they
@@ -118,18 +146,22 @@ def load_local_tabular_candle_frame(
     instrument_id: str,
     timeframe: timedelta,
     last: int | None = None,
+    calendar: TradingCalendar | None = None,
 ) -> CandleFrame:
     """Load one explicit local tabular candle file into the canonical frame.
 
     A tabular file stores rows only, so unlike the self-describing v1 JSON
     document its instrument and timeframe are supplied by the caller that
     declared the file. ``last`` keeps only the newest rows, as
-    `DataFrameCandleSource.load_candles` does.
+    `DataFrameCandleSource.load_candles` does, after ``calendar`` has dropped
+    the bars it never opens for.
     """
 
     frame = _read_local_tabular_file(path, storage_format=storage_format)
     try:
-        return DataFrameCandleSource(instrument_id, timeframe, frame).load_candles(last=last)
+        return DataFrameCandleSource(instrument_id, timeframe, frame).load_candles(
+            last=last, calendar=calendar
+        )
     except SpecValidationError:
         # Frame-level rejections already carry the canonical message; only the
         # adapter's own plain ValueErrors need lifting.
@@ -176,6 +208,7 @@ def _read_local_tabular_file(path: Path, *, storage_format: str) -> pd.DataFrame
 
 __all__ = [
     "DataFrameCandleSource",
+    "NoCandlesOpen",
     "load_local_tabular_candle_frame",
     "load_local_tabular_market_series",
 ]
