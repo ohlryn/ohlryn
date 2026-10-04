@@ -10,8 +10,6 @@ export interface BotStatus {
     price_precision: number;
     is_cross_sectional?: boolean;
     position_side?: 'LONG' | 'SHORT' | null;
-    reconcile_status?: 'ok' | 'residual' | 'halted' | null;
-    ensemble_residual?: number | null;
 }
 
 export interface BotsResponse {
@@ -41,8 +39,6 @@ export interface Position {
     custom_data?: Record<string, unknown>;
     is_managed?: boolean;
     strategy_id?: string | null;
-    reconcile_status?: 'ok' | 'residual' | 'halted' | null;
-    ensemble_residual?: number | null;
 }
 
 export interface Order {
@@ -392,6 +388,4 @@ export interface RiskStatus {
     defensive_trigger_pct: number | null;
     cb_trigger_pct: number | null;
     cb_resume_pct: number | null;
-    reconcile_status?: 'ok' | 'residual' | 'halted' | null;
-    ensemble_residual?: number | null;
 }

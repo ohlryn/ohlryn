@@ -7,10 +7,7 @@ import binascii
 import hashlib
 import hmac
 import re
-from collections.abc import Iterable
 
-MONITOR_WS_PROTOCOL = "ohlryn.monitor.v1"
-_AUTH_PROTOCOL_PREFIX = "ohlryn.auth."
 _ACCESS_TOKEN = re.compile(r"[A-Za-z0-9._~-]{32,256}")
 
 
@@ -91,39 +88,11 @@ def basic_is_authorized(
     return username_matches & password_matches
 
 
-def websocket_token(protocols: Iterable[str]) -> str | None:
-    """Decode the first well-formed auth subprotocol without reflecting it."""
-
-    for protocol in protocols:
-        if not protocol.startswith(_AUTH_PROTOCOL_PREFIX):
-            continue
-        encoded = protocol.removeprefix(_AUTH_PROTOCOL_PREFIX)
-        padding = "=" * (-len(encoded) % 4)
-        try:
-            return base64.b64decode(
-                encoded + padding,
-                altchars=b"-_",
-                validate=True,
-            ).decode()
-        except (binascii.Error, UnicodeDecodeError):
-            return None
-    return None
-
-
-def websocket_is_authorized(protocols: Iterable[str], expected: str) -> bool:
-    """Require both the versioned monitor protocol and the shared token."""
-
-    offered = tuple(protocols)
-    return MONITOR_WS_PROTOCOL in offered and token_matches(websocket_token(offered), expected)
-
-
 __all__ = [
-    "MONITOR_WS_PROTOCOL",
     "basic_credentials",
     "basic_is_authorized",
     "bearer_token",
     "token_matches",
     "validate_access_token",
     "validate_basic_credentials",
-    "websocket_is_authorized",
 ]

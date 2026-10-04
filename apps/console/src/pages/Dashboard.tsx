@@ -145,9 +145,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
     const [isEditing, setIsEditing] = useState(false);
     const [editValue, setEditValue] = useState('');
     const [riskStatuses, setRiskStatuses] = useState<RiskStatus[]>([]);
-    const shownRiskStatuses = riskStatuses.filter(rs =>
-        rs.state !== 'disabled' || rs.reconcile_status === 'halted' || rs.reconcile_status === 'residual'
-    );
+    const shownRiskStatuses = riskStatuses.filter(rs => rs.state !== 'disabled');
     const [riskExpanded, setRiskExpanded] = useState(false);
     const riskAbortRef = useRef<AbortController | null>(null);
 

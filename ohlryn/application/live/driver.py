@@ -1456,7 +1456,12 @@ class LiveStrategyDriver:
         ]
 
     def monitor_market_state(self) -> StrategyMarketState:
-        """Publish only declared metadata and the provider's closed candles."""
+        """Publish only declared metadata and each instrument's last closed candle.
+
+        The last close is all the monitor shows of a candle -- the price of an
+        instrument nobody holds. It used to take 500 a tick for every
+        instrument and keep a converted copy of each, for a route nothing read.
+        """
 
         provider = self._provider
         frames: tuple[CandleFrame, ...] = ()
@@ -1470,7 +1475,7 @@ class LiveStrategyDriver:
                         instrument_id,
                         timeframe,
                         as_of=self._now,
-                        limit=500,
+                        limit=1,
                     )
                 )
                 is not None

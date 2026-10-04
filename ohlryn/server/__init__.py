@@ -1,4 +1,4 @@
-"""Versioned read-only REST and WebSocket observation API."""
+"""Versioned read-only REST observation API."""
 
 from ohlryn.server.app import create_app
 from ohlryn.server.dto import SnapshotDTO

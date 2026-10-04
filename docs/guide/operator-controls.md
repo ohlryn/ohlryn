@@ -70,10 +70,9 @@ request; it does **not** mean the exchange filled or cancelled every order.
 protective orders. Subsequent exchange state belongs to the existing snapshots
 and order event stream, not the command receipt.
 
-`GET /api/v1/control/status` returns `enabled`, persisted `paused`, and
-`runner_updated_at`, which is always null: the process that executes commands is
-the process answering this, so being answered at all is the evidence the
-heartbeat used to carry. Python consumers can use
+`GET /api/v1/control/status` returns `enabled` and persisted `paused`. There
+is no heartbeat field: the process that executes commands is the process
+answering this, so being answered at all is that evidence. Python consumers can use
 `ohlryn.application.live.control.read_control_status(runtime_directory)` to read
 the same state without creating files; it returns `None` when the run has no
 ledger -- which is not the same answer as "running and not paused" -- and raises
@@ -144,13 +143,13 @@ everything else under `/api/v1/`, and a deployment that names no `bot_config`
 does not carry them at all.
 
 **These are not a public API.** They are that screen's views: `is_running`,
-`position_side`, `unrealized_pnl_pct` and `sl_exited` state what a dashboard
+`position_side` and `unrealized_pnl_pct` state what a dashboard
 needs to draw, not what the run is. Nothing in `ohlryn.server.console` is
 exported from `ohlryn.server`, whose public surface stays `create_app`,
 `SnapshotDTO`, `ServedRuntime` and `require_operator`. No stability is
 promised to an outside consumer for these paths, these field names or these
 values -- they move when the screen moves. Read the run itself through
-`/api/v1/snapshot`, `/api/v1/market` and `/api/v1/performance`.
+`/api/v1/snapshot` and `/api/v1/performance`.
 
 ## Operator observations and history
 

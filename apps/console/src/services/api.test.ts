@@ -1,7 +1,7 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, triggerRebalance } from './api';
+import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, deleteManualCashFlowWindow } from './api';
 
 const connection = { id: 'surface-test', name: 'Bot A', url: 'http://localhost:18010', username: 'operator', password: 'fixture' };
 const adapter = axios.defaults.adapter;
@@ -51,14 +51,14 @@ it('sends every control to the engine command inbox', async () => {
     };
 
     await controlTrader(connection, 'stop');
-    await triggerRebalance(connection, 'ranked-carry');
+    await deleteManualCashFlowWindow(connection, 7);
 
     expect(writes.map(w => w.baseURL + w.url!)).toEqual([
         connection.url + '/api/v1/commands',
         connection.url + '/api/v1/commands',
     ]);
     expect(JSON.parse(writes[0].data)).toMatchObject({ action: 'stop', request_id: expect.any(String) });
-    expect(JSON.parse(writes[1].data)).toMatchObject({ action: 'force_rebalance', strategy_id: 'ranked-carry' });
+    expect(JSON.parse(writes[1].data)).toMatchObject({ action: 'manual_cash_flow_delete', window_id: 7 });
 });
 
 it('sends a control once and lets the refusal stand', async () => {

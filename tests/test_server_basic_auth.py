@@ -1,11 +1,8 @@
 """Explicit Basic credentials authorize observation without enabling controls."""
 
-import base64
-
 import pytest
 from _hosted_observation import basic, hosted_app
 from fastapi.testclient import TestClient
-from starlette.websockets import WebSocketDisconnect
 
 
 def test_basic_credentials_authorize_read_only_api_alongside_bearer(tmp_path):
@@ -82,33 +79,6 @@ def test_utf8_basic_credentials_and_password_colons_are_supported(tmp_path):
         hosted_app("canary", tmp_path, basic_username="운영자", basic_password="암호:é")
     )
     assert client.get("/api/v1/snapshot", headers=basic("운영자", "암호:é")).status_code == 200
-
-
-def test_basic_only_also_protects_websocket_and_does_not_change_bearer_subprotocol(tmp_path):
-    token = "monitor-access-token-for-tests-32"
-    for bearer in (None, token):
-        client = TestClient(
-            hosted_app(
-                "canary",
-                tmp_path,
-                access_token=bearer,
-                basic_username="operator",
-                basic_password="fixture:password",
-            )
-        )
-        with pytest.raises(WebSocketDisconnect) as caught:
-            with client.websocket_connect("/api/v1/ws"):
-                pass
-        assert caught.value.code == 4401
-        with client.websocket_connect("/api/v1/ws", headers=basic()) as socket:
-            assert socket.receive_json()["type"] == "snapshot"
-        if bearer:
-            auth = "ohlryn.auth." + base64.urlsafe_b64encode(token.encode()).decode().rstrip("=")
-            with client.websocket_connect(
-                "/api/v1/ws", subprotocols=["ohlryn.monitor.v1", auth]
-            ) as socket:
-                assert socket.accepted_subprotocol == "ohlryn.monitor.v1"
-                assert socket.receive_json()["type"] == "snapshot"
 
 
 def test_wrong_username_does_not_skip_password_digest_comparison(monkeypatch):

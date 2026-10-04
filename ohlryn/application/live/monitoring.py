@@ -18,26 +18,17 @@ from ohlryn.live import AccountBalance, AccountCashFlow
 
 logger = logging.getLogger("ohlryn.live")
 
-_CANDLE_LIMIT = 500
-
 
 @dataclass(frozen=True, slots=True)
 class StrategyMarketState:
     strategy_id: str
     primary_timeframe: str
     capital_weight: float
+    #: One frame per instrument the strategy is trading, holding at least its
+    #: last closed candle -- the price a flat instrument is shown at. Nothing
+    #: older is read from it.
     candles: tuple[CandleFrame, ...]
     universe_snapshot_identity: str | None = None
-
-
-@dataclass(frozen=True, slots=True)
-class MonitorCandle:
-    open_time: datetime
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,7 +36,6 @@ class InstrumentMonitorObservation:
     instrument_id: str
     #: Held pairs use a live quote; flat candidates use their last closed candle.
     current_price: ObservationValue[float]
-    candles: tuple[MonitorCandle, ...]
     #: Decimal places this venue's price tick allows for this instrument, or
     #: `None` when the venue has not said. A fact about the instrument rather
     #: than a preference of whoever draws it -- which is why it is observed
@@ -171,9 +161,6 @@ class RuntimeMonitorRecorder:
         self._cash_flow_window = cash_flow_window
         self._cash_flow_at: datetime | None = None
         self._cash_flow_value: ObservationValue[AccountCashFlowHistory] | None = None
-        # The last conversion per (strategy, instrument), with the candles it
-        # was made from. See _MonitorCandles.
-        self._candles = _MonitorCandles()
 
     def observe_account_every(self, interval: timedelta) -> None:
         """Set how often the balance is read for the screen.
@@ -249,10 +236,7 @@ class RuntimeMonitorRecorder:
         else:
             account = cast(ObservationValue[AccountMonitorObservation], account_result)
         cash_flows = cast(ObservationValue[AccountCashFlowHistory], cash_flow_result)
-        strategy_values = tuple(
-            _strategy(state, prices, precisions, self._candles) for state in states
-        )
-        self._candles.retain_seen()
+        strategy_values = tuple(_strategy(state, prices, precisions) for state in states)
         snapshot = RuntimeMonitorSnapshot(
             captured_at=captured_at,
             account=account,
@@ -419,63 +403,14 @@ def _account(
     )
 
 
-class _MonitorCandles:
-    """Convert an instrument's candles again only when they are different candles.
-
-    A daily strategy over a few hundred instruments used to convert 500
-    candles each on every capture -- every few seconds, for candles that
-    change once a day. The provider hands out new frames over the same
-    candle objects, and a candle is immutable, so the same objects are the
-    same values. A candle the venue rewrote arrives as a new object, which is
-    what makes it a miss even under an unchanged open time.
-    """
-
-    def __init__(self) -> None:
-        self._held: dict[tuple[str, str], tuple[tuple[Candle, ...], tuple[MonitorCandle, ...]]] = {}
-        self._seen: set[tuple[str, str]] = set()
-
-    def convert(
-        self, strategy_id: str, instrument_id: str, rows: tuple[Candle, ...]
-    ) -> tuple[MonitorCandle, ...]:
-        key = (strategy_id, instrument_id)
-        self._seen.add(key)
-        held = self._held.get(key)
-        if (
-            held is not None
-            and len(held[0]) == len(rows)
-            and all(a is b for a, b in zip(held[0], rows, strict=True))
-        ):
-            return held[1]
-        converted = tuple(
-            MonitorCandle(
-                open_time=candle.open_time,
-                open=float(candle.open),
-                high=float(candle.high),
-                low=float(candle.low),
-                close=float(candle.close),
-                volume=float(candle.volume),
-            )
-            for candle in rows
-        )
-        self._held[key] = (rows, converted)
-        return converted
-
-    def retain_seen(self) -> None:
-        """Drop instruments the last capture did not show, so a rotated-out one is not kept."""
-
-        self._held = {key: value for key, value in self._held.items() if key in self._seen}
-        self._seen = set()
-
-
 def _strategy(
     state: StrategyMarketState,
     prices: Mapping[str, float | BaseException],
     precisions: Mapping[str, int | None],
-    candles: _MonitorCandles,
 ) -> StrategyMonitorObservation:
     instruments = []
     for frame in state.candles:
-        rows = cast(tuple[Candle, ...], frame.candles)[-_CANDLE_LIMIT:]
+        rows = cast(tuple[Candle, ...], frame.candles)
         if frame.instrument_id not in prices:
             current = (
                 ObservationValue(Availability.AVAILABLE, _finite(float(rows[-1].close)))
@@ -502,7 +437,6 @@ def _strategy(
                 instrument_id=frame.instrument_id,
                 current_price=current,
                 price_precision=precisions.get(frame.instrument_id),
-                candles=candles.convert(state.strategy_id, frame.instrument_id, rows),
             )
         )
     return StrategyMonitorObservation(
@@ -558,7 +492,6 @@ __all__ = [
     "AccountCashFlowObservation",
     "InstrumentMonitorObservation",
     "MonitorStrategy",
-    "MonitorCandle",
     "RuntimeMonitorRecorder",
     "RuntimeMonitorSnapshot",
     "RuntimeMonitorSource",

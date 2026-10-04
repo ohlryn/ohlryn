@@ -9,7 +9,7 @@ export interface ManualCashFlowEventInput {
 
 export interface OperatorCommand {
     action: 'start' | 'stop' | 'manual_entry' | 'manual_add' | 'manual_reduce' | 'close_position'
-        | 'force_rebalance' | 'cancel_order' | 'cancel_all_orders' | 'cancel_grid_orders' | 'close_all_positions'
+        | 'cancel_order' | 'cancel_all_orders' | 'cancel_grid_orders' | 'close_all_positions'
         | 'manual_cash_flow_add' | 'manual_cash_flow_edit' | 'manual_cash_flow_delete';
     instrument_id?: string;
     strategy_id?: string;

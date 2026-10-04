@@ -127,7 +127,7 @@ class PortfolioRebalancer:
             for symbol in symbols
         }
         for symbol in symbols:
-            if abs(context.ledger.disagreement(symbol, positions.get(symbol))) > 1e-8:
+            if abs(context.ledger.external_residual(symbol, positions.get(symbol))) > 1e-8:
                 raise PortfolioTargetError(f"venue/ledger position mismatch for {symbol}")
         balances = await context.market.get_balance()
         balance = balances.get(context.market.balance_currency)

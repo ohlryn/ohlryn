@@ -166,7 +166,6 @@ def read_control_status(runtime_directory: Path) -> dict[str, Any] | None:
                 str(Path(runtime_directory).resolve()).encode()
             ).hexdigest(),
             "paused": paused,
-            "runner_updated_at": None,
         }
     except (sqlite3.Error, KeyError, json.JSONDecodeError) as error:
         raise ValueError("control state is unavailable or invalid") from error
@@ -342,8 +341,4 @@ class ControlStore:
                 "enabled": True,
                 "runtime_identity": self.runtime_identity,
                 "paused": json.loads(values["paused"]),
-                # The heartbeat said whether the process that executes commands
-                # was still alive. The process answering this question is that
-                # process, so being answered at all is the same evidence.
-                "runner_updated_at": None,
             }

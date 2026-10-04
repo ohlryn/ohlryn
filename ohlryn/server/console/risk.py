@@ -258,8 +258,6 @@ def read_reference_status(
         "defensive_trigger_pct": None,
         "cb_trigger_pct": None,
         "cb_resume_pct": None,
-        "reconcile_status": None,
-        "ensemble_residual": None,
         "reference_drawdown_pct": None,
         "reference_drawdown_basis": "unavailable",
         "reference_equity": None,

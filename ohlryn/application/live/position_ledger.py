@@ -390,11 +390,6 @@ class LivePositionLedger:
 
         return _signed(observed) - self.net(pair)
 
-    def disagreement(self, pair: str, observed: ExchangePosition | None) -> float:
-        """Backward-compatible name for :meth:`external_residual`."""
-
-        return self.external_residual(pair, observed)
-
     async def record_residual_evidence(
         self,
         pair: str,
@@ -450,7 +445,7 @@ class LivePositionLedger:
     ) -> None:
         """Say so once for one account snapshot the caller found changed."""
 
-        gap = self.disagreement(pair, observed)
+        gap = self.external_residual(pair, observed)
         if abs(gap) <= NET_TOLERANCE:
             return
         last_fill = self._last_fill.get(pair)

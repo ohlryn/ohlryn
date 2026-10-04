@@ -213,7 +213,7 @@ build against it:
 
 | | Path | Stability |
 |---|---|---|
-| Observation API | `/api/v1/snapshot`, `/market`, `/performance`, `/ws` | **Public.** Versioned DTOs. Build against these. |
+| Observation API | `/api/v1/snapshot`, `/performance` | **Public.** Versioned DTOs. Build against these. |
 | Operator commands | `POST /api/v1/commands` | **Public.** Basic credentials are the operator's identity. |
 | The bundled console's own views | `/api/v1/console/*` | **Not public.** One screen's vocabulary; these move when the screen moves. |
 

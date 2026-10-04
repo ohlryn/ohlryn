@@ -497,11 +497,10 @@ class RuntimeObservationRecorder:
     def observation(self) -> RecordedObservation | None:
         """What this process has published about itself, for a reader beside it.
 
-        No lock, and none needed. Every method above changes the document in one
-        synchronous stretch and only then awaits the write, so a coroutine that
-        reads here can never land between a status change and the revision that
-        carries it. Taking the lock instead would make each read wait out an
-        fsync for a value already settled in memory.
+        No lock, and none needed. Every method above changes the document and
+        its revision in one synchronous stretch -- `_publish` only counts, it
+        writes nothing -- so a coroutine that reads here can never land between
+        a status change and the revision that carries it.
 
         ``None`` until the run has started, which is the state a transport
         attached before the run finds when it is asked early.

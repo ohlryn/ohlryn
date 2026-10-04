@@ -461,13 +461,15 @@ async def test_the_api_a_host_assembles_answers_from_the_run_it_is_attached_to(
 
     client = TestClient(app)
     snapshot = client.get("/api/v1/snapshot")
-    market = client.get("/api/v1/market")
+    # The market source is handed over for the screen's routes, not served alone.
+    market = await app.state.served_runtime.market.read()
 
-    assert snapshot.status_code == market.status_code == 200
+    assert snapshot.status_code == 200
     assert snapshot.json()["process"]["value"]["ticks"] == 1
     assert snapshot.json()["orders"]["availability"] == "available"
-    assert market.json()["availability"] == "available"
-    assert market.json()["value"]["strategies"]["availability"] == "available"
+    assert market.availability.value == "available"
+    assert market.value.strategies.availability.value == "available"
+    assert client.get("/api/v1/market").status_code == 404
 
 
 async def test_an_api_assembled_without_the_run_is_refused_rather_than_served(

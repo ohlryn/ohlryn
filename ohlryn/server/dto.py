@@ -7,7 +7,6 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-from ohlryn.application.live.monitoring import RuntimeMonitorSnapshot
 from ohlryn.application.live.observation import (
     Availability,
     AvailabilityReason,
@@ -192,66 +191,6 @@ class PerformanceDTO(_DTO):
         return cls.model_validate(value)
 
 
-class MonitorCandleDTO(_DTO):
-    open_time: datetime
-    open: float
-    high: float
-    low: float
-    close: float
-    volume: float
-
-
-class InstrumentMonitorDTO(_DTO):
-    instrument_id: str
-    current_price: ObservationValueDTO[float]
-    candles: tuple[MonitorCandleDTO, ...]
-    price_precision: int | None = None
-
-
-class StrategyMonitorDTO(_DTO):
-    strategy_id: str
-    primary_timeframe: str
-    capital_weight: float
-    universe_snapshot_identity: str | None
-    instruments: tuple[InstrumentMonitorDTO, ...]
-
-
-class AccountMonitorDTO(_DTO):
-    currency: str
-    baseline_at: datetime
-    baseline_equity: float
-    total_equity: float
-    wallet_balance: float
-    free: float
-    used: float
-    unrealized_pnl: float
-
-
-class AccountCashFlowDTO(_DTO):
-    event_id: str
-    kind: str
-    amount: float
-    asset: str
-    event_time: datetime
-
-
-class AccountCashFlowHistoryDTO(_DTO):
-    observed_from: datetime
-    observed_to: datetime
-    flows: tuple[AccountCashFlowDTO, ...]
-
-
-class RuntimeMonitorDTO(_DTO):
-    captured_at: datetime
-    account: ObservationValueDTO[AccountMonitorDTO]
-    cash_flows: ObservationValueDTO[AccountCashFlowHistoryDTO]
-    strategies: ObservationValueDTO[tuple[StrategyMonitorDTO, ...]]
-
-    @classmethod
-    def from_observation(cls, value: RuntimeMonitorSnapshot) -> RuntimeMonitorDTO:
-        return cls.model_validate(value)
-
-
 class SnapshotDTO(_DTO):
     """The complete v1 answer for one registered runtime."""
 
@@ -281,50 +220,8 @@ class SnapshotDTO(_DTO):
         )
 
 
-class SnapshotMessageDTO(_DTO):
-    type: Literal["snapshot"] = "snapshot"
-    snapshot: SnapshotDTO
-
-
-class DeltaChangesDTO(_DTO):
-    safety: SafetyDTO | None = None
-    process: ObservationValueDTO[ProcessDTO] | None = None
-    orders: ObservationValueDTO[tuple[ManagedOrderDTO, ...]] | None = None
-    strategies: ObservationValueDTO[tuple[StrategyDTO, ...]] | None = None
-    evidence: ObservationValueDTO[EvidenceDTO] | None = None
-
-
-class DeltaMessageDTO(_DTO):
-    type: Literal["delta"] = "delta"
-    api_version: Literal["v1"] = "v1"
-    runtime_id: str
-    from_revision: str
-    revision: str
-    captured_at: datetime
-    changes: DeltaChangesDTO
-
-
-def delta_between(previous: SnapshotDTO, current: SnapshotDTO) -> DeltaMessageDTO:
-    """Return only sections changed between two application revisions."""
-
-    changed = {
-        name: getattr(current, name) if getattr(previous, name) != getattr(current, name) else None
-        for name in ("safety", "process", "orders", "strategies", "evidence")
-    }
-    return DeltaMessageDTO(
-        runtime_id=current.runtime_id,
-        from_revision=previous.revision,
-        revision=current.revision,
-        captured_at=current.captured_at,
-        changes=DeltaChangesDTO(**changed),
-    )
-
-
 __all__ = [
-    "RuntimeMonitorDTO",
     "EvidenceDTO",
-    "DeltaChangesDTO",
-    "DeltaMessageDTO",
     "ManagedOrderDTO",
     "ObservationValueDTO",
     "PositionDTO",
@@ -334,9 +231,7 @@ __all__ = [
     "ProcessDTO",
     "SafetyDTO",
     "SnapshotDTO",
-    "SnapshotMessageDTO",
     "StopProtectionDTO",
     "StrategyDTO",
     "TradeDTO",
-    "delta_between",
 ]

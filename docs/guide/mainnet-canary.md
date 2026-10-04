@@ -45,8 +45,8 @@ application.attach(YourHttpService(app, host="127.0.0.1", port=8000))
 ```
 
 `runtime_id` remains server-owned snapshot identity. The path is fixed when the
-app is assembled, one runtime per app, and HTTP or WebSocket requests cannot
-supply a path. Serving from inside the run is what lets every section answer
+app is assembled, one runtime per app, and HTTP requests cannot supply a
+path. Serving from inside the run is what lets every section answer
 during a tick: there is no artifact between the run and the reader to be caught
 half-written. The endpoint never repairs the directory, writes a runtime
 artifact or enters the trading import path.
@@ -81,12 +81,9 @@ contain control characters. UTF-8 credentials and colons in passwords are
 supported. Comparisons use fixed-size digests for both fields, and failures
 return a generic 401 challenge without echoing credentials.
 
-Basic and the existing Bearer token can coexist for HTTP reads. Bearer WebSocket
-subprotocol authentication remains unchanged. A non-browser WebSocket client can
-also send a Basic `Authorization` header; a browser client that cannot set that
-header should use Bearer WebSocket authentication or Basic HTTP polling. Enabling
-Basic also protects the WebSocket endpoint. Origins are exact: `localhost` and
-`127.0.0.1`, and different ports, require separate allowlist entries.
+Basic and the existing Bearer token can coexist for HTTP reads. Origins are
+exact: `localhost` and `127.0.0.1`, and different ports, require separate
+allowlist entries.
 
 Authentication does not enable trading controls: the server still offers only
 observation endpoints. Use TLS or an encrypted local tunnel to protect Basic
@@ -103,10 +100,8 @@ curl --fail --silent \
   http://127.0.0.1:8000/api/v1/snapshot
 ```
 
-Subscribe at `ws://127.0.0.1:8000/api/v1/ws`. The first message
-has `type: "snapshot"`. Later messages have `type: "delta"`, name both the
-previous and new revision, and contain only changed top-level sections. No
-message is sent while a revision is unchanged.
+Poll it to follow the run: `revision` changes whenever any section does, so an
+unchanged revision means nothing to re-read. There is no push endpoint.
 
 The API exposes only its startup-registered runtime id, public safety state and
 incident, process lifecycle, coordinator-owned orders, strategy trades and
@@ -193,9 +188,7 @@ is true:
   `runtime-stale`, corrupt or unsupported artifacts;
 - safety is not `running`, is not exposure-allowed, or names an incident that
   has not been reviewed;
-- a revision regresses, a delta's `from_revision` does not match the last
-  accepted revision, or the WebSocket disconnects without a fresh REST
-  snapshot restoring continuity;
+- a revision regresses;
 - refusal or limit-breach counts increase;
 - actual fees are not independently available from the venue ledger;
 - cost reconciliation has pending, failed, unavailable, unmatched or orphan

@@ -120,15 +120,13 @@ async def test_multi_strategy_profiles_share_the_same_read_only_monitor_contract
         store.close()
 
     client = TestClient(hosted_app(runtime_id, runtime, market=captured))
-    market = client.get("/api/v1/market")
     performance = client.get("/api/v1/performance")
 
-    assert market.status_code == performance.status_code == 200
-    assert [
-        strategy["strategy_id"] for strategy in market.json()["value"]["strategies"]["value"]
-    ] == list(strategy_ids)
-    assert market.json()["value"]["account"]["value"]["total_equity"] == 10_125
-    assert market.json()["value"]["cash_flows"]["value"]["flows"][0]["kind"] == "deposit"
+    assert captured is not None
+    assert [strategy.strategy_id for strategy in captured.strategies.value] == list(strategy_ids)
+    assert captured.account.value.total_equity == 10_125
+    assert captured.cash_flows.value.flows[0].kind == "deposit"
+    assert performance.status_code == 200
     assert performance.json()["value"]["closed_trade_count"] == 0
     for method in (client.post, client.put, client.patch, client.delete):
-        assert method("/api/v1/market").status_code == 405
+        assert method("/api/v1/performance").status_code == 405

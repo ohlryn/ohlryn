@@ -876,7 +876,7 @@ def test_a_finished_run_answers_for_itself_while_it_is_still_the_run(tmp_path: P
     assert monitor.value.account.reason is not None
     assert monitor.value.strategies.value is not None
     assert monitor.value.strategies.value[0].strategy_id == "demo-momentum"
-    assert monitor.value.strategies.value[0].instruments[0].candles
+    assert monitor.value.strategies.value[0].instruments[0].current_price.value is not None
 
 
 @pytest.mark.asyncio

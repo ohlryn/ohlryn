@@ -84,8 +84,7 @@ _MAX_ANALYSED_BARS = 5000
 #: What the screen rounds a price with when the venue has not said how. Two,
 #: which is what the pre-Ohlryn path defaulted to. It is a display choice, not
 #: a claim about the instrument -- the engine reports `None` and this decides
-#: what to draw -- and every entry carrying it is marked `unavailable` so the
-#: number is never mistaken for the venue's answer.
+#: what to draw.
 _DISPLAY_PRECISION = 2
 
 
@@ -156,22 +155,15 @@ class _Runtime:
         # to a file and parsing it back, and no window in which one process is
         # part-way through writing what another is part-way through reading.
         self._current = current
-        # Asked, not published. Absent, a chart falls back to the canonical
-        # candles -- the same window without the indicator overlay -- which is
-        # a narrower answer rather than an error.
+        # Asked, not published. The app refuses to serve this screen without it.
         self._analyzed_rows = analyzed_rows
 
-    async def operator(self, *, historical=False):
+    async def operator(self):
         """The run's operator document, or None before it has completed a tick.
 
         The run builds it when asked, so the source is awaited when it answers
         with something awaitable; a source handing over a document it already
         holds is read as it is.
-
-        `historical` is accepted and ignored. It used to ask a stored copy to
-        answer from a document whose writer had stopped; with the run itself
-        answering there is no such state -- either a tick has completed or none
-        has.
         """
 
         if self._current is None:
@@ -189,9 +181,6 @@ class _Runtime:
         process is already holding.
         """
 
-        # `historical` is how the stored path tolerated a snapshot whose writer
-        # had stopped; the in-memory path ignores it, so passing it costs the
-        # running case nothing and keeps the stored case answering as it did.
         snapshot = await self.operator()
         if snapshot is None:
             return None, {}
@@ -223,9 +212,9 @@ class _Runtime:
         empty window is `False` as surely as `None` is. The two say different
         things -- `None` is an instrument this run is not trading, `[]` is one
         it is trading and has not analysed yet -- and the candle route keeps
-        them apart because they lead to different pictures: canonical candles
-        for the first, an empty analysed chart for the second. Neither picture
-        carries an indicator, which is the only thing being asked here.
+        them apart: an unavailable answer for the first, an empty analysed
+        chart for the second. Neither carries an indicator, which is the only
+        thing being asked here.
 
         One row is enough to answer, and is all that is converted.
         """
@@ -371,7 +360,7 @@ class _Runtime:
         def clean(value):
             return value.split(":", 1)[0].replace("/", "").replace("-", "").upper()
 
-        snapshot = await self.operator(historical=True)
+        snapshot = await self.operator()
         instruments: dict[str, Sequence[str]] = {}
         for strategy in self.config.strategies:
             observed = self.operator_strategy(snapshot, strategy.strategy_id)
@@ -408,16 +397,6 @@ class _Runtime:
         ):
             raise _unavailable("market", "runtime-stale")
         return value
-
-    async def instrument(self, pair, strategy_id=None):
-        selected, symbol = await self.selection(pair, strategy_id)
-        market = await self.market()
-        for strategy in _value("market.strategies", market.strategies):
-            if strategy.strategy_id == selected.strategy_id:
-                for instrument in strategy.instruments:
-                    if instrument.instrument_id == symbol:
-                        return instrument
-        raise _unavailable("market", "instrument-not-recorded")
 
     async def active_orders(self, pair=None, strategy_id=None):
         _value("process", self.observation.process())
@@ -523,10 +502,7 @@ class _Runtime:
                         # be 8 for every instrument, which is why a chart axis
                         # and a stop line read `77038.55069843`. A venue that
                         # has not named one leaves `_DISPLAY_PRECISION` here so
-                        # the screen still has a number to round with, and says
-                        # so in `availability` -- a fallback that does not
-                        # announce itself is the same mistake as a chart badge
-                        # that claims indicators it does not have.
+                        # the screen still has a number to round with.
                         "price_precision": (
                             precision
                             if (precision := precisions.get((strategy.strategy_id, pair)))
@@ -537,16 +513,6 @@ class _Runtime:
                             observed and observed["selection"]["capability"] == "cross_sectional"
                         ),
                         "position_side": held.side.upper() if held else None,
-                        "reconcile_status": None,
-                        "ensemble_residual": None,
-                        "availability": {
-                            "position": "unavailable" if strategies is None else "available",
-                            "price_precision": (
-                                "unavailable"
-                                if precisions.get((strategy.strategy_id, pair)) is None
-                                else "available"
-                            ),
-                        },
                     }
                 )
         account = None
@@ -564,19 +530,6 @@ class _Runtime:
             if strategies is not None
             else None,
             "uptime_seconds": max(0, (end - process.started_at).total_seconds()),
-            "rest_state_audit": {
-                "health": "unknown",
-                "last_success_age_seconds": None,
-                "deferred_for_seconds": None,
-                "rate_limit_headers": {},
-            },
-            "availability": {
-                "streams": "available" if operator else "unavailable",
-                "account_balance": "available" if account else "unavailable",
-                "positions": "unavailable" if strategies is None else "available",
-            },
-            "control_enabled": bool(control and control["enabled"]),
-            "control": control,
         }
 
 
@@ -820,25 +773,13 @@ def create_router(
             # signature rather than left open.
             limit=limit or _MAX_ANALYSED_BARS,
         )
-        if rows is not None:
-            return operator_candles(rows, charts)
-        instrument = await runtime.instrument(pair, config)
-        rows = [
-            {
-                "time": int(c.open_time.timestamp()),
-                "open": c.open,
-                "high": c.high,
-                "low": c.low,
-                "close": c.close,
-                "volume": c.volume,
-                "indicators": {},
-                "signals": {},
-            }
-            for c in instrument.candles
-            if not since or int(c.open_time.timestamp()) >= since
-        ]
-        # Legacy limit=0 requests the whole available canonical window (at most 500 bars).
-        return rows[-limit:] if limit else rows
+        if rows is None:
+            # Before the run's first tick, or an instrument it is not trading.
+            # This used to draw the monitor's copy of the canonical candles
+            # instead, but that copy covered the same instruments the analysis
+            # does, so it had nothing to draw that the analysis did not.
+            raise _unavailable("candles", "instrument-not-analysed")
+        return operator_candles(rows, charts)
 
     @router.get("/{pair:path}/detail")
     async def detail(pair: str, config: str | None = None):

@@ -45,8 +45,6 @@ def universe(strategy):
                 "score": ranking.get("_sampletrend"),
                 "side": selected[instrument]["side"].upper() if instrument in selected else None,
                 "is_position": instrument in held,
-                "sl_exited": None,
-                "unrealized_pnl_pct": None,
                 "avg_dollar_volume": ranking.get("_avg_dollar_volume"),
             }
         )
@@ -61,8 +59,6 @@ def universe(strategy):
                 "score": None,
                 "side": None,
                 "is_position": True,
-                "sl_exited": None,
-                "unrealized_pnl_pct": None,
                 "avg_dollar_volume": None,
             }
         )
@@ -73,19 +69,13 @@ def universe(strategy):
         **({} if recorded else {"reason": "selection-not-recorded"}),
         "universe_snapshot_identity": selection.get("universe_snapshot_identity"),
         "selection_as_of": selection.get("captured_at"),
-        "rebal_date": selection.get("rebal_date"),
         "last_rebalance": selection.get("last_rebalance"),
-        "next_rebalance": selection.get("next_rebalance"),
-        "rebalance_period_days": selection.get("rebalance_period_days"),
-        "rebalanced_today": selection.get("rebalanced_today"),
         # How many of this strategy's instruments the run has analysis for. The
         # document says whether each one holds analysis rather than carrying it.
         "cached_pairs": sum(instrument["analyzed"] for instrument in strategy["instruments"]),
         "open_positions": len(held),
         "availability": {
             "selection": "available" if recorded else "unavailable",
-            "rebalance": "unavailable",
-            "stop_loss_exits": "unavailable",
         },
     }
 

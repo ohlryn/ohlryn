@@ -127,7 +127,7 @@ def rows_accessor(owned):
 
     `owned` maps (strategy_id, instrument_id) to the analysed rows that run
     holds. Anything else answers `None` -- not this run's -- which is the
-    signal a chart falls back to canonical candles on.
+    signal a chart answers unavailable on.
     """
 
     def analyzed_rows(strategy_id, instrument_id, *, since=None, limit=0):
@@ -249,7 +249,7 @@ async def test_dashboard_uses_canonical_process_and_strategy_metadata(runtime):
     assert result["bots"][0]["current_price"] is None
     assert result["account_balance"] is None
     assert result["open_position_count"] == 0
-    assert result["availability"]["streams"] == "unavailable"
+    assert result["streams"] == []
     assert before == {name: (root / name).read_bytes() for name in files}
 
 
@@ -279,13 +279,10 @@ async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(r
         assert result["bots"][0]["position_side"] is None
         during = result["open_position_count"]
         assert during == 0
-        assert result["availability"]["positions"] == "available"
-        assert result["bots"][0]["availability"]["position"] == "available"
         await recorder.tick_completed(at=now, counters=RunCounters())
         settled = (await client.get("/api/v1/console/bots")).json()
         # 틱이 끝났다고 답이 달라지지 않는다 — 둘 다 같은 관측을 읽었다.
         assert settled["open_position_count"] == during
-        assert settled["availability"]["positions"] == "available"
 
 
 async def publish_market(root, now, *, price_precision=None):
@@ -340,7 +337,14 @@ async def publish_market(root, now, *, price_precision=None):
 
 
 @pytest.mark.asyncio
-async def test_candles_balance_and_missing_market_are_explicit(runtime):
+async def test_candles_come_only_from_the_runs_analysis_and_say_so_when_there_is_none(runtime):
+    """차트는 run 이 분석한 행만 그린다. 없으면 없다고 503 으로 답한다.
+
+    예전에는 분석이 없을 때 모니터가 들고 있던 정본 캔들 사본으로 떨어졌다.
+    그 사본은 분석과 같은 종목 집합으로 만들어졌으니 분석이 없는 종목에는 사본도
+    없었다 -- 매 tick 527 페어 x 500 봉을 들고 있던 이유가 그림 하나 없는 경로였다.
+    """
+
     path, root, now = runtime
     async with client_for(path) as client:
         absent = await client.get("/api/v1/console/BTC%2FUSDT%3AUSDT/candles")
@@ -350,49 +354,16 @@ async def test_candles_balance_and_missing_market_are_explicit(runtime):
         candles = await client.get(
             "/api/v1/console/BTC%2FUSDT%3AUSDT/candles?limit=1&config=fixture"
         )
-        assert candles.status_code == 200, candles.text
-        assert candles.json() == [
-            {
-                "time": int((now - timedelta(hours=1)).timestamp()),
-                "open": 100,
-                "high": 112,
-                "low": 99,
-                "close": 110,
-                "volume": 9,
-                "indicators": {},
-                "signals": {},
-            }
-        ]
-        incremental = await client.get(
-            "/api/v1/console/BTC%2FUSDT%3AUSDT/candles"
-            f"?since={int((now - timedelta(hours=2)).timestamp())}"
-        )
-        assert len(incremental.json()) == 2
-        same_bar = await client.get(
-            "/api/v1/console/BTCUSDT/candles"
-            f"?since={int((now - timedelta(hours=1)).timestamp())}&config=fixture"
-        )
-        assert same_bar.json() == candles.json()
+        assert candles.status_code == 503, candles.text
+        assert candles.json()["detail"] == {
+            "availability": "unavailable",
+            "section": "candles",
+            "reason": "instrument-not-analysed",
+        }
         balance = await client.get("/api/v1/console/balance")
         assert balance.json()["wallet_balance"] == 1000
         unknown = await client.get("/api/v1/console/ETHUSDT/candles")
         assert unknown.status_code == 404
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("limit", [0, 1000, 5000])
-async def test_candle_request_from_bot_selection_returns_available_window(runtime, limit):
-    path, root, now = runtime
-    await publish_market(root, now)
-    async with client_for(path) as client:
-        response = await client.get(
-            f"/api/v1/console/BTCUSDT/candles?limit={limit}&since=0&config=fixture"
-        )
-        assert response.status_code == 200, response.text
-        assert [row["time"] for row in response.json()] == [
-            int((now - timedelta(hours=2)).timestamp()),
-            int((now - timedelta(hours=1)).timestamp()),
-        ]
         assert (await client.get("/api/v1/console/BTCUSDT/candles?limit=-1")).status_code == 422
         assert (await client.get("/api/v1/console/BTCUSDT/candles?limit=5001")).status_code == 422
 
@@ -1061,6 +1032,12 @@ async def test_pause_projection_uses_only_the_public_control_reader(runtime, mon
     import sys
     from types import ModuleType
 
+    # The stand-in below only has the reader. Imported for the first time
+    # under it, `ohlryn.server` fails on the `ControlStore` it also takes from
+    # that module, and leaves a half-imported package for every later test on
+    # the same worker -- which is how this passed in file order and failed alone.
+    import ohlryn.server.console  # noqa: F401
+
     path, root, now = runtime
     if updating:
         recorder = observing(root)
@@ -1071,7 +1048,7 @@ async def test_pause_projection_uses_only_the_public_control_reader(runtime, mon
 
     def read_control_status(runtime_directory):
         assert runtime_directory == root
-        return {"enabled": True, "paused": True, "runner_updated_at": None}
+        return {"enabled": True, "paused": True}
 
     module.read_control_status = read_control_status
     monkeypatch.setitem(sys.modules, module.__name__, module)
@@ -1079,7 +1056,6 @@ async def test_pause_projection_uses_only_the_public_control_reader(runtime, mon
         response = await client.get("/api/v1/console/bots")
         assert response.status_code == 200, response.text
         assert response.json()["bots"][0]["is_running"] is False
-        assert response.json()["control_enabled"] is True
 
         def unreadable(*args):
             raise ValueError("control-state-invalid")
@@ -1108,7 +1084,6 @@ async def test_the_installed_reader_reads_pause_state_without_writing_to_the_led
         paused = await client.get("/api/v1/console/bots")
         assert paused.status_code == 200, paused.text
         assert paused.json()["bots"][0]["is_running"] is False
-        assert paused.json()["control"]["paused"] is True
         assert (root / "trades.db").read_bytes() == before
 
         ControlStore(root).set_paused(False)
@@ -1411,9 +1386,7 @@ async def test_native_stream_subscription_facts_and_disabled_risk_are_visible(
             "orders"
         ]
         dashboard = (await client.get("/api/v1/console/bots")).json()
-        assert (
-            dashboard["streams"] == streams and dashboard["availability"]["streams"] == "available"
-        )
+        assert dashboard["streams"] == streams
         risk = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
         assert risk["enabled"] is False and risk["state"] == "disabled"
         assert risk["availability"]["runtime"] == "available"
@@ -1462,14 +1435,13 @@ async def test_native_universe_keeps_policy_selection_and_held_instruments_witho
         assert result["universe_snapshot_identity"] == "selection-1"
         assert result["entries"][0]["score"] == 0.75 and result["entries"][0]["side"] == "LONG"
         assert result["entries"][0]["is_position"] is False
-        assert result["entries"][0]["sl_exited"] is None
         assert result["entries"][1]["is_position"] is True and result["entries"][1]["side"] is None
         assert result["entries"][1]["avg_dollar_volume"] is None
         assert [row["pair"] for row in result["entries"]] == [
             "BTC/USDT:USDT",
             "ETH/USDT:USDT",
         ]
-        assert result["last_rebalance"] is None and result["rebalanced_today"] is None
+        assert result["last_rebalance"] is None
         dashboard = (await client.get("/api/v1/console/bots")).json()
         assert [b["pair"] for b in dashboard["bots"]] == ["BTC/USDT:USDT", "ETH/USDT:USDT"]
         assert all(b["is_cross_sectional"] for b in dashboard["bots"])
@@ -1811,7 +1783,7 @@ async def test_the_chart_is_drawn_from_the_rows_the_run_is_already_holding(
 
     assert response.status_code == 200, response.text
     assert [row["close"] for row in response.json()] == [111]
-    # 원장 그대로가 아니라 분석된 행이라는 증거: raw 폴백에는 signals가 없다.
+    # 원장 그대로가 아니라 분석된 행이라는 증거: signals가 실려 있다.
     assert response.json()[0]["signals"]["enter_long"] is True
     assert ahead.json() == []
 
@@ -1896,7 +1868,7 @@ async def test_the_bot_app_serves_the_screen_beside_its_own_observation_routes(r
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         assert (await client.get("/api/v1/snapshot")).status_code == 200
-        assert (await client.get("/api/v1/market")).status_code == 200
+        assert (await client.get("/api/v1/market")).status_code == 404
         screen = await client.get("/api/v1/console/bots")
 
     assert screen.status_code == 200, screen.text
@@ -2057,15 +2029,14 @@ async def test_indicator_availability_follows_the_data_not_the_chart_settings(
 async def test_a_run_holding_no_analysis_says_so_instead_of_claiming_indicators(
     runtime, operator_reader
 ):
-    """정본 캔들로 떨어지는 바로 그 조건에서 unavailable 이라고 답한다.
+    """캔들 라우트가 그릴 분석이 없다고 답하는 바로 그 조건에서 unavailable 이라고 답한다.
 
-    캔들 라우트가 폴백하는 조건과 같은 신호를 본다 — 그래야 배지와 화면이
-    갈리지 않는다. 설정(`chart_config`)은 그대로 내려간다: 무엇을 그릴지는
-    아는데 그릴 것이 없다는 뜻이고, 둘은 다른 질문이다.
+    캔들 라우트와 같은 신호를 본다 — 그래야 배지와 화면이 갈리지 않는다.
+    설정(`chart_config`)은 그대로 내려간다: 무엇을 그릴지는 아는데 그릴 것이
+    없다는 뜻이고, 둘은 다른 질문이다.
     """
 
     path, root, now = runtime
-    # 폴백이 실제로 내려가는 것을 보려면 정본 캔들이 있어야 한다.
     await publish_market(root, now)
     (path.parent / "fixture_strategy.py").write_text(
         'class FixtureStrategy:\n    charts = {"main_plot": {"dynamic_line": {"color": "blue"}}}\n'
@@ -2082,10 +2053,9 @@ async def test_a_run_holding_no_analysis_says_so_instead_of_claiming_indicators(
     assert info.json()[0]["availability"]["chart_indicators"] == "unavailable"
     # 설정은 여전히 안다.
     assert detail.json()["chart_config"] == {"main_plot": {"dynamic_line": {"color": "blue"}}}
-    # 그리고 캔들은 실제로 폴백했다 — 배지가 화면과 같은 말을 한다.
-    assert candles.status_code == 200, candles.text
-    assert candles.json()[0]["indicators"] == {}
-    assert candles.json()[0]["signals"] == {}
+    # 그리고 캔들 라우트도 그릴 분석이 없다고 답한다 — 배지가 화면과 같은 말을 한다.
+    assert candles.status_code == 503, candles.text
+    assert candles.json()["detail"]["reason"] == "instrument-not-analysed"
 
 
 @pytest.mark.asyncio
@@ -2105,16 +2075,14 @@ async def test_a_price_is_rounded_the_way_its_venue_says_to_round_it(runtime):
     assert bots.status_code == 200, bots.text
     entry = bots.json()["bots"][0]
     assert entry["price_precision"] == 3
-    assert entry["availability"]["price_precision"] == "available"
 
 
 @pytest.mark.asyncio
-async def test_a_venue_that_never_said_is_not_quoted_as_if_it_had(runtime):
-    """모른다와 2 자리다는 다른 답이다. 화면은 그릴 숫자가 필요하고, 둘은 구분된다.
+async def test_a_venue_that_never_said_is_drawn_with_the_display_default(runtime):
+    """모른다와 2 자리다는 다른 답이다. 엔진은 앞의 것을, 화면은 그릴 숫자를 받는다.
 
-    엔진은 `None` 을 싣고 값을 지어내지 않는다. 표시 기본값은 소비자가 고르되,
-    고른 티를 낸다 — 스스로 알리지 않는 폴백은 이 브리프가 방금 고친 거짓
-    `available` 배지와 같은 종류의 실수다.
+    엔진은 `None` 을 싣고 값을 지어내지 않는다. 표시 기본값은 화면의 라우트가
+    고른다 -- 그 결정은 엔진의 관측에 섞이지 않는다.
     """
 
     path, root, now = runtime
@@ -2126,10 +2094,9 @@ async def test_a_venue_that_never_said_is_not_quoted_as_if_it_had(runtime):
     # 엔진이 들고 있는 것: 말해 주지 않았다.
     observed = _SOURCES["market"].snapshot.strategies.value[0].instruments[0]
     assert observed.price_precision is None
-    # 화면이 받는 것: 그릴 수 있는 숫자와, 그것이 거래소의 답이 아니라는 표시.
+    # 화면이 받는 것: 그릴 수 있는 숫자.
     entry = bots.json()["bots"][0]
     assert entry["price_precision"] == 2
-    assert entry["availability"]["price_precision"] == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -2191,8 +2158,7 @@ async def test_an_instrument_analysed_yet_is_told_apart_from_one_that_is_not_our
 
     assert detail.json()["availability"]["chart_indicators"] == "unavailable"
     assert info.json()[0]["availability"]["chart_indicators"] == "unavailable"
-    # 폴백이 아니다: run 이 답했고, 그 답이 비어 있다. 정본 캔들로 내려갔다면
-    # 이 종목의 봉이 실려 나온다.
+    # unavailable 이 아니다: run 이 답했고, 그 답이 비어 있다.
     assert candles.status_code == 200, candles.text
     assert candles.json() == []
 
@@ -2250,7 +2216,7 @@ async def test_a_venue_that_quotes_whole_numbers_is_taken_at_its_word(runtime):
     """0 자릿수는 거래소가 실제로 줄 수 있는 답이고, "모른다" 가 아니다.
 
     둘을 하나의 참/거짓으로 읽으면 정수로 호가하는 종목이 표시 기본값 2 로
-    렌더되면서 `available` 배지를 달게 된다 — 스스로 모순인 응답이다.
+    렌더된다 -- 거래소가 그렇게 호가하지 않는데도.
     """
 
     path, root, now = runtime
@@ -2260,7 +2226,6 @@ async def test_a_venue_that_quotes_whole_numbers_is_taken_at_its_word(runtime):
         entry = (await client.get("/api/v1/console/bots")).json()["bots"][0]
 
     assert entry["price_precision"] == 0
-    assert entry["availability"]["price_precision"] == "available"
 
 
 @pytest.mark.asyncio
@@ -2494,7 +2459,6 @@ async def test_polled_console_routes_answer_without_reading_the_whole_ledger(run
     assert bots.json()["open_position_count"] == 1
     assert bots.json()["bots"][0]["position_side"] == "LONG"
     assert bots.json()["bots"][0]["current_price"] == 110
-    assert bots.json()["availability"]["positions"] == "available"
     assert balance.status_code == 200, balance.text
     assert balance.json()["wallet_balance"] == 1000
     assert grid.status_code == 200, grid.text

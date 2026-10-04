@@ -88,7 +88,7 @@ async def test_two_strategies_hold_their_own_position_on_one_instrument(store) -
     assert reversion is not None and reversion.current_amount == 1.0
     # And together they are what the venue reports.
     assert ledger.net(_PAIR) == 3.0
-    assert ledger.disagreement(_PAIR, _venue(3.0)) == 0.0
+    assert ledger.external_residual(_PAIR, _venue(3.0)) == 0.0
 
 
 async def test_one_strategy_long_and_one_short_net_the_way_the_venue_does(store) -> None:
@@ -102,7 +102,7 @@ async def test_one_strategy_long_and_one_short_net_the_way_the_venue_does(store)
 
     assert ledger.position(_PAIR, "reversion").side is PositionSide.SHORT
     assert ledger.net(_PAIR) == 2.0
-    assert ledger.disagreement(_PAIR, _venue(2.0)) == 0.0
+    assert ledger.external_residual(_PAIR, _venue(2.0)) == 0.0
 
 
 async def test_the_ledger_describes_the_net_position_the_venue_should_report(store) -> None:
@@ -550,7 +550,7 @@ async def test_a_sum_that_has_parted_from_the_venue_is_reported(store, caplog) -
         ledger.report_disagreements([_venue(5.0)])
 
     assert ledger.external_residual(_PAIR, _venue(5.0)) == pytest.approx(3.0)
-    assert ledger.disagreement(_PAIR, _venue(5.0)) == pytest.approx(3.0)
+    assert ledger.external_residual(_PAIR, _venue(5.0)) == pytest.approx(3.0)
     assert any("difference of 3" in record.getMessage() for record in caplog.records)
 
 

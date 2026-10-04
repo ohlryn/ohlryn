@@ -62,9 +62,9 @@ HTTP 응답을 잃은 경우를 포함해 같은 작업을 재시도할 때는 �
 admission이 보호 주문 뒤에 청산을 내구성 있게 보관했다는 뜻이다. 이후 거래소 상태는
 명령 receipt가 아니라 기존 snapshot과 주문 event stream에서 확인한다.
 
-`GET /api/v1/control/status`는 `enabled`, 저장된 `paused`, `runner_updated_at`을
-반환한다. `runner_updated_at`은 항상 null이다 — 명령을 실행하는 프로세스가 이 질문에
-답하는 프로세스이므로, 답을 받았다는 것 자체가 heartbeat이 주던 근거와 같다. Python
+`GET /api/v1/control/status`는 `enabled`와 저장된 `paused`를 반환한다. heartbeat
+필드는 없다 — 명령을 실행하는 프로세스가 이 질문에 답하는 프로세스이므로, 답을
+받았다는 것 자체가 그 근거다. Python
 소비자는 `ohlryn.application.live.control.read_control_status(runtime_directory)`로
 파일을 만들지 않고 같은 상태를 읽을 수 있다. 원장이 없으면 `None`(한 번도 돌지 않은
 run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었으면 `ValueError`다.
@@ -127,12 +127,12 @@ Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않
 증명 뒤에 있고, `bot_config`를 지정하지 않은 배포에는 아예 없다.
 
 **이것은 공개 API가 아니다.** 그 화면의 뷰다 — `is_running`·`position_side`·
-`unrealized_pnl_pct`·`sl_exited`는 run이 무엇인지가 아니라 대시보드가 무엇을 그려야
+`unrealized_pnl_pct`는 run이 무엇인지가 아니라 대시보드가 무엇을 그려야
 하는지를 말한다. `ohlryn.server.console`의 어떤 것도 `ohlryn.server`에서 export하지
 않으며, 공개 표면은 `create_app`·`SnapshotDTO`·`ServedRuntime`·
 `require_operator` 넷 그대로다. 외부 소비자에게 이 경로·필드 이름·값의 안정성을
 약속하지 않는다 — 화면이 바뀌면 함께 바뀐다. run 자체는
-`/api/v1/snapshot`·`/api/v1/market`·`/api/v1/performance`로 읽는다.
+`/api/v1/snapshot`·`/api/v1/performance`로 읽는다.
 
 ## 운영 관측과 이력
 

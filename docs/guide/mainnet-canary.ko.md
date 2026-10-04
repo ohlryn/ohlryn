@@ -43,7 +43,7 @@ application.attach(YourHttpService(app, host="127.0.0.1", port=8000))
 ```
 
 `runtime_id`는 server가 snapshot에 넣는 identity로 남는다. 경로는 app을 조립할 때
-고정되고 app 하나가 runtime 하나를 담당하며 HTTP·WebSocket request로는 경로를 넘길
+고정되고 app 하나가 runtime 하나를 담당하며 HTTP request로는 경로를 넘길
 수 없다. run 안에서 서빙한다는 것이 tick 중에도 모든 section이 답할 수 있는 이유다.
 run과 리더 사이에 반쯤 쓰인 채로 잡힐 artifact가 없다. 이 endpoint는 directory를
 수선하거나 runtime artifact를 쓰거나 trading import path에 들어가지 않는다.
@@ -76,10 +76,7 @@ app = create_app(
 콜론은 지원한다. 두 값을 고정 길이 digest로 비교하며 실패는 비밀값을 노출하지
 않는 일반 401 challenge로 반환한다.
 
-HTTP 조회에는 Basic과 기존 Bearer를 병행할 수 있고 기존 Bearer WebSocket
-subprotocol은 유지된다. 비브라우저 WebSocket client는 Basic Authorization
-header도 사용할 수 있다. header를 설정할 수 없는 브라우저는 Bearer WebSocket
-또는 Basic HTTP polling을 사용한다. Basic만 설정해도 WebSocket 인증이 적용된다.
+HTTP 조회에는 Basic과 기존 Bearer를 병행할 수 있다.
 `localhost`·`127.0.0.1`과 포트가 다르면 각각 정확한 origin을 허용 목록에 넣는다.
 
 인증만으로 제어 권한은 생기지 않으며 조회 endpoint만 제공한다. Basic credential의
@@ -96,10 +93,8 @@ curl --fail --silent \
   http://127.0.0.1:8000/api/v1/snapshot
 ```
 
-`ws://127.0.0.1:8000/api/v1/ws`를 구독한다. 첫 message는
-`type: "snapshot"`이고, 이후 message는 `type: "delta"`다. delta는 이전 revision과
-새 revision을 함께 이름 붙이고 바뀐 최상위 section만 담는다. revision이 그대로면
-message를 보내지 않는다.
+run을 따라가려면 이것을 polling한다. 어느 section이든 바뀌면 `revision`이 바뀌므로,
+revision이 그대로면 다시 읽을 것이 없다. push endpoint는 없다.
 
 API는 이 server가 시작 시 등록한 runtime id, public safety state·incident, process lifecycle,
 coordinator가 소유한 주문, 전략별 trade·position, 요약 evidence만 노출한다.
@@ -176,8 +171,7 @@ enable, credential·account binding, margin/leverage, `max_notional`,
   corrupt·unsupported artifact를 포함한다.
 - safety가 `running`·exposure-allowed가 아니거나 아직 review하지 않은 incident를
   이름 붙인다.
-- revision이 역행하거나, delta의 `from_revision`이 마지막 수락 revision과 다르거나,
-  WebSocket이 끊긴 뒤 새 REST snapshot으로 연속성을 회복하지 못했다.
+- revision이 역행했다.
 - refusal·limit-breach count가 늘었다.
 - 실제 fee를 거래소 ledger에서 독립적으로 확보하지 못했다.
 - review window에 관련된 cost reconcile pending·failed·unavailable·unmatched·orphan

@@ -360,8 +360,6 @@ export interface UniverseEntry {
     score: number | null;
     side: string | null;
     is_position: boolean;
-    sl_exited: boolean | null;
-    unrealized_pnl_pct: number | null;
     avg_dollar_volume: number | null;
 }
 
@@ -369,22 +367,14 @@ export interface UniverseResponse {
     strategy_id?: string;
     strategies?: string[];
     entries: UniverseEntry[];
-    rebal_date: string | null;
-    next_rebalance: string | null;
     last_rebalance: string | null;
-    rebalance_period_days: number | null;
-    rebalanced_today: boolean | null;
     cached_pairs: number;
     open_positions: number;
-    availability?: { selection?: string; rebalance?: string; stop_loss_exits?: string };
+    availability?: { selection?: string };
 }
 
 export const getUniverse = async (connection: BotConnection, signal?: AbortSignal, config?: string): Promise<UniverseResponse> => {
     const api = getApi(connection);
     const response = await api.get('/universe', { signal, params: config ? { config } : undefined });
     return response.data;
-};
-
-export const triggerRebalance = async (connection: BotConnection, config?: string): Promise<unknown> => {
-    return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'force_rebalance', strategy_id: config });
 };

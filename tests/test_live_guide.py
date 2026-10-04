@@ -164,7 +164,6 @@ def test_canary_runbook_keeps_production_and_control_outside_the_api_gate() -> N
 
     required = (
         "/api/v1/snapshot",
-        "/api/v1/ws",
         "runtime-stale",
         "actual-fee-not-recorded",
         "circuit breaker",

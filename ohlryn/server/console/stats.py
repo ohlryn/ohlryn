@@ -92,8 +92,6 @@ def position(trade, mark, cost):
         "custom_data": trade.custom_data or None,
         "is_managed": trade.strategy_id is not None,
         "strategy_id": trade.strategy_id,
-        "reconcile_status": None,
-        "ensemble_residual": None,
     }
 
 

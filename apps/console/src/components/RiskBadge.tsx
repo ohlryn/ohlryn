@@ -19,32 +19,6 @@ export const RiskBadge = ({ status, size = 'sm' }: RiskBadgeProps) => {
         );
     }
 
-    if (status.reconcile_status === 'halted') {
-        const tooltipText = `Reconcile halted | Residual: ${status.ensemble_residual ?? 'n/a'}`;
-        return (
-            <span
-                className={`${baseClass} bg-red-500/15 text-red-400 border-red-500/25 cursor-default`}
-                title={tooltipText}
-            >
-                {!isSm && <span className="w-1.5 h-1.5 rounded-full bg-red-400 animate-pulse" />}
-                Reconcile Halt
-            </span>
-        );
-    }
-
-    if (status.reconcile_status === 'residual') {
-        const tooltipText = `Unattributed residual: ${status.ensemble_residual ?? 'n/a'}`;
-        return (
-            <span
-                className={`${baseClass} bg-yellow-500/15 text-yellow-400 border-yellow-500/25 cursor-default`}
-                title={tooltipText}
-            >
-                {!isSm && <span className="w-1.5 h-1.5 rounded-full bg-yellow-400" />}
-                Residual
-            </span>
-        );
-    }
-
     if (status.state === 'disabled') {
         return <span className={`${baseClass} bg-gray-500/10 text-gray-500 border-gray-500/20`}>Disabled</span>;
     }

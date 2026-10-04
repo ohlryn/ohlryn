@@ -119,7 +119,6 @@ async def test_monitor_holds_balance_and_deduplicated_prices_without_private_fie
     assert result.value.cash_flows.value.flows[0].kind == "deposit"
     assert result.value.strategies.value is not None
     assert result.value.strategies.value[0].instruments[0].current_price.value == 60_100
-    assert len(result.value.strategies.value[0].instruments[0].candles) == 2
     assert market.price_calls == ["BTC/USDT:USDT"]
 
 
@@ -412,53 +411,49 @@ async def test_an_answer_that_is_not_a_digit_count_reads_as_not_said(tmp_path, a
 
 
 @pytest.mark.asyncio
-async def test_unchanged_candles_are_not_converted_again_but_a_rewritten_one_is(
-    store: SqliteTradeStore, monkeypatch: pytest.MonkeyPatch
+async def test_the_snapshot_keeps_a_price_per_instrument_and_no_candles(
+    store: SqliteTradeStore,
 ) -> None:
-    # A daily strategy over 527 instruments converted 500 candles each on
-    # every 5s capture: ~263k objects per tick for candles that change daily.
-    import ohlryn.application.live.monitoring as monitoring
-
-    converted: list[datetime] = []
-    original = monitoring.MonitorCandle
-
-    def counting(**fields):
-        converted.append(fields["open_time"])
-        return original(**fields)
-
-    monkeypatch.setattr(monitoring, "MonitorCandle", counting)
-    first = Candle(_NOW - timedelta(hours=2), 59_000, 60_000, 58_500, 59_500, 20)
-    held = [first, Candle(_NOW - timedelta(hours=1), 59_500, 60_200, 59_000, 60_000, 25)]
-
-    class Held(_Strategy):
-        def monitor_market_state(self) -> StrategyMarketState:
-            # Each read is a new frame over the provider's candle objects,
-            # as InMemoryCandleReader slices return.
-            frame = CandleFrame("BTC/USDT:USDT", timedelta(hours=1), tuple(held))
-            return StrategyMarketState("ranking", "1h", 0.5, (frame,))
-
+    # It used to keep a converted copy of 500 candles per instrument, for a
+    # route nothing read: ~263k objects for a daily strategy over 527 pairs.
     recorder = RuntimeMonitorRecorder(store)
+    await recorder.capture(at=_NOW, market=_Market(), strategies=(_Strategy("ranking"),))  # type: ignore[arg-type]
 
-    async def closes() -> list[float]:
-        await recorder.capture(at=_NOW, market=_Market(), strategies=(Held("ranking"),))  # type: ignore[arg-type]
-        snapshot = (await recorder.read()).value
-        assert snapshot is not None
-        return [c.close for c in snapshot.strategies.value[0].instruments[0].candles]
-
-    assert await closes() == [59_500, 60_000]
-    assert len(converted) == 2
-    assert await closes() == [59_500, 60_000]
-    assert len(converted) == 2
-    # The venue rewrites the newest candle under the same open time.
-    held[-1] = Candle(_NOW - timedelta(hours=1), 59_500, 60_300, 59_000, 60_100, 26)
-    assert await closes() == [59_500, 60_100]
-    assert len(converted) == 4
+    snapshot = (await recorder.read()).value
+    assert snapshot is not None
+    instrument = snapshot.strategies.value[0].instruments[0]
+    assert not hasattr(instrument, "candles")
+    assert not hasattr(recorder, "_candles")
 
 
 @pytest.mark.asyncio
-async def test_an_instrument_no_longer_shown_is_not_kept(store: SqliteTradeStore) -> None:
-    recorder = RuntimeMonitorRecorder(store)
-    await recorder.capture(at=_NOW, market=_Market(), strategies=(_Strategy("ranking"),))  # type: ignore[arg-type]
-    assert list(recorder._candles._held) == [("ranking", "BTC/USDT:USDT")]
-    await recorder.capture(at=_NOW, market=_Market(), strategies=())  # type: ignore[arg-type]
-    assert recorder._candles._held == {}
+async def test_the_driver_hands_the_monitor_only_each_instruments_last_closed_candle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from test_live_strategy_driver import _drive
+
+    from ohlryn.application.live.driver import LiveStrategyDriver
+    from ohlryn.data.timeframes import parse_timeframe
+
+    observed = []
+    original = LiveStrategyDriver.on_tick
+
+    async def capture(self, context):
+        commands = await original(self, context)
+        timeframe = parse_timeframe(self._requirements.primary_timeframe)
+        retained = {
+            instrument_id: self._provider.read_candles(instrument_id, timeframe, as_of=self._now)
+            for instrument_id in self._instrument_ids
+        }
+        observed.append((self.monitor_market_state(), retained))
+        return commands
+
+    monkeypatch.setattr(LiveStrategyDriver, "on_tick", capture)
+    await _drive()
+
+    state, retained = observed[-1]
+    assert state.candles
+    for frame in state.candles:
+        held = retained[frame.instrument_id]
+        assert held is not None and len(held.candles) > 1
+        assert frame.candles == (held.candles[-1],)
