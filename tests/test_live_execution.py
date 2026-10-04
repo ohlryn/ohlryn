@@ -1940,6 +1940,12 @@ async def _poll_once(coordinator, exchange, clock) -> datetime:
     return coordinator.get_order("client-1").deadline
 
 
+def _on_the_cadence(deadline: datetime, now: datetime, cadence: timedelta) -> bool:
+    """Due again within the run's cadence, never after it, and spread by at most its tenth."""
+
+    return now + cadence * 0.9 <= deadline <= now + cadence
+
+
 @pytest.mark.asyncio
 async def test_a_resting_order_is_polled_on_the_safety_net_while_the_stream_is_healthy() -> None:
     clock = MutableClock()
@@ -1950,7 +1956,8 @@ async def test_a_resting_order_is_polled_on_the_safety_net_while_the_stream_is_h
     assert await _poll_once(coordinator, exchange, clock) == clock.current + timedelta(seconds=10)
 
     coordinator.poll_resting_every(timedelta(minutes=5))
-    assert await _poll_once(coordinator, exchange, clock) == clock.current + timedelta(minutes=5)
+    deadline = await _poll_once(coordinator, exchange, clock)
+    assert _on_the_cadence(deadline, clock.current, timedelta(minutes=5))
     assert len(exchange.order_reads) == 2
 
 
@@ -1959,8 +1966,8 @@ async def test_losing_the_stream_brings_every_resting_order_back_to_the_fast_pol
     clock = MutableClock()
     coordinator, exchange = await _resting(clock)
     coordinator.poll_resting_every(timedelta(minutes=5))
-    await _poll_once(coordinator, exchange, clock)
-    assert coordinator.get_order("client-1").deadline == clock.current + timedelta(minutes=5)
+    deadline = await _poll_once(coordinator, exchange, clock)
+    assert _on_the_cadence(deadline, clock.current, timedelta(minutes=5))
 
     clock.current += timedelta(seconds=30)
     coordinator.poll_resting_every(None)
@@ -2028,7 +2035,8 @@ async def test_a_resting_order_recovered_after_hours_follows_the_run_s_cadence()
     await recovered.recover([])
 
     recovered.poll_resting_every(timedelta(minutes=5))
-    assert await _poll_once(recovered, exchange, clock) == clock.current + timedelta(minutes=5)
+    deadline = await _poll_once(recovered, exchange, clock)
+    assert _on_the_cadence(deadline, clock.current, timedelta(minutes=5))
     recovered.poll_resting_every(None)
     assert await _poll_once(recovered, exchange, clock) == clock.current + timedelta(seconds=10)
 

@@ -13,7 +13,9 @@ and whether a section that has nothing to say says so instead of answering
 empty.
 """
 
+import asyncio
 import sqlite3
+import threading
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -457,3 +459,72 @@ async def test_an_unfinished_tick_obeys_the_same_freshness_grace_as_running(
     assert snapshot.strategies.availability is Availability.UNKNOWN
     assert snapshot.strategies.reason is AvailabilityReason.ARTIFACT_NOT_RECORDED
     assert snapshot.evidence.availability is Availability.AVAILABLE
+
+
+async def test_a_cancelled_positions_read_leaves_the_ledger_to_its_reading_thread(
+    tmp_path, monkeypatch
+) -> None:
+    """A cancelled read does not close the ledger under the thread still reading it.
+
+    The console's position read opened a store, awaited a query on a worker
+    thread, and closed the store in a ``finally``. A cancelled request runs that
+    ``finally`` at once, while the thread -- which cannot be stopped -- is still
+    in the statement: the connection was closed under it, and the process died
+    (the console test that failed one run in three under xdist).
+    """
+
+    runtime = _runtime(tmp_path)
+    recorder = RuntimeObservationRecorder(run_id="cancelled-read")
+    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.running(at=AT)
+    store = SqliteTradeStore(runtime / "trades.db")
+    await store.save_trade(
+        Trade(
+            pair="BTC/USDT:USDT",
+            entry_date=AT,
+            entry_price=100.0,
+            side=PositionSide.LONG,
+            stake_amount=100.0,
+            amount=1.0,
+            leverage=1,
+            strategy_id="ensemble-a",
+        )
+    )
+    store.close()
+
+    entered, release, closed = threading.Event(), threading.Event(), threading.Event()
+    in_statement: list[int] = []
+    closed_mid_statement: list[bool] = []
+
+    class HeldConnection(sqlite3.Connection):
+        """Holds the first trades query on its thread until the test lets go."""
+
+        def execute(self, sql, *arguments):
+            in_statement.append(1)
+            try:
+                if "FROM trades" in sql and not entered.is_set():
+                    entered.set()
+                    release.wait(5)
+                return super().execute(sql, *arguments)
+            finally:
+                in_statement.pop()
+
+        def close(self) -> None:
+            closed_mid_statement.append(bool(in_statement))
+            super().close()
+            closed.set()
+
+    connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *args, **kwargs: connect(*args, factory=HeldConnection, **kwargs)
+    )
+
+    reading = asyncio.create_task(_reader(runtime, recorder).positions())
+    assert await asyncio.to_thread(entered.wait, 5)
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+    release.set()
+
+    assert await asyncio.to_thread(closed.wait, 5)
+    assert closed_mid_statement == [False]

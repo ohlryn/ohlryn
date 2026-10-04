@@ -218,12 +218,16 @@ def test_embedding_the_runner_does_not_take_over_the_host_logging(
     assert inspect.signature(run_live_application).parameters["log_level"].default is None
 
     root = logging.getLogger()
-    installed = len(root.handlers)
     config = load_live_run_config(write_bot(tmp_path))
+    log_file = (config.runtime.directory / RUNTIME_LOG_NAME).resolve()
 
-    # 명령이 하는 것: 레벨을 요청하면 세운다.
+    # 명령이 하는 것: 레벨을 요청하면 세운다. 핸들러 수로 재지 않는다 -- 같은
+    # 워커에서 앞서 세운 run 의 핸들러를 걷어 내고 새로 다니, 수는 그대로일 수 있다.
     configure_runtime_logging(config, level="INFO")
-    assert len(root.handlers) > installed
+    assert any(
+        Path(getattr(handler, "baseFilename", "")).resolve() == log_file
+        for handler in root.handlers
+    )
 
 
 def test_a_credential_too_short_to_match_does_not_shred_the_log(

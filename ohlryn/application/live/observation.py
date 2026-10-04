@@ -16,10 +16,10 @@ from uuid import uuid4
 
 from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyStatus
 from ohlryn.application.live.trade_store import (
-    SqliteTradeStore,
     TradeCostSnapshot,
     read_cost_reconcile_snapshot,
     read_live_trade_snapshot,
+    read_open_trades,
 )
 from ohlryn.live import (
     ExecutionOrderRole,
@@ -600,11 +600,7 @@ async def _positions_of(
             Availability.UNKNOWN, None, AvailabilityReason.ARTIFACT_NOT_RECORDED
         )
     try:
-        store = SqliteTradeStore(path, read_only=True)
-        try:
-            trades = await store.get_trades(is_open=True)
-        finally:
-            store.close()
+        trades = await read_open_trades(path)
         by_strategy: dict[str, list[Trade]] = {}
         for trade in trades:
             if trade.strategy_id is not None:

@@ -1867,6 +1867,42 @@ async def read_live_trade_snapshot(
     return await asyncio.to_thread(_read_live_trade_snapshot, Path(path))
 
 
+async def read_open_trades(path: Path) -> tuple[Trade, ...]:
+    """Open trades with their orders, read from one immutable SQLite snapshot.
+
+    The connection is opened, read and closed on the one worker thread, as
+    `read_live_trade_snapshot` does. A reader that opened a store here and
+    closed it in a ``finally`` closed it under its own worker thread when the
+    awaiting request was cancelled: the thread cannot be stopped, and a
+    connection closed mid-statement took the whole process down.
+    """
+
+    return await asyncio.to_thread(_read_open_trades, Path(path))
+
+
+def _read_open_trades(path: Path) -> tuple[Trade, ...]:
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        connection.execute("BEGIN")
+        trades = [
+            _trade_of(row)
+            for row in connection.execute(
+                "SELECT * FROM trades WHERE is_open = 1 ORDER BY entry_date, id"
+            ).fetchall()
+        ]
+        for trade in trades:
+            trade.orders = [
+                _order_of(row)
+                for row in connection.execute(
+                    "SELECT * FROM orders WHERE trade_id = ? ORDER BY id", (trade.id,)
+                ).fetchall()
+            ]
+        return tuple(trades)
+    finally:
+        connection.close()
+
+
 def _read_trades_snapshot(path: Path) -> tuple[Trade, ...]:
     return tuple(trade for trade, _cost in _read_live_trade_snapshot(path))
 
@@ -2164,6 +2200,7 @@ __all__ = [
     "SqliteTradeStore",
     "TradeCostSnapshot",
     "read_live_trade_snapshot",
+    "read_open_trades",
     "read_cost_reconcile_snapshot",
     "read_trades_snapshot",
 ]

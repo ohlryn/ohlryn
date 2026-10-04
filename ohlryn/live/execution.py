@@ -9,7 +9,9 @@ knows a database or notification vendor.
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
+import zlib
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -20,6 +22,7 @@ from ohlryn.live._quantity import quantity_difference
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
     DefinitiveOrderRejection,
+    ExchangeRateLimited,
     InvalidClientOrderIdentity,
     OrderNotSent,
 )
@@ -36,6 +39,8 @@ from ohlryn.live.models import (
 )
 from ohlryn.models.trade import OrderType
 from ohlryn.strategy.services import RiskManager
+
+logger = logging.getLogger(__name__)
 
 
 class ExecutionStatus(StrEnum):
@@ -118,6 +123,11 @@ CONDITIONAL_ORDER_TYPES: Final = frozenset(
         OrderType.TRAILING_STOP_MARKET,
     }
 )
+
+#: How much earlier than the run's resting cadence an order may be polled next,
+#: as a share of that cadence. Orders restored together, or placed in one
+#: burst, would otherwise come due on the same tick for as long as they rest.
+RESTING_POLL_SPREAD: Final = 0.1
 
 
 class LiveExecutionError(Exception):
@@ -919,6 +929,10 @@ class LiveExecutionCoordinator:
             and order.deadline <= current
             and self._can_ask_the_venue_about(order)
         ]
+        for group in self._resting_groups(due_client_ids):
+            # Every order confirmed here moves its deadline on, so the loop
+            # below passes over it and asks only about the rest.
+            await self._confirm_listed_resting(group, current, changed)
         for client_order_id in due_client_ids:
             order = self._orders.get(client_order_id)
             if order is None:
@@ -1000,7 +1014,7 @@ class LiveExecutionCoordinator:
                     # order's deadline moves on with every poll -- so after a
                     # restart it is the order's age, and hours on the book would
                     # become hours between polls.
-                    order.deadline = current + (self._resting_poll or self._policy.order_timeout)
+                    order.deadline = self._next_resting_poll(order, current)
                     order.updated_at = max(order.updated_at, current)
                     await self._save_and_flush()
                     changed[client_order_id] = order.snapshot()
@@ -1282,6 +1296,134 @@ class LiveExecutionCoordinator:
                 self._append_position_event(result, symbol, current)
                 await self._save_and_flush()
             return result
+
+    def _next_resting_poll(self, order: _ManagedOrder, now: datetime) -> datetime:
+        """When a resting order that was just observed is next asked about.
+
+        On the run's own cadence the order is due a little early, by a share of
+        that cadence fixed per order. Never later: the cadence is what bounds
+        how long a fill the stream missed goes unseen. The fast fallback is
+        left exact -- it is a couple of ticks, too short to spread.
+        """
+
+        if self._resting_poll is None:
+            return now + self._policy.order_timeout
+        share = zlib.crc32(order.intent.client_order_id.encode()) / 2**32
+        return now + self._resting_poll * (1 - RESTING_POLL_SPREAD * share)
+
+    def _listable(self, order: _ManagedOrder) -> bool:
+        """Whether an open-order listing can stand in for asking about this one.
+
+        A resting order the venue acknowledged and that is still simply open.
+        One still being submitted, or one whose cancel is awaiting
+        confirmation, is asked about on its own, as before.
+        """
+
+        return (
+            order.intent.rests
+            and order.order_id is not None
+            and order.status in {ExecutionStatus.PENDING, ExecutionStatus.PARTIALLY_FILLED}
+        )
+
+    def _resting_groups(self, due_client_ids: list[str]) -> list[list[str]]:
+        """Due resting orders that share an instrument, where there is more than one.
+
+        One due order is asked about on its own: a listing costs Binance two
+        requests where a lookup costs one.
+        """
+
+        groups: dict[str, list[str]] = {}
+        for client_order_id in due_client_ids:
+            order = self._orders[client_order_id]
+            if self._listable(order):
+                key = self._instrument_symbols.correlation_key(order.intent.symbol)
+                groups.setdefault(key, []).append(client_order_id)
+        return [group for group in groups.values() if len(group) > 1]
+
+    async def _confirm_listed_resting(
+        self,
+        client_order_ids: list[str],
+        now: datetime,
+        changed: dict[str, ExecutionOrderSnapshot],
+    ) -> None:
+        """Ask once for an instrument's open orders, and let it answer for these.
+
+        Each resting order otherwise costs a lookup (two on Bybit), and resting
+        orders tend to come due together, so a grid's polls landed on one tick.
+        A listing confirms only what it shows: an order there exactly as this
+        coordinator last knew it is still resting, and is due again on the
+        run's cadence. Anything else -- missing from the listing, shown with a
+        fill this coordinator has not applied, triggered, or matched twice --
+        is left due for its own lookup, because the listing carries neither a
+        terminal status nor the fill detail a lookup fetches, and because a
+        missing order is not a finished one. A listing that fails or that the
+        venue does not offer leaves every one of them to its lookup.
+        """
+
+        symbol = self._orders[client_order_ids[0]].intent.symbol
+        lock = self._pair_locks.setdefault(
+            self._instrument_symbols.correlation_key(symbol), asyncio.Lock()
+        )
+        async with lock:
+            try:
+                listed = await self._exchange.get_open_orders_strict(symbol)
+            except ExchangeRateLimited:
+                # A lookup in its place would be refused too, and spend more.
+                raise
+            except UnsupportedOperation:
+                return
+            except Exception as exc:
+                logger.warning(
+                    "open-order listing for %s failed; looking up %d resting orders one by one: %s",
+                    symbol,
+                    len(client_order_ids),
+                    exc,
+                )
+                return
+            rows: dict[str, ExchangeOrder | None] = {}
+            for listed_row in listed:
+                canonical = self._canonical_order(listed_row)
+                owner = self._find_order(canonical)
+                if owner is not None:
+                    client_order_id = owner.intent.client_order_id
+                    rows[client_order_id] = None if client_order_id in rows else canonical
+            confirmed = False
+            for client_order_id in client_order_ids:
+                order = self._orders.get(client_order_id)
+                if order is None or order.deadline > now or not self._listable(order):
+                    continue
+                row = rows.get(client_order_id)
+                if row is None or not self._listed_as_known(order, row):
+                    continue
+                observed_at = require_utc_datetime(self._clock.now(), "execution clock now")
+                order.last_venue_observed_at = max(
+                    order.last_venue_observed_at or observed_at, observed_at
+                )
+                self._replay_unmatched_updates(order)
+                if not order.status.is_terminal:
+                    order.deadline = self._next_resting_poll(order, now)
+                    order.updated_at = max(order.updated_at, now)
+                changed[client_order_id] = order.snapshot()
+                confirmed = True
+            if confirmed:
+                await self._save_and_flush()
+
+    @staticmethod
+    def _listed_as_known(order: _ManagedOrder, row: ExchangeOrder) -> bool:
+        """Whether a listed order is open exactly as the coordinator last knew it."""
+
+        return (
+            _execution_status(row.status)
+            in {ExecutionStatus.PENDING, ExecutionStatus.PARTIALLY_FILLED}
+            and (not row.order_id or str(row.order_id) == order.order_id)
+            and math.isclose(
+                float(row.exec_qty),
+                order.cumulative_filled_quantity,
+                rel_tol=1e-9,
+                abs_tol=1e-12,
+            )
+            and (order.conditional_triggered or not row.conditional_triggered)
+        )
 
     async def _request_cancel_unlocked(self, order: _ManagedOrder, now: datetime) -> None:
         if order.status is not ExecutionStatus.CANCEL_PENDING:
