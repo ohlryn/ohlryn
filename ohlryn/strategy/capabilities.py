@@ -91,6 +91,21 @@ _STRATEGY_CALLBACK_GROUPS = {
 # wrong. Detecting the definition is what turns the removal into a refusal.
 _RETIRED_CALLBACKS = {"apply_filters": "strategy.filters"}
 
+# Declarations the contract once read and now takes from somewhere else, mapped to
+# where the value lives instead. Unlike a retired callback nothing became
+# unavailable: the number moved. A class still carrying it would otherwise run on
+# whatever its settings say while its source reads as though the attribute
+# decided, so the refusal says where to move it rather than which capability is
+# missing.
+_RETIRED_DECLARATIONS = {
+    "warmup_bars": (
+        "the history a run loads before its start is the strategy's "
+        "required_history_bars setting, stated beside timeframe in its config; "
+        "remove warmup_bars and state that value as required_history_bars for "
+        "the primary timeframe"
+    ),
+}
+
 
 class ManifestValidationError(ValueError):
     """Raised when a capability manifest has an unknown shape or value."""
@@ -102,6 +117,14 @@ class UnknownCapabilityError(LookupError):
 
 class UnavailableCapabilityError(RuntimeError):
     """Raised when a known capability cannot be provided by public Ohlryn."""
+
+
+class RetiredDeclarationError(UnavailableCapabilityError):
+    """Raised when a strategy declares a contract member the engine no longer reads.
+
+    A capability refusal, so every boundary that answers one answers this, but
+    with the place the value moved to instead of a capability name.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,9 +287,26 @@ def capabilities_for_strategy(strategy: object) -> frozenset[str]:
     return frozenset(required)
 
 
+def refuse_retired_declarations(strategy: type[Any] | object) -> None:
+    """Refuse a strategy type or instance that declares a retired member.
+
+    The contract no longer carries these names, so having one at all -- on the
+    class, a base it derives from, or the instance -- is the declaration.
+    """
+
+    strategy_type = strategy if isinstance(strategy, type) else type(strategy)
+    for name, moved_to in _RETIRED_DECLARATIONS.items():
+        if hasattr(strategy, name):
+            raise RetiredDeclarationError(
+                f"strategy {strategy_type.__name__} declares {name} = "
+                f"{getattr(strategy, name)!r}, which the engine no longer reads: {moved_to}"
+            )
+
+
 def preflight_strategy(strategy: type[Any] | object) -> None:
     """Reject a strategy type or instance before any callback is executed."""
 
+    refuse_retired_declarations(strategy)
     if isinstance(strategy, type):
         require_capabilities(capabilities_for_strategy_type(strategy))
         return

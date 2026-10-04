@@ -492,8 +492,6 @@ class _LeveredStrategy(_EnterThenExitStrategy):
 class _RecordingStrategy(_EnterThenExitStrategy):
     """Keep the first instant of every frame it is handed."""
 
-    warmup_bars = 0
-
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.seen_first: list[datetime] = []
@@ -502,11 +500,3 @@ class _RecordingStrategy(_EnterThenExitStrategy):
         if len(dataframe):
             self.seen_first.append(pd.Timestamp(dataframe["date"].iloc[0]).to_pydatetime())
         return dataframe.copy()
-
-
-class _WarmedStrategy(_RecordingStrategy):
-    warmup_bars = 5
-
-
-class _LongerWarmedStrategy(_RecordingStrategy):
-    warmup_bars = 12

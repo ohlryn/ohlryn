@@ -56,7 +56,6 @@ from ohlryn.strategy import IStrategy
 class Crossover(IStrategy):
     fast = 2
     slow = 4
-    warmup_bars = 4
     can_short = False
     custom_leverage = 1
     stake = 100.0

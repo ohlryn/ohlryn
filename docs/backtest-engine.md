@@ -308,9 +308,11 @@ series such as open interest and taker volume. WFA supports only the existing pr
 selection is recomputed at the cursor without replaying trading callbacks.
 
 `ohlryn.warmup.DEFAULT_WARMUP_BARS` is 1000. `resolve_warmup_budget()` returns
-`max(1000, required_history_bars[timeframe], strategy.warmup_bars on primary only)`.
-Scalar requirements apply to all declared timeframes. Full, live and resume use
-this resolver; live retains its extra slot for an unfinished candle. Session-bound
+`max(1000, required_history_bars[timeframe])`: the strategy's setting is the only
+input, and a strategy class declaring the retired `warmup_bars` is refused.
+Scalar requirements apply to all declared timeframes. Full, live, resume, the
+Rust crate's `Backtester::history_start` and the walk-forward window plan use
+this resolver or its value; live retains its extra slot for an unfinished candle. Session-bound
 backtests request trading bars across closures. A young series with fewer bars is
 valid; evidence reports target/available counts, first/last timestamps and
 `leading_shortfall` rather than refusing the run.

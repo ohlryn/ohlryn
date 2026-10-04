@@ -241,8 +241,15 @@ def _preflight(
     **The plan's timeframe is the strategy's.** The warm-up budget is a count of
     bars, so a plan counting hours while the strategy runs on days reserves a
     twenty-fourth of what it says it does.
+
+    **The plan's warm-up is the strategy's.** How much history a strategy needs
+    is its ``required_history_bars`` setting, and nowhere else. A plan
+    reserving a different number would open the first window on less history
+    than the strategy states it needs -- or spend data on more -- while both
+    documents look settled.
     """
 
+    from ohlryn.backtest.engine.assembly import declared_history_bars
     from ohlryn.config import parse_jsonc, resolve_backtest_document
 
     document = (
@@ -274,6 +281,14 @@ def _preflight(
             f"walk-forward windows are planned on {spec.windows.timeframe!r} while "
             f"{spec.strategy_id!r} runs on {declared!r}; the warm-up budget counts bars, "
             "so the two have to be the same timeframe"
+        )
+    needed = declared_history_bars(strategies[0])[declared]
+    if spec.windows.warmup_bars != needed:
+        raise SpecValidationError(
+            f"walk-forward windows reserve {spec.windows.warmup_bars} {declared} bars of "
+            f"warm-up while {spec.strategy_id!r} states required_history_bars {needed} for "
+            f"{declared}; the strategy's setting is the one budget, so set the plan's "
+            f"warmup_bars to {needed}"
         )
 
 

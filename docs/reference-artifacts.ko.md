@@ -69,7 +69,7 @@ Vector가 생성기를 소유하고, Ohlryn은 식별 정보·시장 데이터 �
 
 자체 checkpoint가 없는 전략은 새 데이터가 들어오면 이 지점에서 재시작한다. 새
 엔진과 새 전략 인스턴스가 `timestamp`부터 `equity`를 현금으로 삼아 실행하고, 그 앞의
-warmup(`max(1000, required_history_bars, warmup_bars)`)을 먼저 읽는다. 무포지션
+warmup(`max(1000, required_history_bars)`)을 먼저 읽는다. 무포지션
 시점까지 발행한 결과는 그대로 두고 그 뒤에 이번 실행의 거래를 주문 번호를 이어서
 붙이며, drawdown은 이어 붙인 곡선 전체로 다시 계산한다. 로그는
 `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`다. 무포지션 시점이 없거나

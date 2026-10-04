@@ -940,7 +940,6 @@ class LiveStrategyDriver:
             self._requirements.primary_timeframe,
             self._requirements.informative_timeframes,
             self._requirements.required_history_bars,
-            max((strategy.warmup_bars for strategy in self._strategies), default=0),
         )[timeframe]
         return declared + 1
 

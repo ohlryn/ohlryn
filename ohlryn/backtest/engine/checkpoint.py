@@ -269,7 +269,6 @@ def _identity(engine) -> str:
         {
             **{f.name: getattr(run, f.name) for f in fields(run) if f.name != "strategy_cls"},
             "class": run.strategy_cls.__module__ + "." + run.strategy_cls.__qualname__,
-            "warmup": run.strategy_cls.warmup_bars,
             "state_version": run.strategy_cls.checkpoint_state_version,
         }
         for run in engine.strategy_runs
@@ -361,10 +360,7 @@ class CheckpointSession:
         for i, run in enumerate(engine.strategy_runs):
             sid = run.strategy_id or f"strategy_{i}"
             budget = resolve_warmup_budget(
-                run.timeframe,
-                run.informative_timeframes,
-                run.required_history_bars,
-                max(engine.strategy_map[(pair, sid)].warmup_bars for pair in run.pairs),
+                run.timeframe, run.informative_timeframes, run.required_history_bars
             )
             for pair in run.pairs:
                 strategy = engine.strategy_map[(pair, sid)]

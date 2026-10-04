@@ -65,7 +65,6 @@ class CrossoverStrategy(IStrategy):
 
     fast = 2
     slow = 4
-    warmup_bars = 4
     can_short = False
     custom_leverage = 1
     stake = 100.0
@@ -509,7 +508,6 @@ class LateCrossStrategy(CrossoverStrategy):
     case that says whether the closed candle is still looked at.
     """
 
-    warmup_bars = 2
     level = 109.5
 
     async def calculate_indicators(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:
@@ -536,7 +534,6 @@ class OneShotBreakoutStrategy(CrossoverStrategy):
     fixture that asks the question has to put it on a single bar.
     """
 
-    warmup_bars = 2
     signal_index = 5
 
     async def calculate_indicators(self, pair: str, dataframe: pd.DataFrame) -> pd.DataFrame:

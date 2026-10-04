@@ -7,6 +7,11 @@ with the costs it was charged, every funding settlement and every equity bar;
 the crate's ``python_parity`` test replays the same candles through
 a Rust strategy with the same rules and must land on the same records.
 
+The fixture also carries warm-up budget cases: a timeframe, the informative
+timeframes read beside it and a ``required_history_bars`` setting, with the
+per-timeframe budget and the earliest candle the Python engine loads for them.
+``Backtester::history_start`` in the crate must name the same candle.
+
 The fixture is only a guard if it is current. ``test_rust_engine_parity``
 reruns these scenarios and compares them with the file, so a change to the
 Python loop that moves a result fails there until the fixture is rewritten --
@@ -40,6 +45,7 @@ from ohlryn.backtest.engine.positions import _proportional_component
 from ohlryn.backtest.spec import CostModelSpec, FundingCostSpec
 from ohlryn.models.trade import PositionSide, StopLossTakeProfitContext, TakeProfitRequest
 from ohlryn.strategy import IStrategy
+from ohlryn.warmup import resolve_warmup_budget
 
 FIXTURE_PATH = (
     Path(__file__).resolve().parents[1]
@@ -49,7 +55,7 @@ FIXTURE_PATH = (
     / "fixtures"
     / "python_parity.json"
 )
-FIXTURE_VERSION = 3
+FIXTURE_VERSION = 4
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _TIMEFRAME = "1h"
@@ -375,6 +381,92 @@ SCENARIOS: tuple[Scenario, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class HistoryCase:
+    """One strategy's warm-up budget: what it reads and what its setting asks."""
+
+    name: str
+    timeframe: str
+    informative_timeframes: tuple[str, ...]
+    required_history_bars: int | dict[str, int]
+
+
+HISTORY_CASES: tuple[HistoryCase, ...] = (
+    HistoryCase("nothing_stated_takes_the_floor", "1h", (), 0),
+    HistoryCase("a_setting_under_the_floor_takes_the_floor", "1h", (), 400),
+    HistoryCase("a_setting_over_the_floor_is_the_budget", "1h", (), 1500),
+    HistoryCase("counted_in_bars_of_the_primary_timeframe", "15m", (), 6000),
+    HistoryCase(
+        "the_deepest_primary_over_its_informatives",
+        "15m",
+        ("1h", "4h"),
+        {"15m": 20000, "1h": 1000, "4h": 1000},
+    ),
+    HistoryCase(
+        "an_informative_floor_reaching_past_the_primary",
+        "15m",
+        ("1h", "4h"),
+        {"15m": 6000, "1h": 1000, "4h": 1000},
+    ),
+    HistoryCase("a_scalar_applies_to_every_timeframe_read", "15m", ("1h",), 2000),
+)
+
+
+class _ReadsHistoryOnly(IStrategy):
+    async def calculate_indicators(self, pair, dataframe):
+        return dataframe.copy()
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        return dataframe.copy()
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        return dataframe.copy()
+
+
+def run_history_case(case: HistoryCase) -> dict[str, Any]:
+    """The budget and the earliest candle the Python engine loads for one case."""
+
+    pair = "AAA/USDT:USDT"
+    backtester = Backtester(
+        start_date=_EPOCH,
+        end_date=_EPOCH + timedelta(days=1),
+        strategy_runs=[
+            StrategyRun(
+                timeframe=case.timeframe,
+                pairs=[pair],
+                strategy_cls=_ReadsHistoryOnly,
+                strategy_id=_STRATEGY_ID,
+                informative_timeframes=case.informative_timeframes,
+                required_history_bars=case.required_history_bars,
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange=_VENUE,
+        initial_capital=10_000.0,
+        commission_rate=0.0,
+        slippage_rate=0.0,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map={pair: "always_open"},
+    )
+    budget = resolve_warmup_budget(
+        case.timeframe, case.informative_timeframes, case.required_history_bars
+    )
+    return {
+        "name": case.name,
+        "timeframe": case.timeframe,
+        "informative_timeframes": list(case.informative_timeframes),
+        "required_history_bars": case.required_history_bars,
+        "start_ms": _milliseconds(_EPOCH),
+        "expected": {
+            "budget": [[timeframe, bars] for timeframe, bars in budget.items()],
+            "history_start_ms": _milliseconds(backtester.history_start()),
+        },
+    }
+
+
 def _round(value: float) -> float:
     # Candle prices are written with a fixed precision so the JSON text is the
     # exact binary value both sides parse.
@@ -543,7 +635,6 @@ def _parity_strategy(
     class ParityStrategy(IStrategy):
         custom_leverage = rules.leverage
         can_short = True
-        warmup_bars = 0
         position_adjustment_enable = rules.add_below_profit is not None
         max_position_adjustments = rules.max_additions
         max_open_trades = rules.max_open_trades
@@ -822,6 +913,7 @@ def build_fixture() -> dict[str, Any]:
         "order_fields": list(ORDER_FIELDS),
         "funding_fields": list(FUNDING_FIELDS),
         "scenarios": [run_scenario(scenario) for scenario in SCENARIOS],
+        "history_cases": [run_history_case(case) for case in HISTORY_CASES],
     }
 
 

@@ -12,7 +12,10 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use ohlryn_engine::backtester::{BacktestConfig, BacktestResult, Backtester, MarginMode, StrategyConfig};
+use ohlryn_engine::backtester::{
+    resolve_warmup_budget, BacktestConfig, BacktestResult, Backtester, MarginMode, RequiredHistoryBars,
+    StrategyConfig,
+};
 use ohlryn_engine::data::{DataFrame, FundingRateData};
 use ohlryn_engine::strategy::{
     AdjustPositionContext, AdjustPositionResult, EntryCandidate, IStrategy, StopLossContext,
@@ -375,7 +378,7 @@ fn strings(value: &Value) -> Vec<String> {
 #[test]
 fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 3, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 4, "the fixture format changed; update this test with it");
     let trade_fields = strings(&fixture["trade_fields"]);
     let open_only = strings(&fixture["open_only_trade_fields"]);
     let equity_fields = strings(&fixture["equity_fields"]);
@@ -443,4 +446,80 @@ fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
         }
     }
     assert!(failures.is_empty(), "Rust diverges from the Python engine:\n{}", failures.join("\n"));
+}
+
+/// Reads what a history case says it reads, and decides nothing.
+struct ReadsHistoryOnly {
+    informative: Vec<String>,
+}
+
+impl IStrategy for ReadsHistoryOnly {
+    fn name(&self) -> &str {
+        "reads-history-only"
+    }
+    fn informative_timeframes(&self) -> Vec<&str> {
+        self.informative.iter().map(String::as_str).collect()
+    }
+    fn calculate_indicators(&self, _pair: &str, _df: &mut DataFrame) {}
+    fn calculate_entry_trend(&self, _pair: &str, _df: &mut DataFrame) {}
+    fn calculate_exit_trend(&self, _pair: &str, _df: &mut DataFrame) {}
+}
+
+#[test]
+fn history_start_is_the_python_engines_for_every_budget_case() {
+    let fixture = fixture();
+    assert_eq!(fixture["version"], 4, "the fixture format changed; update this test with it");
+    let cases = fixture["history_cases"].as_array().unwrap();
+    assert!(!cases.is_empty());
+
+    let mut failures = Vec::new();
+    for case in cases {
+        let name = case["name"].as_str().unwrap();
+        let timeframe = case["timeframe"].as_str().unwrap();
+        let informative = strings(&case["informative_timeframes"]);
+        let required = match &case["required_history_bars"] {
+            Value::Object(values) => RequiredHistoryBars::PerTimeframe(
+                values.iter().map(|(key, bars)| (key.clone(), bars.as_u64().unwrap() as usize)).collect(),
+            ),
+            bars => RequiredHistoryBars::Uniform(bars.as_u64().unwrap() as usize),
+        };
+        let start = case["start_ms"].as_i64().unwrap();
+        let backtester = Backtester::new(BacktestConfig::single(
+            "reads-history-only".to_string(),
+            serde_json::json!({}),
+            vec!["AAA/USDT:USDT".to_string()],
+            timeframe.to_string(),
+            start,
+            start + 86_400_000,
+            10_000.0,
+            0.0,
+            0.0,
+            false,
+        ));
+        let mut config = StrategyConfig::new(
+            "reads-history-only".to_string(),
+            serde_json::json!({}),
+            vec!["AAA/USDT:USDT".to_string()],
+            1.0,
+            "parity".to_string(),
+        );
+        config.required_history_bars = required;
+        let strategy = ReadsHistoryOnly { informative: informative.clone() };
+
+        let informative: Vec<&str> = informative.iter().map(String::as_str).collect();
+        let budget: Vec<Value> = resolve_warmup_budget(timeframe, &informative, &config.required_history_bars)
+            .unwrap()
+            .into_iter()
+            .map(|(timeframe, bars)| serde_json::json!([timeframe, bars]))
+            .collect();
+        if Value::from(budget.clone()) != case["expected"]["budget"] {
+            failures.push(format!("{name} budget: python {} rust {:?}", case["expected"]["budget"], budget));
+        }
+        let expected = case["expected"]["history_start_ms"].as_i64().unwrap();
+        match backtester.history_start(&strategy, &config) {
+            Ok(earliest) if earliest == expected => {}
+            other => failures.push(format!("{name} history_start: python {expected} rust {other:?}")),
+        }
+    }
+    assert!(failures.is_empty(), "Rust budgets history unlike the Python engine:\n{}", failures.join("\n"));
 }

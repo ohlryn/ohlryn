@@ -31,7 +31,6 @@ DRIVEN_ATTRIBUTES: tuple[str, ...] = (
     "can_short",
     "exit_profit_only",
     "custom_leverage",
-    "warmup_bars",
     "position_adjustment_enable",
     "max_position_adjustments",
     "max_open_trades",

@@ -49,8 +49,8 @@ stretch nothing measured.
 
 ## The first window opens past the warm-up
 
-The engine reads a strategy's `warmup_bars` and pulls candles from before a
-run's start, so indicators are warm when the run opens. A window whose training
+The engine reads a strategy's `required_history_bars` setting and pulls candles
+from before a run's start, so indicators are warm when the run opens. A window whose training
 interval begins at the first candle has nothing to pull. That window alone would
 be fitted on NaN indicators, under conditions no other window faces — and the
 tool this biases is the one deciding which parameters win.
@@ -60,10 +60,14 @@ So the budget is an input, and the first window begins that far in.
 The budget is counted **in bars of the run's timeframe**, the same two numbers
 the engine multiplies. Stating it in days instead would let the plan reserve one
 duration while the engine pulled another, and the gap would show up only as
-indicators that were not ready.
+indicators that were not ready. The count is the strategy's own: a
+[search](wfa-search.md) refuses a plan whose `warmup_bars` is not the strategy's
+`required_history_bars` for its timeframe, so the plan cannot reserve less than
+the strategy says it needs or spend data on a number nothing else reads.
 
 A grid searching several lookbacks at once needs the deepest of them as its
-budget; otherwise the long-lookback combinations start in their own NaN stretch
+budget -- stated as the strategy's `required_history_bars`, which every candidate
+shares; otherwise the long-lookback combinations start in their own NaN stretch
 and lose to the short ones for a reason that is not about the market.
 
 ## Boundaries land on midnight

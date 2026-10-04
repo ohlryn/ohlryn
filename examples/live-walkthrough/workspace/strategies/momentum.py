@@ -23,8 +23,8 @@ class MomentumStrategy(IStrategy):
     # type a document has to supply.
     lookback: int = 20
     stake_amount: float = 100.0
-    # Enough closed candles for the average to exist before anything is decided.
-    warmup_bars = 20
+    # How many closed candles it reads before deciding is not stated here: it is
+    # the bot's required_history_bars setting, beside its timeframe.
 
     parameter_contracts = MappingProxyType(
         {

@@ -17,7 +17,8 @@ python examples/research-to-live/research.py --output /tmp/ohlryn-research
 예제는 시간봉 73일 분량의 가상 가격을 만들고, [라이브 예제](live-trading.md)와
 같은 `MomentumStrategy`를 사용합니다. `lookback` 5, 10, 20을 비교합니다.
 각 구간에서 30일로 후보를 고르고 다음 14일로 선택한 후보를 평가합니다.
-첫 학습 구간 앞에는 지표 준비용 봉 20개를 확보합니다.
+첫 학습 구간 앞에는 전략 설정 `required_history_bars`가 요구하는 만큼(제공된 bot에서는
+시간봉 200개)의 이력을 확보합니다. 다른 수를 적은 계획은 search가 거부합니다.
 모든 후보의 점수와 점수를 계산할 수 없었던 이유를 저장합니다.
 
 선택 규칙은 탐색 전에 적습니다. 마지막으로 온전한 구간의 **학습 점수**로

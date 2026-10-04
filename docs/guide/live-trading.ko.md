@@ -469,7 +469,6 @@ class MomentumStrategy(IStrategy):
     can_short = False
     lookback: int = 20
     stake_amount: float = 100.0
-    warmup_bars = 20
 
     async def calculate_indicators(self, pair, dataframe):
         dataframe["average"] = dataframe["close"].rolling(self.lookback).mean()
@@ -1113,7 +1112,7 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   Schema가 sibling value를 참조할 수 없어 이 cross-field equality는 loader가 소유한다.
   driver는 각 series를 독립적으로 fetch·retain하고 한 요청보다 큰 budget은 venue-safe
   page로 나눠 읽어 선언된 closed candle
-  수를 유지하고(전략의 `warmup_bars`가 더 크면 그쪽), 거래소 경계의 진행 중 candle
+  수를 유지하고, 거래소 경계의 진행 중 candle
   하나만 추가로 허용한다. 이 budget은 series의 **첫** 읽기가 치르는 값이다.
   그 뒤의 모든 읽기는 마감된 구간만 요청하므로, 오래 사는 실행은 선언한 창을
   series마다 한 번 치르지 tick마다 치르지 않는다.

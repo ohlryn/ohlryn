@@ -1331,6 +1331,28 @@ class Backtester:
 
         return await run_checkpointed_async(self, **kwargs)
 
+    def history_start(self) -> datetime:
+        """The earliest candle this run loads, before its start, for warm-up.
+
+        One source serves every strategy, so the deepest history any
+        strategy's ``required_history_bars`` setting asks for -- on any
+        timeframe it reads, in any calendar it trades -- decides how far back.
+        """
+
+        history_start = _as_utc(self.start_date)
+        for index, run in enumerate(self.strategy_runs):
+            sid = run.strategy_id or f"strategy_{index}"
+            budget = resolve_warmup_budget(
+                run.timeframe, run.informative_timeframes, run.required_history_bars
+            )
+            calendars = {self.strategy_session_map[(pair, sid)] for pair in run.pairs}
+            for timeframe, bars in budget.items():
+                for calendar in calendars:
+                    history_start = min(
+                        history_start, warmup_start(self.start_date, timeframe, bars, calendar)
+                    )
+        return history_start
+
     @elapsed_time
     def run(self, progress_callback=None, status_callback=None) -> tuple[list[Trade], pd.DataFrame]:
         return asyncio.run(self.run_async(progress_callback, status_callback))
@@ -1349,22 +1371,7 @@ class Backtester:
             for strategy in self.strategies:
                 await strategy.bot_start()
 
-        # Warm-up: the deepest indicator lookback across strategies decides how
-        # far before the run start candles have to be loaded.
-        history_start = _as_utc(self.start_date)
-        for index, run in enumerate(self.strategy_runs):
-            sid = run.strategy_id or f"strategy_{index}"
-            lookback = max(self.strategy_map[(pair, sid)].warmup_bars for pair in run.pairs)
-            budget = resolve_warmup_budget(
-                run.timeframe, run.informative_timeframes, run.required_history_bars, lookback
-            )
-            calendars = {self.strategy_session_map[(pair, sid)] for pair in run.pairs}
-            for timeframe, bars in budget.items():
-                for calendar in calendars:
-                    history_start = min(
-                        history_start, warmup_start(self.start_date, timeframe, bars, calendar)
-                    )
-        self.data_provider.start_date = history_start
+        self.data_provider.start_date = self.history_start()
 
         if session:
             from ohlryn.backtest.engine.checkpoint import CheckpointDataError

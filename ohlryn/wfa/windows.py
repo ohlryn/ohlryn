@@ -16,8 +16,8 @@ Three decisions are worth stating because getting any of them wrong is silent
 rather than loud.
 
 **The first window starts after the warm-up, not at the data.** The engine reads
-a strategy's ``warmup_bars`` and pulls candles from before the run start so
-indicators are warm when the run opens. A window whose training start *is* the
+a strategy's ``required_history_bars`` setting and pulls candles from before the
+run start so indicators are warm when the run opens. A window whose training start *is* the
 first candle has nothing to pull, so that window alone begins on NaN indicators
 and is scored under conditions the others never face. The spec therefore carries
 the budget and the first window begins that far in. A range too short to hold
@@ -27,7 +27,9 @@ around.
 **The warm-up is counted in bars, the way the engine counts it.** Stating it in
 days instead would let the window rule reserve one duration while the engine
 pulls another, so the budget is ``warmup_bars`` over the run's ``timeframe`` and
-both sides multiply the same two numbers.
+both sides multiply the same two numbers. The count itself is the strategy's:
+a search refuses a plan whose ``warmup_bars`` is not the strategy's
+``required_history_bars`` for that timeframe.
 
 **Boundaries land on midnight.** Data does not: an instrument's first candle can
 sit at 07:00, and boundaries measured from it are 07:00 boundaries. A parameter

@@ -52,8 +52,6 @@ from ohlryn.strategy import IStrategy
 
 
 class Crossover(IStrategy):
-    warmup_bars = 4
-
     async def calculate_indicators(self, pair, dataframe):
         return dataframe.copy()
 

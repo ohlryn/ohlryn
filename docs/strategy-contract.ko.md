@@ -56,12 +56,20 @@ import를 갱신할 때는 `ohlryn.models.trade`를 직접 가리켜야 하고 �
 | `max_position_adjustments` | `None` | 선택적 조정 횟수 상한 |
 | `exit_profit_only` | `False` | 일반 청산 시그널을 이익 포지션으로 제한 |
 | `max_open_trades` | `None` | 선택적 종목 간 동시 보유 상한 |
-| `warmup_bars` | `0` | 요청된 시뮬레이션 구간 이전에 필요한 봉 수 |
 | `param_schedule` | `[]` | legacy 파라미터 스케줄 입력. 해석은 아직 공개가 아님 |
 | `parameter_contracts` | `{}` | 계속 읽는 기존 클래스 수준 스케줄링 메타데이터 |
 | `indicator_param_keys` | `[]` | legacy 소스 호환 속성. canonical 스케줄링 권위가 아님 |
 | `charts` | `{}` | 표시용 메타데이터. 실행 입력이 아님 |
 | `required_capabilities` | `frozenset()` | 실행 전에 요구되는 추가 manifest capability ID |
+
+요청 구간 이전에 전략이 필요로 하는 이력은 클래스 속성이 아닙니다. 설정에서
+`timeframe` 옆에 적는 전략의 `required_history_bars`이며, 엔진은 전략이 읽는 모든
+timeframe에 대해 `max(1000, required_history_bars[timeframe])`개 봉을 읽습니다.
+클래스 속성 `warmup_bars`는 퇴역했습니다. 예전에는 설정과 함께 읽혀서 같은 예산이
+두 번 적혔고, 그중 하나는 근거가 된 파라미터가 바뀌어도 따라 바뀌지 않는 코드에
+있었습니다. 아직 그것을 선언한 전략은 — 클래스든, 부모 클래스든, 인스턴스든 —
+`preflight_strategy`가 `RetiredDeclarationError`로 거부하고, primary timeframe의
+`required_history_bars`로 옮길 값을 알려 줍니다.
 
 ### 파라미터 메타데이터 소유권
 
@@ -127,7 +135,8 @@ fn scheduled_params(&self) -> &'static [ScheduledParam] {
 `position_adjustment_enable`은 23개, `max_position_adjustments`는 1개,
 `exit_profit_only`는 2개, `max_open_trades`는 2개, `warmup_bars`는 3개, `charts`는
 31개에서 override되어 있었습니다. 이 개수들이 과거 속성들을 소스 이관 표면의
-일부로 만듭니다. canonical 파라미터 메타데이터 소유권과 resolver는 위에
+일부로 만듭니다. 이후 `warmup_bars`는 퇴역했고, 그 override는
+`required_history_bars` 설정으로 옮겨 갑니다. canonical 파라미터 메타데이터 소유권과 resolver는 위에
 정의돼 있습니다.
 
 ## 콜백 목록
@@ -298,7 +307,10 @@ spec으로 직접 생성하고 다른 구현과 같은 프로토콜을 통해 �
 capability ID는 오류입니다. `capabilities_for_strategy_type`은 필수 시그널 그룹,
 선택적 콜백 override, adjustment/ranking 속성, 명시적 `required_capabilities`,
 그리고 계약이 **퇴역시킨 이름**을 감지합니다 — `apply_filters`가 그 이유로
-예약돼 있으며, 전략이 그것을 선언했든 상속했든 마찬가지입니다. 이어서
+예약돼 있으며, 전략이 그것을 선언했든 상속했든 마찬가지입니다. 퇴역한
+**선언**은 capability가 아니라 이름으로 거부합니다. `warmup_bars`는 값이 이제 어디에
+있는지 알려 주는 `RetiredDeclarationError`(`UnavailableCapabilityError`의 하위
+타입)를 냅니다. 이어서
 `preflight_strategy`가 클래스 또는 초기화된 인스턴스를 받아 사용 불가능한 그룹을
 실행 전에 거부합니다. 엔진은 생성자 주입 이후, 첫 콜백 이전에 인스턴스
 preflight를 돌려야 합니다 — 비어 있지 않은 legacy `filters`는 인스턴스만이

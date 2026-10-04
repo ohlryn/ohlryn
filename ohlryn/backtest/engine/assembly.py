@@ -417,6 +417,21 @@ def _history_bars(
     return {timeframe: value[timeframe] for timeframe in timeframes}
 
 
+def declared_history_bars(payload: Mapping[str, Any]) -> dict[str, int]:
+    """The history one strategy entry asks for, per timeframe a simulation reads.
+
+    What the entry states, before the engine's own floor: the number a plan
+    has to agree with when it reserves history for the same strategy.
+    """
+
+    requirements = payload.get("data_requirements") or {}
+    informative = tuple(requirements.get("informative_timeframes", ()))
+    value = _history_bars(payload, requirements, informative)
+    if isinstance(value, dict):
+        return value
+    return dict.fromkeys((payload["timeframe"], *informative), value)
+
+
 def _rate(component: Any) -> float:
     return float(component.rate) if component.enabled else 0.0
 
@@ -855,4 +870,10 @@ def _moment(value: object, label: str) -> datetime | None:
         raise EngineAssemblyError(f"{label} must be a valid ISO-8601 UTC timestamp") from exc
 
 
-__all__ = ["EngineAssemblyError", "WorkspaceCatalog", "build_engine", "load_workspace_catalog"]
+__all__ = [
+    "EngineAssemblyError",
+    "WorkspaceCatalog",
+    "build_engine",
+    "declared_history_bars",
+    "load_workspace_catalog",
+]

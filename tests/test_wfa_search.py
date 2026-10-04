@@ -37,16 +37,20 @@ def _config_text(*, drop_schedule: bool = True, only_spot: bool = True) -> str:
     return json.dumps(document)
 
 
+def _windows(*, warmup_bars: int = 0, timeframe: str = "1d") -> WalkForwardWindowSpec:
+    return WalkForwardWindowSpec(
+        data_start=_DATA_START,
+        data_end=_DATA_END,
+        timeframe=timeframe,
+        warmup_bars=warmup_bars,
+        train_days=90,
+        test_days=45,
+    )
+
+
 def _spec(**overrides) -> WalkForwardSearchSpec:
     fields = {
-        "windows": WalkForwardWindowSpec(
-            data_start=_DATA_START,
-            data_end=_DATA_END,
-            timeframe="1d",
-            warmup_bars=0,
-            train_days=90,
-            test_days=45,
-        ),
+        "windows": _windows(),
         "space": ParameterSpaceSpec(grid={"fast": [5, 10], "slow": [20, 40]}),
         "strategy_id": "crossover-spot",
         "fitness": "sqn",
@@ -78,10 +82,23 @@ class TestSearch:
     def test_search_uses_the_shared_strategy_timeframe(self) -> None:
         document = json.loads(_config_text())
         strategy = document["strategies"][0]
-        strategy["required_history_bars"] = 40
-        result = search(_spec(), config_text=json.dumps(document), config_root=_EXAMPLE)
+        strategy["required_history_bars"] = 10
+        result = search(
+            _spec(windows=_windows(warmup_bars=10)),
+            config_text=json.dumps(document),
+            config_root=_EXAMPLE,
+        )
 
         assert any(outcome.decided for outcome in result.outcomes)
+
+    def test_the_first_window_opens_past_the_history_the_strategy_states(self) -> None:
+        document = json.loads(_config_text())
+        document["strategies"][0]["required_history_bars"] = 40
+        spec = _spec(windows=_windows(warmup_bars=40))
+
+        result = search(spec, config_text=json.dumps(document), config_root=_EXAMPLE)
+
+        assert result.outcomes[0].window.train_start == datetime(2026, 2, 10, tzinfo=UTC)
 
     def test_every_window_reports_a_score_for_every_candidate(self) -> None:
         result = search(_spec(), config_text=_config_text(), config_root=_EXAMPLE)
@@ -300,17 +317,59 @@ class TestConfiguration:
     def test_a_window_plan_on_another_timeframe_is_refused(self) -> None:
         # The warm-up budget is a count of bars, so a plan counting hours while
         # the strategy runs on days reserves a twenty-fourth of what it says.
-        hourly = WalkForwardWindowSpec(
-            data_start=_DATA_START,
-            data_end=_DATA_END,
-            timeframe="1h",
-            warmup_bars=24,
-            train_days=90,
-            test_days=45,
-        )
+        hourly = _windows(timeframe="1h", warmup_bars=24)
 
         with pytest.raises(SpecValidationError, match="the same timeframe"):
             search(_spec(windows=hourly), config_text=_config_text(), config_root=_EXAMPLE)
+
+    @pytest.mark.parametrize(
+        ("declared", "planned"),
+        [
+            # A strategy stating nothing needs nothing beyond the engine's default.
+            (None, 40),
+            ({"required_history_bars": 40}, 0),
+            ({"required_history_bars": 40}, 45),
+            ({"data_requirements": {"required_history_bars": {"1d": 40}}}, 0),
+        ],
+    )
+    def test_a_window_warmup_other_than_the_strategy_setting_is_refused(
+        self, declared, planned
+    ) -> None:
+        # The setting is the one budget. A plan reserving less opens its first
+        # window on less history than the strategy says it needs; a plan
+        # reserving more spends data on a number nothing else reads.
+        document = json.loads(_config_text())
+        document["strategies"][0].update(declared or {})
+
+        with pytest.raises(SpecValidationError, match="set the plan's warmup_bars to"):
+            search(
+                _spec(windows=_windows(warmup_bars=planned)),
+                config_text=json.dumps(document),
+                config_root=_EXAMPLE,
+            )
+
+    def test_a_strategy_still_declaring_warmup_bars_is_refused_as_everywhere_else(
+        self, tmp_path: Path
+    ) -> None:
+        # The search runs candidates through the same engine assembly a backtest
+        # does, so it refuses with the backtest's own words rather than fitting
+        # windows on a number the engine no longer reads.
+        import shutil
+
+        from ohlryn.strategy.capabilities import RetiredDeclarationError
+
+        shutil.copytree(_EXAMPLE, tmp_path, dirs_exist_ok=True)
+        source = tmp_path / "workspace" / "strategies" / "crossover.py"
+        text = source.read_text(encoding="utf-8")
+        source.write_text(
+            text.replace(
+                "    can_short = False\n", "    can_short = False\n    warmup_bars = 40\n", 1
+            ),
+            encoding="utf-8",
+        )
+
+        with pytest.raises(RetiredDeclarationError, match="warmup_bars = 40"):
+            search(_spec(), config_text=_config_text(), config_root=tmp_path)
 
     def test_searching_a_strategy_that_already_has_a_schedule_is_refused(self) -> None:
         """The schedule would win over every candidate, silently.

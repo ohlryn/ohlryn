@@ -191,9 +191,6 @@ pub trait IStrategy: Send + Sync {
     fn custom_leverage(&self) -> i32 {
         1
     }
-    fn warmup_bars(&self) -> usize {
-        0
-    }
     fn position_adjustment_enable(&self) -> bool {
         false
     }

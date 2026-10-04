@@ -59,12 +59,22 @@ The source-compatible base class exposes these class attributes:
 | `max_position_adjustments` | `None` | Optional adjustment limit |
 | `exit_profit_only` | `False` | Restrict ordinary exit signals to profitable positions |
 | `max_open_trades` | `None` | Optional cross-instrument open-position limit |
-| `warmup_bars` | `0` | Bars required before the requested simulation range |
 | `param_schedule` | `[]` | Legacy parameter schedule input; interpretation is not public yet |
 | `parameter_contracts` | `{}` | Legacy class-level scheduling metadata, still accepted |
 | `indicator_param_keys` | `[]` | Legacy source-compatibility attribute; not canonical scheduling authority |
 | `charts` | `{}` | Presentation metadata, not an execution input |
 | `required_capabilities` | `frozenset()` | Additional manifest capability IDs required before execution |
+
+The history a strategy needs before the requested range is not a class
+attribute. It is the strategy's `required_history_bars` setting, stated beside
+`timeframe` in its config, and the engine loads
+`max(1000, required_history_bars[timeframe])` bars of every timeframe the
+strategy reads. The class attribute `warmup_bars` is retired: it used to be
+read beside the setting, so the same budget was written twice, once in code
+that did not change when the parameters it followed from did. A strategy that
+still declares it -- on the class, a base, or the instance -- is refused by
+`preflight_strategy` with a `RetiredDeclarationError` naming the value to move
+into `required_history_bars` for the primary timeframe.
 
 ### Parameter metadata ownership
 
@@ -134,7 +144,9 @@ The baseline survey found overrides of `custom_leverage` in 45 subclasses,
 `can_short` in 17, `position_adjustment_enable` in 23,
 `max_position_adjustments` in 1, `exit_profit_only` in 2,
 `max_open_trades` in 2, `warmup_bars` in 3, and `charts` in 31. These
-counts make the historical attributes part of the source migration surface.
+counts make the historical attributes part of the source migration surface;
+`warmup_bars` has since been retired, and its overrides move to the
+`required_history_bars` setting.
 Canonical parameter metadata ownership and its resolver are defined above.
 
 ## Callback inventory
@@ -317,7 +329,9 @@ states, and capability IDs are errors. `capabilities_for_strategy_type` detects
 the mandatory signal group, optional callback overrides, adjustment/ranking
 attributes, explicit `required_capabilities`, and any name the contract has
 retired -- `apply_filters` is reserved for that reason, whether the strategy
-declares it or inherits it. `preflight_strategy` then
+declares it or inherits it. A retired *declaration* is refused by name rather
+than by capability: `warmup_bars` raises `RetiredDeclarationError` (an
+`UnavailableCapabilityError`) saying where the value now lives. `preflight_strategy` then
 accepts either a class or an initialized instance and rejects any unavailable
 group before execution. Engines must run instance preflight after constructor
 injection and before the first callback, because only the instance exposes

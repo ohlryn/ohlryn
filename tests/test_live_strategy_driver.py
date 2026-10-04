@@ -779,6 +779,31 @@ def test_an_instrument_override_must_match_the_strategy_parameter_type() -> None
         )
 
 
+def test_a_strategy_declaring_warmup_bars_is_refused_as_a_backtest_refuses_it() -> None:
+    """The history a live run fetches is the strategy's setting, as in research.
+
+    A class still carrying the retired attribute would fetch what its settings
+    say while its source reads as though the attribute decided; the refusal is
+    the one the backtest gives, so the fix is the same wherever it is found.
+    """
+
+    from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
+    from ohlryn.strategy.capabilities import RetiredDeclarationError
+
+    class _DeclaresItsOwnWarmup(CrossoverStrategy):
+        warmup_bars = 2500
+
+    with pytest.raises(RetiredDeclarationError, match="warmup_bars = 2500"):
+        LiveStrategyDriver(
+            strategy_id=STRATEGY_ID,
+            strategy_type=_DeclaresItsOwnWarmup,
+            params={"fast": 2},
+            instrument_ids=(PAIR,),
+            requirements=StrategyDataRequirements(primary_timeframe=TIMEFRAME),
+            capital_weight=1.0,
+        )
+
+
 async def test_a_signalled_exit_is_withheld_from_a_losing_position_when_told_to() -> None:
     """The live side reads the exit rule too, including what withholds it."""
 

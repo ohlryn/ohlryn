@@ -34,7 +34,12 @@ The loop reads nothing from disk. A caller:
    `run_analyzed` (the last also takes an optional `RiskManager`).
 
 History before `start_date` is the caller's to load: `Backtester::history_start`
-gives the earliest bar the canonical warm-up budget asks for.
+gives the earliest bar the canonical warm-up budget asks for. The budget is the
+strategy's `required_history_bars` setting, carried on `StrategyConfig`
+(`RequiredHistoryBars::Uniform` or `::PerTimeframe`), resolved by
+`resolve_warmup_budget` to `max(DEFAULT_WARMUP_BARS, required)` bars of the primary
+and every stored informative timeframe. `IStrategy` has no `warmup_bars`: a
+strategy states its history in its settings, as in the Python engine.
 
 ## Staying in step with the Python engine
 

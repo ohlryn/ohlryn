@@ -489,7 +489,6 @@ class MomentumStrategy(IStrategy):
     can_short = False
     lookback: int = 20
     stake_amount: float = 100.0
-    warmup_bars = 20
 
     async def calculate_indicators(self, pair, dataframe):
         dataframe["average"] = dataframe["close"].rolling(self.lookback).mean()
@@ -1199,7 +1198,7 @@ Being honest about the edge of the evidence is part of the contract:
   equality because standard JSON Schema cannot reference sibling values. The driver fetches
   and retains each series independently, paging history in venue-safe batches when a budget
   exceeds one request, and keeps the declared number of closed
-  candles (or `warmup_bars` when larger) while allowing one extra in-progress
+  candles while allowing one extra in-progress
   candle at the venue boundary. That budget is what the *first* read of a
   series costs; every read after it asks only for the intervals that have
   closed since, so a long-lived run pays the declared window once per series

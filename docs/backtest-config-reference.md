@@ -228,6 +228,8 @@ unknown field rather than silently ignoring it.
 
 For parameter type inference, gap behavior, and indicator recomputation, see
 [Parameter schedules](guide/parameter-schedule.md). Strategy class attributes
-such as `can_short`, `custom_leverage`, and `warmup_bars` are code-level strategy
-contracts; they are not additional root config fields unless the class exposes
-them through `strategy_params`.
+such as `can_short` and `custom_leverage` are code-level strategy contracts; they
+are not additional root config fields unless the class exposes them through
+`strategy_params`. The history a strategy loads before the run is not one of
+them: it is `required_history_bars`, and a class still declaring the retired
+`warmup_bars` attribute is refused.

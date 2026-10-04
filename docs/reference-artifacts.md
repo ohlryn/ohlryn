@@ -79,7 +79,7 @@ ignore it.
 
 A strategy without its own checkpoint restarts there when new data arrives: a
 fresh engine and strategy run from `timestamp` with `equity` as cash, loading
-the strategy's warmup (`max(1000, required_history_bars, warmup_bars)`) before
+the strategy's warmup (`max(1000, required_history_bars)`) before
 it. What was published up to the flat point is kept, the run's trades follow
 it with their order numbers continued, and drawdown is recomputed over the
 joined curve. The refresh logs `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`.

@@ -213,5 +213,7 @@ JSON Schema는 조합 호환성을 위해 strategy payload를 열어 둡니다. 
 
 Parameter 타입 추론, gap 동작, indicator 재계산은
 [Parameter schedules](guide/parameter-schedule.md)을 참고하세요. `can_short`,
-`custom_leverage`, `warmup_bars` 같은 strategy class attribute는 code-level strategy
-계약입니다. Class가 `strategy_params`로 노출하지 않는 한 추가 root config field가 아닙니다.
+`custom_leverage` 같은 strategy class attribute는 code-level strategy 계약입니다.
+Class가 `strategy_params`로 노출하지 않는 한 추가 root config field가 아닙니다. 실행
+전에 읽는 이력은 여기에 속하지 않습니다. 그것은 `required_history_bars`이며, 퇴역한
+`warmup_bars` 속성을 아직 선언한 class는 거부됩니다.

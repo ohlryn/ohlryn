@@ -42,7 +42,7 @@ or declared as not configurable. A candidate that skipped those checks would run
 under a value the strategy never agreed to take, and the search would report a
 winner nobody could reproduce by hand.
 
-Three configurations are **refused** rather than searched, each because it would
+Four configurations are **refused** rather than searched, each because it would
 produce a plausible-looking result from a comparison that does not mean what it
 appears to.
 
@@ -59,6 +59,12 @@ would be measuring the schedule instead of the candidate.
 **A window plan on a different timeframe than the strategy runs on.** The
 warm-up budget is a count of bars, so a plan counting hours against a strategy
 running on days reserves a twenty-fourth of what it says it does.
+
+**A window plan whose warm-up is not the strategy's.** How much history a
+strategy needs is its `required_history_bars` setting, and nowhere else. A plan
+whose `warmup_bars` differs from it for the strategy's timeframe would open the
+first window on less history than the strategy says it needs, or spend data on
+a number nothing else reads; the refusal names the number to state.
 
 Within a window, the training interval and the measurement never read the same
 candle. The engine's data window keeps the candle at its end and a walk-forward

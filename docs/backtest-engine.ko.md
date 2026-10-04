@@ -274,8 +274,10 @@ checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 
 과거 trading callback을 재실행하지 않고 online WFA와 live state 복원은 지원하지 않는다.
 
 `ohlryn.warmup.DEFAULT_WARMUP_BARS = 1000`과 `resolve_warmup_budget()`를 full/live/resume이
-공유한다. 목표는 timeframe별 `max(1000, required_history_bars, primary에만 적용하는
-strategy.warmup_bars)`이며 scalar 요구량은 모든 선언 timeframe에 적용한다. live는 미완료
+공유한다. 목표는 timeframe별 `max(1000, required_history_bars)`이며 입력은 전략 설정
+하나뿐이다. 퇴역한 `warmup_bars`를 선언한 전략 클래스는 거부한다. Rust crate의
+`Backtester::history_start`와 walk-forward 창 계획도 같은 값을 쓴다. scalar 요구량은
+모든 선언 timeframe에 적용한다. live는 미완료
 봉 슬롯을 하나 더 유지한다. 세션 기반 backtest는 휴장 구간을 넘어 실제 거래 봉을 요청한다.
 정상적인 series 시작점의 부족은 허용하고 target/available·첫/마지막 봉·`leading_shortfall`을
 증거로 남긴다.

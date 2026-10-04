@@ -15,7 +15,9 @@ import pytest
 from _rust_engine_parity import (
     FIXTURE_PATH,
     FIXTURE_VERSION,
+    HISTORY_CASES,
     SCENARIOS,
+    run_history_case,
     run_scenario,
 )
 
@@ -64,6 +66,17 @@ def test_python_engine_still_produces_the_fixture(scenario):
             f"the Python engine no longer produces the recorded {scenario.name} {part}: "
             f"{difference}. If the change is intended, {_REWRITE}."
         )
+
+
+def test_the_recorded_warm_up_budgets_are_the_python_engines():
+    recorded = _fixture()["history_cases"]
+
+    assert recorded == [run_history_case(case) for case in HISTORY_CASES], (
+        f"the Python engine's warm-up budget changed; {_REWRITE}"
+    )
+    # The cases exist to pin the setting, so at least one has to reach past
+    # the floor that every run requests anyway.
+    assert any(bars > 1000 for case in recorded for _timeframe, bars in case["expected"]["budget"])
 
 
 def test_liquidation_scenario_resolves_liquidation_before_the_stop():

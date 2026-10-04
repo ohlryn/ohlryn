@@ -54,7 +54,6 @@ class FlatStrategy(IStrategy):
 
     can_short = False
     custom_leverage = 1
-    warmup_bars = 0
 
     async def calculate_indicators(self, pair, dataframe):
         return dataframe.copy()

@@ -124,12 +124,16 @@ _CASES: dict[str, dict[str, object]] = {
 # landed without a re-baseline. Base 8d3ff60^ comparison: every data/*.parquet
 # byte is unchanged in all five cases; only manifest.json moves, and in it only
 # strategy_fingerprints.example and the artifact_content_fingerprint over it.
+# 2026-10-04: warmup_bars retired from IStrategy (history is the
+# required_history_bars setting). Base cb0ff72 comparison: every data/*.parquet
+# byte is unchanged in all five cases; only manifest.json moves, and in it only
+# strategy_fingerprints.example and the artifact_content_fingerprint over it.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "b46dc3da1f32336907bcd4f44c4c7dcd9982d717325a1d2a40401ea9c16064e2",
-    "levered_liquidation": "ede1ad6e2d651f94306c846bc1618959d5985580f5bac59c5e9bd25acd96cc89",
-    "scale_in": "643dd4bb995b97b1a4533060280e9a348319f2522d09ee593923fa7b57d73134",
-    "short_round_trip": "9d3fbe4591725f0cc895f5bc80a0b2747ab99b181a7b3835ac38f9f306f21a7e",
-    "signal_entry_and_exit": "108a36538b05b6ddf2209d63b5864fe2c2593ba342cd9645fdcec11f1da94b6a",
+    "contract_multiplier": "e3c0de579e7b093f025a0185c21d0c0510ae1697986e0116f49d8a0882dbca24",
+    "levered_liquidation": "716d5b6cddd7fe7e8fda19ac25b75ade77fe9631c17fb32d434588fab714ee7b",
+    "scale_in": "4e21078cd144bf24c691635e857b5dc41d3b37fddee34861aa96e2ec9571bc22",
+    "short_round_trip": "19cdca9724d8e69041329d291a1a798238a70926990fe438bcec5ac425d8e176",
+    "signal_entry_and_exit": "21437a5fe0e64367e9ccfcfde12d04a9d939c891a056853661795794cae1c91d",
 }
 
 

@@ -22,7 +22,6 @@ from ohlryn.strategy import IStrategy
 
 
 class Pinned(IStrategy):
-    warmup_bars = 2
     {extra}
 
     async def calculate_indicators(self, pair, dataframe):
@@ -277,10 +276,12 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: ScheduleEffect is part of IStrategy's attested source. The new Annotated
 #: resolver changes the strategy contract, so source/semantic digests change;
 #: config, schedule, data, and execution components remain the same.
+#: warmup_bars retired from IStrategy (and from the pinned strategy above): the
+#: attested source changes, so source/semantic digests change; the rest match.
 _GOLDEN = {
-    "semantic_fingerprint": "5c45b41da8a30e54d3f53fbcc33b71c32b516caae51297e8a808d7a02a8f120c",
+    "semantic_fingerprint": "ffcfc3513c0d093a2bc3b3c5ed92df805e99cf964de89bb92d73e796d504c5b8",
     "strategy_source_fingerprint": (
-        "3552fefbbd8edaf8d77e4dba91d06c27d16cb6094c8fc31127a0167621832f54"
+        "8102a690d9f0b0ca9c54d0a5bfe9ec3e60d7cb4f412497a2b284adc040b2abaa"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

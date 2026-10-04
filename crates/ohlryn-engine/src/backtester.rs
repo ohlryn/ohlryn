@@ -4,7 +4,7 @@ use std::collections::HashMap;
 const MISSING_CACHE_IDX: usize = usize::MAX;
 
 /// Canonical `ohlryn.warmup.DEFAULT_WARMUP_BARS`: every run requests at least
-/// this many primary-timeframe bars of history before `start_date`.
+/// this many bars of each timeframe it reads before `start_date`.
 pub const DEFAULT_WARMUP_BARS: usize = 1000;
 
 use crate::candle_cache::CandleCache;
@@ -29,6 +29,51 @@ impl Default for MarginMode {
     }
 }
 
+/// How much history a strategy's settings ask for before `start_date` — the
+/// canonical `required_history_bars` setting, the only place a run states it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequiredHistoryBars {
+    /// The scalar form: the same count for every timeframe the strategy reads.
+    Uniform(usize),
+    /// One count per timeframe; it must name exactly the timeframes read.
+    PerTimeframe(HashMap<String, usize>),
+}
+
+impl Default for RequiredHistoryBars {
+    fn default() -> Self {
+        RequiredHistoryBars::Uniform(0)
+    }
+}
+
+/// Canonical `ohlryn.warmup.resolve_warmup_budget`: for the primary timeframe
+/// and each informative one, `max(DEFAULT_WARMUP_BARS, required)` bars, in
+/// that order.
+pub fn resolve_warmup_budget(
+    primary_timeframe: &str,
+    informative_timeframes: &[&str],
+    required: &RequiredHistoryBars,
+) -> Result<Vec<(String, usize)>, String> {
+    let timeframes: Vec<&str> =
+        std::iter::once(primary_timeframe).chain(informative_timeframes.iter().copied()).collect();
+    if let RequiredHistoryBars::PerTimeframe(values) = required {
+        let named: std::collections::HashSet<&str> = values.keys().map(String::as_str).collect();
+        let read: std::collections::HashSet<&str> = timeframes.iter().copied().collect();
+        if named != read {
+            return Err("required_history_bars must cover exactly the declared timeframes".to_string());
+        }
+    }
+    Ok(timeframes
+        .into_iter()
+        .map(|timeframe| {
+            let wanted = match required {
+                RequiredHistoryBars::Uniform(bars) => *bars,
+                RequiredHistoryBars::PerTimeframe(values) => values[timeframe],
+            };
+            (timeframe.to_string(), wanted.max(DEFAULT_WARMUP_BARS))
+        })
+        .collect())
+}
+
 /// A single strategy entry — one component of an ensemble.
 pub struct StrategyConfig {
     pub strategy_name: String,
@@ -41,6 +86,9 @@ pub struct StrategyConfig {
     pub strategy_id: String,
     /// Per-strategy timeframe (falls back to `BacktestConfig.timeframe` if `None`).
     pub timeframe: Option<String>,
+    /// History this strategy loads before `start_date` (canonical
+    /// `required_history_bars`). Defaults to none beyond `DEFAULT_WARMUP_BARS`.
+    pub required_history_bars: RequiredHistoryBars,
     /// Resolved `param_schedule` — sorted, non-overlapping `[start_ms, end_ms)` ranges.
     /// Empty means no schedule.
     pub param_schedule: Vec<ParamScheduleEntry>,
@@ -66,6 +114,7 @@ impl StrategyConfig {
             capital_weight,
             strategy_id,
             timeframe: None,
+            required_history_bars: RequiredHistoryBars::default(),
             param_schedule: Vec::new(),
             commission_rate: None,
             slippage_rate: None,
@@ -540,12 +589,28 @@ impl Backtester {
         &self.config.strategies
     }
 
-    /// Canonical warm-up target for one run: `max(DEFAULT_WARMUP_BARS,
-    /// strategy.warmup_bars())` primary bars before `start_date`
-    /// (`ohlryn.warmup.resolve_warmup_budget`, always-open calendar).
-    pub fn history_start(&self, strategy: &dyn IStrategy, timeframe: &str) -> i64 {
-        let bars = strategy.warmup_bars().max(DEFAULT_WARMUP_BARS) as i64;
-        self.config.start_date - bars * data::timeframe_to_minutes(timeframe) * 60 * 1000
+    /// The earliest bar one strategy's warm-up budget asks for: the minimum,
+    /// over its primary timeframe and every informative timeframe it loads from
+    /// stored candles, of `start_date` minus that timeframe's budget
+    /// (`resolve_warmup_budget`, always-open calendar). The primary timeframe is
+    /// `config.timeframe`, else the run's; a resampled informative timeframe is
+    /// built from the primary frame and asks for nothing of its own.
+    pub fn history_start(&self, strategy: &dyn IStrategy, config: &StrategyConfig) -> Result<i64, String> {
+        let primary = config.timeframe.as_deref().unwrap_or(&self.config.timeframe);
+        let resampled = strategy.resampled_informative_timeframes();
+        let informative: Vec<&str> = strategy
+            .informative_timeframes()
+            .into_iter()
+            .filter(|timeframe| !resampled.contains(timeframe))
+            .collect();
+        let budget = resolve_warmup_budget(primary, &informative, &config.required_history_bars)?;
+        Ok(budget
+            .iter()
+            .map(|(timeframe, bars)| {
+                self.config.start_date - *bars as i64 * data::timeframe_to_minutes(timeframe) * 60 * 1000
+            })
+            .min()
+            .expect("the primary timeframe is always budgeted"))
     }
 
     /// Applies indicators plus entry/exit signals (base data → analyzed data).
@@ -3028,34 +3093,76 @@ mod tests {
         assert_eq!(pm.count_open_trades_for_strategy(1), 1);
     }
 
-    /// canonical resolve_warmup_budget: max(1000, strategy warmup) bars on the primary TF.
+    /// canonical resolve_warmup_budget: max(1000, required_history_bars) bars of
+    /// every timeframe read, and the run reaches back to the deepest of them.
     #[test]
-    fn history_start_requests_canonical_default_warmup_floor() {
+    fn history_start_follows_the_required_history_setting() {
         use crate::data::DataFrame;
-        struct Lookback(usize);
-        impl crate::strategy::IStrategy for Lookback {
-            fn name(&self) -> &str { "lookback" }
-            fn warmup_bars(&self) -> usize { self.0 }
+        struct Reads {
+            informative: Vec<&'static str>,
+            resampled: Vec<&'static str>,
+        }
+        impl crate::strategy::IStrategy for Reads {
+            fn name(&self) -> &str { "reads" }
+            fn informative_timeframes(&self) -> Vec<&str> { self.informative.clone() }
+            fn resampled_informative_timeframes(&self) -> Vec<&str> { self.resampled.clone() }
             fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
             fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
             fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
         }
-        let start = 10_000 * 3_600_000;
+        let primary_only = Reads { informative: vec![], resampled: vec![] };
+        let with_four_hourly = Reads { informative: vec!["4h"], resampled: vec![] };
+        let resampling = Reads { informative: vec!["4h"], resampled: vec!["4h"] };
+        const HOUR: i64 = 3_600_000;
+        let start = 10_000 * HOUR;
         let backtester = Backtester::new(BacktestConfig::single(
-            "lookback".to_string(),
+            "reads".to_string(),
             serde_json::json!({}),
             vec!["TEST".to_string()],
             "1h".to_string(),
             start,
-            start + 3_600_000,
+            start + HOUR,
             1_000.0,
             0.0,
             0.0,
             false,
         ));
-        assert_eq!(backtester.history_start(&Lookback(0), "1h"), start - 1000 * 3_600_000);
-        assert_eq!(backtester.history_start(&Lookback(1500), "1h"), start - 1500 * 3_600_000);
-        assert_eq!(backtester.history_start(&Lookback(0), "15m"), start - 1000 * 900_000);
+        let mut config = StrategyConfig::new(
+            "reads".to_string(),
+            serde_json::json!({}),
+            vec!["TEST".to_string()],
+            1.0,
+            "reads".to_string(),
+        );
+
+        // Nothing stated: the default floor, on the run's timeframe.
+        assert_eq!(backtester.history_start(&primary_only, &config), Ok(start - 1000 * HOUR));
+        config.required_history_bars = RequiredHistoryBars::Uniform(1500);
+        assert_eq!(backtester.history_start(&primary_only, &config), Ok(start - 1500 * HOUR));
+        // Counted in bars of the strategy's own timeframe.
+        config.timeframe = Some("15m".to_string());
+        config.required_history_bars = RequiredHistoryBars::Uniform(0);
+        assert_eq!(backtester.history_start(&primary_only, &config), Ok(start - 250 * HOUR));
+        // Each timeframe read asks for its own; the deepest decides.
+        config.required_history_bars = RequiredHistoryBars::PerTimeframe(HashMap::from([
+            ("15m".to_string(), 6000),
+            ("4h".to_string(), 0),
+        ]));
+        assert_eq!(backtester.history_start(&with_four_hourly, &config), Ok(start - 4000 * HOUR));
+        config.required_history_bars = RequiredHistoryBars::PerTimeframe(HashMap::from([
+            ("15m".to_string(), 20_000),
+            ("4h".to_string(), 0),
+        ]));
+        assert_eq!(backtester.history_start(&with_four_hourly, &config), Ok(start - 5000 * HOUR));
+        // A scalar applies to every timeframe read.
+        config.required_history_bars = RequiredHistoryBars::Uniform(1200);
+        assert_eq!(backtester.history_start(&with_four_hourly, &config), Ok(start - 4800 * HOUR));
+        // A per-timeframe statement names exactly the timeframes read, and a
+        // resampled one is built from the primary frame rather than read.
+        config.required_history_bars =
+            RequiredHistoryBars::PerTimeframe(HashMap::from([("15m".to_string(), 6000)]));
+        assert!(backtester.history_start(&with_four_hourly, &config).is_err());
+        assert_eq!(backtester.history_start(&resampling, &config), Ok(start - 1500 * HOUR));
     }
 
     /// The default runtime_only_param_keys implementation returns an empty Vec.

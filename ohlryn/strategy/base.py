@@ -23,7 +23,6 @@ from ohlryn.models.trade import (
     TakeProfitRequest,
     Trade,
 )
-from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
 from .portfolio import PortfolioRequest, PortfolioTarget, PortfolioWeight
 from .services import DataProvider, Repository, RiskManager, TradeExecutor
@@ -53,7 +52,6 @@ class IStrategy(ABC):
     max_position_adjustments: int | None = None
     exit_profit_only: bool = False
     max_open_trades: int | None = None
-    warmup_bars: int = DEFAULT_WARMUP_BARS
     # Opt in only when analysis is deterministic and side-effect free and these
     # hooks cover all mutable strategy state required after a process restart.
     checkpoint_state_version: int | None = None

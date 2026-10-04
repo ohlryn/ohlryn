@@ -114,7 +114,6 @@ def test_public_callback_and_class_attribute_surface_is_complete():
             "max_position_adjustments",
             "exit_profit_only",
             "max_open_trades",
-            "warmup_bars",
             "param_schedule",
             "parameter_contracts",
             "indicator_param_keys",
@@ -129,12 +128,13 @@ def test_public_callback_and_class_attribute_surface_is_complete():
         "max_position_adjustments": None,
         "exit_profit_only": False,
         "max_open_trades": None,
-        "warmup_bars": 1000,
         "param_schedule": [],
         "parameter_contracts": {},
         "indicator_param_keys": [],
         "charts": {},
     }
+    # Retired: the history a run loads is the required_history_bars setting.
+    assert not hasattr(IStrategy, "warmup_bars")
 
 
 def test_parameter_contracts_are_safe_class_level_strategy_declarations():

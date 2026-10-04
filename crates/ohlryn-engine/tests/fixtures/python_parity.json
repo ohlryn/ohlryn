@@ -1,6 +1,93 @@
 {
  "equity_fields": ["equity","capital","min_equity"],
  "funding_fields": ["timestamp","pair","strategy_id","amount"],
+ "history_cases": [
+  {
+   "expected": {
+    "budget": [["1h",1000]],
+    "history_start_ms": 1763625600000
+   },
+   "informative_timeframes": [],
+   "name": "nothing_stated_takes_the_floor",
+   "required_history_bars": 0,
+   "start_ms": 1767225600000,
+   "timeframe": "1h"
+  },
+  {
+   "expected": {
+    "budget": [["1h",1000]],
+    "history_start_ms": 1763625600000
+   },
+   "informative_timeframes": [],
+   "name": "a_setting_under_the_floor_takes_the_floor",
+   "required_history_bars": 400,
+   "start_ms": 1767225600000,
+   "timeframe": "1h"
+  },
+  {
+   "expected": {
+    "budget": [["1h",1500]],
+    "history_start_ms": 1761825600000
+   },
+   "informative_timeframes": [],
+   "name": "a_setting_over_the_floor_is_the_budget",
+   "required_history_bars": 1500,
+   "start_ms": 1767225600000,
+   "timeframe": "1h"
+  },
+  {
+   "expected": {
+    "budget": [["15m",6000]],
+    "history_start_ms": 1761825600000
+   },
+   "informative_timeframes": [],
+   "name": "counted_in_bars_of_the_primary_timeframe",
+   "required_history_bars": 6000,
+   "start_ms": 1767225600000,
+   "timeframe": "15m"
+  },
+  {
+   "expected": {
+    "budget": [["15m",20000],["1h",1000],["4h",1000]],
+    "history_start_ms": 1749225600000
+   },
+   "informative_timeframes": ["1h","4h"],
+   "name": "the_deepest_primary_over_its_informatives",
+   "required_history_bars": {
+    "15m": 20000,
+    "1h": 1000,
+    "4h": 1000
+   },
+   "start_ms": 1767225600000,
+   "timeframe": "15m"
+  },
+  {
+   "expected": {
+    "budget": [["15m",6000],["1h",1000],["4h",1000]],
+    "history_start_ms": 1752825600000
+   },
+   "informative_timeframes": ["1h","4h"],
+   "name": "an_informative_floor_reaching_past_the_primary",
+   "required_history_bars": {
+    "15m": 6000,
+    "1h": 1000,
+    "4h": 1000
+   },
+   "start_ms": 1767225600000,
+   "timeframe": "15m"
+  },
+  {
+   "expected": {
+    "budget": [["15m",2000],["1h",2000]],
+    "history_start_ms": 1760025600000
+   },
+   "informative_timeframes": ["1h"],
+   "name": "a_scalar_applies_to_every_timeframe_read",
+   "required_history_bars": 2000,
+   "start_ms": 1767225600000,
+   "timeframe": "15m"
+  }
+ ],
  "open_only_trade_fields": ["current_amount","current_stake_amount"],
  "order_fields": ["order_id","pair","effect","timestamp","requested_price","fill_price","amount","fees","slippage","realized_pnl"],
  "scenarios": [
@@ -5337,5 +5424,5 @@
   }
  ],
  "trade_fields": ["pair","strategy_id","side","entry_date","exit_date","entry_price","exit_price","stake_amount","amount","current_amount","current_stake_amount","current_average_price","initial_stop_loss","pnl","pnl_pct","fees","slippage","funding_fee","is_open","nr_of_successful_entries","exit_tag"],
- "version": 3
+ "version": 4
 }

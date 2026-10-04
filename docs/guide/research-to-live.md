@@ -17,8 +17,10 @@ python examples/research-to-live/research.py --output /tmp/ohlryn-research
 The example makes 73 days of synthetic hourly candles and uses the same
 `MomentumStrategy` as the [live walkthrough](live-trading.md). It compares
 `lookback` values 5, 10 and 20. Each window trains on 30 days and measures the
-winner on the next 14 days, with 20 warm-up bars reserved before the first
-training window. It saves all candidate scores, including unscorable reasons.
+winner on the next 14 days. Before the first training window it reserves the
+history the strategy's `required_history_bars` setting asks for -- 200 hourly
+bars in the shipped bot -- because the search refuses a plan that reserves any
+other number. It saves all candidate scores, including unscorable reasons.
 
 The selection rule is written before the search: take the training winner of
 the last complete window. The following test period does not choose the winner.
@@ -69,7 +71,8 @@ This mode reads local files and does not fetch data or connect to the venue.
 Set costs to match your assumptions before searching.
 [Preparing data](data.md) explains downloads, file paths and missing data.
 
-The grid and warm-up budget in the script are specific to the shipped strategy.
+The grid in the script is specific to the shipped strategy; the warm-up is read
+from the strategy's `required_history_bars`.
 For another strategy, adapt those and the selection rule together using the
 [search API](../wfa-search.md). Record the hypothesis, grid and acceptance limits
 before inspecting the test interval. Changing them after seeing its result makes
