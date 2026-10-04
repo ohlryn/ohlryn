@@ -222,6 +222,23 @@ def prepare_candidate_data(
             if pair in skippable:
                 if any(segment.unlisted for segment in result.unavailable_segments):
                     reason = "the source reports the symbol does not exist"
+                elif (
+                    result.source_answered_gaps
+                    and result.remaining_gaps
+                    and not result.unavailable_segments
+                    and not result.frame.empty
+                ):
+                    # The source was asked for every empty span and answered
+                    # nothing, so no later run can fill them either.
+                    shown = [
+                        f"{low:%Y-%m-%d}..{high:%Y-%m-%d}" for low, high in result.remaining_gaps
+                    ]
+                    spans = ", ".join(shown[:3]) + (
+                        f" and {len(shown) - 3} more" if len(shown) > 3 else ""
+                    )
+                    reason = (
+                        f"the source has no candles for {spans}, so its history cannot be completed"
+                    )
                 else:
                     # An ended market still serves its old candles, so the
                     # source never says "invalid symbol". The venue's own

@@ -329,6 +329,31 @@ def test_an_interior_gap_is_asked_for_again_and_reported_when_it_stays_empty(
         (datetime(2025, 3, 2, tzinfo=UTC), datetime(2025, 3, 7, tzinfo=UTC)),
     )
     assert not result.complete
+    # The hole was asked for and the source answered nothing: attested.
+    assert result.source_answered_gaps
+
+
+def test_gaps_beyond_the_per_run_request_cap_are_not_attested_as_answered(
+    tmp_path: Path,
+) -> None:
+    # Every other day for 60 stored days leaves 59 one-day holes; the gap pass asks
+    # about 50 of them, so the rest were never put to the source.
+    days = pd.date_range("2025-03-01", periods=60, freq="2D", tz="UTC")
+    destination = resolve_candle_destination(
+        "BTC/USDT", "1d", data_dir=tmp_path / "data", venue="binance"
+    )
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {"date": days, "open": 1.0, "high": 2.0, "low": 0.5, "close": 1.5, "volume": 1.0}
+    ).to_feather(destination)
+
+    fake = FakeBinance(archives={}, checksums={}, klines_first=None, klines_last=None)
+    result = _download(
+        tmp_path, fake, end=days[-1].to_pydatetime(), as_of=datetime(2026, 1, 1, tzinfo=UTC)
+    )
+
+    assert len(result.remaining_gaps) == 59
+    assert not result.source_answered_gaps
 
 
 def test_acquiring_an_earlier_window_does_not_delete_what_a_later_one_stored(
@@ -666,6 +691,8 @@ def test_a_window_that_begins_before_the_data_does_is_reported(tmp_path: Path) -
 
     assert not result.complete
     assert result.remaining_gaps == ((_START, datetime(2025, 3, 19, tzinfo=UTC)),)
+    # A leading hole may be a retention floor, not an empty answer.
+    assert not result.source_answered_gaps
 
 
 def test_source_onboard_date_makes_only_the_pre_listing_prefix_complete(

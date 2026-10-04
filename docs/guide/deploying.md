@@ -267,8 +267,10 @@ snapshot: live trades what the exchange lists as trading. An instrument such
 a strategy alone requires is **excluded with a `WARNING excluded` line** instead
 of failing the candidate when the source positively says nothing can fill it:
 Binance answers its klines with `-1121 Invalid symbol` (a delisted contract),
-or the venue's current listing no longer trades it. Any other incompleteness
-(a gap, a failed request, data not yet downloaded) still fails, an instrument
+or the venue's current listing no longer trades it, or the source was asked
+for every missing span and answered nothing (a permanent hole at the exchange,
+such as ICP's 2022-09 daily candles). Any other incompleteness (a span never
+requested, a failed request, data not yet downloaded) still fails, an instrument
 any fixed strategy also uses is never excluded, and a universe strategy left
 with no instrument fails. Excluded instruments contribute no files to the
 server data fingerprint.

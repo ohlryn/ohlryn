@@ -75,6 +75,7 @@ def ensure_candle_coverage(
     written = False
     unavailable = []
     acquisition_gaps = []
+    answered_spans = []
     confirmed_boundary = None
     first_stored = frame["date"].iloc[0].to_pydatetime() if not frame.empty else None
     # Bounded work: unresolved spans are returned, never omitted as success.
@@ -96,6 +97,8 @@ def ensure_candle_coverage(
         written |= result.written
         unavailable.extend(result.unavailable_segments)
         acquisition_gaps.extend(result.remaining_gaps)
+        if result.source_answered_gaps and not result.unavailable_segments:
+            answered_spans.extend(result.remaining_gaps)
         if result.availability is not None:
             availability = result.availability
             if is_prefix:
@@ -112,6 +115,12 @@ def ensure_candle_coverage(
         drop=True
     )
     remaining = tuple(dict.fromkeys([*_missing(frame, first, last_open, step), *acquisition_gaps]))
+    # A hole is attested only inside a span this run asked the source about and
+    # that it answered empty; spans past the 50 requested stay unattested.
+    answered = bool(remaining) and all(
+        any(first <= low and high <= last for first, last in answered_spans)
+        for low, high in remaining
+    )
     if confirmed_boundary is not None and not frame.empty:
         first_open = frame["date"].min().to_pydatetime()
         if leading is not None and first_open == leading[1] + step:
@@ -126,7 +135,14 @@ def ensure_candle_coverage(
                 first_open=first_open,
             )
     return CandleAcquisitionResult(
-        path, frame, written, tuple(unavailable), remaining, availability, leading
+        path,
+        frame,
+        written,
+        tuple(unavailable),
+        remaining,
+        availability,
+        leading,
+        source_answered_gaps=answered,
     )
 
 

@@ -184,10 +184,11 @@ def acquire_candles(
         # start and must remain incomplete.
         confirmed_empty_prefix_through = bulk_leading[1]
     interior_gaps: tuple[tuple[datetime, datetime], ...]
+    gaps_answered = True
     if window_start > window_end:
         interior_gaps = ()
     else:
-        acquired, interior_gaps = fill_gaps(
+        acquired, interior_gaps, gaps_answered = fill_gaps(
             acquired,
             read_range=read_range,
             timeframe=step,
@@ -208,6 +209,12 @@ def acquire_candles(
         if window_start > window_end
         else _leading_shortfall(acquired, (window_start, window_end), step)
     )
+    # A leading span bounded by an earlier candle is an interior hole of the
+    # whole series: the gap pass asked about it. One before every candle is
+    # not, and may be a retention floor.
+    shortfall_asked = shortfall is not None and any(
+        first <= shortfall[0] and shortfall[1] <= last for first, last in interior_gaps
+    )
     interior_gaps = _gaps_after_leading_shortfall(interior_gaps, shortfall, step)
     observed_leading = (
         bulk is None
@@ -225,10 +232,12 @@ def acquire_candles(
         else None
     )
     remaining_gaps = (
-        interior_gaps
-        if shortfall is None or leading_shortfall is not None
-        else (shortfall, *interior_gaps)
+        (shortfall, *interior_gaps)
+        if shortfall is not None and leading_shortfall is None
+        else interior_gaps
     )
+    leading_unobserved = shortfall is not None and leading_shortfall is None
+    gaps_answered = gaps_answered and (shortfall_asked or not leading_unobserved)
 
     written = False
     if not acquired.empty and not acquired.equals(stored):
@@ -242,6 +251,7 @@ def acquire_candles(
         remaining_gaps=remaining_gaps,
         leading_shortfall=leading_shortfall,
         availability=availability,
+        source_answered_gaps=gaps_answered,
     )
 
 
@@ -389,8 +399,11 @@ def fill_gaps(
     max_candles_per_window: int | None,
     window: tuple[datetime, datetime],
     as_of: datetime,
-) -> tuple[pd.DataFrame, tuple[tuple[datetime, datetime], ...]]:
+) -> tuple[pd.DataFrame, tuple[tuple[datetime, datetime], ...], bool]:
     """Ask again for the candles missing inside the window that was asked about.
+
+    The last result says whether every returned gap was put to the source and
+    answered empty, rather than left unasked past ``MAX_GAP_REQUESTS``.
 
     Only gaps this run was asked about are filled or reported. A file may also
     hold candles from an unrelated earlier window, and the distance between
@@ -403,12 +416,16 @@ def fill_gaps(
     runs out.
     """
 
+    answered = True
     for _ in range(GAP_FILL_ROUNDS):
         gaps = gaps_within(frame, timeframe, window)
         if not gaps:
-            return frame, ()
+            return frame, (), True
         requested = gaps[:MAX_GAP_REQUESTS]
-        if len(gaps) > len(requested):
+        # What is left is always inside the last round's gaps, so only that
+        # round decides whether anything left was never asked about.
+        answered = len(gaps) == len(requested)
+        if not answered:
             logger.warning(
                 "filling %d of %d gaps this round; the rest are reported unfilled",
                 len(requested),
@@ -436,7 +453,7 @@ def fill_gaps(
         if not recovered:
             break
         frame = merge_candles([frame, *recovered])
-    return frame, gaps_within(frame, timeframe, window)
+    return frame, gaps_within(frame, timeframe, window), answered
 
 
 def gaps_within(

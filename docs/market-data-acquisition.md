@@ -595,7 +595,12 @@ invalidate a long download, so the candles that did arrive are still written.
 gaps that still make the result incomplete. An `UnavailableSegment` has
 `unlisted=True` only when the source itself stated the instrument does not
 exist (Binance klines HTTP 400 `-1121 Invalid symbol`, which no longer raises);
-a failed request never sets it, and every other HTTP error still propagates. Candle results additionally expose
+a failed request never sets it, and every other HTTP error still propagates.
+`CandleAcquisitionResult.source_answered_gaps` is true only when every
+`remaining_gaps` span was individually requested and the source answered it
+with no candles (a hole no later run can fill). A span past the 50 the gap pass
+or `ensure_candle_coverage` request, a rejected row, or a leading hole before
+every candle leaves it false. Candle results additionally expose
 the non-fatal observed prefix as `leading_shortfall`; it is never mixed into
 `remaining_gaps`. A candle result is `complete` only when its frame is non-empty,
 every source answered, and no interior gap remains. `SeriesAcquisitionResult`

@@ -213,7 +213,8 @@ def download_bybit_candles(
                 continue
             if not any(first <= missing <= last for first, last in gaps):
                 gaps.append((missing, missing))
-        return replace(result, remaining_gaps=tuple(sorted(gaps)))
+        # A rejected row is a source answer we could not use, not an empty one.
+        return replace(result, remaining_gaps=tuple(sorted(gaps)), source_answered_gaps=False)
     finally:
         if owns_client:
             session.close()

@@ -165,12 +165,19 @@ _GONE_PAIR = "AERGO/USDT:USDT"
 _ENDED_PAIR = "1000BTTC/USDT:USDT"
 
 
-def _skip_fixture(tmp_path: Path, monkeypatch, *, strategies: list[dict], unavailable: dict):
+def _skip_fixture(
+    tmp_path: Path,
+    monkeypatch,
+    *,
+    strategies: list[dict],
+    unavailable: dict,
+    answered: frozenset[str] = frozenset(),
+):
     """A candidate document plus fake acquisition answering per pair.
 
     ``unavailable`` maps a pair to the ``UnavailableSegment`` its acquisition
-    reports; every other pair is acquired completely. ``trading`` lists what
-    the venue's current listing still trades.
+    reports; every other pair is acquired completely. ``answered`` names the
+    pairs whose remaining gaps the source attested as empty answers.
     """
 
     config = tmp_path / "bot.json"
@@ -199,6 +206,7 @@ def _skip_fixture(tmp_path: Path, monkeypatch, *, strategies: list[dict], unavai
             written=True,
             unavailable_segments=segments,
             remaining_gaps=gaps,
+            source_answered_gaps=pair in answered,
         )
 
     def funding(pair, *, data_dir, venue, start, end, as_of):
@@ -407,3 +415,162 @@ def test_a_delisted_binance_symbol_is_excluded_through_the_real_acquisition_path
 
     assert list(result["files"]) == ["binance/futures/BTC_USDT_USDT-1d-futures.feather"]
     assert f"excluded {_GONE_PAIR}" in capsys.readouterr().err
+
+
+_HOLE = ((datetime(2022, 9, 1, tzinfo=UTC), datetime(2022, 9, 26, tzinfo=UTC)),)
+
+
+def test_universe_strategy_skips_an_instrument_with_a_hole_the_source_answered_empty(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # ICP: Binance itself has no daily candles for these weeks and never will.
+    config, _calls, funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_ENDED_PAIR, _LIVE_PAIR)],
+        unavailable={_ENDED_PAIR: ((), _HOLE)},
+        answered=frozenset({_ENDED_PAIR}),
+    )
+    asked = _trading(monkeypatch, _LIVE_PAIR, _ENDED_PAIR)
+
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert list(result["files"]) == [
+        "binance/futures/BTC_USDT_USDT-1d-futures.feather",
+        "binance/futures/BTC_USDT_USDT-8h-funding_rate.feather",
+    ]
+    assert funded == [_LIVE_PAIR]
+    assert asked == []  # the hole itself is the evidence; no listing request
+    err = capsys.readouterr().err
+    assert f"WARNING excluded {_ENDED_PAIR}" in err
+    assert "2022-09-01" in err and "cannot be completed" in err
+
+
+def test_a_hole_nobody_asked_the_source_about_still_fails_the_candidate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_ENDED_PAIR, _LIVE_PAIR)],
+        unavailable={_ENDED_PAIR: ((), _HOLE)},  # not attested
+    )
+    _trading(monkeypatch, _LIVE_PAIR, _ENDED_PAIR)
+
+    with pytest.raises(ValueError, match=f"candidate candle data incomplete: {_ENDED_PAIR} 1d"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_an_attested_hole_with_a_failed_source_range_still_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ohlryn.acquisition.result import UnavailableSegment
+
+    failed = UnavailableSegment("Binance archive", "HTTP 503")
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_ENDED_PAIR, _LIVE_PAIR)],
+        unavailable={_ENDED_PAIR: ((failed,), _HOLE)},
+        answered=frozenset({_ENDED_PAIR}),
+    )
+    _trading(monkeypatch, _LIVE_PAIR, _ENDED_PAIR)
+
+    with pytest.raises(ValueError, match="candidate candle data incomplete"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_a_fixed_strategy_never_skips_an_attested_hole(tmp_path: Path, monkeypatch) -> None:
+    fixed = {"id": "fixed", "instruments": [_ENDED_PAIR], "timeframe": "1d"}
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_ENDED_PAIR, _LIVE_PAIR), fixed],
+        unavailable={_ENDED_PAIR: ((), _HOLE)},
+        answered=frozenset({_ENDED_PAIR}),
+    )
+
+    with pytest.raises(ValueError, match="candidate candle data incomplete"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_a_universe_strategy_left_with_only_attested_holes_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_ENDED_PAIR)],
+        unavailable={_ENDED_PAIR: ((), _HOLE)},
+        answered=frozenset({_ENDED_PAIR}),
+    )
+
+    with pytest.raises(ValueError, match="no instrument left"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_a_hole_the_exchange_leaves_is_excluded_through_the_real_acquisition_path(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import httpx
+    from _binance_fixtures import FakeBinance
+
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps({"strategies": [_universe_strategy(_ENDED_PAIR, _LIVE_PAIR)]}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(
+            data={"exchange": "binance", "market_type": "crypto", "start": "2024-01-01"}
+        ),
+    )
+    data_dir = tmp_path / "data"
+    stored = resolve_candle_destination(_ENDED_PAIR, "1d", data_dir=data_dir, venue="binance")
+    stored.parent.mkdir(parents=True)
+    pd.DataFrame(
+        {
+            "date": pd.to_datetime(["2024-01-01", "2024-01-10"], utc=True),
+            "open": 1.0,
+            "high": 2.0,
+            "low": 0.5,
+            "close": 1.5,
+            "volume": 1.0,
+        }
+    ).to_feather(stored)
+    live = FakeBinance(
+        archives={},
+        checksums={},
+        klines_first=datetime(2024, 1, 1, tzinfo=UTC),
+        klines_last=datetime(2024, 1, 10, tzinfo=UTC),
+    )
+    gone = FakeBinance(archives={}, checksums={}, klines_first=None, klines_last=None)
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        both = request.url.params.get("symbol") == "1000BTTCUSDT"
+        return (gone if both else live).handle(request)
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance.open_client",
+        lambda _policy: httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+
+    result = prepare_candidate_data(
+        config, data_dir=data_dir, as_of=datetime(2024, 1, 11, tzinfo=UTC)
+    )
+
+    assert list(result["files"]) == ["binance/futures/BTC_USDT_USDT-1d-futures.feather"]
+    err = capsys.readouterr().err
+    assert f"WARNING excluded {_ENDED_PAIR} 1d" in err
+    assert "no candles for 2024-01-02..2024-01-09" in err

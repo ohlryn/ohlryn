@@ -351,3 +351,107 @@ def test_rest_only_candle_days_after_listing_does_not_attest_missing_prefix(tmp_
     assert not result.complete
     assert result.leading_shortfall is None
     assert result.remaining_gaps == ((listed_at, datetime(2023, 5, 7, 16, 15, tzinfo=UTC)),)
+
+
+def _answered_download(path, *, answered=True, unavailable=()):
+    """A downloader that completes but leaves its span empty, as a hole at the source does."""
+    from ohlryn.acquisition.result import CandleAcquisitionResult
+    from ohlryn.acquisition.store import read_stored_candles
+
+    def download(*args, **kwargs):
+        span = (kwargs["start"], kwargs["end"])
+        return CandleAcquisitionResult(
+            path,
+            read_stored_candles(path),
+            False,
+            tuple(unavailable),
+            (span,),
+            source_answered_gaps=answered,
+        )
+
+    return download
+
+
+def test_a_hole_the_source_answered_empty_is_attested(tmp_path):
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-21T00:00Z", "2026-09-21T02:00Z"]), path)
+
+    result = ensure_candle_coverage(
+        PAIR,
+        "1h",
+        data_dir=tmp_path,
+        venue="bybit",
+        as_of=NOW,
+        download=_answered_download(path),
+    )
+
+    assert result.remaining_gaps == (
+        (datetime(2026, 9, 21, 1, tzinfo=UTC), datetime(2026, 9, 21, 1, tzinfo=UTC)),
+    )
+    assert result.source_answered_gaps
+
+
+def test_a_download_that_does_not_attest_its_gaps_leaves_them_unattested(tmp_path):
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-21T00:00Z", "2026-09-21T02:00Z"]), path)
+
+    result = ensure_candle_coverage(
+        PAIR,
+        "1h",
+        data_dir=tmp_path,
+        venue="bybit",
+        as_of=NOW,
+        download=_answered_download(path, answered=False),
+    )
+
+    assert result.remaining_gaps
+    assert not result.source_answered_gaps
+
+
+def test_a_hole_beyond_the_fifty_requested_spans_is_not_attested(tmp_path):
+    # 52 one-hour holes: the coverage pass downloads the first 50 only, so the
+    # last two spans were never put to the source however the 50 answered.
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    dates = pd.date_range("2026-09-10T00:00Z", periods=104, freq="h")[::2]
+    write_candles(candles(dates), path)
+
+    result = ensure_candle_coverage(
+        PAIR,
+        "1h",
+        data_dir=tmp_path,
+        venue="bybit",
+        as_of=datetime(2026, 9, 14, 8, 30, tzinfo=UTC),
+        download=_answered_download(path),
+    )
+
+    assert len(result.remaining_gaps) >= 52
+    assert not result.source_answered_gaps
+
+
+def test_an_unattempted_tail_keeps_an_answered_interior_hole_unattested(tmp_path):
+    # The tail since the last stored candle was downloaded as nothing (the
+    # fake returns no gap for it), so it is not an answered hole.
+    from ohlryn.acquisition.result import CandleAcquisitionResult
+    from ohlryn.acquisition.store import read_stored_candles
+
+    path = resolve_candle_destination(PAIR, "1h", data_dir=tmp_path, venue="bybit")
+    write_candles(candles(["2026-09-21T00:00Z", "2026-09-21T02:00Z"]), path)
+
+    def download(*args, **kwargs):
+        interior = kwargs["start"] == datetime(2026, 9, 21, 1, tzinfo=UTC)
+        gaps = ((kwargs["start"], kwargs["end"]),) if interior else ()
+        return CandleAcquisitionResult(
+            path, read_stored_candles(path), False, (), gaps, source_answered_gaps=True
+        )
+
+    result = ensure_candle_coverage(
+        PAIR,
+        "1h",
+        data_dir=tmp_path,
+        venue="bybit",
+        as_of=datetime(2026, 9, 21, 4, 30, tzinfo=UTC),
+        download=download,
+    )
+
+    assert datetime(2026, 9, 21, 3, tzinfo=UTC) in [first for first, _last in result.remaining_gaps]
+    assert not result.source_answered_gaps

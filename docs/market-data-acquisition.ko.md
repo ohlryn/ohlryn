@@ -530,7 +530,11 @@ discovered issues"라고 진술합니다. 런의 `data_fingerprints`는 어떤 �
 `unavailable_segments`는 실패한 source range를, `remaining_gaps`는 result를 incomplete로
 남기는 gap을 말합니다. `UnavailableSegment.unlisted=True`는 source가 종목 자체가 없다고
 직접 답했을 때만 켜집니다(Binance klines HTTP 400 `-1121 Invalid symbol`이며 더는 예외로
-전파되지 않음). 요청 실패는 이를 켜지 않고, 그 밖의 HTTP 오류는 계속 전파됩니다. candle result는 비치명 관측 prefix를 `leading_shortfall`로 추가
+전파되지 않음). 요청 실패는 이를 켜지 않고, 그 밖의 HTTP 오류는 계속 전파됩니다.
+`CandleAcquisitionResult.source_answered_gaps`는 `remaining_gaps`의 모든 구간을 개별로
+요청했고 source가 캔들 없이 답했을 때(이후 어떤 실행도 채울 수 없는 구멍)만 켜집니다.
+gap pass나 `ensure_candle_coverage`가 요청하는 50개를 넘는 구간, 거부된 행, 모든 캔들보다
+앞선 leading 구멍은 켜지 않습니다. candle result는 비치명 관측 prefix를 `leading_shortfall`로 추가
 노출하며 이를 `remaining_gaps`에 섞지 않습니다. candle result는 frame이 비어 있지 않고,
 모든 source가 답했고, interior gap이 없을 때만 `complete`입니다.
 `SeriesAcquisitionResult`의 기존 empty-observation·event-series 의미는 바뀌지 않습니다.

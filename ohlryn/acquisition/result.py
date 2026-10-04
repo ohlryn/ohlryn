@@ -38,6 +38,12 @@ class CandleAcquisitionResult:
     than an interior gap, so callers can report it without reclassifying tuple
     positions. ``availability`` is present only when a public source field
     stated the instrument's lower bound. It is never inferred from ``frame``.
+
+    ``source_answered_gaps`` is true only when every entry of ``remaining_gaps``
+    is a span the source was individually asked for in this run and answered
+    with no candles: a hole at the source that no later run can fill. A span
+    never requested (past a request cap), a failed or rejected response, or a
+    leading shortfall that may be a retention floor leaves it false.
     """
 
     path: Path
@@ -47,6 +53,7 @@ class CandleAcquisitionResult:
     remaining_gaps: tuple[tuple[datetime, datetime], ...] = ()
     availability: AvailabilityBoundary | None = None
     leading_shortfall: tuple[datetime, datetime] | None = None
+    source_answered_gaps: bool = False
 
     @property
     def candle_count(self) -> int:
