@@ -120,41 +120,195 @@ async def test_current_is_none_until_a_tick_has_completed(tmp_path: Path) -> Non
 
     class Peeking:
         async def serve(self) -> None:
-            observed.append(application.current)
+            observed.append(await application.operator_document())
             await asyncio.Event().wait()
 
     application.attach(Peeking())
 
+    assert await application.operator_document() is None
     await application.run(max_ticks=1)
 
     assert observed == [None]
-    assert application.current is not None
+    assert await application.operator_document() is not None
+
+
+def _counting_observations(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """드라이버가 운영자 관측을 만들 때마다 그 전략 ID를 남긴다."""
+
+    from ohlryn.application.live.driver import LiveStrategyDriver
+
+    built: list[str] = []
+    original = LiveStrategyDriver.operator_observation
+
+    def counting(self, context):
+        built.append(self.strategy_id)
+        return original(self, context)
+
+    monkeypatch.setattr(LiveStrategyDriver, "operator_observation", counting)
+    return built
+
+
+def _counting_capital_records(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """자본 기록을 부를 때마다 그 관측을 남긴다 -- 실제로 쓰였는지와는 별개다."""
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    calls: list[object] = []
+    original = SqliteTradeStore.record_capital
+
+    async def counting(self, observation):
+        calls.append(observation)
+        return await original(self, observation)
+
+    monkeypatch.setattr(SqliteTradeStore, "record_capital", counting)
+    return calls
+
+
+async def _capital_records(application: LiveApplication) -> list[dict]:
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    store = SqliteTradeStore(application._composition.config.runtime.directory / "trades.db")
+    try:
+        records, _bases = await store.read_capital_records()
+    finally:
+        store.close()
+    return records
+
+
+def _hook_tick_completed(monkeypatch: pytest.MonkeyPatch, after) -> None:
+    """tick이 끝났다고 기록된 직후에 ``after()``를 부른다 -- 콘솔이 그 순간 묻는 셈이다."""
+
+    from ohlryn.application.live.observation import RuntimeObservationRecorder
+
+    original = RuntimeObservationRecorder.tick_completed
+
+    async def completed(self, *args, **kwargs):
+        await original(self, *args, **kwargs)
+        await after()
+
+    monkeypatch.setattr(RuntimeObservationRecorder, "tick_completed", completed)
+
+
+async def test_a_run_nobody_watches_builds_no_operator_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """콘솔이 묻지 않으면 tick은 운영자 문서를 만들지 않는다. 자본 이력은 그래도 남는다.
+
+    문서는 같은 프로세스의 콘솔만 읽는다. 매 tick 만들던 것은 다른 프로세스가
+    파일로 읽던 시절의 잔재였고, 그 비용은 종목 수에 비례해 아무도 보지 않는 동안
+    계속 났다. 자본 이력은 관측이 아니라 원장의 증거라 문서와 무관하게 기록된다.
+    """
+
+    built = _counting_observations(monkeypatch)
+    application = _application(tmp_path)
+
+    summary = await application.run(max_ticks=2)
+
+    assert summary.ticks == 2
+    assert built == []
+    assert await _capital_records(application)
+
+
+async def test_requests_within_one_completed_tick_share_one_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """같은 완료 tick 안의 요청은 한 번 만든 문서를 함께 받는다 -- 동시에 와도.
+
+    콘솔 대시보드는 여러 엔드포인트를 한꺼번에 부른다. 요청마다 만들면 그만큼이
+    매번 종목 수에 비례해 든다.
+    """
+
+    built = _counting_observations(monkeypatch)
+    application = _application(tmp_path)
+    await application.run(max_ticks=1)
+    # A build that yields part-way, as one waiting on a stream's status does:
+    # without that the requests below would be answered one after another and
+    # say nothing about requests that overlap.
+    observe_stream = application._stream_observation
+
+    async def yielding(*args, **kwargs):
+        await asyncio.sleep(0)
+        return await observe_stream(*args, **kwargs)
+
+    monkeypatch.setattr(application, "_stream_observation", yielding)
+
+    documents = await asyncio.gather(*(application.operator_document() for _ in range(3)))
+
+    assert documents[0] is not None
+    assert all(document is documents[0] for document in documents)
+    assert await application.operator_document() is documents[0]
+    assert len(built) == len(application._composition.strategies)
+
+
+async def test_capital_is_recorded_only_when_what_it_is_read_from_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """계정·입출금 관측이 그대로면 tick이 지나도 자본 기록을 다시 부르지 않는다.
+
+    모니터는 계정을 정해진 간격으로만 다시 읽고 그 사이에는 같은 값을 돌려준다.
+    그 값을 매 tick 기록하러 가면 저장소가 직전 행을 읽어 같다는 것을 확인하고
+    돌아온다 -- 매 tick DB 읽기 한 번이 아무것도 남기지 않는다.
+    """
+
+    calls = _counting_capital_records(monkeypatch)
+    application = _application(tmp_path)
+
+    await application.run(max_ticks=3)
+
+    assert len(calls) == 1
+    assert len(await _capital_records(application)) == 1
+
+
+async def test_a_fresh_account_reading_is_offered_to_the_store_every_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """모니터가 계정을 새로 읽으면 내용이 같아도 기록을 부르고, 같은지는 저장소가 가린다.
+
+    건너뛰는 근거는 "같은 관측 객체"뿐이다. 새로 읽은 값을 앞의 값과 같다고 미리
+    판단하면 저장소의 비교 규칙을 runner가 따로 하나 더 갖게 된다.
+    """
+
+    from ohlryn.application.live.monitoring import RuntimeMonitorRecorder
+    from ohlryn.application.live.observation import ObservationValue
+
+    original = RuntimeMonitorRecorder._observe_account
+
+    async def reread(self, at, market):
+        value = await original(self, at, market)
+        return ObservationValue(value.availability, value.value, value.reason)
+
+    monkeypatch.setattr(RuntimeMonitorRecorder, "_observe_account", reread)
+    calls = _counting_capital_records(monkeypatch)
+    application = _application(tmp_path)
+
+    await application.run(max_ticks=3)
+
+    assert len(calls) == 3
+    assert len(await _capital_records(application)) == 1
 
 
 async def test_a_held_observation_stays_whole_when_the_next_tick_publishes(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """읽는 쪽이 든 참조는 다음 tick이 발행돼도 그 tick의 답으로 남는다.
+    """읽는 쪽이 든 참조는 다음 tick의 문서가 만들어져도 그 답으로 남는다.
 
     교체이지 수정이 아니라는 것이 in-memory 읽기 seam의 안전성 근거 전부다.
-    느린 핸들러가 직렬화하는 도중 tick이 같은 mapping을 고치면 응답 하나에
-    서로 다른 두 tick이 섞인다. 여기서는 tick 경계마다 참조와 그 시점의 복사본을
-    함께 잡아, 이후 tick이 앞선 참조를 건드리지 않았음을 확인한다.
+    느린 핸들러가 직렬화하는 도중 다음 문서가 같은 mapping을 고치면 응답 하나에
+    서로 다른 두 시점이 섞인다. 여기서는 tick 경계마다 참조와 그 시점의 복사본을
+    함께 잡아, 이후의 문서가 앞선 참조를 건드리지 않았음을 확인한다.
     """
 
     application = _application(tmp_path)
     held: list[tuple[object, dict]] = []
-    publish = application._publish_operator
 
-    async def capture(context):
-        await publish(context)
-        document = application.current
+    async def ask() -> None:
+        document = await application.operator_document()
         assert document is not None
         # The copy is taken the moment the reference is: whatever a later tick
         # does, this is what a reader holding it was reading.
         held.append((document, dict(document)))
 
-    application._publish_operator = capture  # type: ignore[method-assign]
+    _hook_tick_completed(monkeypatch, ask)
 
     summary = await application.run(max_ticks=2)
 
@@ -163,7 +317,7 @@ async def test_a_held_observation_stays_whole_when_the_next_tick_publishes(
     assert held[0][0] is not held[1][0]
     for document, copied in held:
         assert dict(document) == copied
-    assert application.current is held[-1][0]
+    assert await application.operator_document() is held[-1][0]
 
 
 async def test_the_run_answers_for_itself_while_a_tick_is_in_flight(tmp_path: Path) -> None:
@@ -334,7 +488,7 @@ async def test_an_api_assembled_without_the_run_is_refused_rather_than_served(
 
 
 async def test_the_run_slices_analysed_candles_for_a_chart_when_the_chart_asks(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """차트가 무는 창은 발행 문서가 아니라 그때 프레임에서 잘린다.
 
@@ -345,11 +499,9 @@ async def test_the_run_slices_analysed_candles_for_a_chart_when_the_chart_asks(
 
     application = _application(tmp_path)
     sliced = []
-    publish = application._publish_operator
 
-    async def capture(context):
-        await publish(context)
-        document = application.current
+    async def capture():
+        document = await application.operator_document()
         assert document is not None
         observed = document["strategies"][0]
         instrument = observed["instruments"][0]
@@ -363,7 +515,7 @@ async def test_the_run_slices_analysed_candles_for_a_chart_when_the_chart_asks(
             )
         )
 
-    application._publish_operator = capture  # type: ignore[method-assign]
+    _hook_tick_completed(monkeypatch, capture)
 
     await application.run(max_ticks=1)
 
@@ -401,7 +553,7 @@ async def test_the_chart_a_deployment_serves_is_drawn_from_the_run_it_lives_in(
 
     await application.run(max_ticks=1)
 
-    document = application.current
+    document = await application.operator_document()
     assert document is not None
     observed = document["strategies"][0]
     instrument = observed["instruments"][0]
@@ -414,7 +566,7 @@ async def test_the_chart_a_deployment_serves_is_drawn_from_the_run_it_lives_in(
         market=application.market,
         bot_config=config,
         workspace=resolved.workspace,
-        current=lambda: application.current,
+        current=application.operator_document,
         analyzed_rows=application.analyzed_rows,
     )
     client = TestClient(app)

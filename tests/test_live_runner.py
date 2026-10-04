@@ -4513,7 +4513,7 @@ async def test_flat_run_subscribes_its_trading_instruments(tmp_path, monkeypatch
     assert status["pending"] == expected
     manager.start.assert_awaited_once()
     # Pending is not displayed as active until the venue acknowledges it.
-    snapshot = application.current
+    snapshot = await application.operator_document()
     assert snapshot["streams"]["market"]["expected"] == expected
     assert snapshot["streams"]["market"]["missing_expected"] == expected
 

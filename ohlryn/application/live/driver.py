@@ -427,6 +427,10 @@ class LiveStrategyDriver:
         self._selected_candidates: list[Any] = []
         self._selection_selected_candidates: list[Any] = []
         self._selection_universe_snapshot_identity: str | None = None
+        # The candidate rows the operator document last converted, with the
+        # ranking they were converted from. A ranking is replaced, never edited,
+        # so the same list is the same rows. See `operator_observation`.
+        self._candidate_rows: tuple[list[Any], list[dict[str, Any]]] | None = None
         self._bind_schedule()
         from ohlryn.application.live.portfolio import PortfolioRebalancer
 
@@ -1326,18 +1330,31 @@ class LiveStrategyDriver:
             if strategy is not self._default_strategy:
                 instrument["charts"] = json_value(getattr(strategy, "charts", {}))
             instruments.append(instrument)
+        # Converted once per ranking rather than once per document: a ranking
+        # stands until the next one, and its `ranking_data` is what costs.
+        ranked = self._ranked_candidates
+        converted = self._candidate_rows
+        if converted is None or converted[0] is not ranked:
+            converted = self._candidate_rows = (
+                ranked,
+                [
+                    {
+                        "instrument_id": candidate.pair,
+                        "side": "long" if candidate.side is PositionSide.LONG else "short",
+                        "ranking_data": json_value(candidate.ranking_data),
+                    }
+                    for candidate in ranked
+                ],
+            )
+        # What was selected is read every time: entries are added to it while
+        # the ranking they came from stands.
         selected = {id(candidate) for candidate in self._selection_selected_candidates}
-        candidates = []
-        chosen = []
-        for candidate in self._ranked_candidates:
-            row = {
-                "instrument_id": candidate.pair,
-                "side": "long" if candidate.side is PositionSide.LONG else "short",
-                "ranking_data": json_value(candidate.ranking_data),
-            }
-            candidates.append(row)
-            if id(candidate) in selected:
-                chosen.append(row)
+        candidates = list(converted[1])
+        chosen = [
+            row
+            for candidate, row in zip(ranked, converted[1], strict=True)
+            if id(candidate) in selected
+        ]
         return {
             "strategy_id": self.strategy_id,
             "charts": json_value(getattr(self._default_strategy, "charts", {})),

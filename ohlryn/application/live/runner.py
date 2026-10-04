@@ -344,6 +344,26 @@ class AttachedService(Protocol):
         """Run until cancelled."""
 
 
+def _capital_section(
+    monitoring: ObservationValue[RuntimeMonitorSnapshot],
+    strategies: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """The account's worth as the monitor last read it, beside each strategy's sizing capital."""
+
+    value = monitoring.value
+    account = None if value is None else value.account
+    return {
+        "availability": monitoring.availability.value
+        if account is None
+        else account.availability.value,
+        "reason": json_value(monitoring.reason if account is None else account.reason),
+        "captured_at": None if value is None else value.captured_at,
+        "account": None if account is None else json_value(account.value),
+        "cashflows": None if value is None else json_value(value.cash_flows),
+        "strategies": strategies,
+    }
+
+
 class LiveApplication:
     """One assembled run, from the first resource it opens to the last it closes."""
 
@@ -367,12 +387,20 @@ class LiveApplication:
         # protocol a strategy sees, and the account's capital is not something
         # a strategy writes.
         self._trade_store: SqliteTradeStore | None = None
-        # The document the last tick assembled, held rather than re-read. A
-        # reader takes this reference and is then done with us: the next tick
-        # publishes a new mapping instead of mutating this one, so whatever a
-        # slow reader is part-way through serialising stays the answer it
-        # started from.
-        self._current: Mapping[str, Any] | None = None
+        # How many ticks this run has completed, and the operator document
+        # built for the count it was built at. The document is built when the
+        # console asks rather than by the tick, and each build is a new mapping
+        # rather than an edit of the last, so whatever a slow reader is
+        # part-way through serialising stays the answer it started from. The
+        # lock makes the endpoints a screen asks for together wait on one
+        # build instead of each starting their own.
+        self._completed_ticks = 0
+        self._document: tuple[int, Mapping[str, Any]] | None = None
+        self._document_lock = asyncio.Lock()
+        # What the capital history was last recorded from: the monitor's
+        # account and cash-flow readings, held by identity, and each strategy's
+        # sizing capital. See `_record_capital`.
+        self._capital_recorded: tuple[object, object, list[dict[str, Any]]] | None = None
         # The two things a reader standing beside this run needs, bound as the
         # run reaches them. A transport is attached before either exists, so
         # both stay readable as `None` rather than being promised up front.
@@ -462,16 +490,44 @@ class LiveApplication:
             raise LiveApplicationError("a service must be attached before the run starts")
         self._services.append(service)
 
-    @property
-    def current(self) -> Mapping[str, Any] | None:
-        """The document the last completed tick assembled, or None before the first.
+    async def operator_document(self) -> Mapping[str, Any] | None:
+        """The operator document, built when first asked after each completed tick.
 
         ``None`` is the honest answer for a process that has not finished a
         tick; substituting an empty document here would make "nothing has been
         observed yet" indistinguishable from "there is nothing to observe".
+
+        The tick used to build this at its end, every tick, for a reader that
+        was once another process reading a file. The only reader left is this
+        process's console, so a run nobody is watching builds nothing, and
+        every request until the next tick completes gets the one built first.
+
+        What it describes is the moment it was built, not a tick boundary. A
+        request is answered on the loop the tick runs on, and can arrive while
+        a tick is suspended part-way -- after a strategy ranked its candidates
+        and before it finished placing the entries it selected, say. Each part
+        that reads trading state is read in one synchronous pass, before
+        anything here awaits, so the parts agree with each other; such a
+        document is replaced by the first request after that tick completes.
+        A build that fails is logged and answered with the last document
+        built, which is what a failed tick-end publish used to leave.
         """
 
-        return self._current
+        async with self._document_lock:
+            completed = self._completed_ticks
+            context = self._live_context
+            if completed == 0 or context is None:
+                return None
+            held = self._document
+            if held is not None and held[0] == completed:
+                return held[1]
+            try:
+                document = await self._observation_document(context)
+            except Exception:
+                logger.exception("could not build this run's operator document")
+                return None if held is None else held[1]
+            self._document = (completed, document)
+            return document
 
     @property
     def observations(self) -> RuntimeObservationReader:
@@ -506,8 +562,8 @@ class LiveApplication:
     ) -> list[dict[str, Any]] | None:
         """One instrument's analysed candles, sliced out of the run when asked.
 
-        Asked for rather than published: :attr:`current` says what the last tick
-        observed and is assembled once per tick for every strategy, while a chart
+        Asked for separately: :meth:`operator_document` says what the run looks
+        like for every strategy at once, while a chart
         wants a window of one instrument at the moment someone opens it. Those
         are different questions on different cadences, so they are different
         accessors rather than one document carrying both. Why the document no
@@ -1567,7 +1623,8 @@ class LiveApplication:
                     live_symbols=tuple(trade.pair for trade in context.ledger.positions()),
                 )
             )
-            await self._record(lambda: self._publish_operator(context))
+            await self._record(self._record_capital)
+            self._completed_ticks += 1
             ticks += 1
             await self._record(
                 lambda: recorder.tick_completed(
@@ -1619,54 +1676,74 @@ class LiveApplication:
             task = asyncio.create_task(service.serve())
             stack.push_async_callback(_cancel_service, task)
 
-    async def _publish_operator(self, context: LiveContext) -> None:
-        document = await self._observation_document(context)
-        # The account's worth is durable evidence, not an observation artefact:
-        # a single reading answers "how much is there now", and only the series
-        # answers "how far below its peak". It goes in the same file as the
-        # trades that moved it, so a run keeps one database rather than two.
-        if self._trade_store is not None:
-            await self._trade_store.record_capital(document["capital"])
-        # Assigned by rebinding rather than mutating: a reader that already
-        # holds the previous mapping keeps reading a whole, consistent tick
-        # instead of one being edited underneath it.
-        self._current = document
+    async def _record_capital(self) -> None:
+        """Record the account's worth when what it is read from has changed.
+
+        The account's worth is durable evidence, not an observation artefact:
+        a single reading answers "how much is there now", and only the series
+        answers "how far below its peak". It goes in the same file as the
+        trades that moved it, so a run keeps one database rather than two.
+
+        The monitor re-reads the account and its cash flows on their own
+        intervals and hands back the same reading in between, so a reading
+        held by identity is one already recorded. Asking the store anyway
+        costs a read of its newest row to find the two equal, every tick, for
+        nothing it keeps. The store's own comparison still decides what a new
+        reading adds.
+        """
+
+        if self._trade_store is None:
+            return
+        strategies = self._strategy_capital()
+        monitoring = await self._market.read()
+        value = monitoring.value
+        account = None if value is None else value.account
+        cash_flows = None if value is None else value.cash_flows
+        recorded = self._capital_recorded
+        if (
+            recorded is not None
+            and recorded[0] is account
+            and recorded[1] is cash_flows
+            and recorded[2] == strategies
+        ):
+            return
+        await self._trade_store.record_capital(_capital_section(monitoring, strategies))
+        self._capital_recorded = (account, cash_flows, strategies)
+
+    def _strategy_capital(self) -> list[dict[str, Any]]:
+        return [
+            {"strategy_id": strategy.strategy_id, **observe()}
+            for strategy in self._composition.strategies
+            if callable(observe := getattr(strategy, "capital_observation", None))
+        ]
 
     async def _observation_document(self, context: LiveContext) -> Mapping[str, Any]:
+        # Everything that reads trading state is read here, before the first
+        # await: a tick can run between two awaits, and a document whose
+        # strategies and risk were read either side of one would describe no
+        # moment at all. What is awaited below is read on its own cadence.
         strategies = []
         for strategy in self._composition.strategies:
             observe = getattr(strategy, "operator_observation", None)
             if callable(observe):
                 strategies.append(observe(context))
-        monitoring = await self._market.read()
-        account = None if monitoring.value is None else monitoring.value.account
+        risk = self._risk_snapshot()
+        capital = [{"strategy_id": item["strategy_id"], **item["capital"]} for item in strategies]
         market_expected = (
             [] if self._streamed_prices is None else list(self._streamed_prices.expected_streams)
         )
         order_expected = (
             [] if self._order_binding is None else list(self._order_binding.subscriptions)
         )
+        monitoring = await self._market.read()
         return {
             "strategies": strategies,
             "streams": {
                 "market": await self._stream_observation(self._market_binding, market_expected),
                 "orders": await self._stream_observation(self._order_binding, order_expected),
             },
-            "risk": self._risk_snapshot(),
-            "capital": {
-                "availability": monitoring.availability.value
-                if account is None
-                else account.availability.value,
-                "reason": json_value(monitoring.reason if account is None else account.reason),
-                "captured_at": None if monitoring.value is None else monitoring.value.captured_at,
-                "account": None if account is None else json_value(account.value),
-                "cashflows": None
-                if monitoring.value is None
-                else json_value(monitoring.value.cash_flows),
-                "strategies": [
-                    {"strategy_id": item["strategy_id"], **item["capital"]} for item in strategies
-                ],
-            },
+            "risk": risk,
+            "capital": _capital_section(monitoring, capital),
         }
 
     async def _stream_observation(self, binding: Any, expected: list[str]) -> dict[str, Any]:

@@ -134,6 +134,7 @@ def _driver(frame):
     driver._ranked_candidates = []
     driver._selected_candidates = []
     driver._selection_selected_candidates = []
+    driver._candidate_rows = None
     driver._selection_at = None
     driver._selection_universe_snapshot_identity = None
     driver.strategy_id = "example"
@@ -402,3 +403,35 @@ def test_only_an_instrument_traded_by_an_override_names_its_own_charts():
     assert ["charts" in row for row in document["instruments"]] == [False, True]
     assert charts_for(document, INSTRUMENT) == {"price": {"ma": {}}}
     assert charts_for(document, overridden) == {"price": {"fast": {}}}
+
+
+def test_a_ranking_is_converted_once_however_often_the_document_is_built():
+    """같은 선정 결과의 `ranking_data`는 한 번만 변환한다 -- 선정은 다음 선정까지 그대로다.
+
+    선정 안에서 진입이 하나씩 늘어나는 것은 그대로 보인다. 진입은 같은 선정에
+    덧붙는 것이라 변환을 다시 할 이유가 아니다.
+    """
+    from ohlryn.models.trade import PositionSide
+
+    def candidate(pair, score):
+        return SimpleNamespace(pair=pair, side=PositionSide.LONG, ranking_data={"score": score})
+
+    driver = _driver(_frame(4))
+    first, second = candidate("AAA/USDT:USDT", 2.0), candidate("BBB/USDT:USDT", 1.0)
+    driver._ranked_candidates = [first, second]
+
+    before = driver.operator_observation(_context())["selection"]
+    driver._selection_selected_candidates.append(first)
+    after = driver.operator_observation(_context())["selection"]
+
+    assert before["selected"] == []
+    assert [row["instrument_id"] for row in after["selected"]] == ["AAA/USDT:USDT"]
+    assert all(
+        old is new for old, new in zip(before["candidates"], after["candidates"], strict=True)
+    )
+
+    driver._ranked_candidates = [candidate("AAA/USDT:USDT", 3.0)]
+    ranked_again = driver.operator_observation(_context())["selection"]["candidates"]
+    assert ranked_again == [
+        {"instrument_id": "AAA/USDT:USDT", "side": "long", "ranking_data": {"score": 3.0}}
+    ]

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +11,13 @@ from ohlryn.application.live.monitoring import RuntimeMonitorSource
 from ohlryn.application.live.observation import LiveObservationSource
 
 _RUNTIME_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+
+# How the console reads the run's operator document: a callable that answers
+# it, or one that builds it when asked and is awaited. The run builds it on
+# request; a host holding one already made can hand over a plain callable.
+OperatorDocumentSource = Callable[
+    [], Mapping[str, Any] | Awaitable[Mapping[str, Any] | None] | None
+]
 
 
 class ServedRuntime:
@@ -38,7 +45,7 @@ class ServedRuntime:
         observations: LiveObservationSource,
         market: RuntimeMonitorSource,
         *,
-        current: Callable[[], Mapping[str, Any] | None] | None = None,
+        current: OperatorDocumentSource | None = None,
         analyzed_rows: Callable[..., list[dict[str, Any]] | None] | None = None,
     ) -> None:
         if not _RUNTIME_ID.fullmatch(runtime_id):
@@ -52,12 +59,12 @@ class ServedRuntime:
         # does not host, and it would answer it stale.
         self.reader = observations
         self.market = market
-        # What the last completed tick left, and the run's own answer for one
-        # instrument's analysed candles. Only the console routes read these, and
+        # The run's operator document, built when asked, and its own answer for
+        # one instrument's analysed candles. Only the console routes read these, and
         # only a deployment that serves a screen supplies them -- which is why
         # they are optional here and required there.
         self.current = current
         self.analyzed_rows = analyzed_rows
 
 
-__all__ = ["ServedRuntime"]
+__all__ = ["OperatorDocumentSource", "ServedRuntime"]

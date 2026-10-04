@@ -23,9 +23,10 @@ exchange, strategy instance, writer, credentials or background tasks.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
 import sqlite3
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -59,7 +60,7 @@ from ohlryn.server.console.operator import (
 )
 from ohlryn.server.console.risk import read_reference_status
 from ohlryn.server.console.stats import ObservedCosts, performance, position, trade_history
-from ohlryn.server.runtime import ServedRuntime
+from ohlryn.server.runtime import OperatorDocumentSource, ServedRuntime
 
 #: How a request reaches one instrument's analysed candles. The run answers it
 #: on demand rather than publishing the rows: they used to ride along in the
@@ -125,7 +126,7 @@ class _Runtime:
         config_path: Path,
         runtime_directory: Path | None,
         workspace: Path | None,
-        current: Callable[[], Mapping[str, Any] | None] | None = None,
+        current: OperatorDocumentSource | None = None,
         observations: Any = None,
         market: Any = None,
         analyzed_rows: AnalyzedRows | None = None,
@@ -151,8 +152,8 @@ class _Runtime:
         self.observation = observations
         self.monitor = market
         # Where the current state comes from. The run hands this in, and the
-        # handler reads the reference the last tick left: no serialising to a
-        # file and parsing it back, and no window in which one process is
+        # handler asks it for the document it builds on request: no serialising
+        # to a file and parsing it back, and no window in which one process is
         # part-way through writing what another is part-way through reading.
         self._current = current
         # Asked, not published. Absent, a chart falls back to the canonical
@@ -161,7 +162,11 @@ class _Runtime:
         self._analyzed_rows = analyzed_rows
 
     async def operator(self, *, historical=False):
-        """What the last completed tick said, or None before there is one.
+        """The run's operator document, or None before it has completed a tick.
+
+        The run builds it when asked, so the source is awaited when it answers
+        with something awaitable; a source handing over a document it already
+        holds is read as it is.
 
         `historical` is accepted and ignored. It used to ask a stored copy to
         answer from a document whose writer had stopped; with the run itself
@@ -169,7 +174,12 @@ class _Runtime:
         has.
         """
 
-        return None if self._current is None else self._current()
+        if self._current is None:
+            return None
+        document = self._current()
+        if inspect.isawaitable(document):
+            document = await document
+        return document
 
     async def history(self, strategy, symbol, *, since, limit):
         """The analysed candles for one instrument, and the charts they are drawn with.

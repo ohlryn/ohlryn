@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -36,7 +36,7 @@ from ohlryn.server.dto import (
     delta_between,
 )
 from ohlryn.server.operator_auth import OperatorAuthorization
-from ohlryn.server.runtime import ServedRuntime
+from ohlryn.server.runtime import OperatorDocumentSource, ServedRuntime
 
 
 def _validated_browser_origins(origins: Iterable[str]) -> tuple[str, ...]:
@@ -118,7 +118,7 @@ def create_app(
     live_config: Path | None = None,
     workspace: Path | None = None,
     reference_directory: Path | None = None,
-    current: Callable[[], Mapping[str, Any] | None] | None = None,
+    current: OperatorDocumentSource | None = None,
     analyzed_rows: Callable[..., list[dict[str, Any]] | None] | None = None,
 ) -> FastAPI:
     """Create an observation API, with separately opted-in operator commands.
@@ -139,8 +139,8 @@ def create_app(
     does not serve a screen has no reason to have. Left out, the app is the
     engine's observation API and nothing else. `workspace`, `reference_directory`
     and `current` are the rest of what those routes read -- the strategy sources
-    on disk, the risk references beside them, and the state the last completed
-    tick left in memory. `analyzed_rows` is the one the run answers on demand:
+    on disk, the risk references beside them, and the run's operator document,
+    which it builds when asked. `analyzed_rows` is the one the run answers on demand:
     a chart's window of one instrument's analysed candles, which the run holds
     and does not publish. It is required wherever `bot_config` is, because a
     chart drawn without it loses its indicators and says nothing about it.
