@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections.abc import Iterable
 from datetime import datetime, timedelta
 from typing import Protocol
+
+import numpy as np
 
 from ohlryn._validation import require_utc_datetime
 from ohlryn.data.candles import CandleFrame
@@ -58,7 +59,13 @@ class InMemoryCandleReader:
             # A cutoff so early that subtracting the timeframe underflows
             # leaves no candle whose interval has ended.
             return None
-        stop = bisect_right(frame.candles, latest_open, key=lambda candle: candle.open_time)
+        stop = int(
+            np.searchsorted(
+                frame.open_time,
+                np.datetime64(latest_open.replace(tzinfo=None), "us"),
+                side="right",
+            )
+        )
         start = 0 if limit is None else max(0, stop - limit)
         if stop <= start:
             return None

@@ -34,7 +34,7 @@ def test_candle_query_delegates_point_in_time_policy_without_server_dto() -> Non
     )
 
     assert result.candles is not None
-    assert result.candles.candles == (source.candles[0],)
+    assert result.candles == source._slice(0, 1)
 
 
 def test_candle_query_rejects_implicit_or_unbounded_inputs() -> None:

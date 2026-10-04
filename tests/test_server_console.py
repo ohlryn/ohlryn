@@ -285,9 +285,20 @@ async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(r
         assert settled["open_position_count"] == during
 
 
+def _candle(open_time, open_, high, low, close, volume):
+    return {
+        "open_time": open_time,
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+    }
+
+
 async def publish_market(root, now, *, price_precision=None):
     from ohlryn.application.live.monitoring import RuntimeMonitorRecorder, StrategyMarketState
-    from ohlryn.data import Candle, CandleFrame
+    from ohlryn.data import CandleFrame
     from ohlryn.live import AccountBalance
 
     class Market:
@@ -320,8 +331,8 @@ async def publish_market(root, now, *, price_precision=None):
                         "BTC/USDT:USDT",
                         timedelta(hours=1),
                         [
-                            Candle(now - timedelta(hours=2), 99, 102, 98, 100, 7),
-                            Candle(now - timedelta(hours=1), 100, 112, 99, 110, 9),
+                            _candle(now - timedelta(hours=2), 99, 102, 98, 100, 7),
+                            _candle(now - timedelta(hours=1), 100, 112, 99, 110, 9),
                         ],
                     ),
                 ),

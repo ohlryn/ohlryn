@@ -15,7 +15,6 @@ import hashlib
 import random
 import struct
 from datetime import UTC, datetime, timedelta
-from typing import cast
 
 import numpy as np
 import pandas as pd
@@ -24,7 +23,6 @@ import pytest
 from ohlryn._validation import SpecValidationError
 from ohlryn.data.candles import (
     CANDLE_FINGERPRINT_DOMAIN,
-    Candle,
     CandleFrame,
     _timeframe_microseconds,
     candle_columns_fingerprint,
@@ -34,18 +32,30 @@ from ohlryn.data.sources.tabular import DataFrameCandleSource
 _EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 
 
+def _row(open_time, open_=1, high=1, low=1, close=1, volume=1):
+    return {
+        "open_time": open_time,
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+    }
+
+
 def _oracle(frame: CandleFrame) -> str:
-    candles = cast(tuple[Candle, ...], frame.candles)
+    count = len(frame)
     identity = frame.instrument_id.encode()
     preimage = bytearray(CANDLE_FINGERPRINT_DOMAIN)
     preimage += struct.pack("<Q", len(identity)) + identity
     preimage += struct.pack("<Q", _timeframe_microseconds(frame.timeframe))
-    preimage += struct.pack("<Q", len(candles))
-    for candle in candles:
-        preimage += struct.pack("<q", (candle.open_time - _EPOCH) // timedelta(microseconds=1))
+    preimage += struct.pack("<Q", count)
+    for index in range(count):
+        elapsed = frame.open_time_at(index) - _EPOCH
+        preimage += struct.pack("<q", elapsed // timedelta(microseconds=1))
     for name in ("open", "high", "low", "close", "volume"):
-        for candle in candles:
-            preimage += struct.pack("<d", float(getattr(candle, name)) + 0.0)
+        for index in range(count):
+            preimage += struct.pack("<d", float(getattr(frame, name)[index]) + 0.0)
     return hashlib.sha256(bytes(preimage)).hexdigest()
 
 
@@ -95,19 +105,18 @@ def _frame(rng: random.Random, instrument_id: str, count: int) -> CandleFrame:
         instrument_id,
         timeframe,
         [
-            Candle(open_time=start + timeframe * index, **_envelope(rng, values))
+            {"open_time": start + timeframe * index, **_envelope(rng, values)}
             for index in range(count)
         ],
     )
 
 
 def _table(frame: CandleFrame) -> pd.DataFrame:
-    candles = cast(tuple[Candle, ...], frame.candles)
     return pd.DataFrame(
         {
-            "date": pd.DatetimeIndex([candle.open_time for candle in candles]),
+            "date": pd.DatetimeIndex([frame.open_time_at(index) for index in range(len(frame))]),
             **{
-                name: [float(getattr(candle, name)) for candle in candles]
+                name: getattr(frame, name).tolist()
                 for name in ("open", "high", "low", "close", "volume")
             },
         }
@@ -143,13 +152,11 @@ def test_a_shuffled_table_is_sorted_before_it_is_attested() -> None:
 
 
 def test_the_extreme_instants_and_a_slice_attest_as_frames_of_their_candles() -> None:
-    first = CandleFrame(
-        "X", timedelta(microseconds=1), [Candle(datetime(1, 1, 1, tzinfo=UTC), 1, 1, 1, 1, 1)]
-    )
+    first = CandleFrame("X", timedelta(microseconds=1), [_row(datetime(1, 1, 1, tzinfo=UTC))])
     last = CandleFrame(
         "X",
         timedelta(microseconds=1),
-        [Candle(datetime(9999, 12, 31, 23, 59, 59, 999_998, tzinfo=UTC), 1, 1, 1, 1, 1)],
+        [_row(datetime(9999, 12, 31, 23, 59, 59, 999_998, tzinfo=UTC))],
     )
     frame = _frame(random.Random(9), "BTC", 50)
     sliced = frame._slice(10, 20)
@@ -158,14 +165,19 @@ def test_the_extreme_instants_and_a_slice_attest_as_frames_of_their_candles() ->
         assert item.fingerprint() == _oracle(item)
     # Columns in microseconds hold year 1 and year 9999; nanoseconds would not.
     for item in (first, last):
-        moment = cast(tuple[Candle, ...], item.candles)[0].open_time.replace(tzinfo=None)
+        moment = item.open_time_at(0).replace(tzinfo=None)
         times = np.array([moment], dtype="datetime64[us]")
         columns = {name: [1.0] for name in ("open", "high", "low", "close", "volume")}
         assert candle_columns_fingerprint("X", item.timeframe, times, columns) == _oracle(item)
-    assert (
-        sliced.fingerprint()
-        == CandleFrame("BTC", frame.timeframe, frame.candles[10:20]).fingerprint()
-    )
+    rows = [
+        {"open_time": frame.open_time_at(index)}
+        | {
+            name: float(getattr(frame, name)[index])
+            for name in ("open", "high", "low", "close", "volume")
+        }
+        for index in range(10, 20)
+    ]
+    assert sliced.fingerprint() == CandleFrame("BTC", frame.timeframe, rows).fingerprint()
 
 
 def test_every_value_and_the_identity_decide_the_digest() -> None:
@@ -189,10 +201,8 @@ def test_every_value_and_the_identity_decide_the_digest() -> None:
 
 def test_an_integer_and_the_float_it_equals_and_either_zero_attest_alike() -> None:
     moment = datetime(2026, 1, 1, tzinfo=UTC)
-    integers = CandleFrame("A", timedelta(minutes=5), [Candle(moment, 100, 110, 90, 105, 0)])
-    floats = CandleFrame(
-        "A", timedelta(minutes=5), [Candle(moment, 100.0, 110.0, 90.0, 105.0, -0.0)]
-    )
+    integers = CandleFrame("A", timedelta(minutes=5), [_row(moment, 100, 110, 90, 105, 0)])
+    floats = CandleFrame("A", timedelta(minutes=5), [_row(moment, 100.0, 110.0, 90.0, 105.0, -0.0)])
 
     assert integers == floats
     assert integers.fingerprint() == floats.fingerprint()
@@ -200,12 +210,29 @@ def test_an_integer_and_the_float_it_equals_and_either_zero_attest_alike() -> No
 
 def test_an_integer_a_column_cannot_hold_is_refused_not_rounded() -> None:
     moment = datetime(2026, 1, 1, tzinfo=UTC)
-    exact = CandleFrame("A", timedelta(minutes=5), [Candle(moment, 1, 2**53 + 1, 1, 1, 1)])
-    huge = CandleFrame("A", timedelta(minutes=5), [Candle(moment, 1, 10**400, 1, 1, 1)])
 
-    for frame in (exact, huge):
+    for value in (2**53 + 1, 10**400):
         with pytest.raises(SpecValidationError, match="exactly representable"):
-            frame.fingerprint()
+            CandleFrame("A", timedelta(minutes=5), [_row(moment, 1, value, 1, 1, 1)])
+    # An integer column refuses one the same way, rather than rounding it.
+    for value in (2**53 + 1, 2**63 - 1):
+        with pytest.raises(SpecValidationError, match="exactly representable"):
+            candle_columns_fingerprint(
+                "A",
+                timedelta(minutes=5),
+                np.array([moment.replace(tzinfo=None)], dtype="datetime64[us]"),
+                {"open": [1], "high": np.array([value]), "low": [1], "close": [1], "volume": [1]},
+            )
+    # A wide integer that a float64 does hold exactly is held.
+    assert (
+        candle_columns_fingerprint(
+            "A",
+            timedelta(minutes=5),
+            np.array([moment.replace(tzinfo=None)], dtype="datetime64[us]"),
+            {"open": [1], "high": np.array([2**60]), "low": [1], "close": [1], "volume": [1]},
+        )
+        == CandleFrame("A", timedelta(minutes=5), [_row(moment, 1, 2**60, 1, 1, 1)]).fingerprint()
+    )
 
 
 _TIMES = np.array(

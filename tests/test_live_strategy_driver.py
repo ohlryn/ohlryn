@@ -5332,7 +5332,7 @@ async def test_the_provider_retains_more_candles_than_the_strategy_analyses() ->
     assert driver._provider is not None
     stored = driver._provider.read_candles(PAIR, STEP, as_of=venue.now)
     assert stored is not None
-    retained = len(stored.candles)
+    retained = len(stored)
     assert retained == expected, (
         f"the provider kept {retained} of the {expected} candles it has seen; "
         f"fetching {declared + 1} must not cap what it keeps"

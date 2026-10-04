@@ -1,5 +1,8 @@
+import random
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 
+import numpy as np
 import pytest
 
 from ohlryn.backtest import SpecValidationError
@@ -28,16 +31,11 @@ def test_reaggregation_uses_complete_epoch_aligned_ohlcv_windows() -> None:
 
     assert result is not None
     assert result.timeframe == timedelta(minutes=5)
-    assert len(result.candles) == 1
-    candle = result.candles[0]
-    assert candle.open_time == datetime(2026, 1, 1, tzinfo=UTC)
-    assert (candle.open, candle.high, candle.low, candle.close, candle.volume) == (
-        100,
-        114,
-        90,
-        109,
-        15,
-    )
+    assert len(result) == 1
+    assert result.open_time_at(0) == datetime(2026, 1, 1, tzinfo=UTC)
+    assert [
+        float(getattr(result, name)[0]) for name in ("open", "high", "low", "close", "volume")
+    ] == [100, 114, 90, 109, 15]
 
 
 def test_reaggregation_does_not_synthesize_gap_or_partial_windows() -> None:
@@ -82,7 +80,7 @@ def test_reaggregation_supports_epoch_aligned_candles_before_1970() -> None:
     result = reaggregate_candles(source, timedelta(minutes=5))
 
     assert result is not None
-    assert result.candles[0].open_time == datetime(1969, 12, 31, 23, 55, tzinfo=UTC)
+    assert result.open_time_at(0) == datetime(1969, 12, 31, 23, 55, tzinfo=UTC)
 
 
 def test_candle_frame_calendar_filter_preserves_domain_identity() -> None:
@@ -110,4 +108,90 @@ def test_candle_frame_calendar_filter_preserves_domain_identity() -> None:
     assert result is not None
     assert result.instrument_id == source.instrument_id
     assert result.timeframe == source.timeframe
-    assert result.candles == (source.candles[1],)
+    assert result == source._slice(1, 2)
+
+
+def _bits(values: list[float]) -> list[int]:
+    return np.array(values, dtype=np.float64).view(np.uint64).tolist()
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_reaggregated_windows_are_the_ones_a_candle_by_candle_fold_gives(seed: int) -> None:
+    # Volumes spanning many magnitudes are where the order and kind of addition
+    # show; Python's float ``sum`` is the fold windows were always added with.
+    rng = random.Random(seed)
+    rows = []
+    open_time = datetime(1969, 12, 31, 20, tzinfo=UTC)
+    for _ in range(3000):
+        if rng.random() < 0.02:
+            open_time += timedelta(minutes=rng.randint(1, 7))
+        low = rng.uniform(1, 1e5)
+        high = low * rng.uniform(1, 1.1)
+        volume = (
+            rng.choice([0.0, -0.0, 1e-9, 1e17, 3.0]) * rng.random()
+            if rng.random() < 0.2
+            else (10 ** rng.uniform(-6, 12))
+        )
+        rows.append(
+            {
+                "open_time": open_time,
+                "open": rng.uniform(low, high),
+                "high": high,
+                "low": low,
+                "close": rng.uniform(low, high),
+                "volume": abs(volume),
+            }
+        )
+        open_time += timedelta(minutes=1)
+    source = CandleFrame("BTC-USDT", timedelta(minutes=1), rows)
+    target = timedelta(minutes=rng.choice([5, 15, 60]))
+
+    buckets: dict[int, list[dict[str, object]]] = defaultdict(list)
+    span = target // timedelta(microseconds=1)
+    for row in rows:
+        elapsed = (row["open_time"] - datetime(1970, 1, 1, tzinfo=UTC)) // timedelta(  # type: ignore[operator]
+            microseconds=1
+        )
+        buckets[elapsed // span].append(row)
+    expected = [
+        candles
+        for _, candles in sorted(buckets.items())
+        if len(candles) == target // source.timeframe
+        and all(
+            candle["open_time"] == candles[0]["open_time"] + index * source.timeframe  # type: ignore[operator]
+            for index, candle in enumerate(candles)
+        )
+        and (candles[0]["open_time"] - datetime(1970, 1, 1, tzinfo=UTC)) % target == timedelta(0)  # type: ignore[operator]
+    ]
+
+    result = reaggregate_candles(source, target)
+
+    assert result is not None and len(result) == len(expected) > 0
+    assert _bits(result.open.tolist()) == _bits([c[0]["open"] for c in expected])
+    assert _bits(result.close.tolist()) == _bits([c[-1]["close"] for c in expected])
+    assert _bits(result.high.tolist()) == _bits([max(r["high"] for r in c) for c in expected])
+    assert _bits(result.low.tolist()) == _bits([min(r["low"] for r in c) for c in expected])
+    assert _bits(result.volume.tolist()) == _bits([sum(r["volume"] for r in c) for c in expected])
+
+
+def test_a_window_of_negative_zero_volumes_sums_to_positive_zero() -> None:
+    source = CandleFrame(
+        "BTC-USDT",
+        timedelta(minutes=1),
+        [
+            {
+                "open_time": datetime(2026, 1, 1, 0, minute, tzinfo=UTC),
+                "open": 1.0,
+                "high": 1.0,
+                "low": 1.0,
+                "close": 1.0,
+                "volume": -0.0,
+            }
+            for minute in range(5)
+        ],
+    )
+
+    result = reaggregate_candles(source, timedelta(minutes=5))
+
+    assert result is not None
+    assert _bits(result.volume.tolist()) == _bits([sum([-0.0] * 5)]) == _bits([0.0])

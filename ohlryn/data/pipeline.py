@@ -2,19 +2,20 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
-from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING, cast
+from datetime import timedelta
+from typing import TYPE_CHECKING
 
+import numpy as np
+import numpy.typing as npt
 import pandas as pd
 
 from ohlryn._validation import SpecValidationError
-from ohlryn.data.candles import Candle, CandleFrame
+from ohlryn.data.candles import CandleFrame
 
 if TYPE_CHECKING:
     from ohlryn.calendar import TradingCalendar
 
-_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_PRICES = ("open", "high", "low", "close", "volume")
 
 
 def reaggregate_candles(
@@ -33,34 +34,54 @@ def reaggregate_candles(
         return frame
 
     expected_count = target_us // source_us
-    buckets: dict[datetime, list[Candle]] = defaultdict(list)
-    source_candles = cast(tuple[Candle, ...], frame.candles)
-    for candle in source_candles:
-        elapsed = candle.open_time - _EPOCH
-        elapsed_us = _timedelta_microseconds(elapsed)
-        bucket_start = _EPOCH + timedelta(microseconds=(elapsed_us // target_us) * target_us)
-        buckets[bucket_start].append(candle)
-
-    aggregated: list[Candle] = []
-    for bucket_start, candles in sorted(buckets.items()):
-        expected_opens = tuple(
-            bucket_start + index * frame.timeframe for index in range(expected_count)
-        )
-        if tuple(candle.open_time for candle in candles) != expected_opens:
-            continue
-        aggregated.append(
-            Candle(
-                open_time=bucket_start,
-                open=candles[0].open,
-                high=max(candle.high for candle in candles),
-                low=min(candle.low for candle in candles),
-                close=candles[-1].close,
-                volume=sum(candle.volume for candle in candles),
-            )
-        )
-    if not aggregated:
+    open_micros = frame.open_time.view(np.int64)
+    # Floor division, so a window before the epoch starts at or before its candles.
+    bucket_starts = (open_micros // target_us) * target_us
+    _, first_rows, counts = np.unique(bucket_starts, return_index=True, return_counts=True)
+    # Open times ascend without overlap, so a window holding as many candles as
+    # it has slots is complete exactly when each sits on its own slot.
+    full = first_rows[counts == expected_count]
+    rows = full[:, np.newaxis] + np.arange(expected_count)
+    on_slot = open_micros[rows] - bucket_starts[rows] == np.arange(expected_count) * source_us
+    rows = rows[on_slot.all(axis=1)]
+    if not len(rows):
         return None
-    return CandleFrame(frame.instrument_id, target_timeframe, tuple(aggregated))
+    return CandleFrame.from_columns(
+        frame.instrument_id,
+        target_timeframe,
+        bucket_starts[rows[:, 0]].view("datetime64[us]"),
+        {
+            "open": frame.open[rows[:, 0]],
+            "high": frame.high[rows].max(axis=1),
+            "low": frame.low[rows].min(axis=1),
+            "close": frame.close[rows[:, -1]],
+            "volume": _compensated_sum(frame.volume[rows]),
+        },
+    )
+
+
+def _compensated_sum(values: npt.NDArray[np.float64]) -> npt.NDArray[np.float64]:
+    """Each row's sum as Python's ``sum`` gives it for floats, one row per window.
+
+    That is Neumaier's compensated sum, started from integer zero: the running
+    total and the error it dropped are carried candle by candle, in order, and
+    the error is added back at the end when it is finite and non-zero. Done a
+    slot at a time across every window at once, it is the same arithmetic in
+    the same order, so a window's volume does not depend on how it was summed.
+    """
+
+    total = 0 + values[:, 0]
+    error = np.zeros_like(total)
+    for slot in range(1, values.shape[1]):
+        value = values[:, slot]
+        running = total + value
+        error += np.where(
+            np.abs(total) >= np.abs(value),
+            (total - running) + value,
+            (value - running) + total,
+        )
+        total = running
+    return np.where((error != 0) & np.isfinite(error), total + error, total)
 
 
 def filter_candles_by_calendar(
@@ -69,14 +90,19 @@ def filter_candles_by_calendar(
 ) -> CandleFrame | None:
     """Filter a CandleFrame without changing its canonical identity."""
 
-    candles = cast(tuple[Candle, ...], frame.candles)
-    table = pd.DataFrame({"open_time": [candle.open_time for candle in candles]})
+    table = pd.DataFrame(
+        {"open_time": pd.to_datetime(frame.open_time, utc=True), "row": np.arange(len(frame))}
+    )
     visible = filter_calendar_overlaps(table, calendar, frame.timeframe)
     if visible.empty:
         return None
-    visible_times = set(visible["open_time"])
-    candles = tuple(candle for candle in candles if candle.open_time in visible_times)
-    return CandleFrame(frame.instrument_id, frame.timeframe, candles)
+    rows = visible["row"].to_numpy()
+    return CandleFrame.from_columns(
+        frame.instrument_id,
+        frame.timeframe,
+        frame.open_time[rows],
+        {name: getattr(frame, name)[rows] for name in _PRICES},
+    )
 
 
 def filter_calendar_overlaps(

@@ -3,6 +3,7 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from ohlryn._validation import SpecValidationError
 from ohlryn.data import CandleFrame, HistoricalCandleProvider, LiveCandleProvider
 
 
@@ -50,7 +51,7 @@ def test_live_provider_single_flights_refresh_and_hides_incomplete_candle() -> N
         assert source.calls == 1
         assert first is second
         assert visible is not None
-        assert [candle.open_time.hour for candle in visible.candles] == [0, 1]
+        assert [visible.open_time_at(index).hour for index in range(len(visible))] == [0, 1]
 
     asyncio.run(exercise())
 
@@ -91,8 +92,8 @@ def test_live_provider_merges_by_open_time_and_applies_retention() -> None:
         result = provider.read_current_candles("BTC-USDT", timedelta(hours=1))
 
         assert result is not None
-        assert [candle.open_time.hour for candle in result.candles] == [2, 3]
-        assert result.candles[0].open == 202
+        assert [result.open_time_at(index).hour for index in range(len(result))] == [2, 3]
+        assert result.open[0] == 202
 
     asyncio.run(exercise())
 
@@ -135,8 +136,8 @@ def test_live_provider_applies_retention_per_timeframe() -> None:
 
         hourly = provider.read_current_candles("BTC-USDT", one_hour)
         informative = provider.read_current_candles("BTC-USDT", four_hours)
-        assert hourly is not None and len(hourly.candles) == 3
-        assert informative is not None and len(informative.candles) == 2
+        assert hourly is not None and len(hourly) == 3
+        assert informative is not None and len(informative) == 2
 
     asyncio.run(exercise())
 
@@ -166,7 +167,7 @@ def test_historical_and_live_providers_share_point_in_time_contract() -> None:
 
         assert all(result is not None for result in results)
         assert results[0] == results[1]
-        assert [candle.open_time.hour for candle in results[0].candles] == [0, 1]  # type: ignore[union-attr]
+        assert [results[0].open_time_at(i).hour for i in range(len(results[0]))] == [0, 1]  # type: ignore[union-attr]
 
     asyncio.run(exercise())
 
@@ -267,5 +268,37 @@ def test_cancelled_live_refresh_waiter_keeps_single_flight_registered() -> None:
 
         source.release.set()
         assert await replacement == _frame()
+
+    asyncio.run(exercise())
+
+
+def test_live_provider_refuses_a_refresh_that_overlaps_what_it_holds() -> None:
+    # Each read is a valid frame on its own; interleaved, the half-hour candle
+    # overlaps the hour either side of it, and the merge is held to the frame.
+    shifted = CandleFrame(
+        "BTC-USDT",
+        timedelta(hours=1),
+        [
+            {
+                "open_time": datetime(2026, 1, 1, 1, 30, tzinfo=UTC),
+                "open": 1,
+                "high": 1,
+                "low": 1,
+                "close": 1,
+                "volume": 1,
+            }
+        ],
+    )
+    frames = [_frame(), shifted]
+
+    class Source:
+        async def fetch_candles(self, instrument_id, timeframe):
+            return frames.pop(0)
+
+    async def exercise() -> None:
+        provider = LiveCandleProvider(Source())
+        await provider.refresh("BTC-USDT", timedelta(hours=1))
+        with pytest.raises(SpecValidationError, match="must not overlap"):
+            await provider.refresh("BTC-USDT", timedelta(hours=1))
 
     asyncio.run(exercise())

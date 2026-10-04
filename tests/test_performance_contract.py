@@ -68,7 +68,7 @@ def _candle_frame(length: int) -> CandleFrame:
 
 
 def _view_over(source: CandleFrame) -> StrategyDataView:
-    cutoff = source.candles[-1].open_time + source.timeframe
+    cutoff = source.open_time_at(-1) + source.timeframe
     return StrategyDataView(InMemoryCandleReader([source]), clock=lambda: cutoff)
 
 
@@ -150,7 +150,7 @@ def test_analyzed_row_keeps_the_full_mapping_contract() -> None:
     analyzed["signal"] = [1, 2, 3]
     view.publish_analyzed("BTC-USDT", "1h", analyzed)
 
-    row = view.get_latest_bar("BTC-USDT", "1h", source.candles[-1].open_time + source.timeframe)
+    row = view.get_latest_bar("BTC-USDT", "1h", source.open_time_at(-1) + source.timeframe)
 
     assert isinstance(row, Mapping)
     assert not isinstance(row, dict)

@@ -1,7 +1,6 @@
 """Canonical public market-data contracts."""
 
 from ohlryn.data.candles import (
-    Candle,
     CandleFrame,
     candle_columns_fingerprint,
 )
@@ -51,7 +50,6 @@ from ohlryn.data.timeframes import format_timeframe, parse_timeframe
 __all__ = [
     "MACRO_SERIES_VALUE_COLUMNS",
     "MARKET_SERIES_KINDS",
-    "Candle",
     "CandleFrame",
     "candle_columns_fingerprint",
     "CandleReader",

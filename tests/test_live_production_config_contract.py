@@ -504,12 +504,12 @@ async def test_runtime_pages_a_history_budget_larger_than_a_venue_request() -> N
     loaded = await source.fetch_candles("PAXG/USDT:USDT", step)
     refreshed = await source.fetch_candles("PAXG/USDT:USDT", step)
 
-    assert loaded is not None and len(loaded.candles) == 2001
+    assert loaded is not None and len(loaded) == 2001
     # The paged read is the subject here: three requests, none over a page,
     # each picking up where the last left off. The fourth is the refresh that
     # follows it, and it asks for what has closed since -- nothing, on a clock
     # that has not moved -- plus the overlap.
-    assert refreshed is not None and len(refreshed.candles) == 2
+    assert refreshed is not None and len(refreshed) == 2
     assert [limit for limit, _since in requests] == [1000, 1000, 1, 2]
     assert [since for _limit, since in requests[:3]] == [
         opened[0].to_pydatetime(),
@@ -527,7 +527,7 @@ async def test_runtime_pages_a_history_budget_larger_than_a_venue_request() -> N
 
     caught_up = await source.fetch_candles("PAXG/USDT:USDT", step)
 
-    assert caught_up is not None and len(caught_up.candles) == 2001
+    assert caught_up is not None and len(caught_up) == 2001
     assert [limit for limit, _since in requests[-3:]] == [1000, 1000, 1]
     assert requests[-3][1] == opened[1001].to_pydatetime()
 
@@ -587,7 +587,7 @@ async def test_runtime_fetches_enough_raw_history_for_a_session_filtered_budget(
 
     loaded = await source.fetch_candles("PAXG/USDT:USDT", step)
 
-    assert loaded is not None and len(loaded.candles) == budget
+    assert loaded is not None and len(loaded) == budget
     assert sum(limit for limit, _since in requests) > budget
 
 
@@ -715,7 +715,7 @@ async def test_a_refresh_asks_only_for_the_intervals_that_closed_since_the_last_
     # A trailing read, not a paged one: the bars a refresh wants are the newest
     # ones, which is what a venue answers when nothing says where to start.
     assert venue.requests[1][1] is None
-    assert refreshed is not None and len(refreshed.candles) == 6
+    assert refreshed is not None and len(refreshed) == 6
 
 
 @pytest.mark.asyncio
@@ -739,8 +739,8 @@ async def test_a_series_the_venue_publishes_less_of_than_declared_still_refreshe
     loaded = await source.fetch_candles("BTC/USDT:USDT", step)
     refreshed = await source.fetch_candles("BTC/USDT:USDT", step)
 
-    assert loaded is not None and len(loaded.candles) == 40
-    assert refreshed is not None and len(refreshed.candles) == 2
+    assert loaded is not None and len(loaded) == 40
+    assert refreshed is not None and len(refreshed) == 2
     # Without the second read being a refresh this is [500, 500], for the life
     # of the run, on every instrument a venue has not been listing for long.
     assert venue.asked_for == [500, 2]
@@ -800,7 +800,7 @@ async def test_a_venue_clock_ahead_of_the_run_still_leaves_a_refresh_to_ask_for(
     refreshed = await source.fetch_candles("BTC/USDT:USDT", step)
 
     assert venue.asked_for == [500, 2]
-    assert refreshed is not None and len(refreshed.candles) == 2
+    assert refreshed is not None and len(refreshed) == 2
 
 
 @pytest.mark.asyncio
@@ -832,7 +832,7 @@ async def test_a_history_this_run_rejected_is_not_recorded_as_read() -> None:
     loaded = await source.fetch_candles("BTC/USDT:USDT", step)
 
     assert venue.asked_for == [500, 500]
-    assert loaded is not None and len(loaded.candles) == 500
+    assert loaded is not None and len(loaded) == 500
 
 
 @pytest.mark.asyncio
@@ -859,10 +859,10 @@ async def test_a_venue_silent_through_a_closed_session_still_refreshes() -> None
     loaded = await source.fetch_candles("SPY", step)
     refreshed = await source.fetch_candles("SPY", step)
 
-    assert loaded is not None and len(loaded.candles) == 20
+    assert loaded is not None and len(loaded) == 20
     # Twenty intervals have passed since the newest bar and not one of them
     # could have closed, so the read that ended there ended at the present.
-    assert refreshed is not None and len(refreshed.candles) == 22
+    assert refreshed is not None and len(refreshed) == 22
     assert venue.asked_for[1] == 22
     assert venue.asked_for[0] > 22
 
@@ -968,7 +968,7 @@ async def test_a_forgotten_instrument_reloads_without_the_stale_frame_it_left() 
     )
 
     held = await provider.refresh("BTC/USDT:USDT", step)
-    assert held is not None and len(held.candles) == 500
+    assert held is not None and len(held) == 500
 
     provider.forget("BTC/USDT:USDT")
     assert provider._frames == {}
@@ -987,8 +987,7 @@ async def test_a_forgotten_instrument_reloads_without_the_stale_frame_it_left() 
 
 
 def _open_times(frame: object) -> list[datetime]:
-    candles = frame.candles  # type: ignore[attr-defined]
-    return [candle.open_time for candle in candles]
+    return [frame.open_time_at(index) for index in range(len(frame))]  # type: ignore[attr-defined,arg-type]
 
 
 @pytest.mark.asyncio
@@ -1023,7 +1022,7 @@ async def test_a_refresh_that_does_not_reach_the_held_history_is_refused() -> No
 
     # Refused, and then recovered without help: the third read is a cold one.
     assert venue.asked_for == [500, 2, 500]
-    assert loaded is not None and len(loaded.candles) == 500
+    assert loaded is not None and len(loaded) == 500
 
 
 def test_a_bar_open_off_the_grid_does_not_spin_the_calendar_walk() -> None:
@@ -1134,8 +1133,8 @@ async def test_a_stored_history_makes_the_first_venue_read_a_refresh(tmp_path) -
 
     assert loaded is not None
     # 저장된 28봉 + 거래소가 채운 2봉 = 선언한 30봉을 다 갖는다.
-    assert len(loaded.candles) == 30
-    assert loaded.candles[-1].open_time == opened[-1].to_pydatetime()
+    assert len(loaded) == 30
+    assert loaded.open_time_at(-1) == opened[-1].to_pydatetime()
     # 그리고 거래소에는 창 전체가 아니라 증분만 물었다.
     assert len(requests) == 1
     asked_limit, _asked_since = requests[0]
@@ -1187,8 +1186,8 @@ async def test_a_current_stored_history_skips_the_first_venue_read(tmp_path) -> 
     loaded = await source.fetch_candles("BTC/USDT:USDT", step)
 
     assert loaded is not None
-    assert len(loaded.candles) == 29
-    assert loaded.candles[-1].open_time == opened[-2].to_pydatetime()
+    assert len(loaded) == 29
+    assert loaded.open_time_at(-1) == opened[-2].to_pydatetime()
     assert requests == []
 
 
@@ -1238,10 +1237,10 @@ async def test_a_current_stored_history_refreshes_after_the_next_candle_closes(t
     now["value"] += step
     second = await source.fetch_candles("BTC/USDT:USDT", step)
 
-    assert first is not None and len(first.candles) == 29
+    assert first is not None and len(first) == 29
     assert requests and requests[0] < 30
-    assert second is not None and len(second.candles) < 30
-    assert second.candles[-1].open_time == opened[-1].to_pydatetime()
+    assert second is not None and len(second) < 30
+    assert second.open_time_at(-1) == opened[-1].to_pydatetime()
 
 
 def _seed_before_the_tail_read(store, instrument_id, label, timeframe, limit):
@@ -1251,12 +1250,11 @@ def _seed_before_the_tail_read(store, instrument_id, label, timeframe, limit):
     if stored is None:
         return None
     frame = pd.DataFrame(
-        [
-            {name: getattr(candle, name) for name in ("open_time", *_OHLCV_COLUMNS)}
-            for candle in stored.candles
-        ]
-    ).rename(columns={"open_time": "date"})
-    frame["date"] = pd.to_datetime(frame["date"], utc=True)
+        {
+            "date": pd.to_datetime(stored.open_time, utc=True),
+            **{name: getattr(stored, name) for name in _OHLCV_COLUMNS},
+        }
+    )
     return frame.sort_values("date").iloc[-limit:].reset_index(drop=True)
 
 
@@ -1390,7 +1388,7 @@ async def test_without_a_store_the_first_read_is_still_the_declared_window(tmp_p
 
     loaded = await source.fetch_candles("BTC/USDT:USDT", step)
 
-    assert loaded is not None and len(loaded.candles) == 30
+    assert loaded is not None and len(loaded) == 30
     assert requests == [30]
 
 

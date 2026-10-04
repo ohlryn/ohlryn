@@ -77,7 +77,7 @@ class LocalCandleStore:
             timeframe=timeframe,
             last=last,
         )
-        return frame if frame.candles else None
+        return frame
 
 
 __all__ = ["LocalCandleStore"]

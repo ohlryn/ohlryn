@@ -22,7 +22,7 @@ if TYPE_CHECKING:
         RunArtifact,
         RunManifest,
     )
-    from ohlryn.backtest.candles import Candle, CandleFrame
+    from ohlryn.backtest.candles import CandleFrame
     from ohlryn.backtest.execution import (
         CANDLE_EVENT_ORDER_V1_STAGE_ORDER,
         ExecutionStage,
@@ -193,7 +193,6 @@ __all__ = [
     "ArtifactEquityColumns",
     "ArtifactReader",
     "BacktestSpec",
-    "Candle",
     "CandleFrame",
     "CalendarKind",
     "CanonicalReportModel",
@@ -314,7 +313,6 @@ _SOURCE_MODULES = {
     "ArtifactEquityColumns": "ohlryn.backtest.artifacts",
     "ArtifactReader": "ohlryn.backtest.reporting",
     "BacktestSpec": "ohlryn.backtest.spec",
-    "Candle": "ohlryn.backtest.candles",
     "CandleFrame": "ohlryn.backtest.candles",
     "CalendarKind": "ohlryn.backtest.spec",
     "CanonicalReportModel": "ohlryn.backtest.reporting",

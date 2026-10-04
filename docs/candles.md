@@ -2,18 +2,28 @@
 
 The immutable candle and frame contracts every data source normalises into.
 
-`ohlryn.data.candles` owns the immutable, storage-agnostic `Candle` and
-`CandleFrame` contracts. A candle contains an aware UTC `open_time` and finite
+`ohlryn.data.candles` owns the immutable, storage-agnostic `CandleFrame`
+contract. A candle is one row of a frame: an aware UTC `open_time` and finite
 OHLCV numbers. Volume cannot be negative, and high/low must enclose open and
-close. Its interval is half-open: `[open_time, open_time + timeframe)`.
+close. Its interval is half-open: `[open_time, open_time + timeframe)`. There is
+no object per candle: a frame holds its candles as read-only columns --
+`open_time` as `datetime64[us]` (UTC instants, naive by NumPy's convention) and
+`open`, `high`, `low`, `close` and `volume` as float64 -- all of one length.
+`len(frame)` is the candle count and `frame.open_time_at(i)` is one open time as
+an aware UTC `datetime`.
 
 A frame belongs to one non-empty instrument ID and one positive `timedelta`.
 Rows must already be strictly ascending, unique, and non-overlapping by their
 half-open intervals. The next candle may begin exactly at the previous endpoint;
 later starts preserve gaps. Construction does not sort, fill gaps, filter
 sessions, or aggregate bars. Every interval endpoint must fit Python's
-`datetime` range. Mapping rows are validated against the exact OHLCV shape and
-detached into immutable candles. Zero-offset timestamps normalize to
+`datetime` range. A frame is built from mapping rows, each validated against
+the exact OHLCV shape and copied into the frame's columns, or from columns
+already laid out, through `CandleFrame.from_columns(instrument_id, timeframe,
+open_times, columns)`. Both are held to the same rules, and a frame that breaks
+several is refused with its earliest row's first fault either way. Integers are
+held as the float64 they equal, so an integer column projects to float64 in the
+strategy view. Zero-offset timestamps normalize to
 `datetime.UTC`, while naive and non-zero offset timestamps are rejected.
 UTC validation reads `utcoffset()` exactly once; failures are reported as
 `SpecValidationError`. After that zero-offset check, normalization detaches the
@@ -26,8 +36,8 @@ the timeframe and candle count, the open times as little-endian microseconds, an
 open, high, low, close and volume as little-endian float64 (zero written as positive
 zero). An integer that float64 cannot hold exactly is refused rather than rounded.
 `candle_columns_fingerprint` gives the same digest for the same rows stated as
-columns, holding them to the same candle contract, and a published run attests its
-candles that way without building a `Candle` for each row.
+columns, holding them to the same candle contract, so a table is attested without
+a frame being kept.
 
 ```python
 from datetime import UTC, datetime, timedelta

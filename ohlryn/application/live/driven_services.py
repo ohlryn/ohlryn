@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ohlryn.application.live.errors import LiveConfigError
@@ -22,7 +23,6 @@ from ohlryn.application.live.stored_candles import LocalCandleStore
 from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
 from ohlryn.calendar import CalendarId, TradingCalendar, intervals_overlap_open
 from ohlryn.data import CandleFrame
-from ohlryn.data.candles import Candle
 from ohlryn.live import IExchange
 from ohlryn.models.trade import Trade
 
@@ -178,20 +178,11 @@ class VenueCandleSource:
         # one this run just rejected as full of holes.
         if _reached_the_present(newest, current_open, timeframe, self._calendar):
             self._loaded_through[key] = newest
-        return CandleFrame(
+        return CandleFrame.from_columns(
             instrument_id,
             timeframe,
-            tuple(
-                {
-                    "open_time": _as_utc(row.date),
-                    "open": float(row.open),
-                    "high": float(row.high),
-                    "low": float(row.low),
-                    "close": float(row.close),
-                    "volume": float(row.volume),
-                }
-                for row in frame.itertuples()
-            ),
+            _utc_open_times(frame["date"]),
+            {name: frame[name].to_numpy(dtype=np.float64) for name in _CANDLE_COLUMNS[1:]},
         )
 
     def forget(self, instrument_id: str) -> None:
@@ -227,19 +218,13 @@ class VenueCandleSource:
         stored = self._store.read(instrument_id, label, timeframe, last=limit)
         if stored is None:
             return None
-        # A frame holds either shape, and a store loaded through the canonical
-        # reader can hand over both, so this reads them the same way the rest
-        # of this package does rather than assuming one.
-        frame = pd.DataFrame(
-            [
-                {name: _candle_field(candle, name) for name in _CANDLE_COLUMNS}
-                for candle in stored.candles
-            ]
-        ).rename(columns={"open_time": "date"})
-        if frame.empty:
-            return None
-        frame["date"] = pd.to_datetime(frame["date"], utc=True)
-        return frame.sort_values("date").reset_index(drop=True)
+        # The store has already cut the frame to its newest ``limit`` candles.
+        return pd.DataFrame(
+            {
+                "date": pd.to_datetime(stored.open_time, utc=True),
+                **{name: getattr(stored, name).copy() for name in _CANDLE_COLUMNS[1:]},
+            }
+        )
 
     async def _fetch_window(
         self,
@@ -286,10 +271,12 @@ class VenueCandleSource:
 _CANDLE_COLUMNS = ("open_time", "open", "high", "low", "close", "volume")
 
 
-def _candle_field(candle: Candle | Mapping[str, Any], name: str) -> Any:
-    """One field off either candle shape a frame is allowed to hold."""
+def _utc_open_times(dates: pd.Series) -> np.ndarray:
+    """A venue's open times as UTC microseconds, a naive time read as UTC."""
 
-    return candle[name] if isinstance(candle, Mapping) else getattr(candle, name)
+    index = pd.DatetimeIndex(dates)
+    index = index.tz_localize(UTC) if index.tz is None else index.tz_convert(UTC)
+    return index.tz_localize(None).to_numpy().astype("datetime64[us]")
 
 
 def _incremental_window(

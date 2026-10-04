@@ -13,7 +13,7 @@ from typing import Any, Protocol, cast
 
 from ohlryn.application.live.observation import Availability, AvailabilityReason, ObservationValue
 from ohlryn.application.live.trade_store import SqliteTradeStore
-from ohlryn.data import Candle, CandleFrame
+from ohlryn.data import CandleFrame
 from ohlryn.live import AccountBalance, AccountCashFlow
 
 logger = logging.getLogger("ohlryn.live")
@@ -410,17 +410,8 @@ def _strategy(
 ) -> StrategyMonitorObservation:
     instruments = []
     for frame in state.candles:
-        rows = cast(tuple[Candle, ...], frame.candles)
         if frame.instrument_id not in prices:
-            current = (
-                ObservationValue(Availability.AVAILABLE, _finite(float(rows[-1].close)))
-                if rows
-                else ObservationValue(
-                    Availability.UNKNOWN,
-                    None,
-                    AvailabilityReason.OBSERVATION_NOT_RECORDED,
-                )
-            )
+            current = ObservationValue(Availability.AVAILABLE, _finite(float(frame.close[-1])))
         else:
             price = prices[frame.instrument_id]
             current = (

@@ -1,5 +1,5 @@
 """Compatibility exports for canonical candle contracts."""
 
-from ohlryn.data.candles import Candle, CandleFrame
+from ohlryn.data.candles import CandleFrame
 
-__all__ = ["Candle", "CandleFrame"]
+__all__ = ["CandleFrame"]

@@ -18,7 +18,7 @@ from fastapi.testclient import TestClient
 
 from ohlryn.application.live.monitoring import RuntimeMonitorRecorder, StrategyMarketState
 from ohlryn.application.live.trade_store import SqliteTradeStore
-from ohlryn.data import Candle, CandleFrame
+from ohlryn.data import CandleFrame
 from ohlryn.live import AccountBalance, AccountCashFlow, AccountCashFlowKind
 
 _NOW = datetime(2026, 9, 1, 12, tzinfo=UTC)
@@ -73,14 +73,14 @@ class _ProfileStrategy:
                     "PAXG/USDT:USDT",
                     timedelta(hours=1),
                     (
-                        Candle(
-                            _NOW - timedelta(hours=1),
-                            3_480,
-                            3_510,
-                            3_470,
-                            3_500,
-                            25,
-                        ),
+                        {
+                            "open_time": _NOW - timedelta(hours=1),
+                            "open": 3_480,
+                            "high": 3_510,
+                            "low": 3_470,
+                            "close": 3_500,
+                            "volume": 25,
+                        },
                     ),
                 ),
             ),

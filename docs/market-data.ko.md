@@ -6,10 +6,11 @@ Python 캔들 메커니즘을 소유합니다. 거래소 자격증명, private �
 
 ## canonical 캔들 값
 
-`Candle`과 `CandleFrame`은 불변이고 소스 중립인 도메인 값입니다. `CandleFrame`은
-aware UTC `open_time`, 양의 `timedelta` 하나, 안정적으로 오름차순인 유일한 행,
-유효한 OHLC 봉투, 비음수 거래량을 씁니다. 기존 `ohlryn.backtest` import는 같은
-객체를 재수출하며, **두 번째 캔들 정체성은 없습니다.**
+`CandleFrame`은 불변이고 소스 중립인 도메인 값입니다. 종목 하나의 캔들을 양의
+`timedelta` 하나로, 캔들마다 객체를 두지 않고 읽기 전용 열로 보관합니다 — UTC
+open 시각, 안정적으로 오름차순인 유일한 행, 유효한 OHLC 봉투, 비음수 거래량.
+기존 `ohlryn.backtest` import는 같은 클래스를 재수출하며, **두 번째 캔들
+정체성은 없습니다.**
 
 전략 콜백 투영은 설계상 다릅니다.
 

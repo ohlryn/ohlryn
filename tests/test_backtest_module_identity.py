@@ -39,14 +39,12 @@ def test_candles_have_one_identity_owned_by_data_module() -> None:
     from ohlryn.backtest import candles as legacy_candles
     from ohlryn.data import candles
 
-    assert candles.Candle is data.Candle is legacy_candles.Candle is backtest.Candle
     assert (
         candles.CandleFrame
         is data.CandleFrame
         is legacy_candles.CandleFrame
         is backtest.CandleFrame
     )
-    assert candles.Candle.__module__ == "ohlryn.data.candles"
     assert candles.CandleFrame.__module__ == "ohlryn.data.candles"
 
 

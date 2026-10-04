@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Callable, Iterable, Mapping
 from datetime import UTC, datetime, timedelta
-from typing import Protocol, cast
+from typing import Protocol
+
+import numpy as np
 
 from ohlryn._validation import require_utc_datetime
-from ohlryn.data.candles import Candle, CandleFrame
+from ohlryn.data.candles import CandleFrame
 from ohlryn.data.readers import CandleReader, InMemoryCandleReader
 
 
@@ -123,18 +125,10 @@ class LiveCandleProvider:
             raise ValueError("live candle source returned a different key")
         key = (instrument_id, timeframe)
         current = self._frames.get(key)
-        merged = {
-            candle.open_time: candle
-            for candle in (() if current is None else cast(tuple[Candle, ...], current.candles))
-        }
-        merged.update(
-            {candle.open_time: candle for candle in cast(tuple[Candle, ...], incoming.candles)}
+        result = _merge_newest(
+            (incoming,) if current is None else (current, incoming),
+            self._retention_for(timeframe),
         )
-        candles = tuple(merged[open_time] for open_time in sorted(merged))
-        retention = self._retention_for(timeframe)
-        if retention is not None:
-            candles = candles[-retention:]
-        result = CandleFrame(instrument_id, timeframe, candles)
         self._frames[key] = result
         return result
 
@@ -198,6 +192,31 @@ class LiveCandleProvider:
             as_of=self._clock(),
             limit=limit,
         )
+
+
+def _merge_newest(frames: tuple[CandleFrame, ...], retention: int | None) -> CandleFrame:
+    """One frame of every open time `frames` hold, the later frame's candle winning.
+
+    Ordered by open time and cut to the newest `retention` candles; held to the
+    frame contract again, since two valid frames need not interleave into one.
+    """
+
+    open_times = np.concatenate([frame.open_time for frame in frames])
+    # ``unique`` keeps each value's first occurrence, so reading back to front
+    # keeps the last -- the newest frame's -- and returns them in time order.
+    _, from_back = np.unique(open_times[::-1], return_index=True)
+    keep = open_times.size - 1 - from_back
+    if retention is not None:
+        keep = keep[-retention:]
+    return CandleFrame.from_columns(
+        frames[0].instrument_id,
+        frames[0].timeframe,
+        open_times[keep],
+        {
+            name: np.concatenate([getattr(frame, name) for frame in frames])[keep]
+            for name in ("open", "high", "low", "close", "volume")
+        },
+    )
 
 
 __all__ = [

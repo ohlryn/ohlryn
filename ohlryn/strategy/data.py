@@ -142,12 +142,12 @@ def _analyzed_reusing_trusted_raw(
 def _is_canonical_raw(raw: pd.DataFrame) -> bool:
     """Report whether the retained raw candles can anchor the trusted path.
 
-    ``Candle`` bounds values, not their pandas representation: an integer
-    OHLC beyond int64 is a valid candle whose projected column lands in
-    object dtype, which the public path rejects. Column values are already
-    guaranteed by ``Candle``/``CandleFrame``, so confirming the canonical
-    dtypes is all that stands between a validated frame and a canonical one,
-    and it costs one lookup per column rather than a scan per row.
+    A ``CandleFrame`` projects to float64 columns, but the empty view a read
+    with no candles answers is object dtype, which the public path rejects.
+    Column values are already guaranteed by ``CandleFrame``, so confirming
+    the canonical dtypes is all that stands between a validated frame and a
+    canonical one, and it costs one lookup per column rather than a scan per
+    row.
     """
 
     if type(raw.index) is not pd.DatetimeIndex or raw.index.tz is None:
@@ -212,10 +212,7 @@ class StrategyDataView:
             parse_timeframe(timeframe),
             as_of=require_utc_datetime(self._clock(), "strategy data clock"),
         )
-        if candles is None or not candles.candles:
-            return None
-        newest = candles.candles[-1]
-        return newest["open_time"] if isinstance(newest, Mapping) else newest.open_time
+        return None if candles is None else candles.open_time_at(-1)
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         duration = parse_timeframe(timeframe)

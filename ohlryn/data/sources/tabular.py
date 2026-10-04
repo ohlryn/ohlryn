@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import UTC, timedelta
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from ohlryn._validation import SpecValidationError
-from ohlryn.data.candles import Candle, CandleFrame, candle_columns_fingerprint
+from ohlryn.data.candles import CandleFrame, candle_columns_fingerprint
 from ohlryn.data.series import MarketSeriesFrame
 
 _OHLCV = ("open", "high", "low", "close", "volume")
@@ -58,21 +59,26 @@ class DataFrameCandleSource:
         values = self._normalized()
         if last is not None:
             values = values.iloc[-last:]
-        candles = tuple(
-            Candle(
-                open_time=pd.Timestamp(open_time).to_pydatetime(),
-                open=open_value,
-                high=high,
-                low=low,
-                close=close,
-                volume=volume,
+        # Open times finer than a microsecond are cut to the microsecond they
+        # fall in, as a datetime would hold them.
+        open_times = values[self.open_time_column].dt.tz_convert(None).to_numpy()
+        open_times = open_times.astype("datetime64[us]")
+        if all(_is_number_column(values[name]) for name in _OHLCV):
+            return CandleFrame.from_columns(
+                self.instrument_id,
+                self.timeframe,
+                open_times,
+                {name: values[name].to_numpy() for name in _OHLCV},
             )
-            for open_time, open_value, high, low, close, volume in values.itertuples(
-                index=False,
-                name=None,
-            )
-        )
-        return CandleFrame(self.instrument_id, self.timeframe, candles)
+        # A column of anything else holds values one at a time -- objects,
+        # nullable numbers -- and is read a row at a time, refused where a row is.
+        rows = [
+            dict(zip(_OHLCV, row, strict=True))
+            for row in values.loc[:, list(_OHLCV)].itertuples(index=False, name=None)
+        ]
+        for row, open_time in zip(rows, open_times.tolist(), strict=True):
+            row["open_time"] = open_time.replace(tzinfo=UTC)
+        return CandleFrame(self.instrument_id, self.timeframe, rows)
 
     def _normalized(self) -> pd.DataFrame:
         if not isinstance(self.frame, pd.DataFrame):
@@ -94,6 +100,15 @@ class DataFrameCandleSource:
         if values[self.open_time_column].duplicated().any():
             raise ValueError("tabular candle timestamps must be unique")
         return values
+
+
+def _is_number_column(column: pd.Series) -> bool:
+    """Whether a column holds plain machine numbers, which a row reads as ints or floats."""
+
+    dtype = column.dtype
+    return isinstance(dtype, np.dtype) and (
+        dtype.kind in "iu" or (dtype.kind == "f" and dtype.itemsize <= 8)
+    )
 
 
 def load_local_tabular_candle_frame(

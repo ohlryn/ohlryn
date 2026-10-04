@@ -7,10 +7,11 @@ execution projections.
 
 ## Canonical candle values
 
-`Candle` and `CandleFrame` are immutable, source-neutral domain values.
-`CandleFrame` uses an aware UTC `open_time`, one positive `timedelta`, stable
-ascending unique rows, valid OHLC envelopes, and non-negative volume. Existing
-`ohlryn.backtest` imports re-export the same objects; there is no second candle
+`CandleFrame` is an immutable, source-neutral domain value. It holds one
+instrument's candles at one positive `timedelta` as read-only columns -- UTC
+open times, stable ascending unique rows, valid OHLC envelopes, and
+non-negative volume -- rather than an object per candle. Existing
+`ohlryn.backtest` imports re-export the same class; there is no second candle
 identity.
 
 The strategy callback projection is different by design:

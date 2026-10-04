@@ -8,10 +8,21 @@ import pytest
 from ohlryn.application.live.monitoring import RuntimeMonitorRecorder, StrategyMarketState
 from ohlryn.application.live.observation import Availability, AvailabilityReason
 from ohlryn.application.live.trade_store import SqliteTradeStore
-from ohlryn.data import Candle, CandleFrame
+from ohlryn.data import CandleFrame
 from ohlryn.live import AccountBalance, AccountCashFlow, AccountCashFlowKind
 
 _NOW = datetime(2026, 8, 28, 12, tzinfo=UTC)
+
+
+def _candle(open_time, open_, high, low, close, volume):
+    return {
+        "open_time": open_time,
+        "open": open_,
+        "high": high,
+        "low": low,
+        "close": close,
+        "volume": volume,
+    }
 
 
 @pytest.fixture
@@ -83,8 +94,8 @@ class _Strategy:
             "BTC/USDT:USDT",
             timedelta(hours=1),
             (
-                Candle(_NOW - timedelta(hours=2), 59_000, 60_000, 58_500, 59_500, 20),
-                Candle(_NOW - timedelta(hours=1), 59_500, 60_200, 59_000, 60_000, 25),
+                _candle(_NOW - timedelta(hours=2), 59_000, 60_000, 58_500, 59_500, 20),
+                _candle(_NOW - timedelta(hours=1), 59_500, 60_200, 59_000, 60_000, 25),
             ),
         )
         return StrategyMarketState(
@@ -455,5 +466,5 @@ async def test_the_driver_hands_the_monitor_only_each_instruments_last_closed_ca
     assert state.candles
     for frame in state.candles:
         held = retained[frame.instrument_id]
-        assert held is not None and len(held.candles) > 1
-        assert frame.candles == (held.candles[-1],)
+        assert held is not None and len(held) > 1
+        assert frame == held._slice(len(held) - 1, len(held))

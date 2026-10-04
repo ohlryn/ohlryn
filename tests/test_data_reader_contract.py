@@ -40,4 +40,6 @@ def test_reader_exposes_only_interval_complete_candles() -> None:
     )
 
     assert visible is not None
-    assert [candle.open_time for candle in visible.candles] == [datetime(2026, 1, 1, tzinfo=UTC)]
+    assert [visible.open_time_at(index) for index in range(len(visible))] == [
+        datetime(2026, 1, 1, tzinfo=UTC)
+    ]

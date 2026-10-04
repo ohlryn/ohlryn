@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 from _market_series import open_interest_series
 
+from ohlryn._validation import SpecValidationError
 from ohlryn.backtest.engine.data import HistoricalDataSource, StrategyDataProxy
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.data import (
@@ -507,33 +508,27 @@ def test_strategy_view_rejects_analyzed_frames_with_duplicate_columns() -> None:
         view.publish_analyzed("BTC-USDT", "1h", duplicated)
 
 
-def test_strategy_view_rejects_analyzed_frames_over_non_canonical_raw_candles() -> None:
-    # A candle may hold an integer wider than int64, which is valid as a
-    # candle but projects to an object-dtype column the callback shape does
-    # not accept. The retained raw must not launder it into the view.
-    source = CandleFrame(
-        "BTC-USDT",
-        timedelta(hours=1),
-        [
-            {
-                "open_time": datetime(2026, 1, 1, hour, tzinfo=UTC),
-                "open": 10**30,
-                "high": 10**30,
-                "low": 10**30,
-                "close": 10**30,
-                "volume": 10,
-            }
-            for hour in range(2)
-        ],
-    )
-    view = StrategyDataView(
-        InMemoryCandleReader([source]),
-        clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC),
-    )
-    analyzed = view.load_ohlcv_data("BTC-USDT", "1h")
-
-    with pytest.raises(ValueError, match="finite numbers"):
-        view.publish_analyzed("BTC-USDT", "1h", analyzed)
+def test_strategy_view_never_holds_a_raw_candle_column_it_cannot_trust() -> None:
+    # An integer wider than int64 once made a valid candle whose projected
+    # column landed in object dtype, which the callback shape does not accept.
+    # A frame now holds float64 columns and refuses an integer no float64
+    # holds, so no such raw reaches the view to be laundered into it.
+    with pytest.raises(SpecValidationError, match="exactly representable"):
+        CandleFrame(
+            "BTC-USDT",
+            timedelta(hours=1),
+            [
+                {
+                    "open_time": datetime(2026, 1, 1, hour, tzinfo=UTC),
+                    "open": 10**30,
+                    "high": 10**30,
+                    "low": 10**30,
+                    "close": 10**30,
+                    "volume": 10,
+                }
+                for hour in range(2)
+            ],
+        )
 
 
 def test_strategy_view_rejects_a_reader_that_breaks_its_declared_return_type() -> None:

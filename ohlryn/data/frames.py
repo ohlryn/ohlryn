@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from typing import cast
-
 import numpy as np
 import pandas as pd
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
-from ohlryn.data.candles import Candle, CandleFrame
+from ohlryn.data.candles import CandleFrame
 
 STRATEGY_CANDLE_COLUMNS = ("date", "open", "high", "low", "close", "volume")
 
@@ -16,19 +14,15 @@ STRATEGY_CANDLE_COLUMNS = ("date", "open", "high", "low", "close", "volume")
 def to_strategy_frame(frame: CandleFrame) -> pd.DataFrame:
     """Project a CandleFrame into the stable strategy callback shape."""
 
-    candles = cast(tuple[Candle, ...], frame.candles)
+    # Built from copies: the frame's columns are read-only and shared, and the
+    # strategy owns what it is handed.
     result = pd.DataFrame(
         {
-            "date": [candle.open_time for candle in candles],
-            "open": [candle.open for candle in candles],
-            "high": [candle.high for candle in candles],
-            "low": [candle.low for candle in candles],
-            "close": [candle.close for candle in candles],
-            "volume": [candle.volume for candle in candles],
+            "date": pd.to_datetime(frame.open_time, utc=True),
+            **{name: getattr(frame, name).copy() for name in STRATEGY_CANDLE_COLUMNS[1:]},
         },
         columns=STRATEGY_CANDLE_COLUMNS,
     )
-    result["date"] = pd.to_datetime(result["date"], utc=True)
     result.index = pd.DatetimeIndex(result["date"])
     result.index.name = None
     return result

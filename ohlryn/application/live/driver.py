@@ -888,7 +888,7 @@ class LiveStrategyDriver:
         """
 
         readable = provider.read_candles(symbol, duration, as_of=self._now)
-        closed = 0 if readable is None else len(readable.candles)
+        closed = 0 if readable is None else len(readable)
         declared = self._history_budget(timeframe) - 1
         if closed >= declared:
             return
@@ -961,7 +961,7 @@ class LiveStrategyDriver:
             for timeframe in self._requirements.timeframes:
                 duration = parse_timeframe(timeframe)
                 frame = await provider.refresh(symbol, duration)
-                if frame is None or not frame.candles:
+                if frame is None:
                     raise LiveConfigError(
                         f"strategy {self.strategy_id!r} declares {timeframe} candles for "
                         f"{symbol}, and this venue published none; a declared series that "
@@ -1675,11 +1675,9 @@ class LiveStrategyDriver:
         if self._asked_during.get((symbol, step)) != forming:
             return False
         held = provider.read_candles(symbol, step, as_of=self._now)
-        if held is None or not held.candles:
+        if held is None:
             return False
-        newest = held.candles[-1]
-        opened = newest["open_time"] if isinstance(newest, Mapping) else newest.open_time
-        return _as_utc(opened) >= forming - step
+        return held.open_time_at(-1) >= forming - step
 
     async def _prepare_analysis(self, symbol: str) -> None:
         provider, view = self._provider, self._view
@@ -1790,10 +1788,8 @@ class LiveStrategyDriver:
             # lead window. A ladder follows completed candles only, so read
             # the provider at the real tick time.
             completed = provider.read_candles(symbol, self._candle, as_of=self._now)
-            if completed is not None and completed.candles:
-                newest = completed.candles[-1]
-                opened = newest["open_time"] if isinstance(newest, Mapping) else newest.open_time
-                closed_at = _as_utc(opened)
+            if completed is not None:
+                closed_at = completed.open_time_at(-1)
                 if (
                     self._grid_checked_through.get(symbol) != closed_at
                     or symbol in self._grid_replacing
