@@ -8,7 +8,7 @@ realized/unrealized PnL, and deterministic fill/trade/equity events. The engine
 consumes it for every fill and equity observation, resolving per-candle
 stages through the `candle_event_order_v1` execution policy, including
 declared stop-loss/take-profit stage closes with historical gap semantics; isolated
-and cross margin are supported (isolated applies the risk kernel's liquidation
+and cross margin are supported (isolated applies its liquidation
 decisions as forced closes); observed funding settlements accrue under isolated
 and cross margin; a cross breach wipes equity to zero, records the
 terminal zero equity row, and stops the run. Cash margin and mixed settlement

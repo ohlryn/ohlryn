@@ -40,7 +40,7 @@
 포지션이 청산될 수 있습니다. 상쇄 계산은 이를 막습니다.
 
 **종목이 하나면** 두 정책의 결과는 같습니다.
-정확한 규칙은 [docs/index.md](../index.md)의 “Mark and Liquidation Risk Kernel”을 보세요.
+정확한 규칙은 [마크·청산 정책](../risk-kernel.md)을 보세요.
 
 ## `execution_policy` — 캔들 안에서 무엇이 먼저인가
 

@@ -299,8 +299,7 @@ as `event_id`:
 | `component` | exactly one of `commission`, `slippage`, `funding` |
 | `amount` | finite number; non-negative when the component is `slippage` |
 
-A liquidation record is the canonical serialization of one
-`risk.LiquidationEvent`:
+A liquidation record is one forced close the engine recorded:
 
 | Field | Requirement |
 |---|---|

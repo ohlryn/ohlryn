@@ -67,7 +67,7 @@ methods. Read them as needed while following the [guide](guide/index.md).
 
 - [Execution policy and stage order](execution-policy.md) — the order stages
   resolve in within one candle, and why liquidation precedes a declared stop.
-- [Mark and liquidation risk kernel](risk-kernel.md) — marking policies,
+- [Mark and liquidation policy](risk-kernel.md) — marking policies,
   maintenance margin, and what a breach means under each margin policy.
 - [Cost accounting kernel](cost-kernel.md) — proportional commission and
   slippage, funding, and the cost ledger.

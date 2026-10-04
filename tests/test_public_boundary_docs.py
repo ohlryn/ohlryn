@@ -397,23 +397,32 @@ def test_korean_acquisition_contract_states_the_macro_release_rules():
         assert statement in korean
 
 
-def test_public_docs_describe_the_maintenance_margin_primitive():
-    """유지증거금 primitive의 공개 계약이 문서에 고정돼 있어야 한다."""
+def test_public_docs_name_only_the_liquidation_surface_that_exists():
+    """청산 문서는 엔진이 실제로 쓰는 공개 함수만 이름 붙인다.
+
+    엔진과 따로 돌던 리스크 커널(`evaluate_liquidation`과 그 입출력 타입,
+    `calculate_maintenance_margin`)은 지웠다. 문서가 그 이름을 계속 부르면 독자는
+    없는 API를 찾게 된다.
+    """
 
     repository = Path(__file__).parents[1]
-    # The risk kernel has its own contract now; the index links to it.
-    kernel = " ".join((repository / "docs" / "risk-kernel.md").read_text(encoding="utf-8").split())
+    policy = " ".join((repository / "docs" / "risk-kernel.md").read_text(encoding="utf-8").split())
+    assert "ohlryn.backtest.resolve_isolated_liquidation_price" in policy
 
-    for statement in (
-        "ohlryn.backtest.calculate_maintenance_margin",
-        "abs(mark_price * quantity * multiplier) * rate",
-        "without restating the arithmetic",
-        "rate outside `[0, 1)`",
-        "a negative mark never yields a negative requirement",
-        "from the same single arithmetic definition",
-        "Validation belongs to the public boundary, not to the kernel's per-candle evaluation loop",
-    ):
-        assert statement in kernel
+    pages = [repository / "README.md", *sorted((repository / "docs").rglob("*.md"))]
+    removed = (
+        "evaluate_liquidation",
+        "calculate_maintenance_margin",
+        "RiskPosition",
+        "InstrumentCandle",
+        "PositionMark",
+        "LiquidationEvent",
+        "LiquidationDecision",
+    )
+    for page in pages:
+        text = page.read_text(encoding="utf-8")
+        for name in removed:
+            assert name not in text, f"{page.relative_to(repository)} names {name}"
 
 
 def test_public_docs_describe_the_data_layout_the_engine_reads():

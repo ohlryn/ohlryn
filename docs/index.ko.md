@@ -63,7 +63,7 @@ Ohlryn은 pre-alpha 단계입니다. 연구 범위와 실거래 접속 범위는
 
 - [실행 정책과 단계 순서](execution-policy.md) — 한 캔들 안에서 단계가 풀리는
   순서, 그리고 왜 청산이 선언된 스톱보다 먼저인지.
-- [마크·청산 리스크 커널](risk-kernel.md) — 마킹 정책, 유지증거금, 각 마진
+- [마크·청산 정책](risk-kernel.md) — 마킹 정책, 유지증거금, 각 마진
   정책에서 breach가 뜻하는 것.
 - [비용 회계 커널](cost-kernel.md) — 비례 수수료와 슬리피지, funding, 비용 원장.
 - [거래 런타임 계약](trade-runtime-contract.md) — canonical 런타임 모델 패리티,

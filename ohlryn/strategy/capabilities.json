@@ -82,7 +82,7 @@
     },
     "margin.cash": {
       "state": "unsupported",
-      "notes": "Cash entry sufficiency and the public cash risk kernel remain composed for same-currency settlement at exact leverage 1, but no executable path runs them: the event-driven loop resolves no cash-account liquidation and refuses a cash account at construction rather than skipping the check."
+      "notes": "Cash entry sufficiency remains composed for same-currency settlement at exact leverage 1, but no executable path runs it: the event-driven loop resolves no cash-account liquidation and refuses a cash account at construction rather than skipping the check."
     },
     "margin.cross": {
       "state": "supported",
@@ -90,7 +90,7 @@
     },
     "margin.isolated": {
       "state": "supported",
-      "notes": "Per-position margin with margin-style accounting: the risk kernel's per-position liquidation decisions are applied as forced closes at the liquidation price without safe-stop skips. Long and short alike, at the leverage each strategy declares. Partial liquidation remains unsupported -- a breached position closes whole."
+      "notes": "Per-position margin with margin-style accounting: breaches of each position's isolated liquidation price are applied as forced closes at the liquidation price without safe-stop skips. Long and short alike, at the leverage each strategy declares. Partial liquidation remains unsupported -- a breached position closes whole."
     },
     "backtest.event_driven": {
       "state": "supported",

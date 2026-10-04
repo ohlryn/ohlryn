@@ -41,8 +41,7 @@ both separately at their worst can invent a loss and liquidate a delta-neutral
 position. Netting avoids that.
 
 For a **single instrument**, both policies give the same result.
-For exact rules, read “Mark and Liquidation Risk Kernel” in
-[docs/index.md](../index.md).
+For exact rules, read [Mark and liquidation policy](../risk-kernel.md).
 
 ## `execution_policy` — what comes first inside a candle
 

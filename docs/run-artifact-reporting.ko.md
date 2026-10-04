@@ -285,7 +285,7 @@ dataset으로 발행합니다. 과거 reporting fixture의 unavailable은 그 fi
 | `component` | exactly one of `commission`, `slippage`, `funding` |
 | `amount` | finite number; non-negative when the component is `slippage` |
 
-청산 레코드는 `risk.LiquidationEvent` 하나의 canonical 직렬화입니다.
+청산 레코드는 엔진이 기록한 강제 청산 하나입니다.
 
 | Field | Requirement |
 |---|---|
