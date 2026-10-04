@@ -43,6 +43,11 @@ from ohlryn.backtest.engine.market import MarketType
 #: strategy in its bot document. See ``_with_environment_verified_run``.
 VERIFIED_RUN_ENV = "OHLRYN_VERIFIED_RUN"
 
+#: What `ohlryn live run` prints once recovery has passed and every strategy has
+#: started. A deploy waits for it in the journal of the restarted unit: a process
+#: that is merely alive may still be on its way to refusing its checkpoint.
+LIVE_RUN_READY_LINE = "live run ready: recovered and started every strategy"
+
 
 @dataclass(frozen=True, slots=True)
 class LiveRunConfig:

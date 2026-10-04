@@ -19,7 +19,7 @@ from test_candidate_comparison import _candidate_into, _manifest
 from ohlryn.application.live.deploy import load_deploy_manifest
 from ohlryn.application.live.deploy_receipt import create_deploy_receipt
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.live.rollout import build_rollback_plan
+from ohlryn.application.live.rollout import VERIFY_STARTED_LABEL, build_rollback_plan
 from ohlryn.deployment import local_store
 
 
@@ -108,7 +108,7 @@ def test_rollback_plan_checks_swaps_and_restarts_without_shipping(
     assert any(label.startswith("roll bot-a back to") for label in labels)
     assert "reload the service manager" in labels
     assert "restart the bot on the rolled-back release" in labels
-    assert "verify the bot stays running for 10 seconds" in labels
+    assert VERIFY_STARTED_LABEL in labels
     # Check before the pointer swap, the same "check before the promise"
     # order the deploy path holds to for activate.
     assert labels.index("assemble the new release without running it") < labels.index(

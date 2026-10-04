@@ -299,6 +299,7 @@ async def test_startup_accepts_a_stream_terminal_during_per_order_lookup(
         orders=lambda: (current,),
         get_order=lambda client_order_id: current,
         has_pending_fill_projection=lambda client_order_id: projection_pending,
+        may_never_have_been_placed=lambda client_order_id: False,
         on_exchange_update=AsyncMock(side_effect=apply),
     )
 
@@ -390,10 +391,217 @@ async def test_startup_keeps_an_unresolved_managed_order_out_of_strategy_decisio
         recover=AsyncMock(return_value=(pending,)),
         orders=lambda: (pending,),
         get_order=lambda client_order_id: pending,
+        may_never_have_been_placed=lambda client_order_id: False,
     )
 
     with pytest.raises(LiveVenueError, match="managed-1"):
         await application._recover(coordinator, venue)
+
+
+async def test_startup_leaves_an_order_the_venue_never_acknowledged_to_the_tick_loop(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The checkpoint a live account restarted into five times and never got past.
+
+    A market close registered, refused by the connector before it was sent, and
+    left `SUBMITTING`: no venue id, no fill, and a venue that answers "no such
+    order" for its label. Startup refused it, and refusing also stopped the tick
+    loop -- the one thing that closes such an order once the denial has held
+    and the account agrees. So the run starts, and the loop closes it.
+    """
+
+    from _execution_doubles import NOW, MutableClock, RecordingExchange
+    from _unacknowledged_orders import (
+        GRACE,
+        STUCK_CLOSE_ID,
+        account_agrees,
+        restored,
+        stuck_close,
+        tick_until,
+    )
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus
+
+    clock = MutableClock()
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))), clock=clock
+    )
+    exchange = RecordingExchange()
+    coordinator = await restored(stuck_close(), exchange, clock)
+    venue = SimpleNamespace(
+        get_open_orders_strict=AsyncMock(return_value=[]),
+        get_order=AsyncMock(return_value=None),
+    )
+
+    with caplog.at_level(logging.WARNING, logger="ohlryn.application.live.runner"):
+        await application._recover(coordinator, venue, checkpoint_restored=True)
+
+    venue.get_order.assert_awaited_once()
+    assert STUCK_CLOSE_ID in caplog.text
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+
+    await coordinator.tick(NOW)
+    await account_agrees(coordinator, NOW + GRACE)
+    await tick_until(coordinator, clock, NOW + GRACE + timedelta(seconds=20))
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.REJECTED
+    assert exchange.created == 0
+
+
+def test_a_run_restarted_into_an_order_the_venue_never_acknowledged_starts(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The whole startup, not only its recovery step, gets past such an order.
+
+    The venue here answers "no such order" for anything it did not take, as
+    Binance did for the stuck order of 2026-10-04. Before, `live run` refused
+    with exit 2 on every restart; now it starts, says it is ready, and leaves
+    the order for the tick loop -- the grace has not passed in one tick.
+    """
+
+    from dataclasses import replace
+
+    from _unacknowledged_orders import STUCK_CLOSE_ID, stuck_entry
+
+    from ohlryn.application.live.config import LIVE_RUN_READY_LINE
+    from ohlryn.application.live.persistence import FileExecutionRepository
+    from ohlryn.live import ExecutionCheckpoint
+
+    config = _enabled_config(tmp_path)
+    snapshot = replace(stuck_entry(), strategy_id="demo")
+    asyncio.run(
+        FileExecutionRepository(tmp_path / "runtime" / "checkpoint.json").save_checkpoint(
+            ExecutionCheckpoint(
+                revision=7,
+                saved_at=snapshot.updated_at,
+                orders=(snapshot,),
+                unmatched_updates=(),
+                pending_events=(),
+                position_event_sequence=0,
+            )
+        )
+    )
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    assert LIVE_RUN_READY_LINE in capsys.readouterr().out.splitlines()
+    (kept,) = [o for o in _checkpoint(tmp_path)["orders"] if o["client_order_id"] == STUCK_CLOSE_ID]
+    assert kept["status"] == "submitting"
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"order_id": "venue-1"},
+        {"cumulative_filled_quantity": 0.0005, "cumulative_filled_quote": 42.5},
+        {"order_type": "LIMIT", "price": 84_000.0},
+        {"rests": True},
+        {"order_type": "STOP_MARKET", "price": 84_000.0, "rests": True},
+        {"label": False},
+    ],
+    ids=["venue-id", "partly-filled", "limit", "resting", "conditional", "no-label-venue"],
+)
+@pytest.mark.parametrize("path", ["startup", "stream-reconnection"])
+async def test_recovery_still_refuses_a_missing_order_that_certainly_existed(
+    tmp_path: Path, changes: dict, path: str
+) -> None:
+    """A venue id or a fill proves the order existed; a resting one can hide from a lookup.
+
+    Neither is the shape a denial can settle, and a venue that never stored the
+    label cannot deny anything by it. All of them still stop the run.
+    """
+
+    from dataclasses import replace
+
+    from _execution_doubles import (
+        MemoryEventSink,
+        MemoryRepository,
+        MutableClock,
+        RecordingExchange,
+    )
+    from _unacknowledged_orders import stuck_close
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVenueError
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionCheckpoint, LiveExecutionCoordinator
+    from ohlryn.live.exchange.declarations import VenueDeclarations
+    from ohlryn.models.trade import OrderType
+
+    changes = dict(changes)
+    sends_label = changes.pop("label", True)
+    if "order_type" in changes:
+        changes["order_type"] = OrderType[changes["order_type"]]
+    snapshot = stuck_close(**changes)
+    repository = MemoryRepository()
+    repository.checkpoint = ExecutionCheckpoint(
+        revision=7,
+        saved_at=snapshot.updated_at,
+        orders=(snapshot,),
+        unmatched_updates=(),
+        pending_events=(),
+        position_event_sequence=0,
+    )
+    clock = MutableClock()
+    exchange = RecordingExchange()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=MemoryEventSink(),
+        clock=clock,
+        declarations=replace(VenueDeclarations.of(exchange), client_order_id_supported=sends_label),
+    )
+    await coordinator.recover([])
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    application = LiveApplication(composition, clock=clock)
+    lookup = AsyncMock(return_value=None)
+
+    with pytest.raises(LiveVenueError, match=snapshot.client_order_id):
+        if path == "startup":
+            venue = SimpleNamespace(
+                get_open_orders_strict=AsyncMock(return_value=[]), get_order=lookup
+            )
+            await application._recover(coordinator, venue, checkpoint_restored=True)
+        else:
+            application._composition = SimpleNamespace(venue=SimpleNamespace(get_order=lookup))
+            await application._reconcile_stream_gap(coordinator)
+    lookup.assert_awaited_once()
+
+
+async def test_stream_reconnection_leaves_an_order_the_venue_never_acknowledged_open(
+    tmp_path: Path,
+) -> None:
+    """The reconnection audit and the cleanup it feeds must not wait on each other.
+
+    The audit that follows a reconnection is what records the position match
+    the tick loop needs before it closes such an order. Refusing the order here
+    failed that audit on every tick, so the match never came.
+    """
+
+    from _execution_doubles import MutableClock, RecordingExchange
+    from _unacknowledged_orders import STUCK_CLOSE_ID, restored, stuck_close
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionStatus
+
+    clock = MutableClock()
+    application = LiveApplication(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))), clock=clock
+    )
+    coordinator = await restored(stuck_close(), RecordingExchange(), clock)
+    lookup = AsyncMock(return_value=None)
+    application._composition = SimpleNamespace(venue=SimpleNamespace(get_order=lookup))
+
+    await application._reconcile_stream_gap(coordinator)
+
+    lookup.assert_awaited_once()
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
 
 
 @pytest.mark.parametrize("outcome", ["adopted", "missing", "projection_pending"])
@@ -1032,6 +1240,27 @@ def test_a_strategy_that_fails_to_start_leaves_nothing_open(
     # lock이 풀렸으므로 다음 실행이 같은 디렉터리를 다시 소유할 수 있다.
     healthy = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY, name="healthy.jsonc")
     assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
+
+
+def test_a_run_says_it_is_ready_only_once_every_strategy_has_started(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The line a deploy waits for, before it calls a restart one that took.
+
+    A process that is merely alive can still be on its way to failing -- here a
+    strategy refuses to start -- and must not have printed it by then.
+    """
+
+    from ohlryn.application.live.config import LIVE_RUN_READY_LINE
+
+    refusing = _fixture_config(tmp_path, monkeypatch, strategy=_REFUSING_START)
+    with pytest.raises(RuntimeError, match="refusing to start"):
+        main(["live", "run", "--config", str(refusing), "--max-ticks", "1"])
+    assert LIVE_RUN_READY_LINE not in capsys.readouterr().out
+
+    healthy = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY, name="healthy.jsonc")
+    assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
+    assert capsys.readouterr().out.splitlines().count(LIVE_RUN_READY_LINE) == 1
 
 
 def test_observation_failure_never_becomes_a_trading_dependency(

@@ -2610,15 +2610,19 @@ class LiveStrategyDriver:
         if lifecycle_token is not None:
             position.set_custom_data("stop_loss_fill_lifecycle", lifecycle_token)
             changed = True
+        venue_price = (
+            float(context.market.round_price(symbol, position.stop_loss))
+            if position.stop_loss is not None and position.stop_loss > 0
+            else None
+        )
+        venue_amount = _protected_amount(context.market, symbol, position.current_amount)
         marker = {
             "placement": self._stop_loss_placement,
             "at": self._now.isoformat(),
             "fill_count": len({order.client_order_id for order in position.orders}),
             "quantity": position.current_amount,
-            "venue_price": float(context.market.round_price(symbol, position.stop_loss))
-            if position.stop_loss is not None and position.stop_loss > 0
-            else None,
-            "venue_amount": _protected_amount(context.market, symbol, position.current_amount),
+            "venue_price": venue_price,
+            "venue_amount": venue_amount,
         }
         previous = position.get_custom_data("live_notification_stop_loss")
         if (
@@ -2632,6 +2636,11 @@ class LiveStrategyDriver:
             if callable(precision):
                 position.set_custom_data("live_notification_price_precision", precision(symbol))
             changed = True
+        changed |= _drop_stale_shortfall(
+            position,
+            _VENUE_STOP,
+            None if venue_price is None else _shortfall_marker(f"{venue_price:.10g}", venue_amount),
+        )
         if changed:
             await context.store.save_trade(position)
 
@@ -2892,7 +2901,7 @@ class LiveStrategyDriver:
 
         shortfall_key = f"live_venue_protection_shortfall:{decision}"
         if short:
-            marker = f"{wanted}:{amount:.12g}"
+            marker = _shortfall_marker(wanted, amount)
             if position.get_custom_data(shortfall_key) != marker:
                 position.set_custom_data(shortfall_key, marker)
                 position.set_custom_data(
@@ -3024,6 +3033,11 @@ class LiveStrategyDriver:
         if lifecycle_token is not None:
             position.set_custom_data("take_profit_fill_lifecycle", lifecycle_token)
             changed = True
+        take_profit_amount = (
+            _venue_take_profit_quantity(context.market, symbol, position, request)
+            if request is not None
+            else 0.0
+        )
         marker = {
             "placement": self._take_profit_placement,
             "at": self._now.isoformat(),
@@ -3032,9 +3046,7 @@ class LiveStrategyDriver:
             "venue_price": float(context.market.round_price(symbol, request.price))
             if request is not None and request.price > 0
             else None,
-            "venue_amount": _venue_take_profit_quantity(context.market, symbol, position, request)
-            if request is not None
-            else 0.0,
+            "venue_amount": take_profit_amount,
         }
         previous = position.get_custom_data("live_notification_take_profit")
         if (
@@ -3048,6 +3060,14 @@ class LiveStrategyDriver:
             if callable(precision):
                 position.set_custom_data("live_notification_price_precision", precision(symbol))
             changed = True
+        changed |= _drop_stale_shortfall(
+            position,
+            _VENUE_TAKE_PROFIT,
+            None
+            if request is None or request.price <= 0
+            # Unrounded, as `_venue_take_profit_order` names the level it records.
+            else _shortfall_marker(f"{request.price:.10g}", take_profit_amount),
+        )
         if changed:
             await context.store.save_trade(position)
         if request is None or request.price <= 0:
@@ -3935,6 +3955,32 @@ _FLOAT_RESIDUE = 1e-9
 
 def _is_float_residue_of(lot: float, held: float) -> bool:
     return lot >= held and math.isclose(lot, held, rel_tol=_FLOAT_RESIDUE, abs_tol=0.0)
+
+
+def _shortfall_marker(wanted: str, amount: float) -> str:
+    """The protection a recorded venue shortfall was found for: its level and quantity."""
+
+    return f"{wanted}:{amount:.12g}"
+
+
+def _drop_stale_shortfall(position: Trade, decision: str, wanted: str | None) -> bool:
+    """Forget a venue shortfall recorded for a protection no longer wanted.
+
+    The record is a finding about one level and one quantity. Once the position
+    or the level has moved on, it describes an order nobody intends to place,
+    and an alert read from it reports a failure that is not happening -- a
+    restart on a newer release, which sizes the same lot differently, did
+    exactly that. Dropped here, in the same save that records what is wanted
+    now, so nothing reads the two out of step. The venue check records it again
+    if the protection now wanted is short too.
+    """
+
+    key = f"live_venue_protection_shortfall:{decision}"
+    recorded = position.get_custom_data(key)
+    if recorded is None or recorded == wanted:
+        return False
+    position.set_custom_data(key, None)
+    return True
 
 
 def _protected_amount(market: Any, symbol: str, held: float) -> float:

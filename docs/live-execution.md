@@ -212,6 +212,11 @@ process heard, not from the order's age; an order the venue shows even once is
 no longer `SUBMITTING` and is never closed this way.
 Limit, resting, and conditional orders, and venues that carry no client order
 ID, are never closed this way.
+Startup recovery and the audit after an order-stream reconnection leave an
+order of this shape open when the venue denies it, instead of refusing to run:
+refusing would also stop the tick loop that closes it, so a process restarted
+into one would never start again. Every other missing managed order still stops
+startup.
 
 The limit is the venue's memory. Binance stops answering for an order after 90
 days, and for one that expired unfilled after 3; Bybit's history reads back 7

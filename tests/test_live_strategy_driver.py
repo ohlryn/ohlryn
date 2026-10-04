@@ -2412,6 +2412,24 @@ async def test_a_venue_target_below_the_minimum_is_reported_once_and_never_sent(
     assert position.get_custom_data("live_venue_protection_shortfall:vtp") is not None
 
 
+async def test_a_withdrawn_venue_target_forgets_that_it_was_too_small() -> None:
+    """With no target wanted, a record that one was too small reports nothing real."""
+
+    driver, venue, book, ledger, now = await _venue_target_on(0.0005, None)
+    try:
+        assert await driver.on_tick(_context(venue, book, now, ledger=ledger)) == ()
+        key = "live_venue_protection_shortfall:vtp"
+        assert ledger.position(PAIR, STRATEGY_ID).get_custom_data(key) is not None
+
+        _TargetedStrategy.target = 0.0
+        await driver.on_tick(_context(venue, book, now + timedelta(seconds=1), ledger=ledger))
+    finally:
+        _TargetedStrategy.part = None
+        _TargetedStrategy.target = 120.0
+
+    assert ledger.position(PAIR, STRATEGY_ID).get_custom_data(key) is None
+
+
 async def _tick_with_target(*, price: float, part: float | None = None, placement: str = "local"):
     frame = candles()
     venue = ReplayVenue(frame)

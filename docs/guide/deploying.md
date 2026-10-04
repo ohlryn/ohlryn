@@ -335,8 +335,15 @@ with `server = "local"` can be planned and have a candidate built locally, but
 The remote flow ships and verifies immutable bytes, materializes the release,
 runs `live doctor`, activates the candidate, installs one stable `.before` unit
 backup, verifies the needrestart exclusion, and only then restarts the bot.
-Apply reports `deployed` only after the restarted unit keeps the same main
-process for 10 seconds; an immediate crash or restart fails the apply step.
+Apply reports `deployed` only after the restarted run prints
+`live run ready: recovered and started every strategy` -- once startup recovery
+has passed and every strategy has started -- in that unit invocation's journal,
+within 120 seconds, and the same main process has stayed active for at least 10
+seconds. A run that exits, restarts or stays silent until then fails the apply
+step, and apply prints where the replaced unit is kept (`.before`) and the
+`ohlryn rollback` command back to the previous candidate. `ohlryn rollback`
+waits the same way but only warns when the line never comes, because a release
+built before the line existed never prints it; a crash or restart still fails it.
 The bot document is sealed before its verification backtest exists, so it
 cannot name a `verified_run` itself. Instead the deploy ships the one
 `manifest.json` of the run the candidate sealed (never its datasets), checks

@@ -604,6 +604,22 @@ class LiveExecutionCoordinator:
             for event in self._pending_events
         )
 
+    def may_never_have_been_placed(self, client_order_id: str) -> bool:
+        """Whether a "no such order" for this one may only mean the venue never took it.
+
+        The shape `_never_placed` closes after a steady denial and an account
+        that agrees: a market order nothing ever acknowledged or filled, on a
+        venue asked by the label this run sent with it. A caller that would
+        otherwise treat one denial as fatal leaves such an order open for the
+        tick loop to settle instead of refusing to run -- refusing would also
+        stop the very loop that settles it. Any other shape keeps its existing
+        handling: an order with a venue id or a fill certainly existed, and a
+        resting or conditional one can be missed by a lookup.
+        """
+
+        order = self._orders.get(client_order_id)
+        return order is not None and self._unacknowledged(order)
+
     def orders(self, symbol: str | None = None) -> tuple[ExecutionOrderSnapshot, ...]:
         return tuple(
             order.snapshot()
@@ -1340,6 +1356,18 @@ class LiveExecutionCoordinator:
 
         return order.order_id is not None or self._sends_client_order_id
 
+    def _unacknowledged(self, order: _ManagedOrder) -> bool:
+        """The shape of an order whose denial can be evidence; see `_never_placed`."""
+
+        return (
+            order.status is ExecutionStatus.SUBMITTING
+            and order.order_id is None
+            and order.cumulative_filled_quantity == 0
+            and order.intent.order_type is OrderType.MARKET
+            and not order.intent.rests
+            and self._sends_client_order_id
+        )
+
     def _never_placed(self, order: _ManagedOrder, now: datetime) -> bool:
         """Whether the venue's steady "no such order" proves this one never existed.
 
@@ -1395,11 +1423,7 @@ class LiveExecutionCoordinator:
         """
 
         return (
-            order.status is ExecutionStatus.SUBMITTING
-            and order.order_id is None
-            and order.cumulative_filled_quantity == 0
-            and order.intent.order_type is OrderType.MARKET
-            and not order.intent.rests
+            self._unacknowledged(order)
             and order.denied_since is not None
             and now - order.denied_since >= self._policy.unacknowledged_order_grace
             and (

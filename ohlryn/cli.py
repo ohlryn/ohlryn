@@ -1817,7 +1817,11 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     )
     from ohlryn.application.live.errors import LiveConfigError
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
-    from ohlryn.application.live.rollout import build_deploy_plan
+    from ohlryn.application.live.rollout import (
+        VERIFY_STARTED_LABEL,
+        build_deploy_plan,
+        startup_failure_guidance,
+    )
 
     _route_diagnostics_to_stderr()
     try:
@@ -1936,6 +1940,11 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                 reason = str(exc)
             if returncode != 0:
                 progress.fail(index, step.label, reason)
+                if step.label == VERIFY_STARTED_LABEL:
+                    for line in startup_failure_guidance(
+                        plan, manifest=args.manifest, previous_candidate=active
+                    ):
+                        print(line, file=sys.stderr)
                 receipt["status"] = "failed"
                 receipt["failed_step"] = {
                     "index": index,

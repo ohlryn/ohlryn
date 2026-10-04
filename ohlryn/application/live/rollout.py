@@ -34,7 +34,7 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from ohlryn.application.live.config import VERIFIED_RUN_ENV
+from ohlryn.application.live.config import LIVE_RUN_READY_LINE, VERIFIED_RUN_ENV
 from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OHLRYN_ROOT_ENV, runtime_id
@@ -595,7 +595,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
             "restart the bot on the rolled-back release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
-        _verify_running_step(server, unit_name),
+        _verify_running_step(server, unit_name, require_ready=False),
     )
     return DeployPlan(
         bot=bot.name,
@@ -1378,19 +1378,37 @@ def _remote(server: ServerSettings, *argv: str, run_as: str | None = None) -> tu
     return ("ssh", server.host, command)
 
 
-_UNIT_STABILITY_CHECK = """\
+#: How long a restarted bot has to say it is ready before the deploy calls the
+#: restart failed. A live account took about eight seconds to reach recovery;
+#: the margin is for exchange metadata, history and strategy warm-up.
+STARTUP_SIGNAL_TIMEOUT_SECONDS = 120
+
+#: The shortest a restarted bot must stay up with one process, signal or not --
+#: the window the check held before it read the signal at all.
+STARTUP_SETTLE_SECONDS = 10
+
+VERIFY_STARTED_LABEL = "verify the bot finishes starting"
+
+_UNIT_STARTUP_CHECK = """\
 unit=$1
+ready=$2
+timeout=$3
+settle=$4
+strict=$5
 pid=$(systemctl show -P MainPID "$unit") || exit 1
 restarts=$(systemctl show -P NRestarts "$unit") || exit 1
-if [ "$pid" = 0 ] || [ -z "$pid" ]; then
+invocation=$(systemctl show -P InvocationID "$unit") || exit 1
+if [ "$pid" = 0 ] || [ -z "$pid" ] || [ -z "$invocation" ]; then
     echo "$unit has no running process" >&2
     exit 1
 fi
 elapsed=0
-while [ "$elapsed" -lt 10 ]; do
+seen=
+while :; do
     sleep 1
+    elapsed=$((elapsed + 1))
     state=$(systemctl is-active "$unit") || {
-        echo "$unit is $state during startup" >&2
+        echo "$unit is $state ${elapsed}s after the restart, before it finished starting" >&2
         exit 1
     }
     current_pid=$(systemctl show -P MainPID "$unit") || exit 1
@@ -1398,21 +1416,107 @@ while [ "$elapsed" -lt 10 ]; do
     if [ "$state" != active ] ||
        [ "$current_pid" != "$pid" ] ||
        [ "$current_restarts" != "$restarts" ]; then
-        echo "$unit stopped or restarted during startup (state=$state)" >&2
+        echo "$unit stopped or restarted ${elapsed}s after the restart (state=$state)" >&2
         exit 1
     fi
-    elapsed=$((elapsed + 1))
+    if [ -z "$seen" ] &&
+       journalctl --quiet --no-pager --output=cat "_SYSTEMD_INVOCATION_ID=$invocation" |
+           grep -qxF -- "$ready"; then
+        seen=1
+    fi
+    if [ -n "$seen" ] && [ "$elapsed" -ge "$settle" ]; then
+        exit 0
+    fi
+    if [ "$elapsed" -ge "$timeout" ]; then
+        if [ "$strict" = 1 ]; then
+            echo "$unit is running but did not print '$ready' within ${timeout}s" >&2
+            exit 1
+        fi
+        echo "warning: $unit stayed up ${timeout}s without printing '$ready';" \
+            "a release older than this check never prints it" >&2
+        exit 0
+    fi
 done
 """
 
 
-def _verify_running_step(server: ServerSettings, unit_name: str) -> Step:
-    # A single is-active sample can run before Python imports finish and miss
-    # an immediate crash. Require one unchanged systemd main process for 10s.
+def _verify_running_step(
+    server: ServerSettings, unit_name: str, *, require_ready: bool = True
+) -> Step:
+    """Wait for the restarted process to say it finished starting.
+
+    A live process can be alive and still on its way to failing: recovery reads
+    the checkpoint and the venue, and refuses to run on what it cannot resolve,
+    seconds after systemd has called the unit active. So the check waits for
+    the line the run prints once recovery has passed and its strategies have
+    started, read from this invocation's own journal so an earlier run's line
+    cannot answer for it. Until then the same main process must stay active
+    with no restart; one that exits, restarts or never says so in time fails.
+
+    ``require_ready`` is off for a rollback only: its target may be a release
+    built before the run printed the line, and refusing a rollback that is in
+    fact running would leave the operator with no way back at all. A crash or
+    restart still fails it, and a missing line is reported as a warning.
+
+    Root, unlike the old check: an unprivileged ssh user cannot read the
+    journal of a system unit.
+    """
+
     return Step(
-        "verify the bot stays running for 10 seconds",
-        _remote(server, "sh", "-c", _UNIT_STABILITY_CHECK, "--", unit_name),
+        VERIFY_STARTED_LABEL,
+        _sudo(
+            server,
+            "sh",
+            "-c",
+            _UNIT_STARTUP_CHECK,
+            "--",
+            unit_name,
+            LIVE_RUN_READY_LINE,
+            str(STARTUP_SIGNAL_TIMEOUT_SECONDS),
+            str(STARTUP_SETTLE_SECONDS),
+            "1" if require_ready else "0",
+        ),
     )
+
+
+def startup_failure_guidance(
+    plan: DeployPlan, *, manifest: Path, previous_candidate: str | None
+) -> tuple[str, ...]:
+    """What an operator can do when the restarted bot did not finish starting.
+
+    The unit has `Restart=on-failure`, so a release that cannot start keeps
+    retrying until systemd gives up; the bot is not trading meanwhile. The
+    previous candidate is still retained in the registry, and the unit it ran
+    under is kept beside the new one.
+    """
+
+    lines = [
+        f"the bot did not finish starting on {plan.candidate_digest or plan.release}; "
+        f"read why on {plan.server} with: sudo journalctl -u {plan.unit_name} -n 200",
+        f"the unit it replaced is kept at {(UNIT_DIRECTORY / plan.unit_name).as_posix()}.before",
+    ]
+    if previous_candidate is not None and previous_candidate != plan.candidate_digest:
+        lines.append(
+            "go back to the previous candidate with: "
+            + shlex.join(
+                (
+                    "ohlryn",
+                    "rollback",
+                    "--deploy",
+                    str(manifest),
+                    "--bot",
+                    plan.bot,
+                    "--to",
+                    previous_candidate,
+                )
+            )
+        )
+    else:
+        lines.append(
+            f"there is no previous candidate to go back to; stop it on {plan.server} with: "
+            f"sudo systemctl stop {plan.unit_name}"
+        )
+    return tuple(lines)
 
 
 def _sudo(server: ServerSettings, *argv: str) -> tuple[str, ...]:
@@ -1524,6 +1628,9 @@ __all__ = [
     "BundleFile",
     "DeployPlan",
     "ManagedEnvironmentFile",
+    "STARTUP_SETTLE_SECONDS",
+    "STARTUP_SIGNAL_TIMEOUT_SECONDS",
+    "VERIFY_STARTED_LABEL",
     "Step",
     "build_bundle",
     "build_deploy_plan",
@@ -1533,4 +1640,5 @@ __all__ = [
     "render_reference_timer",
     "render_reference_unit",
     "render_unit",
+    "startup_failure_guidance",
 ]

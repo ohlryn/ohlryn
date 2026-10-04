@@ -9,6 +9,7 @@ import os
 import shlex
 import subprocess
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import pytest
 from _bot_configs import BOT, write_bot
@@ -142,17 +143,42 @@ def test_candidate_plan_checks_before_activate_and_restart(tmp_path: Path) -> No
     assert plan.candidate_digest == candidate["digest"]
 
 
-def test_candidate_plan_waits_for_a_stable_bot_before_success(tmp_path: Path) -> None:
+def test_candidate_plan_waits_for_the_bot_to_finish_starting(tmp_path: Path) -> None:
+    from ohlryn.application.live.rollout import VERIFY_STARTED_LABEL
+
     plan, _candidate_document = _plan(tmp_path)
 
-    assert plan.steps[-1].label == "verify the bot stays running for 10 seconds"
+    assert plan.steps[-1].label == VERIFY_STARTED_LABEL
 
 
-@pytest.mark.parametrize("scenario", ["healthy", "stopped", "restarted"])
-def test_deploy_stability_check_rejects_a_startup_failure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str
-) -> None:
-    plan, _candidate_document = _plan(tmp_path)
+#: The signal timeout in these tests, shorter than the real one so a silent bot
+#: does not cost two minutes of scripted seconds; still past every ``ready_at``.
+_TEST_TIMEOUT = 45
+
+#: How the scenarios below behave, one second of the check per `sleep`.
+#: ``ready_at``: the tick from which this invocation's journal holds the line.
+#: ``inactive_at``/``new_pid_at``: when the unit leaves `active` or swaps process.
+_STARTUP_SCENARIOS = {
+    "ready": {"ready_at": 8},
+    "ready-late": {"ready_at": 40},
+    # The 2026-10-04 deploy: recovery refused the checkpoint at about eight
+    # seconds and the process was gone at twelve, two seconds after the old
+    # ten-second check had called it deployed.
+    "exits-after-12s": {"inactive_at": 12},
+    "restarted": {"new_pid_at": 3},
+    "alive-but-silent": {},
+    "an-earlier-run-was-ready": {"ready_at": 0, "invocation": "inv-old"},
+}
+
+
+def _run_startup_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step, scenario: str
+) -> tuple[subprocess.CompletedProcess[str], int]:
+    """Run the step's script here, against a scripted systemd and journal."""
+
+    from ohlryn.application.live.config import LIVE_RUN_READY_LINE
+
+    behaviour = _STARTUP_SCENARIOS[scenario]
     commands = tmp_path / "commands"
     commands.mkdir()
     ticks = tmp_path / "ticks"
@@ -162,36 +188,126 @@ def test_deploy_stability_check_rejects_a_startup_failure(
         "#!/bin/sh\n"
         'ticks=$(cat "$CHECK_TICKS")\n'
         'if [ "$1" = is-active ]; then\n'
-        '  if [ "$CHECK_SCENARIO" = stopped ] && [ "$ticks" -ge 3 ]; then\n'
-        "    echo failed; exit 3\n"
+        '  if [ -n "$INACTIVE_AT" ] && [ "$ticks" -ge "$INACTIVE_AT" ]; then\n'
+        "    echo activating; exit 3\n"
         "  fi\n"
         "  echo active; exit 0\n"
         "fi\n"
-        'if [ "$3" = MainPID ]; then\n'
-        '  if [ "$CHECK_SCENARIO" = restarted ] && [ "$ticks" -ge 3 ]; then\n'
-        "    echo 222\n"
-        "  else\n"
-        "    echo 111\n"
-        "  fi\n"
-        "else\n"
-        "  echo 0\n"
+        'case "$3" in\n'
+        "  MainPID)\n"
+        '    if [ -n "$NEW_PID_AT" ] && [ "$ticks" -ge "$NEW_PID_AT" ]; then echo 222;\n'
+        "    else echo 111; fi ;;\n"
+        "  InvocationID) echo inv-new ;;\n"
+        "  *) echo 0 ;;\n"
+        "esac\n"
+    )
+    journalctl = commands / "journalctl"
+    journalctl.write_text(
+        "#!/bin/sh\n"
+        'ticks=$(cat "$CHECK_TICKS")\n'
+        # Every run's lines unless asked for one invocation's, as journald does.
+        "match=$READY_INVOCATION\n"
+        'for argument in "$@"; do\n'
+        '  case "$argument" in _SYSTEMD_INVOCATION_ID=*) match=${argument#*=} ;; esac\n'
+        "done\n"
+        'echo "starting"\n'
+        'if [ "$match" = "$READY_INVOCATION" ] &&\n'
+        '   [ -n "$READY_AT" ] && [ "$ticks" -ge "$READY_AT" ]; then\n'
+        '  echo "$READY_LINE"\n'
         "fi\n"
     )
-    systemctl.chmod(0o755)
     sleep = commands / "sleep"
     sleep.write_text(
         '#!/bin/sh\nticks=$(cat "$CHECK_TICKS")\necho $((ticks + 1)) > "$CHECK_TICKS"\n'
     )
-    sleep.chmod(0o755)
+    for command in (systemctl, journalctl, sleep):
+        command.chmod(0o755)
     monkeypatch.setenv("PATH", f"{commands}:{os.environ['PATH']}")
     monkeypatch.setenv("CHECK_TICKS", str(ticks))
-    monkeypatch.setenv("CHECK_SCENARIO", scenario)
+    monkeypatch.setenv("READY_LINE", LIVE_RUN_READY_LINE)
+    monkeypatch.setenv("READY_INVOCATION", behaviour.get("invocation", "inv-new"))
+    for name, key in (
+        ("READY_AT", "ready_at"),
+        ("INACTIVE_AT", "inactive_at"),
+        ("NEW_PID_AT", "new_pid_at"),
+    ):
+        monkeypatch.setenv(name, str(behaviour.get(key, "")))
 
-    command = shlex.split(plan.steps[-1].argv[2])
+    ssh, _host, remote = step.argv
+    assert ssh == "ssh"
+    sudo, non_interactive, *command = shlex.split(remote)
+    assert (sudo, non_interactive) == ("sudo", "-n")
     result = subprocess.run(command, capture_output=True, text=True, check=False)
+    return result, int(ticks.read_text())
 
-    assert (result.returncode == 0) is (scenario == "healthy")
-    assert int(ticks.read_text()) == (10 if scenario == "healthy" else 3)
+
+@pytest.mark.parametrize(
+    ("scenario", "passes", "seconds"),
+    [
+        ("ready", True, 10),
+        ("ready-late", True, 40),
+        ("exits-after-12s", False, 12),
+        ("restarted", False, 3),
+        ("alive-but-silent", False, _TEST_TIMEOUT),
+        ("an-earlier-run-was-ready", False, _TEST_TIMEOUT),
+    ],
+)
+def test_deploy_succeeds_only_once_the_restarted_bot_says_it_finished_starting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    passes: bool,
+    seconds: int,
+) -> None:
+    """Alive is not started: a run can be up for seconds and then refuse its checkpoint."""
+
+    monkeypatch.setattr(
+        "ohlryn.application.live.rollout.STARTUP_SIGNAL_TIMEOUT_SECONDS", _TEST_TIMEOUT
+    )
+    plan, _candidate_document = _plan(tmp_path)
+
+    result, elapsed = _run_startup_check(tmp_path, monkeypatch, plan.steps[-1], scenario)
+
+    assert (result.returncode == 0) is passes, result.stderr
+    assert elapsed == seconds
+    if not passes:
+        assert result.stderr.strip()
+
+
+@pytest.mark.parametrize(
+    ("scenario", "passes", "warns"),
+    [
+        ("ready", True, False),
+        ("alive-but-silent", True, True),
+        ("exits-after-12s", False, False),
+        ("restarted", False, False),
+    ],
+)
+def test_rollback_tolerates_only_a_missing_line_from_an_older_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    passes: bool,
+    warns: bool,
+) -> None:
+    """A rollback target may predate the line; a crash or restart still fails it."""
+
+    from ohlryn.application.live.rollout import _verify_running_step
+
+    monkeypatch.setattr(
+        "ohlryn.application.live.rollout.STARTUP_SIGNAL_TIMEOUT_SECONDS", _TEST_TIMEOUT
+    )
+    plan, _candidate_document = _plan(tmp_path)
+    step = _verify_running_step(
+        SimpleNamespace(host="ops@example"),  # type: ignore[arg-type]
+        plan.unit_name,
+        require_ready=False,
+    )
+
+    result, _elapsed = _run_startup_check(tmp_path, monkeypatch, step, scenario)
+
+    assert (result.returncode == 0) is passes, result.stderr
+    assert ("warning:" in result.stderr) is warns
 
 
 def test_candidate_plan_installs_environment_before_doctor(tmp_path: Path) -> None:
@@ -620,6 +736,74 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
     assert "Failed in [1/4] Ship release at step 1/" in captured.err
     assert "Receipt:" in captured.err
     assert "Deployment complete:" not in captured.out
+
+
+@pytest.mark.parametrize("previous", ["a" * 64, None], ids=["previous-candidate", "first-deploy"])
+def test_a_bot_that_does_not_finish_starting_fails_the_deploy_with_a_way_back(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    previous: str | None,
+) -> None:
+    """The failed restart is reported as one, with what was kept to go back to."""
+
+    from ohlryn.application.live.rollout import VERIFY_STARTED_LABEL
+    from ohlryn.cli import main
+
+    _manifest_document, plan, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: None if previous is None else {"active": {"candidate_digest": previous}},
+    )
+
+    def fail_the_startup_check(argv, **_kwargs):
+        failed = tuple(argv) == plan.steps[-1].argv
+        return subprocess.CompletedProcess(
+            argv,
+            1 if failed else 0,
+            stdout="",
+            stderr="ohlryn-bot-bot_a.service stopped or restarted 12s after the restart"
+            if failed
+            else "",
+        )
+
+    monkeypatch.setattr(subprocess, "run", fail_the_startup_check)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda _server, _receipt: None,
+    )
+    receipts = tmp_path / "receipts"
+    manifest_path = tmp_path / "deploy.toml"
+
+    assert (
+        main(
+            [
+                "deploy",
+                "apply",
+                "--deploy",
+                str(manifest_path),
+                "--bot",
+                "bot_a",
+                "--candidate",
+                candidate["digest"],
+                "--receipt-dir",
+                str(receipts),
+                "--yes",
+            ]
+        )
+        == 1
+    )
+    receipt = json.loads(next(receipts.glob("*.json")).read_text(encoding="utf-8"))
+    assert receipt["status"] == "failed"
+    assert receipt["failed_step"]["label"] == VERIFY_STARTED_LABEL
+    err = capsys.readouterr().err
+    assert "12s after the restart" in err
+    assert f"/etc/systemd/system/{plan.unit_name}.before" in err
+    if previous is None:
+        assert "no previous candidate" in err
+        assert f"sudo systemctl stop {plan.unit_name}" in err
+    else:
+        assert f"ohlryn rollback --deploy {manifest_path} --bot bot_a --to {previous}" in err
 
 
 def _exec_start(unit_text: str) -> list[str]:

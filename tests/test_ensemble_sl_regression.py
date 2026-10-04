@@ -13,6 +13,7 @@ from ohlryn.live import (
     OrderSide,
 )
 from ohlryn.live.exchange.base import STEP_TOLERANCE, floor_to_step
+from ohlryn.models.trade import OrderType
 
 
 class HoldWithStop(fixture._StoppedStrategy):
@@ -864,6 +865,93 @@ async def test_stop_below_venue_minimum_is_reported_without_submission(caplog):
         )
         == "90:0.1"
     )
+
+
+async def _restarted_with_a_recorded_shortfall(*, price: float, minimum: float | None):
+    """A 0.1 lot whose stop an earlier release recorded as too small to place.
+
+    The shape a live account restarted into on 2026-10-04: its previous release
+    had sized the venue stop of a float-residue lot to zero and recorded the
+    shortfall; the new one sizes the same lot to a full step.
+    """
+
+    frame = fixture.candles()
+    venue = fixture.ReplayVenue(frame)
+    venue.price_override = price
+    if minimum is not None:
+        venue.min_order_quantity_override = minimum
+    book = fixture._RestingBook()
+    store = fixture.MemoryTradeStore()
+    ledger = fixture.LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=0.1,
+        price=100.0,
+        at=fixture.EPOCH,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    position = ledger.position(fixture.PAIR, fixture.STRATEGY_ID)
+    position.set_custom_data("live_venue_protection_shortfall:vsl", "90:0")
+    await store.save_trade(position)
+    driver = await fixture._started(
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="both"
+    )
+    driver._strategy.stop_at = 90.0
+    now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    commands = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    return commands, ledger.position(fixture.PAIR, fixture.STRATEGY_ID), now
+
+
+async def _protection_alerts(tmp_path, position, now) -> list[str]:
+    from ohlryn.application.live.trade_notifications import (
+        NotificationJournal,
+        project_protection,
+    )
+
+    sent: list[str] = []
+    await project_protection(
+        NotificationJournal(tmp_path / "notifications.sqlite3"),
+        position,
+        (),
+        now,
+        sent.append,
+        suppress_change=False,
+    )
+    return [message for message in sent if "보호 실패" in message]
+
+
+@pytest.mark.parametrize(
+    ("price", "placed"),
+    [(120.0, OrderType.STOP_MARKET), (80.0, OrderType.MARKET)],
+    ids=["above-the-stop", "stop-breached"],
+)
+async def test_a_shortfall_recorded_by_an_earlier_release_raises_no_alert_once_placeable(
+    tmp_path, price, placed
+):
+    """The stop is placeable now; the record of it being too small is not the news.
+
+    Breached, the venue stop is never looked at again -- the local close takes
+    over -- so nothing else would have cleared the record before the alert
+    read it, minutes before the lot was closed.
+    """
+
+    commands, position, now = await _restarted_with_a_recorded_shortfall(price=price, minimum=None)
+
+    assert [command.intent.order_type for command in commands] == [placed]
+    assert position.get_custom_data("live_venue_protection_shortfall:vsl") is None
+    assert await _protection_alerts(tmp_path, position, now) == []
+
+
+async def test_a_stop_still_below_the_venue_minimum_after_a_restart_is_still_reported(tmp_path):
+    commands, position, now = await _restarted_with_a_recorded_shortfall(price=120.0, minimum=0.2)
+
+    assert commands == ()
+    assert position.get_custom_data("live_venue_protection_shortfall:vsl") == "90:0.1"
+    (alert,) = await _protection_alerts(tmp_path, position, now)
+    assert "최소 주문 수량" in alert
 
 
 async def test_lot_step_stop_follows_partial_exits_down_to_the_last_lot():

@@ -31,7 +31,7 @@ from typing import Any, Protocol, cast
 
 from ohlryn.application.accounts import AccountLock, account_fingerprint_of
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
-from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.config import LIVE_RUN_READY_LINE, load_live_run_config
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.control_runner import (
     CommandOwner,
@@ -268,7 +268,12 @@ async def run_live_application(
     application = LiveApplication(composition, clock=clock or SystemClock())
     for service in attach(application) if attach is not None else ():
         application.attach(service)
-    summary = await application.run(max_ticks=max_ticks)
+    # Printed rather than logged: the deploy reads this line from the journal
+    # to tell a restart that took from one still on its way to failing, and a
+    # log level or a notifier that keeps its own lines must not hide it.
+    summary = await application.run(
+        max_ticks=max_ticks, on_ready=lambda: print(LIVE_RUN_READY_LINE, flush=True)
+    )
     if summary.unmanaged_orders:
         print(f"unmanaged orders observed and left untouched: {summary.unmanaged_orders}")
     print(
@@ -583,7 +588,20 @@ class LiveApplication:
             return slice_rows(instrument_id, since=since, limit=limit)
         return None
 
-    async def run(self, *, max_ticks: int | None = None) -> LiveRunSummary:
+    async def run(
+        self,
+        *,
+        max_ticks: int | None = None,
+        on_ready: Callable[[], None] | None = None,
+    ) -> LiveRunSummary:
+        """Open, recover, start every strategy, drive, and close one live process.
+
+        ``on_ready`` is called once, when recovery has passed and every strategy
+        has started -- the moment this run starts ticking. A process supervisor
+        reads that as "the restart took"; until then a run that is still alive
+        may yet refuse its checkpoint and exit.
+        """
+
         config = self._composition.config
         recorder: RuntimeObservationRecorder | None = None
         try:
@@ -677,6 +695,7 @@ class LiveApplication:
                         instruments=instruments,
                         instrument_symbols=instrument_symbols,
                         max_ticks=max_ticks,
+                        on_ready=on_ready,
                     )
                 except Exception as exc:
                     await announce(notifier, "error", f"live run failed to start: {exc}")
@@ -707,6 +726,7 @@ class LiveApplication:
         instruments: Sequence[str],
         instrument_symbols: InstrumentSymbols,
         max_ticks: int | None,
+        on_ready: Callable[[], None] | None = None,
     ) -> LiveRunSummary:
         """Everything a run acquires once there is somewhere to report it."""
 
@@ -934,6 +954,8 @@ class LiveApplication:
                 f"{'enabled' if self._composition.gate.orders_enabled else 'disabled'}",
             )
             stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
+            if on_ready is not None:
+                on_ready()
             await self._record(lambda: recorder.running(at=self._clock.now()))
             monitor = RuntimeMonitorRecorder(store)
             self._monitor = monitor
@@ -1175,6 +1197,18 @@ class LiveApplication:
                 if not self._composition.gate.orders_enabled:
                     logger.warning(
                         "read-only startup cannot resolve managed order %s; it remains unresolved",
+                        order.client_order_id,
+                    )
+                    continue
+                if coordinator.may_never_have_been_placed(order.client_order_id):
+                    # Refusing to start would also stop the tick loop, the only
+                    # thing that closes such an order once the denial has held
+                    # and the account agrees -- a run that restarts into it
+                    # would never start again.
+                    logger.warning(
+                        "the venue has no record of managed order %s, which it never "
+                        "acknowledged; it stays open until the venue keeps denying it and "
+                        "the account agrees it never filled",
                         order.client_order_id,
                     )
                     continue
@@ -1539,6 +1573,11 @@ class LiveApplication:
                     and current.status.is_terminal
                     and not coordinator.has_pending_fill_projection(snapshot.client_order_id)
                 ):
+                    continue
+                if coordinator.may_never_have_been_placed(snapshot.client_order_id):
+                    # Failing here would fail the audit that follows, and that
+                    # audit's position match is what lets the tick loop close
+                    # this order: the two would wait on each other forever.
                     continue
                 raise LiveVenueError(
                     f"managed order {snapshot.client_order_id!r} could not be resolved "

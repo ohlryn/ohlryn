@@ -759,7 +759,8 @@ candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 mani
 3. 옛 프로세스가 도는 동안 `live doctor`를 실행한다.
 4. candidate를 활성화하고 systemd unit을 설치한다.
 5. needrestart 제외 규칙을 설치하고 검증한다.
-6. 재시작한 뒤 unit이 active인지 확인한다.
+6. 재시작한 뒤 같은 unit 프로세스가 active를 유지한 채 run이 시작 완료(복구 통과, 모든 전략
+   시작)를 출력할 때까지 기다린다.
 
 로컬 봇은 `ohlryn live run --deploy ...`로 실행하며 원격 deploy 대상이 아니다.
 다른 writer에서 계좌를 옮기는 것은 여전히 별도의 운영 전환이다.

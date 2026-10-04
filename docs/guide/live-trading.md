@@ -810,7 +810,8 @@ The remote order is **ship, check, then restart**:
 3. run `live doctor` while the old process still runs;
 4. activate the candidate and install the systemd unit;
 5. install and verify the needrestart exclusion;
-6. restart and verify that the same unit process stays active for 10 seconds.
+6. restart and wait until the run prints that it finished starting (recovery
+   passed, every strategy started) while the same unit process stays active.
 
 A local bot is run with `ohlryn live run --deploy ...`; it is not a remote
 deployment target. Moving an account away from another writer is still a
