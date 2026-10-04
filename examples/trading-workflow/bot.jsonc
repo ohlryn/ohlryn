@@ -44,9 +44,9 @@
       "id": "momentum-btc",
       "class_name": "MomentumStrategy",
       "instruments": ["BTC/USDT:USDT"],
+      "required_history_bars": 200,
       "live": {
-        "informative_timeframes": [],
-        "required_history_bars": 200
+        "informative_timeframes": []
       },
       "calendar": "always_open",
       "strategy_params": {

@@ -57,9 +57,9 @@ BOT: dict[str, Any] = {
             "class_name": "MomentumStrategy",
             "instruments": ["BTC/USDT:USDT"],
             "timeframe": "1h",
+            "required_history_bars": 200,
             "live": {
                 "informative_timeframes": [],
-                "required_history_bars": 200,
             },
             "strategy_params": {"lookback": 20, "stake_amount": 100.0},
             "capital_weight": 1.0,
@@ -89,7 +89,6 @@ def with_strategy(**changes: Any) -> dict[str, Any]:
         changes["required_history_bars"] = requirements["required_history_bars"]
     live_fields = {
         "informative_timeframes",
-        "required_history_bars",
         "instrument_universe",
         "safety_limits",
         "verified_run",

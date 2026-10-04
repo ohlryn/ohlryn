@@ -75,7 +75,23 @@ settings) and `history_fingerprint`, a digest of every stored candle and funding
 row opening at or before `timestamp`. `null` means the run had no such bar, for
 example a position held from its second bar to the end, or a checkpoint resume
 that held one through all it replayed. Readers that do not know the field
-ignore it. Refreshes record it; none restarts from it yet.
+ignore it.
+
+A strategy without its own checkpoint restarts there when new data arrives: a
+fresh engine and strategy run from `timestamp` with `equity` as cash, loading
+the strategy's warmup (`max(1000, required_history_bars, warmup_bars)`) before
+it. What was published up to the flat point is kept, the run's trades follow
+it with their order numbers continued, and drawdown is recomputed over the
+joined curve. The refresh logs `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`.
+It replays everything instead, and says why, when the flat point is missing,
+`null`, malformed, more than 30 days old, recorded by another producer or under
+other settings, or when any stored row at or before it has changed.
+
+The first restart for a producer also runs the full replay and publishes that,
+recording `refresh.flat_restart_verified` only if the two match exactly. After
+that the existing weekly audit compares them. A mismatch either time writes the
+existing resume-policy latch, and that strategy replays in full until the
+producer changes.
 
 ## Dynamic historical universe
 

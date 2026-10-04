@@ -112,6 +112,7 @@
           "$ref": "../../backtest/v1/common.schema.json#/$defs/costModel"
         },
         "calendar": {"$ref": "../../backtest/v1/common.schema.json#/$defs/calendar"},
+        "required_history_bars": {"$ref": "../../backtest/v1/common.schema.json#/$defs/requiredHistoryBars"},
         "live": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyLive"}
       },
       "required": ["id", "class_name", "instruments", "timeframe"],

@@ -78,7 +78,7 @@ class TestSearch:
     def test_search_uses_the_shared_strategy_timeframe(self) -> None:
         document = json.loads(_config_text())
         strategy = document["strategies"][0]
-        strategy["live"] = {"required_history_bars": 40}
+        strategy["required_history_bars"] = 40
         result = search(_spec(), config_text=json.dumps(document), config_root=_EXAMPLE)
 
         assert any(outcome.decided for outcome in result.outcomes)

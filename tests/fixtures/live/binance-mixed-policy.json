@@ -34,9 +34,9 @@
       "class_name": "MomentumStrategy",
       "instruments": ["BTC/USDT:USDT"],
       "timeframe": "1h",
+      "required_history_bars": 2,
       "live": {
         "informative_timeframes": [],
-        "required_history_bars": 2,
         "execution_policy": {
           "orders": {
             "order_type": "LIMIT",
@@ -54,9 +54,9 @@
       "class_name": "CrossoverStrategy",
       "instruments": ["BTC/USDT:USDT"],
       "timeframe": "1h",
+      "required_history_bars": 2,
       "live": {
-        "informative_timeframes": [],
-        "required_history_bars": 2
+        "informative_timeframes": []
       },
       "strategy_params": {},
       "capital_weight": 0.5,

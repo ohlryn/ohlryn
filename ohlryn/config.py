@@ -274,7 +274,6 @@ _OPAQUE_PROFILE_FIELDS = _PROFILE_FIELDS - _REQUIRED_PROFILE_FIELDS
 _STRATEGY_LIVE_FIELDS = frozenset(
     {
         "informative_timeframes",
-        "required_history_bars",
         "instrument_universe",
         "safety_limits",
         "verified_run",
@@ -653,6 +652,11 @@ def _load_strategy_payload(value: object, label: str) -> StrategyConfig:
     live = payload.pop("live", None)
     if live is not None:
         live = _require_mapping(live, f"{label} live")
+        if "required_history_bars" in live:
+            raise SpecValidationError(
+                f"{label} live required_history_bars is now a strategy setting: "
+                "state required_history_bars beside timeframe"
+            )
         unknown = sorted(set(live) - _STRATEGY_LIVE_FIELDS)
         if unknown:
             raise SpecValidationError(f"unknown {label} live field: {unknown[0]}")

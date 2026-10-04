@@ -31,9 +31,9 @@
       "class_name": "MomentumStrategy",
       "instruments": ["BTC/USDT:USDT"],
       "timeframe": "15m",
+      "required_history_bars": {"15m": 640, "1h": 160, "4h": 40},
       "live": {
-        "informative_timeframes": ["1h", "4h"],
-        "required_history_bars": {"15m": 640, "1h": 160, "4h": 40}
+        "informative_timeframes": ["1h", "4h"]
       },
       "strategy_params": {},
       "capital_weight": 0.5,
@@ -44,9 +44,9 @@
       "class_name": "CrossoverStrategy",
       "instruments": ["PAXG/USDT:USDT"],
       "timeframe": "1h",
+      "required_history_bars": 200,
       "live": {
-        "informative_timeframes": [],
-        "required_history_bars": 200
+        "informative_timeframes": []
       },
       "strategy_params": {},
       "capital_weight": 0.5,

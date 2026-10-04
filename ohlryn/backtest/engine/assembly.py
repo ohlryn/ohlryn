@@ -97,6 +97,9 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         # read here to build the per-pair session map the loop walks.
         "calendar",
         "data",
+        # Closed candles the strategy reads before it decides. A run that starts
+        # after its data begins loads at least this many first.
+        "required_history_bars",
         # Stated in the same document and read by a live run rather than here.
         # Accepted rather than refused because one document describes one bot:
         # a simulation that rejected the fields its own deployment needs would
@@ -388,6 +391,32 @@ def _declared_timeframe(declared: Mapping[str, Any]) -> Any:
     return None
 
 
+def _history_bars(
+    payload: Mapping[str, Any], requirements: Mapping[str, Any], informative: tuple[str, ...]
+) -> int | dict[str, int]:
+    """The history this run loads before its start, for the timeframes it reads.
+
+    A per-timeframe statement may also name timeframes only a live run fetches;
+    a simulation takes the ones it reads and needs each of those named.
+    """
+
+    if "required_history_bars" in payload and "required_history_bars" in requirements:
+        raise EngineAssemblyError(
+            "strategy states required_history_bars and data_requirements."
+            "required_history_bars; state it once"
+        )
+    value = _plain(
+        payload.get("required_history_bars", requirements.get("required_history_bars", 0))
+    )
+    if not isinstance(value, dict):
+        return value
+    timeframes = (payload["timeframe"], *informative)
+    missing = [timeframe for timeframe in timeframes if timeframe not in value]
+    if missing:
+        raise EngineAssemblyError(f"required_history_bars names no value for {missing}")
+    return {timeframe: value[timeframe] for timeframe in timeframes}
+
+
 def _rate(component: Any) -> float:
     return float(component.rate) if component.enabled else 0.0
 
@@ -637,16 +666,14 @@ def _strategy_run(
         ]
     source = payload.get("data") or {}
     source_exchange = source.get("exchange")
+    requirements = payload.get("data_requirements") or {}
+    informative = tuple(requirements.get("informative_timeframes", ()))
     return StrategyRun(
         timeframe=payload["timeframe"],
         pairs=list(payload["instrument_ids"]),
         strategy_cls=strategy_types[payload["class_name"]],
-        informative_timeframes=tuple(
-            (payload.get("data_requirements") or {}).get("informative_timeframes", ())
-        ),
-        required_history_bars=_plain(
-            (payload.get("data_requirements") or {}).get("required_history_bars", 0)
-        ),
+        informative_timeframes=informative,
+        required_history_bars=_history_bars(payload, requirements, informative),
         strategy_params=parameters or None,
         pair_params=_plain(payload.get("pair_params") or {}) or None,
         capital_weight=float(payload.get("capital_weight", 1.0)),

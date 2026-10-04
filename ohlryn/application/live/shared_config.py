@@ -252,13 +252,13 @@ _ENTRY_FIELDS = frozenset(
         "cost_model",
         "parameter_schedule",
         "calendar",
+        "required_history_bars",
         "live",
     }
 )
 _LIVE_FIELDS = frozenset(
     {
         "informative_timeframes",
-        "required_history_bars",
         "instrument_universe",
         "safety_limits",
         "verified_run",
@@ -317,7 +317,15 @@ def strategy_settings(
         )
     _closed(entry, _MANIFEST_ENTRY_FIELDS if manifest else _ENTRY_FIELDS, label)
     live = _object(entry.get("live", {}), f"{label} live")
-    _closed(live, _LIVE_FIELDS, f"{label} live")
+    if "required_history_bars" in live and not manifest:
+        raise LiveConfigError(
+            f"{label} live required_history_bars is now a strategy setting: "
+            "state required_history_bars beside timeframe"
+        )
+    # A run published before then still states it there.
+    _closed(
+        live, _LIVE_FIELDS | ({"required_history_bars"} if manifest else set()), f"{label} live"
+    )
     execution = _object(document.get("execution_policy", {}), "bot config execution_policy")
 
     def stated(name: str, fallback: object = None) -> object:
@@ -451,9 +459,12 @@ def _entry_requirements(
 ) -> StrategyDataRequirements:
     """What candles this strategy needs, however the entry chose to say it.
 
-    ``timeframe`` is shared with backtesting. Informative series and the amount
-    of closed history to retain are live-only acquisition concerns, so they
-    live in the nested block and never enter a backtest spec fingerprint.
+    ``timeframe`` and ``required_history_bars`` are shared with backtesting: how
+    much closed history a strategy reads is the strategy's own fact, which a
+    backtest starting after its data begins needs as much as a live run does.
+    Informative series are a live-only acquisition concern and stay in the
+    nested block. A published run that predates the shared field states the
+    history depth in the nested block instead.
     """
 
     primary = _timeframe(entry.get("timeframe"), f"{label} timeframe")
@@ -464,9 +475,9 @@ def _entry_requirements(
         _timeframe(value, f"{label} live informative_timeframes") for value in informative
     )
     bars = _history_bars(
-        live.get("required_history_bars", 0),
+        entry.get("required_history_bars", live.get("required_history_bars", 0)),
         (primary, *informative_timeframes),
-        f"{label} live required_history_bars",
+        f"{label} required_history_bars",
     )
     return StrategyDataRequirements(
         primary_timeframe=primary,

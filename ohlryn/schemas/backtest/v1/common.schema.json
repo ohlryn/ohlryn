@@ -88,6 +88,18 @@
       },
       "additionalProperties": false
     },
+    "requiredHistoryBars": {
+      "$comment": "Closed candles a strategy reads before it decides: a backtest loads at least this many before its start, a live run retains them. A per-timeframe object names the primary and every live informative timeframe; the live loader enforces that, since JSON Schema cannot compare it with sibling values.",
+      "anyOf": [
+        {"type": "integer", "minimum": 0},
+        {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "#/$defs/timeframe"},
+          "additionalProperties": {"type": "integer", "minimum": 0}
+        }
+      ]
+    },
     "strategyLive": {
       "type": "object",
       "properties": {
@@ -95,17 +107,6 @@
           "type": "array",
           "items": {"$ref": "#/$defs/timeframe"},
           "uniqueItems": true
-        },
-        "required_history_bars": {
-          "anyOf": [
-            {"type": "integer", "minimum": 0},
-            {
-              "type": "object",
-              "minProperties": 1,
-              "propertyNames": {"$ref": "#/$defs/timeframe"},
-              "additionalProperties": {"type": "integer", "minimum": 0}
-            }
-          ]
         },
         "instrument_universe": {"$ref": "#/$defs/instrumentUniverse"},
         "safety_limits": {
@@ -142,6 +143,9 @@
         },
         "parameter_schedule": {
           "$ref": "#/$defs/parameterSchedule"
+        },
+        "required_history_bars": {
+          "$ref": "#/$defs/requiredHistoryBars"
         },
         "live": {
           "$ref": "#/$defs/strategyLive"

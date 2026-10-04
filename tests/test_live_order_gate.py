@@ -466,7 +466,7 @@ def test_live_order_policy_is_not_part_of_the_backtest_attestation(tmp_path: Pat
     ],
     ids=["calendar", "primary-timeframe", "history", "informative-timeframe"],
 )
-def test_backtest_attestation_covers_shared_fields_but_not_live_data_requirements(
+def test_backtest_attestation_covers_timeframe_and_calendar_but_not_history_or_series(
     tmp_path: Path, change: dict, refused: bool
 ) -> None:
     from ohlryn.application.live.errors import LiveVerificationError
@@ -478,11 +478,9 @@ def test_backtest_attestation_covers_shared_fields_but_not_live_data_requirement
     document["strategies"][0].update(change)
     if requirements is not None:
         document["strategies"][0]["timeframe"] = requirements["primary_timeframe"]
-        document["strategies"][0]["live"].update(
-            {
-                "informative_timeframes": requirements.get("informative_timeframes", []),
-                "required_history_bars": requirements["required_history_bars"],
-            }
+        document["strategies"][0]["required_history_bars"] = requirements["required_history_bars"]
+        document["strategies"][0]["live"]["informative_timeframes"] = requirements.get(
+            "informative_timeframes", []
         )
     path.write_text(json.dumps(document))
 
@@ -491,6 +489,19 @@ def test_backtest_attestation_covers_shared_fields_but_not_live_data_requirement
             compose_live_run(load_live_run_config(path))
     else:
         assert compose_live_run(load_live_run_config(path)).gate.orders_enabled
+
+
+def test_a_run_published_with_history_in_its_live_block_still_verifies(tmp_path: Path) -> None:
+    # Runs published before the history depth became a strategy setting state
+    # it in the nested live block; the receipts naming them stay good.
+    composition = _authorized_composition(tmp_path)
+    path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    (entry,) = manifest["spec"]["strategies"]
+    entry["live"] = {"required_history_bars": entry.pop("required_history_bars")}
+    path.write_text(json.dumps(manifest))
+
+    assert compose_live_run(composition.config).gate.orders_enabled
 
 
 def test_orders_require_a_manifest_with_strategy_settings(tmp_path: Path) -> None:
@@ -512,7 +523,7 @@ def test_orders_accept_equivalent_history_and_calendar_defaults(tmp_path: Path) 
     document = json.loads(path.read_text())
     strategy = document["strategies"][0]
     del strategy["calendar"]  # implicit always_open
-    strategy["live"]["required_history_bars"] = {"1h": 200}
+    strategy["required_history_bars"] = {"1h": 200}
     path.write_text(json.dumps(document))
 
     assert compose_live_run(load_live_run_config(path)).gate.orders_enabled

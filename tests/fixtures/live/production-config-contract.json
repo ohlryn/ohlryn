@@ -39,9 +39,9 @@
       "class_name": "ProductionStrategy",
       "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
       "timeframe": "1h",
+      "required_history_bars": 20,
       "live": {
         "informative_timeframes": [],
-        "required_history_bars": 20,
         "instrument_universe": {
           "source": "exchange",
           "quote": "USDT",

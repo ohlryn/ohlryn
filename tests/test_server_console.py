@@ -58,9 +58,9 @@ def bot_document(root, workspace) -> dict:
                 "id": "fixture",
                 "class_name": "FixtureStrategy",
                 "timeframe": "1h",
+                "required_history_bars": 1000,
                 "live": {
                     "informative_timeframes": [],
-                    "required_history_bars": 1000,
                     "stop_loss": "local",
                     "take_profit": "local",
                     "entry_lead_seconds": 0.0,

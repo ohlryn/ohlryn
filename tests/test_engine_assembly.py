@@ -1037,6 +1037,21 @@ def test_a_stated_start_governs_even_without_a_stated_end(workspace: Path) -> No
     assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T05:00", tz="UTC")
 
 
+def test_the_history_a_strategy_reads_sets_the_warmup_a_late_start_loads(
+    workspace: Path,
+) -> None:
+    def runs(history):
+        document = _spec_document()
+        document["strategies"][0]["required_history_bars"] = history
+        return _build(workspace, document).strategy_runs[0].required_history_bars
+
+    assert runs(1500) == 1500
+    # Timeframes only a live run fetches are not this run's to load.
+    assert runs({"1h": 1500, "4h": 300}) == {"1h": 1500}
+    with pytest.raises(EngineAssemblyError, match=r"no value for \['1h'\]"):
+        runs({"4h": 300})
+
+
 def test_a_window_that_does_not_advance_is_refused(workspace: Path) -> None:
     document = _spec_document()
     document["data"]["start"] = "2026-01-01T04:00:00Z"

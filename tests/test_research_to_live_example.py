@@ -50,11 +50,11 @@ def test_research_publishes_the_training_winner_and_keeps_orders_disabled(
     require_verified(config.strategies, config.workspace, config.execution_policy)
 
 
-def test_published_run_does_not_attest_changed_live_history(
+def test_published_run_does_not_attest_changed_history_depth(
     research_output: Path, tmp_path: Path
 ) -> None:
     document = json.loads((research_output / "bot.json").read_text())
-    document["strategies"][0]["live"]["required_history_bars"] = 400
+    document["strategies"][0]["required_history_bars"] = 400
     path = tmp_path / "changed.json"
     path.write_text(json.dumps(document))
     config = load_live_run_config(path)

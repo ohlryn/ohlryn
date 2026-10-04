@@ -175,7 +175,8 @@ example directory. Its demo connector is offline and orders stay disabled:
     "id": "demo-momentum", "class_name": "MomentumStrategy",
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
     "timeframe": "1h",
-    "live": {"informative_timeframes": [], "required_history_bars": 200},
+    "required_history_bars": 200,
+    "live": {"informative_timeframes": []},
     "strategy_params": {"lookback": 20, "stake_amount": 100.0},
     "capital_weight": 1.0
   }]
@@ -310,9 +311,9 @@ Both modes read it. The following is one entry, not a standalone config:
   "instruments": ["BTC/USDT:USDT"],
   "calendar": "always_open",
   "timeframe": "1h",
+  "required_history_bars": 200,
   "live": {
     "informative_timeframes": [],
-    "required_history_bars": 200,
     "stop_loss": "both"
   },
   "capital_weight": 1.0
@@ -327,8 +328,8 @@ Both modes read it. The following is one entry, not a standalone config:
 | `instruments` | What it trades. A bare id in canonical `BASE/QUOTE`/`BASE/QUOTE:QUOTE` form or a full instrument object |
 | `calendar` | Which sessions it may trade in. Defaults to `always_open` |
 | `timeframe` | The candles both backtest and live execution decide on |
+| `required_history_bars` | Closed candles the strategy reads before it decides. Live execution keeps this many; a backtest that starts after its data begins loads at least this many first. A scalar applies to every declared timeframe; a map states the primary and each informative timeframe exactly once |
 | `live.informative_timeframes` | Coarser frames live acquisition also reads. Each is refreshed at its declared history budget |
-| `live.required_history_bars` | Closed-candle history live execution keeps. A scalar applies to every declared timeframe; a map states each primary/informative timeframe exactly once |
 | `capital_weight` | Fraction of startup account equity made available to this strategy |
 | `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
 | `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
@@ -429,9 +430,9 @@ not reconstruct in an adapter:
       "end": "2026-09-02T00:00:00Z",
       "params": {"lookback": 30}
     }],
+    "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
     "live": {
       "informative_timeframes": ["4h", "1d"],
-      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
       "instrument_universe": {
         "source": "exchange", "quote": "USDT", "contract": "perpetual",
         "status": "trading", "refresh_interval_seconds": 300
@@ -1190,7 +1191,7 @@ Being honest about the edge of the evidence is part of the contract:
 - **Venue cost history has a hard edge.** A worker or backfill cannot reconstruct
   rows the exchange no longer serves. Those ranges remain unavailable rather
   than being filled from a configured simulation rate.
-- **`required_history_bars` is load-bearing live and is not in research.** A
+- **`required_history_bars` is a strategy setting both modes read.** A
   scalar is normalized to the same budget for every declared timeframe. A map
   must name the primary and every informative timeframe exactly once; missing
   and unrelated keys are refused by the loader before a connector opens. JSON
@@ -1202,10 +1203,12 @@ Being honest about the edge of the evidence is part of the contract:
   candle at the venue boundary. That budget is what the *first* read of a
   series costs; every read after it asks only for the intervals that have
   closed since, so a long-lived run pays the declared window once per series
-  rather than once per tick. A backtest walks its whole run window
-  regardless, so a depth declared smaller than a strategy's real lookback can
-  leave an indicator empty only in live. `live doctor` prints every resolved
-  budget; check each against the longest window that series serves.
+  rather than once per tick. A backtest that starts at its first candle walks
+  the whole window regardless, so a depth declared smaller than a strategy's
+  real lookback can leave an indicator empty only in live -- or in a backtest
+  that starts later, such as a reference restarted from a flat point. `live
+  doctor` prints every resolved budget; check each against the longest window
+  that series serves. Stated inside `live` it is refused, with where it moved.
 - **A calendar is applied, and it is the strategy config's own.** The driver
   filters candles into the declared sessions with the same function a backtest
   filters with, and refuses to send an order while that calendar is shut. What

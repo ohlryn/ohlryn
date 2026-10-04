@@ -7,17 +7,24 @@ imported it from ``vector_backtester.simulator``; here it comes from
 Ohlryn's own canonical report machinery with nothing Vector-specific in it.
 Every other rule -- the resume-disable latch, the weekly full-vs-resume parity
 audit, generation retention -- is unchanged.
+
+A strategy without its own checkpoint can still skip most of the replay: a
+refresh restarts from the flat point the previous one recorded and keeps what
+it published before it (``FlatRestart``). The same latch and weekly audit
+govern it, and its first use is audited too.
 """
 
 from __future__ import annotations
 
 import json
 from dataclasses import dataclass, field
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 __all__ = [
+    "FlatRestart",
     "ReferenceExecution",
     "audit_due",
     "checkpoint_path",
@@ -25,6 +32,7 @@ __all__ = [
     "publish_generation",
     "refresh_metadata",
     "run_checkpointed",
+    "run_flat_restart",
 ]
 
 
@@ -44,6 +52,26 @@ class ReferenceExecution:
     last_audit_at: str | None = None
     audit: dict | None = None
     flat_point: dict | None = None
+    # The producer whose flat-point restarts have matched a full run once.
+    flat_verified: str | None = None
+
+
+@dataclass(frozen=True)
+class FlatRestart:
+    """A refresh replayed from a recorded flat point rather than from the start.
+
+    ``spec`` starts at the flat point with the equity there as its cash. What
+    was published up to the flat point is kept as it is: ``trades`` and
+    ``equity`` are exactly that prefix, and ``order_offset`` the last order
+    number in it, which the restarted run's own numbering continues from.
+    """
+
+    spec: Any
+    at: datetime
+    point: dict
+    trades: list
+    equity: list
+    order_offset: int
 
 
 def checkpoint_path(reference_path: Path, generation: str) -> Path:
@@ -110,8 +138,73 @@ def run_checkpointed(
     )
 
 
+def _renumbered(trade: dict, offset: int) -> dict:
+    orders = [
+        {
+            **order,
+            "order_id": str(int(order["order_id"]) + offset),
+            "client_order_id": str(int(order["client_order_id"]) + offset),
+        }
+        for order in trade["orders"]
+    ]
+    return {**trade, "orders": orders}
+
+
+def _instant(value: str) -> datetime:
+    return datetime.fromisoformat(value).astimezone(UTC)
+
+
+def run_flat_restart(restart: FlatRestart, *, config_root, data_dir, producer, generation):
+    """Replay from the flat point and append it to what was published before.
+
+    The run loads its warmup before the flat point as any late-starting run
+    does; whether that reaches what the indicators read is what the audit
+    checks. The engine's own continuation is not kept -- it describes a run
+    that began at the flat point, not the published one.
+    """
+    import pandas as pd
+
+    from ohlryn.application.reference.report_projection import calculate_trade_mdd
+
+    result = run_checkpointed(
+        restart.spec,
+        config_root=config_root,
+        data_dir=data_dir,
+        producer=producer,
+        generation=generation,
+    )
+    result.trades = [
+        *restart.trades,
+        *(_renumbered(trade, restart.order_offset) for trade in result.trades),
+    ]
+    result.equity = [
+        *restart.equity,
+        *(point for point in result.equity if _instant(point["timestamp"]) > restart.at),
+    ]
+    frame = pd.DataFrame(result.equity)
+    result.mdd = calculate_trade_mdd(
+        frame.set_index(pd.to_datetime(frame.pop("timestamp"), utc=True))
+    )
+    result.checkpoint = None
+    result.flat_point = result.flat_point or restart.point
+    result.state = "FLAT_RESUME_SUCCESS"
+    result.reason = f"flat_point:{restart.point['timestamp']}"
+    return result
+
+
 def execute_reference(
-    spec, *, config_root, data_dir, producer, current, reference_path, reason, moment, write
+    spec,
+    *,
+    config_root,
+    data_dir,
+    producer,
+    current,
+    reference_path,
+    reason,
+    moment,
+    write,
+    flat_restart=None,
+    flat_fallback=None,
 ):
     generation = uuid4().hex
     checkpoint = None
@@ -155,26 +248,42 @@ def execute_reference(
         "producer": producer["fingerprint"],
         "generation": generation,
     }
-    result = run_checkpointed(spec, **kwargs, checkpoint=checkpoint, expected_generation=expected)
+    if flat_restart is not None and not disabled:
+        result = run_flat_restart(flat_restart, **kwargs)
+    else:
+        result = run_checkpointed(
+            spec, **kwargs, checkpoint=checkpoint, expected_generation=expected
+        )
     if reason == "FALLBACK_COHORT_REVISION":
         fallback = "cohort_revision"
     if fallback:
         result.state, result.reason = "FALLBACK_FULL_SUCCESS", fallback
     elif disabled:
         result.reason = disabled_reason
+    elif result.state == "FULL_SUCCESS" and flat_fallback:
+        result.reason = flat_fallback
     elif result.state == "FULL_SUCCESS" and result.reason == "fresh":
         result.reason = reason
+    verified = refresh_metadata(current).get("flat_restart_verified") == producer["fingerprint"]
+    result.flat_verified = producer["fingerprint"] if verified else None
+    flat = result.state == "FLAT_RESUME_SUCCESS"
     result.last_audit_at = refresh_metadata(current).get("last_full_audit_at")
-    if result.state != "RESUME_SUCCESS":
+    if result.state not in {"RESUME_SUCCESS", "FLAT_RESUME_SUCCESS"}:
         result.last_audit_at = moment.isoformat()
-    elif audit_due(current, moment):
+    elif audit_due(current, moment) or (flat and not verified):
         full = run_checkpointed(spec, **kwargs)
 
         # Compare complete published performance AND the opaque continuation JSON.
         # No tolerance is added: both runs use the same Python engine and inputs.
+        # A flat restart keeps no engine continuation; its own is the flat point.
         def parity(value):
             return json.dumps(
-                [value.trades, value.equity, value.mdd, value.checkpoint],
+                [
+                    value.trades,
+                    value.equity,
+                    value.mdd,
+                    value.flat_point if flat else value.checkpoint,
+                ],
                 sort_keys=True,
                 default=str,
                 allow_nan=False,
@@ -194,6 +303,15 @@ def execute_reference(
         full.last_audit_at = moment.isoformat()
         full.state = "AUDIT_SUCCESS" if matched else "AUDIT_MISMATCH_FULL"
         full.reason = "weekly_parity_match" if matched else "weekly_parity_mismatch"
+        full.flat_verified = result.flat_verified
+        if flat:
+            full.flat_verified = producer["fingerprint"] if matched else None
+            if not verified:
+                full.reason = (
+                    "flat_point_first_parity_match"
+                    if matched
+                    else "flat_point_first_parity_mismatch"
+                )
         if not matched:
             # Persist before publishing: a failed/crashed publish must not lose the latch.
             write(

@@ -170,7 +170,8 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
     "id": "demo-momentum", "class_name": "MomentumStrategy",
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
     "timeframe": "1h",
-    "live": {"informative_timeframes": [], "required_history_bars": 200},
+    "required_history_bars": 200,
+    "live": {"informative_timeframes": []},
     "strategy_params": {"lookback": 20, "stake_amount": 100.0},
     "capital_weight": 1.0
   }]
@@ -300,9 +301,9 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
   "instruments": ["BTC/USDT:USDT"],
   "calendar": "always_open",
   "timeframe": "1h",
+  "required_history_bars": 200,
   "live": {
     "informative_timeframes": [],
-    "required_history_bars": 200,
     "stop_loss": "both"
   },
   "capital_weight": 1.0
@@ -318,7 +319,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `calendar` | 어떤 세션에서 거래할 수 있는가. 기본값 `always_open` |
 | `timeframe` | backtest와 live 실행이 함께 결정 근거로 쓰는 캔들 |
 | `live.informative_timeframes` | live acquisition이 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
-| `live.required_history_bars` | live 실행이 보유할 closed-candle history. scalar는 모든 선언 timeframe에 적용되고 map은 primary/informative 각각을 정확히 한 번 서술한다 |
+| `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 이만큼 보유하고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
 | `capital_weight` | 시작 시 account equity 중 이 전략에 배정할 비율 |
 | `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
 | `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
@@ -413,9 +414,9 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
       "end": "2026-09-02T00:00:00Z",
       "params": {"lookback": 30}
     }],
+    "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
     "live": {
       "informative_timeframes": ["4h", "1d"],
-      "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
       "instrument_universe": {
         "source": "exchange", "quote": "USDT", "contract": "perpetual",
         "status": "trading", "refresh_interval_seconds": 300
@@ -1105,7 +1106,7 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 - **거래소 비용 history에는 단단한 경계가 있다.** worker나 backfill은 거래소가 더
   이상 제공하지 않는 row를 복원할 수 없다. 그 범위는 simulation rate로 채우지 않고
   unavailable로 남긴다.
-- **`required_history_bars`는 라이브에서만 하중을 받는다.** scalar는 선언된 모든
+- **`required_history_bars`는 두 모드가 함께 읽는 전략 설정이다.** scalar는 선언된 모든
   timeframe의 같은 budget map으로 normalize된다. map은 primary와 모든 informative
   timeframe을 정확히 한 번씩 가져야 하며, 빠진 key와 무관한 key는 connector를 열기
   전에 loader가 거부한다. JSON Schema는 map의 key/value shape를 검증하고, 표준 JSON
@@ -1116,9 +1117,11 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   하나만 추가로 허용한다. 이 budget은 series의 **첫** 읽기가 치르는 값이다.
   그 뒤의 모든 읽기는 마감된 구간만 요청하므로, 오래 사는 실행은 선언한 창을
   series마다 한 번 치르지 tick마다 치르지 않는다.
-  백테스트는 그와 무관하게 실행 창 전체를 걷는다. 그래서
-  전략의 실제 lookback보다 작게 선언된 깊이는 라이브에서만 지표를 비워 둘 수 있다.
+  첫 캔들부터 시작하는 백테스트는 그와 무관하게 실행 창 전체를 걷는다. 그래서
+  전략의 실제 lookback보다 작게 선언된 깊이는 라이브에서만, 또는 무포지션 시점에서
+  재시작한 reference처럼 늦게 시작하는 백테스트에서만 지표를 비워 둘 수 있다.
   `live doctor`가 해석된 모든 budget을 찍으므로 series별 가장 긴 창과 대조하라.
+  `live` 안에 쓰면 옮겨 간 위치를 알려 주며 거부한다.
 - **calendar를 적용하며, 전략 설정 자신의 것이다.** 백테스트가 쓰는 것과 같은
   함수로 선언된 세션 안으로 캔들을 거르고, 그 calendar가 닫혀 있는 동안에는
   주문을 보내지 않는다. 하지 **않는** 것은 백테스트 프로필의 calendar와 대조하는

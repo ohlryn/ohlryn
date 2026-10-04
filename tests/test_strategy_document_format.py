@@ -30,7 +30,6 @@ def _converted_example() -> dict[str, object]:
     strategy = document["strategies"][0]
     strategy["live"] = {
         "informative_timeframes": ["4h"],
-        "required_history_bars": {"1h": 200, "4h": 50},
         "stop_loss": "local",
         "take_profit": "local",
         "entry_lead_seconds": 7,
@@ -42,9 +41,9 @@ def _new_bot_document() -> dict[str, object]:
     document = bot()
     document["data"] = {"exchange": "demo"}
     strategy = document["strategies"][0]
+    strategy["required_history_bars"] = {"1h": 200, "4h": 50}
     strategy["live"] = {
         "informative_timeframes": ["4h"],
-        "required_history_bars": {"1h": 200, "4h": 50},
         "stop_loss": "venue",
         "take_profit": "both",
         "entry_lead_seconds": 7,
@@ -158,7 +157,6 @@ def test_strategy_document_refuses_unknown_live_fields() -> None:
     [
         "data_requirements",
         "informative_timeframes",
-        "required_history_bars",
         "instrument_universe",
         "safety_limits",
         "verified_run",
@@ -173,6 +171,14 @@ def test_strategy_document_refuses_old_flat_live_fields(field: str) -> None:
     document["strategies"][0][field] = {}
 
     with pytest.raises(SpecValidationError, match=rf"unknown strategies item field: {field}"):
+        load_backtest_spec(json.dumps(document))
+
+
+def test_history_stated_in_the_live_block_is_refused_with_where_it_moved() -> None:
+    document = _converted_example()
+    document["strategies"][0]["live"]["required_history_bars"] = 200
+
+    with pytest.raises(SpecValidationError, match="now a strategy setting"):
         load_backtest_spec(json.dumps(document))
 
 

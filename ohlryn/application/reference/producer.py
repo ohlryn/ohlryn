@@ -43,6 +43,7 @@ from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_c
 from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
 from ohlryn.application.reference.checkpoint import (
+    FlatRestart,
     ReferenceExecution,
     audit_due,
     execute_reference,
@@ -62,12 +63,22 @@ from ohlryn.reference import (
 from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
 
 REFERENCE_REFRESH_GRACE = timedelta(minutes=5)
+#: How old a flat point may be and still be restarted from. Past it a refresh
+#: replays the whole history: a restart that would replay most of it saves
+#: little, and the published history it keeps has gone that long unaudited by
+#: anything but the weekly full run.
+FLAT_RESTART_MAX_AGE = timedelta(days=30)
+#: Plans that replay because data moved on, which a flat point can shorten.
+#: Every other full plan -- the first, or after identity, producer or metadata
+#: changed -- replays from the start.
+_FLAT_RESTART_REASONS = frozenset({"FULL_DUE", "FULL_INPUT_CHANGED", "AUDIT_DUE"})
 # Automatic host refresh is unattended. Only sources whose public, unauthenticated
 # acquisition contract is implemented here may be contacted without a person
 # approving cost and credentials first.
 _AUTOMATIC_ACQUISITION_SOURCES = frozenset({"binance", "bybit"})
 
 __all__ = [
+    "FLAT_RESTART_MAX_AGE",
     "REFERENCE_REFRESH_GRACE",
     "ReferenceRefreshContext",
     "ReferenceRefreshPlan",
@@ -380,6 +391,68 @@ def _history_fingerprint(
         for pair in funded
     ]
     return _producer_fingerprint({"candles": candles, "funding": funding})
+
+
+def _flat_restart(
+    current: dict,
+    native: dict,
+    *,
+    producer: dict,
+    identity: dict,
+    moment: datetime,
+    history: Callable[..., str],
+) -> tuple[FlatRestart | None, str | None]:
+    """The restart the previous refresh's flat point allows, or why there is none."""
+
+    refresh = current.get("refresh")
+    if not isinstance(refresh, dict) or "flat_point" not in refresh:
+        return None, "flat_point_missing"
+    recorded = refresh["flat_point"]
+    if recorded is None:
+        return None, "flat_point_none"
+    try:
+        at = _timestamp(recorded["timestamp"])
+        equity = recorded["equity"]
+        if type(equity) is not float or not 0 < equity < float("inf"):
+            raise ValueError("flat_point_equity")
+        if (
+            recorded["producer_fingerprint"] != producer["fingerprint"]
+            or recorded["identity_fingerprint"] != identity["fingerprint"]
+        ):
+            return None, "flat_point_fingerprint_mismatch"
+        if moment - at > FLAT_RESTART_MAX_AGE:
+            return None, "flat_point_stale"
+        if history(through=at) != recorded["history_fingerprint"]:
+            return None, "flat_point_history_changed"
+        trades = [trade for trade in current["trades"] if _timestamp(trade["entry_date"]) <= at]
+        if any(_timestamp(trade["exit_date"]) > at for trade in trades):
+            raise ValueError("flat_point_trade_open")
+        points = [
+            point for point in current["equity_curve"] if _timestamp(point["timestamp"]) <= at
+        ]
+        if (
+            not points
+            or _timestamp(points[-1]["timestamp"]) != at
+            or points[-1]["equity"] != equity
+        ):
+            raise ValueError("flat_point_equity_curve")
+        offset = max(
+            (int(order["order_id"]) for trade in trades for order in trade["orders"]), default=0
+        )
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return None, "flat_point_invalid"
+    document = deepcopy(native)
+    document["data"]["start"] = at.isoformat().replace("+00:00", "Z")
+    document["account"]["initial_cash"] = equity
+    restart = FlatRestart(
+        spec=load_backtest_spec(json.dumps(document)),
+        at=at,
+        point={"timestamp": recorded["timestamp"], "equity": equity},
+        trades=trades,
+        equity=points,
+        order_offset=offset,
+    )
+    return restart, None
 
 
 def atomic_json(path: Path, document: dict) -> None:
@@ -861,6 +934,33 @@ def _refresh_bot(
             cohort_changed = current_artifact is not None and current_artifact.get(
                 "coverage", {}
             ).get("universe") != coverage.get("universe")
+            funded = (
+                [pair for pair in pairs if ":" in pair] if spec.cost_model.funding.enabled else []
+            )
+            history = partial(
+                _history_fingerprint,
+                pairs,
+                timeframes,
+                funded,
+                data_dir=resolved_data_dir,
+                venue=venue,
+            )
+            flat_restart = flat_fallback = None
+            if (
+                run is None
+                and current_artifact is not None
+                and not cohort_changed
+                and plan.reason in _FLAT_RESTART_REASONS
+                and current_artifact.get("refresh", {}).get("checkpoint_available") is not True
+            ):
+                flat_restart, flat_fallback = _flat_restart(
+                    current_artifact,
+                    native,
+                    producer=producer,
+                    identity=identity,
+                    moment=moment,
+                    history=history,
+                )
             if run is None:
                 execution = execute_reference(
                     spec,
@@ -872,6 +972,8 @@ def _refresh_bot(
                     reason="FALLBACK_COHORT_REVISION" if cohort_changed else plan.reason,
                     moment=moment,
                     write=atomic_json,
+                    flat_restart=flat_restart,
+                    flat_fallback=flat_fallback,
                 )
             else:
                 trades, equity, mdd = run(spec, config_root=config_root, data_dir=resolved_data_dir)
@@ -885,15 +987,8 @@ def _refresh_bot(
                     **execution.flat_point,
                     "producer_fingerprint": producer["fingerprint"],
                     "identity_fingerprint": identity["fingerprint"],
-                    "history_fingerprint": _history_fingerprint(
-                        pairs,
-                        timeframes,
-                        [pair for pair in pairs if ":" in pair]
-                        if spec.cost_model.funding.enabled
-                        else [],
-                        data_dir=resolved_data_dir,
-                        venue=venue,
-                        through=_timestamp(execution.flat_point["timestamp"]),
+                    "history_fingerprint": history(
+                        through=_timestamp(execution.flat_point["timestamp"])
                     ),
                 }
             published_at = current_time()
@@ -918,6 +1013,7 @@ def _refresh_bot(
                     "engine_seconds": execution.engine_seconds,
                     "audit": execution.audit,
                     "flat_point": flat_point,
+                    "flat_restart_verified": execution.flat_verified,
                 },
                 "coverage": coverage,
                 "trades": trades,
