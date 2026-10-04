@@ -48,14 +48,33 @@ Factory는 `ohlryn.backtest.backends.BacktestBackend`를 구현한 객체를 반
 from ohlryn.backtest.backends import BackendError, BackendIdentity, BacktestRequest
 from ohlryn.backtest.artifacts import RunArtifact
 
+from your_package import _native  # the extension module that links ohlryn-engine
+
 class Backend:
     identity = BackendIdentity("your_package.rust", "1.0.0")
+    engine_contract = _native.ENGINE_CONTRACT
 
     def run(self, request: BacktestRequest) -> RunArtifact:
         # Execute your catalog against request.spec and return canonical data.
         raise BackendError("unsupported_spec", "this strategy is not implemented")
 ```
 
+- `engine_contract`는 provider를 컴파일할 때 쓴 `ohlryn-engine`의 엔진 계약
+  번호입니다. 숫자를 손으로 적지 말고 crate의 상수를 extension에서 그대로
+  내보내야, 다른 crate로 다시 빌드했을 때 그 crate의 번호가 따라옵니다.
+
+  ```rust
+  m.add("ENGINE_CONTRACT", ohlryn_engine::ENGINE_CONTRACT)?;
+  ```
+
+  `load_backend`는 이 정수가 설치된 Ohlryn의 계약 번호인
+  `ohlryn.backtest.backends.ENGINE_CONTRACT`와 같을 때만 provider를 받습니다.
+  값이 없거나, 다르거나, 정수가 아니면 provider를 실행하기 전에 `load_failed`로
+  거부하고 Python으로 대신 돌리지 않습니다. 정확히 같은 번호만 받습니다. 번호는
+  캔들 루프 규칙이 바뀔 때만 바뀌고 두 패키지 버전과는 무관하므로, 엔진을 건드리지
+  않은 Ohlryn 릴리스에서는 기존 provider가 그대로 로드됩니다. Crate를 링크하지 않는
+  provider는 자기가 구현한 규칙의 계약 번호를 신고합니다. 번호를 올리는 때는
+  [릴리스](releasing.md)에 있습니다.
 - `request.spec`은 분리·해석된 `BacktestSpec`이며 JSON이나 외부 설정 방언이
   아닙니다. Host가 설정/profile 해석을 소유합니다. Provider는 자기 전략
   catalog를 소유하고 지원하지 않는 시뮬레이션 의미를 반드시 거부합니다.
@@ -99,8 +118,9 @@ host는 누락이나 다른 identity를 거부합니다. `engine_version`은 계
 기존 기본 Python artifact 바이트, dataset 값, config fingerprint와 CLI 출력이
 보존됩니다. 기본 provider identity는 `ohlryn.python`이며 외부 provider는 이
 이름을 사용할 수 없습니다. Manifest의 허용 key가 닫혀 있는 예전 Ohlryn reader는
-새 선택 필드를 읽지 못합니다. Provider는 이 계약을 도입한 Ohlryn revision을
-의존성으로 요구해야 합니다. 설정 schema 필드는 추가하지 않습니다.
+새 선택 필드를 읽지 못합니다. 그래서 provider는 이 필드를 읽고 같은
+`engine_contract`를 선언한 Ohlryn 릴리스를 요구합니다. 설정 schema 필드는 추가하지
+않습니다.
 
 ## 오류와 한계
 
@@ -110,7 +130,12 @@ host는 누락이나 다른 identity를 거부합니다. `engine_version`은 계
 `unsupported_spec`과 `execution_failed`를 사용합니다. 예상 밖 provider 예외는
 원인을 연결한 `execution_failed`로 변환됩니다. 기존 Python 거부 메시지와 결함의
 traceback은 유지됩니다. `KeyboardInterrupt`와 `SystemExit`은 전파됩니다.
-Native abort는 잡을 수 없습니다.
+Native abort는 잡을 수 없습니다. 다른 엔진 계약으로 빌드된 provider는 로드에서
+멈춥니다.
+
+```text
+backtest error: load_failed: cannot load engine 'rust': provider was built with ohlryn-engine contract 2 and this Ohlryn loads only contract 1; rebuild the provider against an ohlryn-engine with ENGINE_CONTRACT = 1
+```
 
 외부 backend artifact는 봉인된 후보의 실행으로서, 그 후보 증거가 함께 있을 때만 Python live
 전략의 검증 근거가 됩니다. 증거 없는 연구 artifact는 거부됩니다.
@@ -136,7 +161,8 @@ provider가 attest한 Python 전략 소스와 후보가 묶은 capsule을 요구
 포트폴리오 리밸런스를 옮겼습니다. Python binding, 전략 catalog, config parser, 파일 reader는 없습니다. Provider가
 이 crate를 링크하고, 해석된 run의 캔들과 펀딩 시리즈를 직접 읽고, 자기
 `IStrategy` 구현을 공급하고, 결과를 canonical `RunArtifact`로 옮깁니다. 호출자가
-공급할 것은 crate README에 있습니다.
+공급할 것은 crate README에 있습니다. `ohlryn_engine::ENGINE_CONTRACT`는 crate가
+구현한 규칙의 번호이고, provider는 이 값을 `engine_contract`로 신고합니다.
 
 - Rust 전략과 그 Python 대응은 별개의 코드입니다. Crate가 보장하는 것은 둘을
   감싸는 루프가 같다는 것뿐입니다.
@@ -169,7 +195,9 @@ candle로 판정), 부분 익절, 자기 candle이 없는 종목을 candle이 �
 포트폴리오입니다. Parameter schedule,
 informative timeframe, grid 레벨, risk service는 옮겼지만 아직 fixture에 없습니다.
 일부는 crate 단위 테스트가 있고 grid 레벨은 없습니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
-루프가 따라올 때까지 `cargo test`가 실패합니다:
+루프가 따라올 때까지 `cargo test`가 실패합니다. 다시 쓴 fixture는 새 엔진 계약이기도
+합니다. [릴리스](releasing.md#engine-contract)에 적힌 대로 다음 번호를 fixture 옆에
+기록할 때까지 테스트가 실패합니다:
 
 ```bash
 uv run python -m tests._rust_engine_parity

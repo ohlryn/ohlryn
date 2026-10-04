@@ -251,7 +251,7 @@ def test_installed_provider_receives_resolved_input_and_publishes_canonical_arti
     # Exercise the installed-package boundary without installing a native toolchain.
     plugin = tmp_path / "fake_native.py"
     plugin.write_text("""
-from ohlryn.backtest.backends import BackendIdentity
+from ohlryn.backtest.backends import ENGINE_CONTRACT, BackendIdentity
 import numpy as np
 
 from ohlryn.backtest.artifacts import (
@@ -263,6 +263,7 @@ from ohlryn.backtest.artifacts import (
 
 class Backend:
     identity = BackendIdentity("test.native", "1.2.3")
+    engine_contract = ENGINE_CONTRACT
 
     def run(self, request):
         assert request.data_dir.is_absolute()
@@ -447,6 +448,7 @@ def test_provider_cannot_publish_another_run_or_hide_its_identity(tmp_path, monk
 
     class Provider:
         identity = backends.BackendIdentity("test.native", "1")
+        engine_contract = backends.ENGINE_CONTRACT
 
         def run(self, request):
             artifact = _artifact(request, self.identity)
@@ -484,6 +486,7 @@ def test_provider_failure_does_not_publish_or_retry(tmp_path, monkeypatch, kind)
 
     class Provider:
         identity = backends.BackendIdentity("test.native", "1")
+        engine_contract = backends.ENGINE_CONTRACT
 
         def run(self, request):
             calls.append(request)
@@ -514,6 +517,7 @@ def test_location_overrides_do_not_rewrite_spec_and_report_retains_backend(tmp_p
 
     class Provider:
         identity = backends.BackendIdentity("test.native", "1")
+        engine_contract = backends.ENGINE_CONTRACT
 
         def run(self, request):
             observed.append(request)
@@ -565,6 +569,66 @@ def test_broken_provider_factory_is_refused_before_publication(tmp_path, monkeyp
     assert not (tmp_path / "runs").exists()
 
 
+_NO_DECLARATION = object()
+
+
+@pytest.mark.parametrize(
+    "declared",
+    [_NO_DECLARATION, None, 0, 2, "1", True],
+    ids=["undeclared", "none", "older", "newer", "text", "bool"],
+)
+def test_provider_built_under_another_engine_contract_is_refused_without_fallback(
+    tmp_path, monkeypatch, capsys, declared
+):
+    from ohlryn.backtest import backends
+
+    class Provider:
+        identity = backends.BackendIdentity("test.native", "1")
+
+        def run(self, request):
+            pytest.fail("a provider under another engine contract must never run")
+
+    if declared is not _NO_DECLARATION:
+        Provider.engine_contract = declared  # type: ignore[attr-defined]
+    _register(monkeypatch, Provider())
+    with pytest.raises(backends.BackendError) as failure:
+        backends.load_backend("rust")
+    assert failure.value.code == "load_failed"
+    assert f"contract {backends.ENGINE_CONTRACT}" in str(failure.value)
+    assert (
+        main(
+            [
+                "backtest",
+                "--engine",
+                "rust",
+                "--config",
+                str(EXAMPLE / "config.jsonc"),
+                "--output",
+                str(tmp_path / "runs"),
+            ]
+        )
+        == 2
+    )
+    error = capsys.readouterr().err
+    assert error.startswith("backtest error: load_failed: cannot load engine 'rust': provider ")
+    assert not (tmp_path / "runs").exists()
+
+
+def test_provider_built_under_this_engine_contract_is_loaded(monkeypatch):
+    from ohlryn.backtest import backends
+
+    class Provider:
+        identity = backends.BackendIdentity("test.native", "1")
+        engine_contract = backends.ENGINE_CONTRACT
+
+        def run(self, request):
+            return _artifact(request, self.identity)
+
+    provider = Provider()
+    _register(monkeypatch, provider)
+    assert backends.load_backend("rust") is provider
+
+
 def test_python_does_not_scan_installed_plugins(tmp_path, monkeypatch):
     from ohlryn.backtest import backends
 
@@ -581,6 +645,7 @@ def test_external_publication_refuses_overwrite_and_preserves_previous_run(tmp_p
 
     class Provider:
         identity = backends.BackendIdentity("test.native", "1")
+        engine_contract = backends.ENGINE_CONTRACT
 
         def run(self, request):
             return _artifact(request, self.identity)
@@ -694,10 +759,11 @@ import numpy as np
 from ohlryn.backtest.artifacts import (
     ArtifactDataset, ArtifactEquityColumns, BuildAttestation, RunArtifact, RunManifest,
 )
-from ohlryn.backtest.backends import BackendIdentity
+from ohlryn.backtest.backends import ENGINE_CONTRACT, BackendIdentity
 
 class Backend:
     identity = BackendIdentity("test.native", "1.2.3")
+    engine_contract = ENGINE_CONTRACT
 
     def run(self, request):
         return RunArtifact(
