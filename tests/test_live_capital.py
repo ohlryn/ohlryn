@@ -1,5 +1,7 @@
 from datetime import UTC, datetime, timedelta
 
+import pytest
+
 from ohlryn.application.live.capital import read_account_capital
 from ohlryn.application.live.trade_store import SqliteTradeStore
 
@@ -26,6 +28,35 @@ async def import_evidence(directory, evidence, **arguments):
 
 async def read_capital(directory):
     return await read_account_capital(directory / "trades.db")
+
+
+async def whole_projection(directory):
+    """The same ledger projected from its whole series, every point kept.
+
+    The readers walk the ledger and keep the newest point; this is the series
+    read into memory and handed to `project_capital`, with what evidence and
+    manual windows add -- what the readers did before they walked. Where a
+    case asks how many readings made the path, or that a reader answers what
+    the whole series would, this is the side that still has them all.
+    """
+
+    from ohlryn.application.live.capital import (
+        _with_certified_evidence,
+        _with_manual_windows,
+        project_capital,
+    )
+
+    path = directory / "trades.db"
+    store = SqliteTradeStore(path, read_only=True)
+    try:
+        records, bases = await store.read_capital_records()
+        manual_windows = await store.list_manual_cash_flow_windows()
+    finally:
+        store.close()
+    records = _with_manual_windows(
+        await _with_certified_evidence(path, records, bases), manual_windows
+    )
+    return project_capital(records, bases)
 
 
 def capital_snapshot(at, equity, *, coverage=True, flows=()):
@@ -57,6 +88,134 @@ def capital_snapshot(at, equity, *, coverage=True, flows=()):
     }
 
 
+def operational_ledger(
+    directory,
+    rows,
+    *,
+    hole=False,
+    manual=False,
+    conflicting=False,
+    basis_row=False,
+    refused_last=False,
+):
+    """A ledger shaped like a live bot's, written straight into `capital_history`.
+
+    What a running account leaves behind, rather than three hand-picked rows:
+
+    - a reading every two minutes, each repeating the venue's last thirty days
+      of deposits and withdrawals, so every flow is stored hundreds of times;
+    - a baseline that moves part-way, as a replaced runtime directory leaves it;
+    - a stretch where the venue answered no cash flows, and readings where it
+      answered no account at all;
+    - with `hole`, a final stretch observed for an hour every two hours -- later
+      readings would otherwise cover it again -- which leaves the path uncovered,
+      and with `manual`, the operator window that closes it;
+    - with `conflicting`, one event id that two readings disagree about;
+    - with `basis_row`, a stored account basis instead of an adopted one;
+    - with `refused_last`, a newest reading taken while the venue refused the
+      balance, so the baseline has to come from the reading before it.
+
+    Written with one `executemany` rather than through `record_capital`: forty
+    thousand readings through the writer is forty thousand fsyncs.
+    """
+
+    import json
+    import math
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    path = directory / "trades.db"
+    SqliteTradeStore(path).close()
+    step = timedelta(minutes=2)
+    spacing = step * rows / 12
+    flows = [
+        {
+            "event_id": f"flow-{index}",
+            "kind": "deposit" if index % 3 else "withdrawal",
+            "amount": round(10 + index * 1.37, 2),
+            "asset": "USDT",
+            "event_time": (NOW + spacing * (index + 0.5)).isoformat(),
+        }
+        for index in range(12)
+    ]
+    moved = rows * 3 // 5
+    payloads = []
+    for index in range(rows):
+        at = NOW + step * index
+        late = index >= moved
+        record = {"captured_at": at.isoformat(), "strategies": []}
+        record["availability"] = "available"
+        record["account"] = (
+            None
+            if index % 997 == 13 or refused_last and index == rows - 1
+            else {
+                "currency": "USDT",
+                "baseline_at": (NOW + step * moved if late else NOW).isoformat(),
+                "baseline_equity": 1500.0 if late else 1000.0,
+                "total_equity": 1000 + 50 * math.sin(index / 97) + index * 0.013,
+                "wallet_balance": 1000.0,
+                "free": 900.25,
+                "used": 99.75,
+                "unrealized_pnl": 0.5,
+            }
+        )
+        quiet = rows // 3 <= index < rows // 3 + rows // 50
+        short = hole and index >= rows - rows // 20
+        start = at - (timedelta(hours=1) if short else timedelta(days=30))
+        if quiet or short and index % 60:
+            record["cashflows"] = {"availability": "unknown", "reason": "venue", "value": None}
+        else:
+            seen = [
+                flow for flow in flows if start < datetime.fromisoformat(flow["event_time"]) <= at
+            ]
+            if conflicting and index == rows - 1 and seen:
+                seen = [{**seen[0], "amount": seen[0]["amount"] + 1}, *seen[1:]]
+            record["cashflows"] = {
+                "availability": "available",
+                "reason": None,
+                "value": {
+                    "observed_from": start.isoformat(),
+                    "observed_to": at.isoformat(),
+                    "flows": seen,
+                },
+            }
+        payloads.append((record["captured_at"], json.dumps(record, allow_nan=False)))
+    connection = __import__("sqlite3").connect(path)
+    try:
+        connection.executemany("INSERT INTO capital_history VALUES (?,?)", payloads)
+        if basis_row:
+            connection.execute(
+                "INSERT INTO capital_basis VALUES (?,?)",
+                (
+                    "account",
+                    json.dumps(
+                        {"effective_at": NOW.isoformat(), "amount": 1000, "currency": "USDT"}
+                    ),
+                ),
+            )
+        if manual:
+            begin = NOW + step * (rows - rows // 20) - timedelta(days=1)
+            connection.execute(
+                "INSERT INTO manual_cash_flow_windows (payload, created_at, updated_at) "
+                "VALUES (?,?,?)",
+                (
+                    json.dumps(
+                        {
+                            "observed_from": begin.isoformat(),
+                            "observed_to": (NOW + step * rows).isoformat(),
+                            "flows": [],
+                        }
+                    ),
+                    NOW.isoformat(),
+                    NOW.isoformat(),
+                ),
+            )
+        connection.commit()
+    finally:
+        connection.close()
+    return path
+
+
 async def test_account_capital_history_survives_restart_and_removes_deposits(tmp_path):
     await record(tmp_path, capital_snapshot(NOW, 100))
     await record(tmp_path, capital_snapshot(NOW + timedelta(hours=1), 120))
@@ -73,7 +232,7 @@ async def test_account_capital_history_survives_restart_and_removes_deposits(tmp
     account = value["account"]
     assert account["basis"]["amount"] == 100
     assert account["basis"]["history_scope"] == "since_baseline"
-    assert len(account["equity_history"]) == 3
+    assert len((await whole_projection(tmp_path))["account"]["equity_history"]) == 3
     assert account["metrics"]["profit_on_baseline_pct"] == 8
     assert account["metrics"]["max_drawdown_pct"] == 10
     assert account["equity_history"][-1]["adjusted_equity"] == 108
@@ -137,7 +296,7 @@ async def test_explicit_capital_evidence_is_identity_bound_and_projects_full_his
         earliest_trade_at=NOW,
         now=NOW + timedelta(hours=2),
     )
-    assert len((await read_capital(tmp_path))["account"]["equity_history"]) == 2
+    assert len((await whole_projection(tmp_path))["account"]["equity_history"]) == 2
 
 
 async def test_capital_import_rejects_wrong_identity_late_full_history_and_conflicting_observation(
@@ -646,8 +805,180 @@ async def test_the_capital_page_is_sent_the_latest_equity_point_with_whole_path_
     await record(tmp_path, capital_snapshot(NOW, 100))
     await record(tmp_path, capital_snapshot(NOW + timedelta(hours=1), 120))
     await record(tmp_path, capital_snapshot(NOW + timedelta(hours=2), 108))
-    full = (await read_capital(tmp_path))["account"]
+    full = (await whole_projection(tmp_path))["account"]
     page = (await read_capital_page(tmp_path / "trades.db"))["account_capital"]
     assert page["equity_history"] == full["equity_history"][-1:]
     assert page["metrics"] == full["metrics"]
     assert page["metrics"]["max_drawdown_pct"] == 10
+
+
+def test_merged_coverage_reaches_exactly_as_far_as_the_windows_it_merged():
+    """창을 합쳐 들고 있어도, 창 목록 전체를 걸을 때와 같은 곳까지 닿는다.
+
+    읽을 때마다 창이 하나씩 쌓이던 목록을 합집합으로 바꿨다. 끝점이 맞닿는 창,
+    같은 창, 끝이 시작보다 앞인 창, 시작 앞에서 끝나는 창이 섞이도록 좁은 격자에서
+    무작위로 뽑아, 아무 시작점에서나 `_reach`가 같은 답을 내는지 본다.
+    """
+
+    import random
+
+    from ohlryn.application.live.capital import _Coverage, _reach
+
+    rng = random.Random(20261004)
+    minute = timedelta(minutes=1)
+    for _ in range(2000):
+        windows = []
+        coverage = _Coverage()
+        for _ in range(rng.randint(0, 12)):
+            left = NOW + minute * rng.randint(0, 30)
+            right = NOW + minute * rng.randint(0, 30)
+            windows.append((left, right))
+            coverage.add(left, right)
+        for offset in range(-1, 32):
+            start = NOW + minute * offset
+            assert coverage.reach(start) == _reach(windows, start), (windows, start)
+        # Kept as few as the windows allow: no two held intervals overlap or
+        # touch, or a series of touching windows would grow it per reading.
+        spans = coverage._spans
+        assert all(left[1] < right[0] for left, right in zip(spans, spans[1:], strict=False)), spans
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        {},
+        {"hole": True},
+        {"hole": True, "manual": True},
+        {"conflicting": True},
+        {"basis_row": True},
+        {"hole": True, "basis_row": True},
+        {"refused_last": True},
+    ],
+    ids=[
+        "operational",
+        "hole",
+        "hole-closed-by-hand",
+        "conflicting",
+        "basis-row",
+        "hole-basis",
+        "refused-last",
+    ],
+)
+async def test_walking_the_ledger_answers_what_the_whole_series_answers(tmp_path, shape):
+    """원장을 훑어 투영해도, 전체 시계열을 메모리에 올려 투영한 것과 같은 답이다.
+
+    `/capital`과 `/performance`가 쓰는 두 reader가 대상이다. 화면에 나가는 것은
+    마지막 점뿐이므로, 전체 쪽은 그 점만 남겨 비교한다. 지표·입출금 목록·기준은
+    그대로 비교한다 -- 경로 전체에서 나오는 값이라 훑는 쪽이 하나라도 놓치면
+    여기서 갈린다.
+    """
+
+    from ohlryn.application.live.capital import read_capital_page
+
+    operational_ledger(tmp_path, 1500, **shape)
+    whole = (await whole_projection(tmp_path))["account"]
+    expected = {**whole, "equity_history": whole["equity_history"][-1:]}
+    # The baseline moves at three fifths, and the path starts there.
+    assert len(whole["equity_history"]) > 500
+    # Both sides share the projection, so a fault in it would agree with
+    # itself. These are checked against the points themselves instead.
+    first, last = whole["equity_history"][0], whole["equity_history"][-1]
+    assert whole["metrics"]["drawdown_from"] == first["timestamp"]
+    assert whole["metrics"]["to"] == whole["observed_at"] == last["timestamp"]
+
+    assert (await read_capital(tmp_path))["account"] == expected
+    assert (await read_capital_page(tmp_path / "trades.db"))["account_capital"] == expected
+
+
+def test_a_capital_request_peak_does_not_grow_with_the_series(tmp_path):
+    """자본 요청 한 번의 메모리 최고점이 시계열 길이를 따라 늘지 않는다.
+
+    읽기마다 최근 30일 입출금을 복제해 담은 행을 전부 dict로 올리면, 4만 3천 행에서
+    요청 한 번이 244MB까지 올라갔고 할당기는 그걸 돌려주지 않았다. 훑어서 투영하면
+    남는 것은 숫자 몇 개와 입출금 목록뿐이다. 행 수를 두 배로 늘려도 최고점이 거의
+    같아야 하고, 그 값 자체도 행 수와 무관한 작은 상한 아래여야 한다.
+    """
+
+    import asyncio
+    import gc
+    import tracemalloc
+
+    from ohlryn.application.live.capital import read_capital_page
+
+    def peak(rows):
+        directory = tmp_path / str(rows)
+        directory.mkdir()
+        path = operational_ledger(directory, rows)
+        gc.collect()
+        tracemalloc.start()
+        try:
+            asyncio.run(read_capital_page(path))
+            return tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    small, large = peak(3000), peak(6000)
+    assert small < 1_000_000, small
+    assert large < small * 1.25, (small, large)
+
+
+async def test_a_reading_appended_mid_walk_is_in_every_pass_or_in_none(tmp_path, monkeypatch):
+    """훑는 도중에 run이 쓴 읽기는 모든 통과에 있거나 어디에도 없다.
+
+    투영은 원장을 두 번 훑는다 -- 입출금을 먼저, 자산 점을 나중에. 그 사이에 쓴
+    읽기가 두 번째에만 보이면, 그 점은 자기 관측 구간 없이 계산돼 입출금 미확인으로
+    나간다. 한 읽기 트랜잭션이 세 질의를 같은 스냅샷에 묶어 그걸 막는다. 첫 통과가
+    끝나는 순간 다른 연결로 행을 하나 써 넣고, 그 행이 이번 답에 없다는 것과 다음
+    답에는 있다는 것을 함께 본다.
+    """
+
+    import json
+    import sqlite3
+
+    from ohlryn.application.live import capital
+
+    path = operational_ledger(tmp_path, 300)
+    connection = sqlite3.connect(path)
+    try:
+        newest = json.loads(
+            connection.execute(
+                "SELECT payload FROM capital_history ORDER BY captured_at DESC LIMIT 1"
+            ).fetchone()[0]
+        )
+    finally:
+        connection.close()
+    late = (NOW + timedelta(days=365)).isoformat()
+    appended = {
+        **newest,
+        "captured_at": late,
+        "cashflows": {
+            **newest["cashflows"],
+            "value": {**newest["cashflows"]["value"], "observed_to": late},
+        },
+    }
+    project = capital._project
+
+    def appending_after_the_first_pass(bases, *, latest, cashflows, readings, history):
+        def sections():
+            yield from cashflows
+            writer = sqlite3.connect(path)
+            try:
+                writer.execute(
+                    "INSERT INTO capital_history VALUES (?,?)", (late, json.dumps(appended))
+                )
+                writer.commit()
+            finally:
+                writer.close()
+
+        return project(
+            bases, latest=latest, cashflows=sections(), readings=readings, history=history
+        )
+
+    monkeypatch.setattr(capital, "_project", appending_after_the_first_pass)
+    during = (await capital.read_capital_page(path))["account_capital"]
+    monkeypatch.undo()
+    after = (await capital.read_capital_page(path))["account_capital"]
+
+    assert during["observed_at"] == newest["captured_at"]
+    assert during["cashflows"]["availability"] == "available"
+    assert after["observed_at"] == late

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
+import sqlite3
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterable, Iterator
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -50,13 +54,83 @@ def _covers(windows: list[tuple[datetime, datetime]], start: datetime, end: date
     return found and covered >= end
 
 
+class _Coverage:
+    """The union of observed windows, kept merged as each one arrives.
+
+    `_reach` walks windows from a start and follows them while each one meets
+    the last, so what it can reach is decided by their union alone. A series
+    records a window per reading and almost every one overlaps the one before,
+    which is why this stays a handful of intervals where the list of windows
+    grew with the series. A window that ends before it starts covers nothing
+    and `_reach` passes over it, so it is not kept.
+    """
+
+    __slots__ = ("_spans",)
+
+    def __init__(self) -> None:
+        # Disjoint and sorted, so their ends are sorted too.
+        self._spans: list[tuple[datetime, datetime]] = []
+
+    def add(self, left: datetime, right: datetime) -> None:
+        if right < left:
+            return
+        spans = self._spans
+        # Every span that overlaps or touches this window, as a slice.
+        low = bisect_left(spans, left, key=lambda span: span[1])
+        high = bisect_right(spans, right, key=lambda span: span[0])
+        if low < high:
+            left, right = min(left, spans[low][0]), max(right, spans[high - 1][1])
+        spans[low:high] = [(left, right)]
+
+    def reach(self, start: datetime) -> tuple[bool, datetime]:
+        return _reach(self._spans, start)
+
+
+_MISSING: Any = object()
+
+
 def project_capital(
     records: list[dict[str, Any]], bases: dict[str, dict[str, Any]]
 ) -> dict[str, Any] | None:
+    """Project a whole capital series, every equity point included."""
+
     available = [record for record in records if isinstance(record.get("account"), dict)]
-    if not available and not bases:
+    return _project(
+        bases,
+        latest=available[-1] if available else None,
+        cashflows=(record.get("cashflows") for record in records),
+        readings=(
+            (
+                record.get("captured_at", _MISSING),
+                record["account"].get("total_equity", _MISSING),
+            )
+            for record in available
+        ),
+        history=True,
+    )
+
+
+def _project(
+    bases: dict[str, dict[str, Any]],
+    *,
+    latest: dict[str, Any] | None,
+    cashflows: Iterable[Any],
+    readings: Iterable[tuple[Any, Any]],
+    history: bool,
+) -> dict[str, Any] | None:
+    """The projection, from a series it is handed one reading at a time.
+
+    `latest` is the newest reading that carries an account; `cashflows` is each
+    reading's cash-flow section in order, then any that evidence adds; and
+    `readings` is each account reading's time and equity, in order. Each is read
+    once and nothing is kept per reading, so a caller that streams them from the
+    ledger holds a few numbers rather than the series. `history` keeps every
+    equity point; without it only the newest survives, which is all a screen
+    has ever been sent.
+    """
+
+    if latest is None and not bases:
         return None
-    latest = available[-1] if available else None
     account = {} if latest is None else latest["account"]
     basis = bases.get("account")
     if basis is None and account:
@@ -65,8 +139,9 @@ def project_capital(
         # keeps an already-published return curve continuous, rather than
         # restarting it at whatever the account is worth now. The rule is the
         # ledger's, not a second copy of it: the run adopts the same value into
-        # a durable row, and the two must not answer differently.
-        basis = adopted_account_basis(reversed(available))
+        # a durable row, and the two must not answer differently. The newest
+        # reading with an account is the one that decides.
+        basis = adopted_account_basis([latest])
     if basis is None:
         return {
             "account": None,
@@ -79,15 +154,15 @@ def project_capital(
     start = _time(basis["effective_at"])
     initial = _number(basis["amount"])
     currency = basis["currency"]
-    windows: list[tuple[datetime, datetime]] = []
+    coverage = _Coverage()
     flows: dict[str, dict[str, Any]] = {}
     invalid_flows = False
-    for record in records:
-        observed = record.get("cashflows") or {}
+    for section in cashflows:
+        observed = section or {}
         value = observed.get("value")
         if observed.get("availability") != "available" or not isinstance(value, dict):
             continue
-        windows.append((_time(value["observed_from"]), _time(value["observed_to"])))
+        coverage.add(_time(value["observed_from"]), _time(value["observed_to"]))
         for raw_flow in value["flows"]:
             flow = {**raw_flow, "event_time": _time(raw_flow["event_time"]).isoformat()}
             previous = flows.get(flow["event_id"])
@@ -97,12 +172,13 @@ def project_capital(
                 invalid_flows = True
             flows[flow["event_id"]] = flow
     points = []
+    first = last = None
     peak: float | None = None
     worst: float | None = None
     complete_path = True
     # Both of these describe the series, not the point being projected, so they
     # are computed once rather than per equity point.
-    reached, reach = _reach(windows, start)
+    reached, reach = coverage.reach(start)
     movements = [
         (
             _time(flow["event_time"]),
@@ -110,11 +186,15 @@ def project_capital(
         )
         for flow in flows.values()
     ]
-    for record in available:
-        at = _time(record["captured_at"])
+    for captured_at, equity in readings:
+        if captured_at is _MISSING:
+            raise KeyError("captured_at")
+        at = _time(captured_at)
         if at < start:
             continue
-        current = _number(record["account"]["total_equity"])
+        if equity is _MISSING:
+            raise KeyError("total_equity")
+        current = _number(equity)
         complete = not invalid_flows and reached and reach >= at
         net = (
             sum(amount for event_time, amount in movements if start < event_time <= at)
@@ -131,17 +211,20 @@ def project_capital(
                 worst = max(drawdown, worst or 0.0)
         else:
             complete_path = False
-        points.append(
-            {
-                "timestamp": record["captured_at"],
-                "equity": current,
-                "net_cashflow": net,
-                "adjusted_equity": adjusted,
-                "profit_on_baseline_pct": profit,
-                "drawdown_pct": drawdown,
-            }
-        )
-    last = points[-1] if points else None
+        last = {
+            "timestamp": captured_at,
+            "equity": current,
+            "net_cashflow": net,
+            "adjusted_equity": adjusted,
+            "profit_on_baseline_pct": profit,
+            "drawdown_pct": drawdown,
+        }
+        if first is None:
+            first = last
+        if history:
+            points.append(last)
+    if not history and last is not None:
+        points = [last]
     complete = last is not None and last["adjusted_equity"] is not None
     return {
         "account": {
@@ -153,7 +236,7 @@ def project_capital(
                 "profit_on_baseline_pct": None if last is None else last["profit_on_baseline_pct"],
                 "max_drawdown_pct": worst if complete_path else None,
                 "return_from": basis["effective_at"],
-                "drawdown_from": None if not points else points[0]["timestamp"],
+                "drawdown_from": None if first is None else first["timestamp"],
                 "to": None if last is None else last["timestamp"],
                 "basis": "cashflow_adjusted_account_equity",
                 "sampling": "observed_points",
@@ -207,24 +290,82 @@ def _with_manual_windows(
     return [*records, *extra]
 
 
-async def _read_capital_records_with_manual_windows(
-    database: Path,
-) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]], list[dict[str, Any]]]:
-    """One read-only open, shared by every caller that needs both series and log.
+def _project_ledger(
+    database: Path, bases: dict[str, dict[str, Any]], extras: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """Project the ledger's series by walking it, keeping only the newest point.
 
-    Opening the ledger once per caller instead would double an already-cheap
-    read for no reason, and risk the two answers landing a write apart.
+    Reading the series meant parsing every reading into a dict and holding all
+    of them at once: forty-three thousand readings, each repeating the venue's
+    last thirty days of cash flows, were a 244MB peak for one request, and the
+    allocator does not hand that back. The projection needs two passes over the
+    series -- every cash flow before any point can be adjusted -- and neither
+    needs a reading after it has moved past it. So each pass asks SQLite for the
+    one part of the payload it reads, and the rest stays on disk.
+
+    `->` hands back the JSON text of that part exactly as it was written, so
+    `json.loads` sees the same characters it did when it parsed the payload whole
+    and a number comes back the same float. One read transaction holds all three
+    queries to the same snapshot, so a reading the run appends meanwhile is in
+    every pass or in none.
     """
+
+    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        connection.execute("BEGIN")
+        row = connection.execute(
+            "SELECT payload FROM capital_history WHERE json_type(payload, '$.account') = 'object' "
+            "ORDER BY captured_at DESC LIMIT 1"
+        ).fetchone()
+
+        def sections() -> Iterator[Any]:
+            for (text,) in connection.execute(
+                "SELECT payload -> '$.cashflows' FROM capital_history ORDER BY captured_at"
+            ):
+                yield None if text is None else json.loads(text)
+            for record in extras:
+                yield record.get("cashflows")
+
+        def readings() -> Iterator[tuple[Any, Any]]:
+            for captured_at, equity in connection.execute(
+                "SELECT payload -> '$.captured_at', payload -> '$.account.total_equity' "
+                "FROM capital_history WHERE json_type(payload, '$.account') = 'object' "
+                "ORDER BY captured_at"
+            ):
+                yield (
+                    _MISSING if captured_at is None else json.loads(captured_at),
+                    _MISSING if equity is None else json.loads(equity),
+                )
+
+        return _project(
+            bases,
+            latest=None if row is None else json.loads(row[0]),
+            cashflows=sections(),
+            readings=readings(),
+            history=False,
+        )
+    finally:
+        connection.close()
+
+
+async def _project_account(
+    database: Path,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    """The account's projection, newest equity point only, and the manual cash-flow log."""
 
     store = SqliteTradeStore(database, read_only=True)
     try:
-        records, bases = await store.read_capital_records()
+        bases = await store.read_capital_bases()
         manual_windows = await store.list_manual_cash_flow_windows()
     finally:
         store.close()
-    records = await _with_certified_evidence(database, records, bases)
-    records = _with_manual_windows(records, manual_windows)
-    return records, bases, manual_windows
+    extras = _with_manual_windows(
+        await _with_certified_evidence(database, [], bases), manual_windows
+    )
+    # Pure Python over the whole series, and the caller's loop is the one
+    # running the trading tick.
+    projected = await asyncio.to_thread(_project_ledger, database, bases, extras)
+    return projected, manual_windows
 
 
 async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
@@ -234,6 +375,11 @@ async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
     live run keeps. Reading it here rather than from a separate observation
     database is what lets that second database go: nothing else was left in it
     that a restart had to remember.
+
+    `equity_history` carries the newest point only. The metrics are computed
+    over the whole path; the path itself is a point per reading -- tens of
+    thousands on a live account -- and no caller sends more than the last.
+    `project_capital` keeps every point for a caller that has the series.
     """
 
     database = Path(path)
@@ -241,10 +387,8 @@ async def read_account_capital(path: Path | str) -> dict[str, Any] | None:
         # A run that has not opened its ledger has nothing to say about the
         # account. That is "not recorded", not "zero".
         return None
-    records, bases, _manual_windows = await _read_capital_records_with_manual_windows(database)
-    # A point per tick adds up to tens of thousands; projecting them is pure
-    # Python, and the caller's loop is the one running the trading tick.
-    return await asyncio.to_thread(project_capital, records, bases)
+    projected, _manual_windows = await _project_account(database)
+    return projected
 
 
 async def read_capital_page(path: Path | str) -> dict[str, Any]:
@@ -253,14 +397,8 @@ async def read_capital_page(path: Path | str) -> dict[str, Any]:
     database = Path(path)
     if not database.exists():
         return {"account_capital": None, "manual_cash_flow_windows": []}
-    records, bases, manual_windows = await _read_capital_records_with_manual_windows(database)
-    projected = await asyncio.to_thread(project_capital, records, bases)
+    projected, manual_windows = await _project_account(database)
     account = None if projected is None else projected.get("account")
-    if account is not None:
-        # A point per tick -- 17k points and 3.6MB on a live account -- for a
-        # page that reads the current one. The metrics above are computed
-        # over the whole path before it is dropped, as /performance does.
-        account = {**account, "equity_history": account.get("equity_history", [])[-1:]}
     return {"account_capital": account, "manual_cash_flow_windows": manual_windows}
 
 
