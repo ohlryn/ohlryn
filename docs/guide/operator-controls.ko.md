@@ -155,8 +155,9 @@ costs = await reader.read_costs(limit=200)
 
 모든 메서드는 `ObservationValue[dict]`를 반환합니다.
 
-현재 관측에는 실제 전략 인스턴스의 동적·상속 charts, 종목별 charts와 analyzed
-행이 포함됩니다. 종목별 설정이 있으면 해당 charts를 우선합니다. 행은 명시된
+현재 관측에는 실제 전략 인스턴스의 동적·상속 charts와 종목별 분석 보유 여부
+(`analyzed`)가 포함됩니다. override로 거래하는 종목만 자기 charts를 싣고 그것을
+우선합니다. analyzed 행은 요청할 때 읽습니다. 행은 명시된
 `as_of`에 닫힌 캔들만 포함하며 비유한 값은 null입니다. `read_history`는
 `strategy_id`, `instrument_id`, `timeframe`을 지정하고 UTC datetime의 `since`를
 포함, `before`를 제외합니다. `limit=0`은 보존된 전체 이력입니다. 페이지의 `as_of`를
@@ -166,7 +167,7 @@ costs = await reader.read_costs(limit=200)
 과거 이력은 프로세스 freshness와 독립적으로 읽을 수 있습니다.
 
 selection은 실제 ranking 후보·선택 방향·보유 포지션을 구분합니다.
-`cross_sectional` capability와 `dynamic_universe`는 별개이며 선택 시각을 리밸런싱
+`cross_sectional` capability와 동적 유니버스 여부는 별개이며 선택 시각을 리밸런싱
 완료 시각으로 추정하지 않습니다. streams는 실제 등록·활성·대기·실패·예상·누락
 구독을 발행하고 실패 원문은 제거합니다. 실제 risk service가 없으면 disabled입니다.
 

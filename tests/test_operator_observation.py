@@ -31,24 +31,21 @@ async def test_actual_driver_publishes_dynamic_charts_and_answers_with_causal_ro
         commands = await original(self, context)
         document = self.operator_observation(context)
         instrument_id = document["instruments"][0]["instrument_id"]
-        observed.append((document, self.analyzed_rows(instrument_id)))
+        observed.append((document, self.analyzed_rows(instrument_id), self._now))
         return commands
 
     monkeypatch.setattr(LiveStrategyDriver, "on_tick", capture)
     await _drive(strategy_type=Charts)
-    result, rows = observed[-1]
+    result, rows, as_of = observed[-1]
     assert "slow_ma" in result["charts"]["price"]
     instrument = result["instruments"][0]
-    assert "fast_ma" in instrument["columns"]
-    assert "enter_long" in instrument["columns"]
-    # 문서는 분석의 모양만 말하고, 그 내용은 물었을 때 프레임에서 나온다.
+    # 문서는 분석이 있다는 것만 말하고, 그 내용은 물었을 때 프레임에서 나온다.
+    assert instrument["analyzed"] is True
     assert "rows" not in instrument
     assert rows
-    assert set(instrument["columns"]) <= set(rows[0])
+    assert {"fast_ma", "enter_long"} <= set(rows[0])
     for row in rows:
-        assert datetime.fromisoformat(row["date"]) + timedelta(hours=1) <= datetime.fromisoformat(
-            instrument["as_of"]
-        )
+        assert datetime.fromisoformat(row["date"]) + timedelta(hours=1) <= as_of
     assert result["capital"]["current_capital"] == 0.0
     assert result["capital"]["basis_at"] is not None
 
@@ -70,7 +67,6 @@ async def test_selection_records_actual_ranked_candidates_and_selected_side(monk
     await _tick_ranking(instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"))
     selection = observed[-1]["selection"]
     assert selection["capability"] == "cross_sectional"
-    assert selection["dynamic_universe"] is False
     assert [row["instrument_id"] for row in selection["candidates"]] == [
         "ZZZ/USDT:USDT",
         "AAA/USDT:USDT",
@@ -128,7 +124,10 @@ def _driver(frame):
     driver._requirements = SimpleNamespace(primary_timeframe="15m")
     driver._instrument_ids = (INSTRUMENT,)
     driver._strategy_by_instrument = {INSTRUMENT: SimpleNamespace(charts={})}
-    driver._view = SimpleNamespace(get_analyzed_dataframe=lambda *a, **k: frame)
+    driver._view = SimpleNamespace(
+        get_analyzed_dataframe=lambda *a, **k: frame,
+        has_analyzed=lambda *a: frame is not None,
+    )
     driver._now = NOW
     driver._ranks = None
     driver._portfolio = SimpleNamespace(state=None)
@@ -175,8 +174,101 @@ def test_publishing_the_document_converts_no_analysis_row_at_all(monkeypatch):
     instrument = _driver(_frame(64)).operator_observation(_context())["instruments"][0]
 
     assert "rows" not in instrument
-    assert instrument["columns"] == ["close"]
+    assert instrument["analyzed"] is True
     assert converted == [], "발행이 분석 프레임을 직렬화했다"
+
+
+def _retained_view(*instruments):
+    """실제 데이터 뷰에 종목마다 dtype이 섞인 분석 프레임을 하나씩 보관해 둔다."""
+    from ohlryn.data import CandleFrame, InMemoryCandleReader
+    from ohlryn.strategy import StrategyDataView
+
+    bars = 64
+    sources = [
+        CandleFrame(
+            instrument,
+            timedelta(minutes=15),
+            [
+                {
+                    "open_time": NOW + timedelta(minutes=15 * n),
+                    "open": 100.0,
+                    "high": 110.0,
+                    "low": 90.0,
+                    "close": 105.0,
+                    "volume": 10.0,
+                }
+                for n in range(bars)
+            ],
+        )
+        for instrument in instruments
+    ]
+    view = StrategyDataView(InMemoryCandleReader(sources), clock=lambda: _AFTER_RETAINED)
+    for instrument in instruments:
+        analyzed = view.load_ohlcv_data(instrument, "15m")
+        # 열마다 따로 붙여 블록을 여러 개로 만든다 -- 전략이 지표를 하나씩 더하는 모양이다.
+        analyzed["fast_ma"] = analyzed["close"]
+        analyzed["signal"] = range(len(analyzed))
+        analyzed["enter_long"] = analyzed["close"] > 100.0
+        view.publish_analyzed(instrument, "15m", analyzed)
+    return view
+
+
+_AFTER_RETAINED = NOW + timedelta(minutes=15 * 64)
+
+
+def _block_references(frame):
+    """보관 프레임의 블록들이 들고 있는 copy-on-write 참조 수."""
+
+    return sum(len(block.refs.referenced_blocks) for block in frame._mgr.blocks)
+
+
+def test_publishing_the_document_leaves_no_reference_on_the_retained_analysis():
+    """문서를 몇 번 만들어도 보관 분석 프레임에 흔적이 쌓이지 않는다.
+
+    pandas의 copy-on-write는 슬라이스 하나마다 원본 블록마다 weakref를 단다. 죽은
+    참조는 블록당 수백 개가 차야 치워지므로, 매 tick 종목마다 `iloc[:stop]`을 하나씩
+    만들면 그만큼이 종목 수에 비례해 남는다 -- sampletrend 527종목에서 약 460MB였고,
+    pymalloc이 그 arena를 돌려주지 않아 RSS가 그 높이에 고정됐다. 문서가 원한 것은
+    "분석이 있는가"뿐이라 프레임을 만들 이유가 없다.
+    """
+    view = _retained_view(INSTRUMENT)
+    driver = _driver(None)
+    driver._view = view
+    driver._now = _AFTER_RETAINED
+    retained, _rows = view.analyzed_extent(INSTRUMENT, "15m", _AFTER_RETAINED, _AFTER_RETAINED)
+    before = _block_references(retained)
+
+    for _ in range(20):
+        driver.operator_observation(_context())
+
+    assert _block_references(retained) == before
+
+
+def test_the_document_says_which_instruments_hold_analysis_without_reading_it():
+    """분석이 있는 종목, 거래하지만 아직 분석이 없는 종목, 뷰가 없는 run을 가른다."""
+    other = "ETH/USDT:USDT"
+    driver = _driver(None)
+    driver._instrument_ids = (INSTRUMENT, other)
+    driver._strategy_by_instrument = {
+        INSTRUMENT: driver._default_strategy,
+        other: driver._default_strategy,
+    }
+    driver._view = _retained_view(INSTRUMENT)
+    driver._now = _AFTER_RETAINED
+
+    instruments = driver.operator_observation(_context())["instruments"]
+
+    assert [(row["instrument_id"], row["analyzed"]) for row in instruments] == [
+        (INSTRUMENT, True),
+        (other, False),
+    ]
+    assert all("columns" not in row for row in instruments)
+
+    driver._view = None
+    assert [row["analyzed"] for row in driver.operator_observation(_context())["instruments"]] == [
+        False,
+        False,
+    ]
 
 
 def test_a_request_converts_its_own_window_and_not_the_retained_frame(monkeypatch):
@@ -290,3 +382,23 @@ def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None
     assert redact("https://user:pw@host/path", ()) == "https://[REDACTED]@host/path"
     # 비밀이 없는 줄은 그대로다.
     assert redact("tick completed in 0.4s", ()) == "tick completed in 0.4s"
+
+
+def test_only_an_instrument_traded_by_an_override_names_its_own_charts():
+    """나머지 종목은 전략의 charts로 그린다 -- 같은 값을 종목마다 싣지 않는다."""
+    from ohlryn.server.console.operator import charts_for
+
+    overridden = "ETH/USDT:USDT"
+    driver = _driver(_frame(4))
+    driver._default_strategy = SimpleNamespace(charts={"price": {"ma": {}}})
+    driver._instrument_ids = (INSTRUMENT, overridden)
+    driver._strategy_by_instrument = {
+        INSTRUMENT: driver._default_strategy,
+        overridden: SimpleNamespace(charts={"price": {"fast": {}}}),
+    }
+
+    document = driver.operator_observation(_context())
+
+    assert ["charts" in row for row in document["instruments"]] == [False, True]
+    assert charts_for(document, INSTRUMENT) == {"price": {"ma": {}}}
+    assert charts_for(document, overridden) == {"price": {"fast": {}}}

@@ -4165,7 +4165,7 @@ async def test_the_last_selection_is_observable_after_a_restart(tmp_path) -> Non
     assert after["captured_at"] == before["captured_at"]
     assert after["candidates"] == before["candidates"]
     assert after["selected"] == before["selected"]
-    assert after["held"] == [{"instrument_id": "AAA/USDT:USDT", "side": "long", "amount": 2.0}]
+    assert after["held"] == [{"instrument_id": "AAA/USDT:USDT", "side": "long"}]
     assert restarted.price_instrument_ids == ()
     reopened_store.close()
 

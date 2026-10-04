@@ -32,7 +32,6 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
         "enter_long": True,
     }
     snapshot = {
-        "captured_at": now,
         "strategies": [
             {
                 "strategy_id": "fixture",
@@ -40,14 +39,11 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
                 "instruments": [
                     {
                         "instrument_id": "BTC/USDT:USDT",
-                        "timeframe": "1h",
-                        "as_of": now,
-                        "columns": list(row),
+                        "analyzed": True,
                     }
                 ],
                 "selection": {
                     "capability": "candle",
-                    "dynamic_universe": False,
                     "instruments": ["BTC/USDT:USDT"],
                     "selected": [],
                     "candidates": [],
@@ -56,7 +52,7 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
             }
         ],
         "streams": {},
-        "risk": {"enabled": False, "status": "disabled", "strategies": []},
+        "risk": {"enabled": False, "strategies": []},
     }
 
     # run이 들고 있는 그 문서다. 발행해서 다시 읽는 단계가 없어졌다. driver가
@@ -95,7 +91,6 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
 
     # 다음 tick은 같은 봉을 고쳐 쓴다 — 같은 봉이 두 번 생기지 않는다.
     row["band"] = 107
-    snapshot["captured_at"] = now + timedelta(seconds=1)
     publish()
     async with client_for(path) as client:
         response = await client.get(
@@ -116,7 +111,6 @@ async def test_native_capital_window_reaches_performance_with_no_lifetime_denomi
 
     def snapshot(at, equity):
         return {
-            "captured_at": at,
             "strategies": [],
             "capital": {
                 "captured_at": at,

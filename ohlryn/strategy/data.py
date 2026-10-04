@@ -343,6 +343,18 @@ class StrategyDataView:
         # match again; dropping it also stops it keeping that frame alive.
         self._latest_bars.pop(key, None)
 
+    def has_analyzed(self, pair: str, timeframe: str) -> bool:
+        """Whether an analyzed frame has been published for this series.
+
+        Answered from what is retained rather than from a frame cut out of it.
+        A cut hangs a copy-on-write reference on every block of the retained
+        frame, and pandas prunes dead ones only hundreds at a time, so a caller
+        asking this of every instrument on every tick would keep that many per
+        instrument for nothing it reads.
+        """
+
+        return (pair, timeframe) in self._analyzed
+
     def get_analyzed_dataframe(
         self,
         pair: str,

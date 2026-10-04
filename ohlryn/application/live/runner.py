@@ -1647,7 +1647,6 @@ class LiveApplication:
             [] if self._order_binding is None else list(self._order_binding.subscriptions)
         )
         return {
-            "captured_at": self._clock.now(),
             "strategies": strategies,
             "streams": {
                 "market": await self._stream_observation(self._market_binding, market_expected),
@@ -2384,15 +2383,12 @@ class LiveApplication:
 
     def _risk_snapshot(self) -> dict[str, Any]:
         if self._risk_service is None:
-            return {"enabled": False, "status": "disabled", "strategies": []}
+            return {"enabled": False, "strategies": []}
         enabled = bool(self._risk_failure) or any(
             row.enabled for row in self._risk_decisions.values()
         )
         return {
             "enabled": enabled,
-            "status": "unavailable" if self._risk_failure else "enabled" if enabled else "disabled",
-            "closures": json_value(self._risk_closures.events),
-            "reason": self._risk_failure,
             "strategies": [
                 {**json_value(row), "is_defensive": row.state == "defensive"}
                 for row in self._risk_decisions.values()

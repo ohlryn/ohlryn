@@ -1297,7 +1297,6 @@ def operator_reader(runtime, operator_history):
     _, _root, now = runtime
     rows = operator_history
     data = {
-        "captured_at": now.isoformat(),
         "strategies": [
             {
                 "strategy_id": "fixture",
@@ -1305,17 +1304,13 @@ def operator_reader(runtime, operator_history):
                 "instruments": [
                     {
                         "instrument_id": "BTC/USDT:USDT",
-                        "timeframe": "1h",
-                        "as_of": now.isoformat(),
-                        "columns": list(rows[0]),
-                        # driver 는 종목마다 이것을 싣는다. 빼 두면 대표 assertion 들이
-                        # 프로덕션이 타지 않는 전략 단위 fall-through 를 검사하게 된다.
-                        "charts": {"main_plot": {"dynamic_line": {"color": "blue"}}},
+                        # override 가 아닌 종목은 charts 를 싣지 않는다 -- driver 가
+                        # 그렇게 낸다. 화면은 전략 단위 charts 로 그린다.
+                        "analyzed": True,
                     }
                 ],
                 "selection": {
                     "capability": "candle",
-                    "dynamic_universe": False,
                     "instruments": ["BTC/USDT:USDT"],
                     "candidates": [],
                     "selected": [],
@@ -1324,7 +1319,7 @@ def operator_reader(runtime, operator_history):
             }
         ],
         "streams": {},
-        "risk": {"enabled": False, "status": "disabled", "strategies": []},
+        "risk": {"enabled": False, "strategies": []},
     }
     # 이 문서가 곧 run의 현재 상태다. 저장본을 흉내 내던 가짜 모듈은 그 저장본이
     # 없어지면서 함께 갔다 — 이제 조회는 도는 루프가 들고 있는 참조를 읽는다.
@@ -1434,36 +1429,26 @@ async def test_native_universe_keeps_policy_selection_and_held_instruments_witho
     selected = {
         "instrument_id": "BTC/USDT:USDT",
         "side": "long",
-        "entry_price": 100,
-        "tag": None,
         "ranking_data": {"_sampletrend": 0.75, "_avg_dollar_volume": 1000000},
-        "selected": True,
     }
     excluded = {
         "instrument_id": "ETH/USDT:USDT",
         "side": "short",
-        "entry_price": 50,
-        "tag": None,
         "ranking_data": {"_sampletrend": -0.1},
-        "selected": False,
     }
     analyzed_only = {
         "instrument_id": "XRP/USDT:USDT",
         "side": "long",
-        "entry_price": 1,
-        "tag": None,
         "ranking_data": {"_avg_dollar_volume": 500000},
-        "selected": False,
     }
     strategy["selection"] = {
         "capability": "cross_sectional",
-        "dynamic_universe": True,
         "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
         "captured_at": now.isoformat(),
         "universe_snapshot_identity": "selection-1",
         "candidates": [selected, excluded, analyzed_only],
         "selected": [selected],
-        "held": [{"instrument_id": "ETH/USDT:USDT", "side": "short", "amount": 1}],
+        "held": [{"instrument_id": "ETH/USDT:USDT", "side": "short"}],
         "last_rebalance": None,
     }
     document = json.loads(path.read_text())
@@ -1688,13 +1673,12 @@ async def test_unrecorded_selection_is_unavailable_and_still_shows_held_instrume
     strategy = operator_reader["strategies"][0]
     strategy["selection"] = {
         "capability": "cross_sectional",
-        "dynamic_universe": True,
         "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
         "captured_at": None,
         "universe_snapshot_identity": None,
         "candidates": [],
         "selected": [],
-        "held": [{"instrument_id": "ETH/USDT:USDT", "side": "short", "amount": 1}],
+        "held": [{"instrument_id": "ETH/USDT:USDT", "side": "short"}],
         "last_rebalance": None,
     }
     async with client_for(path) as client:
@@ -1721,7 +1705,6 @@ async def test_a_universe_instrument_that_is_not_selected_or_held_is_unavailable
     strategy = operator_reader["strategies"][0]
     strategy["selection"] = {
         "capability": "cross_sectional",
-        "dynamic_universe": True,
         "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
         "captured_at": now.isoformat(),
         "universe_snapshot_identity": "selection-1",
@@ -2158,23 +2141,15 @@ async def test_the_universe_counts_analysed_instruments_from_what_the_run_publis
     옛 계약이 `row_count` 였고 그 필드는 문서에서 사라졌다. 소비자가 따라오지
     못해 `/universe` 가 KeyError 로 500 을 냈다 — 교차 종목 전략을 쓰는 배포에서
     화면 한 칸이 아니라 라우트 전체가 죽는다. 세는 값 자체는 없어지지 않았다:
-    분석 프레임이 없는 종목은 `columns` 를 비운 채로 실린다.
+    종목마다 `analyzed` 로 실린다.
     """
 
     path, _root, now = runtime
     strategy = operator_reader["strategies"][0]
-    strategy["instruments"].append(
-        # 아직 분석되지 않은 종목. 프레임이 없으면 열도 없다.
-        {
-            "instrument_id": "ETH/USDT:USDT",
-            "timeframe": "1h",
-            "as_of": now.isoformat(),
-            "columns": [],
-        }
-    )
+    # 아직 분석되지 않은 종목.
+    strategy["instruments"].append({"instrument_id": "ETH/USDT:USDT", "analyzed": False})
     strategy["selection"] = {
         "capability": "cross_sectional",
-        "dynamic_universe": True,
         "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
         "captured_at": now.isoformat(),
         "candidates": [],

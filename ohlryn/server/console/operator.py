@@ -79,11 +79,8 @@ def universe(strategy):
         "rebalance_period_days": selection.get("rebalance_period_days"),
         "rebalanced_today": selection.get("rebalanced_today"),
         # How many of this strategy's instruments the run has analysis for. The
-        # document states the shape of that analysis rather than carrying it,
-        # and an instrument with no frame yet publishes no columns -- which is
-        # the same count the removed `row_count` gave, read from the field that
-        # still carries it.
-        "cached_pairs": sum(bool(instrument["columns"]) for instrument in strategy["instruments"]),
+        # document says whether each one holds analysis rather than carrying it.
+        "cached_pairs": sum(instrument["analyzed"] for instrument in strategy["instruments"]),
         "open_positions": len(held),
         "availability": {
             "selection": "available" if recorded else "unavailable",

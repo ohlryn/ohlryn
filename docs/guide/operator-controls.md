@@ -178,9 +178,10 @@ the process or its operator publication falls behind three tick intervals.
 Missing or corrupt process evidence cannot certify a current snapshot. Historical
 queries remain usable independently of a stopped or stale process.
 
-`strategies` contains the actual runtime instance's `charts`, per-instrument charts,
-and analyzed rows, including inherited or dynamically changed metadata. Prefer
-per-instrument charts when parameters select different instances. Rows include only
+`strategies` contains the actual runtime instance's `charts`, including inherited or
+dynamically changed metadata, and whether each instrument holds analysis
+(`analyzed`). Only an instrument traded by an override carries its own `charts`,
+which then take precedence; analyzed rows are read on request. Rows include only
 candles closed at their stated `as_of`; nonfinite or unavailable analysis scalars
 become JSON null. Historical `since` is inclusive and `before` exclusive, both UTC
 datetimes. `limit=0` reads the complete retained history. A page returns `as_of` and
@@ -188,7 +189,7 @@ an oldest-row ISO `next_cursor`; reuse that `as_of` with `before=next_cursor` to
 same-candle revisions from changing subsequent pages.
 
 Selection records actual ranked candidates, selected sides and currently held
-positions. Its `cross_sectional` capability is independent of `dynamic_universe`.
+positions. Its `cross_sectional` capability is independent of a dynamic universe.
 Selection time is not claimed as completed rebalance time. Stream observations
 publish registered, active, pending, failed, expected and missing subscriptions;
 failed subscription messages are sanitized. Risk reports disabled until an actual

@@ -1287,7 +1287,7 @@ class LiveStrategyDriver:
         }
 
     def operator_observation(self, context: LiveContext) -> dict[str, Any]:
-        """Publish the actual strategy instances and what their analysis is shaped like.
+        """Publish the actual strategy instances and which instruments hold analysis.
 
         What the analysis *says* is not in here. The document used to carry every
         retained row of every instrument, converted to one dict per row -- and a
@@ -1301,40 +1301,43 @@ class LiveStrategyDriver:
         without touching pandas is paying, per instrument and per candle, for
         work no request needed done in advance.
 
-        ``columns`` is therefore this tick's answer while the rows are the
-        asking tick's. A parameter change that adds or drops an indicator column
-        leaves the two disagreeing until the next tick republishes, so a caller
-        that builds series from ``columns`` should tolerate a key it does not
-        find rather than treat the pair as one reading.
+        Nor does it say what the analysis is shaped like. It carried each
+        instrument's column names, read off a frame cut out of the retained one
+        -- and every cut hangs a copy-on-write reference on each block of the
+        retained frame, which pandas prunes only hundreds at a time. At one cut
+        per instrument per tick that held about 460MB across 527 instruments,
+        for a list whose only reader counted whether it was empty. ``analyzed``
+        is that count's answer, read from what the data view retains.
+
+        An instrument names its own ``charts`` only when it is traded by an
+        override; every other instrument draws with the strategy's.
         """
         from ohlryn.application.live.operator_observation import json_value
 
         timeframe = self._requirements.primary_timeframe
+        view = self._view
         instruments = []
         for instrument_id in self._instrument_ids:
+            instrument: dict[str, Any] = {
+                "instrument_id": instrument_id,
+                "analyzed": view is not None and view.has_analyzed(instrument_id, timeframe),
+            }
             strategy = self._strategy_by_instrument[instrument_id]
-            frame = self._analyzed_frame(instrument_id)
-            instruments.append(
-                {
-                    "instrument_id": instrument_id,
-                    "timeframe": timeframe,
-                    "as_of": json_value(self._now),
-                    "columns": [] if frame is None else list(frame.columns),
-                    "charts": json_value(getattr(strategy, "charts", {})),
-                }
-            )
+            if strategy is not self._default_strategy:
+                instrument["charts"] = json_value(getattr(strategy, "charts", {}))
+            instruments.append(instrument)
         selected = {id(candidate) for candidate in self._selection_selected_candidates}
-        candidates = [
-            {
+        candidates = []
+        chosen = []
+        for candidate in self._ranked_candidates:
+            row = {
                 "instrument_id": candidate.pair,
                 "side": "long" if candidate.side is PositionSide.LONG else "short",
-                "entry_price": candidate.entry_price,
-                "tag": candidate.tag,
                 "ranking_data": json_value(candidate.ranking_data),
-                "selected": id(candidate) in selected,
             }
-            for candidate in self._ranked_candidates
-        ]
+            candidates.append(row)
+            if id(candidate) in selected:
+                chosen.append(row)
         return {
             "strategy_id": self.strategy_id,
             "charts": json_value(getattr(self._default_strategy, "charts", {})),
@@ -1342,7 +1345,6 @@ class LiveStrategyDriver:
             "capital": self.capital_observation(),
             "selection": {
                 "capability": "cross_sectional" if self._ranks else "candle",
-                "dynamic_universe": self._instrument_universe is not None,
                 "instruments": list(self._instrument_ids),
                 "universe_snapshot_identity": (
                     self._selection_universe_snapshot_identity
@@ -1351,12 +1353,11 @@ class LiveStrategyDriver:
                 ),
                 "captured_at": json_value(self._selection_at),
                 "candidates": candidates,
-                "selected": [candidate for candidate in candidates if candidate["selected"]],
+                "selected": chosen,
                 "held": [
                     {
                         "instrument_id": position.pair,
                         "side": "long" if position.side is PositionSide.LONG else "short",
-                        "amount": position.current_amount,
                     }
                     for position in context.ledger.positions_of(self.strategy_id)
                 ],
