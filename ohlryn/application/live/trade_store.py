@@ -33,11 +33,12 @@ import asyncio
 import json
 import math
 import sqlite3
-from collections.abc import Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from ohlryn.live import ExchangeExecution, ObservedCostEvent
 from ohlryn.models.trade import (
@@ -339,6 +340,9 @@ class CostReconcileSnapshot:
     last_success_at: datetime | None
 
 
+_T = TypeVar("_T")
+
+
 class SqliteTradeStore:
     """One runtime directory's trades and strategy key/value state.
 
@@ -349,10 +353,14 @@ class SqliteTradeStore:
     def __init__(self, path: Path, *, read_only: bool = False) -> None:
         self._path = path
         self._lock = asyncio.Lock()
-        # Every statement runs on a worker thread and every one of them is
-        # serialized behind the lock above, so exactly one thread touches this
-        # connection at a time -- which is the condition the same-thread check
-        # exists to enforce, met by the lock instead of by the thread identity.
+        # Every statement runs on a worker thread, and exactly one thread
+        # touches this connection at a time -- the condition the same-thread
+        # check exists to enforce, met by a lock instead of by the thread
+        # identity. Not the lock above: a coroutine cancelled while its thread
+        # is in a statement lets go of that lock at once, and the thread, which
+        # cannot be stopped, goes on using the connection. This one is held by
+        # the thread itself, and by `close`.
+        self._in_use = threading.Lock()
         target: str | Path = f"{path.resolve().as_uri()}?mode=ro" if read_only else path
         self._connection = sqlite3.connect(
             target,
@@ -386,9 +394,22 @@ class SqliteTradeStore:
             cursor.execute("ALTER TABLE trades ADD COLUMN initial_take_profit_request TEXT")
 
     def close(self) -> None:
-        """Release the file. A closed store answers nothing."""
+        """Release the file. A closed store answers nothing.
 
-        self._connection.close()
+        Waits out a statement still running on a worker thread. A caller that
+        closes in a ``finally`` runs it the moment its await is cancelled,
+        while the thread is still in the statement; closing the connection
+        under it took the whole process down.
+        """
+
+        with self._in_use:
+            self._connection.close()
+
+    def _held(self, function: Callable[..., _T], *arguments: Any) -> _T:
+        """Run one unit of connection work on this thread, alone on the connection."""
+
+        with self._in_use:
+            return function(*arguments)
 
     # ---- the strategy's key/value state ----------------------------------
 
@@ -427,7 +448,7 @@ class SqliteTradeStore:
         """
 
         async with self._lock:
-            await asyncio.to_thread(self._save_trade_transaction, trade)
+            await asyncio.to_thread(self._held, self._save_trade_transaction, trade)
 
     async def fill_projection_applied(
         self,
@@ -459,6 +480,7 @@ class SqliteTradeStore:
 
         async with self._lock:
             return await asyncio.to_thread(
+                self._held,
                 self._save_trade_transaction,
                 trade,
                 (
@@ -678,7 +700,7 @@ class SqliteTradeStore:
 
     async def commission_expected_quantity(self, job: CommissionReconcileJob) -> float:
         async with self._lock:
-            return await asyncio.to_thread(self._commission_quantity, job)
+            return await asyncio.to_thread(self._held, self._commission_quantity, job)
 
     def _commission_quantity(self, job: CommissionReconcileJob) -> float:
         row = self._connection.execute(
@@ -714,7 +736,7 @@ class SqliteTradeStore:
                 ).fetchone()
                 return float(row[0]) if row[0] is not None else None
 
-            return await asyncio.to_thread(read)
+            return await asyncio.to_thread(self._held, read)
 
     async def notification_funding(self, trade_id: int) -> float | None:
         rows = await self._read(
@@ -740,7 +762,7 @@ class SqliteTradeStore:
                 ).fetchone()[0]
                 return fee if count else None
 
-            return await asyncio.to_thread(read)
+            return await asyncio.to_thread(self._held, read)
 
     async def get_trades(
         self,
@@ -805,6 +827,7 @@ class SqliteTradeStore:
 
         async with self._lock:
             return await asyncio.to_thread(
+                self._held,
                 self._claim_due_commission_jobs,
                 now,
                 scheduled_before,
@@ -875,6 +898,7 @@ class SqliteTradeStore:
 
         async with self._lock:
             return await asyncio.to_thread(
+                self._held,
                 self._complete_commission_reconcile,
                 job,
                 exchange,
@@ -992,6 +1016,7 @@ class SqliteTradeStore:
 
         async with self._lock:
             await asyncio.to_thread(
+                self._held,
                 self._record_position_residual,
                 symbol,
                 observed_at,
@@ -1074,6 +1099,7 @@ class SqliteTradeStore:
 
         async with self._lock:
             return await asyncio.to_thread(
+                self._held,
                 self._ingest_funding_events,
                 exchange,
                 events,
@@ -1152,6 +1178,7 @@ class SqliteTradeStore:
 
         async with self._lock:
             return await asyncio.to_thread(
+                self._held,
                 self._ingest_backfill_commissions,
                 exchange,
                 executions,
@@ -1309,7 +1336,7 @@ class SqliteTradeStore:
 
     async def cost_reconcile_snapshot(self) -> CostReconcileSnapshot:
         async with self._lock:
-            return await asyncio.to_thread(self._cost_reconcile_snapshot)
+            return await asyncio.to_thread(self._held, self._cost_reconcile_snapshot)
 
     def _cost_reconcile_snapshot(self) -> CostReconcileSnapshot:
         return _cost_reconcile_snapshot_of(self._connection)
@@ -1569,7 +1596,7 @@ class SqliteTradeStore:
         at = _instant(now)
         async with self._lock:
             return await asyncio.to_thread(
-                self._insert_manual_cash_flow_window, body, at, normalized
+                self._held, self._insert_manual_cash_flow_window, body, at, normalized
             )
 
     def _insert_manual_cash_flow_window(
@@ -1593,7 +1620,7 @@ class SqliteTradeStore:
         at = _instant(now)
         async with self._lock:
             updated = await asyncio.to_thread(
-                self._update_manual_cash_flow_window, window_id, body, at, normalized
+                self._held, self._update_manual_cash_flow_window, window_id, body, at, normalized
             )
         if not updated:
             raise KeyError(f"manual cash-flow window {window_id} not found")
@@ -1632,7 +1659,9 @@ class SqliteTradeStore:
 
     async def delete_manual_cash_flow_window(self, window_id: int) -> None:
         async with self._lock:
-            deleted = await asyncio.to_thread(self._delete_manual_cash_flow_window, window_id)
+            deleted = await asyncio.to_thread(
+                self._held, self._delete_manual_cash_flow_window, window_id
+            )
         if not deleted:
             raise KeyError(f"manual cash-flow window {window_id} not found")
 
@@ -1646,11 +1675,11 @@ class SqliteTradeStore:
 
     async def _read(self, statement: str, arguments: tuple[Any, ...]) -> list[sqlite3.Row]:
         async with self._lock:
-            return await asyncio.to_thread(self._execute, statement, arguments)
+            return await asyncio.to_thread(self._held, self._execute, statement, arguments)
 
     async def _write(self, statement: str, arguments: tuple[Any, ...]) -> None:
         async with self._lock:
-            await asyncio.to_thread(self._execute, statement, arguments)
+            await asyncio.to_thread(self._held, self._execute, statement, arguments)
 
     def _execute(self, statement: str, arguments: tuple[Any, ...]) -> list[sqlite3.Row]:
         return self._connection.execute(statement, arguments).fetchall()

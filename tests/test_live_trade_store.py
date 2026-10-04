@@ -10,6 +10,9 @@ the process is alive is the in-memory one it replaces.
 
 from __future__ import annotations
 
+import asyncio
+import sqlite3
+import threading
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -909,3 +912,112 @@ async def test_manual_cash_flow_windows_leave_the_schema_version_an_older_releas
     finally:
         store.close()
     assert stamped() == before
+
+
+class _HeldConnections:
+    """Connections whose first trades query, once armed, waits on its thread.
+
+    A store's statements run on worker threads. These record what the tests
+    below are about: whether two threads were ever in a statement on one
+    connection at once, and whether it was closed while one was.
+    """
+
+    def __init__(self) -> None:
+        self.armed = False
+        self.entered = threading.Event()
+        self.release = threading.Event()
+        self.closed = threading.Event()
+        self.closed_mid_statement: list[bool] = []
+        self.most_at_once = 0
+        self._in_statement = 0
+        self._count = threading.Lock()
+
+    def factory(self) -> type[sqlite3.Connection]:
+        held = self
+
+        class HeldConnection(sqlite3.Connection):
+            def execute(self, sql, *arguments):
+                with held._count:
+                    held._in_statement += 1
+                    held.most_at_once = max(held.most_at_once, held._in_statement)
+                try:
+                    if held.armed and "FROM trades" in sql and not held.entered.is_set():
+                        held.entered.set()
+                        held.release.wait(5)
+                    return super().execute(sql, *arguments)
+                finally:
+                    with held._count:
+                        held._in_statement -= 1
+
+            def close(self) -> None:
+                held.closed_mid_statement.append(held._in_statement > 0)
+                super().close()
+                held.closed.set()
+
+        return HeldConnection
+
+
+async def _held_store(tmp_path: Path, monkeypatch) -> tuple[SqliteTradeStore, _HeldConnections]:
+    held = _HeldConnections()
+    connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *args, **kwargs: connect(*args, factory=held.factory(), **kwargs),
+    )
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    await store.save_trade(_trade())
+    held.armed = True
+    return store, held
+
+
+async def _cancelled_mid_statement(store: SqliteTradeStore, held: _HeldConnections) -> None:
+    reading = asyncio.create_task(store.get_trades(is_open=True))
+    assert await asyncio.to_thread(held.entered.wait, 5)
+    reading.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reading
+
+
+async def test_closing_after_a_cancelled_read_waits_for_the_statement(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A ``finally: store.close()`` runs the moment its await is cancelled.
+
+    The thread under that await cannot be stopped and is still in the
+    statement. Closing the connection under it took the console's process
+    down; the close waits for the statement instead.
+    """
+
+    store, held = await _held_store(tmp_path, monkeypatch)
+    await _cancelled_mid_statement(store, held)
+
+    threading.Timer(0.2, held.release.set).start()
+    store.close()
+
+    assert held.closed.is_set()
+    assert held.closed_mid_statement == [False]
+
+
+async def test_a_cancelled_call_does_not_let_the_next_one_share_the_connection(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Cancelling a call lets go of the store's asyncio lock before its thread is done.
+
+    The next call then sends its own thread to the connection the first one is
+    still in. One connection, two threads, one statement each: the condition
+    the same-thread check exists to stop.
+    """
+
+    store, held = await _held_store(tmp_path, monkeypatch)
+    await _cancelled_mid_statement(store, held)
+
+    following = asyncio.create_task(store.get_trades(is_open=True))
+    await asyncio.sleep(0.2)
+    assert held.most_at_once == 1
+    held.release.set()
+
+    trades = await following
+    assert [trade.pair for trade in trades] == ["BTC/USDT:USDT"]
+    assert held.most_at_once == 1
+    store.close()
