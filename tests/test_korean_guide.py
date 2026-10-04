@@ -130,13 +130,21 @@ def test_every_anchor_the_guide_links_to_is_a_heading_that_page_has() -> None:
 
     for locale in ("ko", "en"):
         pages = _pages(locale)
+        # Every guide page a chapter may link to, not only the chapters: a
+        # reference page such as `project-layout` is linked without being a
+        # step of the journey.
+        targets = {
+            path.name.removesuffix(".ko.md").removesuffix(".md"): path
+            for path in _GUIDE_DIR.glob("*.ko.md" if locale == "ko" else "*.md")
+            if locale == "ko" or not path.name.endswith(".ko.md")
+        }
         headings = {
             f"{name}.md": {
                 _anchor(line.lstrip("#").strip())
-                for line in body.splitlines()
+                for line in path.read_text(encoding="utf-8").splitlines()
                 if line.startswith("#")
             }
-            for name, body in pages.items()
+            for name, path in targets.items()
         }
         for name, body in pages.items():
             for target in re.findall(r"\]\(([^)]*#[^)]+)\)", body):

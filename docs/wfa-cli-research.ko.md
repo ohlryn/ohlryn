@@ -1,7 +1,7 @@
 # CLI 워크포워드 연구
 
 `ohlryn wfa`는 단일 전략을 기존 봉 데이터로 실행하고 후보를 비교한 뒤 인접
-JSON 파라미터 스케줄을 갱신합니다. 기존 Python [`search()`](wfa-search.ko.md)와
+JSON 파라미터 스케줄을 갱신합니다. 기존 Python [`search()`](wfa-search.md)와
 후보별 `FitnessFunction` 계약은 유지합니다.
 
 ```bash

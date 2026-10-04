@@ -15,9 +15,9 @@ from ohlryn.application.live.build_candidate import build_candidate_for_bot
 from ohlryn.application.live.candidate_progress import CandidateProgress
 from ohlryn.application.live.deploy import ServerSettings, load_deploy_manifest
 from ohlryn.application.live.errors import LiveConfigError
-from ohlryn.application.live.remote_materialize import _STRATEGY_IMPORT_CHECK
 from ohlryn.cli import main
 from ohlryn.deployment import EngineWheel, local_store, read_artifact, runtime_target
+from ohlryn.deployment.contract import TARGET_IMPORT_CHECK
 
 
 @pytest.fixture(scope="module")
@@ -73,7 +73,7 @@ def test_remote_candidate_backtests_local_fixture_and_reuses_run_on_server_data_
             [
                 sys.executable,
                 "-c",
-                _STRATEGY_IMPORT_CHECK,
+                TARGET_IMPORT_CHECK,
                 str(directory / "payload" / config_document),
             ],
             check=True,

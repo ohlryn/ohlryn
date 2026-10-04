@@ -93,6 +93,10 @@ resolver reads inherited annotations and the selected subclass's current
 defaults without instantiating a strategy. Walk-forward schedule producers pass
 that resolved mapping as `parameter_contracts`. The same mapping controls
 backtest and live validation, indicator reuse, and release fingerprints.
+The event-driven engine consumes the declaration. A configuration that
+schedules a parameter the class declares not schedulable is refused before the
+run, as is a scheduled value whose type is not the declared `kind`, and the
+declared effect decides whether a window's change rebuilds indicator state.
 
 Existing `parameter_contracts` mappings remain valid. A class may use either
 that mapping or `Annotated` declarations; mixing them is refused. An invalid

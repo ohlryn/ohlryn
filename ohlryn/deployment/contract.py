@@ -123,6 +123,27 @@ def require_same_code(target: dict[str, Any], execution: dict[str, Any]) -> None
             raise ValueError(f"local and target capsule dependency {field} differ")
 
 
+#: Run by the target's own interpreter to show that what a candidate locked
+#: imports there: the live configuration, the strategies it resolves, and the
+#: operator server the runtime serves through. Kept here, with the rest of what a
+#: target must attest, rather than in the trading layer that sends it -- the
+#: trading layer depends on nothing in `ohlryn.server`, not even by name.
+#: It performs no order-gate override and opens no exchange connection; the
+#: deployment's live doctor still checks credentials and the candidate-bound run.
+TARGET_IMPORT_CHECK = (
+    "import sys\n"
+    "from pathlib import Path\n"
+    "from ohlryn.deployment.candidate import require_local_run_binding\n"
+    "from ohlryn.application.live.config import load_live_run_config\n"
+    "from ohlryn.application.live.fingerprints import resolve_fingerprints\n"
+    "from ohlryn.server.deployment import serving_attachment\n"
+    "config = load_live_run_config(Path(sys.argv[1]))\n"
+    "for shared in config.strategies:\n"
+    "    resolve_fingerprints(shared, config.workspace, config.execution_policy,\n"
+    "                         workspace_layout=config.workspace_layout)\n"
+)
+
+
 def require_target_receipt(capsule: dict[str, Any], receipt: dict[str, Any]) -> None:
     verify(receipt)
     dependencies = capsule["dependencies"]

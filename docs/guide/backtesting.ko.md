@@ -50,7 +50,7 @@ ohlryn backtest --config configs/ensemble.json --strategy redacted_cc879578b623a
 일반 봉 백테스트 결과가 `<root>/runs`에 저장됩니다. `--output`을 명시하면
 그 경로가 우선합니다. 저장 루트가 없는 프로젝트의 기본값은 현재 실행 위치의
 `./runs`입니다. 전략 코드와 시장 데이터의 별도 경로는
-[프로젝트 경로 구조](project-layout.ko.md#프로젝트-경로)를 참고하세요.
+[프로젝트 경로 구조](project-layout.md#프로젝트-경로)를 참고하세요.
 
 검토한 결과는 보관하세요. 전략이나 설정을 바꿨다면 새 `--run-id`로 백테스트를
 다시 실행합니다. 이전 결과를 덮어쓰지 마세요.

@@ -837,8 +837,11 @@ legacy manifest는 resolved-config 비교 자체를 건너뛴다. 현재 backtes
 
 여전히 증명하지 못하는 것은 그 실행이 좋았다고 누가 말했는가다.
 `spec/shared-backtest-live-config.md`는 입력 셋에 대한 preflight를 서술한다 —
-run artifact, 엔진 build receipt, verification receipt. Ohlryn은 첫 번째만
-발행하고 나머지 둘에 대한 산출물이 없으므로, `verified_run`은 「운영자가 자기가
+run artifact, 엔진 build receipt, verification receipt. 배포된 candidate는 그
+체인의 일부를 갖는다. 원래 run manifest 옆에 봉인된 `candidate.json`이 같은 엔진·
+전략 소스·문서·의존성 lock과 대상의 설치·import receipt로 그 실행을 이 대상에
+묶는다. 대상의 의존성 조합에서 전체 백테스트를 했다고 증명하지는 않는다. 그 증거가
+없는 legacy 실행에는 이것도 없으므로, 거기서 `verified_run`은 「운영자가 자기가
 검증한 실행을 가리켰다」는 뜻이고 receipt 체인이 말해 주는 것이 아니다. 실행을
 계좌에 묶는 것도 없다. `live doctor`가 두 목록을 모두 찍으므로, 무엇이
 확인됐는지 가정하지 말고 읽어라.

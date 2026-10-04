@@ -48,7 +48,7 @@
 
 ## 스케줄이 할 수 있는 일은 전략이 정한다
 
-바꿀 항목을 추가하기 전에 [전략 작성](writing-a-strategy.ko.md)에 나온
+바꿀 항목을 추가하기 전에 [전략 작성](writing-a-strategy.md)에 나온
 `Annotated` 파라미터 선언을 확인하세요. `ScheduleEffect.RECOMPUTE_INDICATORS`는
 분석 신호를 다시 만들고, `ScheduleEffect.RUNTIME_ONLY`는 콜백 값만 바꿉니다.
 일반 클래스 속성은 설정할 수 있지만, Annotated 스케줄 파라미터가 있는 클래스에서는

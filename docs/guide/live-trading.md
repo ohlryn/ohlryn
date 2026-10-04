@@ -895,10 +895,15 @@ of one being verified would be trading two that were not.
 
 What this still does not prove is who says the run was good.
 `spec/shared-backtest-live-config.md` describes a preflight over three inputs —
-the run artifact, an engine build receipt and a verification receipt. Ohlryn
-publishes the first and has no artifact for the other two, so `verified_run`
-means "an operator pointed at a run they verified" rather than a receipt chain
-saying so. Nothing binds the run to the account either. `live doctor` prints
+the run artifact, an engine build receipt and a verification receipt. A
+deployed candidate carries part of that chain: its sealed `candidate.json`
+beside the original run manifest binds the run to this target through the same
+engine, strategy source, documents and dependency lock, and through the
+target's installation and import receipt. It does not attest a full backtest on
+the target's dependency combination. A legacy run without that evidence has
+none of it, so there `verified_run` means "an operator pointed at a run they
+verified" rather than a receipt chain saying so. Nothing binds the run to the
+account either. `live doctor` prints
 both lists so you read what was checked rather than assuming it.
 
 !!! warning "Rehearse on a testnet where the venue has one"

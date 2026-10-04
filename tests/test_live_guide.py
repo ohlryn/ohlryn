@@ -132,7 +132,12 @@ def test_the_chapter_states_what_verifying_a_run_does_not_prove() -> None:
         body = " ".join(page.read_text(encoding="utf-8").split())
         assert "verified_run" in body, page.name
         assert "build receipt" in body, page.name
-    assert any("build receipt" in check for check in DEFERRED_CHECKS)
+        assert "candidate.json" in body, page.name
+    # The guide's two limits are the ones the code declares deferred: a legacy
+    # run rests on the operator, and a candidate does not attest a full
+    # backtest on the target's dependencies.
+    assert any("candidate evidence" in check for check in DEFERRED_CHECKS)
+    assert any("full backtest on target dependencies" in check for check in DEFERRED_CHECKS)
 
 
 def test_both_live_guides_publish_the_safety_control_and_recovery_contract() -> None:

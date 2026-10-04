@@ -50,6 +50,24 @@ Expect one trade from `crossover-spot.json`, two from `crossover-oi.json`, then 
 digest. `plan` reports a local execution target and unresolved remote rollout
 steps. These commands do not start a live bot, contact an exchange, or deploy.
 
+`build-candidate` shows five English progress stages: preparing the capsule,
+checking existing local data, the local backtest, verifying the target
+environment, and sealing the candidate. The local input check downloads
+nothing, and the remote target's data check and refresh run only after the
+local backtest succeeds. The remote stage neither runs a backtest on the server
+nor changes a live bot. On a TTY, detailed progress and sub-command messages
+appear beneath the current stage and are cleared when it finishes; completed
+stages and their durations remain. With output redirected, stage starts and
+completions and a bounded set of progress messages are written as new lines.
+The installed package list is hidden by default and shown, together with
+lasting per-instrument and per-timeframe detail, with `build-candidate --verbose`.
+The completed output shows the candidate digest, local and server data file
+counts with short fingerprints, the backtest period, CAGR, MDD and trade count,
+the not-deployed status, and the next `deploy plan` command. `--verbose` prints
+the full fingerprints and metrics. `deploy apply` is shown as the next command
+and `deploy plan` as an optional preview. A failed candidate is neither sealed
+nor deployed.
+
 To update the engine for future candidates, upgrade the installed CLI and
 build a new candidate. An existing candidate keeps its sealed engine and
 dependencies. Applying a candidate never rebuilds it.
@@ -266,27 +284,43 @@ a new run. Both the CLI and the selected engine wheel must support this evidence
 contract; a target running an older engine is rejected by the import check.
 Local-only bots retain the existing same-capsule verification path.
 
-`deploy plan` reads the manifest, local candidate store and (for a remote bot)
+`deploy plan` is an **optional read-only preview**; `deploy apply` does not
+require running it first, because apply shows the same candidate, changes and
+performance summary, rechecks server state, and then asks before deploying.
+`plan` reads the manifest, local candidate store and (for a remote bot)
 the target registry. It does not build a candidate, upload anything, run a
 backtest, change a unit or registry, or write a receipt. If no candidate digest
 is supplied, the current project's candidate match and exact rollout steps are
 unknown; the output says that a build or candidate selection is needed. A
 registry read failure is shown as unknown, never as a first deployment.
-With a selected candidate, plan also prints the available previous/current
-performance, data identity and exact rollout steps. If their backtest periods
-differ, it says so; those metrics do not measure only the strategy change.
+With a selected candidate, plan shows, section by section, the currently active
+candidate and the new one, engine, strategy source, dependency and document
+changes, the previous and new period/CAGR/MDD/trade count, and local and server
+data fingerprints. The default view shows only the target service, the number
+of managed environment files and rollout steps, and the execution flow.
+`--verbose` adds the full performance, changed fields and step names, and
+`--show-commands` the actual commands. Plan is read-only and apply rechecks
+target state. If the backtest periods differ, it says so; those metrics do not
+measure only the strategy change.
 
 ```bash
 ohlryn deploy plan --deploy deploy.toml --bot bot_a
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest>
+ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --verbose
 ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-commands
 ```
 
-`deploy apply` requires an already verified `--candidate DIGEST`. It rechecks
-the target registry, then follows the ship, check and restart order. It asks
-for confirmation in a terminal. In scripts, supply `--yes` so it does not wait
-for input; without a terminal or `--yes`, it exits before deployment. `--yes`
-skips only that question. Apply rechecks current target state, so a previous
-plan is advisory rather than a saved execution.
+`deploy apply` requires an already verified `--candidate DIGEST`. It reads the
+target registry and first shows the new and current candidates, performance,
+changes and an execution summary. In a terminal it asks for confirmation after
+showing them; declining writes no receipt and changes nothing on the server.
+In scripts, supply `--yes`; without a terminal or `--yes`, it exits before
+deployment. `--yes` skips only that question. Right after confirmation it
+reads target state again and stops if it changed during review. Execution is
+reported in stages -- shipping and verifying the release, activating the
+candidate, installing the service, restarting and checking status -- and on
+completion it prints the active candidate and the receipt path. A previous
+`plan` is not a saved execution.
 
 ```bash
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>

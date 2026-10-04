@@ -22,7 +22,11 @@ from ohlryn.application.live.deploy import ServerSettings
 from ohlryn.application.live.rollout import Step
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.deployment import read_artifact, verify, verify_payload
-from ohlryn.deployment.contract import require_target_receipt, verify_market_inputs
+from ohlryn.deployment.contract import (
+    TARGET_IMPORT_CHECK,
+    require_target_receipt,
+    verify_market_inputs,
+)
 from ohlryn.deployment.integrity import BOOTSTRAP_GUARD, payload_files
 
 #: The step whose stdout is a JSON receipt to capture and verify, not just an
@@ -159,22 +163,6 @@ def registry_candidate_digests(entry: dict) -> frozenset[str]:
     return frozenset(digests)
 
 
-# This performs no order-gate override and opens no exchange connection. The
-# deployment's live doctor still checks credentials and the candidate-bound run.
-_STRATEGY_IMPORT_CHECK = (
-    "import sys\n"
-    "from pathlib import Path\n"
-    "from ohlryn.deployment.candidate import require_local_run_binding\n"
-    "from ohlryn.application.live.config import load_live_run_config\n"
-    "from ohlryn.application.live.fingerprints import resolve_fingerprints\n"
-    "from ohlryn.server.deployment import serving_attachment\n"
-    "config = load_live_run_config(Path(sys.argv[1]))\n"
-    "for shared in config.strategies:\n"
-    "    resolve_fingerprints(shared, config.workspace, config.execution_policy,\n"
-    "                         workspace_layout=config.workspace_layout)\n"
-)
-
-
 def verify_capsule_over_ssh(
     server: ServerSettings,
     capsule_directory: Path,
@@ -275,7 +263,7 @@ def verify_capsule_over_ssh(
             f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
             (release / "bin" / "python").as_posix(),
             "-c",
-            _STRATEGY_IMPORT_CHECK,
+            TARGET_IMPORT_CHECK,
             config,
         )
         if progress:

@@ -120,12 +120,16 @@ _CASES: dict[str, dict[str, object]] = {
 # every record of every case decodes back equal to the old JSONL record, with
 # the same keys, key order and int/float types; equity.parquet is
 # byte-identical. The file set, the record-dataset bytes and the manifest move.
+# 2026-10-04: IStrategy source changed in 8d3ff60 (schedule metadata), which
+# landed without a re-baseline. Base 8d3ff60^ comparison: every data/*.parquet
+# byte is unchanged in all five cases; only manifest.json moves, and in it only
+# strategy_fingerprints.example and the artifact_content_fingerprint over it.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "4c1254f2f4bba2063a783232d804b409984752443e8d3baa8641c9443c59606d",
-    "levered_liquidation": "1a41685afda28173f11e251c99995392b7fc5f73d4e1d744eda179f257342a9f",
-    "scale_in": "9620cd9744d6ef642448496237d8b8809270298c4b973168b5423d20be1e2eb8",
-    "short_round_trip": "a0f3ea1d81fc28412f1978a393dcdefa2bfddbe0c70dd7127207c55fbba6644a",
-    "signal_entry_and_exit": "6644659f5d4e74bc0e46e0916d880107048a2ae4cfdd9537e67b914df2f65b86",
+    "contract_multiplier": "b46dc3da1f32336907bcd4f44c4c7dcd9982d717325a1d2a40401ea9c16064e2",
+    "levered_liquidation": "ede1ad6e2d651f94306c846bc1618959d5985580f5bac59c5e9bd25acd96cc89",
+    "scale_in": "643dd4bb995b97b1a4533060280e9a348319f2522d09ee593923fa7b57d73134",
+    "short_round_trip": "9d3fbe4591725f0cc895f5bc80a0b2747ab99b181a7b3835ac38f9f306f21a7e",
+    "signal_entry_and_exit": "108a36538b05b6ddf2209d63b5864fe2c2593ba342cd9645fdcec11f1da94b6a",
 }
 
 

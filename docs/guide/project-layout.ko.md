@@ -14,12 +14,12 @@ my-project/
     demo.env.example       # tracked names and fixture values
     demo.env               # private values, ignored by Git
   data/                    # local market data
-  runs/                    # 백테스트 결과, Git 제외
-  .ohlryn/                 # 생성 상태, Git 제외
-    bots/demo/             # 시작 봇 문서와 실거래 상태
-    candidates/            # 로컬 후보 저장소
-    deploy-records/        # 로컬 배포 영수증
-    reference/             # 로컬 레퍼런스 결과
+  runs/                    # backtest artifacts, ignored by Git
+  .ohlryn/                 # generated local state, ignored by Git
+    bots/demo/             # starter bot document and live runtime state
+    candidates/            # local candidate store
+    deploy-records/        # local deployment receipts
+    reference/             # local reference results
 ```
 
 초기화는 작은 합성 데이터 파일을 commit한다. 프로젝트를 clone하거나 이동한
