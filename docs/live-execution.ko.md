@@ -256,6 +256,38 @@ fail-closed cancel과 watermark 규칙은 현재 공식 venue 계약과 일치�
 connector 설정과 parsing은
 [Live exchange access](live-exchange.md)에 계속 기록합니다.
 
+## 저장 파일 읽기와 메모리
+
+라이브 프로세스는 시작 seed와 콘솔 기간 조회를 위해 저장된 캔들 파일(feather,
+시리즈당 파일 하나)을 읽습니다. 일부만 쓰려고 파일 전체를 읽지 않습니다. feather
+파일은 따로 압축된 record batch의 목록입니다(수십만 행짜리 15m 시리즈는 파일당 약
+4개). seed는 마지막 batch부터 거꾸로 열고, 캘린더가 여는 최신 `last`개 봉이 모이면
+멈춥니다. 기간 조회는 open time이 `[start, end)`에 닿는 batch만 엽니다. 읽은
+batch만 정규화하고, 읽기 사이에 파일 크기의 프레임을 들고 있지 않습니다. 두 경로는
+읽은 뒤 `pyarrow.default_memory_pool().release_unused()`를 호출해 압축 해제에 빌린
+메모리를 Arrow 풀이 돌려주게 합니다. parquet(주식) 파일과 백테스트 로딩은 그대로입니다.
+읽지 않은 batch는 검증하지 않고, 그것들이 남긴 봉보다 오래됐는지만 확인합니다.
+그렇지 않으면 파일 전체를 읽습니다.
+
+이유는 측정으로 확인했습니다. 끝부분만 쓰려고 15m 파일 전체를 읽고 정규화하면
+Arrow의 mimalloc 풀이 압축을 푼 크기만큼을 쥐고 스스로 반납하지 않아, 봇의 RSS가
+시작 직후 수백 MB 부풀고 그대로 유지됐습니다. 한 호스트에서 15m 파일 11개 복사본,
+`last=1000`, 각 3회 측정한 anonymous RSS입니다(읽기 전 약 61 MB).
+
+| 단계 | 파일 전체 읽기 | batch 읽기 + 반납 |
+| --- | --- | --- |
+| seed를 시리즈당 한 번 | 220-229 MB | 116 MB |
+| seed를 두 번 | 268-294 MB | 77-99 MB |
+| 콘솔 기간 조회 33페이지 후 | 332-352 MB | 132-163 MB |
+
+seed는 시리즈당 0.04초에서 0.05-0.06초가 됐습니다. 기간 조회는 파일 전체 캐시 프레임
+대신 batch를 다시 읽습니다: 페이지당 0.014초에서 0.065초.
+
+라이브 프로세스의 메모리를 조사하려면 `OHLRYN_MEMORY_DIAGNOSTICS=1`을 켜고
+(`ohlryn.application.live.memory_diagnostics` 참고) 보고서의 RSS와 `tracemalloc`
+추적 합계를 비교합니다. 추적 합계에 없는 RSS 증가는 Python 할당기 밖(Arrow나 C
+라이브러리의 풀)에서 나온 것이며, Python 객체 수를 세어서는 찾을 수 없습니다.
+
 ## 라이브 거래 알림
 
 Standalone application의 built-in Telegram provider는 실행 outbox와 별도의

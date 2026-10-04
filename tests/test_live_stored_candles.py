@@ -130,10 +130,38 @@ def test_read_range_is_none_and_logged_for_a_corrupt_file(tmp_path, caplog):
     assert "unreadable" in caplog.text
 
 
-def test_read_range_does_not_renormalize_the_file_on_a_second_request(tmp_path, monkeypatch):
+def _stock_store(tmp_path):
+    return LocalCandleStore(
+        directory=tmp_path / "data", exchange="nasdaq", market_type=MarketType.STOCK
+    )
+
+
+def _write_stock_parquet(tmp_path, instrument_id, label, opened, closes):
+    path = resolve_data_file(
+        instrument_id,
+        label,
+        data_dir=tmp_path / "data",
+        exchange="nasdaq",
+        market_type=MarketType.STOCK,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        {
+            "date": opened,
+            "open": closes,
+            "high": closes,
+            "low": closes,
+            "close": closes,
+            "volume": [1.0] * len(closes),
+        }
+    ).to_parquet(path)
+    return path
+
+
+def test_read_range_does_not_renormalize_a_parquet_file_on_a_second_request(tmp_path, monkeypatch):
     opened, closes = _series(10)
-    _write_feather(tmp_path, "BTC/USDT:USDT", "1h", opened, closes)
-    store = _store(tmp_path)
+    _write_stock_parquet(tmp_path, "AAPL", "1h", opened, closes)
+    store = _stock_store(tmp_path)
     calls = []
     original = stored_candles_module.load_local_tabular_candle_frame
 
@@ -144,14 +172,14 @@ def test_read_range_does_not_renormalize_the_file_on_a_second_request(tmp_path, 
     monkeypatch.setattr(stored_candles_module, "load_local_tabular_candle_frame", counting)
 
     store.read_range(
-        "BTC/USDT:USDT",
+        "AAPL",
         "1h",
         timedelta(hours=1),
         start=opened[0].to_pydatetime(),
         end=opened[5].to_pydatetime(),
     )
     store.read_range(
-        "BTC/USDT:USDT",
+        "AAPL",
         "1h",
         timedelta(hours=1),
         start=opened[5].to_pydatetime(),
@@ -163,8 +191,8 @@ def test_read_range_does_not_renormalize_the_file_on_a_second_request(tmp_path, 
 
 def test_read_range_rereads_once_the_file_changes(tmp_path, monkeypatch):
     opened, closes = _series(10)
-    path = _write_feather(tmp_path, "BTC/USDT:USDT", "1h", opened, closes)
-    store = _store(tmp_path)
+    path = _write_stock_parquet(tmp_path, "AAPL", "1h", opened, closes)
+    store = _stock_store(tmp_path)
     calls = []
     original = stored_candles_module.load_local_tabular_candle_frame
 
@@ -175,7 +203,7 @@ def test_read_range_rereads_once_the_file_changes(tmp_path, monkeypatch):
     monkeypatch.setattr(stored_candles_module, "load_local_tabular_candle_frame", counting)
 
     store.read_range(
-        "BTC/USDT:USDT",
+        "AAPL",
         "1h",
         timedelta(hours=1),
         start=opened[0].to_pydatetime(),
@@ -192,10 +220,10 @@ def test_read_range_rereads_once_the_file_changes(tmp_path, monkeypatch):
             "close": more_closes,
             "volume": [1.0] * len(more_closes),
         }
-    ).to_feather(path)
+    ).to_parquet(path)
 
     store.read_range(
-        "BTC/USDT:USDT",
+        "AAPL",
         "1h",
         timedelta(hours=1),
         start=opened[0].to_pydatetime(),
@@ -217,10 +245,10 @@ def test_read_range_is_thread_safe_under_concurrent_cache_misses(tmp_path, monke
     import time
 
     opened, closes = _series(10)
-    pairs = [f"PAIR{i}/USDT:USDT" for i in range(8)]
+    pairs = [f"PAIR{i}" for i in range(8)]
     for pair in pairs:
-        _write_feather(tmp_path, pair, "1h", opened, closes)
-    store = _store(tmp_path)
+        _write_stock_parquet(tmp_path, pair, "1h", opened, closes)
+    store = _stock_store(tmp_path)
     original = stored_candles_module.load_local_tabular_candle_frame
 
     def slow(*args, **kwargs):

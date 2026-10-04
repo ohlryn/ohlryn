@@ -348,6 +348,44 @@ reports cumulative `executedQty` and client order identity.
 Connector setup and parsing remain documented in
 [Live exchange access](live-exchange.md).
 
+## Reading stored files and memory
+
+A live process reads the stored candle files (feather, one file per series) for
+its start-up seed and for console range reads. It never reads a whole file to
+use a part of it. A feather file is a list of independently compressed record
+batches (about four per file for a 15m series of a few hundred thousand rows):
+the seed opens batches from the last one backwards and stops once the newest
+`last` bars the calendar opens for are in hand, and a range read opens only the
+batches whose open times reach into `[start, end)`. Only the batches read are
+normalized, and no file-sized frame is kept between reads. Both paths then call
+`pyarrow.default_memory_pool().release_unused()` so the Arrow pool gives back
+what the decompression borrowed. Parquet (equity) files and backtest loading are
+unchanged. The batch readers do not validate the batches they never read; they
+check that those are older than the bars kept, and read the file whole when
+they are not.
+
+The reason is measured. Reading and normalizing a whole 15m file to keep its end
+left Arrow's mimalloc pool holding the decompressed size, which it does not
+return by itself, so a bot's RSS grew by hundreds of MB shortly after start and
+stayed there. Anonymous RSS on one host, 11 copies of 15m files, `last=1000`,
+three runs each (about 61 MB before any read):
+
+| Step | Whole-file read | Batch read + release |
+| --- | --- | --- |
+| After the seed, once per series | 220-229 MB | 116 MB |
+| After the seed, twice | 268-294 MB | 77-99 MB |
+| After 33 console range pages | 332-352 MB | 132-163 MB |
+
+The seed took 0.04 s per series before and 0.05-0.06 s after. A range page
+re-reads its batches instead of a cached whole-file frame: 0.014 s before,
+0.065 s after.
+
+To investigate a live process's memory, set `OHLRYN_MEMORY_DIAGNOSTICS=1` (see
+`ohlryn.application.live.memory_diagnostics`) and compare RSS with the
+`tracemalloc` traced total in its reports. Growth in RSS that the traced total
+does not show is outside Python's allocator -- an Arrow or C-library pool -- and
+is not a leak a Python object count will find.
+
 ## Live trade notifications
 
 The standalone application's built-in Telegram provider stores notification targets and

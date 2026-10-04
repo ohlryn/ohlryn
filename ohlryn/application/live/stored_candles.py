@@ -28,7 +28,12 @@ from ohlryn.backtest.engine.data import resolve_data_file
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.calendar import TradingCalendar
 from ohlryn.data.candles import CandleFrame
-from ohlryn.data.sources.tabular import NoCandlesOpen, load_local_tabular_candle_frame
+from ohlryn.data.sources.tabular import (
+    NoCandlesOpen,
+    load_local_feather_candle_tail,
+    load_local_feather_candle_window,
+    load_local_tabular_candle_frame,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +45,12 @@ _STORAGE_FORMATS = {
 _DEFAULT_STORAGE_FORMAT = "feather"
 
 #: The whole normalized frame of each file a range read has opened, keyed by
-#: (path, its stat, instrument, timeframe). A console scroll re-reads the
-#: same file on every page; this is what stops it re-normalizing a stored
-#: file -- a BTC 15m file can hold hundreds of thousands of rows -- on each
-#: one. Bounded to a couple of series resident at a time, LRU by last touch.
+#: (path, its stat, instrument, timeframe). Only a file read whole is kept: a
+#: feather file is read by the record batches a window needs and kept nowhere,
+#: but a parquet file has no such reader, and a console scroll re-reads the
+#: same file on every page. This is what stops it re-normalizing a stored
+#: file on each one. Bounded to a couple of series resident at a time, LRU by
+#: last touch.
 _RANGE_FRAME_CACHE: OrderedDict[tuple, CandleFrame] = OrderedDict()
 _RANGE_FRAME_CACHE_MAX = 2
 #: Several `asyncio.to_thread` workers can call `read_range` at once, as real
@@ -96,6 +103,11 @@ class LocalCandleStore:
         to ``last`` first left a calendar-bound strategy with whatever the
         filter did not remove from a window it never asked for. A file that
         never held them, or ``always_open``, is untouched.
+
+        A feather file is read from its last record batch backwards, only as
+        far as ``last`` needs: a live process that read and normalized the
+        whole file to keep its end held the file's decompressed size in memory
+        the allocator did not give back.
         """
 
         path = resolve_data_file(
@@ -109,6 +121,14 @@ class LocalCandleStore:
             return None
         storage_format = _STORAGE_FORMATS.get(self.market_type, _DEFAULT_STORAGE_FORMAT)
         try:
+            if storage_format == "feather" and last is not None and last > 0:
+                return load_local_feather_candle_tail(
+                    path,
+                    instrument_id=instrument_id,
+                    timeframe=timeframe,
+                    last=last,
+                    calendar=calendar,
+                )
             return load_local_tabular_candle_frame(
                 path,
                 storage_format=storage_format,
@@ -139,9 +159,11 @@ class LocalCandleStore:
         than a 500), or a window this file simply holds nothing in -- a caller
         reads all three the same way: there is nothing to add from the file.
 
-        The file is normalized once per (path, stat) and kept cached; a range
-        read slices that cached frame rather than reopening the file, so a
-        scroll back through history pays the file cost on its first page only.
+        A feather file is opened by the record batches the window reaches into
+        and nothing else: no frame of the file is kept, so a console scroll
+        costs a few batches a page and no memory between pages. A file with no
+        batch reader (parquet) is normalized once per (path, stat) and kept
+        cached, and a range read slices that cached frame.
         """
 
         path = resolve_data_file(
@@ -158,12 +180,26 @@ class LocalCandleStore:
         except OSError as exc:
             logger.warning("stored candle file unreadable for %s %s: %s", instrument_id, label, exc)
             return None
+        storage_format = _STORAGE_FORMATS.get(self.market_type, _DEFAULT_STORAGE_FORMAT)
+        if storage_format == "feather":
+            try:
+                return load_local_feather_candle_window(
+                    path,
+                    instrument_id=instrument_id,
+                    timeframe=timeframe,
+                    start=start,
+                    end=end,
+                )
+            except (SpecValidationError, OSError, ValueError) as exc:
+                logger.warning(
+                    "stored candle file unreadable for %s %s: %s", instrument_id, label, exc
+                )
+                return None
         key = (path, stamp, instrument_id, timeframe)
         with _RANGE_FRAME_CACHE_LOCK:
             frame = _RANGE_FRAME_CACHE.get(key)
             if frame is None:
                 try:
-                    storage_format = _STORAGE_FORMATS.get(self.market_type, _DEFAULT_STORAGE_FORMAT)
                     frame = load_local_tabular_candle_frame(
                         path,
                         storage_format=storage_format,
