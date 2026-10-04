@@ -12,6 +12,7 @@ import asyncio
 import logging
 import math
 import zlib
+from collections.abc import Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -1380,13 +1381,7 @@ class LiveExecutionCoordinator:
                     exc,
                 )
                 return
-            rows: dict[str, ExchangeOrder | None] = {}
-            for listed_row in listed:
-                canonical = self._canonical_order(listed_row)
-                owner = self._find_order(canonical)
-                if owner is not None:
-                    client_order_id = owner.intent.client_order_id
-                    rows[client_order_id] = None if client_order_id in rows else canonical
+            rows = self._listed_rows(listed)
             confirmed = False
             for client_order_id in client_order_ids:
                 order = self._orders.get(client_order_id)
@@ -1407,6 +1402,42 @@ class LiveExecutionCoordinator:
                 confirmed = True
             if confirmed:
                 await self._save_and_flush()
+
+    def listed_as_known(self, listed: Iterable[ExchangeOrder]) -> frozenset[str]:
+        """The managed orders a complete open-order listing shows exactly as known.
+
+        The test the resting poll applies (`_confirm_listed_resting`), offered to
+        a caller holding a listing of its own: startup recovery reads the whole
+        book once, and an order on it as this coordinator last knew it needs no
+        lookup of its own. Ask before applying the listing -- once its rows are
+        applied, a fill one of them shows would look known too.
+
+        A conditional order already triggered is left to its lookup. A venue may
+        keep listing it while the order it became fills, and only the lookup
+        follows it there; at startup there is no later poll to have caught it
+        while the process was down.
+        """
+
+        return frozenset(
+            client_order_id
+            for client_order_id, row in self._listed_rows(listed).items()
+            if row is not None
+            and self._listable(order := self._orders[client_order_id])
+            and not order.conditional_triggered
+            and self._listed_as_known(order, row)
+        )
+
+    def _listed_rows(self, listed: Iterable[ExchangeOrder]) -> dict[str, ExchangeOrder | None]:
+        """Each managed order's row in a listing, or ``None`` where it matched twice."""
+
+        rows: dict[str, ExchangeOrder | None] = {}
+        for listed_row in listed:
+            canonical = self._canonical_order(listed_row)
+            owner = self._find_order(canonical)
+            if owner is not None:
+                client_order_id = owner.intent.client_order_id
+                rows[client_order_id] = None if client_order_id in rows else canonical
+        return rows
 
     @staticmethod
     def _listed_as_known(order: _ManagedOrder, row: ExchangeOrder) -> bool:

@@ -1137,15 +1137,23 @@ class LiveApplication:
     ) -> None:
         """Restore the last checkpoint and reconcile it against what the venue shows."""
 
+        listed_as_known: frozenset[str] = frozenset()
         try:
             exchange_snapshot = list(await venue.get_open_orders_strict())
+            complete_book = True
         except UnsupportedOperation:
             # A connector without a complete-book contract keeps its existing
             # startup behavior. Binance and Bybit implement the strict read;
             # their conditional orders must never disappear behind a partial
             # success response.
             exchange_snapshot = list(await venue.get_open_orders())
+            complete_book = False
         if checkpoint_restored:
+            # Read before the snapshot is applied below: once it is, a fill the
+            # book shows would already look known. Only a complete book may
+            # answer for an order -- a partial one can leave it out.
+            if complete_book:
+                listed_as_known = coordinator.listed_as_known(exchange_snapshot)
             managed = coordinator.orders()
             managed_client_ids = {order.client_order_id for order in managed}
             managed_order_ids = {order.order_id for order in managed if order.order_id is not None}
@@ -1169,6 +1177,16 @@ class LiveApplication:
             if current is not None and current.status.is_terminal:
                 if not coordinator.has_pending_fill_projection(order.client_order_id):
                     continue
+            # Still resting exactly as the checkpoint left it, as the open book
+            # just showed: a lookup would only say so again. This is the test the
+            # resting poll applies to a listing, and it leaves anything else --
+            # missing from the book, filled further, triggered, matched twice --
+            # to its own lookup. An order with a fill still undelivered is looked
+            # up too; applying the book flushes those, so this is only a guard.
+            if order.client_order_id in listed_as_known and not (
+                coordinator.has_pending_fill_projection(order.client_order_id)
+            ):
+                continue
             try:
                 observation = await venue.get_order(
                     symbol=order.symbol,

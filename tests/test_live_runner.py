@@ -247,6 +247,9 @@ async def test_startup_keeps_a_stream_fill_that_arrives_during_the_open_snapshot
         orders=lambda: (current,),
         has_pending_fill_projection=lambda client_order_id: False,
         on_exchange_update=AsyncMock(side_effect=apply),
+        # The stream's fill landed first, so the order is no longer resting and
+        # the stale book cannot vouch for it.
+        listed_as_known=lambda listed: frozenset(),
     )
 
     async def snapshot() -> list[object]:
@@ -570,6 +573,169 @@ async def test_recovery_still_refuses_a_missing_order_that_certainly_existed(
             application._composition = SimpleNamespace(venue=SimpleNamespace(get_order=lookup))
             await application._reconcile_stream_gap(coordinator)
     lookup.assert_awaited_once()
+
+
+async def _restored_for_recovery(tmp_path: Path, *snapshots):
+    """A coordinator restored from a checkpoint holding these orders, and the run it recovers."""
+
+    from _execution_doubles import (
+        NOW,
+        MemoryEventSink,
+        MemoryRepository,
+        MutableClock,
+        RecordingExchange,
+    )
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import ExecutionCheckpoint, LiveExecutionCoordinator
+
+    clock = MutableClock()
+    coordinator = LiveExecutionCoordinator(
+        exchange=RecordingExchange(),  # type: ignore[arg-type]
+        repository=MemoryRepository(
+            ExecutionCheckpoint(
+                revision=7,
+                saved_at=NOW,
+                orders=snapshots,
+                unmatched_updates=(),
+                pending_events=(),
+                position_event_sequence=0,
+            )
+        ),
+        event_sink=MemoryEventSink(),
+        clock=clock,
+    )
+    await coordinator.recover([])
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    return coordinator, LiveApplication(composition, clock=clock)
+
+
+def _open_book(listed, lookups=None, *, complete: bool = True):
+    """A venue showing ``listed`` as its open orders and answering lookups, counting them."""
+
+    from ohlryn.live.exchange.base import UnsupportedOperation
+
+    reads: list[str] = []
+    answers = dict(lookups or {})
+
+    async def strict_listing():
+        if not complete:
+            raise UnsupportedOperation("this venue has no complete open-order listing")
+        return list(listed)
+
+    async def listing():
+        return list(listed)
+
+    async def lookup(*, symbol, order_id=None, client_order_id=None):
+        reads.append(client_order_id)
+        return answers.get(client_order_id)
+
+    venue = SimpleNamespace(
+        get_open_orders_strict=strict_listing, get_open_orders=listing, get_order=lookup
+    )
+    return venue, reads
+
+
+async def test_startup_recovery_lets_the_open_book_answer_for_orders_resting_as_known(
+    tmp_path: Path,
+) -> None:
+    """A restart into a grid asks only about the levels the open book does not vouch for.
+
+    Each level was a lookup of its own -- two requests on Bybit -- although the
+    startup had just read the whole book. Forty levels held a restart for 7.7
+    seconds before any strategy started. The book now answers for a level shown
+    exactly as the checkpoint left it; one missing from it is still asked about,
+    since missing is not finished.
+    """
+
+    from _resting_orders import resting, venue_row
+
+    from ohlryn.live import ExecutionStatus, OrderStatus
+
+    levels = [resting(index) for index in range(4)]
+    gone = levels[3]
+    coordinator, application = await _restored_for_recovery(tmp_path, *levels)
+    venue, reads = _open_book(
+        [venue_row(level) for level in levels[:3]],
+        {gone.client_order_id: venue_row(gone, status=OrderStatus.CANCELED)},
+    )
+
+    await application._recover(coordinator, venue, checkpoint_restored=True)
+
+    assert reads == [gone.client_order_id]
+    assert coordinator.get_order(gone.client_order_id).status is ExecutionStatus.CANCELED
+    for level in levels[:3]:
+        assert coordinator.get_order(level.client_order_id).status is ExecutionStatus.PENDING
+
+
+async def test_startup_recovery_still_asks_about_a_fill_the_open_book_shows_first(
+    tmp_path: Path,
+) -> None:
+    """The book is compared with the checkpoint before it is applied, not after.
+
+    Applied first, a partial fill it shows would already be the coordinator's
+    own and look known -- and the lookup that fetches its fill detail skipped.
+    """
+
+    from _resting_orders import resting, venue_row
+
+    from ohlryn.live import OrderStatus
+
+    levels = [resting(index) for index in range(2)]
+    partly = venue_row(levels[0], status=OrderStatus.PARTIALLY_FILLED, executed_quantity=0.4)
+    coordinator, application = await _restored_for_recovery(tmp_path, *levels)
+    venue, reads = _open_book([partly, venue_row(levels[1])], {levels[0].client_order_id: partly})
+
+    await application._recover(coordinator, venue, checkpoint_restored=True)
+
+    assert reads == [levels[0].client_order_id]
+    assert coordinator.get_order(levels[0].client_order_id).cumulative_filled_quantity == 0.4
+
+
+async def test_startup_recovery_still_asks_about_a_triggered_conditional_order(
+    tmp_path: Path,
+) -> None:
+    """A triggered stop may stay listed while the order it became fills.
+
+    Only the lookup follows it to that order, and at startup no poll ran while
+    the process was down, so the book does not answer for it even when it shows
+    the order exactly as the checkpoint left it.
+    """
+
+    from _resting_orders import resting, venue_row
+
+    from ohlryn.models.trade import OrderType
+
+    stop = resting(
+        0, order_type=OrderType.STOP_MARKET, time_in_force=None, conditional_triggered=True
+    )
+    level = resting(1)
+    coordinator, application = await _restored_for_recovery(tmp_path, stop, level)
+    listed = venue_row(stop, conditional_triggered=True)
+    venue, reads = _open_book([listed, venue_row(level)], {stop.client_order_id: listed})
+
+    await application._recover(coordinator, venue, checkpoint_restored=True)
+
+    assert reads == [stop.client_order_id]
+
+
+async def test_startup_recovery_asks_about_every_order_without_a_complete_book(
+    tmp_path: Path,
+) -> None:
+    """A listing that may leave orders out cannot vouch for the ones it shows."""
+
+    from _resting_orders import resting, venue_row
+
+    levels = [resting(index) for index in range(3)]
+    coordinator, application = await _restored_for_recovery(tmp_path, *levels)
+    rows = [venue_row(level) for level in levels]
+    venue, reads = _open_book(rows, {row.client_order_id: row for row in rows}, complete=False)
+
+    await application._recover(coordinator, venue, checkpoint_restored=True)
+
+    assert sorted(reads) == sorted(level.client_order_id for level in levels)
 
 
 async def test_stream_reconnection_leaves_an_order_the_venue_never_acknowledged_open(
