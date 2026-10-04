@@ -1611,11 +1611,11 @@ class KisUsStockClient(IExchange):
         recovery. Reporting a timeout as a rejection would let a resting order
         go unwatched.
 
-        **Per-second refusals are definitive here, and they are not on every
-        venue.** `ohlryn.application.live.runner` records that a submission
-        refused for request rate raises `AmbiguousOrderSubmission`, and its
-        coordinator declines to retry one on that basis. KIS is the case where
-        the opposite is provable: `EGW00201` arrives in an `rt_cd` envelope,
+        **Per-second refusals are definitive here**, as they are on Binance and
+        Bybit. `ohlryn.application.live.runner` records that a submission
+        refused for request rate used to raise `AmbiguousOrderSubmission`, and
+        that its coordinator declined to retry one on that basis. On KIS the
+        opposite is provable: `EGW00201` arrives in an `rt_cd` envelope,
         which is the venue having read the request and declined it, so nothing
         is resting and a retry cannot double anything. Reporting it as
         ambiguous would open a recovery for an order that certainly does not

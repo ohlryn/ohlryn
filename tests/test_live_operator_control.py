@@ -142,7 +142,8 @@ async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_
     "close_fields",
     [
         {"action": "close_position"},
-        {"action": "manual_reduce", "amount": 0.999},
+        # All of it: a reduce of everything is a close, sized at the latest holding.
+        {"action": "manual_reduce", "amount": 1.0},
     ],
 )
 async def test_close_waits_for_increase_cancellation_before_sizing_latest_position(
@@ -233,8 +234,10 @@ async def test_manual_entry_uses_default_stake_and_owned_add_reduce_are_sized(tm
             ),
             context,
         )
-        assert reduce[0][1].intent.amount == 1
-        assert reduce[0][1].intent.tag == "operator_close_position"
+        # No ratio turns this into a close any more; whether 0.001 left behind
+        # is dust is decided against the venue's minimums when it is sized.
+        assert reduce[0][1].intent.amount == 0.999
+        assert reduce[0][1].intent.tag == "operator_manual_reduce"
         assert reduce[0][1].intent.side is OrderSide.SELL
         await ledger.apply_fill(
             pair=PAIR,
@@ -580,6 +583,139 @@ async def test_a_short_on_a_venue_that_holds_none_is_rejected_by_name(tmp_path):
         assert outcome["error"]["code"] == "short_selling_unsupported", outcome
     finally:
         type(venue).SHORT_SELLING_SUPPORTED = True
+        store.close()
+
+
+async def test_an_order_the_connector_refuses_before_sending_is_rejected_by_name(tmp_path):
+    """거래소가 본 적 없는 주문은 거절이다 — `uncertain` 이 아니다.
+
+    한 라이브 계정의 마지막 BTC 한 lot 처럼 수량이 거래소 단위에서 0 으로
+    내림되면 커넥터는 요청을 보내기 전에 거절한다. 아무것도 존재하지 않으니
+    운영자가 확인할 canonical state 도 없다. `venue_rejected` 도 아니다 —
+    거래소는 이 주문을 받은 적이 없다.
+    """
+
+    from ohlryn.live import ExecutionStatus, OrderNotSent, OrderSide
+
+    store, ledger, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+
+    async def refuse(*_args, **_kwargs):
+        raise OrderNotSent("binance", "not-sent", "order amount 1e-19 rounds to zero")
+
+    try:
+        # Flat, so the entry is not refused earlier as `position_already_owned`.
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id="strategy-a",
+            side=OrderSide.SELL,
+            quantity=1.0,
+            price=100.0,
+            at=NOW,
+            order_id="flatten",
+            client_order_id="flatten",
+        )
+        venue.create_order = refuse
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "never-sent",
+                    "action": "manual_entry",
+                    "instrument_id": PAIR,
+                    "side": "long",
+                    "stake_amount": 10,
+                }
+            )
+        )
+        await control.consume(context)
+
+        receipt = inbox.get("never-sent")
+        assert receipt["status"] == "rejected", receipt
+        outcome = receipt["result"]["outcomes"][0]
+        assert outcome["status"] == "rejected", outcome
+        assert outcome["error"]["code"] == "order_not_sent", outcome
+        submitted = coordinator.get_order(outcome["client_order_id"])
+        assert submitted is not None
+        assert submitted.status is ExecutionStatus.REJECTED
+    finally:
+        store.close()
+
+
+async def test_a_close_below_the_venue_minimum_is_rejected_by_name(tmp_path):
+    """주문이 안 되는 dust 는 `admission_refused` 가 아니라 이유를 붙여 거절한다."""
+
+    from test_live_decrease_admission import _order, _VenueWithMinimums
+
+    from ohlryn.live import OrderSide, OrderStatus
+
+    store, ledger, venue, coordinator, admission, context, inbox, control = await setup_control(
+        tmp_path
+    )
+    try:
+        # The fixture's protector is gone and all but 0.0004 has been sold.
+        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.0))
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id="strategy-a",
+            side=OrderSide.SELL,
+            quantity=0.9996,
+            price=100.0,
+            at=NOW,
+            order_id="most",
+            client_order_id="most",
+        )
+        admission._venue = _VenueWithMinimums(price=100.0, account=("LONG", 0.0004))
+        inbox.accept(
+            parse_command({"request_id": "dust", "action": "close_position", "instrument_id": PAIR})
+        )
+        await control.consume(context)
+
+        receipt = inbox.get("dust")
+        assert receipt["status"] == "rejected", receipt
+        outcome = receipt["result"]["outcomes"][0]
+        assert outcome["error"]["code"] == "below_venue_minimum", outcome
+        assert len(venue.created) == 1  # the fixture's protector, nothing since
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("requested", "sent"),
+    [
+        # 0.001 BTC left at 85k is $85: a position the venue will close later.
+        (0.999, 0.999),
+        # 0.0005 left is under the 0.001 minimum quantity: take it too.
+        (0.9995, 1.0),
+    ],
+    ids=["remainder-kept", "remainder-swept"],
+)
+async def test_an_operator_reduce_leaves_no_remainder_the_venue_cannot_close(
+    tmp_path, requested, sent
+):
+    from test_live_decrease_admission import _order, _VenueWithMinimums
+
+    from ohlryn.live import OrderStatus
+
+    store, _, venue, coordinator, admission, context, inbox, control = await setup_control(tmp_path)
+    try:
+        await coordinator.on_exchange_update(_order(status=OrderStatus.CANCELED, executed=0.0))
+        minimums = _VenueWithMinimums(price=85_000.0)
+        minimums.created = venue.created
+        admission._venue = minimums
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "reduce",
+                    "action": "manual_reduce",
+                    "instrument_id": PAIR,
+                    "amount": requested,
+                }
+            )
+        )
+        await control.consume(context)
+
+        assert inbox.get("reduce")["status"] == "completed"
+        assert venue.created[-1]["amount"] == sent
+    finally:
         store.close()
 
 

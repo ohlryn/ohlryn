@@ -58,6 +58,15 @@ side만 보면 롱 포지션의 모든 청산이 막힙니다. 이 거절은 확
 존재하는 것도 없습니다) 운영자 명령은 `short_selling_unsupported` 사유와 함께
 `rejected`로 보고합니다. 불확실한 제출이 아닙니다.
 
+connector도 같은 방식으로 주문을 거절할 수 있습니다. 주문이 등록된 뒤, 요청이
+process를 떠나기 전입니다: 거래소 수량 단위에서 0으로 내림되는 수량, 못 미치는
+최소값, 빠진 가격. Binance와 Bybit은 이 구간의 실패를 어떤 검사였든 모두
+`OrderNotSent`로 내고, 요청받은 일을 할 수 없는 거래소의 `UnsupportedOperation`도
+같은 뜻입니다. `submit()`은 둘 다 `REJECTED`로 닫으므로 그 주문이 맡았던 결정은
+다시 시도할 수 있고, 운영자 명령은 `order_not_sent` 사유와 함께 `rejected`로
+보고합니다. `OrderNotSent`는 `ValueError`이기도 합니다. 이름이 생기기 전 이
+거절들이 그 타입이었습니다.
+
 선택적 strategy `tag`는 snapshot, checkpoint,
 event, projection된 trade order까지 보존되며 public order observation도 세 필드를
 모두 노출합니다.
@@ -116,15 +125,52 @@ order deadline이 지나면 `tick()`은 같은 주문을 읽고 여전히 open�
 다시 확인합니다. 메모리에서 cancel 처리하거나 replacement를 만들지 않습니다.
 connector-level transport retry는 별개입니다.
 
+한 가지 모양만은 거래소의 답으로 닫습니다. 거치하지 않는 `MARKET` 주문이고, 거래소
+주문 번호도 체결도 받은 적이 없으며, client order ID를 싣는 거래소라면, 거래소가
+`ExecutionPolicy.unacknowledged_order_grace`(5분) 동안 일반·조건부 주문장 모두에서
+계속 "그런 주문 없음"으로 답하고, 첫 그런 답으로부터 유예 시간 이상 지난 뒤 잰 그
+종목의 최신 포지션 대조가 원장과 일치하면 `SUBMISSION_REJECTED` 경고와 함께
+`REJECTED`로 닫습니다. 시장가 주문은 호가에 머물 수 없으므로, 거래소가 받았다면 그
+label 조회에 체결이나 만료로 나옵니다. 아무도 못 본 체결은 원장이 아니라 계좌를
+움직이므로 대조가 불일치로 보고합니다. 체결된 주문을 닫으면 driver가 두 번째 청산을
+보내는데, 그것은 reduce-only가 아니라 반대 포지션을 엽니다. 그래서 일치하는 대조가
+없으면 주문을 유지하고 경고도 유지합니다.
+유예는 주문 나이가 아니라 이 process가 처음 그 답을 들은 때부터 셉니다. 거래소가
+한 번이라도 보여준 주문은 더는 `SUBMITTING`이 아니므로 이렇게 닫히지 않습니다. 지정가·거치·조건부 주문과 client order ID를 싣지 않는 거래소는
+이렇게 닫지 않습니다.
+
+한계는 거래소의 기억입니다. Binance는 90일 지난 주문, 체결 없이 만료된 주문은 3일
+지나면 답하지 않고, Bybit 이력은 기본 7일을 거슬러 읽습니다. process가 그보다 오래
+멈춘 뒤 처음 조회한 주문은 체결됐는데도 없다고 나올 수 있습니다. 그런 주문이 닫히지
+않게 막는 것이 포지션 대조입니다.
+
 ### Strategy decrease admission
 
 모든 primary logical `DECREASE`는 `(canonical_symbol, strategy_id)`로 keyed된 하나의
 in-memory admission 경계를 지난다. 이 경계는 최신 strategy-owned
 `Trade.current_amount`만 읽고, 이미 pending인 managed decrease의 미체결 잔량을 뺀다.
-venue account net, external residual, manual activity, 다른 strategy ownership은 읽어
-adopt하거나 차감하지 않는다. managed protector 충돌이 없는 정상 decrease는
-order/position REST 조회 없이 기존 submit transport로 곧바로 간다. primary decrease는
-계속 `reduce_only=false`, account-level protector는 계속 `reduce_only=true`다.
+venue account net, external residual, manual activity, 다른 strategy ownership을 닫을
+수량으로 adopt하거나 차감하지 않는다. managed protector 충돌이 없는 정상 decrease는
+order 조회 없이 기존 submit transport로 곧바로 간다. primary decrease는 아래 한 가지
+예외를 빼고 계속 `reduce_only=false`, account-level protector는 계속
+`reduce_only=true`다.
+
+run의 venue 최소 기준도 decrease에 적용한다. 실행 뒤 strategy에 남을 수량이 venue
+최소 수량 미만이거나, 남을 금액이 최소 주문 금액의 110% 미만이면 그 잔량까지 함께
+닫는다. 비율 기준은 쓰지 않으므로 큰 보유량의 부분 감소는 부분 감소로 남고, 운영자
+`manual_reduce`도 같은 기준을 따른다. 최소 수량 미만인 decrease는 아예 보내지 않고
+한 번만 보고한다. 보내면 거절되고 driver가 매 tick 새 id로 다시 요청하며, 거절
+임계값이 있으면 그것이 봇 전체 halt가 된다. 최소 주문 금액만 못 미치는 decrease는
+계좌가 닫는 방향으로 그 이상을 들고 있을 때 `reduce_only=true`로 보낸다 — Binance는
+reduce-only 주문에 MIN_NOTIONAL을 적용하지 않고, Bybit은 청산 주문을 최소 주문 금액에서
+면제한다 — 그렇지 않으면 같은 방식으로 보고하며, 운영자 명령은 `below_venue_minimum`을
+받는다. 최소 주문 금액이 선언됐고 주문에 가격이 없을 때만 가격을 읽고, 계좌 포지션은
+reduce-only 판단에서만 읽는다. 그런 뒤 decrease는 venue가 실제로 받을 수량으로
+기록한다(0.001 단위에서 0.013의 절반은 0.0065가 아니라 0.006). 그래서 그 주문에 대한
+예약분이 보낸 수량과 같다. venue take-profit도 같은 잔량 기준과 같은 수량을 쓰고,
+알림 marker도 그 수량을 공유한다. 백테스트에는
+venue 최소 기준이 없으므로 라이브는 strategy의 마지막 lot 일부를 백테스트보다 일찍
+닫을 수 있다.
 
 signed close가 managed SL/TP와 충돌하면 admission은 deferred intent를 기존 trade-store
 strategy state에 durable하게 기록하고, 같은 strategy·instrument의 managed protector를

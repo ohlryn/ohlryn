@@ -340,11 +340,14 @@ tick 이 하는 계좌 읽기는 잠들지 않는 읽기다. `get_positions` 와
 
 거절당한 tick 은 아무것도 제출하지 않는다 — risk closure 도, 운영자의 수동 주문도.
 반대가 솔깃하기 때문에 적어 둔다. 로컬 손절은 혼잡할 때 가장 중요하므로 그 구간에
-convergence 를 돌리는 것이 보호처럼 보인다. 아니다. 요청 빈도로 거절당한 제출은
-**모호한** 결과로 돌아오고, 모호한 제출은 다시 내지 않는다 — 들어갔을 수도 있고,
-다시 내면 포지션을 두 번 닫는다. 그러면 closure target 은 다음 tick 부터 계속
-`submitted` 로 읽히는데 실제로는 아무것도 걸리지 않았다. 1 분을 기다리면 포지션은
-닫힌다. 거절 속으로 제출하면 닫히지 않는다.
+convergence 를 돌리는 것이 보호처럼 보인다. 요청 빈도로 거절당한 제출이 **모호한**
+결과로 돌아오던 때는 아니었다. 모호한 제출은 다시 내지 않는다 — 들어갔을 수도 있고,
+다시 내면 포지션을 두 번 닫는다 — 그래서 closure target 은 다음 tick 부터 계속
+`submitted` 로 읽혔는데 실제로는 아무것도 걸리지 않았다. 이제 Binance 와 Bybit 은
+요청 빈도 거절과, 오류 코드 문서가 요청·주문 검사로 명시한 다른 거절을
+`DefinitiveOrderRejection` 으로 내고, closure 는 이를 다시 시도한다. 기다림은
+유지한다. 읽기를 거절하는 거래소에 제출하면 이미 바닥난 예산만 쓰고, 1 분을
+기다리면 포지션은 닫힌다.
 
 그 변명은 한 window 로 끝난다. 거래소는 시간 단위 IP ban 을 붐비는 1 분과 같은
 코드로 보고한다 — Binance 는 `-1003` 의 메시지에 `banned until` 을 담는다. 그래서
@@ -477,6 +480,7 @@ recovery 를 엽니다. `AmbiguousOrderSubmission` 이 났든 나지 않았든 �
 | KIS가 거절로 답함 | `DefinitiveOrderRejection` | 주문을 rejected로 놓습니다. 아무것도 들어가지 않았습니다 |
 | KIS가 답하지 않음 | `AmbiguousOrderSubmission` | recovery가 열립니다. 주문이 살아 있을 수 있습니다 |
 | 수락했지만 주문 번호가 없음 | `AmbiguousOrderSubmission` | 같습니다 — 거래소가 주는 유일한 손잡이입니다 |
+| 보내기 전에 커넥터가 거절함 — 지정가가 아님, 정수 주가 안 됨 | `UnsupportedOperation` | 주문을 rejected로 놓습니다. 아무것도 보내지 않았습니다 |
 
 KIS가 **답한** 거절이 definitive인 이유는 이 거래소가 HTTP 200 본문에 거절을
 적기 때문입니다. 본문이 왔다는 것 자체가 요청을 읽고 거절했다는 뜻입니다.

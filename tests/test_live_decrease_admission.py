@@ -940,3 +940,298 @@ async def test_opposing_venue_stops_project_only_their_own_fills(tmp_path) -> No
     )
     assert ledger.position(PAIR, "short") is None
     store.close()
+
+
+async def test_what_is_left_after_a_pending_decrease_is_a_whole_lot(tmp_path) -> None:
+    """0.011 held with 0.001 already on its way out leaves 0.01, not 0.009999999999999998."""
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="strategy-a",
+        side=OrderSide.BUY,
+        quantity=0.011,
+        price=100.0,
+        at=NOW,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    venue = _Venue()
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        _Repository(),
+        LedgerFedSink(ledger, _Sink(), {"strategy-a": 1}),
+        instrument_symbols=symbols,
+    )
+    admission = StrategyDecreaseAdmission(coordinator, ledger, symbols)
+
+    def close(client_order_id: str, amount: float) -> OrderIntent:
+        return OrderIntent(
+            client_order_id=client_order_id,
+            symbol=PAIR,
+            side=OrderSide.SELL,
+            order_type=OrderType.LIMIT,
+            amount=amount,
+            price=110.0,
+            strategy_id="strategy-a",
+            logical_risk=StrategyRisk.DECREASE,
+        )
+
+    assert await admission.submit(close("first", 0.001)) is True
+    assert await admission.submit(close("rest", 0.011)) is True
+
+    assert [order["amount"] for order in venue.created] == [0.001, 0.01]
+    store.close()
+
+
+class _VenueWithMinimums(_Venue):
+    """BTC-like rules from Binance's 2026-10-04 exchangeInfo: 0.001 step and minimum."""
+
+    def __init__(
+        self,
+        *,
+        price: float,
+        min_notional: float = 50.0,
+        min_quantity: float = 0.001,
+        account: tuple[str, float] | None = None,
+    ) -> None:
+        super().__init__()
+        self.price = price
+        self.min_notional = min_notional
+        self.min_quantity = min_quantity
+        self.account = account
+
+    def round_amount(self, _symbol: str, amount: float) -> str:
+        from decimal import Decimal
+
+        from ohlryn.live.exchange.base import STEP_TOLERANCE, floor_to_step
+
+        return f"{floor_to_step(amount, Decimal('0.001'), tolerance=STEP_TOLERANCE):f}"
+
+    def get_min_order_quantity(self, _symbol: str) -> float:
+        return self.min_quantity
+
+    def get_min_notional_value(self, _symbol: str) -> float:
+        return self.min_notional
+
+    async def get_current_price(self, _symbol: str) -> float:
+        return self.price
+
+    async def get_position(self, _symbol: str):
+        if self.account is None:
+            return None
+        from ohlryn.live import ExchangePosition, ExchangePositionDirection
+
+        direction, quantity = self.account
+        return ExchangePosition(
+            symbol=RAW_PAIR,
+            leverage=1.0,
+            mark_price=self.price,
+            avg_price=self.price,
+            position_side=ExchangePositionSide.BOTH,
+            direction=ExchangePositionDirection(direction),
+            position_amount=quantity,
+            initial_margin=1.0,
+            maintenance_margin=0.0,
+            unrealized_pnl=0.0,
+        )
+
+
+async def _holding(tmp_path, venue: _Venue, quantity: float):
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="strategy-a",
+        side=OrderSide.BUY,
+        quantity=quantity,
+        price=100.0,
+        at=NOW,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    symbols = InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR)
+    coordinator = LiveExecutionCoordinator(
+        venue,  # type: ignore[arg-type]
+        _Repository(),
+        LedgerFedSink(ledger, _Sink(), {"strategy-a": 1}),
+        instrument_symbols=symbols,
+    )
+    admission = StrategyDecreaseAdmission(coordinator, ledger, symbols, venue=venue)
+    return store, admission
+
+
+def _decrease(
+    client_order_id: str,
+    amount: float,
+    *,
+    price: float | None = None,
+    reduce_only: bool = False,
+) -> OrderIntent:
+    return OrderIntent(
+        client_order_id=client_order_id,
+        symbol=PAIR,
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET if price is None else OrderType.LIMIT,
+        amount=amount,
+        price=price,
+        reduce_only=reduce_only,
+        strategy_id="strategy-a",
+        logical_risk=StrategyRisk.DECREASE,
+    )
+
+
+@pytest.mark.parametrize(
+    ("held", "requested", "price", "sent", "min_quantity"),
+    [
+        # Half of 0.013 at 85k leaves 0.007, worth $595: a real position, kept.
+        (0.013, 0.006, 85_000.0, 0.006, 0.001),
+        # 0.0125 of 0.013 leaves 0.0005, under the 0.001 minimum quantity.
+        (0.013, 0.0125, 85_000.0, 0.013, 0.001),
+        # 0.003 left is a whole number of steps, but under a 0.005 minimum.
+        (0.013, 0.01, 85_000.0, 0.013, 0.005),
+        # Half of 0.002 at 40k leaves 0.001, worth $40: under $50 and its headroom.
+        (0.002, 0.001, 40_000.0, 0.002, 0.001),
+        # 0.001 left at 52k is $52: over $50, inside the headroom for the price to move.
+        (0.002, 0.001, 52_000.0, 0.002, 0.001),
+        # A live account's float-residue lot is the lot, not a remainder, and is
+        # sent as the venue receives it.
+        (0.0009999999999999992, 0.0009999999999999992, 85_000.0, 0.001, 0.001),
+    ],
+    ids=[
+        "large-partial-kept",
+        "below-one-step",
+        "below-min-qty",
+        "below-min-notional",
+        "inside-headroom",
+        "residue-lot",
+    ],
+)
+async def test_a_decrease_takes_a_remainder_too_small_to_close_on_its_own(
+    tmp_path, held, requested, price, sent, min_quantity
+) -> None:
+    venue = _VenueWithMinimums(price=price, min_quantity=min_quantity)
+    store, admission = await _holding(tmp_path, venue, held)
+    try:
+        assert await admission.submit(_decrease("reduce", requested)) is True
+        assert [order["amount"] for order in venue.created] == [sent]
+        assert venue.created[0]["reduce_only"] is False
+    finally:
+        store.close()
+
+
+async def test_a_close_under_the_minimum_value_goes_reduce_only_when_the_account_holds_it(
+    tmp_path,
+) -> None:
+    """ETH-like: 0.003 at $2,500 is $7.50 against a $20 minimum; reduce-only is exempt."""
+
+    venue = _VenueWithMinimums(price=2_500.0, min_notional=20.0, account=("LONG", 0.01))
+    store, admission = await _holding(tmp_path, venue, 0.003)
+    try:
+        assert await admission.submit(_decrease("close", 0.003)) is True
+        assert venue.created[0]["amount"] == 0.003
+        assert venue.created[0]["reduce_only"] is True
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "account",
+    [None, ("SHORT", 0.01), ("LONG", 0.002)],
+    ids=["flat", "other-side", "too-small"],
+)
+async def test_a_close_under_the_minimum_value_is_reported_once_when_reduce_only_cannot_take_it(
+    tmp_path, caplog, account
+) -> None:
+    venue = _VenueWithMinimums(price=2_500.0, min_notional=20.0, account=account)
+    store, admission = await _holding(tmp_path, venue, 0.003)
+    try:
+        with caplog.at_level("ERROR", logger="ohlryn.live"):
+            for attempt in range(3):
+                assert await admission.submit(_decrease(f"close-{attempt}", 0.003)) is False
+
+        assert venue.created == []
+        assert admission.shortfall("close-2") == "notional"
+        assert len([r for r in caplog.records if "not sending decrease" in r.message]) == 1
+    finally:
+        store.close()
+
+
+async def test_a_holding_under_the_minimum_quantity_is_never_sent_and_reported_once(
+    tmp_path, caplog
+) -> None:
+    """Sent, it is refused before it leaves; the driver would ask again every tick."""
+
+    venue = _VenueWithMinimums(price=85_000.0, account=("LONG", 0.0004))
+    store, admission = await _holding(tmp_path, venue, 0.0004)
+    try:
+        with caplog.at_level("ERROR", logger="ohlryn.live"):
+            for attempt in range(3):
+                assert await admission.submit(_decrease(f"close-{attempt}", 0.0004)) is False
+
+        assert venue.created == []
+        # Only the latest attempt is remembered: the driver asks under a new id each tick.
+        assert admission.shortfall("close-2") == "quantity"
+        assert admission.shortfall("close-0") is None
+        assert len([r for r in caplog.records if "not sending decrease" in r.message]) == 1
+    finally:
+        store.close()
+
+
+async def test_a_tradable_amount_under_the_minimum_quantity_is_never_sent(tmp_path) -> None:
+    """0.003 is whole steps, and still under a 0.005 minimum."""
+
+    venue = _VenueWithMinimums(price=85_000.0, min_quantity=0.005, account=("LONG", 0.003))
+    store, admission = await _holding(tmp_path, venue, 0.003)
+    try:
+        assert await admission.submit(_decrease("close", 0.003)) is False
+        assert venue.created == []
+        assert admission.shortfall("close") == "quantity"
+    finally:
+        store.close()
+
+
+async def test_a_reduce_only_decrease_under_the_minimum_value_is_sent_as_it_is(tmp_path) -> None:
+    """Already exempt from the minimum order value; the account is not even asked."""
+
+    venue = _VenueWithMinimums(price=2_500.0, min_notional=20.0, account=None)
+    store, admission = await _holding(tmp_path, venue, 0.003)
+    try:
+        assert await admission.submit(_decrease("close", 0.003, reduce_only=True)) is True
+        assert venue.created[0]["reduce_only"] is True
+    finally:
+        store.close()
+
+
+async def test_a_resting_venue_target_reserves_only_what_was_sent(tmp_path) -> None:
+    """A 0.006 target on 0.013 leaves 0.007 to close, not 0.0065.
+
+    The target is recorded at the quantity the venue received
+    (`_venue_take_profit_quantity`); recorded at 0.0065 it would hold back
+    half a lot the venue never put on its book.
+    """
+
+    venue = _VenueWithMinimums(price=85_000.0)
+    store, admission = await _holding(tmp_path, venue, 0.013)
+    try:
+        await admission._coordinator.submit(
+            OrderIntent(
+                client_order_id="target",
+                symbol=PAIR,
+                side=OrderSide.SELL,
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                amount=0.006,
+                price=95_000.0,
+                reduce_only=True,
+                role=ExecutionOrderRole.PROTECTIVE,
+                rests=True,
+                strategy_id="strategy-a",
+                logical_risk=StrategyRisk.DECREASE,
+            )
+        )
+
+        assert admission._capacity(_decrease("close", 0.013), PAIR) == 0.007
+    finally:
+        store.close()

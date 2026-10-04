@@ -119,6 +119,16 @@ exit from a long. The refusal is definitive — nothing was sent and nothing
 exists — so an operator command reports it `rejected` with the reason
 `short_selling_unsupported`, never as an uncertain submission.
 
+A connector can refuse an order the same way, after it is registered and before
+any request leaves the process: a quantity that rounds to nothing at the venue's
+step, a minimum the order misses, a missing price. Binance and Bybit raise
+`OrderNotSent` for every failure in that stretch, whichever check it was, and
+`UnsupportedOperation` says the same for a venue that cannot do what was asked.
+`submit()` closes the order `REJECTED` on either, so the decision it served is
+free to try again; an operator command reports it `rejected` with the reason
+`order_not_sent`. `OrderNotSent` is a `ValueError` as well, which is what these
+refusals were before they had a name.
+
 The optional strategy
 `tag` is preserved through snapshots, checkpoints, events, and projected
 trade orders; the public order observation exposes all three fields.
@@ -185,16 +195,62 @@ order attempt. If the query returns no observation, the coordinator retains
 ownership, emits `RECOVERY_REQUIRED`, and checks again; it neither cancels in
 memory nor creates a replacement. Connector-level transport retry is separate.
 
+One shape is closed on the venue's answer instead. A `MARKET` order that does
+not rest, that never received a venue order ID or a fill, on a venue that
+carries the client order ID, is closed `REJECTED` with a `SUBMISSION_REJECTED`
+warning once the venue has kept answering "no such order" for
+`ExecutionPolicy.unacknowledged_order_grace` (five minutes) — in every book it
+keeps, ordinary and conditional — and the latest position reconciliation for
+the instrument, taken at least that grace after the first such answer,
+matched the ledger. A market order cannot sit on a book, so had the venue taken
+it, a lookup by that label would find it filled or expired; and a fill nobody
+saw moves the account and not the ledger, which the reconciliation reports as a
+mismatch. Closing an order that did fill would let the driver send a second
+close, which is not reduce-only and opens the opposite position, so with no
+matching reconciliation to go on the order is kept and the warning stays. The grace counts from the first such answer this
+process heard, not from the order's age; an order the venue shows even once is
+no longer `SUBMITTING` and is never closed this way.
+Limit, resting, and conditional orders, and venues that carry no client order
+ID, are never closed this way.
+
+The limit is the venue's memory. Binance stops answering for an order after 90
+days, and for one that expired unfilled after 3; Bybit's history reads back 7
+days by default. An order first asked about after a process was down longer
+than that can be denied after it filled; the reconciliation is what keeps it
+from being closed.
+
 ### Strategy decrease admission
 
 Every primary logical `DECREASE` crosses one in-memory admission boundary keyed
 by `(canonical_symbol, strategy_id)`. It reads only the latest strategy-owned
 `Trade.current_amount` and subtracts the unfilled remainder of already pending
-managed decreases. It never reads or adopts the venue account net, external
-residual, manual activity, or another strategy's ownership. A normal decrease
-with no managed protector conflict performs no order/position REST lookup and
-goes directly to the existing submit transport. Primary decreases remain
-`reduce_only=false`; account-level protectors remain `reduce_only=true`.
+managed decreases. It never adopts the venue account net, external residual,
+manual activity, or another strategy's ownership as quantity to close. A normal
+decrease with no managed protector conflict performs no order lookup and goes
+directly to the existing submit transport. Primary decreases remain
+`reduce_only=false`, with the one exception below; account-level protectors
+remain `reduce_only=true`.
+
+The run's venue also holds a decrease to its minimums. A decrease that would
+leave the strategy a remainder below the venue's minimum quantity, or worth
+less than its minimum order value with 10% headroom, takes the remainder too;
+no ratio is used, so a partial reduce of a large holding stays partial and an
+operator `manual_reduce` follows the same rule. A decrease below the minimum
+quantity is not sent at all: it is reported once and the call returns without
+an order, because sent it is refused and the driver asks again under a new id
+every tick, which a refusal threshold would turn into a bot-wide halt. One
+below only the minimum order value goes `reduce_only=true` when the account
+holds at least that much on the side it closes — Binance exempts reduce-only
+orders from MIN_NOTIONAL and Bybit exempts closing orders from its minimum
+notional value — and is otherwise reported the same way; an operator command
+gets `below_venue_minimum`. These read a price when a minimum order value is
+declared and the order has none, and the account position only for the
+reduce-only decision. A decrease is then recorded at the quantity the venue
+will receive (half of 0.013 at a 0.001 step is 0.006, not 0.0065), so what is
+reserved against it matches what was sent. A venue take-profit applies the same
+remainder rule and the same quantity, which its notification marker shares.
+The backtest has no venue minimums, so a live run can close a strategy's last
+fraction of a lot sooner than its backtest did.
 
 When a signed close conflicts with managed SL/TP protection, admission durably
 records the deferred intent in the existing trade-store strategy state, asks

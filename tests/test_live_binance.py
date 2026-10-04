@@ -33,6 +33,7 @@ from ohlryn.live import (
     InvalidClientOrderIdentity,
     MarginMode,
     ObservedCostEvent,
+    OrderNotSent,
     OrderStatus,
     Secret,
     TimeInForce,
@@ -268,6 +269,30 @@ async def test_an_order_the_venue_has_no_record_of_is_absent_not_an_error() -> N
     ]
 
 
+async def test_an_order_denied_by_label_was_asked_for_in_both_books() -> None:
+    """``None`` by our label means neither book has it.
+
+    The coordinator closes a never-acknowledged market order on that answer,
+    so it must not come from the ordinary book alone.
+    """
+
+    label = "oh1_b4197efbc4d04933a9dd2c71fcddc5b4"
+    client, session = client_with(
+        error(-2013, "Order does not exist."),
+        error(-2013, "Algo order does not exist."),
+    )
+
+    assert await client.get_order("BTC/USDT:USDT", client_order_id=label) is None
+    assert [
+        (
+            request["url"].rsplit("/", 1)[-1],
+            request["params"].get("origClientOrderId"),
+            request["params"].get("clientAlgoId"),
+        )
+        for request in session.requests
+    ] == [("order", label, None), ("algoOrder", None, label)]
+
+
 async def test_a_placed_order_survives_a_failed_follow_up_read() -> None:
     """The order exists whether or not the fill read that follows succeeds.
 
@@ -398,6 +423,45 @@ async def test_untradable_floor_is_rejected_without_upsizing_or_transport(
     assert session.requests == []
 
 
+def _no_quantity_step(client: BinanceFuturesClient) -> None:
+    client.precisions["BTCUSDT"]["quantity_step"] = "0"
+
+
+@pytest.mark.parametrize(
+    ("order_type", "amount", "kwargs", "prepare"),
+    [
+        # A live account's last BTC lot, before float residue was read as a step.
+        ("market", 0.0000001, {"reduce_only": True}, None),
+        ("limit", 0.0016, {"price": 4_000}, None),
+        ("limit", 1.0, {}, None),
+        ("stop_market", 0.001, {"reduce_only": True}, None),
+        ("market", 0.0016, {"params": {"quantity": "0.002"}}, None),
+        ("market", 0.0016, {}, _no_quantity_step),
+    ],
+    ids=["rounds-to-zero", "min-notional", "limit-price", "trigger-price", "params", "no-step"],
+)
+async def test_every_refusal_before_the_request_says_the_order_was_not_sent(
+    order_type: str, amount: float, kwargs: dict, prepare
+) -> None:
+    """Whatever the connector refuses before the request is final: nothing went out.
+
+    Said as one type for the whole stretch before transport rather than one
+    message at a time, so the coordinator closes the attempt instead of
+    polling the venue for an order it was never sent.
+    """
+
+    client, session = with_instruments_client()
+    if prepare is not None:
+        prepare(client)
+
+    with pytest.raises(OrderNotSent) as caught:
+        await client.create_order("BTC/USDT:USDT", "sell", order_type, amount, **kwargs)
+
+    assert isinstance(caught.value, ValueError)
+    assert caught.value.venue == "binance"
+    assert session.requests == []
+
+
 async def test_params_cannot_override_the_normalized_submission_quantity() -> None:
     client, session = with_instruments_client()
 
@@ -471,6 +535,27 @@ async def test_create_order_maps_documented_unknown_outcomes_as_ambiguous(
         )
 
     assert caught.value.code == fixture["body"]["code"]
+    assert len(session.requests) == 1
+
+
+async def test_an_order_held_back_by_a_running_ip_ban_is_definitive_and_never_sent() -> None:
+    """The client knows the ban is still on and does not send; nothing can exist."""
+
+    client, session = with_instruments_client()
+    client._rate_limit_until_ms = int(time.time() * 1000) + 60_000
+
+    with pytest.raises(DefinitiveOrderRejection):
+        await client.create_order("BTC/USDT:USDT", "buy", "limit", 0.001, price=20_000)
+
+    assert session.requests == []
+
+
+async def test_a_waf_refusal_without_a_binance_code_is_definitive() -> None:
+    client, session = with_instruments_client(FakeResponse({}, status=403))
+
+    with pytest.raises(DefinitiveOrderRejection):
+        await client.create_order("BTC/USDT:USDT", "buy", "limit", 0.001, price=20_000)
+
     assert len(session.requests) == 1
 
 

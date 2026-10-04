@@ -13,18 +13,23 @@ from ohlryn.live import (
     ExchangePosition,
     ExchangePositionDirection,
     ExchangePositionSide,
+    ExecutionCheckpoint,
     ExecutionEventKind,
     ExecutionEventSeverity,
     ExecutionOrderRole,
+    ExecutionOrderSnapshot,
+    ExecutionPolicy,
     ExecutionStatus,
     InstrumentSymbols,
     InvalidClientOrderIdentity,
     LiveExecutionCoordinator,
     OrderIntent,
+    OrderNotSent,
     OrderSide,
     OrderStatus,
     PositionExpectation,
     PositionReconciliationKind,
+    StrategyRisk,
     TimeInForce,
     UnsupportedOperation,
 )
@@ -2122,3 +2127,620 @@ async def test_fill_event_preserves_venue_timestamp_when_delivery_is_late():
     fills = [event for event in sink.events if event.kind is ExecutionEventKind.FILL_APPLIED]
     assert len(fills) == 1
     assert fills[0].occurred_at == NOW
+
+
+class RefusesBeforeSendingExchange(RecordingExchange):
+    def __init__(self, refusal: Exception) -> None:
+        super().__init__()
+        self.refusal = refusal
+
+    async def create_order(self, **kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        self.submissions.append(kwargs)
+        raise self.refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        OrderNotSent(
+            "binance",
+            "not-sent",
+            "order amount 0.0009999999999999992 for BTC/USDT:USDT rounds to zero",
+        ),
+        UnsupportedOperation("quantity step unavailable for BTC/USDT:USDT"),
+    ],
+    ids=["not-sent", "unsupported"],
+)
+@pytest.mark.parametrize(
+    ("order_type", "price", "rests"),
+    [
+        (OrderType.MARKET, None, False),
+        (OrderType.LIMIT, 100.0, False),
+        (OrderType.STOP_MARKET, 90.0, True),
+    ],
+    ids=["market", "limit", "stop"],
+)
+async def test_a_refusal_before_sending_is_terminal_and_frees_the_decision(
+    refusal: Exception, order_type: OrderType, price: float | None, rests: bool
+) -> None:
+    """Nothing left the process, so nothing can be resting at the venue.
+
+    Left `SUBMITTING`, the order is polled for ever and every driver that owns
+    it waits behind it -- a live account's last BTC lot sat unclosed that way.
+    """
+
+    exchange = RefusesBeforeSendingExchange(refusal)
+    repository = InMemoryExecutionRepository()
+    sink = RecordingEventSink()
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=sink,
+    )
+
+    with pytest.raises(type(refusal)):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id="client-1",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.SELL,
+                order_type=order_type,
+                amount=0.0009999999999999992,
+                price=price,
+                rests=rests,
+            )
+        )
+
+    order = coordinator.get_order("client-1")
+    assert order is not None
+    assert order.status is ExecutionStatus.REJECTED
+    assert repository.checkpoint.orders == (order,)
+    assert [event.kind for event in sink.events] == [
+        ExecutionEventKind.SUBMISSION_REGISTERED,
+        ExecutionEventKind.SUBMISSION_REJECTED,
+    ]
+    assert coordinator.pending_orders() == ()
+    await coordinator.tick(NOW + timedelta(minutes=1))
+    assert exchange.order_reads == []
+
+
+@pytest.mark.asyncio
+async def test_an_unclassified_connector_failure_still_stays_recoverable() -> None:
+    """Only a refusal that says nothing was sent is terminal.
+
+    A connector's own bug after the request went out reads as any other
+    exception, and that one may have left an order behind.
+    """
+
+    coordinator = LiveExecutionCoordinator(
+        exchange=RefusesBeforeSendingExchange(RuntimeError("bug")),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+    )
+
+    with pytest.raises(RuntimeError):
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id="client-1",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                amount=1.0,
+            )
+        )
+
+    assert coordinator.get_order("client-1").status is ExecutionStatus.SUBMITTING
+
+
+#: What a live checkpoint held from 2026-10-02 14:34 UTC: a local stop
+#: close registered, refused by the connector before sending, and never closed.
+STUCK_CLOSE_ID = "oh1_b4197efbc4d04933a9dd2c71fcddc5b4"
+
+
+def stuck_close(**changes: object) -> ExecutionOrderSnapshot:
+    created = NOW - timedelta(days=1)
+    snapshot = ExecutionOrderSnapshot(
+        client_order_id=STUCK_CLOSE_ID,
+        order_id=None,
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.SELL,
+        order_type=OrderType.MARKET,
+        amount=0.0009999999999999992,
+        price=None,
+        reduce_only=False,
+        role=ExecutionOrderRole.PRIMARY,
+        strategy_id="redacted_5ce9663a95ea5cec",
+        status=ExecutionStatus.SUBMITTING,
+        cumulative_filled_quantity=0.0,
+        cumulative_filled_quote=0.0,
+        average_fill_price=0.0,
+        created_at=created,
+        updated_at=created,
+        deadline=created + timedelta(seconds=10),
+        cancel_requested_at=None,
+        last_fill_at=None,
+        event_sequence=1,
+        logical_risk=StrategyRisk.DECREASE,
+        tag="stop_loss",
+    )
+    return replace(snapshot, **changes)
+
+
+async def restored(
+    snapshot: ExecutionOrderSnapshot,
+    exchange: RecordingExchange,
+    clock: MutableClock,
+    sink: RecordingEventSink | None = None,
+) -> LiveExecutionCoordinator:
+    repository = InMemoryExecutionRepository()
+    repository.checkpoint = ExecutionCheckpoint(
+        revision=7,
+        saved_at=snapshot.updated_at,
+        orders=(snapshot,),
+        unmatched_updates=(),
+        pending_events=(),
+        position_event_sequence=0,
+    )
+    coordinator = LiveExecutionCoordinator(
+        exchange=exchange,  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=sink or RecordingEventSink(),
+        clock=clock,
+    )
+    await coordinator.recover([])
+    return coordinator
+
+
+async def tick_until(
+    coordinator: LiveExecutionCoordinator, clock: MutableClock, until: datetime
+) -> None:
+    """Tick every second, which is more often than any order comes due."""
+
+    while clock.current < until:
+        clock.current = min(clock.current + timedelta(seconds=1), until)
+        await coordinator.tick(clock.current)
+
+
+GRACE = ExecutionPolicy().unacknowledged_order_grace
+
+#: That account's ledger for the lot, float residue and all.
+LEDGER_LOT = PositionExpectation(
+    symbol="BTC/USDT:USDT",
+    direction=ExchangePositionDirection.LONG,
+    quantity=0.0009999999999999992,
+)
+
+
+def venue_long(quantity: float) -> ExchangePosition:
+    return ExchangePosition(
+        symbol="BTC/USDT:USDT",
+        leverage=1.0,
+        mark_price=85_000.0,
+        avg_price=85_000.0,
+        position_side=ExchangePositionSide.BOTH,
+        direction=ExchangePositionDirection.LONG,
+        position_amount=quantity,
+        initial_margin=85.0,
+        maintenance_margin=1.0,
+        unrealized_pnl=0.0,
+    )
+
+
+async def account_agrees(coordinator: LiveExecutionCoordinator, at: datetime) -> None:
+    result = await coordinator.reconcile_position(LEDGER_LOT, venue_long(0.001), now=at)
+    assert result.kind is PositionReconciliationKind.MATCHED
+
+
+@pytest.mark.asyncio
+async def test_a_restored_unacknowledged_market_order_closes_after_a_steady_denial():
+    """The venue that carries our label says it has never seen it, for minutes.
+
+    A market order does not rest: had the venue taken it, a lookup by its label
+    would find it filled or expired. Until the grace has passed it stays, in
+    case the venue is only slow to show it.
+    """
+
+    clock = MutableClock()
+    exchange = RecordingExchange()
+    sink = RecordingEventSink()
+    coordinator = await restored(stuck_close(), exchange, clock, sink)
+
+    await coordinator.tick(NOW)
+    await tick_until(coordinator, clock, NOW + GRACE - timedelta(seconds=1))
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+    assert len(exchange.order_reads) > 1
+    assert {read["client_order_id"] for read in exchange.order_reads} == {STUCK_CLOSE_ID}
+
+    await account_agrees(coordinator, NOW + GRACE)
+    await tick_until(coordinator, clock, NOW + GRACE + timedelta(seconds=10))
+
+    order = coordinator.get_order(STUCK_CLOSE_ID)
+    assert order.status is ExecutionStatus.REJECTED
+    assert order.cumulative_filled_quantity == 0.0
+    rejected = [e for e in sink.events if e.kind is ExecutionEventKind.SUBMISSION_REJECTED]
+    assert len(rejected) == 1
+    assert rejected[0].severity is ExecutionEventSeverity.WARNING
+    assert rejected[0].status is ExecutionStatus.REJECTED
+    assert coordinator.pending_orders() == ()
+    assert exchange.cancelled == []
+
+    reads = len(exchange.order_reads)
+    await tick_until(coordinator, clock, clock.current + timedelta(minutes=1))
+    assert len(exchange.order_reads) == reads
+
+
+@pytest.mark.asyncio
+async def test_the_grace_counts_from_the_first_denial_this_process_saw_not_the_order_age():
+    """A day-old order is not closed on the first not-found after a restart."""
+
+    clock = MutableClock()
+    coordinator = await restored(stuck_close(), RecordingExchange(), clock)
+
+    await coordinator.tick(NOW)
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+
+
+@pytest.mark.asyncio
+async def test_a_fill_the_venue_reports_within_the_grace_is_applied_not_rejected():
+    clock = MutableClock()
+    exchange = RecordingExchange()
+    sink = RecordingEventSink()
+    coordinator = await restored(stuck_close(), exchange, clock, sink)
+
+    await coordinator.tick(NOW)
+    await tick_until(coordinator, clock, NOW + GRACE / 2)
+    exchange.observations.append(
+        replace(
+            exchange_order(
+                status=OrderStatus.FILLED,
+                executed_quantity=0.001,
+                order_type=OrderType.MARKET,
+                updated_at=clock.current,
+            ),
+            client_order_id=STUCK_CLOSE_ID,
+            side=OrderSide.SELL,
+            orig_qty=0.001,
+        )
+    )
+    # Past the grace, and short of the retired-order TTL that would drop it.
+    await tick_until(coordinator, clock, NOW + GRACE + timedelta(seconds=10))
+
+    order = coordinator.get_order(STUCK_CLOSE_ID)
+    assert order.status is ExecutionStatus.FILLED
+    assert order.cumulative_filled_quantity == 0.001
+    assert not any(e.kind is ExecutionEventKind.SUBMISSION_REJECTED for e in sink.events)
+
+
+@pytest.mark.asyncio
+async def test_an_order_the_venue_has_shown_once_is_never_closed_on_a_later_denial():
+    """Not-found, then found open, then not-found: it exists, whatever comes after."""
+
+    clock = MutableClock()
+    exchange = RecordingExchange()
+    coordinator = await restored(stuck_close(), exchange, clock)
+
+    await coordinator.tick(NOW)
+    await account_agrees(coordinator, NOW + timedelta(seconds=1))
+    await tick_until(coordinator, clock, NOW + GRACE - timedelta(seconds=30))
+    exchange.observations.append(
+        replace(
+            exchange_order(
+                status=OrderStatus.PENDING,
+                executed_quantity=0.0,
+                order_type=OrderType.MARKET,
+            ),
+            order_id="",
+            client_order_id=STUCK_CLOSE_ID,
+        )
+    )
+    await account_agrees(coordinator, NOW + GRACE)
+    await tick_until(coordinator, clock, NOW + GRACE * 3)
+
+    # Withdrawn by the ordinary deadline path instead, not closed on a denial.
+    order = coordinator.get_order(STUCK_CLOSE_ID)
+    assert order.status is ExecutionStatus.CANCEL_PENDING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"order_type": OrderType.LIMIT, "price": 100.0},
+        {"order_type": OrderType.MARKET, "rests": True},
+        {
+            "order_type": OrderType.STOP_MARKET,
+            "price": 90.0,
+            "rests": True,
+            "role": ExecutionOrderRole.PROTECTIVE,
+        },
+        {"cumulative_filled_quantity": 0.0005, "cumulative_filled_quote": 50.0},
+    ],
+    ids=["limit", "resting", "conditional", "partly-filled"],
+)
+async def test_orders_that_can_rest_or_have_filled_are_never_closed_on_a_denial(
+    changes: dict,
+) -> None:
+    """A resting order can sit where a lookup does not reach; a fill is proof it existed."""
+
+    clock = MutableClock()
+    exchange = RecordingExchange()
+    coordinator = await restored(stuck_close(**changes), exchange, clock)
+
+    await coordinator.tick(NOW)
+    await account_agrees(coordinator, NOW + GRACE)
+    await tick_until(coordinator, clock, NOW + GRACE * 3)
+
+    assert exchange.order_reads
+    assert not coordinator.get_order(STUCK_CLOSE_ID).status.is_terminal
+
+
+@pytest.mark.asyncio
+async def test_an_ambiguous_market_submission_is_kept_through_the_grace() -> None:
+    """A timeout may have placed the order; it is asked about, not closed, meanwhile."""
+
+    clock = MutableClock()
+    first = LiveExecutionCoordinator(
+        exchange=AmbiguousCreateExchange(),  # type: ignore[arg-type]
+        repository=InMemoryExecutionRepository(),
+        event_sink=RecordingEventSink(),
+        clock=clock,
+    )
+    with pytest.raises(AmbiguousOrderSubmission):
+        await first.submit(
+            OrderIntent(
+                client_order_id="client-1",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                amount=1.0,
+            )
+        )
+
+    await first.reconcile_position(None, None, now=NOW)
+    await tick_until(first, clock, NOW + GRACE - timedelta(seconds=1))
+
+    assert first.get_order("client-1").status is ExecutionStatus.SUBMITTING
+
+
+class UnlabelledExchange(RecordingExchange):
+    CLIENT_ORDER_ID_SUPPORTED = False
+
+
+@pytest.mark.asyncio
+async def test_a_venue_that_carries_no_label_cannot_deny_an_order_it_was_never_told_about():
+    clock = MutableClock()
+    exchange = UnlabelledExchange()
+    coordinator = await restored(stuck_close(), exchange, clock)
+    await account_agrees(coordinator, NOW)
+
+    await tick_until(coordinator, clock, NOW + GRACE * 3)
+
+    assert exchange.order_reads == []
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "account",
+    [
+        # The close filled and the venue has not shown the order yet: the lot
+        # is gone from the account and not from the ledger.
+        pytest.param(None, id="filled-and-flat"),
+        # Or it filled into the other side.
+        pytest.param(
+            replace(venue_long(0.001), direction=ExchangePositionDirection.SHORT),
+            id="side-changed",
+        ),
+        pytest.param(venue_long(0.002), id="quantity-changed"),
+    ],
+)
+async def test_a_denied_close_stays_while_the_account_disagrees_with_the_ledger(
+    account: ExchangePosition | None,
+) -> None:
+    """A fill the coordinator never saw moved the account, not the ledger.
+
+    Closing the order there would let the driver send a second close, which is
+    not reduce-only and opens the opposite position.
+    """
+
+    clock = MutableClock()
+    exchange = RecordingExchange()
+    sink = RecordingEventSink()
+    coordinator = await restored(stuck_close(), exchange, clock, sink)
+
+    await coordinator.tick(NOW)
+    await account_agrees(coordinator, NOW + GRACE)
+    await coordinator.reconcile_position(
+        LEDGER_LOT, account, now=NOW + GRACE + timedelta(seconds=1)
+    )
+    await tick_until(coordinator, clock, NOW + GRACE * 3)
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+    assert sink.events[-1].kind is ExecutionEventKind.RECOVERY_REQUIRED
+    assert not any(e.kind is ExecutionEventKind.SUBMISSION_REJECTED for e in sink.events)
+
+
+@pytest.mark.asyncio
+async def test_a_denied_close_stays_when_the_account_was_never_compared() -> None:
+    clock = MutableClock()
+    coordinator = await restored(stuck_close(), RecordingExchange(), clock)
+
+    await coordinator.tick(NOW)
+    await tick_until(coordinator, clock, NOW + GRACE * 3)
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "agreed",
+    [-timedelta(seconds=1), GRACE - timedelta(seconds=1)],
+    ids=["before-the-denial", "inside-the-grace"],
+)
+async def test_an_agreement_short_of_a_grace_after_the_first_denial_does_not_count(agreed) -> None:
+    """The account has to be read a whole grace after the order was first denied.
+
+    A run reads its account before it ticks and stamps the read when it ends,
+    so a read inside the grace can predate the denial it seems to follow.
+    """
+
+    clock = MutableClock()
+    coordinator = await restored(stuck_close(), RecordingExchange(), clock)
+    await account_agrees(coordinator, NOW + agreed)
+
+    await coordinator.tick(NOW)
+    await tick_until(coordinator, clock, NOW + GRACE * 3)
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+
+    await account_agrees(coordinator, clock.current)
+    await tick_until(coordinator, clock, clock.current + timedelta(seconds=20))
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.REJECTED
+
+
+class LabelEchoExchange(RecordingExchange):
+    """Acknowledges each order under the label it was sent with."""
+
+    async def create_order(self, **kwargs: object) -> ExchangeOrder:
+        self.created += 1
+        self.submissions.append(kwargs)
+        return replace(
+            exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0),
+            order_id=f"venue-{self.created}",
+            client_order_id=str(kwargs["client_order_id"]),
+            side=OrderSide(str(kwargs["side"])),
+            orig_qty=float(kwargs["amount"]),
+        )
+
+
+@pytest.mark.asyncio
+async def test_partial_fills_reach_the_ledger_as_whole_lots(tmp_path) -> None:
+    """A cumulative 0.001 then 0.011 is a fill of 0.01, not 0.009999999999999998.
+
+    Taken as a float difference the ledger ends a hair under 0.011, and a
+    0.001 + 0.009 exit leaves 0.000999999999999999 -- the lot that account could
+    not close.
+    """
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        sink = RecordingEventSink()
+        coordinator = LiveExecutionCoordinator(
+            exchange=LabelEchoExchange(),  # type: ignore[arg-type]
+            repository=InMemoryExecutionRepository(),
+            event_sink=LedgerFedSink(ledger, sink, {"grid": 1}),
+            clock=MutableClock(),
+        )
+
+        async def fill_in_steps(client_order_id: str, side: OrderSide, steps) -> None:
+            await coordinator.submit(
+                OrderIntent(
+                    client_order_id=client_order_id,
+                    symbol="BTC/USDT:USDT",
+                    side=side,
+                    order_type=OrderType.LIMIT,
+                    amount=steps[-1],
+                    price=100.0,
+                    strategy_id="grid",
+                    rests=True,
+                    logical_risk=(
+                        StrategyRisk.INCREASE if side is OrderSide.BUY else StrategyRisk.DECREASE
+                    ),
+                )
+            )
+            venue_id = coordinator.get_order(client_order_id).order_id
+            for cumulative in steps:
+                await coordinator.on_exchange_update(
+                    replace(
+                        exchange_order(
+                            status=(
+                                OrderStatus.FILLED
+                                if cumulative == steps[-1]
+                                else OrderStatus.PARTIALLY_FILLED
+                            ),
+                            executed_quantity=cumulative,
+                        ),
+                        order_id=venue_id,
+                        client_order_id=client_order_id,
+                        side=side,
+                        orig_qty=steps[-1],
+                    )
+                )
+
+        await fill_in_steps("entry", OrderSide.BUY, (0.001, 0.011))
+        fills = [e.fill_quantity for e in sink.events if e.kind is ExecutionEventKind.FILL_APPLIED]
+        assert fills == [0.001, 0.01]
+        assert ledger.position("BTC/USDT:USDT", "grid").current_amount == 0.011
+
+        await fill_in_steps("exit", OrderSide.SELL, (0.001, 0.01))
+        assert ledger.position("BTC/USDT:USDT", "grid").current_amount == 0.001
+    finally:
+        store.close()
+
+
+def stuck_entry() -> ExecutionOrderSnapshot:
+    """An entry registered and never acknowledged, in the shape of the stuck close."""
+
+    return stuck_close(
+        side=OrderSide.BUY,
+        amount=0.001,
+        logical_risk=StrategyRisk.INCREASE,
+        tag="entry",
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("snapshot", "ledger", "account"),
+    [
+        # The entry filled: the account holds a lot the ledger never heard of.
+        pytest.param(stuck_entry, None, 0.001, id="entry"),
+        # The close filled: the lot left the account and is still on the ledger.
+        pytest.param(stuck_close, LEDGER_LOT, None, id="close"),
+    ],
+)
+async def test_a_filled_order_the_venue_is_slow_to_show_is_never_closed(
+    snapshot, ledger, account
+) -> None:
+    """Closed on the denial, a filled entry is entered again and the position doubles;
+    a filled close is closed again into the opposite side.
+    """
+
+    clock = MutableClock()
+    exchange = RecordingExchange()
+    sink = RecordingEventSink()
+    coordinator = await restored(snapshot(), exchange, clock, sink)
+
+    await coordinator.tick(NOW)
+    result = await coordinator.reconcile_position(
+        ledger, None if account is None else venue_long(account), now=NOW + GRACE
+    )
+    await tick_until(coordinator, clock, NOW + GRACE * 3)
+
+    assert result.kind is not PositionReconciliationKind.MATCHED
+    assert len(exchange.order_reads) > 2
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.SUBMITTING
+    assert not any(e.kind is ExecutionEventKind.SUBMISSION_REJECTED for e in sink.events)
+
+
+@pytest.mark.asyncio
+async def test_an_entry_the_venue_never_took_is_closed_once_the_account_is_flat_too() -> None:
+    """The counterpart: nothing in the account and nothing on the ledger."""
+
+    clock = MutableClock()
+    coordinator = await restored(stuck_entry(), RecordingExchange(), clock)
+
+    await coordinator.tick(NOW)
+    result = await coordinator.reconcile_position(
+        None, None, now=NOW + GRACE, symbol="BTC/USDT:USDT"
+    )
+    await tick_until(coordinator, clock, NOW + GRACE + timedelta(seconds=20))
+
+    assert result.kind is PositionReconciliationKind.MATCHED
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.REJECTED

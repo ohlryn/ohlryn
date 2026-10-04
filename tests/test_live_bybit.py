@@ -26,6 +26,7 @@ from ohlryn.live import (
     InvalidClientOrderIdentity,
     LiveError,
     MarginMode,
+    OrderNotSent,
     OrderStatus,
     TimeInForce,
     UnsupportedOperation,
@@ -1117,6 +1118,71 @@ async def test_untradable_floor_is_rejected_without_upsizing_or_transport(
     assert session.requests == []
 
 
+def _no_quantity_step(client: BybitFuturesClient) -> None:
+    client.lot_size_filters["BTCUSDT"]["qtyStep"] = "0"
+
+
+def _unlisted(client: BybitFuturesClient) -> None:
+    # Moved rather than dropped: an empty table makes the client reload it.
+    client.lot_size_filters["ETHUSDT"] = client.lot_size_filters.pop("BTCUSDT")
+
+
+@pytest.mark.parametrize(
+    ("order_type", "amount", "kwargs", "prepare"),
+    [
+        ("market", 0.0006, {"reduce_only": True}, None),
+        ("limit", 0.0016, {"price": 4_000}, None),
+        ("limit", 1.0, {}, None),
+        ("stop_market", 0.001, {"reduce_only": True}, None),
+        ("market", 0.0016, {"params": {"qty": "0.002"}}, None),
+        ("market", 0.0016, {}, _no_quantity_step),
+        ("market", 0.0016, {}, _unlisted),
+    ],
+    ids=[
+        "rounds-to-zero",
+        "min-notional",
+        "limit-price",
+        "trigger-price",
+        "params",
+        "no-step",
+        "no-lot-filter",
+    ],
+)
+async def test_every_refusal_before_the_request_says_the_order_was_not_sent(
+    order_type: str, amount: float, kwargs: dict, prepare
+) -> None:
+    client, session = order_client_with()
+    if prepare is not None:
+        prepare(client)
+
+    with pytest.raises(OrderNotSent) as caught:
+        await client.create_order("BTC/USDT:USDT", "sell", order_type, amount, **kwargs)
+
+    assert isinstance(caught.value, ValueError)
+    assert caught.value.venue == "bybit"
+    assert session.requests == []
+
+
+async def test_a_closing_order_is_not_held_to_the_minimum_notional_value() -> None:
+    """Bybit exempts closing orders from the minimum notional value, not from the quantity."""
+
+    client, session = order_client_with(
+        FakeResponse({"retCode": 0, "result": {"orderId": "o-1", "orderLinkId": "c-1"}, "time": 1})
+    )
+
+    await client.create_order(
+        "BTC/USDT:USDT",
+        "sell",
+        "take_profit_market",
+        0.001,
+        client_order_id="c-1",
+        price=4_000,
+        reduce_only=True,
+    )
+
+    assert len(session.requests) == 1
+
+
 async def test_params_cannot_override_the_normalized_submission_quantity() -> None:
     client, session = order_client_with()
 
@@ -1281,6 +1347,28 @@ async def test_create_order_maps_documented_unknown_outcomes_without_replaying(
         )
 
     assert caught.value.code == fixture["body"]["retCode"]
+    assert len(session.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (429, {}),
+        (403, {"retMsg": "access too frequent"}),
+        (403, {}),
+    ],
+    ids=["429", "403-rate", "403"],
+)
+async def test_create_order_maps_a_gate_refusal_as_definitive(status: int, body: dict) -> None:
+    """Turned away at the gate, in prose rather than Bybit's envelope: nothing was taken."""
+
+    client, session = order_client_with(FakeResponse(body, status=status))
+
+    with pytest.raises(DefinitiveOrderRejection):
+        await client.create_order(
+            "BTC/USDT:USDT", "buy", "limit", 0.1, client_order_id="client-1", price=100
+        )
+
     assert len(session.requests) == 1
 
 

@@ -12,6 +12,7 @@ from ohlryn.live import (
     ExchangePositionSide,
     OrderSide,
 )
+from ohlryn.live.exchange.base import STEP_TOLERANCE, floor_to_step
 
 
 class HoldWithStop(fixture._StoppedStrategy):
@@ -932,3 +933,172 @@ async def test_lot_step_stop_follows_partial_exits_down_to_the_last_lot():
         client_order_id=stop.intent.client_order_id,
     )
     assert ledger.position(fixture.PAIR, fixture.STRATEGY_ID) is None
+
+
+@pytest.mark.parametrize(
+    ("held", "covered"),
+    [(0.0009999999999999992, 0.001), (0.006999999999999999, 0.007), (0.0069, 0.006)],
+    ids=["trade-496-lot", "float-residue", "real-remainder"],
+)
+async def test_the_venue_stop_covers_a_ledger_amount_a_float_hair_under_a_lot(held, covered):
+    """A live ledger held 0.0009999999999999992 and its stop was sized 0.
+
+    The stop reads float residue the way submission does -- as the lot it
+    misses -- while a real remainder under a lot still floors.
+    """
+
+    step = Decimal("0.001")
+    frame = fixture.candles()
+    venue = fixture.ReplayVenue(frame)
+    venue.price_override = 120.0
+    venue.round_amount = lambda _symbol, value: (
+        f"{floor_to_step(value, step, tolerance=STEP_TOLERANCE):f}"
+    )
+    venue.round_amount_down = lambda _symbol, value: f"{floor_to_step(value, step):f}"
+    book = fixture._RestingBook()
+    ledger = fixture.LivePositionLedger(fixture.MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=held,
+        price=100.0,
+        at=fixture.EPOCH,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await fixture._started(
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="venue"
+    )
+    driver._strategy.stop_at = 90.0
+    now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+
+    assert stop.intent.amount == covered
+    position = ledger.position(fixture.PAIR, fixture.STRATEGY_ID)
+    assert position.get_custom_data("live_notification_stop_loss")["venue_amount"] == covered
+
+    # The stop it placed is recognised as the one wanted, not replaced every tick.
+    book.rest((stop,))
+    assert (
+        await driver.on_tick(
+            fixture._context(venue, book, now + timedelta(seconds=10), ledger=ledger)
+        )
+        == ()
+    )
+
+
+async def test_a_venue_that_rounds_quantities_up_never_gets_a_stop_above_the_holding():
+    """A connector's `round_amount` may round to nearest; the held amount is the cap."""
+
+    frame = fixture.candles()
+    venue = fixture.ReplayVenue(frame)
+    venue.price_override = 120.0
+    venue.round_amount = lambda _symbol, value: str(Decimal(str(value)).quantize(Decimal("0.01")))
+    venue.round_amount_down = lambda _symbol, value: str(
+        Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_DOWN)
+    )
+    book = fixture._RestingBook()
+    ledger = fixture.LivePositionLedger(fixture.MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=0.016,
+        price=100.0,
+        at=fixture.EPOCH,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await fixture._started(
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="venue"
+    )
+    driver._strategy.stop_at = 90.0
+    now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+
+    assert stop.intent.amount == 0.01
+
+
+async def test_a_venue_that_does_not_quantize_gets_the_holding_exactly():
+    """With no step to floor to, nothing is lifted: the stop is what is held."""
+
+    frame = fixture.candles()
+    venue = fixture.ReplayVenue(frame)
+    venue.price_override = 120.0
+    venue.round_amount_down = lambda _symbol, value: str(value)
+    book = fixture._RestingBook()
+    ledger = fixture.LivePositionLedger(fixture.MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=0.016,
+        price=100.0,
+        at=fixture.EPOCH,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await fixture._started(
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="venue"
+    )
+    driver._strategy.stop_at = 90.0
+    now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+
+    assert stop.intent.amount == 0.016
+
+
+async def test_a_partly_filled_stop_still_covering_the_holding_is_kept():
+    """0.011 placed, 0.001 filled, 0.01 held: its remainder is 0.01, not one lot less.
+
+    Read as a float difference the remainder floors to 0.009, and the stop
+    is cancelled and replaced every tick.
+    """
+
+    step = Decimal("0.001")
+    frame = fixture.candles()
+    venue = fixture.ReplayVenue(frame)
+    venue.price_override = 120.0
+    venue.round_amount_down = lambda _symbol, value: f"{floor_to_step(value, step):f}"
+    book = fixture._RestingBook()
+    ledger = fixture.LivePositionLedger(fixture.MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=0.011,
+        price=100.0,
+        at=fixture.EPOCH,
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await fixture._started(
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="venue"
+    )
+    driver._strategy.stop_at = 90.0
+    now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    assert stop.intent.amount == 0.011
+    book.rest((stop,))
+    book.partial_fill(stop.intent.client_order_id, 0.001)
+    await ledger.apply_fill(
+        pair=fixture.PAIR,
+        strategy_id=fixture.STRATEGY_ID,
+        side=OrderSide.SELL,
+        quantity=0.001,
+        price=90.0,
+        at=now,
+        order_id="stop-partial",
+        client_order_id=stop.intent.client_order_id,
+    )
+
+    assert (
+        await driver.on_tick(
+            fixture._context(venue, book, now + timedelta(seconds=10), ledger=ledger)
+        )
+        == ()
+    )

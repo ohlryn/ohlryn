@@ -372,12 +372,16 @@ fresh budget instead of the exhausted one.
 A throttled tick then submits nothing at all — not a risk closure, not an
 operator's manual order. That is worth stating because the opposite is
 tempting: a local stop matters most during congestion, so letting convergence
-run through it reads as the protective choice. It is not. A submission the
-venue refuses for request rate comes back as an *ambiguous* outcome, and an
+run through it reads as the protective choice. It was not, when a submission
+the venue refused for request rate came back as an *ambiguous* outcome: an
 ambiguous submission is never retried — it may have landed, and resubmitting
-would close the position twice. The closure target then reads `submitted` from
-the next tick onward while nothing was ever placed. Waiting out the minute
-closes the position; submitting into the refusal does not.
+would close the position twice — so the closure target read `submitted` from
+the next tick onward while nothing was ever placed. Binance and Bybit now
+report a rate refusal, and every other refusal their error pages name as a
+check on the request or the order, as `DefinitiveOrderRejection`, which a
+closure retries. The wait stays: submitting into a venue that is refusing reads
+spends only the budget it is out of, and waiting out the minute closes the
+position.
 
 That excuse is spent after one window. A venue reports an hours-long IP ban
 with the code it reports a busy minute with — Binance puts `banned until` in a
@@ -540,6 +544,7 @@ runtime does different things with them:
 | KIS answered with a refusal | `DefinitiveOrderRejection` | the order is marked rejected; nothing was placed |
 | KIS did not answer | `AmbiguousOrderSubmission` | recovery is opened; the order may be resting |
 | KIS accepted but named no order id | `AmbiguousOrderSubmission` | same — the venue's id is the only handle it gives out |
+| the connector refused before sending — not a limit order, no whole shares | `UnsupportedOperation` | the order is marked rejected; nothing was sent |
 
 A refusal KIS *answered* is definitive because the venue spells one in the body
 of an HTTP 200: a body at all means it read the request and declined it.

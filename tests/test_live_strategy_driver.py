@@ -40,6 +40,7 @@ from ohlryn.backtest.engine.data import HistoricalDataSource
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.live import (
     ExchangeOrder,
+    ExchangePosition,
     ExchangePositionSide,
     ExecutionOrderRole,
     ExecutionPolicy,
@@ -1556,6 +1557,93 @@ async def test_both_leaves_a_venue_stop_and_still_closes_locally() -> None:
     assert local.intent.order_type is OrderType.MARKET
 
 
+class _RefusesBeforeSending(ReplayVenue):
+    """A connector that refused before sending, and said so as a bare `ValueError`.
+
+    How a live account's Binance connector refused its last BTC lot on 2026-10-02,
+    before that refusal had a type of its own.
+    """
+
+    async def create_order(self, *_args, **_kwargs) -> ExchangeOrder:
+        raise ValueError("order amount 0.0009999999999999992 rounds to zero at the venue's step")
+
+
+async def test_a_close_stuck_submitting_in_a_checkpoint_is_replaced_once_the_venue_denies_it():
+    """The order a live account restored for days: registered, never sent, never closed.
+
+    It held the position's stop decision, so no later breach could close the
+    lot. Once the venue has denied it for the grace it is closed, and the very
+    next tick sends a new close under a new id.
+    """
+
+    from ohlryn.live import LiveExecutionCoordinator
+
+    frame = candles()
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    clock = FixedClock(now)
+    repository = MemoryRepository()
+    ledger = await _holding(frame)
+
+    refusing = _RefusesBeforeSending(frame)
+    refusing.price_override = 80.0
+    first = LiveExecutionCoordinator(refusing, repository, MemoryEventSink(), clock=clock)
+    driver = await _started(refusing, frame, LiveOrderBook(first), strategy_type=_StoppedStrategy)
+    (stuck,) = await driver.on_tick(_context(refusing, LiveOrderBook(first), now, ledger=ledger))
+    assert stuck.intent.order_type is OrderType.MARKET
+    with pytest.raises(ValueError, match="rounds to zero"):
+        await first.submit(stuck.intent)
+    assert first.get_order(stuck.intent.client_order_id).status is ExecutionStatus.SUBMITTING
+
+    venue = ReplayVenue(frame)
+    venue.price_override = 80.0
+    coordinator = LiveExecutionCoordinator(venue, repository, MemoryEventSink(), clock=clock)
+    await coordinator.recover([])
+    book = LiveOrderBook(coordinator)
+
+    async def tick(at):
+        clock.set(at)
+        venue.now = at
+        await coordinator.tick(at)
+        return await driver.on_tick(_context(venue, book, at, ledger=ledger))
+
+    denied = now + timedelta(seconds=10)
+    grace = ExecutionPolicy().unacknowledged_order_grace
+    assert await tick(denied) == ()
+    assert await tick(denied + grace - timedelta(seconds=1)) == ()
+    assert coordinator.get_order(stuck.intent.client_order_id).status is (
+        ExecutionStatus.SUBMITTING
+    )
+    # A grace later the account still holds the lot the ledger holds: nothing
+    # filled unseen.
+    held = ledger.expectation(PAIR)
+    assert held is not None
+    await coordinator.reconcile_position(
+        held,
+        ExchangePosition(
+            symbol=PAIR,
+            leverage=1.0,
+            mark_price=80.0,
+            avg_price=100.0,
+            position_side=ExchangePositionSide.BOTH,
+            direction=held.direction,
+            position_amount=held.quantity,
+            initial_margin=80.0,
+            maintenance_margin=1.0,
+            unrealized_pnl=-20.0,
+        ),
+        now=denied + grace,
+    )
+
+    (replacement,) = await tick(denied + grace + timedelta(seconds=10))
+
+    assert coordinator.get_order(stuck.intent.client_order_id).status is (ExecutionStatus.REJECTED)
+    assert isinstance(replacement, SubmitOrder)
+    assert replacement.intent.order_type is OrderType.MARKET
+    assert replacement.intent.side is OrderSide.SELL
+    assert replacement.intent.amount == stuck.intent.amount
+    assert replacement.intent.client_order_id != stuck.intent.client_order_id
+
+
 async def test_both_keeps_a_breached_local_stop_pending_after_price_rebounds() -> None:
     frame = candles()
     venue = ReplayVenue(frame)
@@ -2230,6 +2318,98 @@ async def test_a_stop_and_a_target_rest_side_by_side_without_withdrawing_each_ot
     # Only the stop was withdrawn, and only after its replacement was resting.
     assert [type(command).__name__ for command in settled] == ["CancelOrder"]
     assert settled[0].client_order_id == old_stop_id
+
+
+async def _venue_target_on(held: float, part: float | None, *, minimum: float = 0.001):
+    """A venue target on a small holding, under 0.001-step rules."""
+
+    from decimal import Decimal
+
+    from ohlryn.live.exchange.base import STEP_TOLERANCE, floor_to_step
+
+    step = Decimal("0.001")
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 110.0
+    venue.round_amount = lambda _s, value: (
+        f"{floor_to_step(value, step, tolerance=STEP_TOLERANCE):f}"
+    )
+    venue.round_amount_down = lambda _s, value: f"{floor_to_step(value, step):f}"
+    venue.get_min_order_quantity = lambda _s: minimum
+    venue.get_min_notional_value = lambda _s: None
+    book = _RestingBook()
+    ledger = LivePositionLedger(MemoryTradeStore())
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=held,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="seed",
+        client_order_id="seed",
+    )
+    _TargetedStrategy.part = part
+    driver = await _started(
+        venue,
+        frame,
+        book,
+        strategy_type=_TargetedStrategy,
+        stop_loss_placement="local",
+        take_profit_placement="venue",
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    return driver, venue, book, ledger, now
+
+
+async def test_a_partial_venue_target_takes_a_remainder_the_venue_could_not_close() -> None:
+    """Half of 0.002 leaves 0.001, under a 0.002 minimum: the target takes all."""
+
+    driver, venue, book, ledger, now = await _venue_target_on(0.002, 0.5, minimum=0.002)
+    try:
+        (target,) = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    finally:
+        _TargetedStrategy.part = None
+
+    assert target.intent.order_type is OrderType.TAKE_PROFIT_MARKET
+    assert target.intent.amount == 0.002
+
+
+async def test_a_partial_venue_target_is_ordered_and_announced_as_the_venue_receives_it() -> None:
+    """Half of 0.013 is 0.0065, which a 0.001 step sends as 0.006.
+
+    The order, the notice's marker and anything reserved against the order
+    all have to say 0.006, or the notice waits forever on a quantity no order
+    carries and a close sent beside the target reserves half a lot too much.
+    """
+
+    driver, venue, book, ledger, now = await _venue_target_on(0.013, 0.5)
+    try:
+        (target,) = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    finally:
+        _TargetedStrategy.part = None
+
+    assert target.intent.amount == 0.006
+    position = ledger.position(PAIR, STRATEGY_ID)
+    assert position.get_custom_data("live_notification_take_profit")["venue_amount"] == 0.006
+
+
+async def test_a_venue_target_below_the_minimum_is_reported_once_and_never_sent(caplog) -> None:
+    """Sent, it is refused and asked for again under a new id on every tick."""
+
+    driver, venue, book, ledger, now = await _venue_target_on(0.0005, None)
+    with caplog.at_level("ERROR"):
+        for second in range(3):
+            assert (
+                await driver.on_tick(
+                    _context(venue, book, now + timedelta(seconds=second), ledger=ledger)
+                )
+                == ()
+            )
+
+    assert len([r for r in caplog.records if "venue vtp unprotected" in r.message]) == 1
+    position = ledger.position(PAIR, STRATEGY_ID)
+    assert position.get_custom_data("live_venue_protection_shortfall:vtp") is not None
 
 
 async def _tick_with_target(*, price: float, part: float | None = None, placement: str = "local"):

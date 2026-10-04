@@ -16,10 +16,12 @@ from enum import StrEnum
 from typing import Final, Protocol
 
 from ohlryn._validation import require_utc_datetime
+from ohlryn.live._quantity import quantity_difference
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
     DefinitiveOrderRejection,
     InvalidClientOrderIdentity,
+    OrderNotSent,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
 from ohlryn.live.exchange.declarations import VenueDeclarations
@@ -144,6 +146,10 @@ class ExecutionPolicy:
     retired_order_ttl: timedelta = timedelta(minutes=5)
     missing_position_grace: timedelta = timedelta(seconds=30)
     defer_market_partial_fills: bool = True
+    #: How long a venue that carries our label must keep answering "no such
+    #: order" before a market order it never acknowledged is closed as never
+    #: placed. See `LiveExecutionCoordinator._never_placed`.
+    unacknowledged_order_grace: timedelta = timedelta(minutes=5)
 
     def __post_init__(self) -> None:
         for name in (
@@ -152,6 +158,7 @@ class ExecutionPolicy:
             "unmatched_update_ttl",
             "retired_order_ttl",
             "missing_position_grace",
+            "unacknowledged_order_grace",
         ):
             value = getattr(self, name)
             if not isinstance(value, timedelta) or value <= timedelta(0):
@@ -400,6 +407,10 @@ class _ManagedOrder:
     event_sequence: int = 0
     last_venue_observed_at: datetime | None = None
     conditional_triggered: bool = False
+    #: When this process first heard the venue say it has no such order. Not
+    #: checkpointed: a restart starts the count again, which only ever waits
+    #: longer.
+    denied_since: datetime | None = None
 
     def snapshot(self) -> ExecutionOrderSnapshot:
         return ExecutionOrderSnapshot(
@@ -531,6 +542,9 @@ class LiveExecutionCoordinator:
         self._revision = 0
         self._position_event_sequence = 0
         self._emitted_position_evidence: dict[str, tuple[object, ...]] = {}
+        # When the account last agreed with the ledger, per instrument, while
+        # it still does. A disagreement drops the entry. See `_never_placed`.
+        self._position_matched_at: dict[str, datetime] = {}
         # How often a resting order is asked about. ``None`` is the policy's
         # ``order_timeout``: the cadence for a run whose order stream is not
         # telling it about fills.
@@ -736,7 +750,17 @@ class LiveExecutionCoordinator:
                     ),
                     reduce_only=intent.reduce_only,
                 )
-            except (DefinitiveOrderRejection, InvalidClientOrderIdentity):
+            except (
+                DefinitiveOrderRejection,
+                InvalidClientOrderIdentity,
+                # Refused by the connector before anything went out: as final
+                # as the venue's refusal, and left `SUBMITTING` it would be
+                # asked about for ever while every later decision on the same
+                # position waits behind it. A venue that cannot do what was
+                # asked refuses before sending for the same reason.
+                OrderNotSent,
+                UnsupportedOperation,
+            ):
                 rejected_at = require_utc_datetime(self._clock.now(), "execution clock now")
                 order.status = ExecutionStatus.REJECTED
                 order.updated_at = max(order.updated_at, rejected_at)
@@ -912,6 +936,18 @@ class LiveExecutionCoordinator:
                     changed[client_order_id] = order.snapshot()
                     continue
                 if observation is None:
+                    order.denied_since = order.denied_since or current
+                    if self._never_placed(order, current):
+                        order.status = ExecutionStatus.REJECTED
+                        order.updated_at = max(order.updated_at, current)
+                        self._append_event(
+                            order,
+                            ExecutionEventKind.SUBMISSION_REJECTED,
+                            severity=ExecutionEventSeverity.WARNING,
+                        )
+                        await self._save_and_flush()
+                        changed[client_order_id] = order.snapshot()
+                        continue
                     order.deadline = current + self._policy.cancel_confirmation_interval
                     order.updated_at = max(order.updated_at, current)
                     self._append_event(
@@ -1142,8 +1178,14 @@ class LiveExecutionCoordinator:
         *,
         now: datetime,
         minimum_quantity: float | None = None,
+        symbol: str | None = None,
     ) -> PositionReconciliation:
-        """Classify a position snapshot without mutating a consumer's trade book."""
+        """Classify a position snapshot without mutating a consumer's trade book.
+
+        ``symbol`` names the instrument when neither side does: a ledger and an
+        account both flat agree, and that agreement is evidence too -- it is
+        what lets an entry the venue never took be closed (`_never_placed`).
+        """
 
         current = require_utc_datetime(now, "position reconciliation now")
         if expected is not None and not isinstance(expected, PositionExpectation):
@@ -1152,7 +1194,13 @@ class LiveExecutionCoordinator:
             raise TypeError("position reconciliation observed must be ExchangePosition")
         if minimum_quantity is not None and not _positive_finite(minimum_quantity):
             raise ValueError("position reconciliation minimum_quantity must be positive and finite")
-        symbol = expected.symbol if expected is not None else observed.symbol if observed else ""
+        symbol = (
+            expected.symbol
+            if expected is not None
+            else observed.symbol
+            if observed is not None
+            else symbol or ""
+        )
         lock = self._pair_locks.setdefault(
             self._instrument_symbols.correlation_key(symbol), asyncio.Lock()
         )
@@ -1210,7 +1258,10 @@ class LiveExecutionCoordinator:
             changed = self._emitted_position_evidence.get(key) != evidence
             if kind is PositionReconciliationKind.MATCHED:
                 self._emitted_position_evidence.pop(key, None)
-            elif changed:
+                self._position_matched_at[key] = current
+            else:
+                self._position_matched_at.pop(key, None)
+            if kind is not PositionReconciliationKind.MATCHED and changed:
                 self._emitted_position_evidence[key] = evidence
                 self._append_position_event(result, symbol, current)
                 await self._save_and_flush()
@@ -1289,6 +1340,77 @@ class LiveExecutionCoordinator:
 
         return order.order_id is not None or self._sends_client_order_id
 
+    def _never_placed(self, order: _ManagedOrder, now: datetime) -> bool:
+        """Whether the venue's steady "no such order" proves this one never existed.
+
+        `recover` holds that absence of evidence never becomes cancellation, and
+        for most orders that has to stand: a lookup can miss an order that is
+        resting, and an order with a venue id or a fill certainly existed. This
+        is the one shape where a denial *is* evidence. The venue was asked by
+        the label this run sent with the submission, the order is a market one
+        and so cannot be sitting on a book, and nothing ever acknowledged or
+        filled it. Had the venue taken it, a lookup by that label would find
+        it filled or expired.
+
+        A denial alone is still not enough, because closing an order that did
+        fill is the expensive mistake: a close is not reduce-only, so a second
+        close sent behind it opens the opposite position. Three things have to
+        agree before it is closed:
+
+        - **The denial is steady.** At least two answers, the first and one a
+          whole grace later. A single sighting in between ends it for good: an
+          order the venue has shown is no longer `SUBMITTING`. The grace covers
+          a venue slow to show an order it has just taken, and counts from the
+          first denial this process heard rather than from the order's age, so
+          an order restored from a day-old checkpoint still gets the whole of
+          it.
+        - **Every book the venue keeps says so.** That is the connector's
+          contract for `get_order` returning ``None``: Binance asks its
+          ordinary and its conditional book by the label, Bybit its open and
+          its history.
+        - **The account agrees with the ledger.** The latest position
+          reconciliation for this instrument matched, and was taken a whole
+          grace after the first denial. A fill this coordinator never saw moved
+          the account and not the ledger, so it shows up there as a mismatch;
+          a market order does not fill minutes late, so a read that much later
+          has seen any fill it had. Taken earlier, the read may even predate
+          the denial it is meant to follow: a run reads its account before it
+          ticks, and records the time it finished. With no reconciliation to go
+          on -- a venue that reports no positions, a read that failed, a run
+          standing down for its rate limit -- the order is not closed and the
+          warning stays.
+
+        That last one is also what covers a venue that has forgotten. Binance
+        answers for an order for ninety days, and for one that expired unfilled
+        only three; Bybit's history reads back seven days by default. An order
+        first asked about further back than that can be denied after it
+        filled, and the account is what still remembers.
+
+        Such an order got here one of two ways. It was refused before it was
+        sent, by a connector that said so in a way this class did not
+        recognise -- the live incident that made this necessary. Or the
+        request was lost on the way (`AmbiguousOrderSubmission`) and the venue
+        never received it. Both are closed the same way, and only after the
+        same grace.
+        """
+
+        return (
+            order.status is ExecutionStatus.SUBMITTING
+            and order.order_id is None
+            and order.cumulative_filled_quantity == 0
+            and order.intent.order_type is OrderType.MARKET
+            and not order.intent.rests
+            and order.denied_since is not None
+            and now - order.denied_since >= self._policy.unacknowledged_order_grace
+            and (
+                matched_at := self._position_matched_at.get(
+                    self._instrument_symbols.correlation_key(order.intent.symbol)
+                )
+            )
+            is not None
+            and matched_at >= order.denied_since + self._policy.unacknowledged_order_grace
+        )
+
     def _find_order(self, update: ExchangeOrder) -> _ManagedOrder | None:
         if update.client_order_id and update.client_order_id in self._orders:
             return self._orders[update.client_order_id]
@@ -1332,7 +1454,7 @@ class LiveExecutionCoordinator:
         previous_quote = order.cumulative_filled_quote
         observed_quantity = float(update.exec_qty)
         next_quantity = max(previous_quantity, observed_quantity)
-        fill_delta = next_quantity - previous_quantity
+        fill_delta = quantity_difference(next_quantity, previous_quantity)
         reported_quote = float(update.exec_quote)
         if reported_quote <= 0 and update.avg_price > 0:
             reported_quote = float(update.avg_price) * observed_quantity

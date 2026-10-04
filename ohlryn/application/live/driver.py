@@ -44,6 +44,7 @@ from typing import Any
 import pandas as pd
 
 from ohlryn.application.live.bot_config import LiveOrderPolicy
+from ohlryn.application.live.decrease_sizing import Shortfall, shortfall, swept_amount
 from ohlryn.application.live.driven_capabilities import (
     DRIVER_CAPABILITY,
     preflight_driven_strategy,
@@ -107,6 +108,7 @@ from ohlryn.live._order_identity import (
     new_grid_order_id,
     new_position_order_id,
 )
+from ohlryn.live._quantity import quantity_difference
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
@@ -2598,9 +2600,7 @@ class LiveStrategyDriver:
             "venue_price": float(context.market.round_price(symbol, position.stop_loss))
             if position.stop_loss is not None and position.stop_loss > 0
             else None,
-            "venue_amount": float(
-                context.market.round_amount_down(symbol, position.current_amount)
-            ),
+            "venue_amount": _protected_amount(context.market, symbol, position.current_amount),
         }
         previous = position.get_custom_data("live_notification_stop_loss")
         if (
@@ -2782,7 +2782,7 @@ class LiveStrategyDriver:
             )
 
         level = float(context.market.round_price(symbol, level))
-        amount = float(context.market.round_amount_down(symbol, amount))
+        amount = _protected_amount(context.market, symbol, amount)
         if decision == _VENUE_STOP and position.get_custom_data("live_venue_stop_level") != level:
             position.set_custom_data("live_venue_stop_level", level)
             await context.store.save_trade(position)
@@ -2810,10 +2810,10 @@ class LiveStrategyDriver:
             and order.reduce_only is reduce_only
             and order.price is not None
             and f"{float(context.market.round_price(symbol, order.price)):.10g}" == wanted
-            and float(
-                context.market.round_amount_down(
-                    symbol, max(0.0, order.amount - order.cumulative_filled_quantity)
-                )
+            and _protected_amount(
+                context.market,
+                symbol,
+                max(0.0, quantity_difference(order.amount, order.cumulative_filled_quantity)),
             )
             == amount
         ]
@@ -2825,27 +2825,16 @@ class LiveStrategyDriver:
                 for order in resting
                 if order.status is not ExecutionStatus.CANCEL_PENDING
             )
-        shortfall_key = f"live_venue_protection_shortfall:{decision}"
-        if amount <= 0 or _below_exchange_minimum(context.market, symbol, amount, level):
-            shortfall = f"{wanted}:{amount:.12g}"
-            if position.get_custom_data(shortfall_key) != shortfall:
-                position.set_custom_data(shortfall_key, shortfall)
-                position.set_custom_data(
-                    f"live_notification_failure_at:{decision}", self._now.isoformat()
-                )
-                await context.store.save_trade(position)
-                logger.error(
-                    "%s %s: venue %s unprotected; quantity %g is below the venue minimum",
-                    self.strategy_id,
-                    symbol,
-                    decision,
-                    amount,
-                    extra={"live_protection_notice": True},
-                )
+        if await self._venue_shortfall(
+            context,
+            symbol,
+            position,
+            decision,
+            wanted,
+            amount,
+            short=amount <= 0 or _below_exchange_minimum(context.market, symbol, amount, level),
+        ):
             return ()
-        if position.get_custom_data(shortfall_key) is not None:
-            position.set_custom_data(shortfall_key, None)
-            await context.store.save_trade(position)
         identity = await self._position_order_identity(
             context, symbol, position, decision, level, amount
         )
@@ -2870,6 +2859,42 @@ class LiveStrategyDriver:
             identity=identity,
         )
 
+    async def _venue_shortfall(
+        self,
+        context: LiveContext,
+        symbol: str,
+        position: Trade,
+        decision: str,
+        wanted: str,
+        amount: float,
+        *,
+        short: bool,
+    ) -> bool:
+        """Record and report, once per level and amount, a protection the venue cannot take."""
+
+        shortfall_key = f"live_venue_protection_shortfall:{decision}"
+        if short:
+            marker = f"{wanted}:{amount:.12g}"
+            if position.get_custom_data(shortfall_key) != marker:
+                position.set_custom_data(shortfall_key, marker)
+                position.set_custom_data(
+                    f"live_notification_failure_at:{decision}", self._now.isoformat()
+                )
+                await context.store.save_trade(position)
+                logger.error(
+                    "%s %s: venue %s unprotected; quantity %g is below the venue minimum",
+                    self.strategy_id,
+                    symbol,
+                    decision,
+                    amount,
+                    extra={"live_protection_notice": True},
+                )
+            return True
+        if position.get_custom_data(shortfall_key) is not None:
+            position.set_custom_data(shortfall_key, None)
+            await context.store.save_trade(position)
+        return False
+
     async def _venue_take_profit_order(
         self,
         context: LiveContext,
@@ -2883,6 +2908,21 @@ class LiveStrategyDriver:
         """Preserve the existing target replacement policy outside this SL change."""
 
         wanted = f"{level:.10g}"
+        # ``amount`` is already what the venue will be sent
+        # (`_venue_take_profit_quantity`). The order is reduce-only, which the
+        # venue exempts from its minimum order value, so only a quantity below
+        # its minimum keeps it off the book -- reported once, rather than
+        # refused and asked again under a new id on every tick.
+        if await self._venue_shortfall(
+            context,
+            symbol,
+            position,
+            _VENUE_TAKE_PROFIT,
+            wanted,
+            amount,
+            short=shortfall(context.market, symbol, amount, level) is Shortfall.QUANTITY,
+        ):
+            return ()
         resting = self._resting_protective(context, symbol, _VENUE_TAKE_PROFIT)
         at_wanted = [
             order
@@ -2974,12 +3014,9 @@ class LiveStrategyDriver:
             "venue_price": float(context.market.round_price(symbol, request.price))
             if request is not None and request.price > 0
             else None,
-            "venue_amount": float(
-                context.market.round_amount_down(
-                    symbol,
-                    _take_profit_amount(request, position) if request is not None else 0.0,
-                )
-            ),
+            "venue_amount": _venue_take_profit_quantity(context.market, symbol, position, request)
+            if request is not None
+            else 0.0,
         }
         previous = position.get_custom_data("live_notification_take_profit")
         if (
@@ -3013,7 +3050,7 @@ class LiveStrategyDriver:
                     decision=_VENUE_TAKE_PROFIT,
                     level=request.price,
                     order_type=OrderType.TAKE_PROFIT_MARKET,
-                    amount=_take_profit_amount(request, position),
+                    amount=_venue_take_profit_quantity(context.market, symbol, position, request),
                 )
             )
         if self._take_profit_placement == "venue":
@@ -3661,7 +3698,10 @@ class LiveStrategyDriver:
             position = context.ledger.position(symbol, self.strategy_id)
             if position is None:
                 return ()
-            amount = min(amount, position.current_amount)
+            # Never more than the strategy owns -- unless the difference is the
+            # float residue `_protected_amount` already read as a whole lot.
+            if not _is_float_residue_of(amount, position.current_amount):
+                amount = min(amount, position.current_amount)
         if amount <= 0:
             return ()
         time_in_force = (
@@ -3868,6 +3908,56 @@ def _tag(row: Mapping[str, Any]) -> str | None:
 
     value = row.get("enter_tag")
     return value if isinstance(value, str) and value else None
+
+
+#: How far a ledger amount may sit under a whole lot and still be that lot: the
+#: residue a float sum leaves, never a quantity anyone decided.
+_FLOAT_RESIDUE = 1e-9
+
+
+def _is_float_residue_of(lot: float, held: float) -> bool:
+    return lot >= held and math.isclose(lot, held, rel_tol=_FLOAT_RESIDUE, abs_tol=0.0)
+
+
+def _protected_amount(market: Any, symbol: str, held: float) -> float:
+    """How much of ``held`` a venue protective order covers, at the venue's step.
+
+    Floored, because a stop that is not reduce-only must never be larger than
+    the position -- its trigger would open the other side. But a ledger a float
+    hair under a whole lot is that lot: a live ledger held 0.0009999999999999992,
+    floored to no lot at all, and its stop was sized 0. So when flooring loses
+    a step that lies within float residue above ``held``, that step is covered.
+    A real remainder (0.0069 of a 0.001 step) still floors to 0.006.
+    """
+
+    floored = float(market.round_amount_down(symbol, held))
+    if floored < held:
+        lifted = float(market.round_amount_down(symbol, held * (1 + _FLOAT_RESIDUE)))
+        if lifted > floored and _is_float_residue_of(lifted, held):
+            return lifted
+    return floored
+
+
+def _venue_take_profit_quantity(
+    market: Any, symbol: str, position: Trade, request: TakeProfitRequest
+) -> float:
+    """The quantity a venue take-profit is placed for, as the venue will receive it.
+
+    One answer for the order and for its notification marker, so the order the
+    coordinator records, what decrease admission reserves against it, and what
+    the notice expects are all the quantity actually sent: half of 0.013 is
+    0.0065, which the venue's 0.001 step makes 0.006. A remainder too small to
+    close on its own is taken too (`decrease_sizing`).
+    """
+
+    wanted = swept_amount(
+        market,
+        symbol,
+        held=position.current_amount,
+        amount=_take_profit_amount(request, position),
+        price=request.price,
+    )
+    return _protected_amount(market, symbol, wanted)
 
 
 def _take_profit_amount(request: TakeProfitRequest, position: Trade) -> float:

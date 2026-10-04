@@ -65,6 +65,7 @@ from ohlryn.live.errors import (
     ExchangeRateLimited,
     InvalidClientOrderIdentity,
     LiveDependencyError,
+    OrderNotSent,
 )
 from ohlryn.live.exchange.base import (
     STEP_TOLERANCE,
@@ -111,9 +112,30 @@ _SERVER_TIME_ENDPOINT: Final = "/fapi/v1/time"
 
 _ORDER_NOT_FOUND: Final = -2013
 _UNKNOWN_ERROR: Final = -1000
+# Refusals that say the order was not created. Binance's general info puts a
+# 4XX on the sender ("the issue is on the sender's side") and only a 5XX on its
+# own side, where "execution may have succeeded"; each code here is a named
+# request, account, or filter check from the error-code page, re-read
+# 2026-10-04. A 4XX is not definitive wholesale: -4116, a duplicate client id,
+# says an order with this label may already exist, and 408 is a timeout.
 _DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
-    {-1008, -1021, -1022, -1102, -2010, -2019, -2021, -2022}
-)
+    {
+        # request: throttled, outside recvWindow, signature, malformed
+        -1008, -1015, -1021, -1022, -1100, -1101, -1102, -1106,
+        # request: precision, order type, side, symbol
+        -1111, -1116, -1117, -1121,
+        # API key format, key/IP/permission
+        -2014, -2015,
+        # order rejected, margin, would trigger, reduce-only, leverage bracket
+        -2010, -2019, -2021, -2022, -2027, -2028,
+        # quantity and price filters, position side, PERCENT_PRICE, MIN_NOTIONAL
+        -4003, -4005, -4013, -4014, -4023, -4024, -4061, -4131, -4164,
+        # reduce-only-only and regional restrictions
+        -4400, -4401, -4402,
+    }
+)  # fmt: skip
+# A WAF refusal arrives as a bare 403 with no code of Binance's own.
+_DEFINITIVE_SUBMISSION_STATUSES: Final = frozenset({403})
 _DEFINITIVE_SUBMISSION_FAILURE_MESSAGES: Final = frozenset(
     {
         "Service Unavailable.",
@@ -1234,18 +1256,18 @@ class BinanceFuturesClient(IExchange):
 
     # ---- orders ----------------------------------------------------------
 
-    async def create_order(
+    def _order_payload(
         self,
         symbol: str,
         side: str,
         order_type: str,
         amount: float,
-        client_order_id: str | None = None,
-        price: float | None = None,
-        params: dict | None = None,
-        reduce_only: bool = False,
-    ) -> ExchangeOrder:
-        """Place an order and report it with whatever it has already filled."""
+        client_order_id: str | None,
+        price: float | None,
+        params: dict | None,
+        reduce_only: bool,
+    ) -> dict[str, Any]:
+        """The create-order request, or the refusal that stops it before it is sent."""
 
         is_algo_order = order_type.lower() in _ALGO_ORDER_TYPES
         client_id_field = "clientAlgoId" if is_algo_order else "newClientOrderId"
@@ -1276,8 +1298,6 @@ class BinanceFuturesClient(IExchange):
             and Decimal(prec_amount) * Decimal(str(price)) < Decimal(str(min_notional))
         ):
             raise ValueError(f"order value is below minimum {min_notional} for {symbol}")
-
-        endpoint = "/fapi/v1/algoOrder" if is_algo_order else "/fapi/v1/order"
 
         payload: dict[str, Any] = {
             "symbol": self.clean_symbol(symbol),
@@ -1311,6 +1331,37 @@ class BinanceFuturesClient(IExchange):
             payload[client_id_field] = client_order_id
         if "timeInForce" in payload:
             payload["timeInForce"] = _time_in_force_wire(payload["timeInForce"])
+        return payload
+
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder:
+        """Place an order and report it with whatever it has already filled."""
+
+        # Nothing in `_order_payload` places an order, so whatever fails there
+        # fails with nothing sent -- whichever check it was. Said as one type
+        # for the whole stretch rather than message by message: a caller that
+        # cannot tell this from a lost request keeps asking the venue about an
+        # order it was never sent, and every order that caller owns waits
+        # behind it. The client id refusal already has a type of its own.
+        try:
+            payload = self._order_payload(
+                symbol, side, order_type, amount, client_order_id, price, params, reduce_only
+            )
+        except InvalidClientOrderIdentity:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(self.name, "not-sent", str(exc)) from exc
+        is_algo_order = order_type.lower() in _ALGO_ORDER_TYPES
+        endpoint = "/fapi/v1/algoOrder" if is_algo_order else "/fapi/v1/order"
 
         await self._order_acquire()
         try:
@@ -1320,6 +1371,12 @@ class BinanceFuturesClient(IExchange):
                 DefinitiveOrderRejection
                 if exc.code in _DEFINITIVE_SUBMISSION_REJECTIONS
                 or exc.message in _DEFINITIVE_SUBMISSION_FAILURE_MESSAGES
+                or exc.status in _DEFINITIVE_SUBMISSION_STATUSES
+                # Too many requests (-1003, 429) and an IP ban (418) are refused
+                # at the gate, and so is a request this client holds back while
+                # a ban it was told about is still running -- that one is never
+                # sent at all.
+                or isinstance(exc, ExchangeRateLimited)
                 else AmbiguousOrderSubmission
             )
             raise error_type(exc.venue, exc.code, exc.message) from exc
@@ -1357,7 +1414,7 @@ class BinanceFuturesClient(IExchange):
                     position_side=ExchangePositionSide.BOTH,
                     price=price or 0.0,
                     avg_price=0.0,
-                    orig_qty=float(prec_amount),
+                    orig_qty=float(payload["quantity"]),
                     exec_qty=0.0,
                     exec_quote=0.0,
                     time_in_force=TimeInForce.GTC,

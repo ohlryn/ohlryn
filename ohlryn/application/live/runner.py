@@ -113,6 +113,7 @@ from ohlryn.live import (
     ExchangeRateLimited,
     ExecutionPolicy,
     ExecutionRepository,
+    ExecutionStatus,
     IExchange,
     InstrumentSymbols,
     InvalidClientOrderIdentity,
@@ -721,11 +722,18 @@ class LiveApplication:
                 # carrying none of them.
                 declarations=self._composition.declarations,
             )
+            # Where a pushed price lands. Empty and harmless on a venue that
+            # pushes none: every read finds nothing there and fetches, which is
+            # what every read did before there was a cache.
+            prices = MarkPriceCache()
             admission = StrategyDecreaseAdmission(
                 coordinator,
                 ledger,
                 instrument_symbols,
                 state_store=store,
+                # The view a strategy reads: a decrease is priced from the
+                # stream when it has one, rather than with a request per order.
+                venue=_market_view(self._composition, prices),
             )
             await admission.restore()
             self._decrease_admission = admission
@@ -737,10 +745,6 @@ class LiveApplication:
             # while the run is still starting is heard rather than waited for.
             # The teardown is promised before the socket exists, for the reason
             # the venue session's is.
-            # Where a pushed price lands. Empty and harmless on a venue that
-            # pushes none: every read finds nothing there and fetches, which is
-            # what every read did before there was a cache.
-            prices = MarkPriceCache()
             market = market_stream_binding(
                 venue, sorted({*instruments, *(trade.pair for trade in ledger.positions())})
             )
@@ -1320,6 +1324,14 @@ class LiveApplication:
                 *by_symbol,
                 *(trade.pair for trade in ledger.positions()),
                 *self._logged_position_evidence,
+                # An instrument with an order the venue has not acknowledged,
+                # flat or not: whether the account agrees with the ledger there
+                # is what decides if that order may be closed as never placed.
+                *(
+                    order.symbol
+                    for order in coordinator.orders()
+                    if order.status is ExecutionStatus.SUBMITTING and order.order_id is None
+                ),
             }
         )
         for symbol in symbols:
@@ -1330,6 +1342,7 @@ class LiveApplication:
                 expected,
                 venue_position,
                 now=observed_at,
+                symbol=symbol,
             )
             if reconciliation.kind is PositionReconciliationKind.MATCHED:
                 self._logged_position_evidence.pop(symbol, None)
@@ -2028,13 +2041,16 @@ class LiveApplication:
         # not the one above. An earlier version of this let convergence run on
         # a throttled tick, reasoning that a local stop matters most during
         # congestion and that at worst the venue would refuse a reduce-only
-        # order harmlessly. It does not refuse it harmlessly. A submission
-        # refused for request rate raises `AmbiguousOrderSubmission`, and the
-        # coordinator registered the order before the call, so the closure
-        # target reads `submitted` from the next tick onward and is never
-        # retried -- by design, because an ambiguous submission may have landed
-        # and resubmitting it would close the position twice. A stop that was
-        # going to be a tick late becomes a stop that never fires.
+        # order harmlessly. It did not, then: a submission refused for request
+        # rate raised `AmbiguousOrderSubmission`, and the coordinator had
+        # registered the order before the call, so the closure target read
+        # `submitted` from the next tick onward and was never retried -- by
+        # design, because an ambiguous submission may have landed and
+        # resubmitting it would close the position twice. A stop that was
+        # going to be a tick late became a stop that never fires. Binance and
+        # Bybit now report a rate refusal as `DefinitiveOrderRejection`, which
+        # the closure retries; the wait stays, because sending into a venue
+        # that is refusing reads only spends the budget it is out of.
         #
         # So the signal that matters here is not "is our picture fresh" but
         # "is the venue refusing us right now". It just refused the cheapest

@@ -1914,6 +1914,114 @@ async def test_successful_routed_command_resets_only_the_order_refusal_streak(
     assert (await safety.status()).state.value == "running"
 
 
+async def test_a_dust_close_the_venue_would_refuse_never_trips_the_refusal_safety(
+    tmp_path: Path,
+) -> None:
+    """A lot below the venue minimum is held back, not refused tick after tick.
+
+    Sent, it is refused before it leaves the process, the driver asks again
+    under a new id next tick, and with a refusal threshold that streak halts
+    every entry on the bot.
+    """
+
+    from dataclasses import replace
+
+    from test_live_decrease_admission import (
+        PAIR,
+        _decrease,
+        _holding,
+        _VenueWithMinimums,
+    )
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import LedgerSafetyRepository
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import SystemClock
+
+    config = _enabled_config(
+        tmp_path,
+        automatic_safety={"order_command_refusal_threshold": 1},
+    )
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    safety = LedgerSafetyRepository(tmp_path / "runtime")
+    venue = _VenueWithMinimums(price=85_000.0, account=("LONG", 0.0004))
+    (tmp_path / "dust").mkdir()
+    store, admission = await _holding(tmp_path / "dust", venue, 0.0004)
+    application._decrease_admission = admission
+    try:
+        for tick in range(3):
+            await application._apply(  # type: ignore[arg-type]
+                admission._coordinator,
+                safety,
+                composition.strategies[0],
+                (SubmitOrder(replace(_decrease(f"dust-{tick}", 0.0004), symbol=PAIR)),),
+                datetime.now(UTC),
+                None,
+                allow_increase=True,
+            )
+    finally:
+        store.close()
+
+    assert venue.created == []
+    assert application._refused == 0
+    assert (await safety.status()).state.value == "running"
+
+
+@pytest.mark.parametrize("filled", [False, True], ids=["never-taken", "filled-unseen"])
+async def test_the_account_audit_covers_a_flat_instrument_with_an_unacknowledged_entry(
+    tmp_path: Path, filled: bool
+) -> None:
+    """A flat ledger and a flat account agree; an entry that filled unseen does not.
+
+    The audit compares only instruments it has a reason to look at. One whose
+    only trace is an entry the venue never acknowledged is one: without it the
+    entry stays stuck, and with a fill it must never be closed -- the strategy
+    would enter again and double the position.
+    """
+
+    from test_live_execution import (
+        GRACE,
+        NOW,
+        STUCK_CLOSE_ID,
+        MutableClock,
+        RecordingExchange,
+        restored,
+        stuck_entry,
+        tick_until,
+        venue_long,
+    )
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import ExecutionStatus, InstrumentSymbols
+
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    clock = MutableClock()
+    application = LiveApplication(composition, clock=clock)
+    application._instrument_symbols = InstrumentSymbols.passthrough()
+    coordinator = await restored(stuck_entry(), RecordingExchange(), clock)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        await coordinator.tick(NOW)
+        clock.current = NOW + GRACE
+        await application._reconcile_positions(
+            coordinator, ledger, [venue_long(0.001)] if filled else []
+        )
+        await tick_until(coordinator, clock, NOW + GRACE + timedelta(seconds=20))
+    finally:
+        store.close()
+
+    expected = ExecutionStatus.SUBMITTING if filled else ExecutionStatus.REJECTED
+    assert coordinator.get_order(STUCK_CLOSE_ID).status is expected
+
+
 async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(
     tmp_path: Path,
 ) -> None:

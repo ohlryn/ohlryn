@@ -8,8 +8,16 @@ from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, Protocol
 
+from ohlryn.application.live.decrease_sizing import (
+    Shortfall,
+    needs_notional_price,
+    shortfall,
+    swept_amount,
+    tradable_amount,
+)
 from ohlryn.application.live.position_ledger import NET_TOLERANCE, LivePositionLedger
 from ohlryn.live import (
+    ExchangePositionDirection,
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
     InstrumentSymbols,
@@ -18,6 +26,7 @@ from ohlryn.live import (
     OrderSide,
     StrategyRisk,
 )
+from ohlryn.live._quantity import quantity_difference, quantity_total
 from ohlryn.models.trade import OrderType, PositionSide
 
 _STATE_KEY = "live.strategy-decrease-admission.v1"
@@ -49,10 +58,18 @@ class _DeferredDecrease:
 class StrategyDecreaseAdmission:
     """Reserve only the latest quantity one strategy owns on one instrument.
 
-    The venue account net is deliberately absent from this object. External
-    residual and other strategies are evidence, not quantity this strategy may
-    close. Pending managed decreases are the only reservations subtracted from
-    the strategy ledger.
+    The venue account net is deliberately absent from how much is closed.
+    External residual and other strategies are evidence, not quantity this
+    strategy may close. Pending managed decreases are the only reservations
+    subtracted from the strategy ledger.
+
+    Given the venue, it also holds a decrease to the venue's minimums (see
+    `decrease_sizing`): one that would leave a remainder too small to close on
+    its own takes the remainder too, and one the venue would refuse is not sent
+    but reported once -- sent anyway it is refused, and the driver asks again
+    under a new id on every tick. The account net is read for one decision
+    only: whether an order below the minimum order value may go reduce-only,
+    which the venue exempts from that minimum.
     """
 
     def __init__(
@@ -62,14 +79,31 @@ class StrategyDecreaseAdmission:
         instrument_symbols: InstrumentSymbols,
         *,
         state_store: _StateStore | None = None,
+        venue: Any | None = None,
     ) -> None:
         self._coordinator = coordinator
+        self._venue = venue
+        # The last shortfall reported per (instrument, strategy), so one that
+        # stays the same is logged once rather than every tick.
+        self._reported: dict[tuple[str, str], str] = {}
+        # The latest refused decrease per (instrument, strategy). Only the one
+        # just asked for is ever looked up, and the driver asks under a new id
+        # every tick, so older ones are not kept.
+        self._shortfalls: dict[tuple[str, str], tuple[str, Shortfall]] = {}
         self._ledger = ledger
         self._instrument_symbols = instrument_symbols
         self._state_store = state_store
         self._locks: dict[str, asyncio.Lock] = {}
         self._state_lock = asyncio.Lock()
         self._deferred: dict[tuple[str, str], _DeferredDecrease] = {}
+
+    def shortfall(self, client_order_id: str) -> Shortfall | None:
+        """Why this decrease was not sent, when it missed a venue minimum."""
+
+        for refused, missed in self._shortfalls.values():
+            if refused == client_order_id:
+                return missed
+        return None
 
     def deferred_request_id(self, symbol: str, strategy_id: str) -> str | None:
         """Identity of the durable decrease waiting behind this strategy's protectors."""
@@ -110,10 +144,10 @@ class StrategyDecreaseAdmission:
                 )
                 return False
 
-            amount = self._available_amount(intent, canonical)
-            if amount <= NET_TOLERANCE:
+            sized = await self._sized(intent, canonical)
+            if sized is None:
                 return False
-            await self._coordinator.submit(replace(intent, symbol=canonical, amount=amount))
+            await self._coordinator.submit(sized)
             return True
 
     async def restore(self) -> None:
@@ -248,11 +282,10 @@ class StrategyDecreaseAdmission:
                 if existing is not None:
                     await self._forget(key)
                     continue
-                amount = self._available_amount(deferred.intent, canonical)
-                if amount > NET_TOLERANCE:
-                    await self._coordinator.submit(
-                        replace(deferred.intent, symbol=canonical, amount=amount)
-                    )
+                sized = await self._sized(deferred.intent, canonical)
+                if sized is not None:
+                    amount = sized.amount
+                    await self._coordinator.submit(sized)
                     resumed += 1
                     logger.info(
                         "%s %s: resumed deferred signed decrease %s at latest ownership %g",
@@ -263,7 +296,8 @@ class StrategyDecreaseAdmission:
                     )
                 else:
                     logger.info(
-                        "%s %s: released deferred signed decrease %s with no owned remainder",
+                        "%s %s: released deferred signed decrease %s with nothing to send "
+                        "(no owned remainder, or below the venue's minimum)",
                         canonical,
                         deferred.intent.strategy_id,
                         deferred.intent.client_order_id,
@@ -347,7 +381,98 @@ class StrategyDecreaseAdmission:
             and intent.strategy_id is not None
         )
 
-    def _available_amount(self, intent: OrderIntent, canonical: str) -> float:
+    async def _sized(self, intent: OrderIntent, canonical: str) -> OrderIntent | None:
+        """The order to send for ``intent`` now, or ``None`` when there is none to send."""
+
+        capacity = self._capacity(intent, canonical)
+        amount = min(intent.amount, capacity)
+        if amount <= NET_TOLERANCE:
+            return None
+        intent = replace(intent, symbol=canonical, amount=amount)
+        venue = self._venue
+        if venue is None:
+            return intent
+        price = intent.price
+        if price is None and needs_notional_price(venue, canonical):
+            try:
+                price = float(await venue.get_current_price(canonical))
+            except Exception:
+                logger.warning("%s: no price to size a decrease against", canonical, exc_info=True)
+                price = None
+        amount = swept_amount(venue, canonical, held=capacity, amount=amount, price=price)
+        intent = replace(intent, amount=amount)
+        missed = shortfall(venue, canonical, amount, price)
+        if missed is not Shortfall.QUANTITY:
+            # As the venue will receive it, so the order the coordinator records
+            # and every reservation made against it match what was sent: half of
+            # 0.013 goes out as 0.006, not 0.0065.
+            intent = replace(intent, amount=tradable_amount(venue, canonical, amount))
+            amount = intent.amount
+        if missed is Shortfall.NOTIONAL and not intent.reduce_only:
+            if await self._account_absorbs(canonical, intent.side, amount):
+                logger.info(
+                    "%s %s: decrease %s of %g is below the venue's minimum order value; "
+                    "sending it reduce-only, which the venue exempts",
+                    canonical,
+                    intent.strategy_id,
+                    intent.client_order_id,
+                    amount,
+                )
+                intent = replace(intent, reduce_only=True)
+                missed = None
+        elif missed is Shortfall.NOTIONAL:
+            missed = None
+        if missed is not None:
+            self._report(intent, canonical, missed)
+            return None
+        self._reported.pop((canonical, intent.strategy_id or ""), None)
+        return intent
+
+    async def _account_absorbs(self, canonical: str, side: OrderSide, amount: float) -> bool:
+        """Whether a reduce-only order of ``amount`` on ``side`` only shrinks the account.
+
+        Reduce-only is account-net semantics, so it is only honest when the
+        account holds at least this much on the side the order closes.
+        """
+
+        try:
+            observed = await self._venue.get_position(canonical)  # type: ignore[union-attr]
+        except Exception:
+            logger.warning("%s: could not read the account position", canonical, exc_info=True)
+            return False
+        if observed is None:
+            return False
+        closes = (
+            ExchangePositionDirection.LONG
+            if side is OrderSide.SELL
+            else ExchangePositionDirection.SHORT
+        )
+        return observed.direction is closes and observed.position_amount >= tradable_amount(
+            self._venue, canonical, amount
+        )
+
+    def _report(self, intent: OrderIntent, canonical: str, missed: Shortfall) -> None:
+        key = (canonical, intent.strategy_id or "")
+        self._shortfalls[key] = (intent.client_order_id, missed)
+        note = f"{missed.value}:{intent.amount:.12g}"
+        if self._reported.get(key) == note:
+            return
+        self._reported[key] = note
+        logger.error(
+            "%s %s: not sending decrease %s of %g; %s. Close it by hand.",
+            canonical,
+            intent.strategy_id,
+            intent.client_order_id,
+            intent.amount,
+            "it is below the venue's minimum order quantity"
+            if missed is Shortfall.QUANTITY
+            else "it is below the venue's minimum order value, and the account does not "
+            "hold enough on that side to send it reduce-only",
+        )
+
+    def _capacity(self, intent: OrderIntent, canonical: str) -> float:
+        """What this strategy still owns on the closing side, less what is on its way out."""
+
         strategy_id = intent.strategy_id
         if strategy_id is None:
             return intent.amount
@@ -357,8 +482,8 @@ class StrategyDecreaseAdmission:
         closing_side = OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY
         if intent.side is not closing_side:
             return 0.0
-        reserved = sum(
-            max(0.0, order.amount - order.cumulative_filled_quantity)
+        reserved = quantity_total(
+            max(0.0, quantity_difference(order.amount, order.cumulative_filled_quantity))
             for order in self._coordinator.pending_orders(
                 canonical,
                 strategy_id=strategy_id,
@@ -366,7 +491,7 @@ class StrategyDecreaseAdmission:
             )
             if order.logical_risk is StrategyRisk.DECREASE and order.side is closing_side
         )
-        return min(intent.amount, max(0.0, position.current_amount - reserved))
+        return max(0.0, quantity_difference(position.current_amount, reserved))
 
 
 def _intent_to_dict(intent: OrderIntent) -> dict[str, Any]:

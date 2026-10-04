@@ -35,6 +35,7 @@ from ohlryn.live.errors import (
     KisUnanswered,
     LiveDependencyError,
     LiveError,
+    OrderNotSent,
     OrderSubmissionError,
 )
 from ohlryn.live.exchange.base import IExchange, UnsupportedOperation
@@ -166,6 +167,7 @@ __all__ = [
     "KisSubscriptionLimitReached",
     "LiveDependencyError",
     "LiveError",
+    "OrderNotSent",
     "OrderSubmissionError",
     "LiveExecutionCoordinator",
     "LiveExecutionError",

@@ -42,6 +42,7 @@ from ohlryn.live.errors import (
     InvalidClientOrderIdentity,
     LiveDependencyError,
     LiveError,
+    OrderNotSent,
 )
 from ohlryn.live.exchange.base import (
     STEP_TOLERANCE,
@@ -88,9 +89,20 @@ _TIMESTAMP_OUTSIDE_WINDOW: Final = 10002
 _SERVER_TIME_ENDPOINT: Final = "/v5/market/time"
 _ORDER_NOT_FOUND: Final = 110001
 _LEVERAGE_UNCHANGED: Final = 110043
+# Refusals that say the order was not created, from the V5 error-code page
+# re-read 2026-10-04: request, key, permission, region and IP checks, then
+# balance, quantity, trigger and notional checks on the order itself. Left out
+# on purpose: 10000 and 10016 (server timeout and error), 10014 and 110072 (a
+# duplicate request or label, so one may already exist), 110079 (still
+# processing).
 _DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
-    {10001, 10002, 10004, 110003, 110007, 110017, 110020}
-)
+    {
+        10001, 10002, 10003, 10004, 10005, 10006, 10007, 10009, 10010,
+        10018, 10024, 10027, 10029,
+        110003, 110004, 110006, 110007, 110009, 110012, 110017, 110020,
+        110023, 110040, 110057, 110092, 110093, 110094, 110095, 110096,
+    }
+)  # fmt: skip
 _CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,36}$")
 _CONDITIONAL_MARKET_TRIGGER_DIRECTIONS: Final = {
     ("stop_market", "buy"): 1,
@@ -1002,17 +1014,19 @@ class BybitFuturesClient(IExchange):
                 f"order value {amount * price} is below minimum {min_notional} for {symbol}"
             )
 
-    async def create_order(
+    def _order_payload(
         self,
         symbol: str,
         side: str,
         order_type: str,
         amount: float,
-        client_order_id: str | None = None,
-        price: float | None = None,
-        params: dict | None = None,
-        reduce_only: bool = False,
-    ) -> ExchangeOrder:
+        client_order_id: str | None,
+        price: float | None,
+        params: dict | None,
+        reduce_only: bool,
+    ) -> tuple[dict[str, Any], TimeInForce]:
+        """The create-order request, or the refusal that stops it before it is sent."""
+
         order_type_key = order_type.lower()
         side_key = side.lower()
         if params and "orderLinkId" in params:
@@ -1028,7 +1042,9 @@ class BybitFuturesClient(IExchange):
             raise ValueError(
                 f"order amount {amount} for {symbol} rounds to zero at the venue's step"
             )
-        self.validate_order(symbol, float(quantity), price)
+        # A closing order is not held to the minimum notional value, only to the
+        # minimum quantity (Bybit's futures trading rules), as on Binance.
+        self.validate_order(symbol, float(quantity), None if reduce_only else price)
         payload: dict[str, Any] = {
             "category": "linear",
             "symbol": self.clean_symbol(symbol),
@@ -1068,6 +1084,29 @@ class BybitFuturesClient(IExchange):
             tif = _time_in_force(payload["timeInForce"])
         else:
             tif = TimeInForce.IOC
+        return payload, tif
+
+    async def create_order(
+        self,
+        symbol: str,
+        side: str,
+        order_type: str,
+        amount: float,
+        client_order_id: str | None = None,
+        price: float | None = None,
+        params: dict | None = None,
+        reduce_only: bool = False,
+    ) -> ExchangeOrder:
+        # Nothing in `_order_payload` places an order, so whatever fails there
+        # fails with nothing sent. See the Binance connector's `create_order`.
+        try:
+            payload, tif = self._order_payload(
+                symbol, side, order_type, amount, client_order_id, price, params, reduce_only
+            )
+        except InvalidClientOrderIdentity:
+            raise
+        except Exception as exc:
+            raise OrderNotSent(self.name, "not-sent", str(exc)) from exc
         await self.rate_limiter.acquire()
         try:
             response = await self._request_async(
@@ -1077,6 +1116,9 @@ class BybitFuturesClient(IExchange):
             error_type = (
                 DefinitiveOrderRejection
                 if exc.code in _DEFINITIVE_SUBMISSION_REJECTIONS
+                # 403 is "forbidden request" and 429 "system level frequency
+                # protection": both turned away before the order was taken.
+                or exc.status in {_FORBIDDEN, _TOO_MANY_REQUESTS}
                 else AmbiguousOrderSubmission
             )
             raise error_type(exc.venue, exc.code, exc.message) from exc
@@ -1104,12 +1146,12 @@ class BybitFuturesClient(IExchange):
                 client_order_id=acknowledged_client_id,
                 symbol=self.clean_symbol(symbol),
                 status=OrderStatus.PENDING,
-                type=OrderType(order_type_key.upper()),
-                side=OrderSide(side_key.upper()),
+                type=OrderType(order_type.upper()),
+                side=OrderSide(side.upper()),
                 position_side=_position_side(payload.get("positionIdx")),
                 price=price or 0.0,
                 avg_price=0.0,
-                orig_qty=float(quantity),
+                orig_qty=float(payload["qty"]),
                 exec_qty=0.0,
                 exec_quote=0.0,
                 time_in_force=tif,

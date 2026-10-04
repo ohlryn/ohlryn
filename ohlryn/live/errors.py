@@ -200,6 +200,21 @@ class AmbiguousOrderSubmission(OrderSubmissionError):
     """The request left the process without a trustworthy acceptance outcome."""
 
 
+class OrderNotSent(OrderSubmissionError, ValueError):
+    """The connector refused the order before any request left the process.
+
+    As final as `DefinitiveOrderRejection` -- nothing exists at the venue, so
+    a caller may close the attempt and try again -- but not one of them,
+    because the venue never saw it. An operator told "the venue refused" goes
+    looking for a venue error code that does not exist; the cause is a
+    quantity that rounds to nothing, a missing price, an instrument with no
+    step, all of it local.
+
+    A `ValueError` as well, because that is what these refusals were before
+    they had a name, and a caller written against that keeps working.
+    """
+
+
 __all__ = [
     "AmbiguousOrderSubmission",
     "BinanceAPIError",
@@ -217,5 +232,6 @@ __all__ = [
     "KisUnanswered",
     "LiveDependencyError",
     "LiveError",
+    "OrderNotSent",
     "OrderSubmissionError",
 ]

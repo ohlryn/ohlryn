@@ -25,6 +25,7 @@ from ohlryn.live import (
     InvalidClientOrderIdentity,
     LiveExecutionCoordinator,
     OrderIntent,
+    OrderNotSent,
     OrderSide,
     ShortSellingUnsupported,
     StrategyRisk,
@@ -234,6 +235,12 @@ class OperatorControl:
                     == command.intent.client_order_id
                 ):
                     status = "deferred"
+                elif (
+                    isinstance(command, SubmitOrder)
+                    and self.admission is not None
+                    and self.admission.shortfall(command.intent.client_order_id) is not None
+                ):
+                    raise ControlRejection("below_venue_minimum")
                 else:
                     raise ControlRejection("admission_refused")
                 outcomes[index]["status"] = status
@@ -261,6 +268,18 @@ class OperatorControl:
                     error={
                         "code": "short_selling_unsupported",
                         "message": "This venue holds no short position.",
+                    },
+                )
+            except OrderNotSent:
+                # The same reasoning one step later: the order was registered,
+                # and the connector refused it before any request went out. The
+                # coordinator has already closed it as rejected, so `uncertain`
+                # here would disagree with the order it describes.
+                outcomes[index].update(
+                    status="rejected",
+                    error={
+                        "code": "order_not_sent",
+                        "message": "The connector refused this order before sending it.",
                     },
                 )
             except ControlRejection as error:
@@ -407,7 +426,11 @@ class OperatorControl:
         if decreases:
             assert position is not None
             amount = request.get("amount", position.current_amount)
-            if amount >= position.current_amount * 0.999:
+            # A reduce that leaves less than the venue will trade is a close --
+            # decided by decrease admission against the venue's minimums when
+            # it is sized, not by a ratio here: 0.1% of a large holding is a
+            # position, half a lot is not.
+            if amount >= position.current_amount:
                 amount = position.current_amount
                 action = "close_position"
             side = OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY

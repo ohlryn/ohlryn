@@ -1,5 +1,5 @@
 {
-  "checked_at": "2026-08-28",
+  "checked_at": "2026-10-04",
   "sources": {
     "binance_new_order": "https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order",
     "binance_new_algo_order": "https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Algo-Order",
@@ -20,7 +20,16 @@
       {"status": 503, "body": {"code": -1000, "msg": "Internal error; unable to process your request. Please try again."}},
       {"status": 400, "body": {"code": -2019, "msg": "Margin is insufficient."}},
       {"status": 400, "body": {"code": -2021, "msg": "Order would immediately trigger."}},
-      {"status": 400, "body": {"code": -2022, "msg": "ReduceOnly Order is rejected."}}
+      {"status": 400, "body": {"code": -2022, "msg": "ReduceOnly Order is rejected."}},
+      {"status": 429, "body": {"code": -1003, "msg": "Too many requests; current limit is 2400 requests per minute."}},
+      {"status": 400, "body": {"code": -1015, "msg": "Too many new orders; current limit is 300 orders per TEN_SECONDS."}},
+      {"status": 400, "body": {"code": -1111, "msg": "Precision is over the maximum defined for this asset."}},
+      {"status": 400, "body": {"code": -1121, "msg": "Invalid symbol."}},
+      {"status": 401, "body": {"code": -2015, "msg": "Invalid API-key, IP, or permissions for action."}},
+      {"status": 400, "body": {"code": -4005, "msg": "Quantity greater than max quantity."}},
+      {"status": 400, "body": {"code": -4131, "msg": "The counterparty's best price does not meet the PERCENT_PRICE filter limit."}},
+      {"status": 400, "body": {"code": -4164, "msg": "Order's notional must be no smaller than 5 (unless you choose reduce only)."}},
+      {"status": 400, "body": {"code": -4401, "msg": "Only reduceOnly order is allowed, please reduce the position."}}
     ],
     "ambiguous": [
       {"status": 503, "body": {"code": -1006, "msg": "Execution status unknown."}},
@@ -37,13 +46,22 @@
       {"status": 200, "body": {"retCode": 110007, "retMsg": "Available balance is insufficient"}},
       {"status": 200, "body": {"retCode": 110003, "retMsg": "Order price exceeds the allowable range"}},
       {"status": 200, "body": {"retCode": 110017, "retMsg": "Reduce-only rule not satisfied"}},
-      {"status": 200, "body": {"retCode": 110020, "retMsg": "Not allowed to have more than 500 active orders"}}
+      {"status": 200, "body": {"retCode": 110020, "retMsg": "Not allowed to have more than 500 active orders"}},
+      {"status": 200, "body": {"retCode": 10003, "retMsg": "API key is invalid."}},
+      {"status": 200, "body": {"retCode": 10005, "retMsg": "Permission denied, please check your API key permissions."}},
+      {"status": 200, "body": {"retCode": 10006, "retMsg": "Too many visits. Exceeded the API Rate Limit."}},
+      {"status": 200, "body": {"retCode": 10010, "retMsg": "Unmatched IP, please check your API key's bound IP addresses."}},
+      {"status": 200, "body": {"retCode": 110009, "retMsg": "The number of stop orders exceeds the maximum allowable limit"}},
+      {"status": 200, "body": {"retCode": 110092, "retMsg": "expect Rising, but trigger_price <= current"}},
+      {"status": 200, "body": {"retCode": 110093, "retMsg": "expect Falling, but trigger_price >= current"}},
+      {"status": 200, "body": {"retCode": 110094, "retMsg": "Order notional value below the lower limit"}}
     ],
     "ambiguous": [
       {"status": 504, "body": {"retCode": 10000, "retMsg": "Server Timeout"}},
       {"status": 500, "body": {"retCode": 10016, "retMsg": "Server error"}},
       {"status": 200, "body": {"retCode": 10014, "retMsg": "Invalid duplicate request"}},
-      {"status": 200, "body": {"retCode": 110072, "retMsg": "OrderLinkedID is duplicate"}}
+      {"status": 200, "body": {"retCode": 110072, "retMsg": "OrderLinkedID is duplicate"}},
+      {"status": 200, "body": {"retCode": 110079, "retMsg": "The order is processing and can not be operated, please try again later"}}
     ]
   }
 }
