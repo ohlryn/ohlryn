@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { getBots } from '../services/api';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
 import { UniverseView } from '../components/UniverseView';
+import { usePolling } from '../hooks/usePolling';
 import { ArrowLeft } from 'lucide-react';
 
 export const Universe = () => {
@@ -11,25 +12,30 @@ export const Universe = () => {
     const { connections } = useConnectionStore();
     const connection = connections.find(c => c.id === connectionId);
 
+    const [trackedConnectionId, setTrackedConnectionId] = useState(connection?.id);
     const [isBotRunning, setIsBotRunning] = useState<boolean | null>(null);
-    useEffect(() => {
-        if (!connection) return;
-        const controller = new AbortController();
-        let timer: ReturnType<typeof setTimeout>;
+    if (trackedConnectionId !== connection?.id) {
+        setTrackedConnectionId(connection?.id);
         setIsBotRunning(null);
-        const refresh = async () => {
-            try {
-                const response = await getBots(connection, controller.signal);
-                if (!controller.signal.aborted) setIsBotRunning(response.bots.some(bot => bot.is_running));
-            } catch {
-                if (!controller.signal.aborted) setIsBotRunning(null);
-            } finally {
-                if (!controller.signal.aborted) timer = setTimeout(refresh, 10000);
-            }
-        };
-        void refresh();
-        return () => { controller.abort(); clearTimeout(timer); };
+    }
+
+    const abortRef = useRef<AbortController | null>(null);
+    const refresh = useCallback(async () => {
+        if (!connection) return;
+        abortRef.current?.abort();
+        const controller = new AbortController();
+        abortRef.current = controller;
+        try {
+            const response = await getBots(connection, controller.signal);
+            if (!controller.signal.aborted) setIsBotRunning(response.bots.some(bot => bot.is_running));
+        } catch {
+            if (!controller.signal.aborted) setIsBotRunning(null);
+        }
     }, [connection]);
+    // Visibility-aware like every other poller in the console: a hidden tab
+    // schedules nothing (see usePolling), where this used to poll regardless.
+    usePolling(refresh, 10000, !!connection, true);
+    useEffect(() => () => abortRef.current?.abort(), []);
 
     if (!connection) {
         return <div className="p-8 text-white">Connection not found</div>;
