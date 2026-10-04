@@ -1,5 +1,9 @@
 default_language_version:
   python: python3.12
+# `pre-commit install` installs every stage this file uses. Without the
+# pre-push entry the pytest and cargo hooks below never run: a plain install
+# only writes the pre-commit hook.
+default_install_hook_types: [pre-commit, pre-push]
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks
     rev: v6.0.0
@@ -27,7 +31,9 @@ repos:
         pass_filenames: false
       - id: pytest
         name: pytest
-        entry: uv run --group test python -m pytest -q
+        # Every extra: the suite covers the server and live connectors, which a
+        # fresh worktree's test group alone does not install.
+        entry: uv run --all-extras --group test python -m pytest -q
         language: system
         pass_filenames: false
         stages: [pre-push]

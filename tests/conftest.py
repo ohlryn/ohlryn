@@ -18,6 +18,40 @@ def _ohlryn_root_stays_out_of_the_real_home(tmp_path_factory, monkeypatch) -> No
     monkeypatch.setenv(OHLRYN_ROOT_ENV, str(tmp_path_factory.mktemp("ohlryn-root")))
 
 
+#: What `git rev-parse --local-env-vars` names: the variables that point git at
+#: one particular repository.
+_GIT_REPOSITORY_ENV = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_CONFIG",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_DIR",
+    "GIT_GRAFT_FILE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_PREFIX",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_SHALLOW_FILE",
+    "GIT_WORK_TREE",
+)
+
+
+@pytest.fixture(autouse=True)
+def _git_finds_the_test_repository_not_the_caller(monkeypatch) -> None:
+    """Let a test's own `git init` repository be the one git operates on.
+
+    A git hook runs the suite with these set to the checkout being pushed, and
+    every git call a test makes in its temporary repository would then act on
+    that checkout instead -- the pre-push hook failed exactly so.
+    """
+
+    for name in _GIT_REPOSITORY_ENV:
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture(autouse=True)
 def _account_locks_stay_out_of_the_real_home(tmp_path_factory, monkeypatch) -> None:
     """Keep every account lock inside the test's own temporary tree.
