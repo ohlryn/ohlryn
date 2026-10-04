@@ -4,6 +4,7 @@ import type { ManualCashFlowEventInput } from './operatorCommands';
 import type { BotConnection } from '../store/connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
 import { sendOperatorCommand } from './operatorCommands';
+import { shareInFlight, type ShareOptions } from './inFlight';
 
 // Cache axios instances per connection (keyed by id + url + credentials)
 const apiCache = new Map<string, AxiosInstance>();
@@ -80,10 +81,11 @@ const asBotsResponse = (data: unknown, url: string): import('../types').BotsResp
     return data as import('../types').BotsResponse;
 };
 
-export const getBots = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').BotsResponse> => {
-    const response = await getApi(connection).get('/bots', { signal });
-    return asBotsResponse(response.data, connection.url);
-};
+export const getBots = (connection: BotConnection, signal?: AbortSignal, share?: Omit<ShareOptions, 'signal'>): Promise<import('../types').BotsResponse> =>
+    shareInFlight(`bots:${getCacheKey(connection)}`, async requestSignal => {
+        const response = await getApi(connection).get('/bots', { signal: requestSignal });
+        return asBotsResponse(response.data, connection.url);
+    }, { signal, ...share });
 
 export const getBotDetail = async (
     connection: BotConnection,
@@ -112,10 +114,13 @@ export const controlBot = async (
     return sendOperatorCommand(getApi(connection, 'engine'), connection, { action, instrument_id: pair, strategy_id: strategyId });
 };
 
+/** Bars a chart opens with. `limit=0` asks for the whole retained window -- up to 5,000 bars, hundreds of KB -- which a first look does not need. */
+export const INITIAL_CANDLE_LIMIT = 1000;
+
 export const getCandles = async (
     connection: BotConnection,
     pair: string,
-    limit: number = 1000,
+    limit: number = INITIAL_CANDLE_LIMIT,
     since: number = 0,
     signal?: AbortSignal,
     configName?: string,
@@ -143,11 +148,11 @@ export const getTrades = async (
     return response.data;
 };
 
-export const getAllPositions = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').Position[]> => {
-    const api = getApi(connection);
-    const response = await api.get('/positions', { signal });
-    return response.data;
-};
+export const getAllPositions = (connection: BotConnection, signal?: AbortSignal, share?: Omit<ShareOptions, 'signal'>): Promise<import('../types').Position[]> =>
+    shareInFlight(`positions:${getCacheKey(connection)}`, async requestSignal => {
+        const response = await getApi(connection).get('/positions', { signal: requestSignal });
+        return response.data;
+    }, { signal, ...share });
 
 export const getAllTrades = async (connection: BotConnection, limit: number = 100, signal?: AbortSignal): Promise<import('../types').TradeHistory[]> => {
     const api = getApi(connection);
@@ -155,11 +160,11 @@ export const getAllTrades = async (connection: BotConnection, limit: number = 10
     return response.data;
 };
 
-export const getAllGridOrders = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').GridOrder[]> => {
-    const api = getApi(connection);
-    const response = await api.get('/grid_orders', { signal });
-    return response.data;
-};
+export const getAllGridOrders = (connection: BotConnection, signal?: AbortSignal, share?: Omit<ShareOptions, 'signal'>): Promise<import('../types').GridOrder[]> =>
+    shareInFlight(`grid_orders:${getCacheKey(connection)}`, async requestSignal => {
+        const response = await getApi(connection).get('/grid_orders', { signal: requestSignal });
+        return response.data;
+    }, { signal, ...share });
 
 export const cancelOrder = async (
     connection: BotConnection,
@@ -253,14 +258,14 @@ export const getBalance = async (connection: BotConnection, signal?: AbortSignal
 };
 
 /** Fetch all strategies' risk status for a connection. Returns an array. */
-export const getRiskStatus = async (
+export const getRiskStatus = (
     connection: BotConnection,
     signal?: AbortSignal,
-): Promise<import('../types').RiskStatus[]> => {
-    const api = getApi(connection);
-    const response = await api.get('/risk_status', { signal });
-    return response.data;
-};
+): Promise<import('../types').RiskStatus[]> =>
+    shareInFlight(`risk_status:${getCacheKey(connection)}`, async requestSignal => {
+        const response = await getApi(connection).get('/risk_status', { signal: requestSignal });
+        return response.data;
+    }, { signal });
 
 /** Fetch risk status for a specific config (pair-filtered). Returns a single object. */
 export const getRiskStatusByConfig = async (

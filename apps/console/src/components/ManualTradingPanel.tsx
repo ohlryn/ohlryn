@@ -1,12 +1,16 @@
 import { useState } from 'react';
 import type { Position } from '../types';
+import { CommandFailure } from './CommandFailure';
 
 interface ManualTradingPanelProps {
     currentPosition: Position | null;
     currentPrice: number | null;
-    onManualEntry: (side: 'long' | 'short', stakeAmount?: number, leverage?: number) => Promise<void>;
-    onManualAdd: (stakeAmount: number) => Promise<void>;
-    onManualReduce: (amount: number) => Promise<void>;
+    /** Each resolves to whether the order went through; the fields are cleared only then. */
+    onManualEntry: (side: 'long' | 'short', stakeAmount?: number, leverage?: number) => Promise<boolean>;
+    onManualAdd: (stakeAmount: number) => Promise<boolean>;
+    onManualReduce: (amount: number) => Promise<boolean>;
+    /** Why the last order failed, if it did. */
+    failure?: string | null;
 }
 
 export const ManualTradingPanel = ({
@@ -15,6 +19,7 @@ export const ManualTradingPanel = ({
     onManualEntry,
     onManualAdd,
     onManualReduce,
+    failure = null,
 }: ManualTradingPanelProps) => {
     const [stakeAmount, setStakeAmount] = useState('');
     const [leverage, setLeverage] = useState('');
@@ -26,13 +31,15 @@ export const ManualTradingPanel = ({
         if (loading) return;
         setLoading(true);
         try {
-            await onManualEntry(
+            const ok = await onManualEntry(
                 side,
                 stakeAmount ? Number(stakeAmount) : undefined,
                 leverage ? Number(leverage) : undefined,
             );
-            setStakeAmount('');
-            setLeverage('');
+            if (ok) {
+                setStakeAmount('');
+                setLeverage('');
+            }
         } catch (err) {
             console.error('Manual entry failed:', err);
         } finally {
@@ -45,8 +52,7 @@ export const ManualTradingPanel = ({
         if (!amt || amt <= 0 || loading) return;
         setLoading(true);
         try {
-            await onManualAdd(amt);
-            setDcaAmount('');
+            if (await onManualAdd(amt)) setDcaAmount('');
         } catch (err) {
             console.error('Manual DCA failed:', err);
         } finally {
@@ -59,8 +65,7 @@ export const ManualTradingPanel = ({
         if (!amt || amt <= 0 || loading) return;
         setLoading(true);
         try {
-            await onManualReduce(amt);
-            setReduceAmount('');
+            if (await onManualReduce(amt)) setReduceAmount('');
         } catch (err) {
             console.error('Manual reduce failed:', err);
         } finally {
@@ -116,6 +121,7 @@ export const ManualTradingPanel = ({
                         {loading ? '...' : 'SHORT'}
                     </button>
                 </div>
+                <CommandFailure message={failure} className="mt-1" />
             </div>
         );
     }
@@ -194,6 +200,7 @@ export const ManualTradingPanel = ({
                     </button>
                 </div>
             </div>
+            <CommandFailure message={failure} />
         </div>
     );
 };

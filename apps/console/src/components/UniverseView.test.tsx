@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { expect, it, vi } from 'vitest';
+import { setPageVisibility } from '../test/pageVisibility';
 import { UniverseView } from './UniverseView';
 const mocks = vi.hoisted(() => ({ getUniverse: vi.fn(), triggerRebalance: vi.fn() }));
 vi.mock('../services/api', () => mocks);
@@ -56,4 +57,34 @@ it('treats an unrecognised rebalance availability as not supported', () => {
     return screen.findByRole('button', { name: 'Force Rebalance' }).then(button => {
         expect(button).toBeDisabled();
     });
+});
+
+
+it('polls the universe while visible, not while hidden, and once more when shown again', async () => {
+    vi.useFakeTimers();
+    try {
+        mocks.getUniverse.mockReset();
+        mocks.getUniverse.mockResolvedValue({ strategy_id: 'fixture', entries: [], rebal_date: null,
+            next_rebalance: null, last_rebalance: null, rebalanced_today: null, cached_pairs: 0,
+            open_positions: 0 });
+        const { unmount } = render(<UniverseView connection={{ id: 'one', name: 'Fixture', url: 'http://localhost:9999' }} />);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mocks.getUniverse).toHaveBeenCalledTimes(1);
+
+        await vi.advanceTimersByTimeAsync(30_000);
+        expect(mocks.getUniverse).toHaveBeenCalledTimes(2);
+
+        setPageVisibility('hidden');
+        await vi.advanceTimersByTimeAsync(300_000);
+        expect(mocks.getUniverse).toHaveBeenCalledTimes(2);
+
+        setPageVisibility('visible');
+        await vi.advanceTimersByTimeAsync(0);
+        expect(mocks.getUniverse).toHaveBeenCalledTimes(3);
+
+        unmount();
+        expect(vi.getTimerCount()).toBe(0);
+    } finally {
+        vi.useRealTimers();
+    }
 });

@@ -1,9 +1,10 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { RefreshCw, TrendingUp, TrendingDown, Clock, Zap, X, AlertTriangle } from 'lucide-react';
 import { AxiosError } from 'axios';
 import { getUniverse, triggerRebalance, type UniverseResponse, type UniverseEntry } from '../services/api';
 import { getApiErrorDetail } from '../utils/errors';
 import type { BotConnection } from '../store/connectionStore';
+import { usePolling } from '../hooks/usePolling';
 
 interface UniverseViewProps {
     connection: BotConnection;
@@ -114,15 +115,17 @@ export const UniverseView = ({ connection, isBotRunning = true }: UniverseViewPr
         }
     }, [connection, selectedStrategy]);
 
-    useEffect(() => {
+    // Each poll replaces the one before it, so a strategy switch drops the
+    // answer for the strategy it left. Unmounting drops whatever is in flight.
+    const pollAbortRef = useRef<AbortController | null>(null);
+    const poll = useCallback(async () => {
+        pollAbortRef.current?.abort();
         const controller = new AbortController();
-        fetchData(controller.signal);
-        const interval = setInterval(() => fetchData(controller.signal), 30000);
-        return () => {
-            controller.abort();
-            clearInterval(interval);
-        };
+        pollAbortRef.current = controller;
+        await fetchData(controller.signal);
     }, [fetchData]);
+    usePolling(poll, 30000, true, true);
+    useEffect(() => () => { pollAbortRef.current?.abort(); }, []);
 
     // 알림 자동 닫기
     useEffect(() => {

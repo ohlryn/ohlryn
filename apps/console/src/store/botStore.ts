@@ -1,9 +1,12 @@
 import { create } from 'zustand';
 import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance } from '../types';
-import { getBots, getBotDetail, controlBot, controlTrader, getCandles, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
+import { getBots, getBotDetail, controlBot, controlTrader, getCandles, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
 import { useConnectionStore } from './connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
-import { getErrorCode, getErrorMessage, getHttpStatus, isAbortError } from '../utils/errors';
+import { getApiErrorDetail, getErrorCode, getErrorMessage, getHttpStatus, isAbortError } from '../utils/errors';
+import { startVisiblePolling } from '../utils/pageVisibility';
+import { commandKey, type CommandStates } from '../utils/commands';
+import { mergeCandles } from '../utils/candles';
 
 export interface BotStatusWithConnection extends BotStatus {
     connectionId: string;
@@ -31,8 +34,11 @@ interface BotState {
     selectedBotCandles: Candle[];
     isLoading: boolean;
     error: string | null;
+    /** In-progress and failed operator commands, by `commandKey`. */
+    commands: CommandStates;
 
-    fetchBots: () => Promise<void>;
+    /** `fresh`: a read after a command must not join a request that started before it. */
+    fetchBots: (options?: { fresh?: boolean }) => Promise<void>;
     startPolling: () => void;
     stopPolling: () => void;
     selectBot: (connectionId: string, pair: string, configName?: string) => Promise<void>;
@@ -46,23 +52,22 @@ interface BotState {
     cancelOrder: (connectionId: string, pair: string, ids: { client_order_id?: string; order_id?: string }) => Promise<void>;
     cancelGridOrders: (connectionId: string) => Promise<void>;
     closeAllPositions: (connectionId: string) => Promise<void>;
-    manualEntry: (connectionId: string, pair: string, side: 'long' | 'short', stakeAmount?: number, leverage?: number) => Promise<void>;
-    manualAdd: (connectionId: string, pair: string, stakeAmount: number) => Promise<void>;
-    manualReduce: (connectionId: string, pair: string, amount: number) => Promise<void>;
+    /** The manual orders resolve to whether they went through; a failure is in `commands`. */
+    manualEntry: (connectionId: string, pair: string, side: 'long' | 'short', stakeAmount?: number, leverage?: number) => Promise<boolean>;
+    manualAdd: (connectionId: string, pair: string, stakeAmount: number) => Promise<boolean>;
+    manualReduce: (connectionId: string, pair: string, amount: number) => Promise<boolean>;
     clearError: () => void;
 
     globalPositions: import('../types').Position[];
     globalTrades: import('../types').TradeHistory[];
     globalTradesConnectionId: string | null;
     globalGridOrders: import('../types').GridOrder[];
-    fetchGlobalData: (connectionId: string) => Promise<void>;
+    fetchGlobalData: (connectionId: string, options?: { fresh?: boolean }) => Promise<void>;
     fetchGlobalTrades: (connectionId: string, limit?: number) => Promise<void>;
 }
 
 // Module-level state for Dashboard polling
-let pollTimeoutId: ReturnType<typeof setTimeout> | null = null;
-let pollingStopped = true;
-let pollingGeneration = 0;
+let stopPollingLoop: (() => void) | null = null;
 const BASE_POLL_INTERVAL = 5000;
 const MAX_POLL_INTERVAL = 60000;
 let currentPollInterval = BASE_POLL_INTERVAL;
@@ -71,7 +76,23 @@ let currentPollInterval = BASE_POLL_INTERVAL;
 let selectAbortController: AbortController | null = null;
 let refreshAbortController: AbortController | null = null;
 let globalTradesRequestId = 0;
-let isRefreshing = false;
+// One detail refresh runs at a time. A request that arrives meanwhile is not
+// dropped -- it was made because something changed -- but waits and runs once
+// after the current one, together with every other request that arrived.
+type RefreshTarget = { connectionId: string; pair: string; configName?: string };
+let activeRefresh: Promise<void> | null = null;
+type QueuedRefresh = { target: RefreshTarget; promise: Promise<void> };
+let queuedRefresh: QueuedRefresh | null = null;
+// The selection the store's detail belongs to.
+let selectedKey: string | null = null;
+// Candles of selections the screen has left, so coming back asks only for the
+// bars since instead of the window again. A bounded few, and only while recent:
+// an incremental read from an old bar would leave a gap if the run no longer
+// retains the bars in between.
+const CANDLE_CACHE_SIZE = 4;
+const CANDLE_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
+const candleCache = new Map<string, { candles: Candle[]; at: number }>();
+const COMMAND_FAILURE_MS = 10_000;
 
 function formatError(err: unknown): string {
     if (getHttpStatus(err) === 401) return 'Authentication failed';
@@ -91,6 +112,9 @@ function without<T>(record: Record<string, T>, id: string, value?: T): Record<st
     return value === undefined ? rest : { ...rest, [id]: value };
 }
 
+const selectionKey = (connectionId: string, pair: string, configName?: string) =>
+    `${connectionId}\u0000${pair}\u0000${configName ?? ''}`;
+
 function isCurrentBotSelection(current: BotDetail | null, pair: string, configName?: string): boolean {
     if (!current) return true;
     if (current.status.pair !== pair) return false;
@@ -109,38 +133,24 @@ export const useBotStore = create<BotState>((set, get) => ({
     error: null,
 
     startPolling: () => {
-        if (!pollingStopped) return;
-        pollingStopped = false;
-        const generation = ++pollingGeneration;
+        if (stopPollingLoop) return;
         currentPollInterval = BASE_POLL_INTERVAL;
-
-        const scheduleNext = () => {
-            if (pollingStopped || generation !== pollingGeneration) return;
-            pollTimeoutId = setTimeout(async () => {
-                if (pollingStopped || generation !== pollingGeneration) return;
-                await get().fetchBots();
-                scheduleNext();
-            }, currentPollInterval);
-        };
-
-        // The first StrictMode mount is torn down synchronously. Schedule its
-        // request so stopPolling can cancel it before it reaches the server.
-        pollTimeoutId = setTimeout(async () => {
-            await get().fetchBots();
-            scheduleNext();
-        }, 0);
+        // The first StrictMode mount is torn down synchronously; the immediate
+        // poll is scheduled so stopPolling can cancel it before it reaches the
+        // server. A hidden tab is not polled.
+        stopPollingLoop = startVisiblePolling(
+            () => get().fetchBots(),
+            () => currentPollInterval,
+            true,
+        );
     },
 
     stopPolling: () => {
-        pollingStopped = true;
-        pollingGeneration++;
-        if (pollTimeoutId !== null) {
-            clearTimeout(pollTimeoutId);
-            pollTimeoutId = null;
-        }
+        stopPollingLoop?.();
+        stopPollingLoop = null;
     },
 
-    fetchBots: async () => {
+    fetchBots: async ({ fresh = false } = {}) => {
         const connections = useConnectionStore.getState().connections;
         let hasError = false;
 
@@ -160,7 +170,7 @@ export const useBotStore = create<BotState>((set, get) => ({
 
         await Promise.all(connections.map(async (conn) => {
             try {
-                const data = await getBots(conn);
+                const data = await getBots(conn, undefined, { fresh });
                 settle(
                     conn.id,
                     data.bots.map(bot => ({ ...bot, connectionId: conn.id, connectionName: conn.name })),
@@ -194,11 +204,28 @@ export const useBotStore = create<BotState>((set, get) => ({
     },
 
     selectBot: async (connectionId: string, pair: string, configName?: string) => {
+        // What the store already shows for this selection stays on screen and is
+        // updated behind it. Only a different selection starts from nothing.
+        const key = selectionKey(connectionId, pair, configName);
+        if (get().selectedBotDetail && selectedKey === key) {
+            await get().refreshBot(connectionId, pair, configName);
+            return;
+        }
+        const leaving = selectedKey;
+        if (leaving && leaving !== key && get().selectedBotCandles.length > 0) {
+            candleCache.delete(leaving);
+            candleCache.set(leaving, { candles: get().selectedBotCandles, at: Date.now() });
+            while (candleCache.size > CANDLE_CACHE_SIZE) candleCache.delete(candleCache.keys().next().value as string);
+        }
+        const cached = candleCache.get(key);
+        const remembered = cached && Date.now() - cached.at < CANDLE_CACHE_MAX_AGE_MS ? cached.candles : [];
+        candleCache.delete(key);
+        selectedKey = key;
         selectAbortController?.abort();
         refreshAbortController?.abort();
-        isRefreshing = false;
+        queuedRefresh = null;
 
-        set({ selectedBotDetail: null, selectedBotCandles: [], isLoading: true, error: null });
+        set({ selectedBotDetail: null, selectedBotCandles: remembered, isLoading: true, error: null });
 
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) {
@@ -223,12 +250,17 @@ export const useBotStore = create<BotState>((set, get) => ({
                         },
                     });
                 }),
-                getCandles(conn, pair, 0, 0, controller.signal, configName).then(candles => {
-                    if (!controller.signal.aborted) set({ selectedBotCandles: candles });
+                getCandles(conn, pair, INITIAL_CANDLE_LIMIT, remembered.at(-1)?.time ?? 0, controller.signal, configName).then(candles => {
+                    if (!controller.signal.aborted) set({ selectedBotCandles: mergeCandles(remembered, candles) });
                 }),
             ]);
         } catch (err) {
-            if (isAbortError(err)) return;
+            if (isAbortError(err)) {
+                // A newer selection took the loading flag over. Otherwise the load
+                // was cancelled and nothing else will put the flag down.
+                if (selectAbortController === controller) set({ isLoading: false });
+                return;
+            }
             controller.abort();
             set({
                 error: formatError(err),
@@ -243,211 +275,115 @@ export const useBotStore = create<BotState>((set, get) => ({
         }
     },
 
-    refreshBot: async (connectionId: string, pair: string, configName?: string) => {
-        if (selectAbortController && !selectAbortController.signal.aborted) return;
-        if (isRefreshing) return;
-        isRefreshing = true;
-
-        const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
-        if (!conn) {
-            isRefreshing = false;
-            return;
+    refreshBot: (connectionId: string, pair: string, configName?: string) => {
+        if (selectAbortController && !selectAbortController.signal.aborted) return Promise.resolve();
+        const target = { connectionId, pair, configName };
+        if (!activeRefresh) return runRefresh(target);
+        if (queuedRefresh) {
+            queuedRefresh.target = target;
+            return queuedRefresh.promise;
         }
-
-        refreshAbortController?.abort();
-        const controller = new AbortController();
-        refreshAbortController = controller;
-
-        try {
-            const existing = get().selectedBotCandles;
-            const lastTime = existing.length > 0 ? existing[existing.length - 1].time : 0;
-
-            const [detail, newCandles] = await Promise.all([
-                getBotDetail(conn, pair, controller.signal, configName),
-                lastTime > 0
-                    ? getCandles(conn, pair, 0, lastTime, controller.signal, configName)
-                    : getCandles(conn, pair, 0, 0, controller.signal, configName)
-            ]);
-
-            if (controller.signal.aborted) return;
-            const current = get().selectedBotDetail;
-            if (!isCurrentBotSelection(current, pair, configName)) return;
-
-            let merged: Candle[];
-            if (lastTime > 0 && newCandles.length > 0) {
-                const kept = existing.filter(c => c.time < lastTime);
-                merged = [...kept, ...newCandles];
-            } else if (newCandles.length > 0) {
-                merged = newCandles;
-            } else {
-                merged = existing;
-            }
-
-            set({
-                selectedBotDetail: detail,
-                selectedBotCandles: merged,
-                error: null,
-                connectionStatuses: {
-                    ...get().connectionStatuses,
-                    [connectionId]: { status: 'connected', lastSeen: Date.now() },
-                },
-            });
-        } catch (err) {
-            if (isAbortError(err)) return;
-            set({
-                error: formatError(err),
-                connectionStatuses: {
-                    ...get().connectionStatuses,
-                    [connectionId]: { status: 'error', error: formatError(err) },
-                },
-            });
-        } finally {
-            isRefreshing = false;
-        }
+        const queued: QueuedRefresh = { target, promise: Promise.resolve() };
+        queued.promise = activeRefresh.then(() => {
+            if (queuedRefresh !== queued) return; // cancelled while it waited
+            queuedRefresh = null;
+            return runRefresh(queued.target);
+        });
+        queuedRefresh = queued;
+        return queued.promise;
     },
 
     cancelInflight: () => {
         selectAbortController?.abort();
         refreshAbortController?.abort();
-        isRefreshing = false;
+        queuedRefresh = null;
     },
+
+    commands: {},
 
     startBot: async (connectionId: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        await runCommand(commandKey.start, async () => {
             await controlTrader(conn, 'start');
-            const selected = get().selectedBotDetail;
-            await get().fetchBots();
-            if (selected) await get().refreshBot(connectionId, selected.status.pair, selected.status.config_name);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await get().fetchBots({ fresh: true });
+            await refreshSelected(connectionId);
+        });
     },
 
     stopBot: async (connectionId: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        await runCommand(commandKey.stop, async () => {
             await controlTrader(conn, 'stop');
-            const selected = get().selectedBotDetail;
-            await get().fetchBots();
-            if (selected) await get().refreshBot(connectionId, selected.status.pair, selected.status.config_name);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await get().fetchBots({ fresh: true });
+            await refreshSelected(connectionId);
+        });
     },
 
     closePosition: async (connectionId: string, pair: string, strategyId?: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        // The strategy is the position's owner, not the screen's: the screen stays
+        // on what it shows and is refreshed in place.
+        await runCommand(commandKey.closePosition(pair, strategyId), async () => {
             await controlBot(conn, pair, 'close_position', strategyId);
-            await Promise.all([
-                get().selectBot(connectionId, pair, strategyId),
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     cancelAllOrders: async (connectionId: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        await runCommand(commandKey.cancelAllOrders, async () => {
             await apiCancelAllOrders(conn);
-            // Refresh both bot detail and global data
-            const { selectedBotDetail } = get();
-            const pair = selectedBotDetail?.status.pair;
-            if (pair) {
-                await Promise.all([
-                    get().refreshBot(connectionId, pair, selectedBotDetail.status.config_name),
-                    get().fetchGlobalData(connectionId),
-                ]);
-            } else {
-                await get().fetchGlobalData(connectionId);
-            }
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     cancelPairOrders: async (connectionId: string, pair: string, strategyId?: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        await runCommand(commandKey.cancelPairOrders(pair, strategyId), async () => {
             const configName = strategyId ?? (get().selectedBotDetail?.status.pair === pair
                 ? get().selectedBotDetail?.status.config_name
                 : undefined);
             await controlBot(conn, pair, 'cancel_all_orders', configName);
-            await Promise.all([
-                get().refreshBot(connectionId, pair, configName),
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     cancelOrder: async (connectionId: string, pair: string, ids: { client_order_id?: string; order_id?: string }) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        await runCommand(commandKey.cancelOrder(pair, ids.client_order_id ?? ids.order_id ?? ''), async () => {
             await apiCancelOrder(conn, pair, ids);
-            const configName = get().selectedBotDetail?.status.pair === pair
-                ? get().selectedBotDetail?.status.config_name
-                : undefined;
-            await Promise.all([
-                get().refreshBot(connectionId, pair, configName),
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     cancelGridOrders: async (connectionId: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        await runCommand(commandKey.cancelGridOrders, async () => {
             await apiCancelGridOrders(conn);
-            const { selectedBotDetail } = get();
-            const pair = selectedBotDetail?.status.pair;
-            await Promise.all([
-                pair ? get().refreshBot(connectionId, pair, selectedBotDetail.status.config_name) : Promise.resolve(),
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     closeAllPositions: async (connectionId: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
-
-        try {
+        await runCommand(commandKey.closeAll, async () => {
             await apiCloseAllPositions(conn);
-            await Promise.all([
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     manualEntry: async (connectionId, pair, side, stakeAmount, leverage) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
-        if (!conn) return;
-        try {
+        if (!conn) return false;
+        return runCommand(commandKey.manual, async () => {
             const configName = get().selectedBotDetail?.status.pair === pair
                 ? get().selectedBotDetail?.status.config_name
                 : undefined;
@@ -456,47 +392,32 @@ export const useBotStore = create<BotState>((set, get) => ({
                 stake_amount: stakeAmount ?? null,
                 leverage: leverage ?? null,
             }, configName);
-            await Promise.all([
-                get().refreshBot(connectionId, pair, configName),
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     manualAdd: async (connectionId, pair, stakeAmount) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
-        if (!conn) return;
-        try {
+        if (!conn) return false;
+        return runCommand(commandKey.manual, async () => {
             const configName = get().selectedBotDetail?.status.pair === pair
                 ? get().selectedBotDetail?.status.config_name
                 : undefined;
             await apiManualAdd(conn, pair, { stake_amount: stakeAmount }, configName);
-            await Promise.all([
-                get().refreshBot(connectionId, pair, configName),
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     manualReduce: async (connectionId, pair, amount) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
-        if (!conn) return;
-        try {
+        if (!conn) return false;
+        return runCommand(commandKey.manual, async () => {
             const configName = get().selectedBotDetail?.status.pair === pair
                 ? get().selectedBotDetail?.status.config_name
                 : undefined;
             await apiManualReduce(conn, pair, { amount }, configName);
-            await Promise.all([
-                get().refreshBot(connectionId, pair, configName),
-                get().fetchGlobalData(connectionId),
-            ]);
-        } catch (err) {
-            set({ error: formatError(err) });
-        }
+            await refreshScreen(connectionId);
+        });
     },
 
     clearError: () => set({ error: null }),
@@ -506,14 +427,14 @@ export const useBotStore = create<BotState>((set, get) => ({
     globalTradesConnectionId: null,
     globalGridOrders: [],
 
-    fetchGlobalData: async (connectionId: string) => {
+    fetchGlobalData: async (connectionId: string, { fresh = false } = {}) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
 
         try {
             const [positions, gridOrders] = await Promise.all([
-                getAllPositions(conn),
-                getAllGridOrders(conn)
+                getAllPositions(conn, undefined, { fresh }),
+                getAllGridOrders(conn, undefined, { fresh }),
             ]);
             set({ globalPositions: positions, globalGridOrders: gridOrders });
         } catch (err) {
@@ -538,3 +459,113 @@ export const useBotStore = create<BotState>((set, get) => ({
         }
     }
 }));
+
+// --- Detail refresh and operator commands -----------------------------------
+// These sit below the store because they read and write it by name; they only
+// run once an action calls them, when `useBotStore` exists.
+
+async function loadRefresh({ connectionId, pair, configName }: RefreshTarget): Promise<void> {
+    const { getState: get, setState: set } = useBotStore;
+    const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
+    if (!conn) return;
+
+    refreshAbortController?.abort();
+    const controller = new AbortController();
+    refreshAbortController = controller;
+
+    try {
+        const existing = get().selectedBotCandles;
+        const lastTime = existing.length > 0 ? existing[existing.length - 1].time : 0;
+
+        const [detail, newCandles] = await Promise.all([
+            getBotDetail(conn, pair, controller.signal, configName),
+            getCandles(conn, pair, INITIAL_CANDLE_LIMIT, lastTime, controller.signal, configName),
+        ]);
+
+        if (controller.signal.aborted) return;
+        const current = get().selectedBotDetail;
+        if (!isCurrentBotSelection(current, pair, configName)) return;
+
+        set({
+            selectedBotDetail: detail,
+            selectedBotCandles: mergeCandles(existing, newCandles),
+            error: null,
+            connectionStatuses: {
+                ...get().connectionStatuses,
+                [connectionId]: { status: 'connected', lastSeen: Date.now() },
+            },
+        });
+    } catch (err) {
+        if (isAbortError(err)) return;
+        set({
+            error: formatError(err),
+            connectionStatuses: {
+                ...get().connectionStatuses,
+                [connectionId]: { status: 'error', error: formatError(err) },
+            },
+        });
+    }
+}
+
+function runRefresh(target: RefreshTarget): Promise<void> {
+    const run: Promise<void> = loadRefresh(target).finally(() => {
+        if (activeRefresh === run) activeRefresh = null;
+    });
+    activeRefresh = run;
+    return run;
+}
+
+/** Refreshes the bot the screen shows, whichever one the command acted on. */
+function refreshSelected(connectionId: string): Promise<void> {
+    const selected = useBotStore.getState().selectedBotDetail;
+    return selected
+        ? useBotStore.getState().refreshBot(connectionId, selected.status.pair, selected.status.config_name)
+        : Promise.resolve();
+}
+
+/** After a command: the screen's detail and the account-wide lists, read after the command. */
+async function refreshScreen(connectionId: string): Promise<void> {
+    await Promise.all([
+        refreshSelected(connectionId),
+        useBotStore.getState().fetchGlobalData(connectionId, { fresh: true }),
+    ]);
+}
+
+function setCommand(key: string, state: CommandStates[string] | undefined) {
+    useBotStore.setState(current => {
+        const { [key]: _dropped, ...rest } = current.commands;
+        void _dropped;
+        return { commands: state ? { ...rest, [key]: state } : rest };
+    });
+}
+
+/** The reason a command failed, as the server gave it when it did. */
+function commandFailure(err: unknown): string {
+    const status = getHttpStatus(err);
+    return status !== undefined && status !== 401 ? getApiErrorDetail(err, formatError(err)) : formatError(err);
+}
+
+/**
+ * Runs `work` as the command `key`. The command stays in progress until `work`
+ * ends, including the refresh that shows its effect, so the button cannot be
+ * pressed again against a screen that still shows the old state. A command
+ * already in progress is not started twice. Resolves to whether it succeeded.
+ */
+async function runCommand(key: string, work: () => Promise<void>): Promise<boolean> {
+    if (useBotStore.getState().commands[key]?.status === 'pending') return false;
+    setCommand(key, { status: 'pending' });
+    try {
+        await work();
+        setCommand(key, undefined);
+        return true;
+    } catch (err) {
+        const failed = { status: 'failed', message: commandFailure(err) } as const;
+        setCommand(key, failed);
+        // A failure is about that attempt. It must not greet a later, unrelated
+        // row that happens to reuse the key.
+        setTimeout(() => {
+            if (useBotStore.getState().commands[key] === failed) setCommand(key, undefined);
+        }, COMMAND_FAILURE_MS);
+        return false;
+    }
+}

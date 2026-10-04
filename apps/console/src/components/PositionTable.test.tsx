@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { PositionTable } from './PositionTable';
 import type { Position } from '../types';
+import { commandKey } from '../utils/commands';
 
 const basePosition: Position = {
     pair: 'PAXG/USDT:USDT',
@@ -66,5 +67,55 @@ describe('PositionTable unknown funding', () => {
         render(<PositionTable positions={[{ ...basePosition, funding_fee: null }]} onClosePosition={vi.fn()} />);
         expect(screen.queryByText('0.0000')).not.toBeInTheDocument();
         expect(screen.getByText('Unavailable')).toBeInTheDocument();
+    });
+});
+
+
+describe('PositionTable commands', () => {
+    const owned = (strategy: string): Position => ({ ...basePosition, strategy_id: strategy });
+    const rowOf = (strategy: string) => within(screen.getByText(strategy).closest('tr') as HTMLTableRowElement);
+
+    it('closing 중인 행만 Closing…으로 비활성이 되고 다른 행은 그대로다', () => {
+        render(
+            <PositionTable
+                positions={[owned('fast'), owned('slow')]}
+                onClosePosition={vi.fn()}
+                commands={{ [commandKey.closePosition('PAXG/USDT:USDT', 'fast')]: { status: 'pending' } }}
+            />,
+        );
+
+        expect(rowOf('fast').getByRole('button', { name: 'Closing…' })).toBeDisabled();
+        expect(rowOf('slow').getByRole('button', { name: 'Close' })).toBeEnabled();
+    });
+
+    it('Close All이 진행 중이면 Closing…으로 비활성이다', () => {
+        render(
+            <PositionTable
+                positions={[owned('fast')]}
+                onClosePosition={vi.fn()}
+                onCloseAll={vi.fn()}
+                commands={{ [commandKey.closeAll]: { status: 'pending' } }}
+            />,
+        );
+
+        expect(screen.getAllByRole('button', { name: 'Closing…' })[0]).toBeDisabled();
+        expect(screen.queryByRole('button', { name: 'Close All' })).not.toBeInTheDocument();
+    });
+
+    it('실패 사유를 그 행에 보이고 다시 누를 수 있다', async () => {
+        const onClosePosition = vi.fn();
+        render(
+            <PositionTable
+                positions={[owned('fast'), owned('slow')]}
+                onClosePosition={onClosePosition}
+                commands={{ [commandKey.closePosition('PAXG/USDT:USDT', 'fast')]: { status: 'failed', message: 'Position already closed' } }}
+            />,
+        );
+
+        expect(rowOf('fast').getByRole('alert')).toHaveTextContent('Position already closed');
+        expect(rowOf('slow').queryByRole('alert')).not.toBeInTheDocument();
+        await userEvent.click(rowOf('fast').getByRole('button', { name: 'Close' }));
+        await userEvent.click(rowOf('fast').getByRole('button', { name: 'Confirm?' }));
+        expect(onClosePosition).toHaveBeenCalledWith('PAXG/USDT:USDT', 'fast');
     });
 });

@@ -4,14 +4,18 @@ import { PositionDetailModal } from './PositionDetailModal';
 import { Inbox } from 'lucide-react';
 import { riskPctColorClass, formatRiskPct } from '../utils/customData';
 import { costColorClass } from '../utils/cost';
+import { commandKey, failureOf, isPending, type CommandStates } from '../utils/commands';
+import { CommandFailure } from './CommandFailure';
 
 interface PositionTableProps {
     positions: Position[];
     onClosePosition: (pair: string, strategyId?: string) => void;
     onCloseAll?: () => void;
+    commands?: CommandStates;
 }
 
-export const PositionTable = ({ positions, onClosePosition, onCloseAll }: PositionTableProps) => {
+export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands }: PositionTableProps) => {
+    const closingAll = isPending(commands, commandKey.closeAll);
     const [selectedPosition, setSelectedPosition] = useState<Position | null>(null);
     const [confirmCloseAll, setConfirmCloseAll] = useState(false);
     const [confirmCloseKey, setConfirmCloseKey] = useState<string | null>(null);
@@ -51,6 +55,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll }: Positi
                                     Action
                                     {positions.length > 0 && onCloseAll && (
                                         <button
+                                            disabled={closingAll}
                                             onClick={() => {
                                                 if (confirmCloseAll) {
                                                     setConfirmCloseAll(false);
@@ -59,15 +64,16 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll }: Positi
                                                     setConfirmCloseAll(true);
                                                 }
                                             }}
-                                            className={`text-[10px] transition-colors normal-case font-normal px-1.5 py-0.5 rounded ${
+                                            className={`text-[10px] transition-colors normal-case font-normal px-1.5 py-0.5 rounded disabled:opacity-60 disabled:cursor-not-allowed ${
                                                 confirmCloseAll
                                                     ? 'text-white bg-red-500 hover:bg-red-400'
                                                     : 'text-red-400 hover:text-red-300'
                                             }`}
                                         >
-                                            {confirmCloseAll ? 'Confirm?' : 'Close All'}
+                                            {closingAll ? 'Closing…' : confirmCloseAll ? 'Confirm?' : 'Close All'}
                                         </button>
                                     )}
+                                    <CommandFailure message={failureOf(commands, commandKey.closeAll)} className="normal-case font-normal max-w-60" />
                                 </div>
                             </th>
                         </tr>
@@ -83,6 +89,8 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll }: Positi
                         ) : (
                             positions.map((pos) => {
                                 const rowKey = `${pos.pair}-${pos.strategy_id ?? 'single'}-${pos.side}`;
+                                const closeKey = commandKey.closePosition(pos.pair, pos.strategy_id ?? undefined);
+                                const closing = isPending(commands, closeKey);
                                 return (
                                 <tr key={rowKey} onClick={() => setSelectedPosition(pos)} className="border-b border-border-subtle table-row-hover cursor-pointer">
                                     <td className={`px-3 py-1.5 font-semibold ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
@@ -137,6 +145,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll }: Positi
                                     </td>
                                     <td className="px-3 py-1.5">
                                         <button
+                                            disabled={closing}
                                             onClick={(e) => {
                                                 e.stopPropagation();
                                                 if (confirmCloseKey === rowKey) {
@@ -146,14 +155,15 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll }: Positi
                                                     setConfirmCloseKey(rowKey);
                                                 }
                                             }}
-                                            className={`px-2.5 py-1 text-xs rounded-lg transition-all border ${
+                                            className={`px-2.5 py-1 text-xs rounded-lg transition-all border disabled:opacity-60 disabled:cursor-not-allowed ${
                                                 confirmCloseKey === rowKey
                                                     ? 'text-white bg-red-500 hover:bg-red-400 border-red-500'
                                                     : 'bg-red-500/15 hover:bg-red-500/25 text-red-400 border-red-500/20 hover:border-red-500/40'
                                             }`}
                                         >
-                                            {confirmCloseKey === rowKey ? 'Confirm?' : 'Close'}
+                                            {closing ? 'Closing…' : confirmCloseKey === rowKey ? 'Confirm?' : 'Close'}
                                         </button>
+                                        <CommandFailure message={failureOf(commands, closeKey)} className="mt-1 max-w-48" />
                                     </td>
                                 </tr>
                                 );

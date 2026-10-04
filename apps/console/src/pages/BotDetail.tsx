@@ -19,12 +19,18 @@ import { ManualTradingPanel } from '../components/ManualTradingPanel';
 import { useConnectionStore } from '../store/connectionStore';
 import { getErrorCode } from '../utils/errors';
 import { useExchangeStream } from '../hooks/useExchangeStream';
+import { CommandFailure } from '../components/CommandFailure';
+import { commandKey, failureOf, isPending } from '../utils/commands';
 import { usePolling } from '../hooks/usePolling';
 import { getBalance, getRiskStatus, getRiskStatusByConfig, getTrades } from '../services/api';
 import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade } from '../types';
 import { RiskBadge } from '../components/RiskBadge';
 import { ChartLegend } from '../components/charts/ChartLegend';
 import { TradePopover } from '../components/TradePopover';
+
+// The endpoint answers for every strategy and this screen reads one, so it is
+// asked slowly. The screen's own state moves through the 5-second detail poll.
+const RISK_STATUS_POLL_MS = 30_000;
 
 const botKey = (bot: { pair: string; config_name: string }) => `${bot.pair}::${bot.config_name}`;
 
@@ -57,7 +63,7 @@ export const BotDetail = () => {
         selectBot, refreshBot, cancelInflight,
         startBot, stopBot, closePosition, cancelPairOrders, cancelOrder, cancelGridOrders, closeAllPositions,
         manualEntry, manualAdd, manualReduce,
-        error, clearError, isLoading
+        error, clearError, isLoading, commands
     } = useBotStore();
 
     const connStatus = connectionId ? connectionStatuses[connectionId] : undefined;
@@ -251,7 +257,7 @@ export const BotDetail = () => {
             if (!controller.signal.aborted) setAllRiskStatuses(statuses);
         } catch { /* non-critical */ }
     }, [connection]);
-    usePolling(fetchRiskStatuses, 10000, !!connection, true);
+    usePolling(fetchRiskStatuses, RISK_STATUS_POLL_MS, !!connection, true);
     useEffect(() => () => { riskAbortRef.current?.abort(); }, []);
 
     // 선택된 봇의 risk status
@@ -305,10 +311,15 @@ export const BotDetail = () => {
     }, [connection, configName, pair, selectionKey, referenceKey]);
 
     if (!selectedBotDetail) {
-        return <div className="p-8 text-white">{isLoading ? 'Loading...' : 'Bot not found'}</div>;
+        // Only a failed load says the bot is missing. Before the first load starts,
+        // and between one selection and the next, there is nothing to report yet.
+        return <div className="p-8 text-white">{!isLoading && error ? error : 'Loading...'}</div>;
     }
 
     const { status, active_orders, position } = selectedBotDetail;
+    const starting = isPending(commands, commandKey.start);
+    const stopping = isPending(commands, commandKey.stop);
+    const cancellingPairOrders = isPending(commands, commandKey.cancelPairOrders(pair ?? '', configName));
 
     // Use WS price with fallback to detail's price from REST
     const livePrice = wsPrice ?? status.current_price;
@@ -335,30 +346,31 @@ export const BotDetail = () => {
                     <div className="flex gap-1.5">
                         <button
                             onClick={() => connectionId && startBot(connectionId)}
-                            disabled={status.is_running}
+                            disabled={status.is_running || starting}
                             className={clsx(
                                 "flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all",
-                                status.is_running
+                                status.is_running || starting
                                     ? "bg-green-900/20 text-green-800 cursor-not-allowed"
                                     : "bg-green-600 hover:bg-green-500 text-white"
                             )}
                         >
-                            <Play className="w-3 h-3" /> Start
+                            <Play className="w-3 h-3" /> {starting ? 'Starting…' : 'Start'}
                         </button>
                         <button
                             onClick={() => connectionId && stopBot(connectionId)}
-                            disabled={!status.is_running}
+                            disabled={!status.is_running || stopping}
                             className={clsx(
                                 "flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all",
-                                !status.is_running
+                                !status.is_running || stopping
                                     ? "bg-red-900/20 text-red-800 cursor-not-allowed"
                                     : "bg-red-600 hover:bg-red-500 text-white"
                             )}
                         >
-                            <Square className="w-3 h-3" /> Stop
+                            <Square className="w-3 h-3" /> {stopping ? 'Stopping…' : 'Stop'}
                         </button>
                     </div>
                     </div>
+                    <CommandFailure message={failureOf(commands, commandKey.start) ?? failureOf(commands, commandKey.stop)} className="mt-2" />
                 </div>
 
                 {/* Stream Status */}
@@ -504,14 +516,19 @@ export const BotDetail = () => {
                             {active_orders.length > 0 && (
                                 <button
                                     onClick={() => connectionId && pair && cancelPairOrders(connectionId, pair, configName)}
-                                    className="text-xs text-red-400 hover:text-red-300 transition-colors"
+                                    disabled={cancellingPairOrders}
+                                    className="text-xs text-red-400 hover:text-red-300 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                                 >
-                                    Cancel All
+                                    {cancellingPairOrders ? 'Cancelling…' : 'Cancel All'}
                                 </button>
                             )}
                         </div>
+                        <CommandFailure message={failureOf(commands, commandKey.cancelPairOrders(pair ?? '', configName))} className="mb-2" />
                         <div className="space-y-1.5">
-                            {active_orders.map(order => (
+                            {active_orders.map(order => {
+                                const cancelKey = commandKey.cancelOrder(pair ?? '', order.client_order_id ?? '');
+                                const cancelling = isPending(commands, cancelKey);
+                                return (
                                 <div key={order.order_id} className="bg-surface-overlay border border-border-subtle p-2.5 rounded-lg text-xs flex justify-between items-center">
                                     <div>
                                         <span className={order.side === 'BUY' ? "text-green-400 font-semibold" : "text-red-400 font-semibold"}>
@@ -524,14 +541,16 @@ export const BotDetail = () => {
                                         <span className="text-gray-600 text-[10px]">{order.tag || '-'}</span>
                                         <button
                                             onClick={() => connectionId && pair && order.client_order_id && cancelOrder(connectionId, pair, { client_order_id: order.client_order_id })}
-                                            className="p-0.5 rounded hover:bg-red-500/20 text-gray-600 hover:text-red-400 transition-colors"
-                                            title="Cancel order"
+                                            disabled={cancelling}
+                                            className="p-0.5 rounded hover:bg-red-500/20 text-gray-600 hover:text-red-400 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                            title={cancelling ? 'Cancelling…' : 'Cancel order'}
                                         >
-                                            <X className="w-3.5 h-3.5" />
+                                            {cancelling ? <span className="text-[10px]">…</span> : <X className="w-3.5 h-3.5" />}
                                         </button>
                                     </div>
                                 </div>
-                            ))}
+                                );
+                            })}
                             {active_orders.length === 0 && (
                                 <div className="text-center text-gray-600 py-4 text-xs">No Active Orders</div>
                             )}
@@ -689,15 +708,17 @@ export const BotDetail = () => {
                                         <ManualTradingPanel
                                             currentPosition={selectedGlobalPosition}
                                             currentPrice={livePrice ?? null}
-                                            onManualEntry={async (side, amt, lev) => { if (connectionId) await manualEntry(connectionId, status.pair, side, amt, lev); }}
-                                            onManualAdd={async (amt) => { if (connectionId) await manualAdd(connectionId, status.pair, amt); }}
-                                            onManualReduce={async (amt) => { if (connectionId) await manualReduce(connectionId, status.pair, amt); }}
+                                            onManualEntry={async (side, amt, lev) => !!connectionId && await manualEntry(connectionId, status.pair, side, amt, lev)}
+                                            onManualAdd={async (amt) => !!connectionId && await manualAdd(connectionId, status.pair, amt)}
+                                            onManualReduce={async (amt) => !!connectionId && await manualReduce(connectionId, status.pair, amt)}
+                                            failure={failureOf(commands, commandKey.manual)}
                                         />
                                     </div>
                                     <PositionTable
                                         positions={globalPositions}
                                         onClosePosition={(p, strategyId) => connectionId && closePosition(connectionId, p, strategyId)}
                                         onCloseAll={() => connectionId && closeAllPositions(connectionId)}
+                                        commands={commands}
                                     />
                                 </div>
                                 {globalPositions.length > 0 && (
@@ -716,6 +737,7 @@ export const BotDetail = () => {
                                     if (!connectionId) return;
                                     cancelGridOrders(connectionId);
                                 }}
+                                commands={commands}
                             />
                         )}
                         {activeTab === 'history' && (

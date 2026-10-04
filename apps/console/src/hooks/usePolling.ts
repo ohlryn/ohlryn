@@ -1,9 +1,11 @@
 import { useEffect } from 'react';
+import { startVisiblePolling } from '../utils/pageVisibility';
 
 /**
- * Completion-based polling hook.
+ * Completion-based polling hook that pauses while the tab is hidden.
  * Schedules next poll only after the previous one completes,
- * preventing request accumulation when servers are slow.
+ * preventing request accumulation when servers are slow. When the tab
+ * becomes visible again it polls once right away, then keeps the interval.
  */
 export function usePolling(
     callback: () => Promise<void>,
@@ -13,24 +15,6 @@ export function usePolling(
 ) {
     useEffect(() => {
         if (!enabled) return;
-        let stopped = false;
-        let timeoutId: ReturnType<typeof setTimeout>;
-
-        const poll = async () => {
-            if (stopped) return;
-            await callback();
-            if (!stopped) {
-                timeoutId = setTimeout(poll, intervalMs);
-            }
-        };
-
-        if (immediate) {
-            // Give a same-tick cleanup (including StrictMode's mount replay) a
-            // chance to cancel before the request reaches the server.
-            timeoutId = setTimeout(poll, 0);
-        } else {
-            timeoutId = setTimeout(poll, intervalMs);
-        }
-        return () => { stopped = true; clearTimeout(timeoutId); };
+        return startVisiblePolling(callback, intervalMs, immediate);
     }, [callback, intervalMs, enabled, immediate]);
 }

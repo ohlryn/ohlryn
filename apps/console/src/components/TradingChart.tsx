@@ -330,31 +330,70 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [configKey, pricePrecision]); // Re-init if config or precision changes
 
+    // Sorted and deduplicated once per data change, not once per live tick.
+    const sortedData = useMemo(() => dedupeByTime(data), [data]);
+    // What the series on screen were last given, to tell an append from a new window.
+    const drawnRef = useRef<{ candles: Candle[]; version: number } | null>(null);
+
     // Update Data
     useEffect(() => {
-        if (!candlestickSeriesRef.current || data.length === 0) return;
+        if (!candlestickSeriesRef.current || sortedData.length === 0) return;
 
-        const sortedData = dedupeByTime(data);
-
-        // Candlestick Data
-        const candleData: CandlestickData[] = sortedData.map(c => ({
-            time: c.time as UTCTimestamp,
-            open: c.open, high: c.high, low: c.low, close: c.close
-        }));
-        candlestickSeriesRef.current.setData(candleData);
-
-        // Update all indicator series (main + sub)
-        for (const [key, series] of allIndicatorSeriesRef.current) {
-            const parts = key.split(':');
-            const colName = parts[parts.length - 1];
-            const lineData: LineData[] = sortedData
-                .filter(c => c.indicators && c.indicators[colName] !== undefined && c.indicators[colName] !== null)
-                .map(c => ({
-                    time: c.time as UTCTimestamp,
-                    value: c.indicators![colName]!
-                }));
-            series.setData(lineData);
+        const drawn = drawnRef.current;
+        const freshChart = !drawn || drawn.version !== chartVersion;
+        // The bars before the last one already drawn are the same bars, so only the
+        // last drawn bar (still forming) and anything after it need handing over.
+        // Bars are replaced, never edited, so the check is by identity.
+        let changedFrom = 0;
+        if (!freshChart) {
+            const known = drawn.candles;
+            const limit = Math.min(known.length, sortedData.length);
+            while (changedFrom < limit && known[changedFrom] === sortedData[changedFrom]) changedFrom++;
         }
+        // At least one bar must be unchanged: a window of entirely new bars (another
+        // pair) is not an append to the one bar that happened to be on screen.
+        const appendOnly = !freshChart
+            && sortedData.length >= drawn.candles.length
+            && changedFrom >= Math.max(1, drawn.candles.length - 1);
+
+        const columnOf = (key: string) => key.split(':').at(-1) as string;
+        const drawFull = () => {
+            candlestickSeriesRef.current?.setData(sortedData.map(c => ({
+                time: c.time as UTCTimestamp,
+                open: c.open, high: c.high, low: c.low, close: c.close
+            })) as CandlestickData[]);
+            // Update all indicator series (main + sub)
+            for (const [key, series] of allIndicatorSeriesRef.current) {
+                const colName = columnOf(key);
+                const lineData: LineData[] = sortedData
+                    .filter(c => c.indicators && c.indicators[colName] !== undefined && c.indicators[colName] !== null)
+                    .map(c => ({
+                        time: c.time as UTCTimestamp,
+                        value: c.indicators![colName]!
+                    }));
+                series.setData(lineData);
+            }
+        };
+        const drawTail = () => {
+            for (const c of sortedData.slice(changedFrom)) {
+                candlestickSeriesRef.current?.update({
+                    time: c.time as UTCTimestamp,
+                    open: c.open, high: c.high, low: c.low, close: c.close,
+                });
+                for (const [key, series] of allIndicatorSeriesRef.current) {
+                    const value = c.indicators?.[columnOf(key)];
+                    if (value !== undefined && value !== null) series.update({ time: c.time as UTCTimestamp, value });
+                }
+            }
+        };
+
+        // Nothing new is an append of no bars: the series is left alone.
+        if (appendOnly) {
+            try { drawTail(); } catch { drawFull(); }
+        } else {
+            drawFull();
+        }
+        drawnRef.current = { candles: sortedData, version: chartVersion };
 
         // Preserve the user's zoom/scroll across pair or strategy switches.
         if (chartRef.current && lastFitVersionRef.current !== chartVersion) {
@@ -368,13 +407,12 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             }
         }
 
-    }, [data, chartVersion]);
+    }, [sortedData, chartVersion]);
 
     // Real-time Update (Live Kline from WS)
     useEffect(() => {
-        if (!candlestickSeriesRef.current || !liveKline || data.length === 0) return;
+        if (!candlestickSeriesRef.current || !liveKline || sortedData.length === 0) return;
 
-        const sortedData = dedupeByTime(data);
         const lastCandle = sortedData[sortedData.length - 1];
         const previousCandle = sortedData.length >= 2 ? sortedData[sortedData.length - 2] : undefined;
         if (!shouldApplyLiveKline(liveKline, lastCandle, previousCandle)) return;
@@ -390,7 +428,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
         } catch {
             // Ignore errors during pair transition
         }
-    }, [liveKline, data]);
+    }, [liveKline, sortedData]);
 
     // Grid Orders (Price Lines)
     useEffect(() => {

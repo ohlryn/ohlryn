@@ -5,6 +5,7 @@ import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
 import { BotDetail } from './BotDetail';
 import type { BotDetail as BotDetailType, Position, RiskReferenceTrade, RiskStatus, TradeHistory } from '../types';
+import { commandKey, type CommandStates } from '../utils/commands';
 
 type PollingCall = {
     callback: () => void | Promise<unknown>;
@@ -201,7 +202,7 @@ const botStoreState = {
             connectionName: 'Live Bot',
         },
     ],
-    selectedBotDetail,
+    selectedBotDetail: selectedBotDetail as BotDetailType | null,
     selectedBotCandles: [
         { time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 },
     ],
@@ -227,9 +228,10 @@ const botStoreState = {
     manualEntry: mockStore.manualEntry,
     manualAdd: mockStore.manualAdd,
     manualReduce: mockStore.manualReduce,
-    error: null,
+    error: null as string | null,
     clearError: mockStore.clearError,
     isLoading: false,
+    commands: {} as CommandStates,
 };
 
 const ConfigSwitcher = () => {
@@ -264,6 +266,9 @@ describe('BotDetail trade history', () => {
         botStoreState.globalTrades = [btcTrade, ethTrade];
         botStoreState.globalTradesConnectionId = 'conn-1';
         botStoreState.selectedBotDetail = selectedBotDetail;
+        botStoreState.error = null;
+        botStoreState.isLoading = false;
+        botStoreState.commands = {};
         mockStore.getBalance.mockResolvedValue(null);
         mockStore.getRiskStatus.mockResolvedValue([]);
         mockStore.getRiskStatusByConfig.mockResolvedValue({});
@@ -283,6 +288,68 @@ describe('BotDetail trade history', () => {
         await userEvent.click(screen.getByRole('button', { name: /Trade History/ }));
         await waitFor(() => expect(mockStore.fetchGlobalTrades).toHaveBeenCalledWith('conn-1', 100));
         expect(mockStore.getTrades).toHaveBeenCalledTimes(1);
+    });
+
+    it('아직 아무것도 읽지 않았을 때는 Bot not found가 아니라 Loading...을 보인다', () => {
+        botStoreState.selectedBotDetail = null;
+        renderBotDetail();
+
+        expect(screen.getByText('Loading...')).toBeInTheDocument();
+        expect(screen.queryByText('Bot not found')).not.toBeInTheDocument();
+    });
+
+    it('읽기에 실패해 화면이 없으면 실패 사유를 보인다', () => {
+        botStoreState.selectedBotDetail = null;
+        botStoreState.error = 'Connection refused';
+        renderBotDetail();
+
+        expect(screen.getByText('Connection refused')).toBeInTheDocument();
+    });
+
+    it('start 진행 중에는 Starting…으로 비활성이고, stop 실패 사유를 보인다', () => {
+        botStoreState.selectedBotDetail = { ...selectedBotDetail, status: { ...selectedBotDetail.status, is_running: false } };
+        botStoreState.commands = { [commandKey.start]: { status: 'pending' } };
+        const view = renderBotDetail();
+        expect(screen.getByRole('button', { name: /Starting…/ })).toBeDisabled();
+
+        botStoreState.selectedBotDetail = selectedBotDetail;
+        botStoreState.commands = { [commandKey.stop]: { status: 'failed', message: 'Engine busy' } };
+        view.rerenderRoute();
+        expect(screen.getByRole('alert')).toHaveTextContent('Engine busy');
+        expect(screen.getByRole('button', { name: /Stop/ })).toBeEnabled();
+    });
+
+    it('포지션 close 진행과 수동 주문 실패를 해당 위치에 보인다', () => {
+        botStoreState.globalPositions = [{
+            pair: 'ETH/USDT:USDT', strategy_id: 'eth_breakout', side: 'LONG',
+            amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
+            unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
+            stop_loss: null, take_profit: null, take_profit_percent: null,
+        }];
+        botStoreState.commands = {
+            [commandKey.closePosition('ETH/USDT:USDT', 'eth_breakout')]: { status: 'pending' },
+            [commandKey.manual]: { status: 'failed', message: 'insufficient margin' },
+        };
+        renderBotDetail();
+
+        expect(screen.getByRole('button', { name: 'Closing…' })).toBeDisabled();
+        expect(screen.getByRole('alert')).toHaveTextContent('insufficient margin');
+    });
+
+    it('risk_status는 전 전략 분량을 받으므로 30초보다 자주 묻지 않는다', async () => {
+        renderBotDetail();
+        await waitFor(() => expect(mockStore.getRiskStatus).toHaveBeenCalled());
+        await act(async () => {});
+
+        const riskIntervals: number[] = [];
+        for (const call of [...pollingCalls]) {
+            mockStore.getRiskStatus.mockClear();
+            await act(async () => { await call.callback(); });
+            if (mockStore.getRiskStatus.mock.calls.length > 0) riskIntervals.push(call.intervalMs);
+        }
+
+        expect(riskIntervals.length).toBeGreaterThan(0);
+        expect(Math.min(...riskIntervals)).toBeGreaterThanOrEqual(30_000);
     });
 
     it('직접 진입해 봇 목록이 비어 있어도 StrictMode에서 목록을 한 번만 요청한다', async () => {
@@ -475,7 +542,7 @@ describe('BotDetail trade history', () => {
         await userEvent.click(await screen.findByRole('button', { name: 'vs Original' }));
         await waitFor(() => expect(screen.getByTestId('chart-reference-trades')).toHaveTextContent('old'));
         mockStore.getRiskStatus.mockResolvedValue([{ ...ready, availability: { runtime: 'available', reference: 'stale' }, reference_reason: 'reference-data-stale' }]);
-        const riskPoll = pollingCalls.filter(call => call.intervalMs === 10000).at(-1);
+        const riskPoll = pollingCalls.filter(call => call.intervalMs === 30_000).at(-1);
         await act(async () => { await riskPoll?.callback(); });
         expect(screen.getByTestId('chart-reference-trades')).toBeEmptyDOMElement();
         expect(screen.queryByRole('button', { name: 'vs Original' })).not.toBeInTheDocument();

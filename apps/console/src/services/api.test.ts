@@ -1,7 +1,7 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { getAllGridOrders, getBots, invalidateApiCache, controlTrader, triggerRebalance } from './api';
+import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, triggerRebalance } from './api';
 
 const connection = { id: 'surface-test', name: 'Bot A', url: 'http://localhost:18010', username: 'operator', password: 'fixture' };
 const adapter = axios.defaults.adapter;
@@ -108,4 +108,38 @@ it('refuses a 200 that is not a bot list', async () => {
 it('names the URL that answered wrongly, so the message points at the input', async () => {
     axios.defaults.adapter = async config => reply(config, {});
     await expect(getBots(connection)).rejects.toThrow(connection.url);
+});
+
+
+it('같은 데이터를 동시에 요청하는 호출은 네트워크 요청 1회로 합쳐진다', async () => {
+    const transport = vi.fn(async (config: InternalAxiosRequestConfig) => reply(config, config.url === '/bots' ? { bots: [], streams: [] } : []));
+    axios.defaults.adapter = transport;
+
+    await Promise.all([
+        getBots(connection), getBots(connection),
+        getRiskStatus(connection), getRiskStatus(connection), getRiskStatus(connection),
+        getAllPositions(connection), getAllPositions(connection),
+    ]);
+
+    expect(transport.mock.calls.map(([config]) => config.url).sort()).toEqual(['/bots', '/positions', '/risk_status']);
+});
+
+it('다른 연결의 같은 요청은 합치지 않는다', async () => {
+    const other = { ...connection, id: 'surface-test-2', url: 'http://localhost:18011' };
+    const transport = vi.fn(async (config: InternalAxiosRequestConfig) => reply(config, []));
+    axios.defaults.adapter = transport;
+
+    await Promise.all([getRiskStatus(connection), getRiskStatus(other)]);
+    invalidateApiCache(other.id);
+
+    expect(transport).toHaveBeenCalledTimes(2);
+});
+
+it('fresh 요청은 이미 진행 중인 요청과 합치지 않는다', async () => {
+    const transport = vi.fn(async (config: InternalAxiosRequestConfig) => reply(config, []));
+    axios.defaults.adapter = transport;
+
+    await Promise.all([getAllPositions(connection), getAllPositions(connection, undefined, { fresh: true })]);
+
+    expect(transport).toHaveBeenCalledTimes(2);
 });

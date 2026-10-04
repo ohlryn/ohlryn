@@ -1,6 +1,7 @@
 import { act, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { useExchangeStream } from './useExchangeStream';
+import { HIDDEN_TAB_CLOSE_MS, useExchangeStream } from './useExchangeStream';
+import { setPageVisibility } from '../test/pageVisibility';
 
 class MockWebSocket {
     static instances: MockWebSocket[] = [];
@@ -96,5 +97,59 @@ describe('useExchangeStream', () => {
             });
         });
         expect(result.current).toEqual({ price: null, kline: null });
+    });
+
+    describe('숨긴 탭', () => {
+        const render = () => renderHook(() => useExchangeStream(
+            'binance', 'PAXG/USDT:USDT', '1m', undefined, undefined, undefined, null, null, true,
+        ));
+
+        afterEach(() => { vi.useRealTimers(); });
+
+        it('숨김이 grace 동안 이어지면 WebSocket을 닫고 보이면 다시 연결한다', () => {
+            vi.useFakeTimers();
+            vi.stubGlobal('WebSocket', MockWebSocket);
+            render();
+            expect(MockWebSocket.instances).toHaveLength(1);
+            const first = MockWebSocket.instances[0];
+
+            act(() => { setPageVisibility('hidden'); });
+            act(() => { vi.advanceTimersByTime(HIDDEN_TAB_CLOSE_MS - 1); });
+            expect(first.close).not.toHaveBeenCalled();
+
+            act(() => { vi.advanceTimersByTime(1); });
+            expect(first.close).toHaveBeenCalledTimes(1);
+            expect(MockWebSocket.instances).toHaveLength(1);
+
+            act(() => { setPageVisibility('visible'); });
+            expect(MockWebSocket.instances).toHaveLength(2);
+        });
+
+        it('grace 안에 다시 보이면 연결을 유지한다', () => {
+            vi.useFakeTimers();
+            vi.stubGlobal('WebSocket', MockWebSocket);
+            render();
+            const first = MockWebSocket.instances[0];
+
+            act(() => { setPageVisibility('hidden'); });
+            act(() => { vi.advanceTimersByTime(HIDDEN_TAB_CLOSE_MS - 1_000); });
+            act(() => { setPageVisibility('visible'); });
+            act(() => { vi.advanceTimersByTime(HIDDEN_TAB_CLOSE_MS * 2); });
+
+            expect(first.close).not.toHaveBeenCalled();
+            expect(MockWebSocket.instances).toHaveLength(1);
+        });
+
+        it('숨긴 채 열린 탭은 grace가 지나면 연결을 닫는다', () => {
+            vi.useFakeTimers();
+            vi.stubGlobal('WebSocket', MockWebSocket);
+            setPageVisibility('hidden');
+            render();
+            const first = MockWebSocket.instances[0];
+
+            act(() => { vi.advanceTimersByTime(HIDDEN_TAB_CLOSE_MS); });
+
+            expect(first.close).toHaveBeenCalledTimes(1);
+        });
     });
 });

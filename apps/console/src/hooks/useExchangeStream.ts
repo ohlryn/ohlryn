@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { Candle } from '../types';
+import { usePageActive } from './usePageActive';
 import { mergePriceIntoLiveKline, type CandleSeed, type LiveKline } from '../utils/liveKline';
 
 export type { LiveKline } from '../utils/liveKline';
@@ -24,6 +25,9 @@ interface ExchangeStreamResult {
     kline: LiveKline | null;
 }
 
+/** A hidden tab keeps its price connection this long before closing it. */
+export const HIDDEN_TAB_CLOSE_MS = 30_000;
+
 export function useExchangeStream(
     exchange: string | undefined,
     pair: string | undefined,
@@ -33,8 +37,10 @@ export function useExchangeStream(
     password?: string,
     latestCandle?: Candle | null,
     fallbackPrice?: number | null,
-    enabled: boolean = true,
+    wanted: boolean = true,
 ): ExchangeStreamResult {
+    const pageActive = usePageActive(HIDDEN_TAB_CLOSE_MS);
+    const enabled = wanted && pageActive;
     const sourceKey = useMemo(
         () => enabled && pair && timeframe
             ? Symbol(`exchange-stream-source:${exchange ?? 'fallback'}:${Boolean(backendUrl)}:${Boolean(username)}:${Boolean(password)}`)
