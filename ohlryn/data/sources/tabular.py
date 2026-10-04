@@ -45,8 +45,19 @@ class DataFrameCandleSource:
             {name: values[name].to_numpy() for name in _OHLCV},
         )
 
-    def load_candles(self) -> CandleFrame:
+    def load_candles(self, *, last: int | None = None) -> CandleFrame:
+        """The table as a candle frame, or only its newest ``last`` rows.
+
+        The whole table is normalized either way -- UTC open times, a stable
+        sort, unique instants -- so ``last`` picks the same rows a slice of the
+        full frame would. Only the rows kept become candles and are held to the
+        candle contract; a caller that asks for the tail is not told about a
+        malformed row before it.
+        """
+
         values = self._normalized()
+        if last is not None:
+            values = values.iloc[-last:]
         candles = tuple(
             Candle(
                 open_time=pd.Timestamp(open_time).to_pydatetime(),
@@ -91,17 +102,19 @@ def load_local_tabular_candle_frame(
     storage_format: str,
     instrument_id: str,
     timeframe: timedelta,
+    last: int | None = None,
 ) -> CandleFrame:
     """Load one explicit local tabular candle file into the canonical frame.
 
     A tabular file stores rows only, so unlike the self-describing v1 JSON
     document its instrument and timeframe are supplied by the caller that
-    declared the file.
+    declared the file. ``last`` keeps only the newest rows, as
+    `DataFrameCandleSource.load_candles` does.
     """
 
     frame = _read_local_tabular_file(path, storage_format=storage_format)
     try:
-        return DataFrameCandleSource(instrument_id, timeframe, frame).load_candles()
+        return DataFrameCandleSource(instrument_id, timeframe, frame).load_candles(last=last)
     except SpecValidationError:
         # Frame-level rejections already carry the canonical message; only the
         # adapter's own plain ValueErrors need lifting.

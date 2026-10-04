@@ -44,6 +44,8 @@ class LocalCandleStore:
         instrument_id: str,
         label: str,
         timeframe: timedelta,
+        *,
+        last: int | None = None,
     ) -> CandleFrame | None:
         """This instrument's stored candles, or ``None`` when it has no file.
 
@@ -51,6 +53,11 @@ class LocalCandleStore:
         instrument the store has never seen -- one listed since the files were
         written -- is answered by the venue exactly as it would have been
         without a store at all.
+
+        ``last`` keeps only the newest candles. A store holds years of history
+        and a live run declares a window of it; building a candle for every
+        stored row only to drop all but the window is what made a start-up
+        spend seconds per series.
         """
 
         path = resolve_data_file(
@@ -68,6 +75,7 @@ class LocalCandleStore:
             storage_format=storage_format,
             instrument_id=instrument_id,
             timeframe=timeframe,
+            last=last,
         )
         return frame if frame.candles else None
 

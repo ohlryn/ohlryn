@@ -1255,6 +1255,118 @@ async def test_a_current_stored_history_refreshes_after_the_next_candle_closes(t
     assert second.candles[-1].open_time == opened[-1].to_pydatetime()
 
 
+def _seed_before_the_tail_read(store, instrument_id, label, timeframe, limit):
+    """기동 seed가 저장 파일 전체를 봉으로 바꾸던 때의 경로 — 동일성 기준."""
+
+    stored = store.read(instrument_id, label, timeframe)
+    if stored is None:
+        return None
+    frame = pd.DataFrame(
+        [
+            {name: getattr(candle, name) for name in ("open_time", *_OHLCV_COLUMNS)}
+            for candle in stored.candles
+        ]
+    ).rename(columns={"open_time": "date"})
+    frame["date"] = pd.to_datetime(frame["date"], utc=True)
+    return frame.sort_values("date").iloc[-limit:].reset_index(drop=True)
+
+
+_OHLCV_COLUMNS = ("open", "high", "low", "close", "volume")
+
+
+def _write_store_table(tmp_path, label, table):
+    from ohlryn.backtest.engine.data import resolve_data_file
+    from ohlryn.backtest.engine.market import MarketType
+
+    path = resolve_data_file(
+        "BTC/USDT:USDT",
+        label,
+        data_dir=tmp_path / "data",
+        exchange="binance",
+        market_type=MarketType.CRYPTO,
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    table.reset_index(drop=True).to_feather(path)
+
+
+def _store_table(periods, *, step, unit="ns", int_volume=False, shuffled=False):
+    opened = pd.date_range("2024-01-01", periods=periods, freq=step, tz="UTC").as_unit(unit)
+    closes = [100.0 + (i % 97) * 0.5 for i in range(periods)]
+    volume = list(range(periods)) if int_volume else [float(i) / 3 for i in range(periods)]
+    table = pd.DataFrame(
+        {
+            "date": opened,
+            "open": closes,
+            "high": [c + 1.25 for c in closes],
+            "low": [c - 0.75 for c in closes],
+            "close": closes,
+            "volume": volume,
+        }
+    )
+    return table.sample(frac=1.0, random_state=7) if shuffled else table
+
+
+@pytest.mark.parametrize(
+    ("periods", "limit", "table_options"),
+    [
+        pytest.param(400, 61, {}, id="longer-than-limit"),
+        pytest.param(40, 61, {}, id="shorter-than-limit"),
+        pytest.param(61, 61, {}, id="exactly-limit"),
+        pytest.param(400, 61, {"unit": "ms", "int_volume": True}, id="ms-dates-int-volume"),
+        pytest.param(400, 61, {"shuffled": True}, id="unsorted-file"),
+    ],
+)
+def test_a_seed_from_the_stored_tail_is_the_seed_the_whole_file_gave(
+    tmp_path, periods, limit, table_options
+) -> None:
+    """마지막 limit개만 봉으로 바꿔도 seed 표는 행·값·dtype까지 전과 같다."""
+
+    from ohlryn.application.live.stored_candles import LocalCandleStore
+    from ohlryn.backtest.engine.market import MarketType
+
+    step = timedelta(minutes=15)
+    table = _store_table(periods, step=step, **table_options)
+    _write_store_table(tmp_path, "15m", table)
+    store = LocalCandleStore(
+        directory=tmp_path / "data", exchange="binance", market_type=MarketType.CRYPTO
+    )
+    source = VenueCandleSource(
+        ReplayVenue(table.set_index("date", drop=False).sort_index(), step=step),
+        limits={step: limit},
+        labels={step: "15m"},
+        calendar=get_calendar("always_open"),
+        store=store,
+    )
+
+    seeded = source._seed("BTC/USDT:USDT", "15m", step, limit)
+    expected = _seed_before_the_tail_read(store, "BTC/USDT:USDT", "15m", step, limit)
+
+    assert seeded is not None
+    assert len(seeded) == min(periods, limit)
+    pd.testing.assert_frame_equal(seeded, expected, check_dtype=True, check_exact=True)
+
+
+def test_a_seed_for_an_instrument_the_store_never_saw_is_still_none(tmp_path) -> None:
+    from ohlryn.application.live.stored_candles import LocalCandleStore
+    from ohlryn.backtest.engine.market import MarketType
+
+    step = timedelta(minutes=15)
+    store = LocalCandleStore(
+        directory=tmp_path / "data", exchange="binance", market_type=MarketType.CRYPTO
+    )
+    table = _store_table(10, step=step)
+    source = VenueCandleSource(
+        ReplayVenue(table.set_index("date", drop=False), step=step),
+        limits={step: 61},
+        labels={step: "15m"},
+        calendar=get_calendar("always_open"),
+        store=store,
+    )
+
+    assert source._seed("BTC/USDT:USDT", "15m", step, 61) is None
+    assert _seed_before_the_tail_read(store, "BTC/USDT:USDT", "15m", step, 61) is None
+
+
 async def test_without_a_store_the_first_read_is_still_the_declared_window(tmp_path) -> None:
     """저장소를 선언하지 않은 문서의 동작은 그대로다."""
 

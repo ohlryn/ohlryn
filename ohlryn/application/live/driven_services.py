@@ -218,11 +218,13 @@ class VenueCandleSource:
 
         Trimmed to the declared budget for the same reason a full venue read
         is: a store that holds more than the strategy asked for would otherwise
-        hand a live run a longer history than its research ran on.
+        hand a live run a longer history than its research ran on. The store
+        trims before it builds candles, so only the window is held to the
+        candle contract here; rows before it are left to whoever reads them.
         """
 
         assert self._store is not None  # noqa: S101 - narrowed by the caller
-        stored = self._store.read(instrument_id, label, timeframe)
+        stored = self._store.read(instrument_id, label, timeframe, last=limit)
         if stored is None:
             return None
         # A frame holds either shape, and a store loaded through the canonical
@@ -237,7 +239,7 @@ class VenueCandleSource:
         if frame.empty:
             return None
         frame["date"] = pd.to_datetime(frame["date"], utc=True)
-        return frame.sort_values("date").iloc[-limit:].reset_index(drop=True)
+        return frame.sort_values("date").reset_index(drop=True)
 
     async def _fetch_window(
         self,
