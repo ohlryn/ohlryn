@@ -64,6 +64,9 @@ class Backend:
   디렉터리 기준입니다. Override는 spec이나 그 fingerprint를 다시 쓰지 않습니다.
 - `run_id`와 UTC `created_at`은 host가 한 번 정합니다. 요청 spec과 함께
   `RunManifest`에 그대로 반환합니다.
+- `build_attestation`은 비워 둡니다. Materialize된 capsule 안에서는 host가
+  자기 값을 찍습니다. Provider가 값을 넣으면 host의 값과 같아야 하며, 다르면
+  `invalid_result`로 거부됩니다.
 - 메모리의 canonical `RunArtifact`를 반환합니다. Host가 artifact sink로서
   실행/spec/backend identity를 확인한 뒤 `LocalRunArtifactStore`에 씁니다.
   Provider는 출력 파일을 직접 쓰지 않습니다. 기존 저장소는 배타적·원자적
@@ -109,7 +112,20 @@ host는 누락이나 다른 identity를 거부합니다. `engine_version`은 계
 traceback은 유지됩니다. `KeyboardInterrupt`와 `SystemExit`은 전파됩니다.
 Native abort는 잡을 수 없습니다.
 
-외부 backend artifact는 Python live 전략의 검증 근거로 거부됩니다. Live Rust
+외부 backend artifact는 봉인된 후보의 실행으로서, 그 후보 증거가 함께 있을 때만 Python live
+전략의 검증 근거가 됩니다. 증거 없는 연구 artifact는 거부됩니다.
+`ohlryn build-candidate --engine`은 검증 백테스트의 backend를 같은 `python|rust`
+선택으로 받습니다. `--engine rust`는 그 CLI 옆에 설치된 provider를 씁니다.
+Capsule은 index·Git의 정확한 고정 버전만 받으므로, provider의 설치 배포본을 그
+한 번의 실행 동안 capsule runtime 옆에 복사해 둡니다. `maturin develop`처럼
+`.pth`에 소스 트리 경로를 적는 editable 설치는 그 경로도 함께 올립니다. Provider가
+없거나, editable 설치가 경로 대신 import hook을 쓰면 빌드 단계 전에 거부하고
+Python으로 대신 돌리지 않습니다. 후보는 run
+manifest와 요약에 provider identity를 남긴 채 봉인되고, 다른 backend의 후보로
+재사용되지 않으며, Python으로 검증한 후보와 똑같이 배포됩니다. 라이브 주문 게이트는 여전히
+provider가 attest한 Python 전략 소스와 후보가 묶은 capsule을 요구합니다. 추가로 믿는 것은
+그 전략을 옮긴 provider의 포트입니다.
+후보가 담을 엔진 revision은 `--engine-source`로 따로 고릅니다. Live Rust
 실행과 native wheel build/release 검증은 제공하지 않습니다. Private 전략은
 포함하지 않습니다.
 

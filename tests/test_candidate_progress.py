@@ -190,7 +190,7 @@ def test_cli_completion_shows_key_metrics_data_and_next_plan(tmp_path, monkeypat
     )
     monkeypatch.setattr(
         "ohlryn.application.live.build_candidate.build_candidate_for_bot",
-        lambda _bot, *, server, progress: BuiltCandidate(
+        lambda _bot, *, server, progress, **_options: BuiltCandidate(
             "capsule-digest",
             "candidate-digest",
             {
@@ -242,7 +242,7 @@ def test_cli_failure_names_stage_and_refuses_seal(tmp_path, monkeypatch, capsys)
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
 
-    def fail(_bot, *, server, progress):
+    def fail(_bot, *, server, progress, **_options):
         progress.start(3, "Running local backtest")
         raise LiveConfigError("BTC/USDT 1h: missing candle")
 

@@ -191,12 +191,17 @@ def _require_match(
 ) -> None:
     assert shared.verified_run is not None  # noqa: S101 - narrowed by the caller
     manifest = _manifest(shared.verified_run)
-    # A native research result does not verify this Python live implementation.
+    # An external backend ran a port of this Python strategy, not the strategy
+    # itself. Only a sealed candidate may stand on such a run: its evidence binds
+    # the run to the capsule this process runs and names the provider that
+    # produced it. A bare research result does not verify live trading.
     # Built-in Python artifacts retain the field-absent v1 representation.
-    if "backend" in manifest:
+    evidence = shared.verified_run / "candidate.json"
+    if "backend" in manifest and not (evidence.exists() or evidence.is_symlink()):
         raise LiveVerificationError(
-            f"strategy {shared.strategy_id!r} names a run with an external backend; "
-            "verify this Python live strategy with the built-in Python backtest"
+            f"strategy {shared.strategy_id!r} names a run with an external backend and no "
+            "sealed candidate evidence; deploy a candidate built with ohlryn build-candidate, "
+            "or verify this Python live strategy with the built-in Python backtest"
         )
     _require_engine_identity(manifest, shared)
     attested = manifest.get("strategy_fingerprints")

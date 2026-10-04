@@ -215,3 +215,147 @@ def test_only_run_directory_refuses_when_the_count_is_not_exactly_one(tmp_path: 
     (two / "run-b").mkdir()
     with pytest.raises(LiveConfigError, match="found 2"):
         _only_run_directory(two)
+
+
+def test_build_candidate_refuses_rust_without_an_installed_provider(tmp_path: Path) -> None:
+    store = tmp_path / "store"
+    bot = _bot(tmp_path, repository=tmp_path, candidate_root=store)
+
+    with pytest.raises(LiveConfigError, match="--engine rust.*not fall back to python"):
+        build_candidate_for_bot(bot, server=None, backend="rust")
+
+    assert not store.exists()
+
+
+def test_build_candidate_refuses_an_unknown_backend(tmp_path: Path) -> None:
+    bot = _bot(tmp_path, repository=tmp_path, candidate_root=tmp_path / "store")
+
+    with pytest.raises(LiveConfigError, match="--engine must be python or rust"):
+        build_candidate_for_bot(bot, server=None, backend="java")
+
+
+def test_engine_source_requires_an_exact_commit_before_building(tmp_path: Path) -> None:
+    (tmp_path / "ohlryn.toml").write_text("[paths]\n", encoding="utf-8")
+    store = tmp_path / "store"
+    bot = _bot(tmp_path, repository=tmp_path, candidate_root=store)
+
+    with pytest.raises(LiveConfigError, match="--engine-source requires git\\+URL@FULL"):
+        build_candidate_for_bot(
+            bot, server=None, engine_source="git+https://example.com/ohlryn.git@main"
+        )
+
+    assert not store.exists()
+
+
+def test_engine_source_is_refused_outside_an_ohlryn_project(tmp_path: Path) -> None:
+    bot = _bot(tmp_path, repository=tmp_path, candidate_root=tmp_path / "store")
+
+    with pytest.raises(LiveConfigError, match="--engine-source is only valid"):
+        build_candidate_for_bot(
+            bot, server=None, engine_source=f"git+https://example.com/ohlryn.git@{'a' * 40}"
+        )
+
+
+_FAKE_PROVIDER = """
+from dataclasses import replace
+
+from ohlryn.backtest.backends import BackendIdentity, PythonBackend
+
+
+class Backend:
+    identity = BackendIdentity("test.rust", "0.1.0")
+
+    def run(self, request):
+        artifact = PythonBackend().run(request)
+        # Leave the capsule unattested, as a native provider does; the host stamps it.
+        manifest = replace(artifact.manifest, backend=self.identity, build_attestation=None)
+        return replace(artifact, manifest=manifest)
+"""
+
+
+def install_fake_rust_provider(site: Path, *, editable: str | None = None) -> list[Path]:
+    """A built ``rust`` provider distribution installed in ``site``.
+
+    Pure Python, so it runs anywhere; it is the built-in engine under another name.
+    ``editable="path"`` leaves the package in a source tree a .pth names, as
+    maturin does; ``editable="hook"`` writes a setuptools-style import-hook .pth.
+    Returns what site processing would put on sys.path, for the caller to prepend.
+    """
+
+    source = site.parent / "provider-source" if editable == "path" else site
+    package = source / "fake_rust_provider"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text(_FAKE_PROVIDER, encoding="utf-8")
+    dist = site / "fake_rust_provider-0.1.0.dist-info"
+    dist.mkdir(parents=True)
+    (dist / "METADATA").write_text(
+        "Metadata-Version: 2.1\nName: fake-rust-provider\nVersion: 0.1.0\n", encoding="utf-8"
+    )
+    (dist / "entry_points.txt").write_text(
+        "[ohlryn.backtest.backends.v1]\nrust = fake_rust_provider:Backend\n", encoding="utf-8"
+    )
+    records = [
+        "fake_rust_provider-0.1.0.dist-info/METADATA,,",
+        "fake_rust_provider-0.1.0.dist-info/entry_points.txt,,",
+        "fake_rust_provider-0.1.0.dist-info/RECORD,,",
+        "../../bin/fake-rust-provider,,",
+    ]
+    if editable is None:
+        records.append("fake_rust_provider/__init__.py,,")
+    else:
+        line = f"{source}\n" if editable == "path" else "import _fake_editable_finder\n"
+        (site / "fake_rust_provider.pth").write_text(line, encoding="utf-8")
+        records.append("fake_rust_provider.pth,,")
+    (dist / "RECORD").write_text("\n".join(records) + "\n", encoding="utf-8")
+    return [site] if source == site else [site, source]
+
+
+def test_installed_provider_stages_only_its_own_distribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.application.live.build_candidate import _installed_provider
+
+    for path in install_fake_rust_provider(tmp_path / "site"):
+        monkeypatch.syspath_prepend(str(path))
+
+    provider = _installed_provider("rust")
+    staged, *sources = provider.stage(tmp_path / "staged")
+
+    assert provider.identity == {"name": "test.rust", "version": "0.1.0"}
+    assert sources == []
+    files = (path for path in staged.rglob("*") if path.is_file())
+    assert sorted(path.relative_to(staged).as_posix() for path in files) == [
+        "fake_rust_provider-0.1.0.dist-info/METADATA",
+        "fake_rust_provider-0.1.0.dist-info/RECORD",
+        "fake_rust_provider-0.1.0.dist-info/entry_points.txt",
+        "fake_rust_provider/__init__.py",
+    ]
+
+
+def test_editable_provider_carries_the_source_tree_its_pth_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ohlryn.application.live.build_candidate import _installed_provider
+
+    for path in install_fake_rust_provider(tmp_path / "site", editable="path"):
+        monkeypatch.syspath_prepend(str(path))
+
+    staged, *sources = _installed_provider("rust").stage(tmp_path / "staged")
+
+    assert sources == [(tmp_path / "provider-source").resolve()]
+    assert (staged / "fake_rust_provider.pth").is_file()
+    assert not (staged / "fake_rust_provider").exists()
+
+
+def test_installed_provider_refuses_an_import_hook_editable_install(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for path in install_fake_rust_provider(tmp_path / "site", editable="hook"):
+        monkeypatch.syspath_prepend(str(path))
+    store = tmp_path / "store"
+    bot = _bot(tmp_path, repository=tmp_path, candidate_root=store)
+
+    with pytest.raises(LiveConfigError, match="editable install uses an import hook"):
+        build_candidate_for_bot(bot, server=None, backend="rust")
+
+    assert not store.exists()

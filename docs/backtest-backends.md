@@ -66,6 +66,9 @@ class Backend:
   do not rewrite the reproducible spec or its fingerprint.
 - `run_id` and UTC `created_at` are chosen once by the host. Return them unchanged
   in `RunManifest`, along with the request specification.
+- Leave `build_attestation` unset. Inside a materialized capsule the host
+  stamps its own; a provider that sets one must state the host's, or the run
+  is refused as `invalid_result`.
 - Return a canonical `RunArtifact` in memory. The host is the artifact sink: it
   checks run/spec/backend identity, then writes through `LocalRunArtifactStore`.
   The provider must not write outputs itself. The existing store gives exclusive,
@@ -113,7 +116,22 @@ become `execution_failed` with the original exception chained. Existing Python
 refusals retain their diagnostics, and Python programming defects still raise.
 `KeyboardInterrupt` and `SystemExit` propagate. A native abort cannot be caught.
 
-External backend artifacts are refused as verification for a Python live strategy.
+An external backend artifact verifies a Python live strategy only as a sealed
+candidate's run, with that candidate's evidence beside it; a bare research
+artifact is refused.
+`ohlryn build-candidate --engine` names the verifying backtest's backend with
+the same `python|rust` choice. `--engine rust` uses the provider installed
+beside that CLI: a capsule admits only exact index or Git pins, so the
+provider's installed distribution is copied next to the capsule runtime for
+that one run. An editable install's source tree, named by its `.pth` as
+`maturin develop` writes it, is put on the path as well. A missing provider, or
+an editable install that runs an import hook instead, is refused before any
+build step, never replaced by Python. The candidate is sealed with the provider identity in
+its run manifest and summary, is never reused for another backend, and deploys
+like a Python-verified candidate. The live order gate still requires the Python
+strategy sources the provider attested and the capsule the candidate binds;
+what it trusts in addition is the provider's port of those strategies. The engine
+revision a candidate carries is chosen separately with `--engine-source`.
 Live Rust execution and native wheel build/release validation are not provided.
 No private strategies are shipped.
 

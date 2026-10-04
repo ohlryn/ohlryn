@@ -12,7 +12,7 @@ import json
 import math
 import secrets
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from importlib import metadata
 from pathlib import Path
@@ -27,6 +27,7 @@ from ohlryn.backtest.artifacts import (
     LocalRunArtifactStore,
     RunArtifact,
     _require_run_id,
+    current_build_attestation,
 )
 from ohlryn.backtest.spec import AccountSpec, BacktestSpec
 
@@ -251,6 +252,22 @@ def load_backend(name: str) -> BacktestBackend:
     return cast(BacktestBackend, backend)
 
 
+def _with_host_build(artifact: RunArtifact) -> RunArtifact:
+    """Which capsule a run executed in is this process's fact, not the provider's.
+
+    The built-in engine stamps it while projecting its artifact; an external
+    provider may leave it out, and the host fills it in. A provider that
+    states one must state this process's own.
+    """
+    host = current_build_attestation()
+    attested = artifact.manifest.build_attestation
+    if attested is None and host is not None:
+        return replace(artifact, manifest=replace(artifact.manifest, build_attestation=host))
+    if attested is not None and attested != host:
+        raise BackendError("invalid_result", "provider attested a build this process is not")
+    return artifact
+
+
 def run_backtest(
     spec: BacktestSpec,
     *,
@@ -314,6 +331,8 @@ def run_backtest(
     expected_identity = None if engine == "python" else identity
     if manifest.backend != expected_identity:
         raise BackendError("invalid_result", "artifact backend differs from the selected provider")
+    if expected_identity is not None:
+        artifact = _with_host_build(artifact)
     try:
         if progress_callback is not None:
             progress_callback(0, 0, "Publishing run artifact")

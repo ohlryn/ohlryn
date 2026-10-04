@@ -458,3 +458,28 @@ def test_apply_selected_candidate_skips_build_and_keeps_rollout_order(
     assert "[4/4] Restart and verify Done" in captured.err
     if not interactive:
         assert "Confirmation skipped (--yes)" in captured.out
+
+
+def test_rollout_ships_a_candidate_verified_by_an_external_backend(tmp_path: Path) -> None:
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.rollout import _verified_run_manifest
+    from ohlryn.deployment import local_store
+
+    digest = "a" * 64
+    run = local_store.run_artifact_directory(tmp_path, digest)
+    run.mkdir(parents=True)
+    raw = json.dumps({"backend": {"name": "test.rust", "version": "0.1.0"}}).encode()
+    (run / "manifest.json").write_bytes(raw)
+    candidate = {
+        "digest": digest,
+        "attestation": {"run_files": {"manifest.json": hashlib.sha256(raw).hexdigest()}},
+    }
+    bot = SimpleNamespace(name="demo", candidate_root=tmp_path)
+
+    assert _verified_run_manifest(bot, candidate) == (
+        run / "manifest.json",
+        hashlib.sha256(raw).hexdigest(),
+    )

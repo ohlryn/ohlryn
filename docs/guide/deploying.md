@@ -38,8 +38,10 @@ The candidate locks the `ohlryn[deploy]` runtime, including data acquisition,
 live exchange access, and the operator server. Package installation details
 are hidden in normal progress output and available with `build-candidate --verbose`.
 Check that the checkout is on the intended branch before building. If the CLI
-was installed from a wheel, pass `--engine git+URL@FULL_40_CHARACTER_COMMIT` to
-`build-candidate` instead.
+was installed from a wheel, pass `--engine-source git+URL@FULL_40_CHARACTER_COMMIT`
+to `build-candidate` instead. Its `--engine` option is the backtest backend, as
+for `backtest` and `wfa`. `--engine rust` verifies the candidate with the
+provider installed beside the CLI; the candidate deploys like any other.
 The `.gitignore` excludes credentials, newly downloaded market data, candidate
 state, run output, and virtual environments. The small synthetic fixture data
 is committed so a clone can repeat the walkthrough. If `ohlryn` is not on your

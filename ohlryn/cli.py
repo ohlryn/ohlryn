@@ -47,6 +47,16 @@ _RUNTIME_IMPORTS: tuple[tuple[str, str], ...] = (
 )
 
 
+def _candidate_backend(value: str) -> str:
+    """``build-candidate --engine`` once named an engine source; point there."""
+
+    if value.startswith("git+"):
+        raise argparse.ArgumentTypeError(
+            f"{value!r} is an engine source; use --engine-source for git+URL@COMMIT"
+        )
+    return value
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ohlryn",
@@ -478,6 +488,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     build_candidate.add_argument(
         "--engine",
+        type=_candidate_backend,
+        choices=("python", "rust"),
+        default="python",
+        help=(
+            "Backend of the verifying local backtest, as for backtest and wfa: "
+            "python (default) or rust, the provider installed beside this CLI. "
+            "A missing provider is refused, never replaced by python."
+        ),
+    )
+    build_candidate.add_argument(
+        "--engine-source",
+        metavar="git+URL@COMMIT",
         help="Use an exact git+URL@40-character-commit instead of the installed CLI source.",
     )
     build_candidate.set_defaults(func=run_build_candidate_command)
@@ -2168,12 +2190,13 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
         else:
             assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
             server = manifest.server(bot.server)
-        if args.engine is None:
-            built = build_candidate_for_bot(bot, server=server, progress=progress)
-        else:
-            built = build_candidate_for_bot(
-                bot, server=server, engine_source=args.engine, progress=progress
-            )
+        built = build_candidate_for_bot(
+            bot,
+            server=server,
+            backend=args.engine,
+            engine_source=args.engine_source,
+            progress=progress,
+        )
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         reason = str(exc)
         if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
@@ -2201,7 +2224,11 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
         remote = built.server_inputs
         digest = remote["data_digest"] if args.verbose else remote["data_digest"][:12]
         print(f"  Server: {len(remote['files'])} files · {digest}")
-    print("Local backtest:")
+    backend = built.summary.get("backend")
+    if backend is None:
+        print("Local backtest:")
+    else:
+        print(f"Local backtest ({backend['name']} {backend['version']}):")
     for line in compact_performance_lines(built.summary, indent="  "):
         print(line)
     if args.verbose:

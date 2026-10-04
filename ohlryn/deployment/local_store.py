@@ -247,7 +247,11 @@ def read_candidate(root: Path, candidate_digest: str) -> dict[str, Any]:
 def find_candidate_for_capsule(
     root: Path, capsule_digest: str, *, data_digest: str | None = None
 ) -> dict[str, Any] | None:
-    """Return a verified candidate for this capsule and prepared market data."""
+    """Return a verified candidate for this capsule and prepared market data.
+
+    Only a built-in Python run is reused: an external backend's summary names
+    it, and a native build is not part of the capsule identity.
+    """
 
     directory = root / "candidates"
     if not directory.is_dir():
@@ -270,6 +274,8 @@ def find_candidate_for_capsule(
                 continue
             if not isinstance(summary, dict) or not isinstance(summary.get("reports"), list):
                 continue
+            if "backend" in summary:
+                continue
         return candidate
     return None
 
@@ -281,6 +287,7 @@ def find_local_performance_run(
 
     A pruned or corrupt run is a cache miss. Server checks are refreshed by the
     builder and sealed into a new candidate, never overwritten on an old one.
+    A run by an external backend is never reused; see ``find_candidate_for_capsule``.
     """
     from ohlryn.backtest import ArtifactReader
     from ohlryn.deployment.candidate import require_local_run_binding
@@ -295,7 +302,10 @@ def find_local_performance_run(
             ):
                 continue
             run = run_artifact_directory(root, candidate["digest"])
-            require_local_run_binding(candidate, (run / "manifest.json").read_bytes())
+            manifest = (run / "manifest.json").read_bytes()
+            require_local_run_binding(candidate, manifest)
+            if "backend" in json.loads(manifest):
+                continue
             ArtifactReader().read(run)
         except (OSError, UnicodeError, ValueError):
             continue

@@ -146,8 +146,10 @@ def test_sealing_reads_actual_local_run_identity(tmp_path, monkeypatch):
         seal_candidate(document["capsule"], run, verification=wrong)
 
 
+@pytest.mark.parametrize("backend", [None, {"name": "test.native", "version": "1"}])
 @pytest.mark.parametrize("failure", [None, "missing", "manifest", "target", "wheel", "invalid"])
-def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure):
+def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure, backend):
+    """An external backend's run verifies live only through the same bound evidence."""
     import hashlib
     import json
 
@@ -173,6 +175,8 @@ def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure)
     path = run / "manifest.json"
     manifest = json.loads(path.read_bytes())
     manifest["spec_fingerprint"] = document["attestation"]["resolved_spec_fingerprint"]
+    if backend is not None:
+        manifest["backend"] = backend
     path.write_text(json.dumps(manifest))
     run_files = {"manifest.json": hashlib.sha256(path.read_bytes()).hexdigest()}
     document["attestation"] = reseal(

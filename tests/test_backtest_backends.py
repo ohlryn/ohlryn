@@ -674,3 +674,92 @@ def test_strategy_selection_refuses_allocation_document(tmp_path, capsys):
     assert main(["backtest", "--config", str(config), "--strategy", "one"]) == 2
     assert "--strategy requires a candle strategy config" in capsys.readouterr().err
     assert not (tmp_path / "runs").exists()
+
+
+_HOST_BUILD = {
+    "OHLRYN_RUNTIME_CAPSULE_DIGEST": "c" * 64,
+    "OHLRYN_RUNTIME_GIT_REF": "d" * 40,
+    "OHLRYN_RUNTIME_WHEEL_SHA256": "e" * 64,
+}
+
+
+def _install_attesting_provider(tmp_path, monkeypatch, module_name: str, attestation: str) -> None:
+    """A provider that states ``attestation`` (a BuildAttestation expression) or none."""
+    from ohlryn.backtest import backends
+
+    module = tmp_path / f"{module_name}.py"
+    module.write_text(f"""
+import numpy as np
+
+from ohlryn.backtest.artifacts import (
+    ArtifactDataset, ArtifactEquityColumns, BuildAttestation, RunArtifact, RunManifest,
+)
+from ohlryn.backtest.backends import BackendIdentity
+
+class Backend:
+    identity = BackendIdentity("test.native", "1.2.3")
+
+    def run(self, request):
+        return RunArtifact(
+            RunManifest(
+                run_id=request.run_id, created_at=request.created_at, spec=request.spec,
+                strategy_fingerprints={{"example": "a" * 64}},
+                data_fingerprints={{"EXAMPLE/USDT": "b" * 64}},
+                backend=self.identity,
+                build_attestation={attestation},
+            ),
+            trades=ArtifactDataset.present([]),
+            equity=ArtifactEquityColumns(
+                timestamps=np.array(["2026-01-01"], dtype="datetime64[us]"),
+                equity=np.array([1000.0]),
+            ),
+        )
+""")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    entry = EntryPoint(
+        name="rust", value=f"{module_name}:Backend", group=backends.ENTRY_POINT_GROUP
+    )
+    monkeypatch.setattr(backends.metadata, "entry_points", lambda **kw: (entry,))
+    for name, value in _HOST_BUILD.items():
+        monkeypatch.setenv(name, value)
+
+
+def _run_native(tmp_path) -> int:
+    return main(
+        [
+            "backtest",
+            "--engine",
+            "rust",
+            "--config",
+            str(EXAMPLE / "config.jsonc"),
+            "--output",
+            str(tmp_path / "runs"),
+            "--run-id",
+            "native-run",
+            "--no-report",
+        ]
+    )
+
+
+def test_host_attests_the_capsule_an_external_provider_ran_in(tmp_path, monkeypatch):
+    _install_attesting_provider(tmp_path, monkeypatch, "unattested_native", "None")
+
+    assert _run_native(tmp_path) == 0
+
+    manifest = json.loads((tmp_path / "runs" / "native-run" / "manifest.json").read_text())
+    assert manifest["backend"] == {"name": "test.native", "version": "1.2.3"}
+    assert manifest["build_attestation"] == {
+        "capsule_digest": "c" * 64,
+        "git_ref": "d" * 40,
+        "wheel_sha256": "e" * 64,
+    }
+
+
+def test_provider_cannot_attest_a_build_the_host_is_not(tmp_path, monkeypatch, capsys):
+    other = "BuildAttestation(capsule_digest='f' * 64, git_ref='d' * 40, wheel_sha256='e' * 64)"
+    _install_attesting_provider(tmp_path, monkeypatch, "misattested_native", other)
+
+    assert _run_native(tmp_path) == 2
+
+    assert "provider attested a build this process is not" in capsys.readouterr().err
+    assert not (tmp_path / "runs" / "native-run").exists()

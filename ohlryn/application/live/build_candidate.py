@@ -20,6 +20,7 @@ import tempfile
 import tomllib
 from contextlib import nullcontext
 from dataclasses import dataclass
+from importlib import metadata
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +65,7 @@ def build_candidate_for_bot(
     bot: BotDeployment,
     *,
     server: ServerSettings | None,
+    backend: str = "python",
     engine_source: str | None = None,
     progress: CandidateProgress | None = None,
 ) -> BuiltCandidate:
@@ -72,6 +74,18 @@ def build_candidate_for_bot(
     ``server`` selects the deployment target only. Performance always runs in
     a local capsule on a local data snapshot. Remote candidates also carry a
     fresh installation/import check and a separate server data fingerprint.
+
+    ``backend`` names the backtest backend that verifies performance, as
+    ``ohlryn backtest --engine`` does. ``rust`` uses the provider installed
+    beside this CLI: the capsule's dependency closure admits only exact index
+    or Git pins, so a locally built native provider cannot ride in it. Its
+    distribution is copied next to the capsule runtime for this one run, and
+    the run manifest records the provider's identity. An unavailable provider
+    is refused before anything is built, never replaced by Python, and a run
+    by one backend is never reused for another. A candidate verified by an
+    external backend deploys like any other; the live order gate accepts such
+    a run only with the sealed candidate evidence beside it.
+    ``engine_source`` pins the engine the capsule carries; it is unrelated.
 
     Every ``ValueError``/subprocess/parsing failure from the steps below is
     reported as a ``LiveConfigError`` naming this bot, rather than a raw
@@ -83,10 +97,20 @@ def build_candidate_for_bot(
         raise LiveConfigError(f"bots.{bot.name} names no candidate_root to publish into")
     if bot.repository is None:
         raise LiveConfigError(f"bots.{bot.name} names no repository to build")
+    if backend not in {"python", "rust"}:
+        raise LiveConfigError(f"build-candidate --engine must be python or rust, not {backend!r}")
+    provider = None if backend == "python" else _installed_provider(backend)
+    if engine_source is not None:
+        from ohlryn.project_init import _valid_engine
+
+        if find_project(bot.repository) is None:
+            raise LiveConfigError("--engine-source is only valid for an ohlryn.toml project")
+        if not _valid_engine(engine_source):
+            raise LiveConfigError("--engine-source requires git+URL@FULL_40_CHARACTER_COMMIT")
 
     try:
         with progress.watch() if progress else nullcontext():
-            return _build_candidate_for_bot(bot, server, engine_source, progress)
+            return _build_candidate_for_bot(bot, server, provider, engine_source, progress)
     except (OSError, ValueError, subprocess.SubprocessError, StopIteration) as exc:
         reason = (
             exc.stderr
@@ -99,6 +123,7 @@ def build_candidate_for_bot(
 def _build_candidate_for_bot(
     bot: BotDeployment,
     server: ServerSettings | None,
+    provider: _Provider | None,
     engine_source: str | None,
     progress: CandidateProgress | None,
 ) -> BuiltCandidate:
@@ -134,8 +159,6 @@ def _build_candidate_for_bot(
         # to a helper of its own would be deleted before that read happens.
         project = find_project(bot.repository)
         if project is None:
-            if engine_source is not None:
-                raise LiveConfigError("--engine is only valid for an ohlryn.toml project")
             engine = _resolve_project_engine(bot.repository, scratch / "engine")
             dependency_project = bot.repository
             extra_documents: dict[str, bytes] = {}
@@ -147,10 +170,6 @@ def _build_candidate_for_bot(
             if engine_source is None:
                 engine, source = _resolve_installed_engine(scratch / "engine")
             else:
-                from ohlryn.project_init import _valid_engine
-
-                if not _valid_engine(engine_source):
-                    raise LiveConfigError("--engine requires git+URL@FULL_40_CHARACTER_COMMIT")
                 engine = _resolve_source_engine(engine_source, scratch / "engine")
                 source = engine_source
             if source.startswith("file:"):
@@ -238,7 +257,11 @@ def _build_candidate_for_bot(
         if progress:
             progress.done(2, f"{len(inputs['files'])} existing, no download")
             progress.start(3, "Checking local performance run")
-        if server is None:
+        if provider is not None:
+            # A native build is not part of the capsule identity, so an earlier
+            # run cannot stand for this provider's; it is seconds to repeat.
+            existing = None
+        elif server is None:
             existing = local_store.find_candidate_for_capsule(
                 candidate_root, capsule["digest"], data_digest=inputs["data_digest"]
             )
@@ -262,10 +285,15 @@ def _build_candidate_for_bot(
                 progress.event({"activity": "Running local backtest", "status": "step"})
             else:
                 print("candidate: running the local backtest", file=sys.stderr, flush=True)
+            if provider is None:
+                launcher = [str(release / "bin" / "ohlryn")]
+            else:
+                paths = os.pathsep.join(str(path) for path in provider.stage(scratch / "backend"))
+                launcher = [str(release / "bin" / "python"), "-c", _WITH_PROVIDER, paths]
             backtest_command = [
                 "env",
                 "OHLRYN_PROGRESS=jsonl" if progress else "OHLRYN_PROGRESS=plain",
-                str(release / "bin" / "ohlryn"),
+                *launcher,
                 "backtest",
                 "--config",
                 str(release / "payload" / document_name),
@@ -274,6 +302,7 @@ def _build_candidate_for_bot(
                 "--output",
                 str(run_output),
                 "--no-report",
+                *([] if provider is None else ["--engine", provider.name]),
             ]
             if progress:
                 run_streamed(
@@ -286,6 +315,7 @@ def _build_candidate_for_bot(
             else:
                 subprocess.run(backtest_command, check=True)
             run_directory = _only_run_directory(run_output)
+            _require_backend(run_directory, provider)
         else:
             if not progress:
                 print(
@@ -327,6 +357,8 @@ def _build_candidate_for_bot(
             progress.start(5, "Sealing local candidate")
         candidate = seal_candidate(capsule, run_directory, verification=verification)
         summary = summarize_run(run_directory)
+        if provider is not None:
+            summary = {**summary, "backend": provider.identity}
         local_store.publish_run_summary(bot.candidate_root, candidate["digest"], summary)
         local_store.publish_run_artifact(bot.candidate_root, candidate["digest"], run_directory)
         local_store.publish_run_inputs(bot.candidate_root, candidate["digest"], inputs)
@@ -343,6 +375,99 @@ def _build_candidate_for_bot(
     )
 
 
+# The release launcher starts isolated (-I -S) and drops PYTHON* variables, so
+# the provider's copied distribution is put on sys.path by the runtime's own
+# Python entry point; importlib.metadata then discovers its entry point there.
+_WITH_PROVIDER = (
+    "import os, sys; sys.path[:0] = sys.argv.pop(1).split(os.pathsep); "
+    "from ohlryn.cli import main; sys.argv[0] = 'ohlryn'; raise SystemExit(main())"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _Provider:
+    """An installed backtest provider, and the distribution that registers it."""
+
+    name: str
+    identity: dict[str, str]
+    distribution: metadata.Distribution
+    # Directories an editable install's .pth names. The runtime skips site
+    # processing (-S), so they are put on sys.path beside the copied files.
+    source_paths: tuple[Path, ...] = ()
+
+    def stage(self, output: Path) -> tuple[Path, ...]:
+        """Copy the provider's own installed files -- nothing it depends on."""
+
+        for file in self.distribution.files or ():
+            if ".." in file.parts or "__pycache__" in file.parts:
+                continue
+            destination = output / file
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(Path(str(self.distribution.locate_file(file))), destination)
+        return (output, *self.source_paths)
+
+
+def _installed_provider(name: str) -> _Provider:
+    """Load the provider ``ohlryn backtest --engine NAME`` would, before any build."""
+
+    from ohlryn.backtest.backends import ENTRY_POINT_GROUP, BackendError, load_backend
+
+    try:
+        identity = load_backend(name).identity
+    except BackendError as exc:
+        raise LiveConfigError(
+            f"build-candidate --engine {name}: {exc}; this build does not fall back to python"
+        ) from exc
+    (entry,) = metadata.entry_points(group=ENTRY_POINT_GROUP, name=name)
+    distribution = entry.dist
+    if distribution is None or not distribution.files:
+        raise LiveConfigError(
+            f"build-candidate --engine {name}: the provider's installed files cannot be listed"
+        )
+    identity_record = {"name": identity.name, "version": identity.version}
+    return _Provider(name, identity_record, distribution, _pth_paths(name, distribution))
+
+
+def _pth_paths(name: str, distribution: metadata.Distribution) -> tuple[Path, ...]:
+    """The directories this distribution's .pth files add, as ``site`` reads them.
+
+    An editable install (``maturin develop``, or uv/pip ``-e`` with maturin)
+    leaves its package in the source tree and names that tree in a .pth. A .pth
+    ``import`` line runs an import hook instead (setuptools editable); it has no
+    path to carry, so it is refused rather than left to fail inside the run.
+    """
+
+    paths: list[Path] = []
+    for file in distribution.files or ():
+        if file.suffix != ".pth" or len(file.parts) != 1:
+            continue
+        pth = Path(str(distribution.locate_file(file)))
+        for line in pth.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith(("import ", "import\t")):
+                raise LiveConfigError(
+                    f"build-candidate --engine {name}: the provider's editable install "
+                    f"uses an import hook ({file}); install it non-editable or with maturin"
+                )
+            directory = (pth.parent / line).resolve()
+            if directory.is_dir():
+                paths.append(directory)
+    return tuple(paths)
+
+
+def _require_backend(run_directory: Path, provider: _Provider | None) -> None:
+    """The run was made by the backend asked for -- never a silent substitute."""
+
+    ran = json.loads((run_directory / "manifest.json").read_bytes()).get("backend")
+    expected = None if provider is None else provider.identity
+    if ran != expected:
+        raise LiveConfigError(
+            f"local backtest ran on backend {ran or 'python'}, not {expected or 'python'}"
+        )
+
+
 def _resolve_installed_engine(output: Path) -> tuple[EngineWheel, str]:
     """Freeze the installed engine, including a clean editable checkout."""
     from ohlryn.project_init import _valid_engine, installed_editable_checkout, installed_engine
@@ -357,7 +482,7 @@ def _resolve_installed_engine(output: Path) -> tuple[EngineWheel, str]:
     if checkout is None:
         raise LiveConfigError(
             "candidate build needs a Git-installed or editable Ohlryn CLI, "
-            "or --engine git+URL@FULL_40_CHARACTER_COMMIT"
+            "or --engine-source git+URL@FULL_40_CHARACTER_COMMIT"
         )
     top = subprocess.check_output(
         ["git", "-C", str(checkout), "rev-parse", "--show-toplevel"], text=True

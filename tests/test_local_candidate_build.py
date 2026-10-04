@@ -147,3 +147,124 @@ def test_remote_candidate_backtests_local_fixture_and_reuses_run_on_server_data_
     assert len(unpublished) == 1
     assert not local_store.candidate_path(bot.candidate_root, unpublished[0]).exists()
     assert "[5/5] Seal candidate" in failed_output.getvalue()
+
+
+def test_rust_candidate_runs_the_installed_provider_in_its_capsule_and_never_crosses_reuse(
+    tmp_path, monkeypatch, current_engine
+):
+    from test_build_candidate_cli import install_fake_rust_provider
+
+    import ohlryn.application.live.build_candidate as builder
+
+    project = tmp_path / "demo"
+    assert main(["init", str(project)]) == 0
+    monkeypatch.setenv("OHLRYN_ROOT", str(project))
+    bot = load_deploy_manifest(project / "deploy.toml").bot("demo")
+    bot = replace(bot, strategies=bot.strategies[:1])
+    assert bot.candidate_root is not None
+
+    def resolve_engine(output):
+        output.mkdir()
+        path = output / current_engine.path.name
+        shutil.copy2(current_engine.path, path)
+        return EngineWheel.from_path(path, git_ref=current_engine.git_ref), path.as_uri()
+
+    monkeypatch.setattr(builder, "_resolve_installed_engine", resolve_engine)
+    for path in install_fake_rust_provider(tmp_path / "site"):
+        monkeypatch.syspath_prepend(str(path))
+    backtests = []
+    real_popen = subprocess.Popen
+
+    def capture_popen(argv, *args, **kwargs):
+        if "backtest" in argv:
+            backtests.append(argv)
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", capture_popen)
+
+    def build(**options):
+        progress = CandidateProgress(bot.name, stream=io.StringIO(), tty=False)
+        return build_candidate_for_bot(bot, server=None, progress=progress, **options)
+
+    rust = build(backend="rust")
+    identity = {"name": "test.rust", "version": "0.1.0"}
+    assert rust.summary["backend"] == identity
+    assert local_store.read_run_summary(bot.candidate_root, rust.candidate_digest) == rust.summary
+    run = local_store.run_artifact_directory(bot.candidate_root, rust.candidate_digest)
+    manifest = json.loads((run / "manifest.json").read_text())
+    assert manifest["backend"] == identity
+    # Stamped by the host inside the release: the provider left it out.
+    assert manifest["build_attestation"]["capsule_digest"] == rust.capsule_digest
+    assert backtests[-1][-2:] == ["--engine", "rust"]
+
+    python = build()
+    assert "backend" not in python.summary
+    assert python.candidate_digest != rust.candidate_digest
+    assert len(backtests) == 2
+
+    assert build(backend="rust").candidate_digest != rust.candidate_digest
+    assert len(backtests) == 3
+    assert build().candidate_digest == python.candidate_digest
+    assert len(backtests) == 3
+
+
+def test_remote_python_candidate_never_reuses_a_rust_performance_run(
+    tmp_path, monkeypatch, current_engine
+):
+    from test_build_candidate_cli import install_fake_rust_provider
+
+    import ohlryn.application.live.build_candidate as builder
+
+    project = tmp_path / "demo"
+    assert main(["init", str(project)]) == 0
+    monkeypatch.setenv("OHLRYN_ROOT", str(project))
+    bot = load_deploy_manifest(project / "deploy.toml").bot("demo")
+    bot = replace(bot, strategies=bot.strategies[:1])
+
+    def resolve_engine(output):
+        output.mkdir()
+        path = output / current_engine.path.name
+        shutil.copy2(current_engine.path, path)
+        return EngineWheel.from_path(path, git_ref=current_engine.git_ref), path.as_uri()
+
+    monkeypatch.setattr(builder, "_resolve_installed_engine", resolve_engine)
+    # Editable here, so the release also loads a provider from its source tree.
+    for path in install_fake_rust_provider(tmp_path / "site", editable="path"):
+        monkeypatch.syspath_prepend(str(path))
+    target = {**runtime_target(), "sys_platform": "linux"}
+    monkeypatch.setattr(builder, "probe_target_over_ssh", lambda _, **_kwargs: target)
+
+    def remote(_server, directory, *, capsule_digest, config_document, progress=None):
+        result = target_check(read_artifact(directory / "capsule.json"))
+        result["inputs"] = data_identity("server")
+        return result
+
+    monkeypatch.setattr(builder, "verify_capsule_over_ssh", remote)
+    backtests = []
+    real_popen = subprocess.Popen
+
+    def capture_popen(argv, *args, **kwargs):
+        if "backtest" in argv:
+            backtests.append(argv)
+        return real_popen(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", capture_popen)
+    server = ServerSettings(
+        name="test",
+        host="never-contact.invalid",
+        release_root=None,
+        service_user="ohlryn",
+        executable="ohlryn",
+        managed_root=PurePosixPath("/srv/ohlryn/runtime"),
+        reference_root=PurePosixPath("/srv/ohlryn/reference"),
+    )
+
+    def build(**options):
+        progress = CandidateProgress(bot.name, stream=io.StringIO(), tty=False)
+        return build_candidate_for_bot(bot, server=server, progress=progress, **options)
+
+    rust = build(backend="rust")
+    assert rust.summary["backend"] == {"name": "test.rust", "version": "0.1.0"}
+    python = build()
+    assert "backend" not in python.summary
+    assert len(backtests) == 2

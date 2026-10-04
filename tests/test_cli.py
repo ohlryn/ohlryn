@@ -34,6 +34,86 @@ def test_deploy_commands_default_to_ohlryn_deploy_environment(
     assert build_parser().parse_args(["build-candidate", "--bot", "alpha"]).manifest == manifest
 
 
+def test_build_candidate_engine_selects_the_backtest_backend_like_backtest_and_wfa() -> None:
+    default = build_parser().parse_args(["build-candidate", "--bot", "alpha"])
+    rust = build_parser().parse_args(["build-candidate", "--bot", "alpha", "--engine", "rust"])
+    source = f"git+https://example.com/ohlryn.git@{'a' * 40}"
+    pinned = build_parser().parse_args(
+        ["build-candidate", "--bot", "alpha", "--engine-source", source]
+    )
+
+    assert (default.engine, default.engine_source) == ("python", None)
+    assert rust.engine == "rust"
+    assert (pinned.engine, pinned.engine_source) == ("python", source)
+
+
+@pytest.mark.parametrize(
+    ("value", "message"),
+    [
+        (f"git+https://example.com/ohlryn.git@{'a' * 40}", "use --engine-source"),
+        ("java", "invalid choice: 'java'"),
+    ],
+)
+def test_build_candidate_engine_refuses_a_source_or_unknown_backend(
+    value: str, message: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as raised:
+        build_parser().parse_args(["build-candidate", "--bot", "alpha", "--engine", value])
+
+    assert raised.value.code == 2
+    assert message in capsys.readouterr().err
+
+
+def test_build_candidate_engine_rust_without_a_provider_is_refused_not_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store = tmp_path / "store"
+    bot = SimpleNamespace(name="demo", is_local=True, candidate_root=store, repository=tmp_path)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy.load_deploy_manifest",
+        lambda _path: SimpleNamespace(bot=lambda _name: bot),
+    )
+
+    argv = ["build-candidate", "--deploy", str(tmp_path / "deploy.toml"), "--bot", "demo"]
+    assert main([*argv, "--engine", "rust"]) == 2
+
+    captured = capsys.readouterr()
+    assert "--engine rust" in captured.err
+    assert "'rust' is not installed" in captured.err
+    assert "does not fall back to python" in captured.err
+    assert "Candidate was not sealed" in captured.err
+    assert captured.out == ""
+    assert not store.exists()
+
+
+def test_build_candidate_names_an_external_backend_and_offers_its_deploy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ohlryn.application.live.build_candidate import BuiltCandidate
+
+    bot = SimpleNamespace(is_local=True, candidate_root=tmp_path)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy.load_deploy_manifest",
+        lambda _path: SimpleNamespace(bot=lambda _name: bot),
+    )
+    requested = {}
+
+    def build(_bot, **options):
+        requested.update(options)
+        summary = {"reports": [], "backend": {"name": "test.rust", "version": "0.1.0"}}
+        return BuiltCandidate("capsule-digest", "candidate-digest", summary)
+
+    monkeypatch.setattr("ohlryn.application.live.build_candidate.build_candidate_for_bot", build)
+
+    argv = ["build-candidate", "--deploy", str(tmp_path / "deploy.toml"), "--bot", "demo"]
+    assert main([*argv, "--engine", "rust"]) == 0
+
+    out = capsys.readouterr().out
+    assert requested["backend"] == "rust"
+    assert "Local backtest (test.rust 0.1.0):" in out
+    assert "--bot demo --candidate candidate-digest" in out
+
+
 def test_deploy_history_reads_every_remote_bot_or_one_selected_bot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:

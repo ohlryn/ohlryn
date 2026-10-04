@@ -33,8 +33,10 @@ ohlryn deploy plan --deploy deploy.toml --bot demo
 후보는 데이터 수집·실거래·운영 서버를 묶은 `ohlryn[deploy]` runtime을 잠근다.
 Editable CLI는 깨끗한 로컬 Git checkout의 현재 커밋을 사용하며 원격 URL이 필요 없다.
 후보를 만들기 전에 해당 checkout이 의도한 브랜치에 있는지 확인한다.
-Wheel에서 설치했다면 `build-candidate`에 `--engine git+URL@FULL_40_CHARACTER_COMMIT`을
-넘긴다. `.gitignore`는 자격증명,
+Wheel에서 설치했다면 `build-candidate`에 `--engine-source git+URL@FULL_40_CHARACTER_COMMIT`을
+넘긴다. `build-candidate`의 `--engine`은 `backtest`·`wfa`와 같은 백테스트 backend 선택이다.
+`--engine rust`는 CLI 옆에 설치된 provider로 후보를 검증하며, 그 후보도 다른 후보와 똑같이
+배포한다. `.gitignore`는 자격증명,
 새로 다운로드한 시장 데이터, candidate 저장소, 실행 결과, 가상환경을 제외한다.
 작은 합성 fixture 데이터는 clone 뒤에도 예제를 재현할 수 있도록 commit한다.
 clone하거나 이동한 뒤에는 데모 실행 전에 commit된 `[paths].root`를 새 절대
