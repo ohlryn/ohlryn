@@ -13,6 +13,7 @@ import logging
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Protocol
 
 logger = logging.getLogger(__name__)
 
@@ -21,20 +22,47 @@ class LowPriorityRequestDeferred(RuntimeError):
     """A background request yielded before reaching the network."""
 
 
+class PacingClock(Protocol):
+    """What a pacing decision reads and waits on: the time, and a way to let it pass.
+
+    Separate from the execution coordinator's clock, which only reports *now*:
+    pacing also has to wait, and a test that waits on the real clock spends
+    real seconds proving nothing more than a clock that skips ahead would.
+    """
+
+    def time(self) -> float: ...
+
+    async def sleep(self, seconds: float) -> None: ...
+
+
+class SystemPacingClock:
+    """The wall clock, and the event loop's sleep."""
+
+    def time(self) -> float:
+        return time.time()
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+
+SYSTEM_PACING_CLOCK = SystemPacingClock()
+
+
 class AsyncRateLimiter:
     """Admits at most ``max_calls`` acquisitions per ``period`` seconds."""
 
-    def __init__(self, max_calls: int, period: float) -> None:
+    def __init__(self, max_calls: int, period: float, *, clock: PacingClock | None = None) -> None:
         self.max_calls = max_calls
         self.period = period
         self.calls: list[float] = []
         self._lock = asyncio.Lock()
+        self._clock = clock or SYSTEM_PACING_CLOCK
 
     async def acquire(self) -> None:
         """Return when a call may go out, sleeping if the window is full."""
 
         async with self._lock:
-            now = time.time()
+            now = self._clock.time()
             self.calls = [t for t in self.calls if now - t < self.period]
 
             if len(self.calls) >= self.max_calls:
@@ -46,11 +74,11 @@ class AsyncRateLimiter:
                         self.max_calls,
                         sleep_time,
                     )
-                    await asyncio.sleep(sleep_time)
-                now = time.time()
+                    await self._clock.sleep(sleep_time)
+                now = self._clock.time()
                 self.calls = [t for t in self.calls if now - t < self.period]
 
-            self.calls.append(time.time())
+            self.calls.append(self._clock.time())
 
     async def try_acquire(self) -> bool:
         """Claim a slot if one is free right now, and never sleep for one.
@@ -63,7 +91,7 @@ class AsyncRateLimiter:
         """
 
         async with self._lock:
-            now = time.time()
+            now = self._clock.time()
             self.calls = [t for t in self.calls if now - t < self.period]
             if len(self.calls) >= self.max_calls:
                 return False
@@ -111,4 +139,11 @@ class AsyncRequestAdmission:
                 self._condition.notify_all()
 
 
-__all__ = ["AsyncRateLimiter", "AsyncRequestAdmission", "LowPriorityRequestDeferred"]
+__all__ = [
+    "SYSTEM_PACING_CLOCK",
+    "AsyncRateLimiter",
+    "AsyncRequestAdmission",
+    "LowPriorityRequestDeferred",
+    "PacingClock",
+    "SystemPacingClock",
+]

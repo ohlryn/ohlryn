@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import os
+import shutil
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
@@ -71,12 +72,32 @@ def _release_lock(tmp_path: Path, *, package_version: str = __version__) -> Path
     return path
 
 
+def _fast_example(tmp_path: Path) -> Path:
+    """A copy of the committed example whose ticks are a millisecond apart.
+
+    The example paces ticks a second apart for someone watching it; two ticks in
+    one candle say the same thing here without a second between them.
+    """
+
+    example = tmp_path / "example"
+    document = example / "bot.jsonc"
+    if not example.exists():
+        shutil.copytree(_EXAMPLE, example, ignore=shutil.ignore_patterns("__pycache__"))
+        text = document.read_text(encoding="utf-8")
+        assert text.count('"tick_interval_seconds": 1,') == 1
+        document.write_text(
+            text.replace('"tick_interval_seconds": 1,', '"tick_interval_seconds": 0.001,'),
+            encoding="utf-8",
+        )
+    return document
+
+
 def _example(tmp_path: Path, **orders: object) -> list[str]:
     """The committed example, with its runtime redirected out of the checkout."""
 
     argv = [
         "--config",
-        str(_EXAMPLE / "bot.jsonc"),
+        str(_fast_example(tmp_path)),
         "--runtime-dir",
         str(tmp_path / "runtime"),
         "--max-ticks",
@@ -622,7 +643,7 @@ def test_a_finished_run_answers_for_itself_while_it_is_still_the_run(tmp_path: P
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
-    config = load_live_run_config(_EXAMPLE / "bot.jsonc", runtime_directory=tmp_path / "runtime")
+    config = load_live_run_config(_fast_example(tmp_path), runtime_directory=tmp_path / "runtime")
     application = LiveApplication(compose_live_run(config), clock=SystemClock())
 
     summary = asyncio.run(application.run(max_ticks=2))

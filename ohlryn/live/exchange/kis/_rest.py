@@ -31,7 +31,6 @@ are refusals, and stay refusals until the order path is designed.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import logging
@@ -69,7 +68,7 @@ from ohlryn.live.exchange.kis._stream import (
     KisStreamManager,
     price_stream_name,
 )
-from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
+from ohlryn.live.exchange.rate_limit import SYSTEM_PACING_CLOCK, AsyncRateLimiter, PacingClock
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
 from ohlryn.live.models import (
     AccountBalance,
@@ -326,6 +325,7 @@ class KisUsStockClient(IExchange):
         environment: KisEnvironment | None = None,
         testnet: bool = False,
         token_cache_path: Path | None = None,
+        clock: PacingClock | None = None,
     ) -> None:
         for name, value in (
             ("app_key", app_key),
@@ -358,6 +358,9 @@ class KisUsStockClient(IExchange):
         self._master = KisSymbolMaster()
         self._stream_approval_key: str | None = None
         self.async_session: Any = None
+        # The per-second budget and the backoff after a rate refusal both wait
+        # on this clock, so a test can let a second pass without spending one.
+        self._clock = clock or SYSTEM_PACING_CLOCK
         self.rate_limiter = AsyncRateLimiter(
             max_calls=(
                 _REAL_CALLS_PER_SECOND
@@ -365,6 +368,7 @@ class KisUsStockClient(IExchange):
                 else _DEMO_CALLS_PER_SECOND
             ),
             period=1.0,
+            clock=self._clock,
         )
 
     # ---- identity --------------------------------------------------------
@@ -699,7 +703,7 @@ class KisUsStockClient(IExchange):
                         path,
                         throttle_delay,
                     )
-                    await asyncio.sleep(throttle_delay)
+                    await self._clock.sleep(throttle_delay)
                     throttle_delay *= 2
                     continue
             raise self._refusal(data, status=status, path=path)
@@ -787,7 +791,7 @@ class KisUsStockClient(IExchange):
                         path,
                         throttle_delay,
                     )
-                    await asyncio.sleep(throttle_delay)
+                    await self._clock.sleep(throttle_delay)
                     throttle_delay *= 2
                     continue
             raise self._refusal(data, status=status, path=path)

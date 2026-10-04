@@ -143,6 +143,7 @@ def test_editable_install_builds_the_local_commit_without_a_remote(
 
 
 @pytest.mark.network
+@pytest.mark.integration
 def test_editable_engine_wheel_seals_a_capsule_without_git_source(
     tmp_path: Path, capfd: pytest.CaptureFixture[str]
 ) -> None:

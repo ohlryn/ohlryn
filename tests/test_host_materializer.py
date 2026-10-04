@@ -9,7 +9,7 @@ from _deployment_fixtures import wheel as _wheel
 # A materialized environment is checked from inside itself with `packaging`, as
 # every real engine depends on it. Installing that dependency is what these
 # tests are about, and it comes from the public index.
-pytestmark = pytest.mark.network
+pytestmark = [pytest.mark.network, pytest.mark.integration]
 wheel = partial(_wheel, dependencies=(INDEX_DEPENDENCY,))
 
 

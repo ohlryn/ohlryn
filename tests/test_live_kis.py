@@ -13,6 +13,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from _clocks import InstantClock
 from _execution_doubles import MemoryRepository, NullEventSink
 from _kis_fixtures import (
     WRITE_PATHS,
@@ -48,7 +49,7 @@ from ohlryn.live import (
     TimeInForce,
     UnsupportedOperation,
 )
-from ohlryn.live.exchange.kis import _rest, _stream
+from ohlryn.live.exchange.kis import _stream
 from ohlryn.live.exchange.kis._auth import KisAuth, KisAuthError
 from ohlryn.live.exchange.kis._master import EXCHANGE_LONG_CODES
 from ohlryn.live.exchange.kis._stream import KisStreamManager, KisSubscriptionLimitReached
@@ -65,16 +66,6 @@ HISTORY = "/uapi/overseas-stock/v1/trading/inquire-ccnl"
 
 async def _noop(*_a, **_k) -> None:
     return None
-
-
-@pytest.fixture
-def no_backoff(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Let a throttle retry happen without spending the wall clock on it."""
-
-    async def instantly(_seconds: float) -> None:
-        return None
-
-    monkeypatch.setattr(_rest.asyncio, "sleep", instantly)
 
 
 def account_session() -> FakeKisSession:
@@ -1450,7 +1441,7 @@ async def test_a_venue_refusal_carries_its_own_code() -> None:
     assert raised.value.code == "APBK0919"
 
 
-async def test_the_throttling_refusal_is_told_apart_from_the_others(no_backoff) -> None:
+async def test_the_throttling_refusal_is_told_apart_from_the_others() -> None:
     session = account_session()
     throttled = refusal("EGW00201", "초당 거래건수를 초과하였습니다")
     session.queue(PRICE, throttled, throttled, throttled)
@@ -1464,18 +1455,19 @@ async def test_the_throttling_refusal_is_told_apart_from_the_others(no_backoff) 
     assert fake.paths.count(PRICE) == 3
 
 
-async def test_a_caller_willing_to_wait_gets_the_read_after_a_throttled_second(
-    no_backoff,
-) -> None:
+async def test_a_caller_willing_to_wait_gets_the_read_after_a_throttled_second() -> None:
     session = account_session()
     session.queue(
         PRICE,
         refusal("EGW00201", "초당 거래건수를 초과하였습니다"),
         FakeResponse(load("kis-price.json")),
     )
-    connector, _ = await initialized_client(session)
+    clock = InstantClock()
+    connector, _ = await initialized_client(session, clock=clock)
 
     assert await connector.get_current_price("SPY") == 500.70
+    # It waited out the refused second before asking again -- one backoff.
+    assert clock.slept == [1.0]
 
 
 async def test_a_tick_read_is_refused_rather_than_slept_through() -> None:

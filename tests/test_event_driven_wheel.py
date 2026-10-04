@@ -20,6 +20,7 @@ import pytest
 
 # Building the wheel fetches the build backend from the public index.
 @pytest.mark.network
+@pytest.mark.integration
 def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity(
     tmp_path: Path,
 ) -> None:

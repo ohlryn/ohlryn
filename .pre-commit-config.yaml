@@ -33,9 +33,19 @@ repos:
         name: pytest
         # Every extra: the suite covers the server and live connectors, which a
         # fresh worktree's test group alone does not install.
-        entry: uv run --all-extras --group test python -m pytest -q -n auto
+        entry: uv run --all-extras --group test python -m pytest -q -n auto -m 'not integration'
         language: system
         pass_filenames: false
+        stages: [pre-push]
+      # Tests that install and build for real (a fresh venv, a pip sync, a wheel
+      # build) take most of a full run and exercise only the deployment path, so
+      # they run when that path, its templates or the dependency lock changes.
+      - id: pytest-integration
+        name: pytest (integration)
+        entry: uv run --all-extras --group test python -m pytest -q -n auto -m integration
+        language: system
+        pass_filenames: false
+        files: ^(ohlryn/deployment/|ohlryn/templates/|ohlryn/project_init\.py$|ohlryn/application/live/(build_candidate|candidate_data|candidate_progress|deploy|deploy_progress|deploy_receipt|fingerprints|remote_materialize|rollout|verified)\.py$|pyproject\.toml$|uv\.lock$|tests/_deployment_fixtures\.py$|tests/test_(build_candidate_cli|event_driven_wheel|host_materializer|local_candidate_build|wheel_resource)\.py$)
         stages: [pre-push]
       # The Rust candle loop replays the Python engine's parity fixture, so it
       # runs whenever the crate or that fixture changes. The Python side of the

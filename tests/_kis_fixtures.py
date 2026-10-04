@@ -15,6 +15,8 @@ import zipfile
 from pathlib import Path
 from typing import Any
 
+from _clocks import InstantClock
+
 from ohlryn.live import Secret
 from ohlryn.live.exchange.kis import KisUsStockClient
 from ohlryn.live.exchange.kis._master import _COLUMNS as _MASTER_COLUMNS
@@ -240,6 +242,9 @@ def client(
 ) -> tuple[KisUsStockClient, FakeKisSession]:
     """A connector already past ``initialize`` with a fake session attached."""
 
+    # Per-second budgets and rate-refusal backoff pass at once: what is under
+    # test is what the connector decides to wait for, not the waiting.
+    kwargs.setdefault("clock", InstantClock())
     connector = KisUsStockClient(
         app_key=Secret("test-app-key"),
         app_secret=Secret("test-app-secret"),

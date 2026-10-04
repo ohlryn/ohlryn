@@ -136,6 +136,7 @@ asyncio_mode = "auto"
 # under test were broken. Everything else runs offline.
 markers = [
   "network: needs the public package index (pypi.org); skipped when it cannot be reached",
+  "integration: installs or builds for real (uv venv and pip sync, wheel builds); the pre-push hook runs these only when deployment code changes",
 ]
 asyncio_default_fixture_loop_scope = "function"
 
