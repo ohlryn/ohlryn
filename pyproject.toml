@@ -73,6 +73,9 @@ test = [
   # The live connectors are async, so their behaviour cannot be exercised
   # without a loop to run the coroutine under test.
   "pytest-asyncio>=1.3,<2",
+  # Runs the suite across every core: one process spends most of a full run
+  # waiting on subprocesses (uv, git, venvs), not computing.
+  "pytest-xdist>=3.8,<4",
   "requests>=2.32,<3",
   # The capsule builder and host materializer pin the uv release a deploy runs
   # (`build_capsule(uv_version=...)`), and the deployment tests drive real uv.

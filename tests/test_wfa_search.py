@@ -55,6 +55,25 @@ def _spec(**overrides) -> WalkForwardSearchSpec:
     return WalkForwardSearchSpec(**fields)
 
 
+@pytest.fixture
+def importable_main(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A `__main__` backed by a file, as a script run would have.
+
+    Spawned workers re-import the module the run started from. Whether the test
+    runner's own `__main__` is such a file depends on how it was started --
+    under a parallel runner it is not -- so a test that needs one makes its own.
+    """
+
+    import sys
+    import types
+
+    script = tmp_path / "entry_point.py"
+    script.write_text('if __name__ == "__main__":\n    pass\n', encoding="utf-8")
+    main = types.ModuleType("__main__")
+    main.__file__ = str(script)
+    monkeypatch.setitem(sys.modules, "__main__", main)
+
+
 class TestSearch:
     def test_search_uses_the_shared_strategy_timeframe(self) -> None:
         document = json.loads(_config_text())
@@ -108,6 +127,7 @@ class TestSearch:
         # Four candidates fitted on each window, plus one measurement per window.
         assert spec.run_count == 4 * windows + windows
 
+    @pytest.mark.usefixtures("importable_main")
     def test_candidates_evaluated_in_worker_processes_reach_the_same_answer(self) -> None:
         """A resolved specification holds read-only mappings, which do not pickle.
 
@@ -430,6 +450,6 @@ class TestWorkerPool:
 
         self._guard()(4)
 
+    @pytest.mark.usefixtures("importable_main")
     def test_a_script_with_an_entry_point_is_allowed(self) -> None:
-        # Runs under pytest, whose own `__main__` is a file.
         self._guard()(4)

@@ -33,7 +33,7 @@ repos:
         name: pytest
         # Every extra: the suite covers the server and live connectors, which a
         # fresh worktree's test group alone does not install.
-        entry: uv run --all-extras --group test python -m pytest -q
+        entry: uv run --all-extras --group test python -m pytest -q -n auto
         language: system
         pass_filenames: false
         stages: [pre-push]
