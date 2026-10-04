@@ -13,6 +13,8 @@ parser and no file reader.
 | `backtester` | `Backtester`, `BacktestConfig`, `StrategyConfig`, the candle loop, parameter-schedule variants |
 | `position_manager` | Positions, orders, fees, slippage, funding accrual, margin and equity bars |
 | `strategy` | `IStrategy` and the callback contexts it receives |
+| `portfolio` | The portfolio rebalance stage and the target types a portfolio strategy declares and returns |
+| `quantity` | Portfolio quantity arithmetic in Python's decimal context, and lot rules |
 | `trade` | `Trade`, `Order`, `EquityPoint`, `GridEntry`, entry and take-profit results |
 | `candle_cache` | Per-(pair, strategy) arrays aligned to the run timeline |
 | `data` | `DataFrame`, `merge_informative_pair`, `resample_ohlcv`, funding series lookup |
@@ -30,7 +32,11 @@ The loop reads nothing from disk. A caller:
    funding is enabled — a missing series is an error, never a zero rate;
 4. computes parameter-schedule variants with `schedule_variant_params` when a
    strategy has a schedule;
-5. runs with `run_with_analyzed_data`, `run_with_analyzed_variants` or
+5. for a portfolio strategy, passes each pair's lot step and minimums with
+   `with_quantity_rules` (a pair without one trades continuous units) and the
+   series its `PortfolioData::additional_data` declares with
+   `with_auxiliary_frames` -- a declared series missing is an error;
+6. runs with `run_with_analyzed_data`, `run_with_analyzed_variants` or
    `run_analyzed` (the last also takes an optional `RiskManager`).
 
 History before `start_date` is the caller's to load: `Backtester::history_start`
@@ -51,8 +57,12 @@ scenarios cover signalled entries and exits, initial and trailing stops, full
 take profits, additions, costs, funding, isolated liquidation of longs and
 shorts, ranked entries under an open-trade budget, several strategies on mixed
 timeframes, partial take profits, a cross liquidation pending across steps and
-per-strategy costs. Parameter schedules, informative timeframes, grid levels and
-the `RiskManager` path are not in the fixture yet; some have unit tests here,
+per-strategy costs, and portfolio targets: new slots under a budget the account
+can only partly fund, resizes up and down, dropped and flipped slots, lot steps
+and minimums leaving dust, cycles skipped for history, undecidable, kept or in
+cash, transactions retried within their budget, a cycle lost to a liquidation
+and a portfolio beside a signal strategy. Parameter schedules, informative
+timeframes, grid levels and the `RiskManager` path are not in the fixture yet; some have unit tests here,
 and grid levels have none. The repository's Python suite
 (`tests/test_rust_engine_parity.py`) reruns the same scenarios and requires the
 file to still match the Python engine, so a change to either loop fails one side

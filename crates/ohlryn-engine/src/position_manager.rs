@@ -1,3 +1,4 @@
+use crate::quantity::quantity_sum;
 use crate::trade::{EquityPoint, FundingEvent, Order, OrderEffect, PositionSide, TakeProfitResult, Trade};
 
 /// Return value of `adjust_position`
@@ -56,6 +57,12 @@ pub struct PositionManager {
     /// (commission, slippage) per strategy -- canonical `cost_model_for`. Every
     /// strategy starts on the run's rates.
     strategy_costs: Vec<(f64, f64)>,
+    /// When each slot entered the book, 0 for a slot not in it. The canonical
+    /// book is a dict a slot joins on its first open attempt and leaves on its
+    /// close, and a portfolio transaction walks positions in that order.
+    book_order: Vec<u64>,
+    /// Last book entry issued.
+    book_seq: u64,
 }
 
 impl PositionManager {
@@ -90,7 +97,32 @@ impl PositionManager {
             funding_events: Vec::new(),
             take_profit_requests: vec![None; n_pairs * n_strategies],
             strategy_costs: vec![(commission_rate, slippage_rate); n_strategies],
+            book_order: vec![0; n_pairs * n_strategies],
+            book_seq: 0,
         }
+    }
+
+    /// Enter the current strategy's slot in the book unless it is already there
+    /// -- the canonical `current_trades.setdefault(key, None)` of an open attempt.
+    fn enter_book(&mut self, pair_idx: usize) {
+        let idx = self.slot_idx(pair_idx);
+        if self.book_order[idx] == 0 {
+            self.book_seq += 1;
+            self.book_order[idx] = self.book_seq;
+        }
+    }
+
+    /// The pairs one strategy holds open, in the order their slots entered the
+    /// book -- canonical `get_all_positions()` filtered to that strategy.
+    pub fn book_positions(&self, strategy_idx: usize) -> Vec<usize> {
+        let mut held: Vec<(u64, usize)> = (0..self.n_pairs)
+            .filter_map(|pair_idx| {
+                let idx = pair_idx * self.n_strategies + strategy_idx;
+                self.positions[idx].as_ref().filter(|trade| trade.is_open).map(|_| (self.book_order[idx], pair_idx))
+            })
+            .collect();
+        held.sort_unstable();
+        held.into_iter().map(|(_, pair_idx)| pair_idx).collect()
     }
 
     /// Price one strategy's fills with its own rates rather than the run's.
@@ -163,6 +195,14 @@ impl PositionManager {
             .get(idx)
             .and_then(|opt| opt.as_ref())
             .filter(|t| t.is_open)
+    }
+
+    /// One strategy's open position on a pair, whichever strategy is current.
+    pub fn position_of(&self, pair_idx: usize, strategy_idx: usize) -> Option<&Trade> {
+        self.positions
+            .get(pair_idx * self.n_strategies + strategy_idx)
+            .and_then(|slot| slot.as_ref())
+            .filter(|trade| trade.is_open)
     }
 
     pub fn has_position(&self, pair_idx: usize) -> bool {
@@ -298,6 +338,7 @@ impl PositionManager {
     ) -> Option<&Trade> {
         // Read before any slot is borrowed; the rates belong to the strategy now filling.
         let (commission_rate, slippage_rate) = (self.commission(), self.slippage());
+        self.enter_book(pair_idx);
         if self.has_position(pair_idx) {
             return None;
         }
@@ -456,9 +497,220 @@ impl PositionManager {
         // Append to trade history
         let closed_trade = self.positions[slot_idx].take().unwrap();
         self.take_profit_requests[slot_idx] = None;
+        self.book_order[slot_idx] = 0;
         self.trades.push(closed_trade);
 
         true
+    }
+
+    /// Open exactly `quantity` -- the canonical `open_position(quantity=...)` a
+    /// portfolio transaction places. The stake is what that quantity costs at
+    /// the fill, and an entry the account cannot afford is refused rather than
+    /// shrunk.
+    #[allow(clippy::too_many_arguments)]
+    pub fn open_position_quantity(
+        &mut self,
+        pair_idx: usize,
+        pair_name: &str,
+        side: PositionSide,
+        price: f64,
+        timestamp: i64,
+        leverage: i32,
+        quantity: f64,
+        tag: Option<String>,
+        strategy_id: Option<&str>,
+    ) -> Option<&Trade> {
+        let (commission_rate, slippage_rate) = (self.commission(), self.slippage());
+        self.enter_book(pair_idx);
+        if self.has_position(pair_idx) {
+            return None;
+        }
+        let slipped_price = match side {
+            PositionSide::Long => price * (1.0 + slippage_rate),
+            PositionSide::Short => price * (1.0 - slippage_rate),
+        };
+        let stake = quantity * slipped_price / leverage as f64;
+        if stake > self.current_capital - self.get_used_margin() || stake <= 0.0 {
+            return None;
+        }
+        let commission = slipped_price * quantity * commission_rate;
+        let entry_slippage = (slipped_price - price).abs() / price * stake * leverage as f64;
+        let order = Order {
+            timestamp,
+            side: "buy".to_string(),
+            price: slipped_price,
+            amount: quantity,
+            cost: stake,
+            tag: tag.clone(),
+            order_id: self.next_order_id(),
+            effect: OrderEffect::Open,
+            requested_price: price,
+            fees: commission,
+            slippage: entry_slippage,
+            realized_pnl: 0.0,
+        };
+        let trade = Trade {
+            entry_date: timestamp,
+            entry_price: slipped_price,
+            exit_date: None,
+            exit_price: None,
+            side,
+            stake_amount: stake,
+            amount: quantity,
+            current_amount: quantity,
+            current_stake_amount: stake,
+            max_stake_amount: stake,
+            current_average_price: slipped_price,
+            leverage,
+            stop_loss: None,
+            initial_stop_loss: None,
+            take_profit: None,
+            is_open: true,
+            pnl: 0.0,
+            pnl_pct: 0.0,
+            enter_tag: tag,
+            exit_tag: None,
+            pair: pair_name.to_string(),
+            strategy_id: strategy_id.map(|s| s.to_string()),
+            nr_of_successful_entries: 1,
+            nr_of_successful_exits: 0,
+            commission,
+            funding_fee: 0.0,
+            slippage: entry_slippage,
+            orders: vec![order],
+            custom_data: std::collections::HashMap::new(),
+        };
+        self.current_capital -= commission;
+        let slot_idx = self.slot_idx(pair_idx);
+        self.positions[slot_idx] = Some(trade);
+        self.take_profit_requests[slot_idx] = None;
+        self.positions[slot_idx].as_ref()
+    }
+
+    /// Add or take off exactly `quantity` -- the canonical
+    /// `adjust_position(quantity=..., target_budget=...)` a portfolio transaction
+    /// places. An addition is refused when the account cannot afford it or when
+    /// it would carry this strategy's slots, marked at `marks`, past
+    /// `target_budget`. A reduction of the whole position closes it, the close
+    /// order carrying `tag` while the trade records no exit reason. The held
+    /// quantity moves in decimal, so a lot step held stays whole.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adjust_position_quantity(
+        &mut self,
+        pair_idx: usize,
+        increase: bool,
+        quantity: f64,
+        price: f64,
+        timestamp: i64,
+        tag: Option<&str>,
+        target_budget: Option<f64>,
+        marks: &[f64],
+    ) -> AdjustResult {
+        let (commission_rate, slippage_rate) = (self.commission(), self.slippage());
+        let Some(trade) = self.get_position(pair_idx) else {
+            return AdjustResult::Failed;
+        };
+        let (side, leverage) = (trade.side, trade.leverage as f64);
+        let buying = (side == PositionSide::Long) == increase;
+        let slipped_price = if buying { price * (1.0 + slippage_rate) } else { price * (1.0 - slippage_rate) };
+        let stake = quantity * slipped_price / leverage;
+        let slot_idx = self.slot_idx(pair_idx);
+
+        if increase {
+            if stake > self.current_capital - self.get_used_margin() {
+                return AdjustResult::Failed;
+            }
+            let weight = self.strategy_weights.get(self.current_strategy_idx).copied().unwrap_or(1.0);
+            let strategy_available = match target_budget {
+                // The transaction fixed its equity budget; retained slots are
+                // marked rather than capped by realized capital a second time.
+                Some(budget) => {
+                    let marked: f64 = self
+                        .book_positions(self.current_strategy_idx)
+                        .into_iter()
+                        .map(|held| {
+                            let position = self.positions[held * self.n_strategies + self.current_strategy_idx]
+                                .as_ref()
+                                .unwrap();
+                            let mark = marks.get(held).copied().filter(|mark| *mark > 0.0).unwrap_or(position.entry_price);
+                            position.current_amount * mark / position.leverage as f64
+                        })
+                        .sum();
+                    budget - marked
+                }
+                None => self.current_capital * weight - self.strategy_used_margin(self.current_strategy_idx),
+            };
+            if stake > strategy_available + 1e-10 {
+                return AdjustResult::Failed;
+            }
+            let commission = slipped_price * quantity * commission_rate;
+            let add_slippage = (slipped_price - price).abs() / price * stake * leverage;
+            let order_id = self.next_order_id();
+            let trade = self.positions[slot_idx].as_mut().unwrap();
+            let total_value = trade.current_average_price * trade.current_amount + slipped_price * quantity;
+            trade.current_amount = quantity_sum(trade.current_amount, quantity);
+            trade.current_average_price = total_value / trade.current_amount;
+            trade.current_stake_amount = trade.current_average_price * trade.current_amount / leverage;
+            if trade.current_stake_amount > trade.max_stake_amount {
+                trade.max_stake_amount = trade.current_stake_amount;
+            }
+            trade.nr_of_successful_entries += 1;
+            trade.commission += commission;
+            trade.slippage += add_slippage;
+            trade.orders.push(Order {
+                timestamp,
+                side: "buy".to_string(),
+                price: slipped_price,
+                amount: quantity,
+                cost: stake,
+                tag: tag.map(|s| s.to_string()),
+                order_id,
+                effect: OrderEffect::Add,
+                requested_price: price,
+                fees: commission,
+                slippage: add_slippage,
+                realized_pnl: 0.0,
+            });
+            self.current_capital -= commission;
+            return AdjustResult::Ok;
+        }
+
+        if quantity >= self.positions[slot_idx].as_ref().unwrap().current_amount {
+            self.close_position(pair_idx, price, timestamp, None);
+            if let Some(order) = self.trades.last_mut().and_then(|closed| closed.orders.last_mut()) {
+                order.tag = tag.map(|s| s.to_string());
+            }
+            return AdjustResult::FullClose;
+        }
+        let fees = slipped_price * quantity * commission_rate;
+        let reduce_slippage = (slipped_price - price).abs() / price * stake * leverage;
+        let order_id = self.next_order_id();
+        let trade = self.positions[slot_idx].as_mut().unwrap();
+        let average = if trade.current_average_price > 0.0 { trade.current_average_price } else { trade.entry_price };
+        let realized_pnl = (slipped_price - average) * side.value() * quantity;
+        trade.pnl += realized_pnl;
+        trade.current_amount = quantity_sum(trade.current_amount, -quantity);
+        // Canonical Trade.add_order(REDUCE) keeps remaining cost on the entry basis.
+        trade.current_stake_amount = average * trade.current_amount / leverage;
+        trade.nr_of_successful_exits += 1;
+        trade.commission += fees;
+        trade.slippage += reduce_slippage;
+        trade.orders.push(Order {
+            timestamp,
+            side: "sell".to_string(),
+            price: slipped_price,
+            amount: quantity,
+            cost: stake,
+            tag: tag.map(|s| s.to_string()),
+            order_id,
+            effect: OrderEffect::Reduce,
+            requested_price: price,
+            fees,
+            slippage: reduce_slippage,
+            realized_pnl,
+        });
+        self.current_capital += realized_pnl - fees;
+        AdjustResult::Ok
     }
 
     /// DCA: adjust position size

@@ -10,16 +10,21 @@ passing against behaviour the Python engine no longer has.
 from __future__ import annotations
 
 import json
+from datetime import timedelta
 
 import pytest
 from _rust_engine_parity import (
+    _EPOCH,
     FIXTURE_PATH,
     FIXTURE_VERSION,
     HISTORY_CASES,
     SCENARIOS,
     run_history_case,
     run_scenario,
+    simulate,
 )
+
+from ohlryn.backtest.engine import portfolio
 
 _REWRITE = "rewrite it with `uv run python -m tests._rust_engine_parity` and run `cargo test`"
 
@@ -101,3 +106,65 @@ def test_liquidation_scenario_resolves_liquidation_before_the_stop():
         # The stop sits beyond the liquidation price, so reaching it first
         # would have filled worse.
         assert sign * (trade["exit_price"] - trade["initial_stop_loss"]) > 0
+
+
+def _scenario(name):
+    return next(scenario for scenario in SCENARIOS if scenario.name == name)
+
+
+def _hours(moment):
+    return None if moment is None else (moment - _EPOCH) // timedelta(hours=1)
+
+
+def test_portfolio_scenarios_reach_the_paths_they_are_named_for(monkeypatch):
+    # The fixture guards the Rust portfolio stage only where these scenarios
+    # actually go. A generator change that stops reaching a path fails here
+    # instead of leaving it unguarded.
+    spends = []
+    original = portfolio._affordable_spend
+
+    def recorded(engine, sid, budget, *args):
+        spend = original(engine, sid, budget, *args)
+        spends.append(spend < budget)
+        return spend
+
+    monkeypatch.setattr(portfolio, "_affordable_spend", recorded)
+    states = []
+    rebalance = portfolio.rebalance_portfolios
+
+    async def observed(engine, now, *args):
+        state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
+        if state is not None:
+            states.append((state["status"], bool(state.get("halted"))))
+        return await rebalance(engine, now, *args)
+
+    monkeypatch.setattr(portfolio, "rebalance_portfolios", observed)
+
+    scenario = _scenario("portfolio_rebalance_long_short")
+    engine, trades, _ = simulate(scenario)
+    rules = scenario.runs[0].portfolio
+    asked = engine.strategy_map[(scenario.pairs[0], "portfolio")].decisions
+    assert asked[0] > 0, "the first cycles are skipped for too little history"
+    assert {*rules.unavailable_cycles, *rules.keep_cycles, *rules.cash_cycles} <= set(asked)
+    assert any(spends), "no transaction was held to what the account could fund"
+    assert {"OPEN", "ADD", "REDUCE", "CLOSE"} <= {
+        order.position_effect.name for trade in trades for order in trade.orders
+    }
+    exits = {trade.custom_data.get("exit_tag") for trade in trades}
+    assert {"portfolio_rebalance", "stop_loss"} <= exits
+    assert ("INCOMPLETE", True) in states, "no stop halted a transaction"
+
+    states.clear()
+    simulate(_scenario("portfolio_retries_under_its_own_costs"))
+    assert states.count(("INCOMPLETE", False)) > 10, "transactions were not retried"
+
+    _, trades, _ = simulate(_scenario("portfolio_cycle_lost_to_a_liquidation"))
+    liquidated = [trade for trade in trades if trade.custom_data.get("exit_tag") == "liquidation"]
+    assert [_hours(trade.exit_date) for trade in liquidated] == [139]
+    # The liquidated cycle (from hour 139) and the kept one after it trade nothing.
+    assert not [
+        order for trade in trades for order in trade.orders if 139 < _hours(order.timestamp) < 151
+    ]
+
+    _, trades, _ = simulate(_scenario("portfolio_beside_a_signal_strategy"))
+    assert {trade.strategy_id for trade in trades} == {"portfolio", "signals"}

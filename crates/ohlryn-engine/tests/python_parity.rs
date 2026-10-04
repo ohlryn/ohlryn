@@ -4,7 +4,9 @@
 //! in the repository root: each scenario carries its candles, funding series, the
 //! strategy rules and the trades, fills, funding settlements and equity bars the
 //! Python engine produced. The
-//! strategy below applies the same rules, so any difference is the loop's.
+//! strategy below applies the same rules, so any difference is the loop's. A run
+//! holding a portfolio target gets the portfolio strategy below instead, deciding
+//! each cycle by the same rule as its Python half.
 //!
 //! The Python suite reruns the same scenarios against the file, so the file cannot
 //! go stale without one side failing.
@@ -17,6 +19,8 @@ use ohlryn_engine::backtester::{
     StrategyConfig,
 };
 use ohlryn_engine::data::{DataFrame, FundingRateData};
+use ohlryn_engine::portfolio::{PortfolioContext, PortfolioData, PortfolioWeight, RebalanceSchedule, TargetDecision};
+use ohlryn_engine::quantity::QuantityRule;
 use ohlryn_engine::strategy::{
     AdjustPositionContext, AdjustPositionResult, EntryCandidate, IStrategy, StopLossContext,
     StopLossResult, TakeProfitContext, TradeContext,
@@ -158,6 +162,135 @@ impl IStrategy for ParityStrategy {
     }
 }
 
+/// The Rust half of the Python `PortfolioRules`.
+struct PortfolioRules {
+    leverage: i32,
+    interval_ms: i64,
+    anchor_ms: i64,
+    history_bars: usize,
+    min_history_bars: usize,
+    long_count: usize,
+    short_count: usize,
+    cash_weight: f64,
+    stop_fraction: Option<f64>,
+    unavailable_cycles: Vec<i64>,
+    keep_cycles: Vec<i64>,
+    cash_cycles: Vec<i64>,
+    declare_slots: bool,
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+impl PortfolioRules {
+    fn from_fixture(rules: &Value, epoch_ms: i64) -> Self {
+        let count = |key: &str| rules[key].as_u64().unwrap() as usize;
+        Self {
+            leverage: rules["leverage"].as_i64().unwrap() as i32,
+            interval_ms: rules["interval_hours"].as_i64().unwrap() * HOUR_MS,
+            anchor_ms: epoch_ms + rules["anchor_hours"].as_i64().unwrap() * HOUR_MS,
+            history_bars: count("history_bars"),
+            min_history_bars: count("min_history_bars"),
+            long_count: count("long_count"),
+            short_count: count("short_count"),
+            cash_weight: rules["cash_weight"].as_f64().unwrap(),
+            stop_fraction: rules["stop_fraction"].as_f64(),
+            unavailable_cycles: integers(&rules["unavailable_cycles"]),
+            keep_cycles: integers(&rules["keep_cycles"]),
+            cash_cycles: integers(&rules["cash_cycles"]),
+            declare_slots: rules["declare_slots"].as_bool().unwrap(),
+        }
+    }
+}
+
+/// The Rust half of the Python `PortfolioParityStrategy`: each cycle ranks the
+/// pairs by the move across the closes it is shown.
+struct PortfolioParityStrategy {
+    rules: PortfolioRules,
+}
+
+impl IStrategy for PortfolioParityStrategy {
+    fn name(&self) -> &str {
+        "portfolio-parity"
+    }
+    fn custom_leverage(&self) -> i32 {
+        self.rules.leverage
+    }
+    fn calculate_indicators(&self, _pair: &str, _df: &mut DataFrame) {}
+    fn calculate_entry_trend(&self, _pair: &str, _df: &mut DataFrame) {}
+    fn calculate_exit_trend(&self, _pair: &str, _df: &mut DataFrame) {}
+
+    fn portfolio_rebalance_enable(&self) -> bool {
+        true
+    }
+    fn portfolio_schedule(&self) -> Option<RebalanceSchedule> {
+        Some(RebalanceSchedule::new(self.rules.anchor_ms, self.rules.interval_ms))
+    }
+    fn portfolio_data(&self) -> PortfolioData {
+        PortfolioData {
+            history_bars: self.rules.history_bars,
+            min_history_bars: self.rules.min_history_bars,
+            long_count: self.rules.declare_slots.then_some(self.rules.long_count),
+            short_count: self.rules.declare_slots.then_some(self.rules.short_count),
+            ..PortfolioData::default()
+        }
+    }
+
+    fn compute_portfolio_target(&self, ctx: &PortfolioContext) -> TargetDecision {
+        let rules = &self.rules;
+        let cycle = (ctx.data_through - rules.anchor_ms).div_euclid(rules.interval_ms);
+        if rules.unavailable_cycles.contains(&cycle) {
+            return TargetDecision::Unavailable("scripted".to_string());
+        }
+        if rules.keep_cycles.contains(&cycle) {
+            return TargetDecision::Keep;
+        }
+        if rules.cash_cycles.contains(&cycle) {
+            return TargetDecision::cash();
+        }
+        let mut moves: Vec<(&str, f64)> = ctx
+            .price_data
+            .iter()
+            .filter(|window| window.len() >= 2)
+            .map(|window| {
+                let closes = &window.frame.close;
+                (window.pair, closes[window.stop - 1] / closes[window.start] - 1.0)
+            })
+            .collect();
+        if moves.len() < rules.long_count + rules.short_count {
+            return TargetDecision::Unavailable("too few pairs".to_string());
+        }
+        moves.sort_by(|left, right| (-left.1).partial_cmp(&-right.1).unwrap().then_with(|| left.0.cmp(right.0)));
+        let chosen: Vec<(&str, f64, PositionSide)> = moves
+            .iter()
+            .take(rules.long_count)
+            .map(|&(pair, change)| (pair, change, PositionSide::Long))
+            .chain(moves.iter().rev().take(rules.short_count).map(|&(pair, change)| (pair, change, PositionSide::Short)))
+            .collect();
+        let raws: Vec<f64> = chosen.iter().map(|(_, change, _)| 1.0 + 10.0 * change.abs()).collect();
+        let total = raws.iter().fold(0.0, |sum, raw| sum + raw);
+        TargetDecision::Allocate {
+            weights: chosen
+                .iter()
+                .zip(&raws)
+                .map(|(&(pair, _, side), raw)| PortfolioWeight {
+                    pair: pair.to_string(),
+                    side,
+                    weight: (1.0 - rules.cash_weight) * raw / total,
+                })
+                .collect(),
+            cash_weight: rules.cash_weight,
+        }
+    }
+
+    fn custom_stop_loss(&self, ctx: &StopLossContext) -> Option<StopLossResult> {
+        let fraction = self.rules.stop_fraction?;
+        if ctx.context != StopLossTakeProfitContext::InitialEntry {
+            return None;
+        }
+        Some(StopLossResult::price_only(ctx.trade.entry_price * (1.0 - side_sign(ctx.side) * fraction)))
+    }
+}
+
 fn floats(value: &Value) -> Vec<f64> {
     value.as_array().unwrap().iter().map(|item| item.as_f64().unwrap()).collect()
 }
@@ -216,8 +349,9 @@ fn run(scenario: &Value) -> BacktestResult {
     // One strategy per run, each on its own timeframe's candles with its own
     // signals, in the order the Python engine was given them.
     let runs = config["strategies"].as_array().unwrap();
+    let epoch_ms = config["start_ms"].as_i64().unwrap();
     let mut entries = Vec::new();
-    let mut strategies = Vec::new();
+    let mut strategies: Vec<Box<dyn IStrategy>> = Vec::new();
     let mut frames = Vec::new();
     for run in runs {
         let strategy_id = run["strategy_id"].as_str().unwrap().to_string();
@@ -250,15 +384,33 @@ fn run(scenario: &Value) -> BacktestResult {
             );
         }
         entries.push(entry);
-        strategies.push(ParityStrategy { rules: Rules::from_fixture(&run["rules"]) });
+        strategies.push(match &run["portfolio"] {
+            Value::Null => Box::new(ParityStrategy { rules: Rules::from_fixture(&run["rules"]) }),
+            rules => Box::new(PortfolioParityStrategy { rules: PortfolioRules::from_fixture(rules, epoch_ms) }),
+        });
     }
     let pairing: Vec<(&dyn IStrategy, &StrategyConfig)> = strategies
         .iter()
         .zip(&entries)
-        .map(|(strategy, entry)| (strategy as &dyn IStrategy, entry))
+        .map(|(strategy, entry)| (strategy.as_ref(), entry))
+        .collect();
+    let quantity_rules: HashMap<String, QuantityRule> = config["instruments"]
+        .as_object()
+        .unwrap()
+        .iter()
+        .map(|(pair, rule)| {
+            let rule = QuantityRule::new(
+                rule["quantity_step"].as_f64(),
+                rule["min_quantity"].as_f64(),
+                rule["min_notional"].as_f64(),
+            )
+            .expect("the fixture declares valid lot constraints");
+            (pair.clone(), rule)
+        })
         .collect();
     Backtester::new(backtest_config)
         .with_funding_series(funding)
+        .with_quantity_rules(quantity_rules)
         .run_with_analyzed_data(&pairing, &frames, None)
         .expect("the scenario runs")
 }
@@ -378,7 +530,7 @@ fn strings(value: &Value) -> Vec<String> {
 #[test]
 fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 4, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 5, "the fixture format changed; update this test with it");
     let trade_fields = strings(&fixture["trade_fields"]);
     let open_only = strings(&fixture["open_only_trade_fields"]);
     let equity_fields = strings(&fixture["equity_fields"]);
@@ -468,7 +620,7 @@ impl IStrategy for ReadsHistoryOnly {
 #[test]
 fn history_start_is_the_python_engines_for_every_budget_case() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 4, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 5, "the fixture format changed; update this test with it");
     let cases = fixture["history_cases"].as_array().unwrap();
     assert!(!cases.is_empty());
 

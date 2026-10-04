@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use crate::data::DataFrame;
+use crate::portfolio::{PortfolioContext, PortfolioData, RebalanceSchedule, TargetDecision};
 use crate::trade::{
     EntryTarget, GridEntry, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade,
 };
@@ -393,6 +394,37 @@ pub trait IStrategy: Send + Sync {
     /// The default implementation is a no-op — only strategies that use
     /// param_schedule implement this.
     fn restore_schedule_params(&self) {}
+
+    /// Whether this strategy holds a portfolio target instead of trading its
+    /// pairs' own signals -- canonical `portfolio_rebalance_enable`. When true,
+    /// the loop runs the portfolio stage for it every candle (see
+    /// `crate::portfolio`) and its pairs skip the entry, addition, exit-signal,
+    /// custom-exit, grid and ranking stages. It must then declare
+    /// `portfolio_schedule` and answer `compute_portfolio_target`.
+    fn portfolio_rebalance_enable(&self) -> bool {
+        false
+    }
+
+    /// When the portfolio rebalances -- canonical `PortfolioStrategy.schedule`
+    /// for an `IntervalSchedule`. Read once, when the run starts.
+    fn portfolio_schedule(&self) -> Option<RebalanceSchedule> {
+        None
+    }
+
+    /// The history and slots a portfolio decision reads -- canonical
+    /// `PortfolioStrategy.data`. Read once, when the run starts.
+    fn portfolio_data(&self) -> PortfolioData {
+        PortfolioData::default()
+    }
+
+    /// One cycle's target -- canonical `PortfolioStrategy.compute_target`.
+    ///
+    /// Asked once per cycle, on the first candle at or after its boundary that
+    /// the strategy's history can decide. State a strategy carries from cycle
+    /// to cycle is its own to keep; nothing is restored for it.
+    fn compute_portfolio_target(&self, _ctx: &PortfolioContext) -> TargetDecision {
+        TargetDecision::Unavailable("strategy does not compute portfolio targets".to_string())
+    }
 
     /// Return the list of grid entries for the current candle
     ///

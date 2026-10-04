@@ -9,7 +9,9 @@ pub const DEFAULT_WARMUP_BARS: usize = 1000;
 
 use crate::candle_cache::CandleCache;
 use crate::data::{self, DataFrame, FundingRateData};
+use crate::portfolio::{PortfolioBook, PortfolioCandle};
 use crate::position_manager::{AdjustResult, PositionManager};
+use crate::quantity::QuantityRule;
 use crate::risk_manager::RiskManager;
 use crate::strategy::{AdjustPositionContext, EntryCandidate, ExitContext, IStrategy, ParamScheduleEntry, StopLossContext, TakeProfitContext, TradeContext};
 use crate::trade::{EquityPoint, FundingEvent, GridEntry, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade};
@@ -209,6 +211,10 @@ pub struct Backtester {
     config: BacktestConfig,
     /// Funding series supplied by the caller (pair → series).
     funding_series: HashMap<String, FundingRateData>,
+    /// Lot constraints per pair, for portfolio sizing (pair → rule).
+    quantity_rules: HashMap<String, QuantityRule>,
+    /// Series portfolio strategies read beside their pairs ((pair, timeframe) → frame).
+    auxiliary_frames: HashMap<(String, String), DataFrame>,
 }
 
 /// Groups ranking candidates by strategy. The order in which each strategy's
@@ -272,7 +278,7 @@ fn schedule_analyzed_keys(strategy: &dyn IStrategy, schedule: &[ParamScheduleEnt
 ///
 /// Returns true if hit.
 #[allow(clippy::too_many_arguments)]
-fn handle_stop_loss(
+pub(crate) fn handle_stop_loss(
     pm: &mut PositionManager,
     strategy: &dyn IStrategy,
     global_pi: usize,
@@ -572,7 +578,29 @@ fn handle_take_profit(
 
 impl Backtester {
     pub fn new(config: BacktestConfig) -> Self {
-        Self { config, funding_series: HashMap::new() }
+        Self {
+            config,
+            funding_series: HashMap::new(),
+            quantity_rules: HashMap::new(),
+            auxiliary_frames: HashMap::new(),
+        }
+    }
+
+    /// The caller supplies each pair's lot constraints -- the canonical
+    /// instrument's `quantity_step`, `min_quantity` and `min_notional`. Only a
+    /// portfolio transaction reads them; a pair without one trades continuous
+    /// units.
+    pub fn with_quantity_rules(mut self, rules: HashMap<String, QuantityRule>) -> Self {
+        self.quantity_rules = rules;
+        self
+    }
+
+    /// The caller supplies the series portfolio strategies declare in
+    /// `PortfolioData::additional_data`, keyed by `(pair, timeframe)`. A declared
+    /// series missing here fails the run before it starts.
+    pub fn with_auxiliary_frames(mut self, frames: HashMap<(String, String), DataFrame>) -> Self {
+        self.auxiliary_frames = frames;
+        self
     }
 
     /// The caller supplies the funding series instead of a file. If
@@ -912,6 +940,18 @@ impl Backtester {
         let has_analyzed_variants = strategy_analyzed_keys.iter().any(|keys| !keys.is_empty());
         let mut prev_set_key: Vec<Option<String>> = vec![None; n_strategies];
 
+        // Portfolio strategies: their declarations are read once, and their
+        // pairs skip the individual lifecycle stages.
+        let mut portfolios = PortfolioBook::new(
+            strategies,
+            &self.config.timeframe,
+            &pair_to_global_idx,
+            &self.quantity_rules,
+            &self.auxiliary_frames,
+        )?;
+        let portfolio_owned = portfolios.owned();
+        let has_portfolios = portfolio_owned.iter().any(|owned| *owned);
+
         // 9. Call bot_start.
         for (strategy, _) in strategies.iter() {
             strategy.bot_start(self.config.initial_capital);
@@ -1166,6 +1206,27 @@ impl Backtester {
                 }
             }
 
+            // Portfolio targets are prepared and executed before any position's
+            // own lifecycle -- canonical `rebalance_portfolios`.
+            if has_portfolios {
+                let candle = PortfolioCandle {
+                    strategies,
+                    all_pairs: &all_pairs_ordered,
+                    prices: &prices,
+                    lows: &low_prices,
+                    highs: &high_prices,
+                    market: &market_cache,
+                    current_time,
+                    risk_manager,
+                    frames: &strategy_dfs,
+                    cache: &cache,
+                    cache_indices: &strategy_cache_indices,
+                    step: ci,
+                };
+                portfolios.rebalance(self, &mut pm, &candle, &mut liquidated, &mut cross_pending)?;
+                account_liquidated = is_cross && (!liquidated.is_empty() || cross_pending);
+            }
+
             // The (pair, strategy) pairs that saw a price event this candle, along
             // with their reference price and low/high — canonical `candle_inputs`.
             // The final take-profit stage iterates in this order.
@@ -1233,6 +1294,22 @@ impl Backtester {
                     // A position liquidated this candle (the whole account, if cross)
                     // doesn't move further.
                     if account_liquidated || liquidated.contains(&(global_pi, si)) {
+                        continue;
+                    }
+
+                    // A portfolio strategy's positions follow its target: they see
+                    // this candle's take profit, and nothing of their own signals.
+                    if portfolio_owned[si] {
+                        candle_input_index.insert((global_pi, si), candle_inputs.len());
+                        candle_inputs.push((
+                            global_pi,
+                            si,
+                            local_pi,
+                            cache.open[cache_idx][ci],
+                            cache.low[cache_idx][ci],
+                            cache.high[cache_idx][ci],
+                            df_pi,
+                        ));
                         continue;
                     }
 
@@ -2088,6 +2165,11 @@ impl Backtester {
         })
     }
 
+    /// Whether liquidation is judged on the whole account.
+    pub(crate) fn is_cross_margin(&self) -> bool {
+        matches!(self.config.margin_mode, MarginMode::Cross)
+    }
+
     /// Mirrors the canonical `check_liquidation` — judges current exposure against
     /// this candle's worst price.
     ///
@@ -2097,7 +2179,7 @@ impl Backtester {
     /// liquidation is judged before the stop loss (canonical: "Existing exposure
     /// resolves liquidation before stop loss or any other mutation.").
     #[allow(clippy::too_many_arguments)]
-    fn check_liquidation(
+    pub(crate) fn check_liquidation(
         &self,
         pm: &mut PositionManager,
         strategies: &[(&dyn IStrategy, &StrategyConfig)],

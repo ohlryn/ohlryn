@@ -120,8 +120,8 @@ No private strategies are shipped.
 ## Rust candle-loop core
 
 `crates/ohlryn-engine` is a pure-Rust port of the Python candle loop: event
-order, fills, costs, margin, funding, parameter schedules, grid levels and
-ranking. It has
+order, fills, costs, margin, funding, parameter schedules, grid levels,
+ranking and portfolio rebalancing. It has
 no Python bindings, strategy catalog, config parser or file reader. A provider
 links it, loads the resolved run's candles and funding series itself, supplies
 its own `IStrategy` implementations and projects the result into a canonical
@@ -132,6 +132,17 @@ its own `IStrategy` implementations and projects the result into a canonical
 - The loop never reads a missing funding series as a zero rate; the run fails.
 - `RiskManager` carries the two questions the loop asks of a risk service. The
   service behind the answers is the provider's.
+- A Rust strategy holds a portfolio target the way a Python `PortfolioStrategy`
+  with an `IntervalSchedule` does: it enables `portfolio_rebalance_enable`,
+  declares `portfolio_schedule` and `portfolio_data`, and answers
+  `compute_portfolio_target` once per cycle. The loop runs the canonical
+  portfolio stage before any position's own lifecycle, and the strategy's pairs
+  skip their entry and exit signals. Lot steps and minimums come from
+  `Backtester::with_quantity_rules` and declared auxiliary series from
+  `with_auxiliary_frames`; a missing series fails the run. Targets live for the
+  run only, and state a strategy carries between cycles is its own. The
+  candle-strategy form (`portfolio_request` with `portfolio_weights`) is not
+  ported.
 
 A parity fixture keeps the two loops in step. The Python suite reruns its
 scenarios and requires `crates/ohlryn-engine/tests/fixtures/python_parity.json`
@@ -142,8 +153,14 @@ stops, full take profits, additions, commission, slippage, funding, isolated
 liquidation of longs and shorts, ranked entries under an open-trade budget,
 several strategies on mixed timeframes (prices, stops and resting targets read
 from each pair's finest candle), partial take profits, a cross liquidation left
-pending until a pair without a candle of its own gets one, and per-strategy
-commission, slippage and funding. Parameter schedules, informative timeframes,
+pending until a pair without a candle of its own gets one, per-strategy
+commission, slippage and funding, and portfolio targets: new slots sized from a
+budget the account can only partly fund, slots resized up and down, dropped and
+flipped slots closed, lot steps and minimums leaving dust, cycles skipped for
+too little history, undecidable, kept or in cash, transactions retried within
+their fixed budget, a cycle lost to a liquidation, stops that halt a
+transaction, and a portfolio sharing the account with a signal strategy.
+Parameter schedules, informative timeframes,
 grid levels and a risk service are ported but not yet in the fixture; some have
 unit tests in the crate, and grid levels have none. An intended
 change to Python results rewrites the fixture, and `cargo test` then fails until

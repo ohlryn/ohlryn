@@ -116,8 +116,8 @@ Native abort는 잡을 수 없습니다.
 ## Rust 캔들 루프 코어 {#rust-candle-loop-core}
 
 `crates/ohlryn-engine`은 Python 캔들 루프를 옮긴 순수 Rust 라이브러리입니다.
-이벤트 순서, 체결, 비용, 증거금, 펀딩, parameter schedule, grid 레벨, 랭킹을
-옮겼습니다. Python binding, 전략 catalog, config parser, 파일 reader는 없습니다. Provider가
+이벤트 순서, 체결, 비용, 증거금, 펀딩, parameter schedule, grid 레벨, 랭킹,
+포트폴리오 리밸런스를 옮겼습니다. Python binding, 전략 catalog, config parser, 파일 reader는 없습니다. Provider가
 이 crate를 링크하고, 해석된 run의 캔들과 펀딩 시리즈를 직접 읽고, 자기
 `IStrategy` 구현을 공급하고, 결과를 canonical `RunArtifact`로 옮깁니다. 호출자가
 공급할 것은 crate README에 있습니다.
@@ -127,6 +127,16 @@ Native abort는 잡을 수 없습니다.
 - 루프는 없는 펀딩 시리즈를 0 요율로 읽지 않고 run을 실패시킵니다.
 - `RiskManager`는 루프가 risk service에 묻는 두 질문입니다. 답을 내는 service는
   provider의 것입니다.
+- Rust 전략은 `IntervalSchedule`을 쓰는 Python `PortfolioStrategy`와 같은 방식으로
+  포트폴리오 목표를 듭니다. `portfolio_rebalance_enable`을 켜고,
+  `portfolio_schedule`과 `portfolio_data`를 선언하고, 주기마다 한 번
+  `compute_portfolio_target`에 답합니다. 루프는 포지션 각자의 라이프사이클보다 먼저
+  canonical 포트폴리오 단계를 돌리고, 그 전략의 종목은 자기 진입·청산 신호를
+  건너뜁니다. 수량 step과 최소값은 `Backtester::with_quantity_rules`에서, 선언한
+  보조 시계열은 `with_auxiliary_frames`에서 받습니다. 빠진 시계열은 run을
+  실패시킵니다. 목표는 run 안에서만 살고, 전략이 주기 사이에 들고 가는 상태는
+  전략의 것입니다. Candle 전략 형태(`portfolio_request`와 `portfolio_weights`)는
+  옮기지 않았습니다.
 
 대조 fixture가 두 루프를 맞춰 둡니다. Python suite는 시나리오를 다시 돌려
 `crates/ohlryn-engine/tests/fixtures/python_parity.json`이 현재 Python 엔진과
@@ -135,7 +145,12 @@ Native abort는 잡을 수 없습니다.
 전량 익절, 증액, 수수료, 슬리피지, 펀딩, 롱·숏 격리 증거금 청산, 보유 한도 아래
 랭킹 진입, 혼합 timeframe의 여러 전략(가격·손절·걸린 익절을 종목의 가장 촘촘한
 candle로 판정), 부분 익절, 자기 candle이 없는 종목을 candle이 올 때까지 보류하는
-교차 증거금 청산, 전략별 수수료·슬리피지·펀딩을 다룹니다. Parameter schedule,
+교차 증거금 청산, 전략별 수수료·슬리피지·펀딩, 그리고 포트폴리오 목표를 다룹니다.
+포트폴리오 시나리오는 계좌가 일부만 댈 수 있는 예산으로 정한 신규 슬롯, 슬롯의
+증감, 빠지거나 방향이 바뀐 슬롯의 청산, dust를 남기는 수량 step과 최소값, 이력
+부족·결정 불가·유지·현금으로 건너뛴 주기, 고정 예산 안에서 다시 시도하는 거래,
+청산으로 잃은 주기, 거래를 멈추게 하는 손절, 신호 전략과 계좌를 나눠 쓰는
+포트폴리오입니다. Parameter schedule,
 informative timeframe, grid 레벨, risk service는 옮겼지만 아직 fixture에 없습니다.
 일부는 crate 단위 테스트가 있고 grid 레벨은 없습니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
 루프가 따라올 때까지 `cargo test`가 실패합니다:

@@ -23,6 +23,12 @@ signal both sides are handed cannot differ between them. Everything the
 strategy does decide (stake, leverage, stops, targets, additions, ranking) is a
 fixed rule written the same way in ``crates/ohlryn-engine/tests/python_parity.rs``.
 
+A run may instead hold a portfolio target. Its strategy decides each cycle from
+the closes it is shown, by a rule both sides write the same way, and the loop's
+portfolio stage walks the account to that target -- sizing, lot steps and
+minimums (the scenario's instruments), closes, resizes and the transaction's
+budget are what those scenarios hold the Rust stage to.
+
 Rewrite the fixture with ``uv run python -m tests._rust_engine_parity``.
 """
 
@@ -42,9 +48,16 @@ from ohlryn.backtest.engine import Backtester, StrategyRun
 from ohlryn.backtest.engine.data import HistoricalDataSource
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.positions import _proportional_component
-from ohlryn.backtest.spec import CostModelSpec, FundingCostSpec
+from ohlryn.backtest.spec import CostModelSpec, FundingCostSpec, InstrumentSpec, InstrumentType
 from ohlryn.models.trade import PositionSide, StopLossTakeProfitContext, TakeProfitRequest
-from ohlryn.strategy import IStrategy
+from ohlryn.strategy import (
+    IntervalSchedule,
+    IStrategy,
+    PortfolioData,
+    PortfolioStrategy,
+    PortfolioWeight,
+    TargetDecision,
+)
 from ohlryn.warmup import resolve_warmup_budget
 
 FIXTURE_PATH = (
@@ -55,7 +68,7 @@ FIXTURE_PATH = (
     / "fixtures"
     / "python_parity.json"
 )
-FIXTURE_VERSION = 4
+FIXTURE_VERSION = 5
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _TIMEFRAME = "1h"
@@ -131,6 +144,35 @@ class StrategyRules:
 
 
 @dataclass(frozen=True)
+class PortfolioRules:
+    """The decisions a portfolio parity strategy makes, identical on both sides.
+
+    Cycles are ``interval_hours`` apart from ``anchor_hours`` past the epoch and
+    counted from that anchor. A cycle listed as unavailable, kept or in cash
+    answers that way; any other ranks its pairs by the move from the first to
+    the last close it is shown, longs the best ``long_count`` and shorts the
+    worst ``short_count``, each weighted ``1 + 10 * |move|`` within the
+    invested ``1 - cash_weight``. With ``declare_slots`` the strategy also
+    declares those counts, and a target must fill them exactly. A fresh slot's
+    stop sits ``stop_fraction`` from its fill.
+    """
+
+    leverage: int
+    interval_hours: int
+    anchor_hours: int
+    history_bars: int
+    min_history_bars: int
+    long_count: int
+    short_count: int
+    cash_weight: float
+    stop_fraction: float | None = None
+    unavailable_cycles: tuple[int, ...] = ()
+    keep_cycles: tuple[int, ...] = ()
+    cash_cycles: tuple[int, ...] = ()
+    declare_slots: bool = True
+
+
+@dataclass(frozen=True)
 class Run:
     """One strategy of a scenario: its id, timeframe, pairs and rules."""
 
@@ -142,6 +184,8 @@ class Run:
     # (commission, slippage, funding) for this strategy alone; the run's
     # rates apply when unset.
     costs: tuple[float, float, bool] | None = None
+    # A portfolio target in place of the signal rules.
+    portfolio: PortfolioRules | None = None
 
 
 @dataclass(frozen=True)
@@ -174,6 +218,9 @@ class Scenario:
     # whichever timeframe the pair's strategy trades -- for scenarios about
     # what a step does to a position with no candle of its own there.
     holds: tuple[tuple[str, int], ...] = field(default_factory=tuple)
+    # (pair, quantity step, minimum quantity, minimum notional) the instrument
+    # registry declares; with any, every pair is declared.
+    instruments: tuple[tuple[str, float | None, float | None, float | None], ...] = ()
 
     def strategy_runs(self) -> tuple[Run, ...]:
         return self.runs or (Run(_STRATEGY_ID, self.base_timeframe, self.pairs, self.rules),)
@@ -375,6 +422,199 @@ SCENARIOS: tuple[Scenario, ...] = (
                 ("BBB/USDT:USDT",),
                 StrategyRules(20, 0.45, 0.5, None, None),
                 capital_weight=0.5,
+            ),
+        ),
+    ),
+    Scenario(
+        name="portfolio_rebalance_long_short",
+        description=(
+            "A long/short portfolio target over four perpetuals, rebalanced every six "
+            "hours: cycles skipped for too little history and for an undecidable cycle, "
+            "a kept cycle, a cycle in cash, new slots sized from a budget the account "
+            "can only partly fund, slots resized up and down, dropped and flipped slots "
+            "closed, lot steps and minimums leaving dust, funding, and stops that halt "
+            "a transaction until the next target."
+        ),
+        rules=StrategyRules(2, 0.0, 0.0, None, None),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT", "DDD/USDT:USDT"),
+        candles=240,
+        seed=31337,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.1,
+        runs=(
+            Run(
+                "portfolio",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT", "DDD/USDT:USDT"),
+                StrategyRules(2, 0.0, 0.0, None, None),
+                portfolio=PortfolioRules(
+                    leverage=2,
+                    interval_hours=6,
+                    anchor_hours=1,
+                    history_bars=8,
+                    min_history_bars=10,
+                    long_count=2,
+                    short_count=1,
+                    cash_weight=0.0,
+                    stop_fraction=0.03,
+                    unavailable_cycles=(5,),
+                    keep_cycles=(8,),
+                    cash_cycles=(12,),
+                    declare_slots=False,
+                ),
+            ),
+        ),
+        instruments=(
+            ("AAA/USDT:USDT", 0.01, None, 5.0),
+            ("BBB/USDT:USDT", 0.1, 1.0, None),
+            ("CCC/USDT:USDT", None, None, None),
+            ("DDD/USDT:USDT", 0.001, None, None),
+        ),
+    ),
+    Scenario(
+        name="portfolio_retries_under_its_own_costs",
+        description=(
+            "The long/short portfolio charged its own higher commission and slippage, "
+            "which the transaction's spend estimate does not price, and a minimum "
+            "quantity on one pair: transactions left short of their target retry on "
+            "later candles within their fixed budget and amounts, a target whose slot "
+            "is below the minimum is not entered, and a kept cycle after one does not "
+            "enter it either."
+        ),
+        rules=StrategyRules(2, 0.0, 0.0, None, None),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT", "DDD/USDT:USDT"),
+        candles=240,
+        seed=31337,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.1,
+        runs=(
+            Run(
+                "portfolio",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT", "DDD/USDT:USDT"),
+                StrategyRules(2, 0.0, 0.0, None, None),
+                costs=(0.002, 0.001, True),
+                portfolio=PortfolioRules(
+                    leverage=2,
+                    interval_hours=6,
+                    anchor_hours=1,
+                    history_bars=8,
+                    min_history_bars=10,
+                    long_count=2,
+                    short_count=1,
+                    cash_weight=0.0,
+                    stop_fraction=0.03,
+                    unavailable_cycles=(5,),
+                    keep_cycles=(15,),
+                    cash_cycles=(12,),
+                    declare_slots=False,
+                ),
+            ),
+        ),
+        instruments=(
+            ("AAA/USDT:USDT", 0.01, None, 5.0),
+            ("BBB/USDT:USDT", 0.1, 1.0, None),
+            ("CCC/USDT:USDT", None, None, None),
+            ("DDD/USDT:USDT", 0.001, 24.0, None),
+        ),
+    ),
+    Scenario(
+        name="portfolio_cycle_lost_to_a_liquidation",
+        description=(
+            "The long/short portfolio at 8x under isolated margin: a crash liquidates a "
+            "held long on the first candle of a cycle whose target keeps it, so that "
+            "target is not entered on that candle or any later one of the cycle, and the "
+            "next cycle keeps it, which does not enter it either."
+        ),
+        rules=StrategyRules(8, 0.0, 0.0, None, None),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT", "DDD/USDT:USDT"),
+        candles=240,
+        seed=31337,
+        margin_mode="isolated",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.1,
+        shocks=(("AAA/USDT:USDT", 139, 0.8),),
+        runs=(
+            Run(
+                "portfolio",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT", "DDD/USDT:USDT"),
+                StrategyRules(8, 0.0, 0.0, None, None),
+                portfolio=PortfolioRules(
+                    leverage=8,
+                    interval_hours=6,
+                    anchor_hours=1,
+                    history_bars=8,
+                    min_history_bars=10,
+                    long_count=2,
+                    short_count=1,
+                    cash_weight=0.0,
+                    unavailable_cycles=(5,),
+                    keep_cycles=(24,),
+                    cash_cycles=(12,),
+                    declare_slots=False,
+                ),
+            ),
+        ),
+        instruments=(
+            ("AAA/USDT:USDT", 0.01, None, 5.0),
+            ("BBB/USDT:USDT", 0.1, 1.0, None),
+            ("CCC/USDT:USDT", None, None, None),
+            ("DDD/USDT:USDT", 0.001, None, None),
+        ),
+    ),
+    Scenario(
+        name="portfolio_beside_a_signal_strategy",
+        description=(
+            "An hourly portfolio target and a 15-minute signal strategy sharing the "
+            "account and two pairs: the portfolio's pairs ignore their own signals, "
+            "both strategies draw on one capital, the portfolio rebalances on the "
+            "first quarter-hour of its cycle and its budget is its weight of the "
+            "whole account's equity."
+        ),
+        rules=StrategyRules(2, 0.0, 0.0, None, None),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT"),
+        candles=960,
+        seed=4242,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=False,
+        signal_probability=0.05,
+        base_timeframe="15m",
+        runs=(
+            Run(
+                "portfolio",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT"),
+                StrategyRules(3, 0.0, 0.0, None, None),
+                capital_weight=0.6,
+                portfolio=PortfolioRules(
+                    leverage=3,
+                    interval_hours=4,
+                    anchor_hours=0,
+                    history_bars=6,
+                    min_history_bars=6,
+                    long_count=1,
+                    short_count=1,
+                    cash_weight=0.0,
+                    stop_fraction=0.04,
+                ),
+            ),
+            Run(
+                "signals",
+                "15m",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(2, 0.3, 0.02, 0.03, 0.03),
+                capital_weight=0.4,
             ),
         ),
     ),
@@ -699,8 +939,81 @@ def _parity_strategy(
     return RankingParityStrategy
 
 
-def run_scenario(scenario: Scenario) -> dict[str, Any]:
-    """Run one scenario through the Python engine and project its results."""
+def _portfolio_strategy(rules: PortfolioRules) -> type[IStrategy]:
+    anchor = _EPOCH + timedelta(hours=rules.anchor_hours)
+    interval = timedelta(hours=rules.interval_hours)
+
+    class PortfolioParityStrategy(PortfolioStrategy):
+        custom_leverage = rules.leverage
+        can_short = True
+        data = PortfolioData(
+            history_bars=rules.history_bars,
+            min_history_bars=rules.min_history_bars,
+            long_count=rules.long_count if rules.declare_slots else None,
+            short_count=rules.short_count if rules.declare_slots else None,
+        )
+        schedule = IntervalSchedule(anchor=anchor, interval=interval)
+
+        async def compute_target(self, context):
+            cycle = (context.data_through - anchor) // interval
+            vars(self).setdefault("decisions", []).append(cycle)
+            if cycle in rules.unavailable_cycles:
+                return TargetDecision.unavailable("scripted")
+            if cycle in rules.keep_cycles:
+                return TargetDecision.keep()
+            if cycle in rules.cash_cycles:
+                return TargetDecision.cash()
+            moves = []
+            for pair in sorted(context.price_data):
+                closes = context.price_data[pair]["close"]
+                if len(closes) >= 2:
+                    moves.append((pair, float(closes.iloc[-1]) / float(closes.iloc[0]) - 1))
+            if len(moves) < rules.long_count + rules.short_count:
+                return TargetDecision.unavailable("too few pairs")
+            ranked = sorted(moves, key=lambda move: (-move[1], move[0]))
+            chosen = [(pair, move, PositionSide.LONG) for pair, move in ranked[: rules.long_count]]
+            chosen += [
+                (pair, move, PositionSide.SHORT) for pair, move in ranked[::-1][: rules.short_count]
+            ]
+            raws = [1 + 10 * abs(move) for _, move, _ in chosen]
+            total = sum(raws)
+            return TargetDecision.allocate(
+                tuple(
+                    PortfolioWeight(pair, side, (1 - rules.cash_weight) * raw / total)
+                    for (pair, _, side), raw in zip(chosen, raws, strict=True)
+                ),
+                cash_weight=rules.cash_weight,
+            )
+
+        async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+            if context != StopLossTakeProfitContext.INITIAL_ENTRY or rules.stop_fraction is None:
+                return None
+            sign = 1.0 if side == PositionSide.LONG else -1.0
+            return trade.entry_price * (1 - sign * rules.stop_fraction)
+
+    return PortfolioParityStrategy
+
+
+def _instruments(scenario: Scenario) -> list[InstrumentSpec] | None:
+    if not scenario.instruments:
+        return None
+    return [
+        InstrumentSpec(
+            id=pair,
+            currency=pair.split("/")[0],
+            settlement_currency="QUOTE",
+            instrument_type=InstrumentType.PERPETUAL,
+            multiplier=1,
+            quantity_step=step,
+            min_quantity=minimum,
+            min_notional=notional,
+        )
+        for pair, step, minimum, notional in scenario.instruments
+    ]
+
+
+def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
+    """Run one scenario through the Python engine."""
 
     candles, signals = build_inputs(scenario)
     funding = build_funding(scenario)
@@ -742,10 +1055,14 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
             StrategyRun(
                 timeframe=run.timeframe,
                 pairs=list(run.pairs),
-                strategy_cls=_parity_strategy(
-                    run.rules,
-                    {pair: candles[run.timeframe][pair]["date"] for pair in run.pairs},
-                    signals[run.strategy_id],
+                strategy_cls=(
+                    _portfolio_strategy(run.portfolio)
+                    if run.portfolio is not None
+                    else _parity_strategy(
+                        run.rules,
+                        {pair: candles[run.timeframe][pair]["date"] for pair in run.pairs},
+                        signals[run.strategy_id],
+                    )
                 ),
                 strategy_id=run.strategy_id,
                 capital_weight=run.capital_weight,
@@ -772,8 +1089,22 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
         },
         pair_session_map=session_map,
         data_provider=source,
+        instruments=_instruments(scenario),
     )
     trades, equity = backtester.run()
+    return backtester, trades, equity
+
+
+def run_scenario(scenario: Scenario) -> dict[str, Any]:
+    """Run one scenario through the Python engine and project its results."""
+
+    candles, signals = build_inputs(scenario)
+    funding = build_funding(scenario)
+    runs = scenario.strategy_runs()
+    step = _TIMEFRAME_STEPS[scenario.base_timeframe]
+    first = _EPOCH
+    last = _EPOCH + (scenario.candles - 1) * step
+    backtester, trades, equity = simulate(scenario)
     return {
         "name": scenario.name,
         "description": scenario.description,
@@ -787,6 +1118,10 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
             "margin_mode": scenario.margin_mode,
             "maintenance_margin_rate": scenario.maintenance_margin_rate,
             "apply_funding_fee": scenario.apply_funding_fee,
+            "instruments": {
+                pair: {"quantity_step": step, "min_quantity": minimum, "min_notional": notional}
+                for pair, step, minimum, notional in scenario.instruments
+            },
             "strategies": [
                 {
                     "strategy_id": run.strategy_id,
@@ -794,6 +1129,7 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
                     "pairs": list(run.pairs),
                     "capital_weight": run.capital_weight,
                     "rules": _rules(run.rules),
+                    "portfolio": None if run.portfolio is None else _portfolio_rules(run.portfolio),
                     "costs": None
                     if run.costs is None
                     else {
@@ -829,6 +1165,24 @@ def _rules(rules: StrategyRules) -> dict[str, Any]:
         "max_additions": rules.max_additions,
         "max_open_trades": rules.max_open_trades,
         "take_profit_percent": rules.take_profit_percent,
+    }
+
+
+def _portfolio_rules(rules: PortfolioRules) -> dict[str, Any]:
+    return {
+        "leverage": rules.leverage,
+        "interval_hours": rules.interval_hours,
+        "anchor_hours": rules.anchor_hours,
+        "history_bars": rules.history_bars,
+        "min_history_bars": rules.min_history_bars,
+        "long_count": rules.long_count,
+        "short_count": rules.short_count,
+        "cash_weight": rules.cash_weight,
+        "stop_fraction": rules.stop_fraction,
+        "unavailable_cycles": list(rules.unavailable_cycles),
+        "keep_cycles": list(rules.keep_cycles),
+        "cash_cycles": list(rules.cash_cycles),
+        "declare_slots": rules.declare_slots,
     }
 
 
