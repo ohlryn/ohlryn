@@ -291,6 +291,7 @@ def strategy_settings(
     config_path: Path,
     execution_policy: LiveOrderPolicy | None = None,
     manifest: bool = False,
+    informative_timeframes: tuple[str, ...] | None = None,
 ) -> SharedStrategyConfig:
     """Read one strategy out of a bot document, defaults and all.
 
@@ -306,6 +307,12 @@ def strategy_settings(
     substitution ``ohlryn.config`` makes when it publishes the run -- rather
     than the authoring ``instruments`` field a bare or full declaration is
     still derived from.
+
+    A run artifact never states ``live.informative_timeframes``: informative
+    series are acquired only by a live run, so a backtest spec leaves them out.
+    ``informative_timeframes`` supplies the series the run being compared with
+    declares, which a timeframe-map ``required_history_bars`` is read against.
+    It applies to a manifest entry only; an authored document states its own.
     """
 
     strategy_id = _text(entry.get("id"), "bot config strategy id")
@@ -344,7 +351,9 @@ def strategy_settings(
     # one would be two places to write it.
     calendar = _calendar(entry.get("calendar"), label)
 
-    requirements = _entry_requirements(entry, live, label)
+    requirements = _entry_requirements(
+        entry, live, label, informative_timeframes if manifest else None
+    )
     instrument_ids = (
         _manifest_instrument_ids(entry.get("instrument_ids"), label)
         if manifest
@@ -455,7 +464,10 @@ def _instrument_universe(value: object, label: str) -> InstrumentUniverse | None
 
 
 def _entry_requirements(
-    entry: Mapping[str, Any], live: Mapping[str, Any], label: str
+    entry: Mapping[str, Any],
+    live: Mapping[str, Any],
+    label: str,
+    declared_informative: tuple[str, ...] | None = None,
 ) -> StrategyDataRequirements:
     """What candles this strategy needs, however the entry chose to say it.
 
@@ -468,12 +480,15 @@ def _entry_requirements(
     """
 
     primary = _timeframe(entry.get("timeframe"), f"{label} timeframe")
-    informative = live.get("informative_timeframes", [])
-    if not isinstance(informative, list):
-        raise LiveConfigError(f"{label} live informative_timeframes must be an array")
-    informative_timeframes = tuple(
-        _timeframe(value, f"{label} live informative_timeframes") for value in informative
-    )
+    if declared_informative is not None:
+        informative_timeframes = declared_informative
+    else:
+        informative = live.get("informative_timeframes", [])
+        if not isinstance(informative, list):
+            raise LiveConfigError(f"{label} live informative_timeframes must be an array")
+        informative_timeframes = tuple(
+            _timeframe(value, f"{label} live informative_timeframes") for value in informative
+        )
     bars = _history_bars(
         entry.get("required_history_bars", live.get("required_history_bars", 0)),
         (primary, *informative_timeframes),

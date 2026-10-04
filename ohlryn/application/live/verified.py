@@ -260,6 +260,7 @@ def _require_resolved_config_match(
             root=shared.verified_run or shared.path.parent,
             config_path=shared.path,
             manifest=True,
+            informative_timeframes=shared.requirements.informative_timeframes,
         )
     except LiveConfigError as exc:
         raise LiveVerificationError(

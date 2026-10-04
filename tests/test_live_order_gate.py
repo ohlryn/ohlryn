@@ -504,6 +504,61 @@ def test_a_run_published_with_history_in_its_live_block_still_verifies(tmp_path:
     assert compose_live_run(composition.config).gate.orders_enabled
 
 
+_INFORMATIVE = ["4h", "1d"]
+_HISTORY_MAP = {"1h": 6000, "4h": 150, "1d": 80}
+
+
+def _with_informative_history(tmp_path: Path, budget: int | dict[str, int]):
+    """An authorized run whose live document adds informative series.
+
+    The run's resolved spec states the history budget beside ``timeframe`` and
+    never states ``live.informative_timeframes``, which is live-only; the bot
+    document being deployed states both.
+    """
+
+    composition = _authorized_composition(tmp_path)
+    path = composition.config.config_path
+    document = json.loads(path.read_text())
+    document["strategies"][0]["required_history_bars"] = budget
+    document["strategies"][0]["live"]["informative_timeframes"] = _INFORMATIVE
+    path.write_text(json.dumps(document))
+    manifest_path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    (entry,) = manifest["spec"]["strategies"]
+    entry["required_history_bars"] = budget
+    manifest_path.write_text(json.dumps(manifest))
+    return path, manifest_path
+
+
+def test_a_timeframe_map_budget_resolves_against_the_live_informative_series(
+    tmp_path: Path,
+) -> None:
+    path, _ = _with_informative_history(tmp_path, _HISTORY_MAP)
+
+    assert compose_live_run(load_live_run_config(path)).gate.orders_enabled
+
+
+def test_a_scalar_budget_with_informative_series_still_verifies(tmp_path: Path) -> None:
+    path, _ = _with_informative_history(tmp_path, 1000)
+
+    assert compose_live_run(load_live_run_config(path)).gate.orders_enabled
+
+
+def test_a_timeframe_map_run_is_still_refused_when_a_compared_setting_differs(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.errors import LiveVerificationError
+
+    path, manifest_path = _with_informative_history(tmp_path, _HISTORY_MAP)
+    manifest = json.loads(manifest_path.read_text())
+    (entry,) = manifest["spec"]["strategies"]
+    entry["strategy_params"] = {**entry["strategy_params"], "lookback": 21}
+    manifest_path.write_text(json.dumps(manifest))
+
+    with pytest.raises(LiveVerificationError, match="resolved parameters"):
+        compose_live_run(load_live_run_config(path))
+
+
 def test_orders_require_a_manifest_with_strategy_settings(tmp_path: Path) -> None:
     from ohlryn.application.live.errors import LiveVerificationError
 
