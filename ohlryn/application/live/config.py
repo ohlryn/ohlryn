@@ -43,6 +43,11 @@ from ohlryn.backtest.engine.market import MarketType
 #: strategy in its bot document. See ``_with_environment_verified_run``.
 VERIFIED_RUN_ENV = "OHLRYN_VERIFIED_RUN"
 
+#: The environment variable that turns on memory diagnostics for one run. Named
+#: here, not in ``memory_diagnostics``, because the runner reads it to decide
+#: whether to import that module at all.
+MEMORY_DIAGNOSTICS_ENV = "OHLRYN_MEMORY_DIAGNOSTICS"
+
 #: What `ohlryn live run` prints once recovery has passed and every strategy has
 #: started. A deploy waits for it in the journal of the restarted unit: a process
 #: that is merely alive may still be on its way to refusing its checkpoint.

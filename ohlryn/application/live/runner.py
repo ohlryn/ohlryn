@@ -31,7 +31,11 @@ from typing import Any, Protocol, cast
 
 from ohlryn.application.accounts import AccountLock, account_fingerprint_of
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
-from ohlryn.application.live.config import LIVE_RUN_READY_LINE, load_live_run_config
+from ohlryn.application.live.config import (
+    LIVE_RUN_READY_LINE,
+    MEMORY_DIAGNOSTICS_ENV,
+    load_live_run_config,
+)
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.control_runner import (
     CommandOwner,
@@ -251,29 +255,48 @@ async def run_live_application(
     strategy's own exception, left to surface with its own traceback.
     """
 
-    config = load_live_run_config(
-        config_path, live=live, runtime_directory=runtime_directory, workspace=workspace
-    )
-    # Installed here rather than by the command, because everything it needs is
-    # in the config and this is the first moment the config exists. Only when a
-    # level is asked for: a host that embedded this function owns its own
-    # logging, and taking its root logger over uninvited would move its lines
-    # somewhere it did not choose. The command always asks.
-    if log_level is not None:
-        configure_runtime_logging(config, level=log_level)
-    composition = compose_live_run(config)
-    for line in describe(composition):
-        print(line)
+    # Before anything of this run exists, so the config, the venue and the
+    # strategies are all allocated under tracemalloc -- and imported only when
+    # asked, so a run without the variable never loads the module or tracemalloc.
+    diagnostics = None
+    if os.environ.get(MEMORY_DIAGNOSTICS_ENV):
+        from ohlryn.application.live.memory_diagnostics import MemoryDiagnostics
 
-    application = LiveApplication(composition, clock=clock or SystemClock())
-    for service in attach(application) if attach is not None else ():
-        application.attach(service)
-    # Printed rather than logged: the deploy reads this line from the journal
-    # to tell a restart that took from one still on its way to failing, and a
-    # log level or a notifier that keeps its own lines must not hide it.
-    summary = await application.run(
-        max_ticks=max_ticks, on_ready=lambda: print(LIVE_RUN_READY_LINE, flush=True)
-    )
+        diagnostics = MemoryDiagnostics.from_environment(
+            os.environ[MEMORY_DIAGNOSTICS_ENV], variable=MEMORY_DIAGNOSTICS_ENV
+        )
+    try:
+        config = load_live_run_config(
+            config_path, live=live, runtime_directory=runtime_directory, workspace=workspace
+        )
+        # Installed here rather than by the command, because everything it needs is
+        # in the config and this is the first moment the config exists. Only when a
+        # level is asked for: a host that embedded this function owns its own
+        # logging, and taking its root logger over uninvited would move its lines
+        # somewhere it did not choose. The command always asks.
+        if log_level is not None:
+            configure_runtime_logging(config, level=log_level)
+        composition = compose_live_run(config)
+        for line in describe(composition):
+            print(line)
+
+        application = LiveApplication(composition, clock=clock or SystemClock())
+        for service in attach(application) if attach is not None else ():
+            application.attach(service)
+
+        def ready() -> None:
+            # Printed rather than logged: the deploy reads this line from the
+            # journal to tell a restart that took from one still on its way to
+            # failing, and a log level or a notifier that keeps its own lines
+            # must not hide it.
+            print(LIVE_RUN_READY_LINE, flush=True)
+            if diagnostics is not None:
+                diagnostics.start_snapshots()
+
+        summary = await application.run(max_ticks=max_ticks, on_ready=ready)
+    finally:
+        if diagnostics is not None:
+            diagnostics.stop()
     if summary.unmanaged_orders:
         print(f"unmanaged orders observed and left untouched: {summary.unmanaged_orders}")
     print(

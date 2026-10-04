@@ -1429,6 +1429,100 @@ def test_a_run_says_it_is_ready_only_once_every_strategy_has_started(
     assert capsys.readouterr().out.splitlines().count(LIVE_RUN_READY_LINE) == 1
 
 
+@pytest.mark.parametrize("value", [None, ""])
+def test_a_run_without_the_memory_variable_neither_traces_nor_loads_the_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str | None
+) -> None:
+    import threading
+    import tracemalloc
+
+    module = "ohlryn.application.live.memory_diagnostics"
+    monkeypatch.delitem(sys.modules, module, raising=False)
+    if value is None:
+        monkeypatch.delenv("OHLRYN_MEMORY_DIAGNOSTICS", raising=False)
+    else:
+        monkeypatch.setenv("OHLRYN_MEMORY_DIAGNOSTICS", value)
+    started: list[object] = []
+    monkeypatch.setattr(tracemalloc, "start", lambda *a, **k: started.append(a))
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    assert started == []
+    assert not tracemalloc.is_tracing()
+    assert module not in sys.modules
+    assert all(t.name != "memory-diagnostics" for t in threading.enumerate())
+
+
+def test_a_run_with_the_memory_variable_traces_from_before_the_venue_and_reports_at_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import tracemalloc
+
+    from ohlryn.application.live import composition
+
+    monkeypatch.setenv("OHLRYN_MEMORY_DIAGNOSTICS", "frames=3")
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+    tracing_when_composed: list[tuple[bool, int]] = []
+    compose = composition.compose_live_run
+
+    def watched(*args, **kwargs):
+        tracing_when_composed.append((tracemalloc.is_tracing(), tracemalloc.get_traceback_limit()))
+        return compose(*args, **kwargs)
+
+    monkeypatch.setattr("ohlryn.application.live.runner.compose_live_run", watched)
+
+    try:
+        with caplog.at_level(logging.INFO, logger="ohlryn.live.memory"):
+            assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+        assert tracing_when_composed == [(True, 3)]
+        assert "memory snapshot #1 (ready)" in caplog.text
+        assert "memory diagnostics: 3 frames per allocation" in caplog.text
+        # Stopped with the run, so a host that embedded it is left as it was.
+        assert not tracemalloc.is_tracing()
+    finally:
+        if tracemalloc.is_tracing():  # pragma: no cover - only if the assertions above failed
+            tracemalloc.stop()
+
+
+def test_a_snapshot_that_raises_never_reaches_the_trading_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import tracemalloc
+
+    monkeypatch.setenv("OHLRYN_MEMORY_DIAGNOSTICS", "1")
+    monkeypatch.setattr(
+        tracemalloc, "take_snapshot", lambda: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+
+    try:
+        with caplog.at_level(logging.INFO, logger="ohlryn.live.memory"):
+            assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+        assert any(
+            r.levelno == logging.WARNING and "snapshot" in r.getMessage()
+            for r in caplog.records
+            if r.name == "ohlryn.live.memory"
+        )
+    finally:
+        if tracemalloc.is_tracing():  # pragma: no cover
+            tracemalloc.stop()
+
+
+def test_a_memory_variable_it_cannot_read_refuses_the_run_before_it_opens_anything(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import tracemalloc
+
+    monkeypatch.setenv("OHLRYN_MEMORY_DIAGNOSTICS", "intervall=300")
+    config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+
+    assert "OHLRYN_MEMORY_DIAGNOSTICS" in capsys.readouterr().err
+    assert not tracemalloc.is_tracing()
+
+
 def test_observation_failure_never_becomes_a_trading_dependency(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
