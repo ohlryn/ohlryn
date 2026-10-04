@@ -158,6 +158,7 @@ class FakeBinance:
     klines_last: datetime | None = None
     klines_step: timedelta = timedelta(days=1)
     klines_status: int = 200
+    klines_error_body: dict[str, Any] | None = None
     page_ceiling: int | None = None
     onboard_date: datetime | None = None
     symbol: str = "BTCUSDT"
@@ -208,6 +209,8 @@ class FakeBinance:
 
     def _serve_klines(self, request: httpx.Request) -> httpx.Response:
         if self.klines_status != 200:
+            if self.klines_error_body is not None:
+                return httpx.Response(self.klines_status, json=self.klines_error_body)
             return httpx.Response(self.klines_status)
         if self.klines_first is None or self.klines_last is None:
             return httpx.Response(200, json=[])

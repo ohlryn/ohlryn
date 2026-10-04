@@ -23,7 +23,7 @@ from typing import Any, Final
 
 import pandas as pd
 
-from ohlryn.acquisition.errors import AcquisitionError
+from ohlryn.acquisition.errors import AcquisitionError, HttpRefusal, UnlistedSymbolError
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch
 
@@ -33,6 +33,8 @@ FUTURES_KLINES_URL: Final = "https://fapi.binance.com/fapi/v1/klines"
 _MILLISECOND = timedelta(milliseconds=1)
 _OPEN_TIME = 0
 _LAST_CANDLE_FIELD = 5
+_BAD_REQUEST = 400
+_INVALID_SYMBOL_CODE = -1121
 
 
 def fetch_klines(
@@ -90,16 +92,23 @@ def _read_page(
     policy: TransferPolicy,
     sleep: Any,
 ) -> list[list[Any]]:
-    body = fetch(
-        client,
-        url,
-        policy=policy,
-        params=params,
-        # A klines endpoint has no notion of an absent resource; a 404 here is
-        # a fault, not the "this segment was never published" the archive means.
-        absent_statuses=frozenset(),
-        sleep=sleep,
-    )
+    try:
+        body = fetch(
+            client,
+            url,
+            policy=policy,
+            params=params,
+            # A klines endpoint has no notion of an absent resource; a 404 here is
+            # a fault, not the "this segment was never published" the archive means.
+            absent_statuses=frozenset(),
+            sleep=sleep,
+        )
+    except HttpRefusal as exc:
+        if _is_invalid_symbol(exc):
+            raise UnlistedSymbolError(
+                f"{params['symbol']} is not a symbol of {url} (code -1121, Invalid symbol)"
+            ) from exc
+        raise
     if body is None:  # pragma: no cover - unreachable while absent_statuses is empty
         return []
     try:
@@ -109,6 +118,18 @@ def _read_page(
     if not isinstance(payload, list):
         raise AcquisitionError(f"klines response from {url} is not a list of candles")
     return payload
+
+
+def _is_invalid_symbol(refusal: HttpRefusal) -> bool:
+    """Whether a 400 is Binance's "this symbol does not exist" (code -1121)."""
+
+    if refusal.status != _BAD_REQUEST:
+        return False
+    try:
+        payload = json.loads(refusal.body)
+    except ValueError:
+        return False
+    return isinstance(payload, dict) and payload.get("code") == _INVALID_SYMBOL_CODE
 
 
 def _open_time_of(row: Any) -> int:

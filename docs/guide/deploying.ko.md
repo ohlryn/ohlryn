@@ -237,6 +237,15 @@ Ohlryn은 bot 문서, 전략 source와 설치된 CLI의 정확한 엔진 wheel�
 로컬 데이터 root(설정된 경우 `OHLRYN_ROOT` 우선)를 snapshot해 사용한다.
 필요한 로컬 봉·펀딩 파일이 없으면 실패하며, 서버 데이터를 복사하거나 자동 다운로드하지 않는다.
 
+서버 데이터 점검은 불완전한 이유를 가리되 한 가지 예외를 둔다. `live.instrument_universe`를
+선언한 전략의 고정 `instruments`는 과거 snapshot일 뿐이고 live는 거래소가 trading으로
+공개한 종목을 거래한다. 이런 전략만 요구하는 종목은 source가 채울 수 없다고 확정하면
+후보를 실패시키지 않고 `WARNING excluded` 줄을 남긴 채 **제외**한다. 확정 근거는 Binance
+klines의 `-1121 Invalid symbol`(상장폐지 계약)이거나 거래소의 현재 상장 목록이 더 이상
+거래하지 않는 경우다. 그 밖의 불완전(gap, 요청 실패, 아직 받지 않은 데이터)은 그대로
+실패하며, 고정 전략도 쓰는 종목은 제외하지 않고, 제외하고 남은 종목이 없는 universe
+전략은 실패한다. 제외된 종목은 서버 데이터 지문에 파일을 더하지 않는다.
+
 원격 봇은 대상용 capsule도 별도로 만든다. 두 capsule의 엔진 commit·wheel bytes,
 전략 source, bot 문서와 dependency lock은 같아야 한다. 플랫폼에 따라 선택된 의존성과
 capsule digest는 구분해서 보존한다. 서버는 자신의 `<OHLRYN_ROOT>/data`에 부족한

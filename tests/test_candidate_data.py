@@ -151,3 +151,259 @@ def test_private_progress_keeps_candidate_data_stdout_as_one_json_result(
     assert list(json.loads(captured.out)) == ["as_of", "data_digest", "files"]
     assert "ohlryn-progress:" in captured.err
     assert "data 1/1:" not in captured.err
+
+
+_UNIVERSE = {
+    "source": "exchange",
+    "quote": "USDT",
+    "contract": "perpetual",
+    "status": "trading",
+    "refresh_interval_seconds": 300,
+}
+_LIVE_PAIR = "BTC/USDT:USDT"
+_GONE_PAIR = "AERGO/USDT:USDT"
+_ENDED_PAIR = "1000BTTC/USDT:USDT"
+
+
+def _skip_fixture(tmp_path: Path, monkeypatch, *, strategies: list[dict], unavailable: dict):
+    """A candidate document plus fake acquisition answering per pair.
+
+    ``unavailable`` maps a pair to the ``UnavailableSegment`` its acquisition
+    reports; every other pair is acquired completely. ``trading`` lists what
+    the venue's current listing still trades.
+    """
+
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps({"cost_model": {"funding": True}, "strategies": strategies}), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(data={"exchange": "binance", "market_type": "crypto"}),
+    )
+    first = datetime(2024, 1, 1, tzinfo=UTC)
+    calls: list[str] = []
+    funded: list[str] = []
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+        calls.append(f"{pair} {timeframe}")
+        path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame = pd.DataFrame({"date": [pd.Timestamp(first)], "close": [100.0]})
+        segments, gaps = unavailable.get(pair, ((), ()))
+        if not segments and not gaps:
+            frame.to_feather(path)
+        return SimpleNamespace(
+            frame=frame if not segments else frame.iloc[0:0],
+            complete=not segments and not gaps,
+            written=True,
+            unavailable_segments=segments,
+            remaining_gaps=gaps,
+        )
+
+    def funding(pair, *, data_dir, venue, start, end, as_of):
+        funded.append(pair)
+        path = resolve_series_destination(
+            pair, "8h", "funding_rate", data_dir=data_dir, venue=venue
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame({"date": [pd.Timestamp(first)], "funding_rate": [0.001]}).to_feather(path)
+        return SimpleNamespace(complete=True, written=True)
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
+    return config, calls, funded
+
+
+def _universe_strategy(*pairs: str, strategy_id: str = "sampletrend") -> dict:
+    return {
+        "id": strategy_id,
+        "instruments": list(pairs),
+        "timeframe": "1d",
+        "live": {"instrument_universe": _UNIVERSE},
+    }
+
+
+def _unlisted(pair: str):
+    from ohlryn.acquisition.result import UnavailableSegment
+
+    segment = UnavailableSegment(f"Binance klines {pair}", "Invalid symbol (-1121)", unlisted=True)
+    return ((segment,), ())
+
+
+def _trading(monkeypatch, *pairs: str) -> list[list[str]]:
+    asked: list[list[str]] = []
+
+    def listing(_venue, requested):
+        asked.append(list(requested))
+        return frozenset(pair for pair in requested if pair in pairs)
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.trading_pairs", listing)
+    return asked
+
+
+def test_universe_strategy_skips_an_instrument_the_source_says_is_unlisted(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    config, calls, funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_GONE_PAIR, _LIVE_PAIR)],
+        unavailable={_GONE_PAIR: _unlisted(_GONE_PAIR)},
+    )
+
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert list(result["files"]) == [
+        "binance/futures/BTC_USDT_USDT-1d-futures.feather",
+        "binance/futures/BTC_USDT_USDT-8h-funding_rate.feather",
+    ]
+    assert funded == [_LIVE_PAIR]
+    assert f"excluded {_GONE_PAIR}" in capsys.readouterr().err
+
+
+def test_a_skipped_instrument_is_dropped_from_every_timeframe(tmp_path: Path, monkeypatch) -> None:
+    strategy = _universe_strategy(_GONE_PAIR, _LIVE_PAIR)
+    strategy["live"]["informative_timeframes"] = ["4h"]
+    config, calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[strategy],
+        unavailable={_GONE_PAIR: _unlisted(_GONE_PAIR)},
+    )
+
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert all("AERGO" not in name for name in result["files"])
+    # The first unlisted answer settles the instrument: nothing more is asked.
+    assert [call for call in calls if call.startswith(_GONE_PAIR)] == [f"{_GONE_PAIR} 1d"]
+
+
+def test_universe_strategy_skips_an_incomplete_instrument_the_venue_no_longer_trades(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    # 1000BTTC still serves its old candles, so nothing says "invalid symbol";
+    # the unfillable span is a tail the venue no longer lists a market for.
+    tail = ((datetime(2022, 4, 12, tzinfo=UTC), datetime(2024, 1, 1, tzinfo=UTC)),)
+    config, _calls, funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_ENDED_PAIR, _LIVE_PAIR)],
+        unavailable={_ENDED_PAIR: ((), tail)},
+    )
+    asked = _trading(monkeypatch, _LIVE_PAIR)
+
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert all("1000BTTC" not in name for name in result["files"])
+    assert funded == [_LIVE_PAIR]
+    assert asked == [sorted([_ENDED_PAIR, _LIVE_PAIR])]
+    assert f"excluded {_ENDED_PAIR}" in capsys.readouterr().err
+
+
+def test_an_incomplete_instrument_the_venue_still_trades_fails_the_candidate(
+    tmp_path: Path, monkeypatch
+) -> None:
+    tail = ((datetime(2023, 1, 1, tzinfo=UTC), datetime(2024, 1, 1, tzinfo=UTC)),)
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_LIVE_PAIR, "ETH/USDT:USDT")],
+        unavailable={"ETH/USDT:USDT": ((), tail)},
+    )
+    _trading(monkeypatch, _LIVE_PAIR, "ETH/USDT:USDT")
+
+    with pytest.raises(ValueError, match="candidate candle data incomplete: ETH/USDT:USDT 1d"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_a_fixed_strategy_never_skips_an_unlisted_instrument(tmp_path: Path, monkeypatch) -> None:
+    fixed = {"id": "fixed", "instruments": [_GONE_PAIR], "timeframe": "1d"}
+    config, _calls, _funded = _skip_fixture(
+        tmp_path, monkeypatch, strategies=[fixed], unavailable={_GONE_PAIR: _unlisted(_GONE_PAIR)}
+    )
+
+    with pytest.raises(ValueError, match="candidate candle data incomplete: AERGO"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_an_instrument_a_fixed_strategy_also_needs_is_not_skipped(
+    tmp_path: Path, monkeypatch
+) -> None:
+    fixed = {"id": "fixed", "instruments": [_GONE_PAIR], "timeframe": "1d"}
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_GONE_PAIR, _LIVE_PAIR), fixed],
+        unavailable={_GONE_PAIR: _unlisted(_GONE_PAIR)},
+    )
+
+    with pytest.raises(ValueError, match="candidate candle data incomplete: AERGO"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_a_universe_strategy_with_nothing_left_after_skipping_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_GONE_PAIR)],
+        unavailable={_GONE_PAIR: _unlisted(_GONE_PAIR)},
+    )
+
+    with pytest.raises(ValueError, match="no instrument left"):
+        prepare_candidate_data(
+            config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+        )
+
+
+def test_a_delisted_binance_symbol_is_excluded_through_the_real_acquisition_path(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    import httpx
+    from _binance_fixtures import FakeBinance
+
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps({"strategies": [_universe_strategy(_GONE_PAIR, _LIVE_PAIR)]}), encoding="utf-8"
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(data={"exchange": "binance", "market_type": "crypto"}),
+    )
+    fake = FakeBinance(
+        archives={},
+        checksums={},
+        klines_first=datetime(2017, 1, 1, tzinfo=UTC),
+        klines_last=datetime(2024, 1, 1, tzinfo=UTC),
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.params.get("symbol") == "AERGOUSDT":
+            return httpx.Response(400, json={"code": -1121, "msg": "Invalid symbol."})
+        return fake.handle(request)
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance.open_client",
+        lambda _policy: httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+
+    assert list(result["files"]) == ["binance/futures/BTC_USDT_USDT-1d-futures.feather"]
+    assert f"excluded {_GONE_PAIR}" in capsys.readouterr().err

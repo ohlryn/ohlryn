@@ -186,7 +186,7 @@ def fetch(
             elif response.status_code in absent_statuses:
                 return None
             elif response.status_code not in _RETRYABLE_STATUSES:
-                raise HttpRefusal(response.status_code, url)
+                raise HttpRefusal(response.status_code, url, bytes(response.content))
             else:
                 last_failure = f"HTTP {response.status_code}"
                 retry_after = _retry_after_seconds(response.headers)

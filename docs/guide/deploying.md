@@ -260,6 +260,19 @@ inside a local capsule, on a snapshot of the local data root resolved from
 `ohlryn.toml` (or `OHLRYN_ROOT` when set). Missing local candles or funding fail
 the build; this step does not download or copy market data from the server.
 
+The server's data check is stricter than the local one about *why* a series is
+incomplete, with one exception. For a strategy that declares
+`live.instrument_universe`, the fixed `instruments` are only a historical
+snapshot: live trades what the exchange lists as trading. An instrument such
+a strategy alone requires is **excluded with a `WARNING excluded` line** instead
+of failing the candidate when the source positively says nothing can fill it:
+Binance answers its klines with `-1121 Invalid symbol` (a delisted contract),
+or the venue's current listing no longer trades it. Any other incompleteness
+(a gap, a failed request, data not yet downloaded) still fails, an instrument
+any fixed strategy also uses is never excluded, and a universe strategy left
+with no instrument fails. Excluded instruments contribute no files to the
+server data fingerprint.
+
 For a remote bot, a separate capsule is built for the target. Both capsules
 must carry the same engine commit and wheel bytes, strategy source, bot documents
 and dependency lock. Their platform-selected dependencies and capsule digests

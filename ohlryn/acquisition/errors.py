@@ -24,9 +24,22 @@ class HttpRefusal(AcquisitionError):
     venue's rate limiter says stop asking anything, not skip this one.
     """
 
-    def __init__(self, status: int, url: str) -> None:
+    def __init__(self, status: int, url: str, body: bytes = b"") -> None:
         super().__init__(f"HTTP {status} for {url}")
         self.status = status
+        # The refusal's own explanation, kept out of the message: a venue's
+        # error envelope can say *why* (an unknown symbol, say) where the
+        # status alone cannot.
+        self.body = body[:512]
 
 
-__all__ = ["AcquisitionDependencyError", "AcquisitionError", "HttpRefusal"]
+class UnlistedSymbolError(AcquisitionError):
+    """The source stated that the requested symbol does not exist.
+
+    Unlike a refused or failed request this is an answer about the instrument:
+    asking again cannot change it, so a caller may record the instrument as
+    unavailable instead of treating the run as faulty.
+    """
+
+
+__all__ = ["AcquisitionDependencyError", "AcquisitionError", "HttpRefusal", "UnlistedSymbolError"]

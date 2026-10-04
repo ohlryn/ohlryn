@@ -42,9 +42,23 @@ def _moment(value: object) -> datetime:
     return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
-def _requirements(document: dict) -> tuple[list[tuple[str, str]], set[str]]:
+def _requirements(
+    document: dict,
+) -> tuple[list[tuple[str, str]], set[str], list[set[str]], set[str]]:
+    """What to read, plus which instruments a live exchange universe covers.
+
+    The last two results exist for the one place a missing instrument is
+    tolerable. A strategy declaring ``live.instrument_universe`` trades whatever
+    the exchange lists as trading when it runs, so its fixed ``instruments`` are
+    a historical snapshot: one the exchange no longer carries can never be
+    traded live. Every other strategy needs each of its instruments for its
+    backtest to mean anything.
+    """
+
     candles: set[tuple[str, str]] = set()
     funded: set[str] = set()
+    universes: list[set[str]] = []
+    fixed: set[str] = set()
     for entry in document["strategies"]:
         if "instrument_universe" in entry:
             raise ValueError("candidate data preparation requires fixed strategy instruments")
@@ -56,13 +70,17 @@ def _requirements(document: dict) -> tuple[list[tuple[str, str]], set[str]]:
             *live.get("informative_timeframes", ()),
         }
         pairs = {_instrument_id(item) for item in entry["instruments"]}
+        if live.get("instrument_universe"):
+            universes.append(pairs)
+        else:
+            fixed.update(pairs)
         candles.update((pair, timeframe) for pair in pairs for timeframe in timeframes)
         model = entry.get("cost_model") or document.get("cost_model") or {}
         funding = model.get("funding", False)
         enabled = funding if isinstance(funding, bool) else (funding or {}).get("enabled", False)
         if enabled:
             funded.update(pair for pair in pairs if ":" in pair)
-    return sorted(candles), funded
+    return sorted(candles), funded, universes, fixed
 
 
 @contextmanager
@@ -105,6 +123,15 @@ def ensure_funding_coverage(*args, **kwargs):
     return acquire_funding(*args, **kwargs)
 
 
+def trading_pairs(venue: str, pairs: list[str]) -> frozenset[str]:
+    """The pairs the venue's current listing trades (one public request per market)."""
+
+    from ohlryn.acquisition.binance import trading_binance_pairs
+    from ohlryn.acquisition.bybit import trading_bybit_pairs
+
+    return {"binance": trading_binance_pairs, "bybit": trading_bybit_pairs}[venue](pairs)
+
+
 def prepare_candidate_data(
     config: Path,
     *,
@@ -136,8 +163,14 @@ def prepare_candidate_data(
     start = (
         _moment(spec.data["start"]) if "start" in spec.data else datetime(2017, 1, 1, tzinfo=UTC)
     )
-    candles, funded = _requirements(document)
+    candles, funded, universes, fixed = _requirements(document)
+    # Only an instrument no fixed strategy needs may be left out, and only on
+    # positive evidence that nothing can fill it (see ``unfillable`` below).
+    skippable = set().union(*universes) - fixed
+    excluded: dict[str, str] = {}
+    listing: frozenset[str] | None = None
     paths: set[Path] = set()
+    files_of: dict[str, set[Path]] = {}
     first_by_pair: dict[str, datetime] = {}
     tasks = len(candles) + len(funded)
     _progress(
@@ -150,6 +183,8 @@ def prepare_candidate_data(
         status="running",
     )
     for index, (pair, timeframe) in enumerate(candles, 1):
+        if pair in excluded:
+            continue
         path = resolve_data_file(
             pair,
             timeframe,
@@ -183,13 +218,40 @@ def prepare_candidate_data(
                 pair, timeframe, data_dir=data_dir, venue=venue, as_of=end, start=start
             )
         if not result.complete or result.frame.empty:
-            raise ValueError(
-                f"candidate candle data incomplete: {pair} {timeframe}: "
-                f"{result.unavailable_segments} {result.remaining_gaps}"
+            reason = None
+            if pair in skippable:
+                if any(segment.unlisted for segment in result.unavailable_segments):
+                    reason = "the source reports the symbol does not exist"
+                else:
+                    # An ended market still serves its old candles, so the
+                    # source never says "invalid symbol". The venue's own
+                    # listing then says whether anything could ever fill it.
+                    if listing is None:
+                        listing = trading_pairs(venue, sorted(skippable))
+                    if pair not in listing:
+                        reason = f"{venue} no longer trades it, so its history cannot be completed"
+            if reason is None:
+                raise ValueError(
+                    f"candidate candle data incomplete: {pair} {timeframe}: "
+                    f"{result.unavailable_segments} {result.remaining_gaps}"
+                )
+            excluded[pair] = reason
+            paths -= files_of.pop(pair, set())
+            first_by_pair.pop(pair, None)
+            _progress(
+                f"data {index}/{tasks}: WARNING excluded {pair} {timeframe}: {reason}; "
+                "the candidate is verified without it",
+                location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+                activity=f"{pair} {timeframe}",
+                current=index,
+                total=tasks,
+                status="excluded",
             )
+            continue
         first = result.frame["date"].min().to_pydatetime()
         first_by_pair[pair] = min(first, first_by_pair.get(pair, first))
         paths.add(path)
+        files_of.setdefault(pair, set()).add(path)
         _progress(
             f"data {index}/{tasks}: {pair} {timeframe} ready "
             f"({len(result.frame)} candles, {'updated' if result.written else 'unchanged'})",
@@ -199,7 +261,7 @@ def prepare_candidate_data(
             total=tasks,
             status="updated" if result.written else "unchanged",
         )
-    for index, pair in enumerate(sorted(funded), len(candles) + 1):
+    for index, pair in enumerate(sorted(funded - excluded.keys()), len(candles) + 1):
         path = resolve_series_file(pair, "8h", "funding_rate", data_dir=data_dir, exchange=venue)
         if not acquire:
             if not path.is_file():
@@ -244,6 +306,22 @@ def prepare_candidate_data(
             current=index,
             total=tasks,
             status="updated" if result.written else "unchanged",
+        )
+    for members in universes:
+        if members <= excluded.keys():
+            raise ValueError(
+                "candidate candle data incomplete: a strategy with an instrument universe "
+                f"has no instrument left after excluding {sorted(members)}"
+            )
+    if excluded:
+        _progress(
+            f"data: WARNING {len(excluded)} instruments excluded from the candidate: "
+            + ", ".join(sorted(excluded)),
+            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            activity="Excluded instruments",
+            current=None,
+            total=None,
+            status="excluded",
         )
     files: dict[str, str] = {}
     _progress(

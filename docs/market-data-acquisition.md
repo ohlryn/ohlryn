@@ -592,7 +592,10 @@ is a third thing again.
 `CandleAcquisitionResult` and `SeriesAcquisitionResult` carry all three. One unreadable segment does not
 invalidate a long download, so the candles that did arrive are still written.
 `unavailable_segments` names failed source ranges and `remaining_gaps` names
-gaps that still make the result incomplete. Candle results additionally expose
+gaps that still make the result incomplete. An `UnavailableSegment` has
+`unlisted=True` only when the source itself stated the instrument does not
+exist (Binance klines HTTP 400 `-1121 Invalid symbol`, which no longer raises);
+a failed request never sets it, and every other HTTP error still propagates. Candle results additionally expose
 the non-fatal observed prefix as `leading_shortfall`; it is never mixed into
 `remaining_gaps`. A candle result is `complete` only when its frame is non-empty,
 every source answered, and no interior gap remains. `SeriesAcquisitionResult`

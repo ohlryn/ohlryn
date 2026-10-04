@@ -221,6 +221,35 @@ def test_a_rest_failure_is_not_reinterpreted_as_an_empty_market(tmp_path: Path) 
         _download(tmp_path, fake, pair="BTC/USDT:USDT")
 
 
+def test_an_invalid_symbol_answer_is_an_attested_unavailable_segment(tmp_path: Path) -> None:
+    # A delisted futures symbol is answered with HTTP 400 and code -1121. That
+    # is the source stating the symbol does not exist, not a fault to retry.
+    fake = _fake(_FUTURES_2025)
+    fake.onboard_date = _START
+    fake.klines_status = 400
+    fake.klines_error_body = {"code": -1121, "msg": "Invalid symbol."}
+
+    result = _download(tmp_path, fake, pair="BTC/USDT:USDT")
+
+    assert not result.complete
+    assert [segment.unlisted for segment in result.unavailable_segments] == [True]
+    assert "-1121" in result.unavailable_segments[0].reason
+    assert not result.written
+    assert not resolve_candle_destination(
+        "BTC/USDT:USDT", "1d", data_dir=tmp_path / "data", venue="binance"
+    ).exists()
+
+
+def test_any_other_klines_refusal_still_propagates(tmp_path: Path) -> None:
+    fake = _fake(_FUTURES_2025)
+    fake.onboard_date = _START
+    fake.klines_status = 400
+    fake.klines_error_body = {"code": -1130, "msg": "Invalid data sent for a parameter."}
+
+    with pytest.raises(AcquisitionError, match="HTTP 400"):
+        _download(tmp_path, fake, pair="BTC/USDT:USDT")
+
+
 def test_checksum_verification_can_be_declined_but_only_on_purpose(tmp_path: Path) -> None:
     fake = _fake()
     fake.checksums = {}

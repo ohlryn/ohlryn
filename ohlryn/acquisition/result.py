@@ -17,6 +17,10 @@ class UnavailableSegment:
 
     name: str
     reason: str
+    #: The source stated the instrument itself does not exist (for example
+    #: Binance's ``-1121 Invalid symbol``), so no retry or later run can fill
+    #: this. A transient failure never sets it.
+    unlisted: bool = False
 
 
 @dataclass(frozen=True, slots=True)
