@@ -16,6 +16,7 @@ from uuid import uuid4
 
 from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyStatus
 from ohlryn.application.live.trade_store import (
+    SqliteTradeStore,
     TradeCostSnapshot,
     read_cost_reconcile_snapshot,
     read_live_trade_snapshot,
@@ -194,6 +195,14 @@ class StrategyObservation:
 
 
 @dataclass(frozen=True, slots=True)
+class StrategyPositions:
+    """One strategy's open positions, read without the trades it has closed."""
+
+    strategy_id: str
+    positions: tuple[PositionObservation, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class SafetyObservation:
     """Public-safe operational entry permission and its current incident."""
 
@@ -243,6 +252,14 @@ class LiveObservationSource(Protocol):
     """Whatever can answer for one live runtime, beside it or at a distance."""
 
     async def snapshot(self, *, captured_at: datetime | None = None) -> LiveObservationSnapshot: ...
+
+    def process(
+        self, *, captured_at: datetime | None = None
+    ) -> ObservationValue[ProcessObservation]: ...
+
+    def orders(self) -> ObservationValue[tuple[ManagedOrderObservation, ...]]: ...
+
+    async def positions(self) -> ObservationValue[tuple[StrategyPositions, ...]]: ...
 
 
 class RuntimeObservationReader:
@@ -311,6 +328,43 @@ class RuntimeObservationReader:
                 ),
             ),
         )
+
+    # The snapshot answers every section at once, and two of them read the
+    # whole ledger: every trade ever recorded, three queries apiece, and the
+    # cost backlog besides. A caller that wants one section pays for all of
+    # them -- which is what the console did, several times per screen refresh,
+    # for a tick interval, the resting orders or the open positions. These
+    # answer one section each, with the same value the snapshot would give it.
+
+    def process(
+        self, *, captured_at: datetime | None = None
+    ) -> ObservationValue[ProcessObservation]:
+        """The snapshot's process section: what the recorder holds, checked for cadence."""
+
+        recorded = self._recorded()
+        if recorded is None:
+            return _not_recorded()
+        return _process_value(recorded.process, captured_at=captured_at or datetime.now(UTC))
+
+    def orders(self) -> ObservationValue[tuple[ManagedOrderObservation, ...]]:
+        """The snapshot's orders section, from the coordinator and nothing else."""
+
+        if self._recorded() is None:
+            return _not_recorded()
+        return self._orders(self._orders_of())
+
+    async def positions(self) -> ObservationValue[tuple[StrategyPositions, ...]]:
+        """The snapshot's open positions, read from the open trades alone.
+
+        The same positions the snapshot's strategies section carries, in the
+        same order, but without the closed trades that make up most of a
+        long-running ledger. A strategy holding nothing has no row here, where
+        the snapshot would give it one with no positions.
+        """
+
+        if self._recorded() is None:
+            return _not_recorded()
+        return await _positions_of(self._runtime, self._orders_of())
 
     def _orders(
         self, orders: tuple[ExecutionOrderSnapshot, ...] | None
@@ -534,6 +588,44 @@ async def _strategies_of(
     except (OSError, sqlite3.DatabaseError, KeyError, TypeError, ValueError):
         return ObservationValue(Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_CORRUPT)
     return ObservationValue(Availability.AVAILABLE, strategies)
+
+
+async def _positions_of(
+    runtime: Path, orders: tuple[ExecutionOrderSnapshot, ...] | None
+) -> ObservationValue[tuple[StrategyPositions, ...]]:
+    """`_strategies_of`'s positions, from a query that never reaches a closed trade."""
+
+    path = runtime / "trades.db"
+    if not path.is_file():
+        return ObservationValue(
+            Availability.UNKNOWN, None, AvailabilityReason.ARTIFACT_NOT_RECORDED
+        )
+    try:
+        store = SqliteTradeStore(path, read_only=True)
+        try:
+            trades = await store.get_trades(is_open=True)
+        finally:
+            store.close()
+        by_strategy: dict[str, list[Trade]] = {}
+        for trade in trades:
+            if trade.strategy_id is not None:
+                by_strategy.setdefault(_public_string(trade.strategy_id), []).append(trade)
+        strategies = tuple(
+            StrategyPositions(
+                strategy_id=strategy_id,
+                positions=tuple(_position_of(trade, orders) for trade in owned),
+            )
+            for strategy_id, owned in sorted(by_strategy.items())
+        )
+    except (OSError, sqlite3.DatabaseError, KeyError, TypeError, ValueError):
+        return ObservationValue(Availability.UNAVAILABLE, None, AvailabilityReason.ARTIFACT_CORRUPT)
+    return ObservationValue(Availability.AVAILABLE, strategies)
+
+
+def _not_recorded[T]() -> ObservationValue[T]:
+    """A section of a run that has not started, as the snapshot reports it."""
+
+    return ObservationValue(Availability.UNKNOWN, None, AvailabilityReason.OBSERVATION_NOT_RECORDED)
 
 
 async def _costs_of(runtime: Path) -> ObservationValue[CostReconcileObservation]:
@@ -862,5 +954,6 @@ __all__ = [
     "SafetyObservation",
     "StopProtectionObservation",
     "StrategyObservation",
+    "StrategyPositions",
     "TradeObservation",
 ]

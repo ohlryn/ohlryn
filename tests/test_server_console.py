@@ -2397,3 +2397,305 @@ async def test_reference_identity_staleness_and_refresh_failure_hide_performance
         assert status["reference_reason"] == "reference-refresh-failed"
         assert status["reference_drawdown_pct"] is None
         assert status["reference_failure"]["reason"] == "HTTP 403 funding"
+
+
+def count_whole_ledger_reads(monkeypatch) -> list[object]:
+    """Every read of the whole ledger from here on, one entry per read.
+
+    Counted at the one function every whole-ledger read goes through -- the
+    snapshot reader and the router's own `trades()` both reach it -- so a route
+    that still pays for the whole ledger is caught whichever path it took.
+    """
+
+    from ohlryn.application.live import trade_store
+
+    calls: list[object] = []
+    read = trade_store._read_live_trade_snapshot
+
+    def counted(path):
+        calls.append(path)
+        return read(path)
+
+    monkeypatch.setattr(trade_store, "_read_live_trade_snapshot", counted)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_polled_console_routes_answer_without_reading_the_whole_ledger(runtime, monkeypatch):
+    """BotDetail이 5초마다 묻는 값들은 원장 전체를 읽지 않고 나온다.
+
+    `market()`은 tick 주기만, `active_orders()`·`grids()`는 코디네이터의 주문만,
+    `dashboard()`는 열린 포지션만 쓴다. 예전에는 넷 다 관측 스냅샷 전체 --
+    지금까지 기록된 모든 거래와 거래당 쿼리 셋 -- 를 만들어 그중 한 값을 꺼냈다.
+    닫힌 거래를 하나 같이 두는 것은, 답이 열린 거래만으로 나온다는 것을 보이기
+    위해서다.
+    """
+
+    from ohlryn.live import ExecutionOrderRole, ExecutionOrderSnapshot, ExecutionStatus, OrderSide
+    from ohlryn.models.trade import OrderType, PositionSide, Trade
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        await store.save_trade(
+            Trade(
+                pair="ETH/USDT:USDT",
+                strategy_id="fixture",
+                side=PositionSide.SHORT,
+                entry_date=now - timedelta(days=2),
+                entry_price=50,
+                stake_amount=50,
+                amount=1,
+                leverage=1,
+                is_open=False,
+                exit_date=now - timedelta(days=1),
+                exit_price=40,
+                pnl=10,
+            )
+        )
+    finally:
+        store.close()
+    resting(
+        root,
+        ExecutionOrderSnapshot(
+            client_order_id="fixture:BTC_USDT_USDT:g:2:L:95",
+            order_id="venue-limit",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.LIMIT,
+            amount=3,
+            price=95,
+            reduce_only=False,
+            role=ExecutionOrderRole.PRIMARY,
+            strategy_id="fixture",
+            status=ExecutionStatus.PENDING,
+            cumulative_filled_quantity=0,
+            cumulative_filled_quote=0,
+            average_fill_price=0,
+            created_at=now,
+            updated_at=now,
+            deadline=now + timedelta(hours=1),
+            cancel_requested_at=None,
+            last_fill_at=None,
+            event_sequence=1,
+            tag="2:L:95",
+        ),
+    )
+    reads = count_whole_ledger_reads(monkeypatch)
+    async with client_for(path) as client:
+        bots = await client.get("/api/v1/console/bots")
+        balance = await client.get("/api/v1/console/balance")
+        grid = await client.get("/api/v1/console/grid_orders")
+
+    assert reads == []
+    assert bots.status_code == 200, bots.text
+    assert bots.json()["open_position_count"] == 1
+    assert bots.json()["bots"][0]["position_side"] == "LONG"
+    assert bots.json()["bots"][0]["current_price"] == 110
+    assert bots.json()["availability"]["positions"] == "available"
+    assert balance.status_code == 200, balance.text
+    assert balance.json()["wallet_balance"] == 1000
+    assert grid.status_code == 200, grid.text
+    assert [(row["level"], row["order_id"], row["amount"]) for row in grid.json()] == [
+        (2, "venue-limit", 3)
+    ]
+
+
+@pytest.mark.asyncio
+async def test_risk_reference_is_parsed_once_until_the_file_changes(runtime, monkeypatch):
+    """참조 파일은 바뀌었을 때만 다시 파싱한다.
+
+    파일은 최대 64MB이고 화면은 10초마다 묻는다. 같은 파일을 매번 통째로
+    파싱하던 것을, 연 파일의 inode·mtime·크기가 그대로면 지난 결과로 답하게
+    했다. 바뀐 파일은 새 값으로 답해야 한다 -- producer처럼 이름 바꾸기로
+    교체한 경우와, 손으로 제자리에서 고친 경우 둘 다.
+    """
+
+    import os
+
+    from ohlryn.server.console import risk
+
+    path, root, now = runtime
+    references = root.parent / "references"
+    references.mkdir()
+    reference = references / "fixture.ref.json"
+    document = {**reference_metadata(path, now), "trades": [], "trade_mdd": -3.25}
+    reference.write_text(json.dumps(document))
+
+    parsed: list[int] = []
+
+    class CountingJson:
+        @staticmethod
+        def loads(raw, **kwargs):
+            parsed.append(len(raw))
+            return json.loads(raw, **kwargs)
+
+    monkeypatch.setattr(risk, "json", CountingJson)
+
+    async def drawdown(client):
+        response = await client.get("/api/v1/console/risk_status?config=fixture")
+        assert response.status_code == 200, response.text
+        assert response.json()["availability"]["reference"] == "available"
+        return response.json()["reference_drawdown_pct"]
+
+    async with client_for(path, reference_directory=references) as client:
+        assert await drawdown(client) == -3.25
+        assert await drawdown(client) == -3.25
+        assert len(parsed) == 1
+
+        replacement = references / "fixture.ref.json.tmp"
+        replacement.write_text(json.dumps({**document, "trade_mdd": -4.5}))
+        os.replace(replacement, reference)
+        assert await drawdown(client) == -4.5
+        assert await drawdown(client) == -4.5
+        assert len(parsed) == 2
+
+        reference.write_text(json.dumps({**document, "trade_mdd": -12.75}))
+        assert await drawdown(client) == -12.75
+        assert len(parsed) == 3
+
+
+@pytest.mark.asyncio
+async def test_risk_reference_rewritten_in_place_at_the_same_size_is_read_again(runtime):
+    """같은 크기로 제자리에서 다시 쓴 참조 파일도, 시각이 바뀌었으면 새 값으로 답한다.
+
+    inode와 크기가 그대로이니 이 경우를 가르는 것은 수정 시각뿐이다. 캐시 키에서
+    mtime이 빠지면 이전 문서의 값이 계속 나간다. 시각은 `os.utime`으로 직접
+    옮겨 둔다 -- 파일시스템의 시각 해상도에 이 테스트를 맡기지 않는다.
+    """
+
+    import os
+
+    path, root, now = runtime
+    references = root.parent / "references"
+    references.mkdir()
+    reference = references / "fixture.ref.json"
+    document = {**reference_metadata(path, now), "trades": [], "trade_mdd": -3.25}
+    reference.write_text(json.dumps(document))
+    first = reference.stat()
+
+    async with client_for(path, reference_directory=references) as client:
+        status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
+        assert status["reference_drawdown_pct"] == -3.25
+
+        reference.write_text(json.dumps({**document, "trade_mdd": -4.75}))
+        os.utime(reference, ns=(first.st_atime_ns, first.st_mtime_ns + 5_000_000_000))
+        rewritten = reference.stat()
+        assert (rewritten.st_ino, rewritten.st_size) == (first.st_ino, first.st_size)
+
+        status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
+        assert status["reference_drawdown_pct"] == -4.75
+
+
+def test_risk_status_keeps_a_summary_not_the_reference_it_read(runtime):
+    """상태만 묻는 요청 뒤에 남는 것은 요약이지, 파일 크기에 비례하는 문서가 아니다.
+
+    참조 파일은 전략마다 수십 MB이고, 파싱한 문서는 그 몇 배다. 그걸 프로세스가
+    살아 있는 내내 전략 수만큼 들고 있으면 라이브 봇 서버의 메모리를 다 쓴다.
+    거래 2000건(약 3MB) 문서로 재서, 요청 뒤에 남은 할당이 파일의 수십 분의 일도
+    안 된다는 것을 고정한다.
+    """
+
+    import gc
+    import tracemalloc
+
+    from ohlryn.models.trade import PositionSide, Trade
+    from ohlryn.reference import build_reference_identity
+    from ohlryn.server.console.risk import read_reference_status
+
+    path, root, now = runtime
+    references = root.parent / "references"
+    references.mkdir()
+    rows = [
+        Trade(
+            pair="BTC/USDT:USDT",
+            strategy_id="fixture",
+            side=PositionSide.LONG,
+            entry_date=now - timedelta(days=2, minutes=index),
+            entry_price=100,
+            stake_amount=100,
+            amount=1,
+            leverage=1,
+            is_open=False,
+            exit_date=now - timedelta(days=1),
+            exit_price=110,
+            pnl=10,
+        ).to_dict()
+        for index in range(2000)
+    ]
+    reference = references / "fixture.ref.json"
+    reference.write_text(
+        json.dumps(
+            {
+                **reference_metadata(path, now),
+                "trades": rows,
+                "risk_managed_trades": rows,
+                "equity_curve": [{"equity": 1000 + index} for index in range(2000)],
+            }
+        )
+    )
+    identity = build_reference_identity(json.loads(path.read_text()), "fixture-runtime", "fixture")
+
+    gc.collect()
+    tracemalloc.start()
+    try:
+        before = tracemalloc.get_traced_memory()[0]
+        status = read_reference_status("fixture", references, expected_identity=identity)
+        del status
+        gc.collect()
+        retained = tracemalloc.get_traced_memory()[0] - before
+    finally:
+        tracemalloc.stop()
+
+    assert reference.stat().st_size > 2_000_000
+    assert retained < 100_000, retained
+
+
+def test_risk_trades_answer_is_the_one_whose_key_matched(runtime, monkeypatch):
+    """마지막 거래 답은 키가 맞은 바로 그 항목에서 나온다.
+
+    요청은 워커 스레드에서 돈다. 키를 비교한 뒤 칸을 다시 읽어 답을 꺼내면, 그
+    사이 다른 요청이 넣은 답 -- 다른 페어나 다른 전략의 거래 -- 이 나간다. 비교
+    도중에 칸을 바꿔치는 키로 그 틈을 결정적으로 연다.
+    """
+
+    from ohlryn.reference import build_reference_identity
+    from ohlryn.server.console import risk
+
+    path, root, now = runtime
+    references = root.parent / "references"
+    references.mkdir()
+    (references / "fixture.ref.json").write_text(
+        json.dumps({**reference_metadata(path, now), "trades": []})
+    )
+    identity = build_reference_identity(json.loads(path.read_text()), "fixture-runtime", "fixture")
+    slot: list = [None]
+    monkeypatch.setattr(risk, "_LAST_TRADES", slot)
+    matched = (["matched"], ["matched"])
+    other = (["another request's"], ["another request's"])
+
+    class Matches:
+        def __eq__(self, _other):
+            return True
+
+    class SwapsWhileComparing(Matches):
+        def __eq__(self, _other):
+            slot[0] = ((Matches(),) * 4, other)
+            return True
+
+    slot[0] = ((SwapsWhileComparing(), Matches(), Matches(), Matches()), matched)
+    status = read_reference_status_for(references, identity, pair="BTCUSDT")
+
+    assert (status["vanilla_trades"], status["simulated_trades"]) == (["matched"], ["matched"])
+
+
+def read_reference_status_for(references, identity, **kwargs):
+    from ohlryn.server.console.risk import read_reference_status
+
+    status = read_reference_status(
+        "fixture", references, expected_identity=identity, include_trades="both", **kwargs
+    )
+    assert status["availability"]["reference"] == "available", status["reference_reason"]
+    return status

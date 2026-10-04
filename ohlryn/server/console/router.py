@@ -399,9 +399,10 @@ class _Runtime:
         return selected[0]
 
     async def market(self):
-        snapshot, market = await asyncio.gather(self.observation.snapshot(), self.monitor.read())
-        process = _value("process", snapshot.process)
-        value = _value("market", market)
+        # The tick interval is all this needs from the run, and the recorder
+        # holds it. Asking the whole snapshot for it read the whole ledger.
+        process = _value("process", self.observation.process())
+        value = _value("market", await self.monitor.read())
         if (datetime.now(UTC) - value.captured_at).total_seconds() > max(
             60, process.tick_interval_seconds * 3
         ):
@@ -419,12 +420,11 @@ class _Runtime:
         raise _unavailable("market", "instrument-not-recorded")
 
     async def active_orders(self, pair=None, strategy_id=None):
-        snapshot = await self.observation.snapshot()
-        _value("process", snapshot.process)
+        _value("process", self.observation.process())
         terminal = {"filled", "canceled", "cancelled", "rejected", "expired"}
         return [
             o
-            for o in _value("orders", snapshot.orders)
+            for o in _value("orders", self.observation.orders())
             if o.status.lower() not in terminal
             and (pair is None or o.instrument_id == pair)
             and (strategy_id is None or o.strategy_id == strategy_id)
@@ -460,16 +460,22 @@ class _Runtime:
         return sorted(result, key=lambda item: (item["pair"], item["price"], item["order_id"]))
 
     async def dashboard(self):
-        snapshot, market, control, operator = await asyncio.gather(
-            self.observation.snapshot(), self.monitor.read(), self.control_status(), self.operator()
+        process = _value("process", self.observation.process())
+        # Open positions only: the screen marks which instruments are held and
+        # counts them, and the closed trades the snapshot would also read are
+        # most of a long-running ledger.
+        held, market, control, operator = await asyncio.gather(
+            self.observation.positions(),
+            self.monitor.read(),
+            self.control_status(),
+            self.operator(),
         )
-        process = _value("process", snapshot.process)
         positions_updating = (
             process.status is ProcessStatus.UPDATING
-            and snapshot.strategies.availability is not Availability.AVAILABLE
-            and snapshot.strategies.reason == "runtime-updating"
+            and held.availability is not Availability.AVAILABLE
+            and held.reason == "runtime-updating"
         )
-        strategies = None if positions_updating else _value("positions", snapshot.strategies)
+        strategies = None if positions_updating else _value("positions", held)
         market_snapshot = market.value if market.availability is Availability.AVAILABLE else None
         if market_snapshot and (
             datetime.now(UTC) - market_snapshot.captured_at

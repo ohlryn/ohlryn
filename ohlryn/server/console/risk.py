@@ -2,9 +2,11 @@
 
 import json
 import math
+import os
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from ohlryn.models.trade import Trade
 from ohlryn.reference import assess_reference
@@ -71,6 +73,161 @@ def _invalid_constant(value):
     raise ValueError(f"non-finite-reference-value: {value}")
 
 
+#: The most a reference artifact may be. The producer writes one per strategy
+#: and a long backtest's trade list is most of it.
+_MAX_REFERENCE_BYTES = 64 * 1024 * 1024
+
+#: What `assess_reference` reads from a document. A key the document lacks is
+#: left out rather than set to None, because "absent" is one of the answers.
+_ASSESSED = ("schema_version", "identity", "coverage", "data_start", "data_end", "generated_at")
+
+
+@dataclass(frozen=True, slots=True)
+class _Figures:
+    """The numbers a status answer carries, worked out once per document."""
+
+    trade_count: int
+    has_simulated: bool
+    drawdown: float | None
+    basis: str
+    equity: float | None
+    peak: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class _Summary:
+    """What a status answer needs from one reference document, and nothing else.
+
+    `figures` is None for a document whose trades or curve do not validate.
+    That failure is only an error when the reference is otherwise available, so
+    it is not decided here: such a request reads the file again and raises --
+    on every request, as it did before there was a cache.
+    """
+
+    metadata: dict[str, Any]
+    figures: _Figures | None
+
+
+#: The status summary of each reference file, with the file it came from. The
+#: screen asks for every strategy's status every ten seconds; parsing a file of
+#: up to 64MB for that, on a file the producer only replaces when it refreshes
+#: the reference, was work repeated on an unchanged file. What is kept is the
+#: summary rather than the document: a parsed document is several times the
+#: size of its file, held for as long as the process runs, once per strategy.
+#:
+#: Keyed by the opened file's inode, mtime and size. The producer replaces by
+#: rename, which gives every generation a new inode; a file rewritten in place
+#: changes its mtime. A request may race another to fill an entry, and the
+#: loser has only parsed the same file twice.
+_SUMMARIES: dict[Path, tuple[tuple[int, int, int, int], _Summary]] = {}
+
+#: The trades last asked for, by (file, its stamp, pair, step). The chart asks
+#: again for the same instrument while it is open; one answer is kept for that,
+#: and only for a request naming a pair -- every pair's trades is the document
+#: over again.
+#:
+#: One slot, read once and replaced whole. Requests run on worker threads, and
+#: a check that read the slot again to return it could hand back what another
+#: request had just put there: another pair's trades, or another strategy's.
+_LAST_TRADES: list[tuple[tuple[Any, ...], tuple[list | None, list | None]] | None] = [None]
+
+
+def _clean(symbol):
+    return symbol.split(":", 1)[0].replace("/", "").replace("-", "").upper()
+
+
+def _figures(document: dict[str, Any]) -> _Figures:
+    """The status numbers, validated the way the answer always validated them."""
+
+    trades = _read_trades(document["trades"])
+    managed = _read_trades(document.get("risk_managed_trades", []))
+    curve = document.get("equity_curve") or []
+    equity = peak = drawdown = None
+    basis = "unavailable"
+    if curve:
+        values = [_number(point["equity"]) for point in curve]
+        equity, peak = values[-1], max(values)
+    if document.get("trade_mdd") is not None:
+        drawdown, basis = _number(document["trade_mdd"]), "trade_mdd"
+    elif equity is not None and peak is not None and peak > 0:
+        drawdown, basis = (equity - peak) / peak * 100, "mtm_current"
+    return _Figures(len(trades), bool(managed), drawdown, basis, equity, peak)
+
+
+class _Opened:
+    """One open reference file: its stamp, and its document once someone needs it.
+
+    Everything one request learns comes from this file, not from whatever the
+    name points at by the time it asks again -- the summary and the trades
+    beside it are the same generation.
+    """
+
+    __slots__ = ("_document", "_source", "path", "stamp")
+
+    def __init__(self, path: Path, source: BinaryIO) -> None:
+        status = os.fstat(source.fileno())
+        self.path = path
+        self.stamp = (status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size)
+        self._source = source
+        self._document: dict[str, Any] | None = None
+
+    def document(self) -> dict[str, Any]:
+        if self._document is None:
+            self._source.seek(0)
+            raw = self._source.read(_MAX_REFERENCE_BYTES + 1)
+            if len(raw) > _MAX_REFERENCE_BYTES:
+                raise ValueError("reference-artifact-too-large")
+            document = json.loads(raw, parse_constant=_invalid_constant)
+            if not isinstance(document, dict) or not isinstance(document.get("trades"), list):
+                raise ValueError("invalid-reference-document")
+            self._document = document
+        return self._document
+
+    def summary(self) -> _Summary:
+        cached = _SUMMARIES.get(self.path)
+        if cached is not None and cached[0] == self.stamp:
+            return cached[1]
+        document = self.document()
+        try:
+            figures: _Figures | None = _figures(document)
+        except Exception:
+            figures = None
+        summary = _Summary({key: document[key] for key in _ASSESSED if key in document}, figures)
+        _SUMMARIES[self.path] = (self.stamp, summary)
+        return summary
+
+    def figures(self, summary: _Summary) -> _Figures:
+        # A document whose numbers did not validate raises here, as it did
+        # before there was a summary to keep.
+        return summary.figures or _figures(self.document())
+
+    def trades(self, pair, include_trades) -> tuple[list | None, list | None]:
+        key = (self.path, self.stamp, None if pair is None else _clean(pair), include_trades)
+        last = _LAST_TRADES[0]
+        if pair is not None and last is not None and last[0] == key:
+            return last[1]
+        document = self.document()
+
+        def selected(trade):
+            return pair is None or _clean(trade.pair) == _clean(pair)
+
+        answer = (
+            [_trade(t, simulated=False) for t in _read_trades(document["trades"]) if selected(t)]
+            if include_trades in ("step1", "both")
+            else None,
+            [
+                _trade(t, simulated=True)
+                for t in _read_trades(document.get("risk_managed_trades", []))
+                if selected(t)
+            ]
+            if include_trades in ("step2", "both")
+            else None,
+        )
+        if pair is not None:
+            _LAST_TRADES[0] = (key, answer)
+        return answer
+
+
 def read_reference_status(
     strategy_id: str,
     directory: Path | None,
@@ -133,71 +290,51 @@ def read_reference_status(
     except FileNotFoundError:
         pass
     try:
-        with path.open("rb") as source:
-            raw = source.read(64 * 1024 * 1024 + 1)
+        source = path.open("rb")
     except FileNotFoundError:
+        _SUMMARIES.pop(path, None)
         result.update(has_reference=False, reference_reason="reference-not-found")
         if failure:
             result.update(reference_reason="reference-refresh-failed", reference_failure=failure)
         return result
-    if len(raw) > 64 * 1024 * 1024:
-        raise ValueError("reference-artifact-too-large")
-    document = json.loads(raw, parse_constant=_invalid_constant)
-    if not isinstance(document, dict) or not isinstance(document.get("trades"), list):
-        raise ValueError("invalid-reference-document")
-    result.update(
-        has_reference=False,
-        ref_data_end=document.get("data_end"),
-        ref_generated_at=document.get("generated_at"),
-        reference_identity=document.get("identity"),
-    )
-    state, reason = assess_reference(document, expected_identity)
-    if failure:
-        generated = document.get("generated_at")
-        if generated is None or datetime.fromisoformat(
-            failure["attempted_at"]
-        ) >= datetime.fromisoformat(generated):
-            result.update(reference_reason="reference-refresh-failed", reference_failure=failure)
+    with source:
+        opened = _Opened(path, source)
+        summary = opened.summary()
+        metadata = summary.metadata
+        result.update(
+            has_reference=False,
+            ref_data_end=metadata.get("data_end"),
+            ref_generated_at=metadata.get("generated_at"),
+            reference_identity=metadata.get("identity"),
+        )
+        state, reason = assess_reference(metadata, expected_identity)
+        if failure:
+            generated = metadata.get("generated_at")
+            if generated is None or datetime.fromisoformat(
+                failure["attempted_at"]
+            ) >= datetime.fromisoformat(generated):
+                result.update(
+                    reference_reason="reference-refresh-failed", reference_failure=failure
+                )
+                return result
+        result["availability"]["reference"] = state
+        result["reference_reason"] = reason
+        if state != "available":
             return result
-    result["availability"]["reference"] = state
-    result["reference_reason"] = reason
-    if state != "available":
-        return result
-    trades = _read_trades(document["trades"])
-    managed = _read_trades(document.get("risk_managed_trades", []))
-
-    def selected(trade):
-        def clean(symbol):
-            return symbol.split(":", 1)[0].replace("/", "").replace("-", "").upper()
-
-        return pair is None or clean(trade.pair) == clean(pair)
-
-    curve = document.get("equity_curve") or []
-    equity = peak = drawdown = None
-    basis = "unavailable"
-    if curve:
-        values = [_number(point["equity"]) for point in curve]
-        equity, peak = values[-1], max(values)
-    if document.get("trade_mdd") is not None:
-        drawdown, basis = _number(document["trade_mdd"]), "trade_mdd"
-    elif equity is not None and peak is not None and peak > 0:
-        drawdown, basis = (equity - peak) / peak * 100, "mtm_current"
+        figures = opened.figures(summary)
+        vanilla, simulated = opened.trades(pair, include_trades) if include_trades else (None, None)
     result.update(
         has_reference=True,
-        has_simulated=bool(managed),
-        reference_trade_count=len(trades),
-        ref_data_end=document.get("data_end"),
-        ref_generated_at=document.get("generated_at"),
-        vanilla_trades=[_trade(t, simulated=False) for t in trades if selected(t)]
-        if include_trades in ("step1", "both")
-        else None,
-        simulated_trades=[_trade(t, simulated=True) for t in managed if selected(t)]
-        if include_trades in ("step2", "both")
-        else None,
-        reference_drawdown_pct=drawdown,
-        reference_drawdown_basis=basis,
-        reference_equity=equity,
-        reference_peak=peak,
+        has_simulated=figures.has_simulated,
+        reference_trade_count=figures.trade_count,
+        ref_data_end=metadata.get("data_end"),
+        ref_generated_at=metadata.get("generated_at"),
+        vanilla_trades=vanilla,
+        simulated_trades=simulated,
+        reference_drawdown_pct=figures.drawdown,
+        reference_drawdown_basis=figures.basis,
+        reference_equity=figures.equity,
+        reference_peak=figures.peak,
         reference_reason=None,
         availability={"runtime": "unavailable", "reference": "available"},
     )

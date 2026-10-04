@@ -225,3 +225,101 @@ async def test_a_run_that_stopped_answering_its_cadence_is_still_reported_stale(
     assert snapshot.process.availability is Availability.UNKNOWN
     assert snapshot.process.reason is AvailabilityReason.RUNTIME_STALE
     assert snapshot.orders.availability is Availability.AVAILABLE
+
+
+async def test_narrow_reads_answer_what_the_snapshot_answers(tmp_path: Path) -> None:
+    """콘솔이 값 하나를 얻으려고 스냅샷 전체를 만들지 않게 한 좁은 읽기들.
+
+    `process()`·`orders()`·`positions()`는 스냅샷의 같은 섹션과 같은 답을 해야
+    한다. 다른 것은 읽는 양뿐이다 -- 포지션은 열린 거래만 읽으니, 닫힌 거래만
+    가진 전략은 스냅샷에서는 포지션 없는 행으로, 여기서는 행 없이 나온다.
+    손절 보호는 코디네이터 주문으로 계산하므로 그 주문도 함께 넘겨 비교한다.
+    """
+
+    from dataclasses import replace
+
+    runtime, recorder = await _recorded_runtime(tmp_path, run_id="narrow")
+    await _one_open_trade(runtime)
+    protected = Trade(
+        pair="ETH/USDT:USDT",
+        side=PositionSide.SHORT,
+        entry_price=50.0,
+        amount=2.0,
+        stake_amount=100.0,
+        entry_date=AT,
+        strategy_id="strategy-b",
+        leverage=2,
+        stop_loss=55.0,
+    )
+    protected.set_custom_data("live_position_order_id:vsl", "stop-1")
+    store = SqliteTradeStore(runtime / "trades.db")
+    try:
+        await store.save_trade(protected)
+        await store.save_trade(
+            Trade(
+                pair="SOL/USDT:USDT",
+                side=PositionSide.LONG,
+                entry_price=10.0,
+                amount=1.0,
+                stake_amount=10.0,
+                entry_date=AT,
+                strategy_id="strategy-c",
+                leverage=1,
+                is_open=False,
+                exit_date=AT,
+                exit_price=11.0,
+                pnl=1.0,
+            )
+        )
+    finally:
+        store.close()
+    stop = replace(
+        _order("stop-1"),
+        symbol="ETH/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.STOP_MARKET,
+        amount=2.0,
+        price=55.0,
+        role=ExecutionOrderRole.PROTECTIVE,
+        strategy_id="strategy-b",
+        logical_risk=StrategyRisk.DECREASE,
+        tag=None,
+        last_venue_observed_at=AT,
+    )
+    orders = (_order("resting-1"), stop)
+    reader = RuntimeObservationReader(runtime, recorded=recorder.observation, orders=lambda: orders)
+
+    snapshot = await reader.snapshot(captured_at=AT)
+    positions = await reader.positions()
+
+    assert reader.process(captured_at=AT) == snapshot.process
+    assert reader.orders() == snapshot.orders
+    assert positions.availability is Availability.AVAILABLE
+    assert snapshot.strategies.value is not None and positions.value is not None
+    assert [(s.strategy_id, s.positions) for s in positions.value] == [
+        (s.strategy_id, s.positions) for s in snapshot.strategies.value if s.positions
+    ]
+    assert [s.strategy_id for s in positions.value] == ["strategy-a", "strategy-b"]
+    (protection,) = [p.stop_protection for p in positions.value[1].positions]
+    assert protection is not None and protection.confirmed_quantity == 2.0
+
+
+async def test_narrow_reads_say_what_is_missing_the_way_the_snapshot_does(
+    tmp_path: Path,
+) -> None:
+    """run이 시작 전이거나 원장이 없을 때, 좁은 읽기도 빈 값 대신 이유를 말한다."""
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    unstarted = RuntimeObservationReader(runtime, recorded=lambda: None, orders=lambda: None)
+    for section in (unstarted.process(), unstarted.orders(), await unstarted.positions()):
+        assert section.availability is Availability.UNKNOWN
+        assert section.reason is AvailabilityReason.OBSERVATION_NOT_RECORDED
+        assert section.value is None
+
+    (tmp_path / "started").mkdir()
+    ledgerless, recorder = await _recorded_runtime(tmp_path / "started", run_id="no-ledger")
+    started = RuntimeObservationReader(ledgerless, recorded=recorder.observation, orders=lambda: ())
+    snapshot = await started.snapshot(captured_at=AT)
+    assert await started.positions() == snapshot.strategies
+    assert snapshot.strategies.reason is AvailabilityReason.ARTIFACT_NOT_RECORDED
