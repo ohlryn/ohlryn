@@ -310,19 +310,14 @@ export const BotDetail = () => {
         } catch { /* non-critical: leave referenceTrades empty */ }
     }, [connection, configName, pair, selectionKey, referenceKey]);
 
-    if (!selectedBotDetail) {
-        // Only a failed load says the bot is missing. Before the first load starts,
-        // and between one selection and the next, there is nothing to report yet.
-        return <div className="p-8 text-white">{!isLoading && error ? error : 'Loading...'}</div>;
-    }
-
-    const { status, active_orders, position } = selectedBotDetail;
     const starting = isPending(commands, commandKey.start);
     const stopping = isPending(commands, commandKey.stop);
     const cancellingPairOrders = isPending(commands, commandKey.cancelPairOrders(pair ?? '', configName));
 
-    // Use WS price with fallback to detail's price from REST
-    const livePrice = wsPrice ?? status.current_price;
+    // Use WS price with fallback to detail's price from REST. Kept available
+    // even while the body is loading, since the GLOBAL VIEW tab panel below
+    // (which stays on screen during a switch) uses it too.
+    const livePrice = wsPrice ?? selectedBotDetail?.status.current_price ?? null;
 
     const tabs = [
         { key: 'positions' as const, label: 'Open Positions', count: globalPositions.length },
@@ -343,34 +338,38 @@ export const BotDetail = () => {
                     <div className="flex items-center gap-2">
                         <h1 className="text-lg font-bold tracking-tight">Bots</h1>
                     </div>
-                    <div className="flex gap-1.5">
-                        <button
-                            onClick={() => connectionId && startBot(connectionId)}
-                            disabled={status.is_running || starting}
-                            className={clsx(
-                                "flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all",
-                                status.is_running || starting
-                                    ? "bg-green-900/20 text-green-800 cursor-not-allowed"
-                                    : "bg-green-600 hover:bg-green-500 text-white"
-                            )}
-                        >
-                            <Play className="w-3 h-3" /> {starting ? 'Starting…' : 'Start'}
-                        </button>
-                        <button
-                            onClick={() => connectionId && stopBot(connectionId)}
-                            disabled={!status.is_running || stopping}
-                            className={clsx(
-                                "flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all",
-                                !status.is_running || stopping
-                                    ? "bg-red-900/20 text-red-800 cursor-not-allowed"
-                                    : "bg-red-600 hover:bg-red-500 text-white"
-                            )}
-                        >
-                            <Square className="w-3 h-3" /> {stopping ? 'Stopping…' : 'Stop'}
-                        </button>
+                    {selectedBotDetail && (
+                        <div className="flex gap-1.5">
+                            <button
+                                onClick={() => connectionId && startBot(connectionId)}
+                                disabled={selectedBotDetail.status.is_running || starting}
+                                className={clsx(
+                                    "flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all",
+                                    selectedBotDetail.status.is_running || starting
+                                        ? "bg-green-900/20 text-green-800 cursor-not-allowed"
+                                        : "bg-green-600 hover:bg-green-500 text-white"
+                                )}
+                            >
+                                <Play className="w-3 h-3" /> {starting ? 'Starting…' : 'Start'}
+                            </button>
+                            <button
+                                onClick={() => connectionId && stopBot(connectionId)}
+                                disabled={!selectedBotDetail.status.is_running || stopping}
+                                className={clsx(
+                                    "flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all",
+                                    !selectedBotDetail.status.is_running || stopping
+                                        ? "bg-red-900/20 text-red-800 cursor-not-allowed"
+                                        : "bg-red-600 hover:bg-red-500 text-white"
+                                )}
+                            >
+                                <Square className="w-3 h-3" /> {stopping ? 'Stopping…' : 'Stop'}
+                            </button>
+                        </div>
+                    )}
                     </div>
-                    </div>
-                    <CommandFailure message={failureOf(commands, commandKey.start) ?? failureOf(commands, commandKey.stop)} className="mt-2" />
+                    {selectedBotDetail && (
+                        <CommandFailure message={failureOf(commands, commandKey.start) ?? failureOf(commands, commandKey.stop)} className="mt-2" />
+                    )}
                 </div>
 
                 {/* Stream Status */}
@@ -512,8 +511,10 @@ export const BotDetail = () => {
                 <div className="h-1/3 flex flex-col bg-surface-elevated border-t border-border-subtle">
                     <div className="flex-1 overflow-y-auto p-4">
                         <div className="flex justify-between items-center mb-3">
-                            <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Open Orders ({active_orders.length})</h2>
-                            {active_orders.length > 0 && (
+                            <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider">
+                                Open Orders {selectedBotDetail ? `(${selectedBotDetail.active_orders.length})` : ''}
+                            </h2>
+                            {selectedBotDetail && selectedBotDetail.active_orders.length > 0 && (
                                 <button
                                     onClick={() => connectionId && pair && cancelPairOrders(connectionId, pair, configName)}
                                     disabled={cancellingPairOrders}
@@ -523,38 +524,44 @@ export const BotDetail = () => {
                                 </button>
                             )}
                         </div>
-                        <CommandFailure message={failureOf(commands, commandKey.cancelPairOrders(pair ?? '', configName))} className="mb-2" />
-                        <div className="space-y-1.5">
-                            {active_orders.map(order => {
-                                const cancelKey = commandKey.cancelOrder(pair ?? '', order.client_order_id ?? '');
-                                const cancelling = isPending(commands, cancelKey);
-                                return (
-                                <div key={order.order_id} className="bg-surface-overlay border border-border-subtle p-2.5 rounded-lg text-xs flex justify-between items-center">
-                                    <div>
-                                        <span className={order.side === 'BUY' ? "text-green-400 font-semibold" : "text-red-400 font-semibold"}>
-                                            {order.side}
-                                        </span>
-                                        <span className="ml-1.5 text-gray-400">{order.type}</span>
-                                        <div className="text-gray-500 mt-0.5 font-mono">@{order.price} ({order.amount})</div>
-                                    </div>
-                                    <div className="flex items-center gap-2">
-                                        <span className="text-gray-600 text-[10px]">{order.tag || '-'}</span>
-                                        <button
-                                            onClick={() => connectionId && pair && order.client_order_id && cancelOrder(connectionId, pair, { client_order_id: order.client_order_id })}
-                                            disabled={cancelling}
-                                            className="p-0.5 rounded hover:bg-red-500/20 text-gray-600 hover:text-red-400 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-                                            title={cancelling ? 'Cancelling…' : 'Cancel order'}
-                                        >
-                                            {cancelling ? <span className="text-[10px]">…</span> : <X className="w-3.5 h-3.5" />}
-                                        </button>
-                                    </div>
+                        {selectedBotDetail ? (
+                            <>
+                                <CommandFailure message={failureOf(commands, commandKey.cancelPairOrders(pair ?? '', configName))} className="mb-2" />
+                                <div className="space-y-1.5">
+                                    {selectedBotDetail.active_orders.map(order => {
+                                        const cancelKey = commandKey.cancelOrder(pair ?? '', order.client_order_id ?? '');
+                                        const cancelling = isPending(commands, cancelKey);
+                                        return (
+                                        <div key={order.order_id} className="bg-surface-overlay border border-border-subtle p-2.5 rounded-lg text-xs flex justify-between items-center">
+                                            <div>
+                                                <span className={order.side === 'BUY' ? "text-green-400 font-semibold" : "text-red-400 font-semibold"}>
+                                                    {order.side}
+                                                </span>
+                                                <span className="ml-1.5 text-gray-400">{order.type}</span>
+                                                <div className="text-gray-500 mt-0.5 font-mono">@{order.price} ({order.amount})</div>
+                                            </div>
+                                            <div className="flex items-center gap-2">
+                                                <span className="text-gray-600 text-[10px]">{order.tag || '-'}</span>
+                                                <button
+                                                    onClick={() => connectionId && pair && order.client_order_id && cancelOrder(connectionId, pair, { client_order_id: order.client_order_id })}
+                                                    disabled={cancelling}
+                                                    className="p-0.5 rounded hover:bg-red-500/20 text-gray-600 hover:text-red-400 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                                                    title={cancelling ? 'Cancelling…' : 'Cancel order'}
+                                                >
+                                                    {cancelling ? <span className="text-[10px]">…</span> : <X className="w-3.5 h-3.5" />}
+                                                </button>
+                                            </div>
+                                        </div>
+                                        );
+                                    })}
+                                    {selectedBotDetail.active_orders.length === 0 && (
+                                        <div className="text-center text-gray-600 py-4 text-xs">No Active Orders</div>
+                                    )}
                                 </div>
-                                );
-                            })}
-                            {active_orders.length === 0 && (
-                                <div className="text-center text-gray-600 py-4 text-xs">No Active Orders</div>
-                            )}
-                        </div>
+                            </>
+                        ) : (
+                            <div className="text-center text-gray-600 py-4 text-xs">…</div>
+                        )}
                     </div>
                 </div>
 
@@ -584,90 +591,108 @@ export const BotDetail = () => {
 
                 {/* Top: Chart */}
                 <div className="flex-1 min-h-0 relative border-b border-border-subtle bg-surface-base">
-                    {/* Header Bar */}
-                    <div className="absolute top-0 left-0 right-0 z-10 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50">
-                        <div>
-                            <span className="font-bold text-white mr-2">{status.pair}</span>
-                            <span className="text-xs text-gray-500">{status.timeframe} &middot; {status.strategy_name}</span>
-                        </div>
-                        <div className="flex items-center gap-4">
-                            {/* Risk badge + MDD% */}
-                            {riskStatus?.enabled === true && (
-                                <div className="flex items-center gap-1.5">
-                                    <span className="text-xs text-gray-400">Live risk</span>
-                                    {riskStatus.state !== 'normal' && <RiskBadge status={riskStatus} size="sm" />}
-                                    <span className={`font-mono text-xs font-medium ${
-                                        riskStatus.state === 'blocked' ? 'text-red-400' :
-                                        riskStatus.state === 'defensive' ? 'text-yellow-400' : 'text-green-400'
-                                    }`}>
-                                        {riskStatus.drawdown_pct === null ? 'Unavailable' : `${riskStatus.drawdown_pct.toFixed(1)}%`}
-                                    </span>
+                    {selectedBotDetail ? (
+                        <>
+                            {/* Header Bar */}
+                            <div className="absolute top-0 left-0 right-0 z-10 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50">
+                                <div>
+                                    <span className="font-bold text-white mr-2">{selectedBotDetail.status.pair}</span>
+                                    <span className="text-xs text-gray-500">{selectedBotDetail.status.timeframe} &middot; {selectedBotDetail.status.strategy_name}</span>
                                 </div>
-                            )}
-                            {referenceAvailable && riskStatus && (
-                                <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
-                                    {([
-                                        { mode: 'none' as ReferenceMode, label: 'Trades', show: true },
-                                        { mode: 'fullbt' as ReferenceMode, label: 'vs Original', show: riskStatus.has_reference },
-                                        { mode: 'simulated' as ReferenceMode, label: 'vs Protected', show: riskStatus.has_simulated },
-                                    ] as const).filter(item => item.show).map(({ mode, label }) => (
-                                        <button
-                                            key={mode}
-                                            onClick={() => handleReferenceModeChange(mode)}
-                                            className={clsx(
-                                                'px-3 py-1 rounded-md text-xs font-medium transition-colors',
-                                                referenceMode === mode
-                                                    ? 'bg-gray-600 text-white'
-                                                    : 'text-gray-500 hover:text-gray-300'
-                                            )}
-                                        >
-                                            {label}
-                                        </button>
-                                    ))}
+                                <div className="flex items-center gap-4">
+                                    {/* Risk badge + MDD% */}
+                                    {riskStatus?.enabled === true && (
+                                        <div className="flex items-center gap-1.5">
+                                            <span className="text-xs text-gray-400">Live risk</span>
+                                            {riskStatus.state !== 'normal' && <RiskBadge status={riskStatus} size="sm" />}
+                                            <span className={`font-mono text-xs font-medium ${
+                                                riskStatus.state === 'blocked' ? 'text-red-400' :
+                                                riskStatus.state === 'defensive' ? 'text-yellow-400' : 'text-green-400'
+                                            }`}>
+                                                {riskStatus.drawdown_pct === null ? 'Unavailable' : `${riskStatus.drawdown_pct.toFixed(1)}%`}
+                                            </span>
+                                        </div>
+                                    )}
+                                    {referenceAvailable && riskStatus && (
+                                        <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
+                                            {([
+                                                { mode: 'none' as ReferenceMode, label: 'Trades', show: true },
+                                                { mode: 'fullbt' as ReferenceMode, label: 'vs Original', show: riskStatus.has_reference },
+                                                { mode: 'simulated' as ReferenceMode, label: 'vs Protected', show: riskStatus.has_simulated },
+                                            ] as const).filter(item => item.show).map(({ mode, label }) => (
+                                                <button
+                                                    key={mode}
+                                                    onClick={() => handleReferenceModeChange(mode)}
+                                                    className={clsx(
+                                                        'px-3 py-1 rounded-md text-xs font-medium transition-colors',
+                                                        referenceMode === mode
+                                                            ? 'bg-gray-600 text-white'
+                                                            : 'text-gray-500 hover:text-gray-300'
+                                                    )}
+                                                >
+                                                    {label}
+                                                </button>
+                                            ))}
+                                        </div>
+                                    )}
+                                    {referenceMode !== 'none' && (
+                                        <label className="flex items-center gap-1.5 text-[11px] text-gray-500 hover:text-gray-300 cursor-pointer select-none">
+                                            <input
+                                                type="checkbox"
+                                                checked={diffOnly}
+                                                onChange={e => setDiffOnly(e.target.checked)}
+                                                className="w-3 h-3 rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-0 focus:ring-offset-0"
+                                            />
+                                            Diff only
+                                        </label>
+                                    )}
+                                    <div className="font-mono text-white text-lg font-bold tabular-nums">
+                                        {livePrice?.toFixed(selectedBotDetail.status.price_precision)}
+                                    </div>
                                 </div>
-                            )}
-                            {referenceMode !== 'none' && (
-                                <label className="flex items-center gap-1.5 text-[11px] text-gray-500 hover:text-gray-300 cursor-pointer select-none">
-                                    <input
-                                        type="checkbox"
-                                        checked={diffOnly}
-                                        onChange={e => setDiffOnly(e.target.checked)}
-                                        className="w-3 h-3 rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-0 focus:ring-offset-0"
-                                    />
-                                    Diff only
-                                </label>
-                            )}
-                            <div className="font-mono text-white text-lg font-bold tabular-nums">
-                                {livePrice?.toFixed(status.price_precision)}
                             </div>
-                        </div>
-                    </div>
 
-                    <ChartLegend referenceMode={referenceMode} />
-                    <div className="w-full h-full pt-10"> {/* Padding top for header */}
-                        {selectedBotCandles.length > 0 ? (
-                            <TradingChart
-                                data={selectedBotCandles}
-                                currentPrice={livePrice}
-                                liveKline={liveKline}
-                                chartConfig={selectedBotDetail.chart_config}
-                                trades={chartTrades}
-                                gridOrders={chartGridOrders}
-                                position={position}
-                                activeOrders={active_orders}
-                                pricePrecision={status.price_precision}
-                                onTradeClick={(trade, x, y) => setChartPopover({ type: 'live', trade, x, y })}
-                                onRefTradeClick={(trade, x, y) => setChartPopover({ type: 'bt', trade, x, y })}
-                                referenceTrades={referenceTrades}
-                                referenceMode={referenceMode}
-                                diffOnly={diffOnly}
-                            />
-                        ) : (
-                            <div className="h-full flex items-center justify-center text-gray-600">
-                                Loading Chart...
+                            <ChartLegend referenceMode={referenceMode} />
+                            <div className="w-full h-full pt-10"> {/* Padding top for header */}
+                                {selectedBotCandles.length > 0 ? (
+                                    <TradingChart
+                                        data={selectedBotCandles}
+                                        currentPrice={livePrice}
+                                        liveKline={liveKline}
+                                        chartConfig={selectedBotDetail.chart_config}
+                                        trades={chartTrades}
+                                        gridOrders={chartGridOrders}
+                                        position={selectedBotDetail.position}
+                                        activeOrders={selectedBotDetail.active_orders}
+                                        pricePrecision={selectedBotDetail.status.price_precision}
+                                        onTradeClick={(trade, x, y) => setChartPopover({ type: 'live', trade, x, y })}
+                                        onRefTradeClick={(trade, x, y) => setChartPopover({ type: 'bt', trade, x, y })}
+                                        referenceTrades={referenceTrades}
+                                        referenceMode={referenceMode}
+                                        diffOnly={diffOnly}
+                                    />
+                                ) : (
+                                    <div className="h-full flex items-center justify-center text-gray-600">
+                                        Loading Chart...
+                                    </div>
+                                )}
                             </div>
-                        )}
-                    </div>
+                        </>
+                    ) : (
+                        // The selected pair's detail hasn't arrived yet (first load or a
+                        // switch to a different bot). The sidebar and page frame stay up;
+                        // only this area reports the wait, and no command controls for the
+                        // previous selection render here.
+                        <div data-testid="bot-detail-loading" role="status" aria-busy={isLoading} className="h-full flex items-center justify-center text-gray-500 text-sm gap-2">
+                            {/* The error itself is already shown above, in the error banner
+                                that stays in the body regardless of selectedBotDetail. */}
+                            <span>
+                                {!isLoading && error
+                                    ? `Unable to load ${pair ?? 'bot'}`
+                                    : `Loading ${pair ?? ''}${selectedConfig ? ` · ${selectedConfig}` : ''}…`}
+                            </span>
+                        </div>
+                    )}
                 </div>
 
                 {/* Bottom: Tabs & Tables (GLOBAL VIEW) */}
@@ -705,14 +730,22 @@ export const BotDetail = () => {
                             <div className="flex h-full min-h-0">
                                 <div className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col">
                                     <div className="shrink-0">
-                                        <ManualTradingPanel
-                                            currentPosition={selectedGlobalPosition}
-                                            currentPrice={livePrice ?? null}
-                                            onManualEntry={async (side, amt, lev) => !!connectionId && await manualEntry(connectionId, status.pair, side, amt, lev)}
-                                            onManualAdd={async (amt) => !!connectionId && await manualAdd(connectionId, status.pair, amt)}
-                                            onManualReduce={async (amt) => !!connectionId && await manualReduce(connectionId, status.pair, amt)}
-                                            failure={failureOf(commands, commandKey.manual)}
-                                        />
+                                        {selectedBotDetail ? (
+                                            <ManualTradingPanel
+                                                currentPosition={selectedGlobalPosition}
+                                                currentPrice={livePrice ?? null}
+                                                onManualEntry={async (side, amt, lev) => !!connectionId && !!pair && await manualEntry(connectionId, pair, side, amt, lev)}
+                                                onManualAdd={async (amt) => !!connectionId && !!pair && await manualAdd(connectionId, pair, amt)}
+                                                onManualReduce={async (amt) => !!connectionId && !!pair && await manualReduce(connectionId, pair, amt)}
+                                                failure={failureOf(commands, commandKey.manual)}
+                                            />
+                                        ) : (
+                                            // selectedGlobalPosition needs selectedBotDetail.status.pair, so
+                                            // without a detail this panel cannot know the selected pair's real
+                                            // position -- it would otherwise draw as "no position" (entry mode,
+                                            // both sides enabled) regardless of what the pair actually holds.
+                                            <div className="text-center text-gray-600 py-4 text-xs">…</div>
+                                        )}
                                     </div>
                                     <PositionTable
                                         positions={globalPositions}

@@ -290,20 +290,90 @@ describe('BotDetail trade history', () => {
         expect(mockStore.getTrades).toHaveBeenCalledTimes(1);
     });
 
-    it('아직 아무것도 읽지 않았을 때는 Bot not found가 아니라 Loading...을 보인다', () => {
+    it('상세가 없으면 사이드바 봇 목록은 그려지고 본문에만 로딩 표시를 띄운다', () => {
         botStoreState.selectedBotDetail = null;
+        botStoreState.isLoading = true;
         renderBotDetail();
 
-        expect(screen.getByText('Loading...')).toBeInTheDocument();
+        // Sidebar (bot list) and the page frame render even without a detail.
+        expect(screen.getByRole('heading', { name: 'Bots' })).toBeInTheDocument();
+        expect(screen.getByText('BTC/USDT:USDT')).toBeInTheDocument();
         expect(screen.queryByText('Bot not found')).not.toBeInTheDocument();
+
+        // Only the body reports the wait.
+        const loading = screen.getByTestId('bot-detail-loading');
+        expect(loading).toHaveAttribute('aria-busy', 'true');
+        expect(loading.getAttribute('role')).toBe('status');
+
+        // No command controls for the (unresolved) selection render while waiting.
+        expect(screen.queryByRole('button', { name: /^(Start|Stop|Starting…|Stopping…)$/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Cancel All' })).not.toBeInTheDocument();
     });
 
-    it('읽기에 실패해 화면이 없으면 실패 사유를 보인다', () => {
+    it('읽기에 실패해 상세가 없으면 본문에 오류를 보이고 사이드바는 남는다', () => {
         botStoreState.selectedBotDetail = null;
+        botStoreState.isLoading = false;
         botStoreState.error = 'Connection refused';
         renderBotDetail();
 
         expect(screen.getByText('Connection refused')).toBeInTheDocument();
+        expect(screen.getByRole('heading', { name: 'Bots' })).toBeInTheDocument();
+        expect(screen.getByText('BTC/USDT:USDT')).toBeInTheDocument();
+    });
+
+    it('A→B 전환 중에는 사이드바 DOM이 유지되고 A의 명령 버튼이 사라졌다가 B의 상세가 오면 되돌아온다', () => {
+        const detailWithOrder: BotDetailType = {
+            ...selectedBotDetail,
+            active_orders: [{
+                order_id: 'o1', client_order_id: 'c1', pair: 'BTC/USDT:USDT', side: 'BUY', type: 'LIMIT',
+                price: 100, amount: 1, status: 'open', timestamp: '2026-06-20T00:00:00Z',
+                position_effect: null, tag: null, fees: null, slippage: null,
+            }],
+        };
+        botStoreState.selectedBotDetail = detailWithOrder;
+        const view = renderBotDetail();
+        const sidebarHeading = screen.getByRole('heading', { name: 'Bots' });
+        expect(screen.getByRole('button', { name: /Stop/ })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Cancel All' })).toBeInTheDocument();
+
+        // A different selection: the store clears selectedBotDetail (botStore.ts selectBot).
+        botStoreState.selectedBotDetail = null;
+        botStoreState.isLoading = true;
+        view.rerenderRoute();
+
+        // Same sidebar DOM node -- not unmounted/remounted.
+        expect(screen.getByRole('heading', { name: 'Bots' })).toBe(sidebarHeading);
+        expect(screen.getByTestId('bot-detail-loading')).toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: /Stop/ })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'Cancel All' })).not.toBeInTheDocument();
+
+        // B's detail arrives.
+        botStoreState.selectedBotDetail = detailWithOrder;
+        botStoreState.isLoading = false;
+        view.rerenderRoute();
+
+        expect(screen.queryByTestId('bot-detail-loading')).not.toBeInTheDocument();
+        expect(screen.getByRole('button', { name: /Stop/ })).toBeInTheDocument();
+        expect(screen.getByRole('button', { name: 'Cancel All' })).toBeInTheDocument();
+    });
+
+    it('전환 중에는 해당 pair에 포지션이 있어도 수동 주문 패널이 진입 모드로 조작되지 않는다', () => {
+        // selectedGlobalPosition is looked up by selectedBotDetail.status.pair, which
+        // is unavailable while selectedBotDetail is null -- without this guard the
+        // panel would draw "no position" (entry mode, LONG/SHORT both armed) even
+        // though this pair holds a real position.
+        botStoreState.globalPositions = [{
+            pair: 'BTC/USDT:USDT', strategy_id: 'btc_breakout', side: 'LONG',
+            amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
+            unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
+            stop_loss: null, take_profit: null, take_profit_percent: null,
+        }];
+        botStoreState.selectedBotDetail = null;
+        botStoreState.isLoading = true;
+        renderBotDetail();
+
+        expect(screen.queryByRole('button', { name: 'LONG' })).not.toBeInTheDocument();
+        expect(screen.queryByRole('button', { name: 'SHORT' })).not.toBeInTheDocument();
     });
 
     it('start 진행 중에는 Starting…으로 비활성이고, stop 실패 사유를 보인다', () => {
