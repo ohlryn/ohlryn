@@ -89,7 +89,10 @@ CREATE TABLE IF NOT EXISTS trades (
     max_stake_amount REAL NOT NULL,
     nr_of_successful_entries INTEGER NOT NULL,
     nr_of_successful_exits INTEGER NOT NULL,
-    custom_data TEXT
+    custom_data TEXT,
+    entry_account_capital REAL,
+    entry_account_unrealized_pnl REAL,
+    entry_capital_weight REAL
 );
 CREATE INDEX IF NOT EXISTS trades_open ON trades (is_open, pair, strategy_id);
 CREATE TABLE IF NOT EXISTS orders (
@@ -291,6 +294,9 @@ _COLUMNS = (
     "nr_of_successful_entries",
     "nr_of_successful_exits",
     "custom_data",
+    "entry_account_capital",
+    "entry_account_unrealized_pnl",
+    "entry_capital_weight",
 )
 
 
@@ -389,9 +395,7 @@ class SqliteTradeStore:
         # ledger a newer release wrote still opens here, which is what keeps a
         # rollback possible. A version number would refuse exactly that file.
         self._connection.executescript(_SCHEMA)
-        columns = {row[1] for row in cursor.execute("PRAGMA table_info(trades)").fetchall()}
-        if "initial_take_profit_request" not in columns:
-            cursor.execute("ALTER TABLE trades ADD COLUMN initial_take_profit_request TEXT")
+        _add_missing_columns(self._connection)
 
     def close(self) -> None:
         """Release the file. A closed store answers nothing.
@@ -2036,6 +2040,52 @@ def _read_live_trade_snapshot(path: Path) -> tuple[tuple[Trade, TradeCostSnapsho
         connection.close()
 
 
+def _add_missing_columns(connection: sqlite3.Connection) -> None:
+    """Bring an older ledger's tables up to `_SCHEMA` by adding what they lack.
+
+    `CREATE TABLE IF NOT EXISTS` leaves an existing table as it was, so a
+    column added to the schema later would never reach a ledger written
+    before it. The schema is built in memory and compared table by table, and
+    every column missing on disk is added with its declared type and default
+    -- so adding a column is a change to `_SCHEMA` alone.
+
+    Only what `ALTER TABLE ADD COLUMN` can express is added. A column that is
+    `NOT NULL` without a default, or a key, cannot be added to rows that
+    already exist, and is refused here rather than half-applied: that change
+    needs a migration written for it.
+    """
+
+    reference = sqlite3.connect(":memory:")
+    try:
+        reference.executescript(_SCHEMA)
+        tables = [
+            row[0]
+            for row in reference.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        for table in tables:
+            present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+            for _cid, name, declared, notnull, default, key in reference.execute(
+                f"PRAGMA table_info({table})"
+            ):
+                if name in present:
+                    continue
+                if key or (notnull and default is None):
+                    raise RuntimeError(
+                        f"trade ledger column {table}.{name} cannot be added to existing "
+                        "rows; it needs a migration of its own"
+                    )
+                clause = f"ALTER TABLE {table} ADD COLUMN {name} {declared}"
+                if notnull:
+                    clause += " NOT NULL"
+                if default is not None:
+                    clause += f" DEFAULT {default}"
+                connection.execute(clause)
+    finally:
+        reference.close()
+
+
 def _row_of(trade: Trade) -> dict[str, Any]:
     """One trade as the columns above, with every value a SQLite type."""
 
@@ -2077,6 +2127,9 @@ def _row_of(trade: Trade) -> dict[str, Any]:
         "nr_of_successful_entries": int(trade.nr_of_successful_entries),
         "nr_of_successful_exits": int(trade.nr_of_successful_exits),
         "custom_data": _custom_data_text(trade.custom_data),
+        "entry_account_capital": trade.entry_account_capital,
+        "entry_account_unrealized_pnl": trade.entry_account_unrealized_pnl,
+        "entry_capital_weight": trade.entry_capital_weight,
     }
 
 
@@ -2200,6 +2253,9 @@ def _trade_of(row: sqlite3.Row) -> Trade:
         nr_of_successful_exits=row["nr_of_successful_exits"],
         custom_data=json.loads(row["custom_data"]) if row["custom_data"] else {},
         strategy_id=row["strategy_id"],
+        entry_account_capital=row["entry_account_capital"],
+        entry_account_unrealized_pnl=row["entry_account_unrealized_pnl"],
+        entry_capital_weight=row["entry_capital_weight"],
     )
 
 

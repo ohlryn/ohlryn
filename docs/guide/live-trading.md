@@ -707,6 +707,17 @@ snapshots. Both are as fresh as the tick, and neither can be outrun, so an
 answer of `runtime-updating` no longer exists. What has to survive the process
 — the account baseline a return is measured from — is in `trades.db`.
 
+Each trade also records the account it was entered against: the account's
+realized capital before any strategy weight (`entry_account_capital`, the
+wallet balance), the unrealized profit then open across the account, and the
+strategy's `capital_weight`. The console computes a trade's risk from them when
+asked — what the initial stop would cost as a fraction of that realized
+capital (`risk_pct`), or of the equity (`risk_pct_equity`) — rather than storing
+a ratio. A backtest records the same three on its trades. The unrealized figure
+comes from the account reading the run already makes, so it can be up to one
+reading old. `trades.db` gains columns the schema adds when a run opens it, so
+an older ledger needs no separate migration.
+
 Delivery is **at-least-once** by design: an event stays in the checkpoint until
 its sink call succeeds, so a crash between the two redelivers the same
 `event_id` rather than losing it. Anything that must act once per event keys on

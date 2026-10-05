@@ -39,6 +39,9 @@ export interface Position {
     custom_data?: Record<string, unknown>;
     is_managed?: boolean;
     strategy_id?: string | null;
+    // the initial stop's cost against the account at entry: realized capital, then equity
+    risk_pct?: number | null;
+    risk_pct_equity?: number | null;
 }
 
 export interface Order {
@@ -129,6 +132,8 @@ export interface TradeHistory {
     slippage: number;
     orders?: Order[];
     custom_data?: Record<string, unknown>;
+    risk_pct?: number | null;
+    risk_pct_equity?: number | null;
     strategy_id?: string | null;
 }
 

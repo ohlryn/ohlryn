@@ -3199,3 +3199,66 @@ async def test_risk_status_period_keeps_only_overlapping_reference_trades(runtim
         assert unwindowed.status_code == 200, unwindowed.text
         unwindowed_pnls = {t["pnl"] for t in unwindowed.json()["vanilla_trades"]}
         assert unwindowed_pnls == {8, 20}
+
+
+def test_a_trades_risk_is_computed_from_the_account_it_was_entered_against():
+    """risk_pct는 저장하지 않고 진입 시점 계정으로 읽을 때마다 계산한다.
+
+    그 전에 쓴 거래는 기록 당시의 custom_data 값을 그대로 보인다.
+    """
+
+    from types import SimpleNamespace
+
+    from ohlryn.models.trade import PositionSide, Trade
+    from ohlryn.server.console.stats import position, trade_history
+
+    cost = SimpleNamespace(commission=None, funding=None)
+    trade = Trade(
+        pair="BTC/USDT:USDT",
+        entry_date=datetime(2026, 10, 5, tzinfo=UTC),
+        entry_price=86_589.2,
+        side=PositionSide.LONG,
+        stake_amount=1_567.26452,
+        amount=0.181,
+        leverage=10,
+        initial_stop_loss=86_020.3756028638,
+        stop_loss=86_020.3756028638,
+        entry_account_capital=10_340.20116548,
+        entry_account_unrealized_pnl=-200.0,
+        entry_capital_weight=1.0,
+        strategy_id="breakout",
+    )
+
+    for payload in (trade_history(trade, cost), position(trade, 86_600.0, cost)):
+        assert payload["risk_pct"] == pytest.approx(0.009957, abs=1e-6)
+        assert payload["risk_pct_equity"] == pytest.approx(
+            0.009957 * 10_340.20116548 / 10_140.20116548, abs=1e-6
+        )
+
+    legacy = Trade(
+        pair="BTC/USDT:USDT",
+        entry_date=datetime(2026, 9, 1, tzinfo=UTC),
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=10.0,
+        amount=1.0,
+        leverage=10,
+        initial_stop_loss=99.0,
+        custom_data={"risk_pct": 0.012},
+    )
+    assert trade_history(legacy, cost)["risk_pct"] == 0.012
+    assert trade_history(legacy, cost)["risk_pct_equity"] is None
+
+    unstopped = Trade(
+        pair="BTC/USDT:USDT",
+        entry_date=datetime(2026, 10, 5, tzinfo=UTC),
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=10.0,
+        amount=1.0,
+        leverage=1,
+        entry_account_capital=1_000.0,
+        custom_data={"risk_pct": 0.5},
+    )
+    # Recorded but with no stop: no risk, and not the stale ratio either.
+    assert trade_history(unstopped, cost)["risk_pct"] is None

@@ -1,7 +1,7 @@
 import type { Position } from '../types';
 import { X, TrendingUp, TrendingDown, Clock, DollarSign, Database } from 'lucide-react';
 import { format } from 'date-fns';
-import { getStrategyEntries } from '../utils/customData';
+import { getStrategyEntries, riskPctOf } from '../utils/customData';
 import { costColorClass } from '../utils/cost';
 import { RiskManagementSection } from './RiskManagementSection';
 
@@ -20,7 +20,7 @@ const formatPctFromNotional = (value: number | null, price: number | null, amoun
 export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailModalProps) => {
     const isLong = pos.side === 'LONG';
     const isPnlPositive = pos.unrealized_pnl >= 0;
-    const riskPct = pos.custom_data?.risk_pct as number | undefined;
+    const riskPct = riskPctOf(pos);
     const riskScale = pos.custom_data?.risk_scale as number | undefined;
     const customEntries = getStrategyEntries(pos.custom_data);
 

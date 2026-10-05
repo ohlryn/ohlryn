@@ -2595,3 +2595,79 @@ async def test_a_recovered_order_keeps_the_price_it_was_decided_at() -> None:
     order = coordinator.get_order(STUCK_CLOSE_ID)
     assert order is not None
     assert order.reference_price == 101.5
+
+
+async def test_the_account_an_entry_was_sized_against_reaches_the_trade_on_its_fill(
+    tmp_path,
+) -> None:
+    """의도에 실린 진입 자본은 체결 이벤트로만 장부에 닿고, 그 거래에 남는다."""
+
+    from ohlryn.live import EntryCapital
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        sink = MemoryEventSink()
+        coordinator = LiveExecutionCoordinator(
+            exchange=LabelEchoExchange(),  # type: ignore[arg-type]
+            repository=MemoryRepository(),
+            event_sink=LedgerFedSink(ledger, sink, {"grid": 1}),
+            clock=MutableClock(),
+        )
+        capital = EntryCapital(account_capital=5_000.0, account_unrealized_pnl=12.0, weight=0.5)
+        await coordinator.submit(
+            OrderIntent(
+                client_order_id="entry",
+                symbol="BTC/USDT:USDT",
+                side=OrderSide.BUY,
+                order_type=OrderType.LIMIT,
+                amount=0.01,
+                price=100.0,
+                strategy_id="grid",
+                rests=True,
+                logical_risk=StrategyRisk.INCREASE,
+                entry_capital=capital,
+            )
+        )
+        assert coordinator.get_order("entry").entry_capital == capital
+        await coordinator.on_exchange_update(
+            replace(
+                exchange_order(status=OrderStatus.FILLED, executed_quantity=0.01),
+                order_id=coordinator.get_order("entry").order_id,
+                client_order_id="entry",
+                orig_qty=0.01,
+            )
+        )
+
+        assert {e.kind: e.entry_capital for e in sink.events} == {
+            ExecutionEventKind.ORDER_ACCEPTED: None,
+            ExecutionEventKind.FILL_APPLIED: capital,
+            **{
+                e.kind: None
+                for e in sink.events
+                if e.kind
+                not in {ExecutionEventKind.ORDER_ACCEPTED, ExecutionEventKind.FILL_APPLIED}
+            },
+        }
+        (trade,) = await store.get_trades()
+        assert (
+            trade.entry_account_capital,
+            trade.entry_account_unrealized_pnl,
+            trade.entry_capital_weight,
+        ) == (5_000.0, 12.0, 0.5)
+    finally:
+        store.close()
+
+
+async def test_a_recovered_order_keeps_the_account_it_was_sized_against() -> None:
+    from _execution_doubles import MutableClock, RecordingExchange
+    from _unacknowledged_orders import STUCK_CLOSE_ID, restored, stuck_close
+
+    from ohlryn.live import EntryCapital
+
+    capital = EntryCapital(account_capital=900.0, account_unrealized_pnl=None, weight=1.0)
+    coordinator = await restored(
+        replace(stuck_close(), entry_capital=capital), RecordingExchange(), MutableClock()
+    )
+
+    assert coordinator.get_order(STUCK_CLOSE_ID).entry_capital == capital

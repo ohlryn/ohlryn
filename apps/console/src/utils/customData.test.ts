@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { getStrategyEntries, SYSTEM_KEYS, riskPctColorClass, formatRiskPct } from './customData';
+import { getStrategyEntries, SYSTEM_KEYS, riskPctColorClass, formatRiskPct, riskPctOf } from './customData';
 
 describe('getStrategyEntries', () => {
     it('undefined 입력 시 빈 배열을 반환한다', () => {
@@ -60,5 +60,20 @@ describe('formatRiskPct', () => {
         expect(formatRiskPct(0.015)).toBe('1.50%');
         expect(formatRiskPct(0.001)).toBe('0.10%');
         expect(formatRiskPct(0.03)).toBe('3.00%');
+    });
+});
+
+describe('riskPctOf', () => {
+    it('서버가 계산한 risk_pct를 쓴다', () => {
+        expect(riskPctOf({ risk_pct: 0.0099, custom_data: { risk_pct: 0.5 } })).toBe(0.0099);
+    });
+
+    it('서버가 null이면 리스크가 없는 것이고, 남아 있는 custom_data 값을 쓰지 않는다', () => {
+        expect(riskPctOf({ risk_pct: null, custom_data: { risk_pct: 0.5 } })).toBeUndefined();
+    });
+
+    it('risk_pct를 내려주지 않는 이전 엔진 응답은 custom_data 값을 쓴다', () => {
+        expect(riskPctOf({ custom_data: { risk_pct: 0.012 } })).toBe(0.012);
+        expect(riskPctOf({})).toBeUndefined();
     });
 });

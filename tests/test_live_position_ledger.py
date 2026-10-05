@@ -671,3 +671,26 @@ async def test_a_disagreement_says_whether_it_was_reported_as_one(store) -> None
     assert ledger.report_disagreement(_PAIR, _venue(2.0)) is False
     assert ledger.report_disagreement(_PAIR, _venue(0.0), now=_AT + timedelta(seconds=5)) is False
     assert ledger.report_disagreement(_PAIR, _venue(0.0), now=_AT + timedelta(minutes=5)) is True
+
+
+async def test_an_opening_fill_records_the_account_it_was_sized_against(store) -> None:
+    from ohlryn.live import EntryCapital
+
+    ledger = LivePositionLedger(store)
+    capital = EntryCapital(account_capital=2_000.0, account_unrealized_pnl=-30.0, weight=0.5)
+    await _fill(ledger, "momentum", entry_capital=capital)
+    # A later addition does not rewrite what the entry was sized against.
+    await _fill(
+        ledger,
+        "momentum",
+        order_id="2",
+        client_order_id="momentum:2",
+        entry_capital=EntryCapital(account_capital=1.0, account_unrealized_pnl=None, weight=1.0),
+    )
+
+    (trade,) = await store.get_trades()
+    assert (
+        trade.entry_account_capital,
+        trade.entry_account_unrealized_pnl,
+        trade.entry_capital_weight,
+    ) == (2_000.0, -30.0, 0.5)

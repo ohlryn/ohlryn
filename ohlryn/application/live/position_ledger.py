@@ -39,6 +39,7 @@ from datetime import datetime, timedelta
 from ohlryn.application.live.config import POSITION_DISAGREEMENT_MARK
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
+    EntryCapital,
     EventSink,
     ExchangePosition,
     ExchangePositionDirection,
@@ -169,6 +170,7 @@ class LivePositionLedger:
         event_id: str | None = None,
         cumulative_filled_quantity: float | None = None,
         terminal: bool = False,
+        entry_capital: EntryCapital | None = None,
     ) -> Trade | None:
         """Apply one venue fill to the strategy that asked for it.
 
@@ -257,6 +259,10 @@ class LivePositionLedger:
             if risk_scale is not None:
                 trade.custom_data["risk_scale"] = risk_scale
                 trade.custom_data["order_risk_scales"] = {client_order_id: risk_scale}
+            if entry_capital is not None:
+                trade.entry_account_capital = entry_capital.account_capital
+                trade.entry_account_unrealized_pnl = entry_capital.account_unrealized_pnl
+                trade.entry_capital_weight = entry_capital.weight
             self._open[key] = trade
             try:
                 persisted = await self._persist_fill(
@@ -580,6 +586,7 @@ class LedgerFedSink:
             ),
             tag=event.tag,
             risk_scale=event.risk_scale,
+            entry_capital=event.entry_capital,
             event_id=event.event_id,
             cumulative_filled_quantity=event.cumulative_filled_quantity,
             terminal=event.status is not None and event.status.is_terminal,

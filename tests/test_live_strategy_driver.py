@@ -5678,3 +5678,32 @@ async def test_following_the_account_moves_the_sizing_capital_and_its_basis() ->
     observed = driver.capital_observation()
     assert observed["current_capital"] == pytest.approx(950.0 * weight)
     assert observed["basis_at"] == at.isoformat()
+
+
+async def test_an_entry_carries_the_account_it_was_sized_against() -> None:
+    """진입은 그 순간 계정의 실현 자본·미실현·weight를 싣는다. 청산은 싣지 않는다."""
+
+    from ohlryn.live import AccountBalance, EntryCapital
+
+    class WalletVenue(ReplayVenue):
+        async def get_balance(self, *, retry_rate_limit: bool = True):
+            return {
+                "USDT": AccountBalance(
+                    total_equity=1.5, total=1.0, free=1.0, used=0.0, unrealized_pnl=0.5
+                )
+            }
+
+    frame = candles()
+    venue = WalletVenue(frame)
+    driver = await _started(venue, frame, _AlwaysEmpty(), strategy_type=_ShortStrategy)
+    weight = driver.capital_observation()["capital_weight"]
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+
+    (entry,) = await driver.on_tick(_context(venue, _AlwaysEmpty(), opened + timedelta(seconds=1)))
+
+    assert entry.intent.entry_capital == EntryCapital(
+        account_capital=1.0, account_unrealized_pnl=0.5, weight=weight
+    )
+
+    (exit_,) = await _tick_with_target(price=130.0)
+    assert exit_.intent.entry_capital is None

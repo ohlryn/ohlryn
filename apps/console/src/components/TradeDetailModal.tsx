@@ -1,7 +1,7 @@
 import type { TradeHistory } from '../types';
 import { X, Clock, TrendingUp, TrendingDown, DollarSign, Database } from 'lucide-react';
 import { format } from 'date-fns';
-import { getStrategyEntries } from '../utils/customData';
+import { getStrategyEntries, riskPctOf } from '../utils/customData';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { RiskManagementSection } from './RiskManagementSection';
 
@@ -27,7 +27,7 @@ const formatTradePct = (value: number | null, trade: TradeHistory): string => {
 };
 
 export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
-    const riskPct = trade.custom_data?.risk_pct as number | undefined;
+    const riskPct = riskPctOf(trade);
     const riskScale = trade.custom_data?.risk_scale as number | undefined;
     const customEntries = getStrategyEntries(trade.custom_data);
     const { funding: fundingFee, totalCosts, netPnl } = deriveCostSummary({

@@ -350,3 +350,25 @@ async def test_a_decision_price_is_stored_only_when_an_order_has_one(tmp_path: P
     (stored,) = json.loads(path.read_text(encoding="utf-8"))["orders"]
     assert stored["reference_price"] == 101.5
     assert await repository.load_checkpoint() == priced
+
+
+async def test_an_entry_capital_is_stored_only_when_an_order_has_one(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ohlryn.live import EntryCapital
+
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    document = json.loads(path.read_text(encoding="utf-8"))
+    assert "entry_capital" not in document["orders"][0]
+    assert "entry_capital" not in document["pending_events"][0]
+
+    capital = EntryCapital(account_capital=1_000.0, account_unrealized_pnl=None, weight=0.5)
+    sized = replace(
+        _checkpoint(),
+        orders=(replace(_snapshot(), entry_capital=capital),),
+        pending_events=(replace(_event(), entry_capital=capital),),
+    )
+    await repository.save_checkpoint(sized)
+    assert await repository.load_checkpoint() == sized

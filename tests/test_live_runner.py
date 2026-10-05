@@ -3017,9 +3017,11 @@ async def test_only_a_new_account_reading_moves_the_sizing_capital(tmp_path: Pat
 
     composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
     application = LiveApplication(composition, clock=SystemClock())
-    followed: list[float] = []
+    followed: list[tuple[float, float | None]] = []
     (strategy,) = composition.strategies
-    strategy.follow_account = lambda wallet, *, at: followed.append(wallet)  # type: ignore[method-assign]
+    strategy.follow_account = (  # type: ignore[method-assign]
+        lambda wallet, *, at, unrealized_pnl: followed.append((wallet, unrealized_pnl))
+    )
     readings: list[object] = []
 
     class Market:
@@ -3029,7 +3031,10 @@ async def test_only_a_new_account_reading_moves_the_sizing_capital(tmp_path: Pat
     application._market = Market()  # type: ignore[assignment]
 
     def reading(wallet: float):
-        return ObservationValue(Availability.AVAILABLE, SimpleNamespace(wallet_balance=wallet))
+        return ObservationValue(
+            Availability.AVAILABLE,
+            SimpleNamespace(wallet_balance=wallet, unrealized_pnl=-wallet / 100),
+        )
 
     readings.append(reading(1_000.0))
     await application._follow_account()
@@ -3041,7 +3046,8 @@ async def test_only_a_new_account_reading_moves_the_sizing_capital(tmp_path: Pat
     readings.append(reading(900.0))
     await application._follow_account()
 
-    assert followed == [1_000.0, 900.0]
+    # The account's unrealized profit travels with the reading it came from.
+    assert followed == [(1_000.0, -10.0), (900.0, -9.0)]
 
 
 async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(

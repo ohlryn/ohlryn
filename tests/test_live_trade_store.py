@@ -960,10 +960,17 @@ class _HeldConnections:
 async def _held_store(tmp_path: Path, monkeypatch) -> tuple[SqliteTradeStore, _HeldConnections]:
     held = _HeldConnections()
     connect = sqlite3.connect
+    # Only the ledger's own connection is held: the store also opens an
+    # in-memory copy of its schema to compare columns, and that one is not
+    # the connection these tests are about.
     monkeypatch.setattr(
         sqlite3,
         "connect",
-        lambda *args, **kwargs: connect(*args, factory=held.factory(), **kwargs),
+        lambda database, *args, **kwargs: (
+            connect(database, *args, **kwargs)
+            if database == ":memory:"
+            else connect(database, *args, factory=held.factory(), **kwargs)
+        ),
     )
     store = SqliteTradeStore(tmp_path / "trades.db")
     await store.save_trade(_trade())
@@ -1021,3 +1028,71 @@ async def test_a_cancelled_call_does_not_let_the_next_one_share_the_connection(
     assert [trade.pair for trade in trades] == ["BTC/USDT:USDT"]
     assert held.most_at_once == 1
     store.close()
+
+
+async def test_an_older_ledger_gains_every_column_the_schema_has_added(tmp_path: Path) -> None:
+    """스키마에 컬럼을 더하면 그것으로 끝이다. 옛 장부는 열 때 그 컬럼을 얻는다.
+
+    진입 시점 계정 자본을 기록하기 전에 쓴 장부: 컬럼이 없고, 열면 생기며, 이미
+    있던 거래는 그 값을 모른다(`None`).
+    """
+
+    import sqlite3
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    await store.save_trade(_trade(initial_stop_loss=90.0))
+    store.close()
+
+    legacy = sqlite3.connect(path)
+    for column in (
+        "entry_account_capital",
+        "entry_account_unrealized_pnl",
+        "entry_capital_weight",
+    ):
+        legacy.execute(f"ALTER TABLE trades DROP COLUMN {column}")
+    legacy.commit()
+    legacy.close()
+
+    reopened = SqliteTradeStore(path)
+    try:
+        (restored,) = await reopened.get_trades()
+        assert restored.entry_account_capital is None
+        restored.entry_account_capital = 1_000.0
+        restored.entry_account_unrealized_pnl = -25.0
+        restored.entry_capital_weight = 0.5
+        await reopened.save_trade(restored)
+        (saved,) = await reopened.get_trades()
+        assert (
+            saved.entry_account_capital,
+            saved.entry_account_unrealized_pnl,
+            saved.entry_capital_weight,
+        ) == (1_000.0, -25.0, 0.5)
+    finally:
+        reopened.close()
+
+
+def test_a_schema_column_that_cannot_be_added_in_place_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """기존 행에 붙일 수 없는 컬럼은 반쯤 적용하지 않고 거부한다."""
+
+    import sqlite3
+
+    from ohlryn.application.live import trade_store
+
+    path = tmp_path / "trades.db"
+    SqliteTradeStore(path).close()
+    monkeypatch.setattr(
+        trade_store,
+        "_SCHEMA",
+        trade_store._SCHEMA.replace(
+            "custom_data TEXT,", "custom_data TEXT,\n    required_later REAL NOT NULL,"
+        ),
+    )
+
+    with pytest.raises(RuntimeError, match="trades.required_later"):
+        SqliteTradeStore(path)
+    assert "required_later" not in {
+        row[1] for row in sqlite3.connect(path).execute("PRAGMA table_info(trades)")
+    }

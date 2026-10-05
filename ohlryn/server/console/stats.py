@@ -34,6 +34,23 @@ def trade_order(order, costs_known):
     }
 
 
+def _risk(trade) -> dict[str, float | None]:
+    """The initial stop's cost against the account at entry, computed when asked.
+
+    A trade opened before the account was recorded still has the ratio it was
+    written with; that one is against realized capital only.
+    """
+
+    realized = trade.entry_risk_pct()
+    if realized is None and trade.entry_account_capital is None:
+        legacy = trade.get_custom_data("risk_pct")
+        realized = float(legacy) if isinstance(legacy, (int, float)) else None
+    return {
+        "risk_pct": realized,
+        "risk_pct_equity": trade.entry_risk_pct(include_unrealized=True),
+    }
+
+
 def trade_history(trade, cost):
     known = cost.commission is not None and cost.funding is not None
     total_costs = cost.commission + cost.funding if known else None
@@ -61,6 +78,7 @@ def trade_history(trade, cost):
         "orders": [trade_order(o, cost.commission is not None) for o in trade.orders],
         "custom_data": trade.custom_data or None,
         "strategy_id": trade.strategy_id,
+        **_risk(trade),
     }
 
 
@@ -92,6 +110,7 @@ def position(trade, mark, cost):
         "custom_data": trade.custom_data or None,
         "is_managed": trade.strategy_id is not None,
         "strategy_id": trade.strategy_id,
+        **_risk(trade),
     }
 
 

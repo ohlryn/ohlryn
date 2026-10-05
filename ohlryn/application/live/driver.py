@@ -93,6 +93,7 @@ from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible
 from ohlryn.data import CandleFrame, LiveCandleProvider, parse_timeframe
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
+    EntryCapital,
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
     ExecutionStatus,
@@ -684,7 +685,11 @@ class LiveStrategyDriver:
         currency = getattr(context.market, "balance_currency", "")
         holding = balances.get(currency)
         wallet = 0.0 if holding is None else float(holding.total)
-        self.follow_account(wallet, at=context.now)
+        self.follow_account(
+            wallet,
+            at=context.now,
+            unrealized_pnl=None if holding is None else float(holding.unrealized_pnl),
+        )
         logger.info(
             "strategy %s: %g of the account's %g %s wallet balance",
             self.strategy_id,
@@ -693,17 +698,25 @@ class LiveStrategyDriver:
             currency,
         )
 
-    def follow_account(self, wallet_balance: float, *, at: datetime) -> None:
+    def follow_account(
+        self,
+        wallet_balance: float,
+        *,
+        at: datetime,
+        unrealized_pnl: float | None = None,
+    ) -> None:
         """Size against this share of the account's wallet balance from now on.
 
         Called with each balance the run reads -- every stream safety-net
         interval -- so realized profit and loss, fees, funding and transfers
         reach the sizing capital without a read of its own. Between readings
         the figure stands still; a trade closed since the last one is counted
-        at the next.
+        at the next. The account's unrealized profit from the same reading is
+        kept beside it, for the record an entry carries.
         """
 
         self._executor.current_capital = wallet_balance
+        self._executor.account_unrealized_pnl = unrealized_pnl
         self._capital_basis_at = at
 
     def _bind_schedule(self) -> None:
@@ -3798,6 +3811,15 @@ class LiveStrategyDriver:
                     time_in_force=time_in_force,
                     sizing_leverage=int(self._sizing_leverage()),
                     risk_scale_eligible=decision in {_ENTRY_LONG, _ENTRY_SHORT},
+                    entry_capital=(
+                        EntryCapital(
+                            account_capital=self._executor.current_capital,
+                            account_unrealized_pnl=self._executor.account_unrealized_pnl,
+                            weight=self._capital_weight,
+                        )
+                        if logical_risk is StrategyRisk.INCREASE
+                        else None
+                    ),
                     # Only an order with no price of its own needs one: a
                     # limit or trigger order is measured against that price.
                     reference_price=reference_price if price is None else None,

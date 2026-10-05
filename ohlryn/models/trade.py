@@ -239,6 +239,15 @@ class Trade:
     nr_of_successful_exits: int = 0
     custom_data: dict[str, Any] = field(default_factory=dict)
     strategy_id: str | None = None
+    #: The account as the entry was sized against it, recorded when the
+    #: position opened: its realized capital before any strategy's weight
+    #: (ledger cash in a backtest, the wallet balance live), the unrealized
+    #: profit then open across the account, and this strategy's weight. Kept
+    #: as the inputs rather than a ratio so a risk can be read against any of
+    #: them later. ``None`` on a trade opened before they were recorded.
+    entry_account_capital: float | None = None
+    entry_account_unrealized_pnl: float | None = None
+    entry_capital_weight: float | None = None
 
     def __post_init__(self) -> None:
         if self.id is None:
@@ -255,6 +264,27 @@ class Trade:
     def initial_take_profit(self) -> float | None:
         request = self.initial_take_profit_request
         return request.price if request else None
+
+    def entry_risk_pct(self, *, include_unrealized: bool = False) -> float | None:
+        """What the initial stop would have cost, as a fraction of the account.
+
+        Against the account's realized capital at entry -- what the entry was
+        sized against -- or, with ``include_unrealized``, against its equity
+        then. ``None`` when the trade has no initial stop or no recorded
+        account.
+        """
+
+        capital = self.entry_account_capital
+        if capital is None or self.initial_stop_loss is None or not self.entry_price:
+            return None
+        if include_unrealized:
+            if self.entry_account_unrealized_pnl is None:
+                return None
+            capital += self.entry_account_unrealized_pnl
+        if capital <= 0:
+            return None
+        distance = abs(self.entry_price - self.initial_stop_loss) / self.entry_price
+        return distance * self.leverage * self.stake_amount / capital
 
     def add_order(self, order: Order) -> None:
         self.orders.append(order)
@@ -436,6 +466,9 @@ class Trade:
             "nr_of_successful_exits": self.nr_of_successful_exits,
             "strategy_id": self.strategy_id,
             "custom_data": self.custom_data if self.custom_data else None,
+            "entry_account_capital": self.entry_account_capital,
+            "entry_account_unrealized_pnl": self.entry_account_unrealized_pnl,
+            "entry_capital_weight": self.entry_capital_weight,
         }
 
     @classmethod
@@ -486,6 +519,9 @@ class Trade:
             nr_of_successful_entries=data["nr_of_successful_entries"],
             nr_of_successful_exits=data["nr_of_successful_exits"],
             strategy_id=data.get("strategy_id"),
+            entry_account_capital=data.get("entry_account_capital"),
+            entry_account_unrealized_pnl=data.get("entry_account_unrealized_pnl"),
+            entry_capital_weight=data.get("entry_capital_weight"),
         )
         trade.current_amount = data["current_amount"]
         trade.current_stake_amount = data["current_stake_amount"]

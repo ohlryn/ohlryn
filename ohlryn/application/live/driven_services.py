@@ -434,6 +434,9 @@ class DriverTradeExecutor:
         #: strategy asks `get_capital` for its own share rather than reading
         #: this.
         self.current_capital = capital
+        #: The account's unrealized profit at the same reading, or ``None``
+        #: before the run has read one. Recorded on entries, never sized on.
+        self.account_unrealized_pnl: float | None = None
         self._weight = weight
         self._positions: dict[str, Trade] = {}
         # Refreshed once a tick, by `mark`, before any instrument is decided --

@@ -1870,7 +1870,11 @@ class LiveApplication:
         for strategy in self._composition.strategies:
             follow = getattr(strategy, "follow_account", None)
             if callable(follow):
-                follow(account.value.wallet_balance, at=at)
+                follow(
+                    account.value.wallet_balance,
+                    at=at,
+                    unrealized_pnl=account.value.unrealized_pnl,
+                )
 
     async def _record_capital(self) -> None:
         """Record the account's worth when what it is read from has changed.

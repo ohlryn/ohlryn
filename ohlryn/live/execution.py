@@ -179,6 +179,33 @@ class ExecutionPolicy:
 
 
 @dataclass(frozen=True, slots=True)
+class EntryCapital:
+    """The account an entry was sized against, as the strategy saw it.
+
+    ``account_capital`` is the whole account's realized capital before any
+    weight; ``account_unrealized_pnl`` the unrealized profit then open across
+    the account, ``None`` when the run had not read it; ``weight`` the
+    strategy's share. Recorded on the position the entry opens, so its risk
+    can be read against the account it was taken in.
+    """
+
+    account_capital: float
+    account_unrealized_pnl: float | None
+    weight: float
+
+    def __post_init__(self) -> None:
+        for name in ("account_capital", "weight"):
+            value = getattr(self, name)
+            if type(value) not in (int, float) or not math.isfinite(value):
+                raise ValueError(f"entry capital {name} must be a finite number")
+        unrealized = self.account_unrealized_pnl
+        if unrealized is not None and (
+            type(unrealized) not in (int, float) or not math.isfinite(unrealized)
+        ):
+            raise ValueError("entry capital account_unrealized_pnl must be finite when provided")
+
+
+@dataclass(frozen=True, slots=True)
 class OrderIntent:
     """One explicit semantic order attempt.
 
@@ -215,8 +242,13 @@ class OrderIntent:
     #: price of its own. Never sent; it is what fill slippage is measured
     #: against, and a market order has nothing else to measure it by.
     reference_price: float | None = None
+    #: The account this order was sized against, carried to the position an
+    #: entry opens. Never sent.
+    entry_capital: EntryCapital | None = None
 
     def __post_init__(self) -> None:
+        if self.entry_capital is not None and not isinstance(self.entry_capital, EntryCapital):
+            raise TypeError("order intent entry_capital must be EntryCapital when provided")
         if type(self.risk_scale_eligible) is not bool:
             raise ValueError("risk scale eligibility must be a boolean")
         if self.sizing_leverage is not None and (
@@ -310,6 +342,7 @@ class ExecutionOrderSnapshot:
     #: Stored only when set, so a checkpoint without one stays readable by an
     #: engine from before the field -- a rollback target among them.
     reference_price: float | None = field(default=None, metadata={"omit_when_none": True})
+    entry_capital: EntryCapital | None = field(default=None, metadata={"omit_when_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -343,6 +376,8 @@ class ExecutionEvent:
     sizing_leverage: int | None = None
     risk_scale: float | None = None
     risk_scale_eligible: bool = False
+    #: On a fill only, and stored only when set (see the order snapshot).
+    entry_capital: EntryCapital | None = field(default=None, metadata={"omit_when_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -467,6 +502,7 @@ class _ManagedOrder:
             last_venue_observed_at=self.last_venue_observed_at,
             conditional_triggered=self.conditional_triggered,
             reference_price=self.intent.reference_price,
+            entry_capital=self.intent.entry_capital,
         )
 
 
@@ -1083,6 +1119,7 @@ class LiveExecutionCoordinator:
                 risk_scale_eligible=snapshot.risk_scale_eligible,
                 time_in_force=snapshot.time_in_force,
                 reference_price=snapshot.reference_price,
+                entry_capital=snapshot.entry_capital,
                 timeout=timeout if timeout > timedelta(0) else self._policy.order_timeout,
             )
             recovered_order = _ManagedOrder(
@@ -1793,6 +1830,9 @@ class LiveExecutionCoordinator:
                 fill_price=fill_quote / fill_quantity if fill_quantity > 0 else 0.0,
                 cumulative_filled_quantity=order.cumulative_filled_quantity,
                 cumulative_filled_quote=order.cumulative_filled_quote,
+                entry_capital=(
+                    order.intent.entry_capital if kind is ExecutionEventKind.FILL_APPLIED else None
+                ),
             )
         )
 
@@ -1885,6 +1925,7 @@ __all__ = [
     "ExecutionStatus",
     "LiveExecutionCoordinator",
     "LiveExecutionError",
+    "EntryCapital",
     "OrderIntent",
     "PositionExpectation",
     "PositionReconciliation",

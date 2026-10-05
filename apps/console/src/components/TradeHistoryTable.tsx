@@ -2,7 +2,7 @@ import { useState, useMemo } from 'react';
 import type { TradeHistory } from '../types';
 import { TradeDetailModal } from './TradeDetailModal';
 import { Inbox, ChevronDown } from 'lucide-react';
-import { riskPctColorClass, formatRiskPct } from '../utils/customData';
+import { riskPctColorClass, formatRiskPct, riskPctOf } from '../utils/customData';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
 
 interface TradeHistoryTableProps {
@@ -124,9 +124,9 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                                         {trade.pnl ? `${trade.pnl.toFixed(2)} (${trade.pnl_pct?.toFixed(2)}%)` : '-'}
                                     </td>
                                     <td className="px-4 py-2.5 font-mono">
-                                        {trade.custom_data?.risk_pct != null ? (
-                                            <span className={riskPctColorClass(trade.custom_data.risk_pct as number)}>
-                                                {formatRiskPct(trade.custom_data.risk_pct as number)}
+                                        {riskPctOf(trade) != null ? (
+                                            <span className={riskPctColorClass(riskPctOf(trade) as number)}>
+                                                {formatRiskPct(riskPctOf(trade) as number)}
                                             </span>
                                         ) : (
                                             <span className="text-gray-600">-</span>

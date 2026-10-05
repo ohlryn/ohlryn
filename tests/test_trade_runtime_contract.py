@@ -185,6 +185,9 @@ def test_trade_runtime_codecs_and_helpers_preserve_public_contract():
         "nr_of_successful_exits",
         "strategy_id",
         "custom_data",
+        "entry_account_capital",
+        "entry_account_unrealized_pnl",
+        "entry_capital_weight",
     }
     assert payload["take_profit_request"] == {
         "price": 80.0,
@@ -212,6 +215,23 @@ def test_trade_runtime_codecs_and_helpers_preserve_public_contract():
     assert restored.orders[0].position_effect == PositionEffect.OPEN
     assert restored.orders[1].position_effect == PositionEffect.CLOSE
     assert restored.orders[0].order_type == OrderType.MARKET
+
+    trade.entry_account_capital = 1_000.0
+    trade.entry_account_unrealized_pnl = -12.5
+    trade.entry_capital_weight = 0.5
+    with_account = Trade.from_dict(trade.to_dict())
+    assert (
+        with_account.entry_account_capital,
+        with_account.entry_account_unrealized_pnl,
+        with_account.entry_capital_weight,
+    ) == (1_000.0, -12.5, 0.5)
+    # A payload written before the account was recorded reads as not knowing it.
+    before_account = {
+        key: value
+        for key, value in payload.items()
+        if not key.startswith("entry_") or key in {"entry_date", "entry_price"}
+    }
+    assert Trade.from_dict(before_account).entry_account_capital is None
 
     legacy_payload = dict(payload)
     legacy_payload["take_profit_request"] = None

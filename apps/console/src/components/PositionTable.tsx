@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react';
 import type { Position } from '../types';
 import { PositionDetailModal } from './PositionDetailModal';
 import { Inbox } from 'lucide-react';
-import { riskPctColorClass, formatRiskPct } from '../utils/customData';
+import { riskPctColorClass, formatRiskPct, riskPctOf } from '../utils/customData';
 import { costColorClass } from '../utils/cost';
 import { commandKey, failureOf, isPending, type CommandStates } from '../utils/commands';
 import { CommandFailure } from './CommandFailure';
@@ -126,9 +126,9 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                                     <td className="px-3 py-1.5 font-mono">{pos.amount}</td>
                                     <td className="px-3 py-1.5 font-mono">{(Math.abs(pos.amount * pos.entry_price) / pos.leverage).toFixed(2)}</td>
                                     <td className="px-3 py-1.5 font-mono">
-                                        {pos.custom_data?.risk_pct != null ? (
-                                            <span className={riskPctColorClass(pos.custom_data.risk_pct as number)}>
-                                                {formatRiskPct(pos.custom_data.risk_pct as number)}
+                                        {riskPctOf(pos) != null ? (
+                                            <span className={riskPctColorClass(riskPctOf(pos) as number)}>
+                                                {formatRiskPct(riskPctOf(pos) as number)}
                                             </span>
                                         ) : (
                                             <span className="text-gray-600">-</span>

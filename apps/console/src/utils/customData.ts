@@ -11,6 +11,20 @@ export function getStrategyEntries(customData?: Record<string, unknown>): [strin
     return Object.entries(customData).filter(([key]) => !SYSTEM_KEYS.has(key));
 }
 
+/**
+ * 진입 시점 계정 대비 초기 손절 리스크. 서버가 계산한 값을 쓰고, 그 값을 내려주지 않는
+ * 이전 엔진의 응답에서만 거래에 기록돼 있던 custom_data.risk_pct로 대신한다.
+ */
+export function riskPctOf(row: {
+    risk_pct?: number | null;
+    custom_data?: Record<string, unknown>;
+}): number | undefined {
+    if (row.risk_pct != null) return row.risk_pct;
+    if (row.risk_pct === null) return undefined;
+    const legacy = row.custom_data?.risk_pct;
+    return typeof legacy === 'number' ? legacy : undefined;
+}
+
 /** risk_pct 값에 따른 색상 클래스 반환 (≤1% 회색, 1-2% 노란색, >2% 빨간색) */
 export function riskPctColorClass(value: number): string {
     if (value > 0.02) return 'text-red-400';

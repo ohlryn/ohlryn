@@ -69,7 +69,10 @@
       "strategy_id": "hourly",
       "custom_data": {
         "exit_tag": "end_of_data"
-      }
+      },
+      "entry_account_capital": 1000.0,
+      "entry_account_unrealized_pnl": 0.0,
+      "entry_capital_weight": 1.0
     },
     {
       "pair": "BBB/USDT:USDT",
@@ -140,7 +143,10 @@
       "strategy_id": "coarse",
       "custom_data": {
         "exit_tag": "end_of_data"
-      }
+      },
+      "entry_account_capital": 999.6333615597089,
+      "entry_account_unrealized_pnl": -5.240025000504033,
+      "entry_capital_weight": 1.0
     }
   ],
   "equity": {
@@ -1629,5 +1635,5 @@
       ]
     }
   ],
-  "continuation_digest": "62b6789838cc97465b026115710b9b92f8cceafeb452fac91bd39f7cf4cf21dc"
+  "continuation_digest": "932caf04e9ca562a38dababb28043569505ff7a768adfa5b84df80804865b696"
 }

@@ -782,6 +782,17 @@ class Backtester:
         if risk_scale != 1.0:
             stake_amount *= risk_scale
 
+        # The account as this entry was sized against it, read before the
+        # entry's own fee moves the cash.
+        account_capital = self.executor.current_capital
+        try:
+            account_unrealized: float | None = self.executor.get_equity() - account_capital
+        except SpecValidationError:
+            # An FX account without a mark for every open position cannot be
+            # valued; the realized capital still stands.
+            account_unrealized = None
+        capital_weight = getattr(self.executor, "strategy_weights", {}).get(strategy_id, 1.0)
+
         trade = await self.executor.open_position(
             pair=pair,
             side=side,
@@ -794,6 +805,9 @@ class Backtester:
             **({"quantity": quantity} if quantity is not None else {}),
         )
         if trade is not None:
+            trade.entry_account_capital = account_capital
+            trade.entry_account_unrealized_pnl = account_unrealized
+            trade.entry_capital_weight = capital_weight
             if risk_scale != 1.0:
                 trade.set_custom_data("risk_scale", risk_scale)
             custom_stop_loss = await strategy.custom_stop_loss(
@@ -806,13 +820,6 @@ class Backtester:
             if custom_stop_loss:
                 trade.stop_loss = custom_stop_loss
                 trade.initial_stop_loss = custom_stop_loss
-                # Record the risk this trade carries: what the stop would cost
-                # against total capital.
-                capital = self.executor.current_capital
-                if capital > 0:
-                    sl_dist_pct = abs(trade.entry_price - custom_stop_loss) / trade.entry_price
-                    risk_pct = sl_dist_pct * trade.leverage * trade.stake_amount / capital
-                    trade.set_custom_data("risk_pct", round(risk_pct, 6))
             custom_take_profit = await strategy.custom_take_profit(
                 current_time=current_time,
                 trade=trade,
