@@ -85,7 +85,7 @@ runtime 지원 범위는
 | candle data root | 전략 프로젝트에서는 `ohlryn.toml`의 `[paths] data`, 그 외에는 `<OHLRYN_ROOT>/data`; `--data`로 변경 가능 |
 | `data.start` · `data.end` | 파일에 있는 날짜 구간 사용 |
 | `workspace.source` | 지원하는 유일한 값인 `external` |
-| `workspace.path` | 전략 프로젝트에서는 `ohlryn.toml`의 `[paths] strategies`, 그 외에는 기존 `[tool.ohlryn] workspace` 또는 설정 파일이 있는 폴더. 이 문서에서 명시한 `workspace.path`가 우선 |
+| `workspace.path` | 전략 프로젝트에서는 `ohlryn.toml`의 `[paths] strategies`, 그 외에는 설정 파일이 있는 폴더. 이 문서에서 명시한 `workspace.path`가 우선 |
 | `workspace.layout` | `ohlryn.toml` 프로젝트는 `direct`, 그 외에는 `nested` |
 | `account.margin.max_leverage` | cross·isolated에는 계좌 전체의 상한 없음 |
 | `account.margin.short_enabled` | cross·isolated에서는 `true` |
@@ -154,7 +154,7 @@ id는 스스로에서 메타데이터를 유도합니다. 그 외 — canonical�
 ## 입력 위치
 
 명시한 `workspace.path`는 설정 파일이 있는 폴더를 기준으로 읽습니다. 프로젝트
-기본값 `[tool.ohlryn] workspace = "workspace"`는 프로젝트 루트가 기준입니다.
+기본값인 `ohlryn.toml`의 `[paths] strategies`는 `ohlryn.toml`이 있는 폴더가 기준입니다.
 Candle data는
 `<OHLRYN_ROOT>/data`(로컬 기본값 `~/.local/share/ohlryn/data`)에서 읽으므로 서로 다른
 checkout도 한 저장소를 재사용합니다. 이번 실행에서 입력 위치만 바꾸려면 다음과 같이 넘기세요.

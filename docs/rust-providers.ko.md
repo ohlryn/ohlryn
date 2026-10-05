@@ -1,0 +1,204 @@
+# Rust provider
+
+전략 저장소는 Python 전략을 Rust로 옮겨 `ohlryn backtest`, `ohlryn wfa`,
+`ohlryn build-candidate`를 `--engine rust`로 돌릴 수 있습니다. 저장소가 쓰는 것은
+Rust 전략 코드뿐입니다. 해석된 run과 캔들 루프 사이의 모든 것은 Ohlryn이
+`crates/ohlryn-provider`로 제공하고, 저장소의 crate를 그것과 함께 빌드해 설치된
+`rust` [백테스트 provider](backtest-backends.md)로 만듭니다.
+
+기준은 계속 Python 전략입니다. Rust 포트는 parity fixture가 Python 엔진과 맞춰
+두는 같은 Rust 캔들 루프 위에서 돌므로, 포트가 같은 신호를 계산하면 두 실행이
+일치합니다.
+
+## Provider crate
+
+Rust 전략은 crate 폴더 하나에 있고, 이 폴더가 곧 provider의 Python 패키지입니다.
+`ohlryn.toml`의 `[paths] rust`(기본값 `crates/strategies`)가 그 폴더를 가리키며 다른
+곳에는 위치를 적지 않습니다. uv와 Cargo workspace 멤버 목록이 그 폴더를 포함하는지는
+`ohlryn doctor`가 확인합니다. `ohlryn.toml`이 없는 저장소는 uv workspace 멤버에서 찾고,
+`ohlryn provider init`에는 `--crate`로 폴더를 알려 줍니다. 새 저장소의 빌드 설정은 `ohlryn init`이 쓰고, 기존 저장소에는
+`ohlryn provider init`이 이미 있는 crate에, 또는 시작 전략과 함께 설정을 더하며 저장소
+자체의 `pyproject.toml`과 Cargo workspace에 더 필요한 것을 알려 줍니다. 그 파일들은
+고치지 않습니다. 전략 작성자는 `src/`에 Rust만
+쓰고 설정은 건드리지 않습니다. 저장소 자체의 `pyproject.toml`은 원래 용도(자기 빌드
+백엔드를 가진 패키지이든 아니든)를 그대로 두고, crate를 uv workspace 멤버로
+설치합니다.
+
+```toml
+# pyproject.toml -- the project's own; any build backend, or none
+[project]
+name = "my-strategies"
+version = "0.1.0"
+dependencies = ["ohlryn", "my-strategies-strategies"]
+
+[tool.uv.workspace]
+members = ["crates/strategies"]
+
+[tool.uv.sources]
+ohlryn = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
+my-strategies-strategies = { workspace = true }
+```
+
+```toml
+# crates/strategies/pyproject.toml -- written by `ohlryn init`, left as is
+[project]
+name = "my-strategies-strategies"
+version = "0.1.0"
+dependencies = ["ohlryn"]
+
+[build-system]
+requires = ["ohlryn[provider]"]
+build-backend = "ohlryn.provider_backend"
+
+[tool.ohlryn.provider]
+name = "my-strategies"
+
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "../../Cargo.toml" },
+  { file = "../../Cargo.lock" },
+  { file = "../../uv.lock" },
+  { file = "../../.cargo/config.toml" },
+  { file = "../../crates/**/Cargo.toml" },
+  { file = "../../crates/**/build.rs" },
+  { file = "../../crates/**/src/**" },
+]
+```
+
+```toml
+# crates/strategies/Cargo.toml
+[dependencies]
+ohlryn-provider = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
+serde_json = "1"
+```
+
+```rust
+// crates/strategies/src/lib.rs
+use ohlryn_provider::ohlryn_engine::strategy::IStrategy;
+use ohlryn_provider::{Param, Strategy};
+
+pub const STRATEGIES: &[Strategy] = &[
+    Strategy::new("CrossoverStrategy", crossover)
+        .parameters(&[Param::positive_int("fast"), Param::positive_int("slow")]),
+];
+
+fn crossover(params: &serde_json::Value) -> Box<dyn IStrategy> {
+    Box::new(Crossover::from_params(params))
+}
+```
+
+저장소의 `[tool.uv.sources] ohlryn`이 유일한 Ohlryn 고정입니다. uv는 workspace의
+sources를 멤버의 빌드 요구에도 적용하므로, crate의 `ohlryn[provider]`도 같은 커밋으로
+해석됩니다. crate를 일반 path 의존성으로 받으면 이 고정이 빌드에 적용되지 않으니
+workspace 멤버로 둡니다. pip나 `python -m build`처럼 uv의 sources를 읽지 않는 도구는
+`ohlryn`을 index에서 찾으므로, 저장소는 uv로 설치합니다. crate의 `Cargo.toml`은
+`ohlryn-provider`를 같은 커밋으로 고정합니다. `ohlryn init`을 실행한 CLI가 설치된
+커밋입니다(editable checkout이면 그 경로로 고정합니다). 저장소에서 `ohlryn doctor`를
+실행하면 두 고정이 다를 때, 또는 실행한 CLI가 저장소가 고정한 것과 다른 Ohlryn일 때
+경고합니다. `[tool.ohlryn.provider]`의 `name`이 provider
+이름(`<name>.rust`)입니다. `ohlryn-provider`가 `ohlryn_engine`을 다시 내보내므로,
+`IStrategy`를 구현하려고 두 번째 의존성을 둘 필요는 없습니다.
+
+## 빌드와 실행
+
+```bash
+uv sync
+uv run ohlryn backtest --engine rust --config configs/crossover-spot.json
+```
+
+저장소를 설치하면 provider가 빌드됩니다. `uv sync`는 crate를 컴파일하고 다른
+패키지처럼 `uv.lock`에 기록하며, `uv run`은 crate의 cache key(Rust 소스, crate의
+`Cargo.toml`, workspace의 `Cargo.lock`, crate의 `pyproject.toml`)가 바뀔 때마다 다시
+컴파일합니다.
+빌드에는 Rust toolchain(`cargo`)이 필요하고, maturin은 `ohlryn[provider]`와 함께 옵니다.
+
+- **재빌드를 놓친 provider는 로드를 거부합니다.** Cargo가 컴파일한 입력(모든 로컬
+  crate의 manifest·build script·`src/` 트리, workspace의 `Cargo.toml`·`Cargo.lock`·
+  `.cargo/config.toml`)의 해시와 컴파일한 Ohlryn을 들고 있다가, 둘 중 하나라도 달라지면
+  로드에서 멈춥니다. 고친 전략이 옛 전략으로, 옛 엔진이 새 엔진으로 도는 일은 없습니다.
+  workspace가 그 호스트에 없으면(다른 곳에서 materialize한 후보 capsule, 옮기거나 지운
+  checkout) 소스는 비교할 수 없어 Ohlryn 확인만 합니다. 위 cache key는 `crates/` 아래
+  crate를 덮으므로, 다른 곳에 둔 crate는 수정 시 uv가 다시 빌드하도록 key를 따로 더해야
+  합니다. 그래도 로드 확인은 그 수정을 잡습니다.
+- **Rust가 없어도 저장소는 설치됩니다.** 그때 `rust` provider는 무엇을 설치해야 하는지
+  알려 주며 거부하기만 합니다. Rust를 설치한 뒤 `uv sync --reinstall-package <crate 패키지>`를
+  실행합니다.
+- **환경마다 `rust` provider는 하나입니다.** `rust`를 등록한 다른 provider가 함께
+  설치돼 있으면 선택이 모호해져 실행을 거부합니다.
+
+`ohlryn provider build`는 저장소를 설치하지 않는 환경(예: 전역 `uv tool` CLI)을 위해 같은
+패키지를 빌드합니다. wheel을 `target/ohlryn-provider/<name>/dist`에 쓰고 의존성 없이
+설치합니다(`--no-install`은 빌드만, `--out`은 디렉터리 지정). 빌드마다 crate의 Cargo
+target 디렉터리 아래 자기 디렉터리에 확장 crate를 생성하고 끝나면 지웁니다.
+
+## 전략 선언
+
+`Strategy::new`는 설정이 적는 Python 클래스 이름과, 해석된 파라미터로 포트를 만드는
+함수를 받습니다. Ohlryn은 Python 전략이 값을 좁힌 뒤, 포트를 부르기 전에 설정된
+파라미터를 모두 선언과 대조합니다. 포트가 선언하지 않은 파라미터나 모양이 다른
+값은 포트의 기본값에 맡기지 않고 `unsupported_spec`으로 거부합니다.
+
+| 선언 | 받는 값 |
+| --- | --- |
+| `Param::positive_int` / `non_negative_int` | 1(또는 0)부터 `i64::MAX`까지의 정수 |
+| `Param::int32` | `i32` 범위의 정수 |
+| `Param::number` | 유한한 수 |
+| `Param::boolean` / `Param::text` | 불리언 / 문자열 |
+| `Param::choice` / `choice_ignoring_case` | 나열한 문자열 중 하나(소문자로 바꾼 뒤) |
+| `Param::timeframe` | 고정 `m`/`h`/`d`/`w` timeframe |
+| `Param::int_list` | `"10,20,50"`처럼 쉼표로 이은 양의 정수 |
+| `Param::text_list` | 문자열 목록 |
+| `Param::indexed_numbers` / `named_numbers` | 2**32 미만 정수 키 / 문자열 키에서 유한한 수로의 매핑 |
+
+`.auxiliary_series(&["open_interest"])`는 포트가 읽는 가격 외 시계열을
+선언합니다. Ohlryn은 그 시계열을 전략의 timeframe으로 읽어 같은 이름의 열로 캔들에
+붙이고, 값이 없는 봉은 NaN으로 둡니다. `.timeframes(&["15m"])`는 포트가 돌 수 있는
+캔들 timeframe을 제한합니다.
+
+## Ohlryn이 포트 대신 하는 일
+
+Provider는 canonical assembly로 run을 해석하므로, 포트는 Python 엔진과 같은 종목,
+기간, 이력 시작, 비용, schedule 창, 펀딩 시계열을 봅니다. Informative timeframe은
+Python의 `merge_informative_pair`와 같은 방식으로 결합하고, parameter schedule은
+분석 프레임을 바꾸는 창마다 프레임을 다시 만들며, WFA 연구 후보들은 입력 하나를
+공유하고 분석 프레임에 닿는 파라미터가 같은 후보끼리 프레임도 공유합니다. 결과는
+canonical `RunArtifact`로 돌아옵니다.
+
+Rust 루프가 지킬 수 없는 것은 포트를 실행하기 전에 거부합니다.
+
+- **계좌와 시장 제한.** 계좌 `max_leverage`, 거래소 주문 정책, `position_worst`가
+  아닌 mark 정책, 단위 계약이 아니거나 다른 통화로 정산하는 계약, crypto가 아닌
+  캔들 저장소.
+- **루프가 거를 수 없는 캘린더.** 거래 캘린더는 그 종목의 모든 전략이 같은 캘린더를
+  쓰고 모든 캔들이 주문을 받는 시간에 열릴 때만 돕니다.
+- **`short_enabled: false`에서의 숏 진입.** Rust 루프에는 계좌의 숏 허용 개념이
+  없으므로, 숏을 낼 수 있는 전략은 그 설정에서 거부합니다.
+- **지어내야 할 입력.** 저장된 캔들이 없을 때, `instrument_universe`, Ohlryn이 읽을
+  수 없는 시계열, 밀리초보다 정밀한 시각.
+
+## 호환
+
+확장 모듈은 crate가 컴파일된 Ohlryn(Git 커밋, 또는 checkout의 crate 소스)을 기록하고,
+다른 Ohlryn 옆에서는 로드를 거부합니다. 다른 Ohlryn은 다른 엔진이기 때문입니다
+([릴리스](releasing.md#rust-provider와-ohlryn-변경) 참고). `ohlryn`과 `ohlryn-provider`를
+같은 커밋으로 고정하면 둘이 같고, 저장소의 lock이 provider의 cache key에 있어 그 고정이
+바뀌면 uv가 provider를 다시 빌드합니다. editable checkout으로 Ohlryn 자체를 고치는
+중이라면 엔진 수정도 새 빌드이므로, `uv sync --reinstall-package`로 다시 빌드할 때까지
+provider가 거부합니다. `ohlryn build-candidate --engine rust`는 설치된 provider를 후보
+자신의 Ohlryn(`--engine-source`) 옆에 복사하므로, 그것이 provider가 컴파일된 Ohlryn,
+즉 같은 Git 커밋이어야 합니다. 아니면 그곳에서 provider가 로드를 거부해 빌드가 멈춥니다.
+
+## 예제
+
+`examples/rust-provider`는 가이드의 crossover 전략을 옮긴 예제입니다. Ohlryn
+checkout에서 현재 환경에 빌드하고, 가이드 데이터로 두 엔진을 돌립니다.
+
+```bash
+uv run ohlryn provider build --project examples/rust-provider
+uv run ohlryn backtest --engine rust --config examples/rust-provider/config.jsonc --data examples/guide-walkthrough/data --output /tmp/ohlryn-rust
+uv run ohlryn backtest --engine python --config examples/rust-provider/config.jsonc --data examples/guide-walkthrough/data --output /tmp/ohlryn-python
+```
+
+Integration 테스트가 같은 예제를 빌드해 모든 거래·체결·비용·equity 봉이 Python
+엔진과 같은지 확인합니다.

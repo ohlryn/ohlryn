@@ -13,6 +13,10 @@ class ProjectSettingsError(ValueError):
     """An authored ohlryn.toml cannot be used as stated."""
 
 
+#: Where a project keeps its Rust strategy crate unless ``[paths] rust`` says.
+DEFAULT_RUST_CRATE = "crates/strategies"
+
+
 @dataclass(frozen=True, slots=True)
 class OhlrynProject:
     root: Path
@@ -21,6 +25,11 @@ class OhlrynProject:
     manifest: Path
     dependencies: tuple[str, ...]
     storage_root: Path | None = None
+    #: The Rust strategy crate folder, which ``ohlryn init`` makes the
+    #: provider's Python package too; ``rust_declared`` says whether
+    #: ``[paths] rust`` named it or it is the default.
+    rust: Path | None = None
+    rust_declared: bool = False
 
 
 def find_project(anchor: Path) -> OhlrynProject | None:
@@ -40,9 +49,9 @@ def find_project(anchor: Path) -> OhlrynProject | None:
         if set(document) - {"schema_version", "paths", "runtime"}:
             raise ProjectSettingsError("ohlryn.toml has an unknown top-level field")
         paths = document.get("paths", {})
-        if not isinstance(paths, dict) or set(paths) - {"strategies", "data", "root"}:
+        if not isinstance(paths, dict) or set(paths) - {"strategies", "data", "root", "rust"}:
             raise ProjectSettingsError(
-                "ohlryn.toml paths must contain only strategies, data and root"
+                "ohlryn.toml paths must contain only strategies, data, root and rust"
             )
         strategies = _path(root, paths.get("strategies", "strategies"), "strategies")
         if not strategies.is_relative_to(root):
@@ -51,6 +60,9 @@ def find_project(anchor: Path) -> OhlrynProject | None:
             raise ProjectSettingsError(
                 "ohlryn.toml strategies must name a directory inside the project"
             )
+        rust = _path(root, paths.get("rust", DEFAULT_RUST_CRATE), "rust")
+        if not rust.is_relative_to(root) or rust == root:
+            raise ProjectSettingsError("ohlryn.toml rust must name a directory inside the project")
         data = _path(root, paths["data"], "data") if "data" in paths else None
         storage_root = _storage_root(paths["root"]) if "root" in paths else None
         runtime = document.get("runtime", {})
@@ -71,7 +83,16 @@ def find_project(anchor: Path) -> OhlrynProject | None:
             raise ProjectSettingsError(
                 "ohlryn.toml runtime dependencies require index packages other than ohlryn"
             )
-        return OhlrynProject(root, strategies, data, manifest, tuple(dependencies), storage_root)
+        return OhlrynProject(
+            root,
+            strategies,
+            data,
+            manifest,
+            tuple(dependencies),
+            storage_root,
+            rust=rust,
+            rust_declared="rust" in paths,
+        )
     return None
 
 
@@ -79,8 +100,8 @@ def _path(root: Path, value: object, name: str) -> Path:
     if not isinstance(value, str) or not value.strip():
         raise ProjectSettingsError(f"ohlryn.toml paths.{name} must be a non-empty path")
     path = Path(value)
-    if name == "strategies" and path.is_absolute():
-        raise ProjectSettingsError("ohlryn.toml strategies must be relative to the project")
+    if name in {"strategies", "rust"} and path.is_absolute():
+        raise ProjectSettingsError(f"ohlryn.toml {name} must be relative to the project")
     return (root / path).resolve()
 
 

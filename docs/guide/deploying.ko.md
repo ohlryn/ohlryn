@@ -36,7 +36,13 @@ Editable CLI는 깨끗한 로컬 Git checkout의 현재 커밋을 사용하며 �
 Wheel에서 설치했다면 `build-candidate`에 `--engine-source git+URL@FULL_40_CHARACTER_COMMIT`을
 넘긴다. `build-candidate`의 `--engine`은 `backtest`·`wfa`와 같은 백테스트 backend 선택이다.
 `--engine rust`는 CLI 옆에 설치된 provider로 후보를 검증하며, 그 후보도 다른 후보와 똑같이
-배포한다. `.gitignore`는 자격증명,
+배포한다. `uv tool` CLI는 프로젝트를 설치하지 않으므로, 먼저 프로젝트에서
+`ohlryn provider build`를 실행해 그 CLI에 provider를 빌드해 넣는다. provider는 자기가
+컴파일된 Ohlryn 옆에서만 돌고 후보는 CLI의 Ohlryn을 담으므로, 프로젝트의 두 Ohlryn
+고정(`pyproject.toml`, `crates/strategies/Cargo.toml`)을 CLI의 커밋에 맞춰 둔다. CLI를
+업데이트하면 둘 다 옮기고 다시 빌드하며, 어긋나면 프로젝트에서 `ohlryn doctor`가
+알려 준다. editable checkout으로 컴파일한 provider는 커밋을 담는 후보를 검증할 수
+없으므로, 그때는 커밋으로 고정한다. `.gitignore`는 자격증명,
 새로 다운로드한 시장 데이터, candidate 저장소, 실행 결과, 가상환경을 제외한다.
 작은 합성 fixture 데이터는 clone 뒤에도 예제를 재현할 수 있도록 commit한다.
 clone하거나 이동한 뒤에는 데모 실행 전에 commit된 `[paths].root`를 새 절대
@@ -209,8 +215,10 @@ systemd unit 이름은 봇 이름에서 파생한다(`bot_a` → `bot-a`와
 `ohlryn-bot-a.service`). Monitor 인증은 항상 `WEB_USERNAME`과 `WEB_PASSWORD`를
 쓰며 token 인증은 이 manifest 계약에 없다.
 
-기본 manifest는 `~/.config/ohlryn/deploy.toml`이다. 다른 파일은 `--deploy`로
-넘기거나 `OHLRYN_DEPLOY`로 지정한다.
+`--deploy`가 없으면 `OHLRYN_DEPLOY`를, 그것도 없으면 프로젝트 안에서는 `ohlryn.toml`
+옆의 `deploy.toml`을, 프로젝트 밖에서는 `~/.config/ohlryn/deploy.toml`을 읽는다.
+프로젝트에 자기 manifest가 있는데 `~/.config/ohlryn/deploy.toml`도 있으면
+`--deploy`나 `OHLRYN_DEPLOY`로 하나를 지정할 때까지 거부한다.
 예전 manifest에 `schema_version`이 있어도 그 값은 읽지 않는다.
 
 ## 로컬 봇 실행

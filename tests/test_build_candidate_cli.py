@@ -259,12 +259,11 @@ def test_engine_source_is_refused_outside_an_ohlryn_project(tmp_path: Path) -> N
 _FAKE_PROVIDER = """
 from dataclasses import replace
 
-from ohlryn.backtest.backends import ENGINE_CONTRACT, BackendIdentity, PythonBackend
+from ohlryn.backtest.backends import BackendIdentity, PythonBackend
 
 
 class Backend:
     identity = BackendIdentity("test.rust", "0.1.0")
-    engine_contract = ENGINE_CONTRACT
 
     def run(self, request):
         artifact = PythonBackend().run(request)

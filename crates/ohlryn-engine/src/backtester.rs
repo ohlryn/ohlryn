@@ -2607,6 +2607,46 @@ mod tests {
         assert_eq!(prev_idx, 0, "FinalHold must keep the index of the last entry");
     }
 
+    /// A window is half-open: the candle at its end already falls in the gap after
+    /// it and runs on the original parameters, as Python's interval schedule does.
+    #[test]
+    fn a_schedule_window_ends_before_the_candle_at_its_end() {
+        use crate::data::DataFrame;
+        use std::sync::atomic::{AtomicI32, Ordering};
+        struct Recorder {
+            applied: AtomicI32,
+            restored: AtomicI32,
+        }
+        impl crate::strategy::IStrategy for Recorder {
+            fn name(&self) -> &str { "recorder" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn apply_schedule_params(&self, _params: &serde_json::Value) {
+                self.applied.fetch_add(1, Ordering::Relaxed);
+            }
+            fn restore_schedule_params(&self) {
+                self.restored.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let s = Recorder { applied: AtomicI32::new(0), restored: AtomicI32::new(0) };
+        let window = |start_ms, end_ms| ParamScheduleEntry {
+            start_ms,
+            end_ms,
+            params: serde_json::json!({"fast": 5}),
+        };
+        let schedule = vec![window(1_000_000, 2_000_000), window(3_000_000, 4_000_000)];
+        let mut prev_idx: i32 = -1;
+
+        apply_param_schedule(&s, &schedule, 1_999_999, &mut prev_idx);
+        assert_eq!(prev_idx, 0);
+        apply_param_schedule(&s, &schedule, 2_000_000, &mut prev_idx);
+        assert_eq!(prev_idx, -1, "the candle at a window's end is in the gap after it");
+        assert_eq!(s.restored.load(Ordering::Relaxed), 2, "restored to apply, then for the gap");
+        assert_eq!(s.applied.load(Ordering::Relaxed), 1);
+    }
+
     /// The first callback of a repeated run or RiskManager 2-pass always starts from
     /// the Original runtime.
     #[test]

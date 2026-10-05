@@ -6,7 +6,6 @@ import hashlib
 import json
 import math
 import os
-import tomllib
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -200,40 +199,7 @@ def resolve_backtest_document(
                 "path": workspace.get("path", os.path.relpath(project.strategies, path.parent)),
                 "layout": workspace.get("layout", "direct"),
             }
-        elif "path" not in workspace:
-            default_workspace = _project_workspace_default(path)
-            if default_workspace is not None:
-                document["workspace"] = {**workspace, "path": default_workspace}
     return ResolvedBacktestDocument(document, sources)
-
-
-def _project_workspace_default(config_path: Path) -> str | None:
-    """Read the nearest project's shared source path, relative to this document."""
-    for directory in config_path.parents:
-        project_file = directory / "pyproject.toml"
-        if not project_file.is_file():
-            continue
-        try:
-            with project_file.open("rb") as stream:
-                project = tomllib.load(stream)
-        except (OSError, tomllib.TOMLDecodeError) as exc:
-            raise SpecValidationError(
-                f"cannot read project settings {project_file}: {exc}"
-            ) from exc
-        tool = project.get("tool", {})
-        settings = tool.get("ohlryn", {}) if isinstance(tool, dict) else {}
-        if not isinstance(settings, dict):
-            raise SpecValidationError("tool.ohlryn must be a table")
-        if not settings:
-            return None
-        declared = settings.get("workspace")
-        if not isinstance(declared, str) or not declared.strip() or Path(declared).is_absolute():
-            raise SpecValidationError("tool.ohlryn.workspace must be a relative directory")
-        workspace = (directory / declared).resolve()
-        if not workspace.is_relative_to(directory.resolve()):
-            raise SpecValidationError("tool.ohlryn.workspace must stay inside the project")
-        return os.path.relpath(workspace, config_path.parent)
-    return None
 
 
 def load_backtest_spec_file(

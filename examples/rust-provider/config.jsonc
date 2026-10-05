@@ -1,0 +1,41 @@
+{
+  // The guide's walkthrough run (examples/guide-walkthrough/config.jsonc) on its
+  // data (pass `--data examples/guide-walkthrough/data`) and Python strategies,
+  // for `--engine python` and `--engine rust` alike.
+  // One difference: no account `max_leverage`, which the Rust provider cannot
+  // enforce yet and refuses rather than ignores.
+  "account": {
+    "settlement_currency": "USDT",
+    "initial_cash": 20000,
+    "margin": {"policy": "cross", "short_enabled": false}
+  },
+  "cost_model": {"commission": 0.0006, "slippage": 0.0002, "funding": true},
+  "execution_policy": {"event_order": "candle_event_order_v1"},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
+  "data": {"exchange": "demo-venue"},
+  "workspace": {"source": "external", "path": "../guide-walkthrough/workspace"},
+  "strategies": [
+    {
+      "id": "crossover-spot",
+      "class_name": "CrossoverStrategy",
+      "instruments": ["DEMO/USDT"],
+      "timeframe": "1d",
+      "calendar": "always_open",
+      "strategy_params": {"fast": 10, "slow": 40, "stake_amount": 4000.0},
+      "parameter_schedule": [
+        {"start": "2026-01-01T00:00:00Z", "end": "2026-04-01T00:00:00Z", "params": {"fast": 10, "slow": 40}},
+        {"start": "2026-04-01T00:00:00Z", "end": "2026-07-01T00:00:00Z", "params": {"fast": 5, "slow": 20}}
+      ]
+    },
+    {
+      "id": "crossover-perp",
+      "class_name": "OpenInterestCrossoverStrategy",
+      "instruments": ["DEMOPERP/USDT:USDT"],
+      "timeframe": "1d",
+      "calendar": "always_open",
+      "capital_weight": 0.5,
+      "strategy_params": {"fast": 8, "slow": 30, "stake_amount": 3000.0}
+    }
+  ]
+}

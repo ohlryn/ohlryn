@@ -14,8 +14,10 @@ must refuse unsupported shared-input batches explicitly.
 
 `ohlryn backtest --config config.jsonc` uses the built-in Python backend.
 `--engine python` is equivalent. `--engine rust` selects an installed provider
-named `rust`. Ohlryn ships no Rust provider or strategy catalog; it ships the
-[Rust candle-loop core](#rust-candle-loop-core) such a provider can link.
+named `rust`. Ohlryn ships no strategy catalog. It ships the
+[Rust candle-loop core](#rust-candle-loop-core) and the common provider library
+that runs a strategy project's Rust strategies on it, built and installed by
+`ohlryn provider build` ([Rust providers](rust-providers.md)).
 Unknown, duplicate or broken providers fail without falling back to Python.
 Allocation documents still use the built-in Python allocation runner; selecting
 an external backend for one is refused.
@@ -49,35 +51,20 @@ The factory returns an object implementing `ohlryn.backtest.backends.BacktestBac
 from ohlryn.backtest.backends import BackendError, BackendIdentity, BacktestRequest
 from ohlryn.backtest.artifacts import RunArtifact
 
-from your_package import _native  # the extension module that links ohlryn-engine
-
 class Backend:
     identity = BackendIdentity("your_package.rust", "1.0.0")
-    engine_contract = _native.ENGINE_CONTRACT
 
     def run(self, request: BacktestRequest) -> RunArtifact:
         # Execute your catalog against request.spec and return canonical data.
         raise BackendError("unsupported_spec", "this strategy is not implemented")
 ```
 
-- `engine_contract` is the engine contract of the `ohlryn-engine` the provider
-  was compiled against. Export the crate's own constant from the extension
-  rather than typing the number, so a rebuild against another crate carries
-  that crate's number:
-
-  ```rust
-  m.add("ENGINE_CONTRACT", ohlryn_engine::ENGINE_CONTRACT)?;
-  ```
-
-  `load_backend` admits the provider only when this integer equals
-  `ohlryn.backtest.backends.ENGINE_CONTRACT`, the contract of the installed
-  Ohlryn. A missing, different or non-integer value is refused as `load_failed`
-  before the provider runs, and never falls back to Python. Only the exact
-  contract is admitted. The number changes only when the candle-loop rules do,
-  not with either package version, so an Ohlryn release that leaves the engine
-  alone keeps the providers built for it loadable. A provider that links no
-  crate declares the contract of the rules it implements. See
-  [releases](releasing.md) for when the number rises.
+- A provider runs on the candle loop it linked, so it must be the engine of the
+  Ohlryn that loads it. A provider built from a strategy crate with Ohlryn's
+  provider library (see [Rust providers](rust-providers.md)) records the Ohlryn
+  it was compiled against and refuses to load beside any other, as
+  `load_failed`, never falling back to Python. A provider written by hand that
+  links `ohlryn-engine` itself must make the same check.
 - `request.spec` is the detached, resolved `BacktestSpec`, not JSON or a foreign
   config dialect. The host owns config/profile resolution. The provider owns its
   strategy catalog and must reject any simulation feature it cannot honor.
@@ -124,8 +111,8 @@ An absent `backend` retains the existing built-in Python meaning, at the stored
 values, config fingerprints and CLI output. The built-in provider identity is
 `ohlryn.python`; external providers cannot claim that reserved identity. Old
 Ohlryn readers with a closed manifest vocabulary cannot read the new optional
-field, so a provider requires an Ohlryn release that reads it and declares the
-same `engine_contract`. No config schema field is added.
+field, so a provider requires the Ohlryn it was built against. No config
+schema field is added.
 
 ## Errors and limits
 
@@ -136,10 +123,10 @@ use `unsupported_spec` and `execution_failed`; unexpected provider exceptions
 become `execution_failed` with the original exception chained. Existing Python
 refusals retain their diagnostics, and Python programming defects still raise.
 `KeyboardInterrupt` and `SystemExit` propagate. A native abort cannot be caught.
-A provider built under another engine contract stops at load:
+A provider compiled against another Ohlryn stops at load:
 
 ```text
-backtest error: load_failed: cannot load engine 'rust': provider was built with ohlryn-engine contract 2 and this Ohlryn loads only contract 1; rebuild the provider against an ohlryn-engine with ENGINE_CONTRACT = 1
+backtest error: load_failed: cannot load engine 'rust': this provider was compiled against Ohlryn commit 0123456789ab but Ohlryn commit 89abcdef0123 is running; rebuild it (`uv sync --reinstall-package <provider package>`, or `ohlryn provider build` for a global CLI)
 ```
 
 An external backend artifact verifies a Python live strategy only as a sealed
@@ -158,7 +145,8 @@ like a Python-verified candidate. The live order gate still requires the Python
 strategy sources the provider attested and the capsule the candidate binds;
 what it trusts in addition is the provider's port of those strategies. The engine
 revision a candidate carries is chosen separately with `--engine-source`.
-Live Rust execution and native wheel build/release validation are not provided.
+Live Rust execution, and distributing a built provider wheel to servers, are not
+provided; `ohlryn provider build` installs into the local environment.
 No private strategies are shipped.
 
 ## Rust candle-loop core
@@ -170,8 +158,6 @@ no Python bindings, strategy catalog, config parser or file reader. A provider
 links it, loads the resolved run's candles and funding series itself, supplies
 its own `IStrategy` implementations and projects the result into a canonical
 `RunArtifact`. The crate's README lists what the caller supplies.
-`ohlryn_engine::ENGINE_CONTRACT` names the rules the crate implements, and a
-provider declares it as its `engine_contract`.
 
 - A Rust strategy and its Python counterpart are separate code. The crate
   guarantees only that the loop around them matches.
@@ -206,13 +192,13 @@ flipped slots closed, lot steps and minimums leaving dust, cycles skipped for
 too little history, undecidable, kept or in cash, transactions retried within
 their fixed budget, a cycle lost to a liquidation, stops that halt a
 transaction, and a portfolio sharing the account with a signal strategy.
-Parameter schedules, informative timeframes,
-grid levels and a risk service are ported but not yet in the fixture; some have
-unit tests in the crate, and grid levels have none. An intended
+They also cover a parameter schedule moving a runtime-only and an
+indicator parameter across windows with a gap and a tail, an informative
+timeframe joined over missing base candles, grid levels filling and adding,
+and a risk service closing positions and scaling or refusing entries. An intended
 change to Python results rewrites the fixture, and `cargo test` then fails until
-the Rust loop agrees. A rewritten fixture is also a new engine contract: the
-suite fails until the next number is recorded beside it, as
-[releases](releasing.md#engine-contract) describes:
+the Rust loop agrees. A provider compiled before such a change is refused by
+the Ohlryn that makes it, since it is another build:
 
 ```bash
 uv run python -m tests._rust_engine_parity

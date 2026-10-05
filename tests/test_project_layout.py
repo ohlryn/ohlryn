@@ -481,3 +481,91 @@ def test_live_workspace_override_does_not_change_generated_bot_data_project(
     assert loaded.workspace == other_strategies
     assert loaded.candle_store is not None
     assert loaded.candle_store.directory == project_data
+
+
+@pytest.mark.parametrize(
+    "rust, message",
+    [
+        ('"../outside"', "rust must name a directory inside the project"),
+        ('"."', "rust must name a directory inside the project"),
+        ('"/abs/crate"', "rust must be relative to the project"),
+    ],
+)
+def test_rust_crate_folder_stays_inside_the_project(tmp_path: Path, rust: str, message) -> None:
+    project = _project(tmp_path)
+    (project / "ohlryn.toml").write_text(f"[paths]\nrust = {rust}\n")
+
+    with pytest.raises(ValueError, match=message):
+        find_project(project)
+
+
+def test_rust_crate_folder_defaults_to_crates_strategies(tmp_path: Path) -> None:
+    project = _project(tmp_path)
+
+    settings = find_project(project)
+    assert settings is not None and not settings.rust_declared
+    assert settings.rust == (project / "crates" / "strategies").resolve()
+
+
+def _manifests(tmp_path: Path, monkeypatch, *, project: bool, operator: bool) -> Path:
+    root = _project(tmp_path)
+    home = tmp_path / "home"
+    (home / ".config" / "ohlryn").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("OHLRYN_DEPLOY", raising=False)
+    if project:
+        (root / "deploy.toml").write_text('repository = "."\n')
+    if operator:
+        (home / ".config" / "ohlryn" / "deploy.toml").write_text('repository = "."\n')
+    monkeypatch.chdir(root / "configs")
+    return root
+
+
+def test_a_project_deploy_manifest_is_the_default_inside_the_project(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ohlryn.cli import _default_deploy_path
+
+    root = _manifests(tmp_path, monkeypatch, project=True, operator=False)
+    assert _default_deploy_path() == root / "deploy.toml"
+    # Outside any project, and in a project without one, the operator's is.
+    operator = tmp_path / "home" / ".config" / "ohlryn" / "deploy.toml"
+    assert _default_deploy_path(tmp_path) == operator
+    (root / "deploy.toml").unlink()
+    assert _default_deploy_path() == operator
+    monkeypatch.setenv("OHLRYN_DEPLOY", "named.toml")
+    assert _default_deploy_path() == Path("named.toml")
+
+
+def test_two_deploy_manifests_and_no_name_is_refused(tmp_path: Path, monkeypatch, capsys) -> None:
+    from ohlryn.cli import DeployManifestAmbiguous, _default_deploy_path
+
+    root = _manifests(tmp_path, monkeypatch, project=True, operator=True)
+    with pytest.raises(DeployManifestAmbiguous, match="name one with --deploy or OHLRYN_DEPLOY"):
+        _default_deploy_path()
+    assert main(["deploy", "history"]) == 2
+    assert "both" in capsys.readouterr().err
+    assert main(["live", "doctor", "--bot", "demo"]) != 0
+    assert "name one with --deploy" in capsys.readouterr().err
+    # Naming one, either way, decides.
+    monkeypatch.setenv("OHLRYN_DEPLOY", str(root / "deploy.toml"))
+    assert _default_deploy_path() == root / "deploy.toml"
+
+
+def test_doctor_names_a_runtime_dependency_this_environment_lacks(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    project = _project(tmp_path)
+    (project / "ohlryn.toml").write_text(
+        "[runtime]\n"
+        'dependencies = ["numpy>=1", "numpy<1", "surely-not-installed-pkg", '
+        "\"numpy<1; python_version < '3'\"]\n"
+    )
+    monkeypatch.chdir(project)
+
+    assert main(["doctor"]) == 0
+    out = capsys.readouterr().out
+    assert "runtime dependency surely-not-installed-pkg is not installed here" in out
+    assert "runtime dependency numpy<1 is installed here as numpy" in out
+    assert "numpy>=1" not in out
+    assert "python_version" not in out

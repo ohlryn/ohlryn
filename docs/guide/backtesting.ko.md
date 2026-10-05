@@ -52,6 +52,25 @@ ohlryn backtest --config configs/ensemble.json --strategy redacted_cc879578b623a
 `./runs`입니다. 전략 코드와 시장 데이터의 별도 경로는
 [프로젝트 경로 구조](project-layout.md#프로젝트-경로)를 참고하세요.
 
+## Rust 포트로 더 빠르게 실행하기
+
+전략은 같은 Python 클래스를 옮긴 Rust 포트로도 실행할 수 있습니다. 보통 몇 배
+빠르고, 특히 파라미터 탐색과 walk-forward 분석에서 차이가 큽니다. 기준은 계속 Python
+전략입니다. 포트는 같은 데이터에서 Python 전략과 같은 거래를 내야 합니다.
+`ohlryn init`으로 만든 프로젝트에는 데모 전략의 Rust 포트가 `crates/strategies`에 이미
+들어 있고, 프로젝트를 설치하면 `rust` 엔진으로 빌드됩니다.
+
+```bash
+uv sync
+uv run ohlryn backtest --engine rust --config configs/crossover-spot.json --no-report
+```
+
+Rust toolchain이 필요합니다. Rust 전략을 고치거나 프로젝트의 Ohlryn 고정을 옮기면
+`uv run`이 실행 전에 포트를 다시 빌드하고, 다시 빌드되지 않은 provider는 옛 코드나 옛
+엔진으로 돌지 않고 실행을 거부합니다. 계좌 레버리지
+한도처럼 포트가 지킬 수 없는 설정은 근사하지 않고 거부합니다. 전략을 옮기는 방법과
+`rust` 엔진이 지원하는 범위는 [Rust provider](../rust-providers.md)에 있습니다.
+
 검토한 결과는 보관하세요. 전략이나 설정을 바꿨다면 새 `--run-id`로 백테스트를
 다시 실행합니다. 이전 결과를 덮어쓰지 마세요.
 파라미터 탐색과 [추가 검증](research-to-live.md)은 전략을 더 살펴보고 싶을 때

@@ -1,6 +1,7 @@
 """Public entry-point documentation must preserve private extension boundaries."""
 
 import json
+import re
 import tomllib
 from pathlib import Path
 
@@ -27,32 +28,38 @@ def test_public_strategy_examples_use_the_engine_owned_working_frame():
     assert "방어적으로 `dataframe.copy()`를 할 필요는 없습니다" in korean
 
 
-def test_public_entry_docs_keep_rust_strategy_acceleration_private():
+def _dependencies(manifest: dict) -> dict:
+    tables = [manifest]
+    tables.extend(manifest.get("target", {}).values())
+    return {
+        name: spec
+        for table in tables
+        for kind in ("dependencies", "dev-dependencies", "build-dependencies")
+        for name, spec in table.get(kind, {}).items()
+    }
+
+
+def test_public_entry_docs_keep_rust_strategies_private():
     """README의 Not Included가 이 경계의 유일한 소유자다.
 
-    `crates/`에는 범용 캔들 루프 crate 하나만 있다. Rust 전략과 그것을 Python에서
-    돌리는 확장은 공개 엔진의 것이 아니므로, 전략 crate나 binding이 이 트리에
-    들어오면 여기서 드러나야 한다. crate가 PyO3나 다른 crate를 경로·git으로
-    끌어오면 그것이 곧 binding이나 전략 catalog가 들어왔다는 신호다.
+    `crates/`에는 범용 캔들 루프 crate와, 그것을 설치된 provider로 잇는 공통
+    라이브러리만 있다. Rust 전략은 전략 저장소의 것이다. 엔진 crate는 binding도
+    다른 crate도 끌어오지 않고, provider crate는 PyO3를 `python` feature 뒤에만
+    두며 스스로 확장 모듈(cdylib)이 되지 않는다 -- 확장은 `ohlryn provider build`가
+    전략 crate마다 만든다. 어느 쪽이든 전략 catalog(`STRATEGIES`)를 선언하면 전략이
+    이 트리에 들어왔다는 신호다.
     """
 
     repository = Path(__file__).parents[1]
     readme = (repository / "README.md").read_text(encoding="utf-8")
 
     crates = repository / "crates"
-    assert sorted(path.name for path in crates.iterdir()) == ["ohlryn-engine"]
+    assert sorted(path.name for path in crates.iterdir()) == ["ohlryn-engine", "ohlryn-provider"]
     engine = crates / "ohlryn-engine"
     manifests = sorted(path.relative_to(engine).as_posix() for path in engine.rglob("Cargo.toml"))
     assert manifests == ["Cargo.toml"], manifests
     manifest = tomllib.loads((engine / "Cargo.toml").read_text("utf-8"))
-    tables = [manifest]
-    tables.extend(manifest.get("target", {}).values())
-    dependencies = {
-        name: spec
-        for table in tables
-        for kind in ("dependencies", "dev-dependencies", "build-dependencies")
-        for name, spec in table.get(kind, {}).items()
-    }
+    dependencies = _dependencies(manifest)
     assert not [name for name in dependencies if "pyo3" in name], dependencies
     assert not [
         name
@@ -64,8 +71,21 @@ def test_public_entry_docs_keep_rust_strategy_acceleration_private():
     sources = [path.read_text("utf-8") for path in engine.rglob("*.rs")]
     assert not [source for source in sources if "pymodule" in source]
 
+    provider = tomllib.loads((crates / "ohlryn-provider" / "Cargo.toml").read_text("utf-8"))
+    pyo3 = _dependencies(provider)["pyo3"]
+    assert pyo3.get("optional") is True, pyo3
+    assert provider["features"]["python"] == ["dep:pyo3"]
+    assert "default" not in provider["features"]
+    assert "cdylib" not in provider.get("lib", {}).get("crate-type", [])
+    for crate in crates.iterdir():
+        for source in crate.rglob("*.rs"):
+            declared = re.search(
+                r"^\s*(pub\s+)?(const|static)\s+STRATEGIES\b", source.read_text("utf-8"), re.M
+            )
+            assert declared is None, source
+
     assert "Rust acceleration crates" not in readme
-    assert "Rust strategies and the Python extension that runs them" in readme
+    assert "Rust strategies; a strategy project keeps its own" in " ".join(readme.split())
 
 
 def test_public_docs_define_the_read_only_allocation_kernel_boundary():

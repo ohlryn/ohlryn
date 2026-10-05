@@ -1,0 +1,19 @@
+[project]
+name = "ohlryn-rust-provider-example"
+version = "0.1.0"
+requires-python = ">=3.12"
+# strategies/ is the `rust` backtest provider, set up the way `ohlryn init`
+# sets one up: installing the project (`uv sync`) compiles it.
+dependencies = ["ohlryn", "ohlryn-rust-provider-example-strategies"]
+
+[tool.uv]
+package = false
+
+[tool.uv.workspace]
+members = ["strategies"]
+
+# The one Ohlryn pin. Inside this repository it is the checkout itself; a
+# project of its own pins a commit: { git = "ssh://...", rev = "<commit>" }.
+[tool.uv.sources]
+ohlryn = { path = "../..", editable = true }
+ohlryn-rust-provider-example-strategies = { workspace = true }

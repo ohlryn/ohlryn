@@ -89,7 +89,7 @@ You can leave these fields out when their defaults fit your run:
 | candle data root | `ohlryn.toml` `[paths] data` in a strategy project; otherwise `<OHLRYN_ROOT>/data`; override with `--data` |
 | `data.start` · `data.end` | Use the dates available in the files |
 | `workspace.source` | `external`, the only supported source |
-| `workspace.path` | `ohlryn.toml` `[paths] strategies` in a strategy project; otherwise legacy `[tool.ohlryn] workspace` or the config folder. An explicit `workspace.path` in this document takes priority |
+| `workspace.path` | `ohlryn.toml` `[paths] strategies` in a strategy project; otherwise the config folder. An explicit `workspace.path` in this document takes priority |
 | `workspace.layout` | `direct` in an `ohlryn.toml` project, `nested` otherwise |
 | `account.margin.max_leverage` | No account-level ceiling for cross/isolated |
 | `account.margin.short_enabled` | `true` for cross/isolated |
@@ -166,8 +166,8 @@ Ohlryn does not rescale their weights to add up to one.
 ## Where the inputs live
 
 An explicit `workspace.path` is relative to the config file's folder. The
-project default `[tool.ohlryn] workspace = "workspace"` is relative to the
-project root. Candle data defaults
+project default, `ohlryn.toml` `[paths] strategies`, is relative to the folder
+holding `ohlryn.toml`. Candle data defaults
 to `<OHLRYN_ROOT>/data` (`~/.local/share/ohlryn/data` locally), so separate
 checkouts reuse one store. To use other input locations for a run, pass:
 

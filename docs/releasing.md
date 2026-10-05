@@ -1,24 +1,21 @@
 # Releases
 
-Ohlryn is released as Git tags on this repository. Neither the `ohlryn` Python
-package nor the `ohlryn-engine` crate is published to a registry yet; PyPI and
-crates.io wait for the decision to publish the repository. No release has been
-tagged yet: until the first tag, pin a commit.
+Until the repository is published, Ohlryn has no tags and no registry releases:
+a consumer pins a Git commit, and the version numbers below still move with
+the code. Tags, PyPI and crates.io start when the repository is published;
+the tag step of [cutting a release](#cutting-a-release) is for then.
 
-## Three numbers
+## Two version numbers
 
-A release carries three numbers, and each one moves only for its own reason.
+Each package moves its own version, only for its own reason.
 
 | Number | Declared in | Raised when |
 | --- | --- | --- |
 | `ohlryn` version (PEP 440) | `pyproject.toml` `[project] version` and `ohlryn/__init__.py` `__version__` | every release; the tag is named after it |
 | `ohlryn-engine` version (SemVer) | `crates/ohlryn-engine/Cargo.toml` `version` | the crate's public Rust API changes, by SemVer rules |
-| Engine contract (integer) | `ENGINE_CONTRACT` in `ohlryn/backtest/backends.py` and `crates/ohlryn-engine/src/lib.rs` | the candle-loop rules change |
 
-The two package versions are not kept equal. An Ohlryn release that changes
-only the CLI or the console raises the `ohlryn` version and leaves the crate
-version and the engine contract alone, so a provider built for the previous
-release still loads.
+The two are not kept equal, and neither decides whether a Rust provider may
+run: see [Rust providers and Ohlryn changes](#rust-providers-and-ohlryn-changes).
 
 The `ohlryn` version is also the `engine_version` every run manifest records,
 and the live order gate requires a strategy's verified run to carry the
@@ -27,69 +24,58 @@ running Ohlryn's `engine_version`. Before deploying a release with a new
 candidate again). The committed example artifacts record it too, and the tests
 that compare them fail until they are rewritten in the same change.
 
-## Engine contract {#engine-contract}
+## Rust providers and Ohlryn changes
 
-The engine contract names the candle-loop rules both engines follow. A native
-provider declares the number of the crate it linked as `engine_contract`, and
-`load_backend` refuses one whose number is not this Ohlryn's -- see the
-[provider contract](backtest-backends.md#provider-contract-version-1).
+A Rust provider is compiled against one Ohlryn: the Git commit its crates came
+from, or the crate sources of the checkout it was built from. It records that
+build and refuses to load beside any other, so nothing has to be raised by
+hand when the candle loop changes: every other Ohlryn is another build. A
+project that installs its provider with uv rebuilds it when its Ohlryn pin
+moves, since the project's lock is one of the provider's cache keys; a provider
+installed beside a global CLI is rebuilt with `ohlryn provider build`.
 
-The rules are written down in the parity fixture,
-`crates/ohlryn-engine/tests/fixtures/python_parity.json`. The record beside it,
-`crates/ohlryn-engine/tests/fixtures/engine_contract.json`, lists every
-contract with the SHA-256 of the fixture that defined it. The suite requires:
-
-- **The last entry hashes the current fixture.** A rewritten fixture fails the
-  suite until a new entry is recorded for it.
-- **Contracts are numbered 1, 2, 3, ... with none skipped or reused.** A new
-  fixture therefore takes the next number rather than replacing the last hash.
-- **Both constants equal the last entry.** `pytest` checks the Python and Rust
-  constants; `cargo test` checks the Rust one.
-
-To raise the contract after rewriting the fixture, append the next number with
-the new hash and raise both constants to it:
+The parity fixture, `crates/ohlryn-engine/tests/fixtures/python_parity.json`,
+holds the Rust loop to the Python engine's results; it is a test, not a
+version. When a change moves those results, rewrite it and make the Rust loop
+agree:
 
 ```bash
 uv run python -m tests._rust_engine_parity
-shasum -a 256 crates/ohlryn-engine/tests/fixtures/python_parity.json
+cargo test
 ```
-
-A Rust refactor or a performance change that leaves the fixture byte-identical
-keeps the number. A fixture change that only adds scenarios raises it as well:
-the check cannot tell new coverage from new rules, and a provider rebuilt one
-contract early costs a rebuild, while one loaded under changed rules costs
-wrong results.
 
 ## Cutting a release
 
 1. On a branch, raise the `ohlryn` version in both places that declare it, and
-   the crate version if its public API changed. The engine contract is already
-   current, since the suite fails otherwise.
+   the crate version if its public API changed.
 2. Rewrite the committed example artifacts and the documented `ohlryn doctor`
    output that print the version, and run the full suite and `cargo test`.
-3. Merge to `main`, tag the merge commit `v` followed by the `ohlryn` version,
-   and push the tag. A tag never moves.
+3. Merge to `main`. Consumers pin the merge commit. Once the repository is
+   published, also tag the merge commit `v` followed by the `ohlryn` version
+   and push the tag; a tag never moves.
 4. Before deploying the release to live bots, verify each live strategy again
    as described above.
 
 ## Pinning a release
 
-Pin both packages to the same tag. The provider's crate and the Ohlryn that
-loads it then come from one revision, and share its engine contract.
+Pin the Python package and the provider crate to the same commit (`ohlryn init`
+writes both). The provider's crate and the Ohlryn that loads it then come from
+one revision.
 
 ```toml
 # pyproject.toml
 [tool.uv.sources]
-ohlryn = { git = "ssh://git@github.com/ohlryn/ohlryn.git", tag = "v0.1.0a1" }
+ohlryn = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
 ```
 
 ```toml
-# Cargo.toml
+# crates/strategies/Cargo.toml
 [dependencies]
-ohlryn-engine = { git = "ssh://git@github.com/ohlryn/ohlryn.git", tag = "v0.1.0a1" }
+ohlryn-provider = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
 ```
 
-Pinned to different tags, the provider loads only when the two tags declare the
-same engine contract. To build against a local checkout without committing its
-path, put a Cargo `[patch]` in your user-level `.cargo/config.toml` and run
-Python with `uv run --with-editable` on the checkout.
+Pinned to different commits, the provider refuses to load, and `ohlryn doctor`
+warns about the difference first. After publication a tag (`tag = "v…"`) pins
+the same way. To build against a local checkout without committing its path,
+put a Cargo `[patch]` in your user-level `.cargo/config.toml` and run Python
+with `uv run --with-editable` on the checkout.

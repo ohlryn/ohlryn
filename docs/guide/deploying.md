@@ -41,7 +41,15 @@ Check that the checkout is on the intended branch before building. If the CLI
 was installed from a wheel, pass `--engine-source git+URL@FULL_40_CHARACTER_COMMIT`
 to `build-candidate` instead. Its `--engine` option is the backtest backend, as
 for `backtest` and `wfa`. `--engine rust` verifies the candidate with the
-provider installed beside the CLI; the candidate deploys like any other.
+provider installed beside the CLI; the candidate deploys like any other. A
+`uv tool` CLI does not install the project, so build the project's provider into
+it first with `ohlryn provider build`, run from the project. A provider runs
+only beside the Ohlryn it was compiled against, and the candidate carries the
+CLI's: keep the project's two Ohlryn pins (`pyproject.toml` and
+`crates/strategies/Cargo.toml`) at the CLI's commit, move both and rebuild
+after updating the CLI, and let `ohlryn doctor` in the project say when they
+part. A provider compiled from an editable checkout cannot verify a candidate,
+which carries a commit; pin the commit instead.
 The `.gitignore` excludes credentials, newly downloaded market data, candidate
 state, run output, and virtual environments. The small synthetic fixture data
 is committed so a clone can repeat the walkthrough. If `ohlryn` is not on your
@@ -231,8 +239,11 @@ Runtime IDs and systemd unit names are derived from bot names (`bot_a` becomes
 `WEB_USERNAME` and `WEB_PASSWORD`; token authentication is not part of this
 manifest.
 
-The default manifest is `~/.config/ohlryn/deploy.toml`. Pass `--deploy`, or set
-`OHLRYN_DEPLOY`, to use another file.
+Without `--deploy`, a command reads `OHLRYN_DEPLOY` if it is set; otherwise,
+inside a project, the `deploy.toml` beside its `ohlryn.toml`; and elsewhere
+`~/.config/ohlryn/deploy.toml`. In a project that has its own manifest while
+`~/.config/ohlryn/deploy.toml` also exists, the command refuses until
+`--deploy` or `OHLRYN_DEPLOY` names one.
 If an older manifest still has `schema_version`, its value is ignored.
 
 ## Run a local bot

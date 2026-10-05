@@ -34,12 +34,6 @@ from ohlryn.backtest.spec import AccountSpec, BacktestSpec
 ENTRY_POINT_GROUP = "ohlryn.backtest.backends.v1"
 PYTHON_IDENTITY = BackendIdentity("ohlryn.python", __version__)
 
-# The candle-loop rules this engine implements. ``ohlryn_engine::ENGINE_CONTRACT``
-# in crates/ohlryn-engine names the same rules; both rise together, only when
-# the Python parity fixture changes, never with a package version. The record
-# in crates/ohlryn-engine/tests/fixtures/engine_contract.json holds them to that.
-ENGINE_CONTRACT = 1
-
 
 class BackendError(ValueError):
     """A provider refusal with a stable code and an actionable message.
@@ -74,11 +68,6 @@ class BacktestRequest:
 class BacktestBackend(Protocol):
     @property
     def identity(self) -> BackendIdentity: ...
-
-    @property
-    def engine_contract(self) -> int:
-        """``ohlryn_engine::ENGINE_CONTRACT`` of the crate the provider was built with."""
-        ...
 
     def run(self, request: BacktestRequest) -> RunArtifact: ...
 
@@ -211,7 +200,6 @@ def run_research_batch(
 
 class PythonBackend:
     identity = PYTHON_IDENTITY
-    engine_contract = ENGINE_CONTRACT
 
     def __init__(self, progress_callback: Callable[[int, int, str], None] | None = None) -> None:
         self.progress_callback = progress_callback
@@ -259,32 +247,9 @@ def load_backend(name: str) -> BacktestBackend:
             raise TypeError("provider must expose BackendIdentity and run(request)")
         if backend.identity.name == PYTHON_IDENTITY.name:
             raise TypeError("the built-in Python identity is reserved")
-        _require_engine_contract(backend)
     except Exception as exc:
         raise BackendError("load_failed", f"cannot load engine {name!r}: {exc}") from exc
     return cast(BacktestBackend, backend)
-
-
-def _require_engine_contract(backend: object) -> None:
-    """Admit only a provider whose candle loop follows this engine's rules.
-
-    The provider runs this process's spec, manifest and artifact contract on
-    the loop it linked, so a loop under other rules is a different engine even
-    when every check after it passes. Exact equality is the whole rule: no
-    range of contracts is declared compatible.
-    """
-    declared = getattr(backend, "engine_contract", None)
-    if declared is None:
-        raise TypeError(
-            f"provider declares no engine_contract; this Ohlryn loads only providers "
-            f"built with ohlryn-engine contract {ENGINE_CONTRACT}"
-        )
-    if type(declared) is not int or declared != ENGINE_CONTRACT:
-        raise TypeError(
-            f"provider was built with ohlryn-engine contract {declared!r} and this Ohlryn "
-            f"loads only contract {ENGINE_CONTRACT}; rebuild the provider against an "
-            f"ohlryn-engine with ENGINE_CONTRACT = {ENGINE_CONTRACT}"
-        )
 
 
 def _with_host_build(artifact: RunArtifact) -> RunArtifact:

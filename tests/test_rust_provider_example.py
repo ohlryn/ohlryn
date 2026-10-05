@@ -1,0 +1,145 @@
+"""The shipped example provider, built for real, runs the guide's run as Python does.
+
+``ohlryn provider build`` compiles ``examples/rust-provider/strategies`` with
+``crates/ohlryn-provider``; the wheel is unpacked rather than installed so the
+test environment keeps no ``rust`` provider. The same document then runs on
+both engines and every trade, fill, cost, liquidation and equity bar must agree.
+"""
+
+from __future__ import annotations
+
+import copy
+import importlib
+import json
+import sys
+import zipfile
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from ohlryn.backtest import backends
+from ohlryn.backtest.backends import BackendError, BacktestRequest, run_backtest
+from ohlryn.config import load_backtest_spec, parse_jsonc
+from ohlryn.provider_build import build
+
+pytestmark = pytest.mark.integration
+
+EXAMPLE = Path(__file__).parents[1] / "examples" / "rust-provider"
+DATA = EXAMPLE.parent / "guide-walkthrough" / "data"
+CREATED = datetime(2026, 10, 5, tzinfo=UTC)
+
+
+@pytest.fixture(scope="module")
+def provider(tmp_path_factory):
+    """The example's provider factory, from a wheel built by ``ohlryn provider build``."""
+
+    root = tmp_path_factory.mktemp("provider")
+    wheel = build(EXAMPLE / "strategies", install=False, out=root / "dist")
+    site = root / "site"
+    with zipfile.ZipFile(wheel) as archive:
+        archive.extractall(site)
+    sys.path.insert(0, str(site))
+    try:
+        yield importlib.import_module("example_rust_provider.backend").Backend
+    finally:
+        sys.path.remove(str(site))
+        for name in [name for name in sys.modules if name.startswith("example_rust_provider")]:
+            del sys.modules[name]
+
+
+@pytest.fixture
+def installed(provider, monkeypatch):
+    entry = SimpleNamespace(load=lambda: provider)
+    monkeypatch.setattr(backends.metadata, "entry_points", lambda **kw: (entry,))
+    return provider
+
+
+def _document() -> dict:
+    return parse_jsonc((EXAMPLE / "config.jsonc").read_text(encoding="utf-8"))
+
+
+def _run(document, output: Path, engine: str):
+    return run_backtest(
+        load_backtest_spec(json.dumps(document)),
+        config_root=EXAMPLE,
+        data_dir=DATA,
+        output_root=output,
+        engine=engine,
+        run_id="parity",
+        created_at=CREATED,
+    ).artifact
+
+
+def test_the_example_provider_was_compiled_against_this_ohlryn(installed):
+    from ohlryn.provider_build import running_ohlryn_build
+
+    backend = backends.load_backend("rust")
+    assert backend.identity.name == "example.rust"
+    assert backend._native.OHLRYN_BUILD == running_ohlryn_build()
+
+
+def test_the_guide_run_agrees_with_python_record_for_record(installed, tmp_path):
+    document = _document()
+    python = _run(document, tmp_path / "python", "python")
+    native = _run(document, tmp_path / "rust", "rust")
+    assert native.manifest.backend is not None
+    for name in ("trades", "equity", "orders", "costs", "liquidations"):
+        actual = getattr(native, name).records
+        expected = getattr(python, name).records
+        assert len(actual) == len(expected), name
+        for left, right in zip(actual, expected, strict=True):
+            assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8), name
+    # The schedule moved the spot averages and the perp read its open interest.
+    assert len(python.trades.records) > 0
+    assert native.manifest.schedule_fingerprints == python.manifest.schedule_fingerprints
+    assert native.manifest.series_fingerprints == python.manifest.series_fingerprints
+
+
+def test_research_candidates_from_one_input_equal_separate_runs(installed, tmp_path):
+    document = _document()
+    perp = copy.deepcopy(document["strategies"][1])
+    document["strategies"] = [perp]
+    request = BacktestRequest(
+        spec=load_backtest_spec(json.dumps(document)),
+        data_dir=DATA,
+        workspace_path=EXAMPLE.parent / "guide-walkthrough" / "workspace",
+        run_id="research",
+        created_at=CREATED,
+    )
+    variants = (
+        {"fast": 8, "slow": 30, "stake_amount": 3000.0},
+        {"fast": 5, "slow": 20, "stake_amount": 2500.0},
+    )
+    batch = backends.run_research_batch(request, variants, backend=backends.load_backend("rust"))
+    for index, (variant, candidate) in enumerate(zip(variants, batch, strict=True)):
+        single = copy.deepcopy(document)
+        single["strategies"][0]["strategy_params"] = variant
+        artifact = _run(single, tmp_path / str(index), "rust")
+        assert [trade["entry_time"] for trade in artifact.trades.records] == [
+            trade.opened_at.isoformat(timespec="microseconds").replace("+00:00", "Z")
+            for trade in candidate.trades
+        ]
+        assert np.asarray(candidate.equity) == pytest.approx(
+            [row["equity"] for row in artifact.equity.records]
+        )
+
+
+@pytest.mark.parametrize(
+    "change, expected",
+    [
+        (lambda d: d["strategies"][0]["strategy_params"].update(fast=0), "fast cannot be"),
+        (lambda d: d["account"]["margin"].update(max_leverage=2), "leverage limit"),
+    ],
+    ids=["below_declared_minimum", "account_leverage"],
+)
+def test_what_the_port_cannot_run_is_refused_before_it_runs(installed, tmp_path, change, expected):
+    document = _document()
+    change(document)
+    with pytest.raises(BackendError) as failure:
+        _run(document, tmp_path, "rust")
+    assert failure.value.code == "unsupported_spec"
+    assert expected in str(failure.value)
+    assert not (tmp_path / "parity").exists()

@@ -199,7 +199,7 @@ fields.
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
 | `workspace.source` | no | `external` only | **Executed.** Defaults to `external`, the only supported strategy source |
-| `workspace.path` | no | non-blank path string | **Executed.** Workspace root; defaults to `[tool.ohlryn] workspace` in the nearest project `pyproject.toml`, then the config directory. `--workspace` overrides it |
+| `workspace.path` | no | non-blank path string | **Executed.** Workspace root; defaults to `[paths] strategies` in the nearest `ohlryn.toml`, then the config directory. `--workspace` overrides it |
 
 The selected class must be importable from a physical Python module or regular
 package under `workspace/strategies/`; see the

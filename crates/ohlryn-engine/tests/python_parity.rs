@@ -13,19 +13,23 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Mutex;
 
 use ohlryn_engine::backtester::{
-    resolve_warmup_budget, BacktestConfig, BacktestResult, Backtester, MarginMode, RequiredHistoryBars,
-    StrategyConfig,
+    resolve_warmup_budget, schedule_variant_params, BacktestConfig, BacktestResult, Backtester, MarginMode,
+    RequiredHistoryBars, StrategyConfig,
 };
-use ohlryn_engine::data::{DataFrame, FundingRateData};
+use ohlryn_engine::data::{merge_informative_pair, DataFrame, FundingRateData};
+use ohlryn_engine::risk_manager::RiskManager;
 use ohlryn_engine::portfolio::{PortfolioContext, PortfolioData, PortfolioWeight, RebalanceSchedule, TargetDecision};
 use ohlryn_engine::quantity::QuantityRule;
 use ohlryn_engine::strategy::{
-    AdjustPositionContext, AdjustPositionResult, EntryCandidate, IStrategy, StopLossContext,
-    StopLossResult, TakeProfitContext, TradeContext,
+    AdjustPositionContext, AdjustPositionResult, EntryCandidate, IStrategy, ParamScheduleEntry, ScheduleEffect,
+    ScheduledParam, StopLossContext, StopLossResult, TakeProfitContext, TradeContext,
 };
-use ohlryn_engine::trade::{FundingEvent, Order, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade};
+use ohlryn_engine::trade::{
+    FundingEvent, GridEntry, Order, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade,
+};
 use serde_json::Value;
 
 const SIGNALS: [&str; 4] = ["enter_long", "enter_short", "exit_long", "exit_short"];
@@ -50,6 +54,10 @@ struct Rules {
     max_additions: Option<i32>,
     max_open_trades: Option<usize>,
     take_profit_percent: Option<f64>,
+    signal_lag: usize,
+    grid_fractions: Vec<f64>,
+    grid_stake: f64,
+    informative: Option<String>,
 }
 
 impl Rules {
@@ -65,6 +73,28 @@ impl Rules {
             max_additions: rules["max_additions"].as_i64().map(|value| value as i32),
             max_open_trades: rules["max_open_trades"].as_u64().map(|value| value as usize),
             take_profit_percent: rules["take_profit_percent"].as_f64(),
+            signal_lag: rules["signal_lag"].as_u64().unwrap() as usize,
+            grid_fractions: floats(&rules["grid_fractions"]),
+            grid_stake: rules["grid_stake"].as_f64().unwrap(),
+            informative: rules["informative"].as_str().map(str::to_string),
+        }
+    }
+}
+
+/// What a parameter schedule moves: a runtime-only stake and an indicator lag.
+#[derive(Clone, Copy)]
+struct Scheduled {
+    stake_fraction: f64,
+    signal_lag: usize,
+}
+
+impl Scheduled {
+    fn update(&mut self, params: &Value) {
+        if let Some(value) = params.get("stake_fraction").and_then(Value::as_f64) {
+            self.stake_fraction = value;
+        }
+        if let Some(value) = params.get("signal_lag").and_then(Value::as_u64) {
+            self.signal_lag = value as usize;
         }
     }
 }
@@ -73,6 +103,25 @@ impl Rules {
 /// every other decision is one of the fixed rules.
 struct ParityStrategy {
     rules: Rules,
+    original: Scheduled,
+    /// The values in force; a parameter schedule moves them.
+    runtime: Mutex<Scheduled>,
+}
+
+impl ParityStrategy {
+    fn new(rules: Rules) -> Self {
+        let original = Scheduled { stake_fraction: rules.stake_fraction, signal_lag: rules.signal_lag };
+        Self { rules, original, runtime: Mutex::new(original) }
+    }
+
+    fn scheduled(&self) -> Scheduled {
+        *self.runtime.lock().unwrap()
+    }
+}
+
+/// `pd.Series.shift(lag, fill_value=0)` of a drawn signal column.
+fn lagged(values: &[f64], lag: usize) -> Vec<f64> {
+    (0..values.len()).map(|i| if i >= lag { values[i - lag] } else { 0.0 }).collect()
 }
 
 fn side_sign(side: PositionSide) -> f64 {
@@ -98,12 +147,85 @@ impl IStrategy for ParityStrategy {
     fn max_open_trades(&self) -> Option<usize> {
         self.rules.max_open_trades
     }
+    fn informative_timeframes(&self) -> Vec<&str> {
+        self.rules.informative.iter().map(String::as_str).collect()
+    }
     fn calculate_indicators(&self, _pair: &str, _df: &mut DataFrame) {}
-    fn calculate_entry_trend(&self, _pair: &str, _df: &mut DataFrame) {}
-    fn calculate_exit_trend(&self, _pair: &str, _df: &mut DataFrame) {}
+
+    fn calculate_entry_trend(&self, _pair: &str, df: &mut DataFrame) {
+        let lag = self.scheduled().signal_lag;
+        let mut long = lagged(df.col("raw_enter_long"), lag);
+        let mut short = lagged(df.col("raw_enter_short"), lag);
+        if let Some(informative) = &self.rules.informative {
+            // A NaN close or open compares false: no entry before the first join.
+            let close = df.col(&format!("close_{informative}"));
+            let open = df.col(&format!("open_{informative}"));
+            for i in 0..long.len() {
+                if !(close[i] > open[i]) {
+                    long[i] = 0.0;
+                }
+                if !(close[i] < open[i]) {
+                    short[i] = 0.0;
+                }
+            }
+        }
+        df.add_column("enter_long", long);
+        df.add_column("enter_short", short);
+    }
+
+    fn calculate_exit_trend(&self, _pair: &str, df: &mut DataFrame) {
+        let long = df.col("raw_exit_long").to_vec();
+        let short = df.col("raw_exit_short").to_vec();
+        df.add_column("exit_long", long);
+        df.add_column("exit_short", short);
+    }
 
     fn custom_stake_amount(&self, ctx: &TradeContext, _side: PositionSide) -> Option<f64> {
-        Some(self.get_capital(ctx) * self.rules.stake_fraction)
+        Some(self.get_capital(ctx) * self.scheduled().stake_fraction)
+    }
+
+    fn scheduled_params(&self) -> &'static [ScheduledParam] {
+        const PARAMS: &[ScheduledParam] = &[
+            ScheduledParam::new("stake_fraction", ScheduleEffect::RuntimeOnly),
+            ScheduledParam::new("signal_lag", ScheduleEffect::RecomputeIndicators),
+        ];
+        PARAMS
+    }
+
+    fn apply_schedule_params(&self, params: &Value) {
+        self.runtime.lock().unwrap().update(params);
+    }
+
+    fn restore_schedule_params(&self) {
+        *self.runtime.lock().unwrap() = self.original;
+    }
+
+    fn has_grid_entries(&self) -> bool {
+        !self.rules.grid_fractions.is_empty()
+    }
+
+    fn grid_entries(
+        &self,
+        _current_time: i64,
+        _pair: &str,
+        _has_position: bool,
+        df: &DataFrame,
+        candle_index: usize,
+        _current_capital: f64,
+    ) -> Vec<GridEntry> {
+        let close = df.close[candle_index];
+        self.rules
+            .grid_fractions
+            .iter()
+            .enumerate()
+            .map(|(index, fraction)| GridEntry {
+                level: index as i32 + 1,
+                price: close * (1.0 - fraction),
+                position_side: PositionSide::Long,
+                stake_amount: self.rules.grid_stake,
+                filled: false,
+            })
+            .collect()
     }
 
     fn custom_stop_loss(&self, ctx: &StopLossContext) -> Option<StopLossResult> {
@@ -299,7 +421,7 @@ fn integers(value: &Value) -> Vec<i64> {
     value.as_array().unwrap().iter().map(|item| item.as_i64().unwrap()).collect()
 }
 
-fn dataframe(columns: &Value, signals: &Value) -> DataFrame {
+fn candles(columns: &Value) -> DataFrame {
     let mut frame = DataFrame::empty();
     frame.timestamps = integers(&columns["date"]);
     frame.open = floats(&columns["open"]);
@@ -307,10 +429,46 @@ fn dataframe(columns: &Value, signals: &Value) -> DataFrame {
     frame.low = floats(&columns["low"]);
     frame.close = floats(&columns["close"]);
     frame.volume = floats(&columns["volume"]);
+    frame
+}
+
+/// A pair's candles with the drawn signals as `raw_*` columns; a portfolio
+/// strategy, which reads no signals, gets them as the loop's own columns.
+fn dataframe(columns: &Value, signals: &Value, raw: bool) -> DataFrame {
+    let mut frame = candles(columns);
     for signal in SIGNALS {
-        frame.add_column(signal, floats(&signals[signal]));
+        let name = if raw { format!("raw_{signal}") } else { signal.to_string() };
+        frame.add_column(&name, floats(&signals[signal]));
     }
     frame
+}
+
+/// The Rust half of the Python `_ScriptedRisk`: answers from the clock alone.
+struct ScriptedRisk {
+    epoch_ms: i64,
+    close_at_hours: Vec<i64>,
+    scale_windows: Vec<(i64, i64, f64)>,
+}
+
+impl ScriptedRisk {
+    fn hours(&self, current_time: i64) -> f64 {
+        (current_time - self.epoch_ms) as f64 / HOUR_MS as f64
+    }
+}
+
+impl RiskManager for ScriptedRisk {
+    fn should_close_positions(&self, _strategy_id: &str, current_time: i64) -> bool {
+        let hours = self.hours(current_time);
+        self.close_at_hours.iter().any(|&at| at as f64 == hours)
+    }
+
+    fn get_entry_scale(&self, _strategy_id: &str, current_time: i64) -> f64 {
+        let hours = self.hours(current_time);
+        self.scale_windows
+            .iter()
+            .find(|&&(start, end, _)| start as f64 <= hours && hours < end as f64)
+            .map_or(1.0, |&(_, _, scale)| scale)
+    }
 }
 
 fn run(scenario: &Value) -> BacktestResult {
@@ -357,16 +515,35 @@ fn run(scenario: &Value) -> BacktestResult {
         let strategy_id = run["strategy_id"].as_str().unwrap().to_string();
         let timeframe = run["timeframe"].as_str().unwrap().to_string();
         let pairs = strings(&run["pairs"]);
+        let signal_rules = run["portfolio"].is_null();
+        let informative = run["rules"]["informative"].as_str();
         frames.push(
             pairs
                 .iter()
                 .map(|pair| {
-                    let candles = &scenario["candles"][timeframe.as_str()][pair.as_str()];
+                    let columns = &scenario["candles"][timeframe.as_str()][pair.as_str()];
                     let signals = &scenario["signals"][strategy_id.as_str()][pair.as_str()];
-                    (pair.clone(), dataframe(candles, signals))
+                    let mut frame = dataframe(columns, signals, signal_rules);
+                    if let Some(informative) = informative {
+                        // The join a provider makes before analysis; Python's strategy
+                        // makes it in `calculate_indicators` with the same helper.
+                        let rows = candles(&scenario["candles"][informative][pair.as_str()]);
+                        merge_informative_pair(&mut frame, &rows, &timeframe, informative);
+                    }
+                    (pair.clone(), frame)
                 })
                 .collect::<HashMap<String, DataFrame>>(),
         );
+        let schedule: Vec<ParamScheduleEntry> = run["schedule"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|window| ParamScheduleEntry {
+                start_ms: window["start_ms"].as_i64().unwrap(),
+                end_ms: window["end_ms"].as_i64().unwrap(),
+                params: window["params"].clone(),
+            })
+            .collect();
         let mut entry = StrategyConfig::new(
             "parity".to_string(),
             serde_json::json!({}),
@@ -374,7 +551,8 @@ fn run(scenario: &Value) -> BacktestResult {
             run["capital_weight"].as_f64().unwrap(),
             strategy_id,
         )
-        .with_timeframe(timeframe);
+        .with_timeframe(timeframe)
+        .with_param_schedule(schedule);
         let costs = &run["costs"];
         if !costs.is_null() {
             entry = entry.with_costs(
@@ -385,7 +563,7 @@ fn run(scenario: &Value) -> BacktestResult {
         }
         entries.push(entry);
         strategies.push(match &run["portfolio"] {
-            Value::Null => Box::new(ParityStrategy { rules: Rules::from_fixture(&run["rules"]) }),
+            Value::Null => Box::new(ParityStrategy::new(Rules::from_fixture(&run["rules"]))),
             rules => Box::new(PortfolioParityStrategy { rules: PortfolioRules::from_fixture(rules, epoch_ms) }),
         });
     }
@@ -408,10 +586,42 @@ fn run(scenario: &Value) -> BacktestResult {
             (pair.clone(), rule)
         })
         .collect();
+    // Analyze each strategy's frames, and every schedule variant the way a
+    // provider does: once per distinct set of analyzed-data parameters.
+    let mut analyzed = Vec::new();
+    let mut variants: HashMap<(usize, String, String), DataFrame> = HashMap::new();
+    for (si, ((strategy, entry), raw)) in pairing.iter().zip(&frames).enumerate() {
+        let scheduled = schedule_variant_params(*strategy, &entry.param_schedule).expect("a valid schedule");
+        strategy.restore_schedule_params();
+        analyzed.push(Backtester::analyze_data(*strategy, raw));
+        for (set_key, params) in scheduled {
+            strategy.restore_schedule_params();
+            strategy.apply_schedule_params(&params);
+            for (pair, frame) in Backtester::analyze_data(*strategy, raw) {
+                variants.insert((si, pair, set_key.clone()), frame);
+            }
+        }
+        strategy.restore_schedule_params();
+    }
+    let risk = match &config["risk"] {
+        Value::Null => None,
+        rules => Some(ScriptedRisk {
+            epoch_ms,
+            close_at_hours: integers(&rules["close_at_hours"]),
+            scale_windows: rules["scale_windows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|window| {
+                    (window[0].as_i64().unwrap(), window[1].as_i64().unwrap(), window[2].as_f64().unwrap())
+                })
+                .collect(),
+        }),
+    };
     Backtester::new(backtest_config)
         .with_funding_series(funding)
         .with_quantity_rules(quantity_rules)
-        .run_with_analyzed_data(&pairing, &frames, None)
+        .run_analyzed(&pairing, &analyzed, variants, risk.as_ref().map(|risk| risk as &dyn RiskManager))
         .expect("the scenario runs")
 }
 
@@ -530,7 +740,7 @@ fn strings(value: &Value) -> Vec<String> {
 #[test]
 fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 5, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 6, "the fixture format changed; update this test with it");
     let trade_fields = strings(&fixture["trade_fields"]);
     let open_only = strings(&fixture["open_only_trade_fields"]);
     let equity_fields = strings(&fixture["equity_fields"]);
@@ -620,7 +830,7 @@ impl IStrategy for ReadsHistoryOnly {
 #[test]
 fn history_start_is_the_python_engines_for_every_budget_case() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 5, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 6, "the fixture format changed; update this test with it");
     let cases = fixture["history_cases"].as_array().unwrap();
     assert!(!cases.is_empty());
 

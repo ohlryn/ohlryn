@@ -10,11 +10,16 @@ my-project/
   deploy.toml              # bots and their placement
   strategies/              # authored Python classes and helpers
   configs/                 # authored strategy run documents
+  pyproject.toml           # installs crates/strategies; pins Ohlryn
+  Cargo.toml, Cargo.lock   # the Rust workspace and its lock
+  crates/strategies/       # Rust ports of the Python strategies (src/)
+    pyproject.toml         # generated provider build settings, left as is
   env/
     demo.env.example       # tracked names and fixture values
     demo.env               # private values, ignored by Git
   data/                    # local market data
   runs/                    # backtest artifacts, ignored by Git
+  target/                  # Rust build output, ignored by Git
   .ohlryn/                 # generated local state, ignored by Git
     bots/demo/             # starter bot document and live runtime state
     candidates/            # local candidate store
@@ -29,6 +34,21 @@ directory. Newly downloaded market data is ignored by Git. `env/*.env` and gener
 state directories are also ignored. A real environment file must have mode `0600`.
 `deploy.toml` names each bot's config documents and environment file explicitly.
 
+## Where each setting lives
+
+Each setting is stated once, in the file that owns it; `ohlryn doctor` checks
+the places another tool has to repeat it.
+
+| Setting | Stated in | Repeated, and checked by `ohlryn doctor` |
+| --- | --- | --- |
+| Project folders: storage root, strategies, data, Rust crate | `ohlryn.toml` `[paths]` | the Rust crate in `pyproject.toml` `[tool.uv.workspace] members` and `Cargo.toml` `[workspace] members` |
+| Python packages strategies import | `ohlryn.toml` `[runtime] dependencies` | installed in the environment `pyproject.toml` sets up |
+| Bots and servers | `deploy.toml` beside `ohlryn.toml` | -- |
+| The Ohlryn the project runs | `pyproject.toml` `[tool.uv.sources] ohlryn` | the Rust crate's `ohlryn-provider` dependency |
+| Rust provider build settings | the crate's generated `pyproject.toml` | -- |
+
+Every relative path in `ohlryn.toml` is relative to the folder holding it.
+
 ## Project paths
 
 The generated `ohlryn.toml` contains:
@@ -37,6 +57,8 @@ The generated `ohlryn.toml` contains:
 [paths]
 root = "/absolute/path/to/my-project"
 strategies = "strategies"
+# The Rust strategy crate, which is also the `rust` provider's package.
+rust = "crates/strategies"
 
 [runtime]
 dependencies = []
@@ -59,8 +81,8 @@ Local bot state uses `<root>/.ohlryn/bots/<runtime-id>/` (`_` in the bot name
 becomes `-`). The starter `.gitignore` excludes the whole generated `.ohlryn/`
 directory, including state for newly added local bots.
 
-`strategies` must remain inside the project; relative paths are resolved from
-the project directory. The starter's bundled synthetic candles are at
+`strategies` and `rust` must remain inside the project; relative paths are
+resolved from the project directory. `rust` defaults to `crates/strategies`. The starter's bundled synthetic candles are at
 `<root>/data`. A separately declared `data` path overrides the root default
 and may be an absolute shared market-data path. Local
 backtests, downloads and local candidate verification use that data path.
@@ -80,10 +102,26 @@ Declare any third-party Python packages imported by the strategies under
 `[runtime] dependencies`. The installed Ohlryn CLI supplies the engine for a
 new candidate. `build-candidate` resolves the engine and package dependencies,
 then seals the exact Git commit, wheel hash and dependency lock into that
-candidate. A project does not need a `pyproject.toml` or `uv.lock` for this.
+candidate. Candidate building does not read the project's `pyproject.toml` or
+`uv.lock`; it locks its own runtime. The environment you backtest in installs
+from `pyproject.toml`, so list the same packages there too; `ohlryn doctor`
+warns about one that environment lacks.
 `deploy apply --candidate DIGEST` deploys an already verified candidate; it
 never resolves a new runtime. Updating the installed CLI affects only
 subsequently built candidates.
+
+## Rust strategies
+
+The folder `[paths] rust` names, `crates/strategies`, is the project's `rust`
+backtest engine: its generated `pyproject.toml` builds the Rust ports in `src/`
+into a provider package, and the project's `pyproject.toml` installs that
+package as a uv workspace member with the Ohlryn commit the initializer pinned.
+To keep the crate elsewhere, change `rust` and the two workspace member lists
+together; `ohlryn doctor` names a list that still points at the old folder. `uv sync` compiles the ports and
+`uv run` recompiles them after an edit. Python strategies, configs and deployment do not
+depend on these files, and without a Rust toolchain the project still installs;
+only `--engine rust` is then unavailable. See
+[running a Rust port](backtesting.md#run-faster-with-a-rust-port).
 
 `OHLRYN_ROOT` overrides the project `root` for local state and derived data.
 A separately declared project `data` path stays the data source. Strategy

@@ -61,9 +61,10 @@ per-strategy costs, and portfolio targets: new slots under a budget the account
 can only partly fund, resizes up and down, dropped and flipped slots, lot steps
 and minimums leaving dust, cycles skipped for history, undecidable, kept or in
 cash, transactions retried within their budget, a cycle lost to a liquidation
-and a portfolio beside a signal strategy. Parameter schedules, informative
-timeframes, grid levels and the `RiskManager` path are not in the fixture yet; some have unit tests here,
-and grid levels have none. The repository's Python suite
+and a portfolio beside a signal strategy, a parameter schedule across windows
+with a gap and a tail, an informative timeframe joined over missing base
+candles, grid levels filling and adding, and a `RiskManager` closing positions
+and scaling or refusing entries. The repository's Python suite
 (`tests/test_rust_engine_parity.py`) reruns the same scenarios and requires the
 file to still match the Python engine, so a change to either loop fails one side
 until the other agrees.

@@ -82,6 +82,9 @@ This optional example uses synthetic prices and keeps orders disabled.
 - Python core package and CLI
 - A pure-Rust candle-loop core, [`crates/ohlryn-engine`](crates/ohlryn-engine/README.md),
   held to the Python engine by a shared parity fixture
+- [`crates/ohlryn-provider`](crates/ohlryn-provider/README.md) and `ohlryn provider build`,
+  which run a strategy project's Rust strategies as the `rust` backtest provider
+  ([Rust providers](docs/rust-providers.md))
 - Python strategy interface shared by research and live execution
 - Read-only allocation strategy and integer dry-run planning contracts
 - Backtesting, validation, dry-run/live execution
@@ -95,9 +98,8 @@ This optional example uses synthetic prices and keeps orders disabled.
 - Production deployment scripts
 - Allocation, refresh, or rejudge decision rules
 - Private risk thresholds or live operations runbooks
-- Rust strategies and the Python extension that runs them; the
-  [backtest provider contract](docs/backtest-backends.md) lets an installed native
-  provider share the canonical CLI and artifact path
+- Rust strategies; a strategy project keeps its own, and the project `ohlryn init`
+  creates builds them into the `rust` backtest engine
 
 ## Development Status
 

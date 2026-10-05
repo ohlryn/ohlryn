@@ -59,6 +59,12 @@ server = [
 deploy = [
   "ohlryn[download,live,server]",
 ]
+# What a strategy project's PEP 517 build of its Rust provider needs beside
+# Ohlryn (`build-backend = "ohlryn.provider_backend"`): the project's
+# build-system names only `ohlryn[provider]`, so the maturin range is Ohlryn's.
+provider = [
+  "maturin>=1.9,<2",
+]
 
 [dependency-groups]
 test = [

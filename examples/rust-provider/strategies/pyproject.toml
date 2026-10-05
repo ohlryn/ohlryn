@@ -1,0 +1,31 @@
+# Written by Ohlryn (`ohlryn init` or `ohlryn provider init`): this folder's Rust
+# strategies, built into the `rust` backtest provider. Write strategies in src/;
+# leave this file as is.
+[project]
+name = "ohlryn-rust-provider-example-strategies"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["ohlryn"]
+
+# Without a Rust toolchain the package installs a provider that only says what
+# is missing.
+[build-system]
+requires = ["ohlryn[provider]"]
+build-backend = "ohlryn.provider_backend"
+
+[tool.ohlryn.provider]
+name = "example"
+
+[tool.uv]
+# Rebuild the provider when anything Cargo compiles it from changes -- the
+# workspace's crates, its Cargo settings and lock -- or the project's lock,
+# which moves with its Ohlryn pin.
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "Cargo.toml" },
+  { file = "Cargo.lock" },
+  { file = "../uv.lock" },
+  { file = ".cargo/config.toml" },
+  { file = "build.rs" },
+  { file = "src/**" },
+]

@@ -55,6 +55,27 @@ wins. Without a project storage root, the default remains `./runs` in the
 current working directory. The [project path layout](project-layout.md#project-paths)
 describes the separate strategy source and market-data paths.
 
+## Run faster with a Rust port
+
+A strategy can also run as a Rust port of the same Python class, usually several
+times faster, which matters most for parameter searches and walk-forward
+analysis. The Python strategy stays the reference: the port must produce the
+same trades as the Python strategy on the same data. A project created by
+`ohlryn init` already holds Rust ports of its demo strategies in
+`crates/strategies` and builds them into the `rust` engine when it is installed:
+
+```bash
+uv sync
+uv run ohlryn backtest --engine rust --config configs/crossover-spot.json --no-report
+```
+
+This needs a Rust toolchain. After you edit a Rust strategy, or move the
+project's Ohlryn pin, `uv run` rebuilds the port before the run; a provider
+that was not rebuilt refuses to run rather than run the old code or an old
+engine. A run the port cannot honour, such as an account leverage
+limit, is refused instead of approximated. [Rust providers](../rust-providers.md)
+describe how to port a strategy and what the `rust` engine supports.
+
 Keep the result you reviewed. If you change the strategy or settings, run another
 backtest with a new `--run-id`; do not overwrite the earlier result.
 Parameter search and [further validation](research-to-live.md) are optional tools

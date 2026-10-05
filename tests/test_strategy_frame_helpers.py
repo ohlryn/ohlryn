@@ -37,6 +37,28 @@ def test_merge_informative_pair_uses_only_closed_candles() -> None:
     pd.testing.assert_frame_equal(base, pd.DataFrame({"date": base["date"], "close": [10, 11, 12]}))
 
 
+def test_merge_informative_pair_carries_rows_not_values() -> None:
+    """A joined row's missing value stays missing; the Rust join is held to the same case.
+
+    ``crates/ohlryn-engine/src/data.rs`` asserts the identical frame.
+    """
+
+    hour = pd.Timedelta(hours=1)
+    start = pd.Timestamp("2026-01-01", tz="UTC")
+    base = pd.DataFrame({"date": [start + index * hour for index in range(8)], "close": 1.0})
+    informative = pd.DataFrame(
+        {"date": [start, start + 4 * hour], "close": [10.0, 20.0], "sma": [5.0, float("nan")]}
+    )
+
+    result = merge_informative_pair(base, informative, "1h", "4h")
+
+    sma = result["sma_4h"].tolist()
+    assert all(pd.isna(value) for value in sma[:3])
+    assert sma[3:7] == [5.0] * 4
+    assert pd.isna(sma[7])
+    assert result["close_4h"].iloc[7] == 20.0
+
+
 def test_merge_informative_pair_rejects_faster_informative_frame() -> None:
     base = pd.DataFrame({"date": pd.to_datetime(["2026-01-01"])})
 

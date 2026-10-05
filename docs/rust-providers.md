@@ -1,0 +1,224 @@
+# Rust providers
+
+A strategy project can port its Python strategies to Rust and run them with
+`ohlryn backtest`, `ohlryn wfa` and `ohlryn build-candidate` under
+`--engine rust`. The project writes only the Rust strategy code. Ohlryn ships
+everything between a resolved run and the candle loop in
+`crates/ohlryn-provider`, and builds the project's crate with it into the
+installed `rust` [backtest provider](backtest-backends.md).
+
+The Python strategy stays the reference. A Rust port runs on the same Rust
+candle loop the parity fixture holds to the Python engine, so the two runs
+agree when the port computes the same signals.
+
+## The provider crate
+
+The Rust strategies live in one crate folder, which is also the provider's
+Python package. `ohlryn.toml` names it, `[paths] rust`, defaulting to
+`crates/strategies`; nothing else states where it is, and `ohlryn doctor`
+checks that the uv and Cargo workspace member lists include it. A repository
+without `ohlryn.toml` is read from its uv workspace members instead, and
+`--crate` names the folder for `ohlryn provider init`. `ohlryn init` writes its build settings
+for a new project, and `ohlryn provider init` adds them to an existing
+repository -- to a crate it already has, or with starter strategies -- and
+prints what the repository's own `pyproject.toml` and Cargo workspace still
+need; it never edits those. A strategy author writes Rust in `src/` and leaves
+the settings alone. The
+project's own `pyproject.toml` keeps whatever it already is -- a package with
+its own build backend, or none -- and installs the crate as a uv workspace
+member:
+
+```toml
+# pyproject.toml -- the project's own; any build backend, or none
+[project]
+name = "my-strategies"
+version = "0.1.0"
+dependencies = ["ohlryn", "my-strategies-strategies"]
+
+[tool.uv.workspace]
+members = ["crates/strategies"]
+
+[tool.uv.sources]
+ohlryn = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
+my-strategies-strategies = { workspace = true }
+```
+
+```toml
+# crates/strategies/pyproject.toml -- written by `ohlryn init`, left as is
+[project]
+name = "my-strategies-strategies"
+version = "0.1.0"
+dependencies = ["ohlryn"]
+
+[build-system]
+requires = ["ohlryn[provider]"]
+build-backend = "ohlryn.provider_backend"
+
+[tool.ohlryn.provider]
+name = "my-strategies"
+
+[tool.uv]
+cache-keys = [
+  { file = "pyproject.toml" },
+  { file = "../../Cargo.toml" },
+  { file = "../../Cargo.lock" },
+  { file = "../../uv.lock" },
+  { file = "../../.cargo/config.toml" },
+  { file = "../../crates/**/Cargo.toml" },
+  { file = "../../crates/**/build.rs" },
+  { file = "../../crates/**/src/**" },
+]
+```
+
+```toml
+# crates/strategies/Cargo.toml
+[dependencies]
+ohlryn-provider = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
+serde_json = "1"
+```
+
+```rust
+// crates/strategies/src/lib.rs
+use ohlryn_provider::ohlryn_engine::strategy::IStrategy;
+use ohlryn_provider::{Param, Strategy};
+
+pub const STRATEGIES: &[Strategy] = &[
+    Strategy::new("CrossoverStrategy", crossover)
+        .parameters(&[Param::positive_int("fast"), Param::positive_int("slow")]),
+];
+
+fn crossover(params: &serde_json::Value) -> Box<dyn IStrategy> {
+    Box::new(Crossover::from_params(params))
+}
+```
+
+The project's `[tool.uv.sources] ohlryn` is its one Ohlryn pin: uv applies a
+workspace's sources to its members' build requirements, so the crate's
+`ohlryn[provider]` resolves to the same commit. A plain path dependency on the
+crate would not get that pin; keep it a workspace member. Tools that do not
+read uv's sources, such as pip or `python -m build`, would take `ohlryn` from
+an index instead; install the project with uv. The crate's `Cargo.toml` pins
+`ohlryn-provider` to the same commit, the one the CLI that ran `ohlryn init`
+was installed from (an editable checkout is pinned by its path), and
+`ohlryn doctor`, run in the project, warns when the two differ, or when the CLI
+it runs from is another Ohlryn than the project pins. `name` in
+`[tool.ohlryn.provider]` names the provider (`<name>.rust`).
+`ohlryn-provider` re-exports `ohlryn_engine`, so the crate needs no second
+dependency to implement `IStrategy`.
+
+## Build and run
+
+```bash
+uv sync
+uv run ohlryn backtest --engine rust --config configs/crossover-spot.json
+```
+
+Installing the project builds the provider: `uv sync` compiles the crate and
+records it in `uv.lock` like any other package, and `uv run` compiles it
+again whenever one of its cache keys -- the Rust sources, its `Cargo.toml`,
+the workspace's `Cargo.lock` or its `pyproject.toml` -- has changed. The build needs a Rust
+toolchain (`cargo`); maturin comes with `ohlryn[provider]`.
+
+- **A provider that missed a rebuild refuses to load.** It carries the digest
+  of what Cargo compiled it from -- every local crate's manifest, build script
+  and `src/` tree, and the workspace's `Cargo.toml`, `Cargo.lock` and
+  `.cargo/config.toml` -- and the Ohlryn it was compiled against, and stops at
+  load once either no longer matches, so an edited strategy never runs as the
+  old one and an old engine never runs as the new one. Where the workspace is
+  not on the host -- a candidate capsule materialized elsewhere, or a checkout
+  since moved or removed -- the sources cannot be compared and only the Ohlryn
+  check applies. The cache keys above cover crates under `crates/`; a crate
+  kept elsewhere needs its own keys for uv to rebuild on its edits, though the
+  load check still catches them.
+- **Without Rust the project still installs.** Its `rust` provider then only
+  refuses, naming what to install; after installing Rust, run
+  `uv sync --reinstall-package <crate package>`.
+- **One `rust` provider per environment.** Another installed provider that
+  registers `rust` makes the selection ambiguous, and the run is refused.
+
+`ohlryn provider build` builds the same package for an environment that does
+not install the project, such as a global `uv tool` CLI: it writes the wheel to
+`target/ohlryn-provider/<name>/dist` and installs it without its dependencies
+(`--no-install` only builds, `--out` chooses the directory). Each build
+generates its extension crate in a directory of its own under the crate's
+Cargo target directory and removes it afterwards.
+
+## Declaring a strategy
+
+`Strategy::new` takes the Python class name the configuration states and a
+function that builds the port from the resolved parameters. Ohlryn checks
+every configured parameter against the declaration before calling it, after
+the Python strategy has narrowed it. A parameter the port did not declare, or
+a value of another shape, is refused as `unsupported_spec` rather than left to
+the port's defaults.
+
+| Declaration | Accepts |
+| --- | --- |
+| `Param::positive_int` / `non_negative_int` | An integer from 1 (or 0) to `i64::MAX` |
+| `Param::int32` | An integer in `i32` |
+| `Param::number` | A finite number |
+| `Param::boolean` / `Param::text` | A boolean / a string |
+| `Param::choice` / `choice_ignoring_case` | One of the listed strings (after lower-casing) |
+| `Param::timeframe` | A fixed `m`/`h`/`d`/`w` timeframe |
+| `Param::int_list` | Comma-separated positive integers, such as `"10,20,50"` |
+| `Param::text_list` | A list of strings |
+| `Param::indexed_numbers` / `named_numbers` | A mapping of integer keys below 2**32 / of strings to finite numbers |
+
+`.auxiliary_series(&["open_interest"])` declares a non-price series the port
+reads; Ohlryn loads it at the strategy's timeframe and joins it onto the
+candles as a column of that name, NaN where the series has none.
+`.timeframes(&["15m"])` limits the candle timeframes a port runs on.
+
+## What Ohlryn does for the port
+
+The provider resolves the run with the canonical assembly, so the port sees the
+same instruments, window, history start, costs, schedule windows and funding
+series as the Python engine. Informative timeframes are joined as Python's
+`merge_informative_pair` joins them, a parameter schedule rebuilds the analyzed
+frames for every window that changes them, and WFA research candidates share
+one input and the analyzed frames of candidates that agree on the parameters
+reaching them. Results come back as a canonical `RunArtifact`.
+
+What the Rust loop cannot honour is refused before the port runs:
+
+- **Account and market limits.** An account `max_leverage`, venue order
+  policies, a mark policy other than `position_worst`, non-unit contracts or
+  contracts settled in another currency, and candle storage other than crypto.
+- **Calendars the loop cannot gate.** A trading calendar runs only where every
+  strategy on the instrument shares it and every candle opens while orders are
+  accepted.
+- **Short entries under `short_enabled: false`.** The Rust loop has no account
+  short permission, so a strategy that can go short is refused there.
+- **Inputs it would have to invent.** Missing stored candles, an
+  `instrument_universe`, a series Ohlryn cannot load, or timestamps finer than
+  a millisecond.
+
+## Compatibility
+
+The extension records the Ohlryn its crates were compiled from -- a Git commit,
+or the crate sources of a checkout -- and refuses to load beside any other
+Ohlryn, since another Ohlryn is another engine (see
+[releases](releasing.md#rust-providers-and-ohlryn-changes)). Pinning `ohlryn`
+and `ohlryn-provider` to one commit keeps them equal, and the project's lock
+among the provider's cache keys makes uv rebuild it when that pin moves. While
+working on Ohlryn itself from an editable checkout, an engine edit is a new
+build too: the provider refuses until `uv sync --reinstall-package` rebuilds it.
+`ohlryn build-candidate --engine rust` copies the installed provider beside the
+candidate's own Ohlryn (`--engine-source`), so that must be the Ohlryn the
+provider was compiled against -- the same Git commit; otherwise the provider
+refuses to load there and the build stops.
+
+## Example
+
+`examples/rust-provider` ports the guide's crossover strategies. From an Ohlryn
+checkout, build it into the current environment and run the guide's data on
+both engines:
+
+```bash
+uv run ohlryn provider build --project examples/rust-provider
+uv run ohlryn backtest --engine rust --config examples/rust-provider/config.jsonc --data examples/guide-walkthrough/data --output /tmp/ohlryn-rust
+uv run ohlryn backtest --engine python --config examples/rust-provider/config.jsonc --data examples/guide-walkthrough/data --output /tmp/ohlryn-python
+```
+
+The integration suite builds the same example and requires every trade, fill,
+cost and equity bar to match the Python engine.

@@ -35,12 +35,13 @@ Rewrite the fixture with ``uv run python -m tests._rust_engine_parity``.
 from __future__ import annotations
 
 import ast
+import bisect
 import json
 import random
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pandas as pd
 
@@ -49,14 +50,21 @@ from ohlryn.backtest.engine.data import HistoricalDataSource
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.positions import _proportional_component
 from ohlryn.backtest.spec import CostModelSpec, FundingCostSpec, InstrumentSpec, InstrumentType
-from ohlryn.models.trade import PositionSide, StopLossTakeProfitContext, TakeProfitRequest
+from ohlryn.models.trade import (
+    GridEntry,
+    PositionSide,
+    StopLossTakeProfitContext,
+    TakeProfitRequest,
+)
 from ohlryn.strategy import (
     IntervalSchedule,
     IStrategy,
     PortfolioData,
     PortfolioStrategy,
     PortfolioWeight,
+    ScheduleEffect,
     TargetDecision,
+    merge_informative_pair,
 )
 from ohlryn.warmup import resolve_warmup_budget
 
@@ -68,11 +76,15 @@ FIXTURE_PATH = (
     / "fixtures"
     / "python_parity.json"
 )
-FIXTURE_VERSION = 5
+FIXTURE_VERSION = 6
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _TIMEFRAME = "1h"
-_TIMEFRAME_STEPS = {"15m": timedelta(minutes=15), "1h": timedelta(hours=1)}
+_TIMEFRAME_STEPS = {
+    "15m": timedelta(minutes=15),
+    "1h": timedelta(hours=1),
+    "4h": timedelta(hours=4),
+}
 _VENUE = "example-venue"
 _STRATEGY_ID = "parity"
 _SIGNALS = ("enter_long", "enter_short", "exit_long", "exit_short")
@@ -141,6 +153,17 @@ class StrategyRules:
     max_open_trades: int | None = None
     # A target that takes this fraction of the position instead of all of it.
     take_profit_percent: float | None = None
+    # Entries read the drawn entry signal this many candles late. A schedule
+    # may move it, which recomputes the strategy's analyzed frame.
+    signal_lag: int = 0
+    # Resting long levels at these fractions below the previous candle's
+    # close; a fresh position is sized like a signalled entry, and every later
+    # level adds ``grid_stake``.
+    grid_fractions: tuple[float, ...] = ()
+    grid_stake: float = 0.0
+    # Longs enter only while the informative candle merged onto the candle rose
+    # (its close over its open), shorts only while it fell.
+    informative: str | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +209,23 @@ class Run:
     costs: tuple[float, float, bool] | None = None
     # A portfolio target in place of the signal rules.
     portfolio: PortfolioRules | None = None
+    # (start hour, end hour, parameters): half-open windows from the epoch in
+    # which the schedule moves ``stake_fraction`` and ``signal_lag``.
+    schedule: tuple[tuple[int, int, dict[str, Any]], ...] = ()
+
+
+@dataclass(frozen=True)
+class RiskRules:
+    """A risk service answering the loop's two questions from the clock alone.
+
+    Every position of a strategy is flattened on a candle opening at one of
+    ``close_at_hours`` past the epoch; entries considered inside a
+    ``(start hour, end hour, scale)`` window are scaled, and a zero scale
+    refuses them.
+    """
+
+    close_at_hours: tuple[int, ...] = ()
+    scale_windows: tuple[tuple[int, int, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -221,6 +261,13 @@ class Scenario:
     # (pair, quantity step, minimum quantity, minimum notional) the instrument
     # registry declares; with any, every pair is declared.
     instruments: tuple[tuple[str, float | None, float | None, float | None], ...] = ()
+    # (pair, base candle index) left out of the base-timeframe candles a
+    # strategy trades, while the coarser candles built from them keep it.
+    gaps: tuple[tuple[str, int], ...] = ()
+    risk: RiskRules | None = None
+    # (pair, base candle index, factor): the candle opens at the previous close
+    # times ``factor`` -- a gap through whatever rests between the two.
+    gap_opens: tuple[tuple[str, int, float], ...] = ()
 
     def strategy_runs(self) -> tuple[Run, ...]:
         return self.runs or (Run(_STRATEGY_ID, self.base_timeframe, self.pairs, self.rules),)
@@ -618,6 +665,127 @@ SCENARIOS: tuple[Scenario, ...] = (
             ),
         ),
     ),
+    Scenario(
+        name="parameter_schedule_windows",
+        description=(
+            "A schedule moves a runtime-only stake and an indicator lag in two windows "
+            "with a gap between them; outside the windows the original parameters "
+            "apply, and past the last end the last window holds."
+        ),
+        rules=StrategyRules(2, 0.2, 0.04, 0.05, 0.05),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=360,
+        seed=3141,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=False,
+        signal_probability=0.07,
+        runs=(
+            Run(
+                "scheduled",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(2, 0.2, 0.04, 0.05, 0.05),
+                schedule=(
+                    (48, 120, {"stake_fraction": 0.1, "signal_lag": 1}),
+                    (200, 260, {"signal_lag": 2}),
+                ),
+            ),
+        ),
+    ),
+    Scenario(
+        name="informative_join_over_missing_candles",
+        description=(
+            "A 15-minute strategy gated by the hourly candle merged onto it, with "
+            "15-minute candles missing where an hourly row would join: the row joins "
+            "only on its closing candle, and the older row carries over the gap."
+        ),
+        rules=StrategyRules(2, 0.25, 0.03, 0.04, 0.04),
+        pairs=("AAA/USDT:USDT",),
+        candles=960,
+        seed=1618,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=False,
+        signal_probability=0.08,
+        base_timeframe="15m",
+        gaps=tuple(("AAA/USDT:USDT", index) for index in (103, 207, 311, 415, 519, 150, 600)),
+        runs=(
+            Run(
+                "gated",
+                "15m",
+                ("AAA/USDT:USDT",),
+                StrategyRules(2, 0.25, 0.03, 0.04, 0.04, informative="1h"),
+            ),
+        ),
+    ),
+    Scenario(
+        name="grid_levels_fill_and_add",
+        description=(
+            "Resting long levels below the previous close open a position at the "
+            "level or at an open that gapped through it, later levels add a fixed "
+            "stake, and the ladder is drawn again once the position is closed."
+        ),
+        rules=StrategyRules(2, 0.15, 0.06, None, 0.03),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=360,
+        seed=5772,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.03,
+        gap_opens=tuple(
+            (pair, index, 0.97)
+            for pair in ("AAA/USDT:USDT", "BBB/USDT:USDT")
+            for index in (40, 130, 220, 310)
+        ),
+        runs=(
+            Run(
+                "grid",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(
+                    2, 0.15, 0.06, None, 0.03, grid_fractions=(0.01, 0.02, 0.035), grid_stake=150.0
+                ),
+            ),
+        ),
+    ),
+    Scenario(
+        name="risk_service_closes_and_scales",
+        description=(
+            "A risk service flattens every position at two scripted instants, halves "
+            "signalled and ranked entries in one window and refuses them in another."
+        ),
+        rules=StrategyRules(2, 0.2, 0.05, 0.05, 0.06, max_open_trades=2),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT"),
+        candles=360,
+        seed=2236,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0001,
+        apply_funding_fee=False,
+        signal_probability=0.08,
+        risk=RiskRules(close_at_hours=(100, 250), scale_windows=((50, 120, 0.5), (180, 200, 0.0))),
+        runs=(
+            Run(
+                "ranked",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT"),
+                StrategyRules(2, 0.2, 0.05, 0.05, 0.06, max_open_trades=2),
+                capital_weight=0.6,
+            ),
+            Run(
+                "signalled",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(3, 0.15, 0.04, None, 0.05),
+                capital_weight=0.4,
+            ),
+        ),
+    ),
 )
 
 
@@ -718,6 +886,7 @@ def build_candles(scenario: Scenario) -> dict[str, dict[str, list]]:
 
     rng = random.Random(scenario.seed)
     shocks = {(pair, index): extreme for pair, index, extreme in scenario.shocks}
+    gap_opens = {(pair, index): factor for pair, index, factor in scenario.gap_opens}
     frames: dict[str, dict[str, list]] = {}
     for pair_index, pair in enumerate(scenario.pairs):
         price = 100.0 * (1 + 0.5 * pair_index)
@@ -725,7 +894,7 @@ def build_candles(scenario: Scenario) -> dict[str, dict[str, list]]:
             name: [] for name in ("date", "open", "high", "low", "close", "volume", *_SIGNALS)
         }
         for index in range(scenario.candles):
-            open_ = _round(price)
+            open_ = _round(price * gap_opens.get((pair, index), 1.0))
             close = _round(open_ * (1 + rng.gauss(0.0, 0.012)))
             high = _round(max(open_, close) * (1 + abs(rng.gauss(0.0, 0.006))))
             low = _round(min(open_, close) * (1 - abs(rng.gauss(0.0, 0.006))))
@@ -827,6 +996,14 @@ def build_inputs(scenario: Scenario) -> tuple[dict, dict]:
             candles.setdefault(run.timeframe, {})[pair] = aggregate(
                 base[pair], scenario.base_timeframe, run.timeframe
             )
+            if run.rules.informative is not None:
+                candles.setdefault(run.rules.informative, {})[pair] = aggregate(
+                    base[pair], scenario.base_timeframe, run.rules.informative
+                )
+    for pair, index in sorted(scenario.gaps, key=lambda gap: -gap[1]):
+        columns = candles[scenario.base_timeframe][pair]
+        for name in _CANDLE_COLUMNS:
+            del columns[name][index]
     signals: dict[str, dict[str, dict[str, list]]] = {}
     for index, run in enumerate(runs):
         rng = random.Random(scenario.seed + 7919 * (index + 1))
@@ -864,9 +1041,18 @@ def _datetimes(milliseconds: list[int]) -> pd.DatetimeIndex:
     return pd.to_datetime(milliseconds, unit="ms", utc=True).as_unit("ns")
 
 
+def _iso(hours: int) -> str:
+    return (_EPOCH + timedelta(hours=hours)).isoformat()
+
+
 def _parity_strategy(
-    rules: StrategyRules, dates: dict[str, list[int]], drawn: dict[str, dict[str, list]]
+    rules: StrategyRules,
+    candles: dict[str, dict[str, list]],
+    drawn: dict[str, dict[str, list]],
+    timeframe: str,
+    schedule: tuple[tuple[int, int, dict[str, Any]], ...] = (),
 ) -> type[IStrategy]:
+    dates = {pair: columns["date"] for pair, columns in candles.items()}
     signals = {
         pair: {name: dict(zip(dates[pair], columns[name], strict=True)) for name in _SIGNALS}
         for pair, columns in drawn.items()
@@ -878,12 +1064,33 @@ def _parity_strategy(
         position_adjustment_enable = rules.add_below_profit is not None
         max_position_adjustments = rules.max_additions
         max_open_trades = rules.max_open_trades
+        informative_timeframes = (rules.informative,) if rules.informative else ()
+        stake_fraction: Annotated[float, ScheduleEffect.RUNTIME_ONLY] = rules.stake_fraction
+        signal_lag: Annotated[int, ScheduleEffect.RECOMPUTE_INDICATORS] = rules.signal_lag
+        param_schedule = [
+            {"start": _iso(start), "end": _iso(end), "params": dict(params)}
+            for start, end, params in schedule
+        ]
 
         async def calculate_indicators(self, pair, dataframe):
-            return dataframe.copy()
+            rows = dataframe.copy()
+            if rules.informative is None:
+                return rows
+            informative = self.dp.load_ohlcv_data(pair, rules.informative)
+            merged = merge_informative_pair(rows, informative, timeframe, rules.informative)
+            merged.index = rows.index
+            return merged
 
         async def calculate_entry_trend(self, pair, dataframe):
-            return self._signal_columns(pair, dataframe, ("enter_long", "enter_short"))
+            rows = self._signal_columns(pair, dataframe, ("enter_long", "enter_short"))
+            for name in ("enter_long", "enter_short"):
+                rows[name] = rows[name].shift(self.signal_lag, fill_value=0)
+            if rules.informative is not None:
+                rose = rows[f"close_{rules.informative}"] > rows[f"open_{rules.informative}"]
+                fell = rows[f"close_{rules.informative}"] < rows[f"open_{rules.informative}"]
+                rows["enter_long"] = (rows["enter_long"].astype(bool) & rose).astype(int)
+                rows["enter_short"] = (rows["enter_short"].astype(bool) & fell).astype(int)
+            return rows
 
         async def calculate_exit_trend(self, pair, dataframe):
             return self._signal_columns(pair, dataframe, ("exit_long", "exit_short"))
@@ -896,7 +1103,7 @@ def _parity_strategy(
             return rows
 
         async def custom_stake_amount(self, current_time, pair, current_rate, side):
-            return self.get_capital() * rules.stake_fraction
+            return self.get_capital() * self.stake_fraction
 
         async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
             sign = 1.0 if side == PositionSide.LONG else -1.0
@@ -927,16 +1134,64 @@ def _parity_strategy(
                 return rules.add_stake
             return None
 
+    strategy: type[IStrategy] = ParityStrategy
+    if rules.grid_fractions:
+        # Declaring grid entries puts a strategy on the grid stage, so only the
+        # scenario about that stage declares them.
+        closes = {pair: columns["close"] for pair, columns in candles.items()}
+
+        class GridParityStrategy(ParityStrategy):
+            async def grid_entries(self, current_time, pair):
+                now = int(current_time.timestamp() * 1000)
+                previous = bisect.bisect_left(dates[pair], now) - 1
+                if previous < 0:
+                    return []
+                close = closes[pair][previous]
+                return [
+                    GridEntry(
+                        level=level,
+                        price=close * (1 - fraction),
+                        position_side=PositionSide.LONG,
+                        stake_amount=rules.grid_stake,
+                    )
+                    for level, fraction in enumerate(rules.grid_fractions, start=1)
+                ]
+
+        strategy = GridParityStrategy
+
     if rules.max_open_trades is None:
         # Declaring a ranking of its own puts a strategy on the ranked entry
-        # path, so only the scenario about that path declares one.
-        return ParityStrategy
+        # path, so only the scenarios about that path declare one.
+        return strategy
 
-    class RankingParityStrategy(ParityStrategy):
+    class RankingParityStrategy(strategy):  # type: ignore[valid-type,misc]
         async def rank_candidates(self, current_time, candidates):
             return sorted(candidates, key=lambda candidate: candidate.pair, reverse=True)
 
     return RankingParityStrategy
+
+
+class _ScriptedRisk:
+    """The Python half of ``RiskRules``: answers from the clock alone."""
+
+    def __init__(self, rules: RiskRules) -> None:
+        self.rules = rules
+
+    def _hours(self, current_time: datetime) -> float:
+        return (current_time - _EPOCH) / timedelta(hours=1)
+
+    def is_defensive(self, strategy_id, current_time) -> bool:
+        return False
+
+    def should_close_positions(self, strategy_id: str, current_time: datetime) -> bool:
+        return self._hours(current_time) in self.rules.close_at_hours
+
+    def get_entry_scale(self, strategy_id: str, current_time: datetime) -> float:
+        hours = self._hours(current_time)
+        for start, end, scale in self.rules.scale_windows:
+            if start <= hours < end:
+                return scale
+        return 1.0
 
 
 def _portfolio_strategy(rules: PortfolioRules) -> type[IStrategy]:
@@ -1060,12 +1315,15 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
                     if run.portfolio is not None
                     else _parity_strategy(
                         run.rules,
-                        {pair: candles[run.timeframe][pair]["date"] for pair in run.pairs},
+                        {pair: candles[run.timeframe][pair] for pair in run.pairs},
                         signals[run.strategy_id],
+                        run.timeframe,
+                        run.schedule,
                     )
                 ),
                 strategy_id=run.strategy_id,
                 capital_weight=run.capital_weight,
+                informative_timeframes=(run.rules.informative,) if run.rules.informative else (),
             )
             for run in runs
         ],
@@ -1090,6 +1348,7 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
         pair_session_map=session_map,
         data_provider=source,
         instruments=_instruments(scenario),
+        risk_manager=None if scenario.risk is None else _ScriptedRisk(scenario.risk),
     )
     trades, equity = backtester.run()
     return backtester, trades, equity
@@ -1118,6 +1377,12 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
             "margin_mode": scenario.margin_mode,
             "maintenance_margin_rate": scenario.maintenance_margin_rate,
             "apply_funding_fee": scenario.apply_funding_fee,
+            "risk": None
+            if scenario.risk is None
+            else {
+                "close_at_hours": list(scenario.risk.close_at_hours),
+                "scale_windows": [list(window) for window in scenario.risk.scale_windows],
+            },
             "instruments": {
                 pair: {"quantity_step": step, "min_quantity": minimum, "min_notional": notional}
                 for pair, step, minimum, notional in scenario.instruments
@@ -1130,6 +1395,14 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
                     "capital_weight": run.capital_weight,
                     "rules": _rules(run.rules),
                     "portfolio": None if run.portfolio is None else _portfolio_rules(run.portfolio),
+                    "schedule": [
+                        {
+                            "start_ms": _milliseconds(_EPOCH + timedelta(hours=start)),
+                            "end_ms": _milliseconds(_EPOCH + timedelta(hours=end)),
+                            "params": params,
+                        }
+                        for start, end, params in run.schedule
+                    ],
                     "costs": None
                     if run.costs is None
                     else {
@@ -1165,6 +1438,10 @@ def _rules(rules: StrategyRules) -> dict[str, Any]:
         "max_additions": rules.max_additions,
         "max_open_trades": rules.max_open_trades,
         "take_profit_percent": rules.take_profit_percent,
+        "signal_lag": rules.signal_lag,
+        "grid_fractions": list(rules.grid_fractions),
+        "grid_stake": rules.grid_stake,
+        "informative": rules.informative,
     }
 
 

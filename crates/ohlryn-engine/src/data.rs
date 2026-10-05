@@ -125,10 +125,17 @@ pub fn timeframe_to_minutes(tf: &str) -> i64 {
 
 /// Merge higher-timeframe data into the base timeframe (prevents lookahead bias)
 ///
-/// Same logic as the canonical Python `merge_informative_pair`:
-/// - forward-shift the informative's date by (inf_minutes - base_minutes)
-/// - asof merge (left join + forward fill)
-/// - append a _{timeframe_inf} suffix to the resulting columns
+/// The canonical Python `merge_informative_pair` (`pd.merge_ordered(...,
+/// how="left", fill_method="ffill")` on the shifted date):
+/// - an informative row's merge instant is its close, `date + inf - base`;
+/// - the row joins only the base candle at exactly that instant, and every
+///   later base candle carries the last joined row until the next join; base
+///   candles before the first join get NaN;
+/// - the merged columns take a `_{timeframe_inf}` suffix.
+///
+/// Where the base lacks the candle a row would join on (a calendar's closed
+/// hours, a gap in the exchange's data) that row is never joined and the older
+/// one carries over, as in Python.
 pub fn merge_informative_pair(
     base: &mut DataFrame,
     informative: &DataFrame,
@@ -149,16 +156,9 @@ pub fn merge_informative_pair(
         (inf_minutes - base_minutes) * 60 * 1000
     };
 
-    let shifted_dates: Vec<i64> = informative
-        .timestamps
-        .iter()
-        .map(|&ts| ts + shift_ms)
-        .collect();
-
-    // Asof merge: for each base timestamp, find the closest index in shifted_dates that is <=
+    // Join each informative row on the base candle at its close instant, and
+    // carry the last joined row forward.
     let suffix = format!("_{}", inf_tf);
-
-    // Merge both OHLCV and custom columns
     let columns_to_merge: Vec<(&str, &[f64])> = vec![
         ("open", &informative.open),
         ("high", &informative.high),
@@ -166,18 +166,17 @@ pub fn merge_informative_pair(
         ("close", &informative.close),
         ("volume", &informative.volume),
     ];
-
-    // Asof merge all columns at once
-    let n = base.timestamps.len();
-    // Binary search to compute the informative index for each base timestamp
-    let mut inf_indices = vec![None; n];
-    for i in 0..n {
-        let ts = base.timestamps[i];
-        // Largest index in shifted_dates that is <= ts
-        let idx = shifted_dates.partition_point(|&d| d <= ts);
-        if idx > 0 {
-            inf_indices[i] = Some(idx - 1);
+    let mut inf_indices = Vec::with_capacity(base.timestamps.len());
+    let mut next = 0;
+    let mut joined = None;
+    for &time in &base.timestamps {
+        while next < informative.timestamps.len() && informative.timestamps[next] + shift_ms < time {
+            next += 1;
         }
+        if next < informative.timestamps.len() && informative.timestamps[next] + shift_ms == time {
+            joined = Some(next);
+        }
+        inf_indices.push(joined);
     }
 
     // Merge OHLCV columns
@@ -391,6 +390,40 @@ mod tests {
         assert_eq!(close_1h[5], 50.0); // 4_500_000, still inf[0]
         assert_eq!(close_1h[6], 50.0); // 5_400_000, still inf[0]
         assert_eq!(close_1h[7], 55.0); // 6_300_000 >= 6_300_000, inf[1]
+    }
+
+    #[test]
+    fn an_informative_row_never_joins_past_a_missing_closing_candle() {
+        // 1h rows close at the :45 candles. The 1:45 candle is missing, so the
+        // 1:00 row never joins and the 0:00 row carries on until 2:45 joins.
+        let mut base = make_df(
+            vec![2_700_000, 3_600_000, 4_500_000, 5_400_000, 7_200_000, 9_900_000],
+            vec![1.0; 6],
+        );
+        let inf = make_df(vec![0, 3_600_000, 7_200_000], vec![50.0, 55.0, 60.0]);
+
+        merge_informative_pair(&mut base, &inf, "15m", "1h");
+
+        assert_eq!(base.col("close_1h"), &[50.0, 50.0, 50.0, 50.0, 50.0, 60.0]);
+        assert_eq!(base.col("date_1h")[4], 0.0);
+    }
+
+    #[test]
+    fn a_joined_row_keeps_its_own_missing_values() {
+        // Python carries the last joined *row* forward, NaN values and all: the
+        // 4:00 row's missing indicator does not take the 0:00 row's value.
+        let h = 3_600_000;
+        let mut base = make_df((0..8).map(|i| i * h).collect(), vec![1.0; 8]);
+        let mut inf = make_df(vec![0, 4 * h], vec![10.0, 20.0]);
+        inf.add_column("sma", vec![5.0, f64::NAN]);
+
+        merge_informative_pair(&mut base, &inf, "1h", "4h");
+
+        let sma = base.col("sma_4h");
+        assert!(sma[..3].iter().all(|v| v.is_nan()));
+        assert_eq!(&sma[3..7], &[5.0; 4]);
+        assert!(sma[7].is_nan());
+        assert_eq!(base.col("close_4h")[7], 20.0);
     }
 
     #[test]

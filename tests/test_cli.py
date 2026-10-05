@@ -22,16 +22,28 @@ _COMMITTED_EXAMPLES = {
 def test_deploy_commands_default_to_ohlryn_deploy_environment(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    import ohlryn.cli as cli
+
     manifest = tmp_path / "operator.toml"
     monkeypatch.setenv(DEPLOY_ENV, str(manifest))
+    # The default is resolved when the command runs, not when the parser is built.
+    seen: list[Path] = []
+    for name in (
+        "run_deploy_dispatch_command",
+        "run_rollback_command",
+        "run_build_candidate_command",
+        "run_prune_candidates_command",
+    ):
+        monkeypatch.setattr(cli, name, lambda args: seen.append(args.manifest) or 0)
 
-    assert build_parser().parse_args(["deploy", "plan", "--bot", "alpha"]).manifest == manifest
-    assert build_parser().parse_args(["deploy", "apply", "--bot", "alpha"]).manifest == manifest
-    assert (
-        build_parser().parse_args(["rollback", "--bot", "alpha", "--to", "abc"]).manifest
-        == manifest
-    )
-    assert build_parser().parse_args(["build-candidate", "--bot", "alpha"]).manifest == manifest
+    assert main(["deploy", "plan", "--bot", "alpha"]) == 0
+    assert main(["deploy", "apply", "--bot", "alpha"]) == 0
+    assert main(["rollback", "--bot", "alpha", "--to", "abc"]) == 0
+    assert main(["build-candidate", "--bot", "alpha"]) == 0
+    assert main(["prune-candidates"]) == 0
+    assert seen == [manifest] * 5
+    assert main(["deploy", "plan", "--deploy", "named.toml"]) == 0
+    assert seen[-1] == Path("named.toml")
 
 
 def test_build_candidate_engine_selects_the_backtest_backend_like_backtest_and_wfa() -> None:

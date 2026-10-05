@@ -26,8 +26,44 @@ UNPUBLISHED_RUN_ID = "unpublished"
 DEPLOY_ENV = "OHLRYN_DEPLOY"
 
 
-def _default_deploy_path() -> Path:
-    return Path(os.environ.get(DEPLOY_ENV, Path.home() / ".config" / "ohlryn" / "deploy.toml"))
+_DEPLOY_HELP = (
+    "The deploy manifest (default: $OHLRYN_DEPLOY, else the project's deploy.toml "
+    "beside ohlryn.toml, else ~/.config/ohlryn/deploy.toml)."
+)
+
+
+class DeployManifestAmbiguous(Exception):
+    """Two deploy manifests could be meant and nothing names one."""
+
+
+def _default_deploy_path(start: Path | None = None) -> Path:
+    """The deploy manifest a command reads when ``--deploy`` does not name one.
+
+    ``OHLRYN_DEPLOY`` names it outright. Otherwise, inside a project -- below the
+    nearest ``ohlryn.toml`` -- it is the ``deploy.toml`` beside that file, which
+    ``ohlryn init`` writes, like every other project setting; elsewhere it is the
+    operator's ``~/.config/ohlryn/deploy.toml``. A project that has its own while
+    the operator's also exists names neither: a deploy must not pick one of two
+    servers' worth of bots by the folder it was typed in.
+    """
+
+    if DEPLOY_ENV in os.environ:
+        return Path(os.environ[DEPLOY_ENV])
+    operator = Path.home() / ".config" / "ohlryn" / "deploy.toml"
+    here = (start or Path.cwd()).resolve()
+    for directory in (here, *here.parents):
+        if not (directory / "ohlryn.toml").is_file():
+            continue
+        project = directory / "deploy.toml"
+        if not project.is_file():
+            break
+        if operator.is_file() and not operator.samefile(project):
+            raise DeployManifestAmbiguous(
+                f"both {project} and {operator} are deploy manifests; "
+                f"name one with --deploy or {DEPLOY_ENV}"
+            )
+        return project
+    return operator
 
 
 if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
@@ -401,7 +437,7 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("plan", "apply", "history"),
         help="Choose read-only planning, deployment, or remote registry history.",
     )
-    deploy.add_argument("--deploy", dest="manifest", type=Path, default=_default_deploy_path())
+    deploy.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
     deploy.add_argument("--bot", help="Bot to deploy, or optional history filter.")
     deploy.add_argument(
         "--candidate",
@@ -443,7 +479,7 @@ def build_parser() -> argparse.ArgumentParser:
             "is given."
         ),
     )
-    rollback.add_argument("--deploy", dest="manifest", type=Path, default=_default_deploy_path())
+    rollback.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
     rollback.add_argument("--bot", required=True)
     rollback.add_argument(
         "--to",
@@ -479,9 +515,7 @@ def build_parser() -> argparse.ArgumentParser:
             "backtest summary but never activates anything."
         ),
     )
-    build_candidate.add_argument(
-        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
-    )
+    build_candidate.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
     build_candidate.add_argument("--bot", required=True)
     build_candidate.add_argument(
         "--verbose", action="store_true", help="Show per-series and child check details."
@@ -526,9 +560,7 @@ def build_parser() -> argparse.ArgumentParser:
             "only: nothing in this codebase runs this automatically."
         ),
     )
-    prune_candidates.add_argument(
-        "--deploy", dest="manifest", type=Path, default=_default_deploy_path()
-    )
+    prune_candidates.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
     prune_candidates.set_defaults(func=run_prune_candidates_command)
 
     reference = subcommands.add_parser(
@@ -561,6 +593,61 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Overrides OHLRYN_ROOT (server default {SERVER_DEFAULT_ROOT}).",
     )
     refresh_reference.set_defaults(func=run_reference_refresh_command)
+
+    provider = subcommands.add_parser(
+        "provider",
+        help="Build a strategy crate into the Rust backtest provider.",
+    )
+    provider_commands = provider.add_subparsers(dest="provider_command", required=True)
+    provider_build = provider_commands.add_parser(
+        "build",
+        help="Build and install this project's Rust provider.",
+        description=(
+            "Reads [tool.ohlryn.provider] from the project's pyproject.toml, compiles "
+            "the named strategy crate with ohlryn-provider into a wheel and installs it "
+            "into this Python environment as the provider `--engine rust` selects."
+        ),
+    )
+    provider_build.add_argument(
+        "--project",
+        type=Path,
+        default=Path("."),
+        help=(
+            "The provider crate directory, or a project installing exactly one "
+            "(default: the current directory)."
+        ),
+    )
+    provider_build.add_argument(
+        "--out", type=Path, help="Directory for the wheel (default: under the Cargo target)."
+    )
+    provider_build.add_argument(
+        "--no-install", action="store_true", help="Build the wheel without installing it."
+    )
+    provider_build.set_defaults(func=run_provider_build_command)
+    provider_init = provider_commands.add_parser(
+        "init",
+        help="Set up a provider crate folder in an existing repository.",
+        description=(
+            "Writes the crate folder's generated provider settings (and, for a folder "
+            "without a crate, a Cargo.toml and starter strategies) and prints what the "
+            "repository's pyproject.toml and Cargo workspace still need. `ohlryn init` "
+            "does all of this for a new project."
+        ),
+    )
+    provider_init.add_argument(
+        "--project", type=Path, default=Path("."), help="The repository root (default: here)."
+    )
+    provider_init.add_argument(
+        "--crate",
+        help=(
+            "The crate folder, relative to the root (default: ohlryn.toml [paths] rust, "
+            "else crates/strategies)."
+        ),
+    )
+    provider_init.add_argument(
+        "--name", help="The provider's name (default: the repository's [project] name)."
+    )
+    provider_init.set_defaults(func=run_provider_init_command)
 
     download = subcommands.add_parser(
         "download",
@@ -806,7 +893,10 @@ def _live_inputs(args: argparse.Namespace) -> _LiveInputs:
     from ohlryn.application.live.errors import LiveConfigError
 
     if args.deploy is None and args.bot is not None and args.config is None:
-        args.deploy = _default_deploy_path()
+        try:
+            args.deploy = _default_deploy_path()
+        except DeployManifestAmbiguous as exc:
+            raise LiveConfigError(str(exc)) from None
     if args.deploy is None:
         if args.bot is not None:
             raise LiveConfigError("--bot names a bot in a --deploy manifest; pass --deploy too")
@@ -1128,8 +1218,105 @@ def run_doctor(args: argparse.Namespace) -> int:
         print("status: error")
         return 1
 
+    _report_runtime_dependencies(Path.cwd())
+    _report_provider_pins(Path.cwd())
     print("status: ok")
     return 0
+
+
+def _report_runtime_dependencies(start: Path) -> None:
+    """Warn when this environment lacks what the project's strategies import.
+
+    ``ohlryn.toml`` ``[runtime] dependencies`` is the one list of them: a
+    candidate installs exactly those beside Ohlryn. The environment a
+    backtest runs in installs from ``pyproject.toml``, which can hold more but
+    has to hold these too, or the run here and the bot would import different
+    things.
+    """
+
+    from importlib import metadata
+
+    from packaging.requirements import Requirement
+
+    from ohlryn.project import ProjectSettingsError, find_project
+
+    try:
+        project = find_project(start)
+    except ProjectSettingsError as exc:
+        print(f"  warning: {exc}")
+        return
+    if project is None:
+        return
+    for item in project.dependencies:
+        requirement = Requirement(item)
+        if requirement.marker is not None and not requirement.marker.evaluate():
+            continue
+        try:
+            installed = metadata.version(requirement.name)
+        except metadata.PackageNotFoundError:
+            print(
+                f"  warning: ohlryn.toml runtime dependency {item} is not installed here; "
+                "add it to pyproject.toml dependencies too"
+            )
+            continue
+        if not requirement.specifier.contains(installed, prereleases=True):
+            print(
+                f"  warning: ohlryn.toml runtime dependency {item} is installed here as "
+                f"{requirement.name} {installed}"
+            )
+
+
+def _report_provider_pins(start: Path) -> None:
+    """Warn when a provider project's settings disagree: where its crate is, or
+    which Ohlryn its Python and Rust halves pin.
+
+    The run itself is protected: a provider compiled against another Ohlryn is
+    refused at load. This only names the cause before a build.
+    """
+
+    import tomllib
+
+    from ohlryn.project import ProjectSettingsError
+    from ohlryn.provider_build import (
+        ProviderBuildError,
+        find_provider_workspace,
+        provider_layout_problems,
+        provider_pin_problems,
+        running_pin_problem,
+    )
+
+    try:
+        found = find_provider_workspace(start)
+    except ProjectSettingsError as exc:
+        print(f"  warning: {exc}")
+        return
+    if found is None:
+        return
+    root, members = found
+    try:
+        running = running_pin_problem(root)
+    except (OSError, tomllib.TOMLDecodeError):
+        running = None
+    if running is not None:
+        print(f"  warning: {running}")
+    for member in members:
+        print(f"provider crate: {member}")
+        try:
+            layout = provider_layout_problems(root, member)
+        except (OSError, tomllib.TOMLDecodeError) as exc:
+            layout = [f"cannot read where the provider crate is named: {exc}"]
+        for problem in layout:
+            print(f"  warning: {problem}")
+        try:
+            problems = provider_pin_problems(root, member)
+        except (ProviderBuildError, OSError, tomllib.TOMLDecodeError) as exc:
+            if not layout:
+                print(f"  warning: cannot read the provider pins: {exc}")
+            continue
+        for problem in problems:
+            print(f"  warning: {problem}")
+        if not problems:
+            print("  pins: the project and its Rust strategies use the same Ohlryn")
 
 
 def _check_config(path: Path, data_override: Path | None = None) -> bool:
@@ -2352,6 +2539,42 @@ def run_prune_candidates_command(args: argparse.Namespace) -> int:
     return exit_code
 
 
+def _pyproject_tool(directory: Path) -> dict:
+    import tomllib
+
+    try:
+        document = tomllib.loads((directory / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return {}
+    return document.get("tool", {})
+
+
+def run_provider_init_command(args: argparse.Namespace) -> int:
+    from ohlryn.project_init import init_provider
+
+    return init_provider(args.project, args.crate, args.name)
+
+
+def run_provider_build_command(args: argparse.Namespace) -> int:
+    from ohlryn.project import ProjectSettingsError
+    from ohlryn.provider_build import ProviderBuildError, build, find_provider_workspace
+
+    project = args.project
+    try:
+        if "provider" not in (_pyproject_tool(project).get("ohlryn") or {}):
+            found = find_provider_workspace(project)
+            if found is not None and len(found[1]) == 1:
+                project = found[1][0]
+        wheel = build(project, install=not args.no_install, out=args.out)
+    except (ProviderBuildError, ProjectSettingsError) as exc:
+        print(f"provider build error: {exc}", file=sys.stderr)
+        return 2
+    print(f"built {wheel}")
+    if not args.no_install:
+        print("installed; select it with --engine rust")
+    return 0
+
+
 def run_reference_refresh_command(args: argparse.Namespace) -> int:
     """Refresh one bot's reference once, logging every strategy's outcome.
 
@@ -2740,6 +2963,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.print_help()
         return 0
 
+    if getattr(args, "manifest", ...) is None:
+        try:
+            args.manifest = _default_deploy_path()
+        except DeployManifestAmbiguous as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
     return int(args.func(args))
 
 

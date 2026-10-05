@@ -1,0 +1,21 @@
+[package]
+name = "ohlryn-provider"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Runs Rust strategies on ohlryn-engine as an installed Ohlryn backtest provider"
+readme = "README.md"
+publish = false
+
+[features]
+# The Python extension surface. `ohlryn provider build` enables it in the cdylib
+# it generates; without it the crate is plain Rust and tests need no interpreter.
+python = ["dep:pyo3"]
+
+[dependencies]
+ohlryn-engine = { path = "../ohlryn-engine" }
+pyo3 = { version = "0.25", optional = true }
+rayon = "1.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"

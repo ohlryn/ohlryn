@@ -10,11 +10,16 @@ my-project/
   deploy.toml              # bots and their placement
   strategies/              # authored Python classes and helpers
   configs/                 # authored strategy run documents
+  pyproject.toml           # installs crates/strategies; pins Ohlryn
+  Cargo.toml, Cargo.lock   # the Rust workspace and its lock
+  crates/strategies/       # Rust ports of the Python strategies (src/)
+    pyproject.toml         # generated provider build settings, left as is
   env/
     demo.env.example       # tracked names and fixture values
     demo.env               # private values, ignored by Git
   data/                    # local market data
   runs/                    # backtest artifacts, ignored by Git
+  target/                  # Rust build output, ignored by Git
   .ohlryn/                 # generated local state, ignored by Git
     bots/demo/             # starter bot document and live runtime state
     candidates/            # local candidate store
@@ -29,6 +34,21 @@ my-project/
 생성 상태 디렉터리도 제외한다. 실제 환경변수 파일 권한은 `0600`이어야 한다.
 `deploy.toml`은 봇마다 사용할 설정 문서와 환경변수 파일을 명시한다.
 
+## 설정마다 한 곳
+
+설정은 그것을 소유한 파일 한 곳에 적는다. 다른 도구가 되풀이해야 하는 곳은
+`ohlryn doctor`가 확인한다.
+
+| 설정 | 적는 곳 | 되풀이되는 곳(`ohlryn doctor`가 확인) |
+| --- | --- | --- |
+| 프로젝트 폴더: 저장 루트, 전략, 데이터, Rust crate | `ohlryn.toml` `[paths]` | Rust crate를 `pyproject.toml` `[tool.uv.workspace] members`와 `Cargo.toml` `[workspace] members`에 |
+| 전략이 import하는 Python 패키지 | `ohlryn.toml` `[runtime] dependencies` | `pyproject.toml`이 만드는 환경에 설치 |
+| 봇과 서버 | `ohlryn.toml` 옆의 `deploy.toml` | -- |
+| 프로젝트가 쓰는 Ohlryn | `pyproject.toml` `[tool.uv.sources] ohlryn` | Rust crate의 `ohlryn-provider` 의존성 |
+| Rust provider 빌드 설정 | crate의 생성된 `pyproject.toml` | -- |
+
+`ohlryn.toml`의 상대 경로는 모두 그 파일이 있는 폴더 기준이다.
+
 ## 프로젝트 경로
 
 생성되는 `ohlryn.toml`은 다음과 같다.
@@ -37,6 +57,8 @@ my-project/
 [paths]
 root = "/absolute/path/to/my-project"
 strategies = "strategies"
+# The Rust strategy crate, which is also the `rust` provider's package.
+rust = "crates/strategies"
 
 [runtime]
 dependencies = []
@@ -57,8 +79,8 @@ dependencies = []
 `_`는 `-`로 바뀐다. 시작 프로젝트의 `.gitignore`는 생성 상태 전체인
 `.ohlryn/`을 제외하므로 새 로컬 봇의 상태도 Git에 나타나지 않는다.
 
-`strategies`의 상대 경로는 프로젝트 기준으로 해석하며 프로젝트 안에
-있어야 한다. 시작 프로젝트의 합성 데이터는 `<root>/data`에 있다.
+`strategies`와 `rust`의 상대 경로는 프로젝트 기준으로 해석하며 프로젝트 안에
+있어야 한다. `rust`의 기본값은 `crates/strategies`다. 시작 프로젝트의 합성 데이터는 `<root>/data`에 있다.
 별도 `data` 경로는 `<root>/data`보다 우선하고 공유 시장
 데이터 저장소의 절대 경로도 지정할 수 있다. 로컬 백테스트·다운로드·후보
 검증은 이 데이터 경로를 쓴다. 원격 검증과 라이브 봇은 대상 서버의 데이터
@@ -76,9 +98,21 @@ workspace 동작은 유지된다. 후보를 빌드할 때는 Git snapshot을 만
 전략이 추가 Python 패키지를 import하면 `[runtime] dependencies`에 적는다.
 새 후보는 설치된 Ohlryn CLI의 엔진을 사용한다. `build-candidate`가 엔진과
 패키지 의존성을 해석하고 정확한 Git commit·wheel 해시·의존성 lock을 후보에
-봉인한다. 이를 위해 프로젝트에 `pyproject.toml`이나 `uv.lock`을 만들 필요는
-없다. `deploy apply --candidate DIGEST`는 이미 검증한 후보만 배포하며 새
+봉인한다. 후보 빌드는 프로젝트의 `pyproject.toml`이나 `uv.lock`을 읽지 않고
+자기 실행 환경을 따로 lock한다. 백테스트하는 환경은 `pyproject.toml`로 설치하므로
+같은 패키지를 거기에도 적는다. 그 환경에 빠진 패키지는 `ohlryn doctor`가 경고한다. `deploy apply --candidate DIGEST`는 이미 검증한 후보만 배포하며 새
 실행 환경을 해석하지 않는다. 설치된 CLI를 업데이트해도 기존 후보는 바뀌지 않는다.
+
+## Rust 전략
+
+`[paths] rust`가 가리키는 폴더 `crates/strategies`가 프로젝트의 `rust` 백테스트
+엔진이다. 생성된 `pyproject.toml`이 `src/`의 Rust 포트를 provider 패키지로 빌드하고,
+프로젝트의 `pyproject.toml`은 초기화가 고정한 Ohlryn 커밋으로 그 패키지를 uv workspace
+멤버로 설치한다. crate를 다른 곳에 두려면 `rust`와 두 workspace 멤버 목록을 함께
+바꾼다. 옛 폴더를 가리키는 목록이 남으면 `ohlryn doctor`가 알려 준다. `uv sync`는 포트를 컴파일하고, `uv run`은 수정한 뒤 다시 컴파일한다.
+Python 전략·설정·배포는 이 파일들에 기대지 않으며, Rust toolchain이 없어도 프로젝트는
+설치된다. 그때는 `--engine rust`만 쓸 수 없다.
+[Rust 포트 실행](backtesting.md#rust-포트로-더-빠르게-실행하기)을 참고한다.
 
 `OHLRYN_ROOT`는 프로젝트의 `root`보다 우선하며, 여기서 파생되는 로컬
 상태와 데이터 경로를 바꾼다. 별도로 선언한 프로젝트 `data` 경로는 그대로
