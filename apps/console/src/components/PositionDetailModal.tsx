@@ -21,6 +21,7 @@ export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailMo
     const isLong = pos.side === 'LONG';
     const isPnlPositive = pos.unrealized_pnl >= 0;
     const riskPct = riskPctOf(pos);
+    const riskPctEquity = pos.risk_pct_equity ?? undefined;
     const riskScale = pos.custom_data?.risk_scale as number | undefined;
     const customEntries = getStrategyEntries(pos.custom_data);
 
@@ -96,9 +97,9 @@ export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailMo
                     </div>
 
                     {/* Risk Management */}
-                    {(pos.stop_loss || pos.take_profit || riskPct != null || riskScale != null) && (
+                    {(pos.stop_loss || pos.take_profit || riskPct != null || riskPctEquity != null || riskScale != null) && (
                         <div>
-                            <RiskManagementSection riskPct={riskPct} riskScale={riskScale}>
+                            <RiskManagementSection riskPct={riskPct} riskPctEquity={riskPctEquity} riskScale={riskScale}>
                                 <div className={`p-3.5 rounded-xl border ${pos.stop_loss ? 'bg-red-500/5 border-red-500/20' : 'bg-surface-elevated border-border-subtle'}`}>
                                     <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Stop Loss</label>
                                     {pos.stop_loss ? (

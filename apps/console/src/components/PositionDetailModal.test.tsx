@@ -96,3 +96,18 @@ it('shows unavailable order costs without displaying zero or crashing', () => {
     }] }} onClose={() => {}} />);
     expect(screen.getAllByText('Unavailable').length).toBeGreaterThanOrEqual(2);
 });
+
+test('포지션 상세도 equity 기준 리스크를 보이고, 없으면 그 칸을 비워 둔다', () => {
+    const { unmount } = render(<PositionDetailModal position={{
+        ...basePosition,
+        risk_pct: 0.0099,
+        risk_pct_equity: 0.0121,
+    }} onClose={() => {}} />);
+    expect(screen.getByText('Equity Risk')).toBeInTheDocument();
+    expect(screen.getByText('1.21%')).toBeInTheDocument();
+    unmount();
+
+    render(<PositionDetailModal position={{ ...basePosition, risk_pct: 0.0099, risk_pct_equity: null }} onClose={() => {}} />);
+    expect(screen.getByText('Initial Risk')).toBeInTheDocument();
+    expect(screen.queryByText('Equity Risk')).not.toBeInTheDocument();
+});

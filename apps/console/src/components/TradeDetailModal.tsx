@@ -28,6 +28,7 @@ const formatTradePct = (value: number | null, trade: TradeHistory): string => {
 
 export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
     const riskPct = riskPctOf(trade);
+    const riskPctEquity = trade.risk_pct_equity ?? undefined;
     const riskScale = trade.custom_data?.risk_scale as number | undefined;
     const customEntries = getStrategyEntries(trade.custom_data);
     const { funding: fundingFee, totalCosts, netPnl } = deriveCostSummary({
@@ -160,8 +161,8 @@ export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
                     </div>
 
                     {/* Risk Management — 시스템 데이터 */}
-                    {(riskPct != null || (riskScale != null && riskScale < 1.0)) && (
-                        <RiskManagementSection riskPct={riskPct} riskScale={riskScale} />
+                    {(riskPct != null || riskPctEquity != null || (riskScale != null && riskScale < 1.0)) && (
+                        <RiskManagementSection riskPct={riskPct} riskPctEquity={riskPctEquity} riskScale={riskScale} />
                     )}
 
                     {/* Custom Data — 전략 고유 데이터만 */}

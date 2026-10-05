@@ -118,3 +118,18 @@ it('shows unavailable order costs without displaying zero or crashing', () => {
     }] }} onClose={() => {}} />);
     expect(screen.getAllByText('Unavailable').length).toBeGreaterThanOrEqual(2);
 });
+
+test('서버가 계산한 리스크를 실현 자본 기준과 equity 기준으로 함께 보인다', () => {
+    // 진입 시점 계정 기록으로 계산된 값이 custom_data의 옛 비율보다 우선한다.
+    render(<TradeDetailModal trade={{
+        ...baseTrade,
+        risk_pct: 0.0099,
+        risk_pct_equity: 0.0121,
+        custom_data: { risk_pct: 0.5 },
+    }} onClose={() => {}} />);
+    expect(screen.getByText('Initial Risk')).toBeInTheDocument();
+    expect(screen.getByText('0.99%')).toBeInTheDocument();
+    expect(screen.getByText('Equity Risk')).toBeInTheDocument();
+    expect(screen.getByText('1.21%')).toBeInTheDocument();
+    expect(screen.queryByText('50.00%')).not.toBeInTheDocument();
+});
