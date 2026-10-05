@@ -2578,3 +2578,20 @@ async def test_an_entry_the_venue_never_took_is_closed_once_the_account_is_flat_
 
     assert result.kind is PositionReconciliationKind.MATCHED
     assert coordinator.get_order(STUCK_CLOSE_ID).status is ExecutionStatus.REJECTED
+
+
+async def test_a_recovered_order_keeps_the_price_it_was_decided_at() -> None:
+    """재시작 뒤에도 시장가 주문의 결정 가격이 남아야 체결 슬리피지를 잴 수 있다."""
+
+    from dataclasses import replace
+
+    from _execution_doubles import MutableClock, RecordingExchange
+    from _unacknowledged_orders import STUCK_CLOSE_ID, restored, stuck_close
+
+    coordinator = await restored(
+        replace(stuck_close(), reference_price=101.5), RecordingExchange(), MutableClock()
+    )
+
+    order = coordinator.get_order(STUCK_CLOSE_ID)
+    assert order is not None
+    assert order.reference_price == 101.5

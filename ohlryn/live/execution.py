@@ -13,7 +13,7 @@ import logging
 import math
 import zlib
 from collections.abc import Iterable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Final, Protocol
@@ -210,6 +210,11 @@ class OrderIntent:
     sizing_leverage: int | None = None
     risk_scale: float | None = None
     risk_scale_eligible: bool = False
+    #: The price the decision to send this order was made at -- the quote or
+    #: closed candle the strategy was looking at -- for an order that names no
+    #: price of its own. Never sent; it is what fill slippage is measured
+    #: against, and a market order has nothing else to measure it by.
+    reference_price: float | None = None
 
     def __post_init__(self) -> None:
         if type(self.risk_scale_eligible) is not bool:
@@ -260,6 +265,10 @@ class OrderIntent:
             raise TypeError("order intent time_in_force must be TimeInForce when provided")
         if self.time_in_force is not None and self.order_type is not OrderType.LIMIT:
             raise ValueError("order intent time_in_force is supported only for LIMIT orders")
+        if self.reference_price is not None and not _positive_finite(self.reference_price):
+            raise ValueError(
+                "order intent reference_price must be positive and finite when provided"
+            )
 
 
 @dataclass(frozen=True, slots=True)
@@ -298,6 +307,9 @@ class ExecutionOrderSnapshot:
     #: Independent REST/stream observation, excluding the create-order ACK.
     last_venue_observed_at: datetime | None = None
     conditional_triggered: bool = False
+    #: Stored only when set, so a checkpoint without one stays readable by an
+    #: engine from before the field -- a rollback target among them.
+    reference_price: float | None = field(default=None, metadata={"omit_when_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -454,6 +466,7 @@ class _ManagedOrder:
             time_in_force=self.intent.time_in_force,
             last_venue_observed_at=self.last_venue_observed_at,
             conditional_triggered=self.conditional_triggered,
+            reference_price=self.intent.reference_price,
         )
 
 
@@ -1069,6 +1082,7 @@ class LiveExecutionCoordinator:
                 risk_scale=snapshot.risk_scale,
                 risk_scale_eligible=snapshot.risk_scale_eligible,
                 time_in_force=snapshot.time_in_force,
+                reference_price=snapshot.reference_price,
                 timeout=timeout if timeout > timedelta(0) else self._policy.order_timeout,
             )
             recovered_order = _ManagedOrder(

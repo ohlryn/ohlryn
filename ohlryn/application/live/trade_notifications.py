@@ -38,6 +38,12 @@ def number(value: float, precision: int | None = None) -> str:
     )
 
 
+def percent(value: float) -> str:
+    """A computed ratio as a person reads one: at most two decimals, not twelve."""
+    text = f"{value:,.2f}".rstrip("0").rstrip(".")
+    return "0" if text == "-0" else text
+
+
 def price(trade: Trade, value: float) -> str:
     return number(value, trade.get_custom_data("live_notification_price_precision"))
 
@@ -93,7 +99,7 @@ def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | N
     if effect == "close":
         label = "잠정 손익" if payload.get("total_fee") is None else "총 실현 손익"
         sections.append(
-            f"[손익]\n{label} {number(trade.pnl)} {escape(asset)} ({number(trade.pnl_pct)}%)"
+            f"[손익]\n{label} {number(trade.pnl)} {escape(asset)} ({percent(trade.pnl_pct)}%)"
         )
     elif effect == "reduce":
         pnl = sum(e["pnl"] for e in events)
@@ -400,7 +406,7 @@ def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
                 lines.append(f"{label} 확인 중" if not evaluated else f"{label} 비활성화 확인 중")
             continue
         pct = (level / trade.current_average_price - 1) * 100 if trade.current_average_price else 0
-        signed = ("+" if pct >= 0 else "−") + number(abs(pct))
+        signed = ("+" if pct >= 0 else "−") + percent(abs(pct))
         line = f"{label} {price(trade, level)} ({signed}%) · " + (
             " / ".join(bits) or "적용 방식 미확인"
         )

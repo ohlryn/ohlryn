@@ -1,5 +1,6 @@
 """Notification policy with a durable ledger, fake transport and deterministic time."""
 
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
@@ -951,3 +952,82 @@ async def test_a_held_back_fill_still_suppresses_a_protection_change(tmp_path, m
         assert quantities == [2], messages
     finally:
         store.close()
+
+
+async def test_a_market_fill_measures_slippage_against_its_decision_price(tmp_path):
+    """2026-10-05: 시장가 체결은 기준가가 없어 슬리피지가 늘 "미측정"이었다.
+
+    시장가 주문에는 자기 가격이 없으니, 주문을 결정할 때 본 가격이 기준이다.
+    """
+
+    from ohlryn.live import ExecutionOrderRole, ExecutionOrderSnapshot
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 1})
+    try:
+        order = ExecutionOrderSnapshot(
+            client_order_id="entry",
+            order_id="venue-entry",
+            symbol="BTC/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=1,
+            price=None,
+            reduce_only=False,
+            role=ExecutionOrderRole.PRIMARY,
+            strategy_id="breakout",
+            status=ExecutionStatus.FILLED,
+            cumulative_filled_quantity=1,
+            cumulative_filled_quote=100,
+            average_fill_price=100,
+            created_at=clock.now(),
+            updated_at=clock.now(),
+            deadline=clock.now() + timedelta(hours=1),
+            cancel_requested_at=None,
+            last_fill_at=clock.now(),
+            event_sequence=1,
+            reference_price=99,
+        )
+        adapter.observe_orders(lambda: (order,))
+        await sink.emit(fill(clock))
+        await confirm_fee(store, clock, 0.2)
+        await apply_local_protection(store, clock.now(), stop=90.3437)
+        await adapter.process_pending()
+
+        assert "슬리피지 +1.0101% (주문 기준가 99)" in messages[-1]
+        # A computed distance reads as two decimals at most.
+        assert "SL 90.3437 (−9.66%)" in messages[-1]
+
+        clock.advance(1)
+        await sink.emit(
+            fill(
+                clock,
+                event_id="exit:1",
+                client_order_id="exit",
+                order_id="venue-exit",
+                side=OrderSide.SELL,
+                fill_price=99.6131,
+                fill_quote=99.6131,
+                tag="stop_loss",
+            )
+        )
+        await confirm_fee(store, clock, 0.3)
+        await adapter.process_pending()
+        (pnl,) = [line for line in messages[-1].splitlines() if "손익" in line and "%" in line]
+        assert re.search(r"\((-?[\d,]+(\.\d{1,2})?)%\)$", pnl), pnl
+    finally:
+        store.close()
+
+
+def test_a_computed_percentage_reads_as_at_most_two_decimals():
+    """2026-10-05: 청산 알림이 "-0.386847195358%", SL 거리가 "−0.656923030974%"였다."""
+
+    from ohlryn.application.live.trade_notifications import percent
+
+    assert percent(-0.386847195358) == "-0.39"
+    assert percent(0.656923030974) == "0.66"
+    assert percent(10.0) == "10"
+    assert percent(-0.001) == "0"
+    assert percent(1234.5678) == "1,234.57"

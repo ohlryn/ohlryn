@@ -722,7 +722,7 @@ class SqliteTradeStore:
                     "SELECT 1 FROM commission_reconcile_jobs job "
                     "WHERE trade_id = ? AND NOT EXISTS ("
                     "SELECT 1 FROM cost_ledger cost WHERE cost.trade_id = job.trade_id "
-                    "AND cost.symbol = job.symbol AND cost.venue_order_id = job.venue_order_id "
+                    "AND cost.venue_order_id = job.venue_order_id "
                     "AND cost.event_type = 'commission' "
                     "AND cost.attribution_status = 'owned') LIMIT 1",
                     (trade_id,),
@@ -755,10 +755,12 @@ class SqliteTradeStore:
             def read():
                 fee = self._authoritative_order_fee(trade_id, symbol, order_id)
                 count = self._connection.execute(
-                    "SELECT COUNT(*) FROM cost_ledger WHERE trade_id = ? AND symbol = ? "
+                    # Not by symbol: rows recorded before the symbol was the
+                    # trade's own carry the venue's spelling of it.
+                    "SELECT COUNT(*) FROM cost_ledger WHERE trade_id = ? "
                     "AND event_type = 'commission' AND venue_order_id = ? "
                     "AND attribution_status = 'owned'",
-                    (trade_id, symbol, order_id),
+                    (trade_id, order_id),
                 ).fetchone()[0]
                 return fee if count else None
 
@@ -952,7 +954,10 @@ class SqliteTradeStore:
                     (
                         exchange,
                         event.event_id,
-                        event.symbol,
+                        # The job's own symbol rather than the execution's: a venue
+                        # spells it its own way (`BTCUSDT`), and the rows of one
+                        # trade have to be found under the name the trade has.
+                        job.symbol,
                         float(event.amount),
                         event.asset,
                         _instant(event.event_time),

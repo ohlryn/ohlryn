@@ -1718,6 +1718,9 @@ async def test_both_uses_local_close_after_venue_stop_rejection() -> None:
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
     (stop,) = await driver.on_tick(_context(venue, book, now, ledger=ledger))
+    # A stop names its own price; only an order without one carries the
+    # price it was decided at.
+    assert stop.intent.reference_price is None
     book.rest((stop,))
     book.terminal(stop.intent.client_order_id, ExecutionStatus.REJECTED)
     venue.price_override = 80.0
@@ -1728,6 +1731,7 @@ async def test_both_uses_local_close_after_venue_stop_rejection() -> None:
     assert local.intent.order_type is OrderType.MARKET
     assert local.intent.tag == "stop_loss"
     assert local.intent.amount == pytest.approx(1.0)
+    assert local.intent.reference_price == 80.0
 
 
 async def _holding(
@@ -1971,6 +1975,7 @@ async def test_a_target_reached_takes_the_whole_position_at_market() -> None:
     assert submitted[0].intent.logical_risk is StrategyRisk.DECREASE
     assert not submitted[0].intent.reduce_only
     assert submitted[0].intent.amount == pytest.approx(1.0)
+    assert submitted[0].intent.reference_price == 130.0
 
 
 async def test_a_partial_target_leaves_the_position_open_and_smaller() -> None:
@@ -2807,6 +2812,8 @@ async def test_an_entry_target_the_market_has_not_reached_rests_at_it() -> None:
     assert resting.intent.price == 200.0
     assert resting.intent.side is OrderSide.BUY
     assert not resting.intent.reduce_only
+    # Measured against its own trigger, so it carries no decision price.
+    assert resting.intent.reference_price is None
 
 
 async def test_an_entry_target_the_market_is_already_past_enters_now() -> None:
@@ -2816,6 +2823,7 @@ async def test_an_entry_target_the_market_is_already_past_enters_now() -> None:
 
     assert immediate.intent.order_type is OrderType.MARKET
     assert immediate.intent.price is None
+    assert immediate.intent.reference_price == 250.0
 
 
 async def test_a_declined_entry_target_does_not_enter() -> None:
@@ -4063,6 +4071,8 @@ async def test_ranking_reads_live_price_only_for_the_selected_entry() -> None:
     assert seen_prices == [float(frame.iloc[_EXIT_CANDLE - 1]["close"])] * 2
     assert venue.asked == ["ZZZ/USDT:USDT"]
     assert [command.intent.symbol for command in submitted] == ["ZZZ/USDT:USDT"]
+    # The price the selection was entered at is the one slippage is read against.
+    assert [command.intent.reference_price for command in submitted] == [200.0]
 
 
 async def test_the_open_position_cap_counts_what_the_strategy_already_holds() -> None:
@@ -5596,3 +5606,21 @@ async def test_a_selection_saved_with_the_old_version_key_still_loads() -> None:
     assert "version" not in written
     await store.set_kv(key, {**written, "version": 1})
     assert await load_selection(store, strategy_id=STRATEGY_ID) is not None
+
+
+async def test_a_market_entry_carries_the_price_it_was_decided_at() -> None:
+    """체결 슬리피지의 기준은 주문을 결정할 때 본 가격이다. 계정을 따로 묻지 않는다."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 123.0
+    driver = await _started(venue, frame, _AlwaysEmpty(), strategy_type=_ShortStrategy)
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+
+    (command,) = await driver.on_tick(
+        _context(venue, _AlwaysEmpty(), opened + timedelta(seconds=1))
+    )
+
+    assert command.intent.order_type is OrderType.MARKET
+    assert command.intent.price is None
+    assert command.intent.reference_price == 123.0

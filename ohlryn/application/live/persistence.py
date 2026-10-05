@@ -227,7 +227,14 @@ def _sync_directory(directory: Path) -> None:
 
 def _encode(value: Any) -> Any:
     if is_dataclass(value) and not isinstance(value, type):
-        return {field.name: _encode(getattr(value, field.name)) for field in fields(value)}
+        # A field marked `omit_when_none` is left out while unset, so an engine
+        # that predates it -- which refuses unknown fields -- still reads the
+        # checkpoint as long as nothing has used the field.
+        return {
+            field.name: _encode(getattr(value, field.name))
+            for field in fields(value)
+            if not (field.metadata.get("omit_when_none") and getattr(value, field.name) is None)
+        }
     if isinstance(value, Enum):
         return value.value
     if isinstance(value, datetime):

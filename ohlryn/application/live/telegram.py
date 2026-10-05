@@ -357,12 +357,18 @@ class TelegramNotifier:
                     requested = next(
                         (o for o in orders if o.client_order_id == payload["client_id"]), None
                     )
-                    if (
-                        requested is not None
-                        and requested.price is not None
-                        and requested.price > 0
-                    ):
-                        payload["reference"] = requested.price
+                    # The order's own price when it named one; otherwise the
+                    # price its decision was made at, which is all a market
+                    # order has to be measured against.
+                    reference = (
+                        None
+                        if requested is None
+                        else requested.price
+                        if requested.price is not None
+                        else requested.reference_price
+                    )
+                    if reference is not None and reference > 0:
+                        payload["reference"] = reference
                         await self._journal.payload(row["id"], payload)
                 trade = trades.get(payload["trade_id"])
                 if trade is None or trade.id is None:

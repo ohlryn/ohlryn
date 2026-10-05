@@ -88,6 +88,13 @@ every audit:
   exposure-increasing orders on that instrument wait, while orders that reduce
   what the ledger holds are still sent.
 
+A fill message's costs: the fee is the venue's own figure, read from its fill
+history a few seconds after the fill; a message sent before it arrives says so
+and a follow-up carries the fee once confirmed. Slippage compares the fill with
+the order's own price, or, for a market order, with the price the order was
+decided at -- the quote or closed candle the strategy was looking at. No extra
+venue call is made for it.
+
 ## Use another notification channel
 
 Supply a notifier plugin for the channel you use. Set

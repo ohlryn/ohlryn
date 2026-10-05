@@ -328,3 +328,25 @@ def test_known_repair_refuses_unreviewed_checkpoint_drift_without_artifacts(
     assert checkpoint.read_bytes() == before
     assert not backup.exists()
     assert not audit.exists()
+
+
+async def test_a_decision_price_is_stored_only_when_an_order_has_one(tmp_path: Path) -> None:
+    """시장가 기준가는 있을 때만 쓴다.
+
+    이전 엔진은 모르는 필드를 거부하므로, 기준가가 없는 체크포인트는 롤백 대상
+    엔진도 그대로 읽어야 한다. 있으면 저장한 그대로 돌아온다.
+    """
+
+    from dataclasses import replace
+
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    (stored,) = json.loads(path.read_text(encoding="utf-8"))["orders"]
+    assert "reference_price" not in stored
+
+    priced = replace(_checkpoint(), orders=(replace(_snapshot(), reference_price=101.5),))
+    await repository.save_checkpoint(priced)
+    (stored,) = json.loads(path.read_text(encoding="utf-8"))["orders"]
+    assert stored["reference_price"] == 101.5
+    assert await repository.load_checkpoint() == priced

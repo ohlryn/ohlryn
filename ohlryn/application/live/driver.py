@@ -177,6 +177,8 @@ class _Working:
     logical_risk: StrategyRisk
     tag: str | None
     order: ResolvedOrder
+    #: The price this decision was made at, for slippage on a market attempt.
+    reference_price: float | None = None
 
 
 #: What ``_schedule_index`` holds before the first interval has been chosen.
@@ -1214,6 +1216,7 @@ class LiveStrategyDriver:
                 amount=amount,
                 logical_risk=StrategyRisk.INCREASE,
                 tag=candidate.tag,
+                reference_price=entry_price,
             )
             if placed:
                 self._selected_candidates.append(candidate)
@@ -2721,6 +2724,7 @@ class LiveStrategyDriver:
                         position, effective_stop, position.current_amount
                     ),
                     identity=identity,
+                    reference_price=price,
                 )
             )
         return tuple(commands)
@@ -3122,6 +3126,7 @@ class LiveStrategyDriver:
                     stop_key=f"{request.price:.10g}",
                     compact_key=_position_protection_key(position, request.price, amount),
                     identity=identity,
+                    reference_price=price,
                 )
             )
         return tuple(commands)
@@ -3289,6 +3294,7 @@ class LiveStrategyDriver:
                 logical_risk=(StrategyRisk.INCREASE if adding else StrategyRisk.DECREASE),
                 tag=tag,
                 order=resolved,
+                reference_price=price,
             ),
         )
 
@@ -3378,6 +3384,7 @@ class LiveStrategyDriver:
                         logical_risk=StrategyRisk.INCREASE,
                         tag=_tag(row),
                         order=resolved,
+                        reference_price=price,
                     ),
                 )
             return self._submit(
@@ -3391,6 +3398,7 @@ class LiveStrategyDriver:
                 tag=_tag(row),
                 order_type=target.order_type,
                 price=target.trigger,
+                reference_price=price,
                 # A target is the candle's, and a candle ends. Given the
                 # timeframe as its patience, the coordinator withdraws an
                 # untriggered one exactly when the candle that asked for it is
@@ -3487,6 +3495,7 @@ class LiveStrategyDriver:
                 logical_risk=StrategyRisk.DECREASE,
                 tag=None,
                 order=resolved,
+                reference_price=price,
             ),
         )
 
@@ -3674,6 +3683,7 @@ class LiveStrategyDriver:
             price=None if attempt.at_market else working.order.limit_price,
             timeout=None if attempt.at_market else working.order.patience,
             identity=attempt.identity,
+            reference_price=working.reference_price,
         )
 
     def _submit(
@@ -3696,6 +3706,7 @@ class LiveStrategyDriver:
         rests: bool = False,
         identity: str | None = None,
         compact_key: str | None = None,
+        reference_price: float | None = None,
     ) -> tuple[OrderCommand, ...]:
         """One order, unless this exact decision has already been asked for.
 
@@ -3768,6 +3779,9 @@ class LiveStrategyDriver:
                     time_in_force=time_in_force,
                     sizing_leverage=int(self._sizing_leverage()),
                     risk_scale_eligible=decision in {_ENTRY_LONG, _ENTRY_SHORT},
+                    # Only an order with no price of its own needs one: a
+                    # limit or trigger order is measured against that price.
+                    reference_price=reference_price if price is None else None,
                 )
             ),
         )

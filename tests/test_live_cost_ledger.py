@@ -620,3 +620,51 @@ async def test_late_fill_between_coverage_read_and_completion_keeps_reconciliati
         assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") == 0.5
     finally:
         store.close()
+
+
+async def test_a_venue_that_spells_the_symbol_its_own_way_still_confirms_the_fees(tmp_path):
+    """2026-10-05: 두 운영 봇의 모든 체결 알림이 "수수료 미확인"이었다.
+
+    거래소 체결 내역은 `BTCUSDT`처럼 자기 표기로 심볼을 돌려준다. 그 표기 그대로
+    원장에 들어간 수수료 행을 알림 조회가 내부 심볼(`BTC/USDT:USDT`)로 찾아
+    재조회는 성공했는데 수수료는 영원히 모르는 채였다.
+    """
+
+    from dataclasses import replace
+
+    class VenueSpelling(ExecutionLedger):
+        async def get_executions(self, symbol, order_id):
+            rows = await super().get_executions(symbol, order_id)
+            return [replace(row, symbol=symbol.split(":")[0].replace("/", "")) for row in rows]
+
+    at = datetime(2026, 10, 3, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    costs = LiveCostLedger(store, VenueSpelling(), commission_delay=timedelta())
+    try:
+        await ledger.apply_fill(
+            pair="BTC/USDT:USDT",
+            strategy_id="momentum",
+            side=OrderSide.BUY,
+            quantity=1.0,
+            price=100,
+            at=at,
+            order_id="venue-order-1",
+            client_order_id="managed-order-1",
+            event_id="entry",
+            cumulative_filled_quantity=1.0,
+            terminal=True,
+        )
+        await costs.reconcile_due_commissions(now=at)
+
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") == 0.5
+        assert await store.notification_total_fee(1) == 0.5
+        rows = await store._read("SELECT DISTINCT symbol FROM cost_ledger", ())
+        assert [row["symbol"] for row in rows] == ["BTC/USDT:USDT"]
+        # Rows already written in the venue's spelling are read all the same,
+        # without rewriting a running bot's ledger.
+        await store._write("UPDATE cost_ledger SET symbol = 'BTCUSDT'", ())
+        assert await store.notification_order_fee(1, "BTC/USDT:USDT", "venue-order-1") == 0.5
+        assert await store.notification_total_fee(1) == 0.5
+    finally:
+        store.close()
