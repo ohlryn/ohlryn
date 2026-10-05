@@ -36,6 +36,7 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta
 
+from ohlryn.application.live.config import POSITION_DISAGREEMENT_MARK
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     EventSink,
@@ -442,12 +443,16 @@ class LivePositionLedger:
         *,
         now: datetime | None = None,
         grace: timedelta = RECENT_FILL_GRACE,
-    ) -> None:
-        """Say so once for one account snapshot the caller found changed."""
+    ) -> bool:
+        """Say so once for one account snapshot the caller found changed.
+
+        True when it was said as a disagreement, rather than not at all or as
+        the endpoint lag a fill that just landed explains.
+        """
 
         gap = self.external_residual(pair, observed)
         if abs(gap) <= NET_TOLERANCE:
-            return
+            return False
         last_fill = self._last_fill.get(pair)
         if now is not None and last_fill is not None and now - last_fill <= grace:
             logger.info(
@@ -459,9 +464,9 @@ class LivePositionLedger:
                 _signed(observed),
                 (now - last_fill).total_seconds(),
             )
-            return
+            return False
         logger.warning(
-            "%s: this run's strategies together hold %g and the venue reports %g, a "
+            "%s: " + POSITION_DISAGREEMENT_MARK + " %g and the venue reports %g, a "
             "difference of %g. The venue remains authoritative for actual account state "
             "and the ledger remains strategy attribution; this advisory does not stop orders",
             pair,
@@ -469,6 +474,7 @@ class LivePositionLedger:
             _signed(observed),
             gap,
         )
+        return True
 
 
 def _signed(position: ExchangePosition | None) -> float:

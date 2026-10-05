@@ -34,6 +34,7 @@ from ohlryn.application.live.composition import LiveComposition, compose_live_ru
 from ohlryn.application.live.config import (
     LIVE_RUN_READY_LINE,
     MEMORY_DIAGNOSTICS_ENV,
+    UNOWNED_VENUE_ORDERS_MARK,
     load_live_run_config,
 )
 from ohlryn.application.live.control import ControlStore
@@ -61,6 +62,7 @@ from ohlryn.application.live.monitoring import (
     not_recorded,
 )
 from ohlryn.application.live.notify import (
+    REPEAT_KEY,
     EventNotifier,
     Notifier,
     SilentNotifier,
@@ -109,12 +111,14 @@ from ohlryn.application.live.tick import (
 )
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
+    CONDITIONAL_ORDER_TYPES,
     Clock,
     DuplicateOrderError,
     EventSink,
     ExchangeOrder,
     ExchangePosition,
     ExchangeRateLimited,
+    ExecutionOrderSnapshot,
     ExecutionPolicy,
     ExecutionRepository,
     ExecutionStatus,
@@ -134,6 +138,9 @@ from ohlryn.live._order_identity import is_compact_grid_order_id
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger("ohlryn.live")
+
+#: How many unowned orders one alert names before it only counts the rest.
+EXTERNAL_ORDERS_SHOWN = 20
 
 #: Set by the deployment launcher (``ohlryn.deployment._host``) when it started
 #: a release whose layers no longer match their record.
@@ -481,7 +488,16 @@ class LiveApplication:
         self._order_audit_requested = False
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
+        # The unowned orders the latest book read listed, and the list the
+        # operator was last told about. Only a change is news.
+        self._listed_external_orders: dict[tuple[str, str, str], ExchangeOrder] = {}
+        self._announced_external_orders: frozenset[tuple[str, str, str]] = frozenset()
         self._position_mismatch_symbols: set[str] = set()
+        # Each symbol whose ledger/venue disagreement the operator was told
+        # about, as the (ledger, venue) quantities they were told.
+        self._announced_mismatches: dict[str, tuple[float, float]] = {}
+        # Where state alerts go; bound once the run's notifier is open.
+        self._state_notifier: Notifier | None = None
         # Commands are routed only after startup recovery; each tick replaces
         # this with the result of its account/order observation.
         self._exposure_reconciliation_ready = True
@@ -760,6 +776,7 @@ class LiveApplication:
         # swallowed an exception would otherwise turn a failed run into an
         # UnboundLocalError here, which reports nothing about what went wrong.
         ticks = 0
+        self._state_notifier = notifier
         if True:
             repository = self._repository(runtime)
             safety = LedgerSafetyRepository(runtime.directory)
@@ -1290,6 +1307,7 @@ class LiveApplication:
         )
         self._unmanaged_orders = self._passive_recovered_orders
         self._remember_external_orders(coordinator, exchange_snapshot)
+        await self._announce_external_orders()
 
     async def _recover_prepared_grid(
         self,
@@ -1423,24 +1441,67 @@ class LiveApplication:
         managed = coordinator.orders()
         managed_client_ids = {order.client_order_id for order in managed}
         managed_order_ids = {order.order_id for order in managed if order.order_id is not None}
-        external_ids = {
-            (order.symbol, order.client_order_id, order.order_id)
+        listed = {
+            (order.symbol, order.client_order_id, order.order_id): order
             for order in observed
             if order.client_order_id not in managed_client_ids
             and order.order_id not in managed_order_ids
         }
+        self._listed_external_orders = listed
+        external_ids = set(listed)
         new_ids = external_ids - self._external_order_ids
         if new_ids:
             logger.warning(
-                "the venue reports %d open order(s) this run does not own; "
-                "they are observed and left untouched",
+                "the venue reports %d %s; they are observed and left untouched",
                 len(new_ids),
+                UNOWNED_VENUE_ORDERS_MARK,
             )
             self._unmanaged_orders += len(new_ids)
         # A later non-strict account read can omit conditional orders on a
         # partial venue response. Absence from that read cannot prove an
         # unowned order is gone, so keep its symbol blocked for this run.
         self._external_order_ids.update(external_ids)
+
+    async def _announce_external_orders(self) -> None:
+        """Tell the operator which unowned orders the venue lists, when that list changes.
+
+        The log line above counts them; this names them, because an order this
+        run did not place is the one thing on the account it will never act on
+        -- a stop left by an earlier engine fires on the venue and closes a
+        position this run's ledger still holds. Said at startup when there are
+        any, and again only when a read lists a different set, so an order
+        that rests for days is one message rather than one per audit.
+        """
+
+        listed = self._listed_external_orders
+        current = frozenset(listed)
+        if current == self._announced_external_orders:
+            return
+        self._announced_external_orders = current
+        held = sorted({symbol for symbol, _, _ in self._external_order_ids})
+        if not listed:
+            await self._alert(
+                "✅ The venue no longer lists any open order this run does not own. "
+                f"Exposure-increasing orders stay held for this run on: {', '.join(held)}"
+            )
+            return
+        lines = [_describe_external_order(order) for order in listed.values()]
+        lines.sort()
+        shown = lines[:EXTERNAL_ORDERS_SHOWN]
+        if len(lines) > len(shown):
+            shown.append(f"... and {len(lines) - len(shown)} more")
+        await self._alert(
+            f"⚠️ The venue lists {len(lines)} {UNOWNED_VENUE_ORDERS_MARK}. "
+            "They are left untouched -- if one fills, the ledger will not know -- and "
+            "exposure-increasing orders are held for this run on: "
+            f"{', '.join(held)}\n" + "\n".join(f"- {line}" for line in shown)
+        )
+
+    async def _alert(self, message: str) -> None:
+        """Send a state alert, on the run's notifier, without letting it fail the tick."""
+
+        if self._state_notifier is not None:
+            await announce(self._state_notifier, "warning", message)
 
     async def _reconcile_positions(
         self,
@@ -1484,6 +1545,12 @@ class LiveApplication:
             if reconciliation.kind is PositionReconciliationKind.MATCHED:
                 self._logged_position_evidence.pop(symbol, None)
                 self._position_mismatch_symbols.discard(symbol)
+                if self._announced_mismatches.pop(symbol, None) is not None:
+                    await self._alert(
+                        f"✅ {symbol}: this run's strategies and the venue agree again "
+                        f"({ledger.net(symbol):g}). Exposure-increasing orders on it "
+                        "are no longer held for the disagreement"
+                    )
                 continue
             self._position_mismatch_symbols.add(symbol)
             evidence = (
@@ -1496,7 +1563,19 @@ class LiveApplication:
             if self._logged_position_evidence.get(symbol) == evidence:
                 continue
             self._logged_position_evidence[symbol] = evidence
-            ledger.report_disagreement(symbol, venue_position, now=observed_at)
+            if not ledger.report_disagreement(symbol, venue_position, now=observed_at):
+                continue
+            held = ledger.net(symbol)
+            reported = held + ledger.external_residual(symbol, venue_position)
+            if self._announced_mismatches.get(symbol) == (held, reported):
+                continue
+            self._announced_mismatches[symbol] = (held, reported)
+            await self._alert(
+                f"⚠️ {symbol}: this run's strategies together hold {held:g} and the venue "
+                f"reports {reported:g}. Nothing is corrected automatically. "
+                "Exposure-increasing orders on it are held until the two agree; orders "
+                "that reduce what the ledger holds are still sent"
+            )
 
     def _report_undeclared_owners(
         self,
@@ -1671,6 +1750,7 @@ class LiveApplication:
         await self._reconcile_positions(coordinator, ledger, observed_positions)
         if observed_orders is not None:
             self._remember_external_orders(coordinator, observed_orders)
+            await self._announce_external_orders()
         self._report_undeclared_owners(coordinator, ledger)
 
     # ---- the loop --------------------------------------------------------
@@ -2677,14 +2757,34 @@ class LiveApplication:
                 continue
             try:
                 routed = await self._route(coordinator, safety, command, now)
-            except Exception:
+            except Exception as exc:
                 # Counted as well as logged: otherwise a run whose commands are
                 # all being refused reads exactly like a quiet one, and
                 # "nothing was submitted" looks like "nothing was wanted".
                 self._refused += 1
                 self._order_command_refusal_streak += 1
+                target = _command_target(coordinator, command)
+                code = _refusal_code(exc)
+                # One line that says what and why. The traceback below it is
+                # for whoever debugs the connector; the operator reading an
+                # alert needs the order and the venue's own answer, and a
+                # refusal that repeats every tick is the same news each time.
                 logger.exception(
-                    "strategy %s: %s was refused", strategy.strategy_id, type(command).__name__
+                    "strategy %s: %s %s was refused: %s",
+                    strategy.strategy_id,
+                    type(command).__name__,
+                    target.text,
+                    _refusal_reason(exc),
+                    extra={
+                        REPEAT_KEY: (
+                            strategy.strategy_id,
+                            type(command).__name__,
+                            target.symbol,
+                            target.side,
+                            target.tag,
+                            code,
+                        )
+                    },
                 )
                 threshold = self._composition.config.runtime.order_command_refusal_threshold
                 if threshold == self._order_command_refusal_streak:
@@ -3122,6 +3222,78 @@ def _market_view(composition: LiveComposition, prices: MarkPriceCache | None = N
     if isinstance(venue, ReadOnlyExchange):
         return venue if prices is None else venue.with_prices(prices)
     return ReadOnlyExchange(venue, prices)
+
+
+def _describe_external_order(order: ExchangeOrder) -> str:
+    kind = "conditional" if order.type in CONDITIONAL_ORDER_TYPES else "plain"
+    price = f" @ {order.price:g}" if order.price > 0 else ""
+    return (
+        f"{order.symbol} {order.type.value} ({kind}) {order.side.value} "
+        f"{order.orig_qty:g}{price} (venue id {order.order_id})"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _CommandTarget:
+    """The order a refused command was about, as an operator names it."""
+
+    text: str
+    symbol: str | None = None
+    side: str | None = None
+    tag: str | None = None
+
+
+def _command_target(coordinator: LiveExecutionCoordinator, command: OrderCommand) -> _CommandTarget:
+    """Name the order a command was for: instrument, direction, size and purpose.
+
+    A submission names itself. A cancellation names only an id, so the order
+    is looked up in the coordinator's book; one the book does not hold is
+    named by its id alone.
+    """
+
+    if isinstance(command, SubmitOrder):
+        order: OrderIntent | ExecutionOrderSnapshot | None = command.intent
+        identity = command.intent.client_order_id
+    elif isinstance(command, CancelOrder):
+        identity = command.client_order_id
+        order = coordinator.get_order(identity)
+    else:
+        return _CommandTarget(type(command).__name__)
+    if order is None:
+        return _CommandTarget(f"for {identity}")
+    parts = [
+        order.symbol,
+        order.side.value,
+        f"{order.amount:g}",
+        order.order_type.value,
+    ]
+    if order.reduce_only:
+        parts.append("reduce-only")
+    if order.tag is not None:
+        parts.append(f"tag={order.tag}")
+    if order.logical_risk is not None:
+        parts.append(f"risk={order.logical_risk.value}")
+    parts.append(f"({identity})")
+    return _CommandTarget(" ".join(parts), order.symbol, order.side.value, order.tag)
+
+
+def _refusal_code(exc: BaseException) -> str:
+    """What makes two refusals the same refusal: the venue's code, else the kind."""
+
+    code = getattr(exc, "code", None)
+    return type(exc).__name__ if code is None else str(code)
+
+
+def _refusal_reason(exc: BaseException) -> str:
+    """The refusal as the venue gave it -- its code and its words -- or the error itself."""
+
+    code = getattr(exc, "code", None)
+    message = getattr(exc, "message", None)
+    if code is not None and isinstance(message, str):
+        venue = getattr(exc, "venue", None)
+        source = f"{venue} " if isinstance(venue, str) else ""
+        return f"{type(exc).__name__} ({source}code {code}): {message}"
+    return f"{type(exc).__name__}: {exc}"
 
 
 def _report_suppressed(intent: OrderIntent, now: datetime) -> None:

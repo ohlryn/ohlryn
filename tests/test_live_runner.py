@@ -2521,6 +2521,88 @@ async def test_successful_routed_command_resets_only_the_order_refusal_streak(
     assert (await safety.status()).state.value == "running"
 
 
+async def test_a_refused_order_is_logged_with_its_target_and_the_venues_answer(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """2026-10-04: 원인 없는 "SubmitOrder was refused"만 수백 건 갔다.
+
+    거부 한 줄이 어느 전략의 어느 주문(심볼·방향·수량·태그·위험)이 어떤
+    거래소 코드·문장으로 거부됐는지 말하고, 같은 거부를 묶을 열쇠를 단다.
+    """
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.notify import REPEAT_KEY
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.safety import LedgerSafetyRepository
+    from ohlryn.application.live.tick import CancelOrder, SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, StrategyRisk, SystemClock
+    from ohlryn.live.errors import DefinitiveOrderRejection
+    from ohlryn.models.trade import OrderType
+
+    stop = OrderIntent(
+        client_order_id="ghost-stop",
+        symbol="PUMP/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        amount=1234.0,
+        strategy_id="demo",
+        logical_risk=StrategyRisk.DECREASE,
+        tag="stop_loss",
+    )
+
+    class Coordinator:
+        async def submit(self, intent) -> None:
+            raise DefinitiveOrderRejection("binance", -2019, "Margin is insufficient.")
+
+        async def cancel(self, client_order_id: str) -> None:
+            raise RuntimeError("venue timed out")
+
+        def get_order(self, client_order_id: str):
+            return stop if client_order_id == "ghost-stop" else None
+
+    config = _enabled_config(tmp_path)
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+
+    with caplog.at_level(logging.ERROR, logger="ohlryn.live"):
+        await application._apply(  # type: ignore[arg-type]
+            Coordinator(),
+            LedgerSafetyRepository(tmp_path / "runtime"),
+            composition.strategies[0],
+            (SubmitOrder(stop), CancelOrder("ghost-stop"), CancelOrder("unknown")),
+            datetime.now(UTC),
+            None,
+            allow_increase=True,
+        )
+
+    submitted, cancelled, unknown = (
+        record for record in caplog.records if "was refused" in record.getMessage()
+    )
+    assert submitted.getMessage() == (
+        "strategy demo: SubmitOrder PUMP/USDT:USDT BUY 1234 MARKET tag=stop_loss "
+        "risk=decrease (ghost-stop) was refused: "
+        "DefinitiveOrderRejection (binance code -2019): Margin is insufficient."
+    )
+    assert getattr(submitted, REPEAT_KEY) == (
+        "demo",
+        "SubmitOrder",
+        "PUMP/USDT:USDT",
+        "BUY",
+        "stop_loss",
+        "-2019",
+    )
+    assert submitted.exc_info is not None
+    assert cancelled.getMessage() == (
+        "strategy demo: CancelOrder PUMP/USDT:USDT BUY 1234 MARKET tag=stop_loss "
+        "risk=decrease (ghost-stop) was refused: RuntimeError: venue timed out"
+    )
+    assert getattr(cancelled, REPEAT_KEY)[-1] == "RuntimeError"
+    assert unknown.getMessage() == (
+        "strategy demo: CancelOrder for unknown was refused: RuntimeError: venue timed out"
+    )
+
+
 async def test_a_dust_close_the_venue_would_refuse_never_trips_the_refusal_safety(
     tmp_path: Path,
 ) -> None:
@@ -2620,6 +2702,245 @@ async def test_the_account_audit_covers_a_flat_instrument_with_an_unacknowledged
 
     expected = ExecutionStatus.SUBMITTING if filled else ExecutionStatus.REJECTED
     assert coordinator.get_order(STUCK_CLOSE_ID).status is expected
+
+
+class _RecordingNotifier:
+    def __init__(self) -> None:
+        self.sent: list[tuple[str, str]] = []
+
+    async def notify(self, level: str, message: str) -> None:
+        self.sent.append((level, message))
+
+
+async def test_unowned_venue_orders_are_announced_once_per_change_of_the_list(
+    tmp_path: Path,
+) -> None:
+    """2026-10-04: 이전 엔진의 거래소 SL 4개가 로그 WARNING에만 남았다.
+
+    기동 때 1건 이상이면, 이후 감사에서 목록이 바뀌면 한 번씩 알린다. 같은
+    목록이 반복되면 알리지 않는다.
+    """
+
+    from dataclasses import replace
+
+    from _execution_doubles import exchange_order
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import OrderSide, OrderStatus, SystemClock
+    from ohlryn.models.trade import OrderType
+
+    class Coordinator:
+        def orders(self):
+            return ()
+
+    stop = replace(
+        exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0),
+        order_id="algo-7",
+        client_order_id="old-engine-stop",
+        symbol="PUMP/USDT:USDT",
+        type=OrderType.STOP_MARKET,
+        side=OrderSide.BUY,
+        price=0.0051,
+        orig_qty=1234.0,
+    )
+    limit = replace(
+        exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0),
+        order_id="manual-1",
+        client_order_id="manual",
+    )
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    application = LiveApplication(composition, clock=SystemClock())
+    notifier = _RecordingNotifier()
+    application._state_notifier = notifier  # type: ignore[assignment]
+
+    async def audit(*orders) -> list[str]:
+        before = len(notifier.sent)
+        application._remember_external_orders(Coordinator(), list(orders))  # type: ignore[arg-type]
+        await application._announce_external_orders()
+        return [message for _level, message in notifier.sent[before:]]
+
+    assert await audit() == []
+    (first,) = await audit(stop)
+    assert first.splitlines() == [
+        "⚠️ The venue lists 1 open order(s) this run does not own. They are left "
+        "untouched -- if one fills, the ledger will not know -- and exposure-increasing "
+        "orders are held for this run on: PUMP/USDT:USDT",
+        "- PUMP/USDT:USDT STOP_MARKET (conditional) BUY 1234 @ 0.0051 (venue id algo-7)",
+    ]
+    assert await audit(stop) == []
+    (second,) = await audit(stop, limit)
+    assert "lists 2 open order(s)" in second
+    assert "- BTC/USDT:USDT LIMIT (plain) BUY 10 @ 100 (venue id manual-1)" in second
+    assert await audit(limit, stop) == []
+    (cleared,) = await audit()
+    assert cleared == (
+        "✅ The venue no longer lists any open order this run does not own. "
+        "Exposure-increasing orders stay held for this run on: BTC/USDT:USDT, PUMP/USDT:USDT"
+    )
+    assert await audit() == []
+    assert {level for level, _message in notifier.sent} == {"warning"}
+
+
+async def test_startup_and_the_account_audit_both_announce_unowned_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """기동 복구가 첫 목록을 알리고, 주기 감사는 바뀐 목록만 알린다."""
+
+    from dataclasses import replace
+
+    from _execution_doubles import exchange_order
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import OrderStatus, SystemClock
+
+    stop = replace(
+        exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0),
+        order_id="algo-7",
+        client_order_id="old-engine-stop",
+    )
+    book = [stop]
+    venue = SimpleNamespace(
+        get_open_orders_strict=AsyncMock(side_effect=lambda: list(book)),
+        get_open_orders=AsyncMock(side_effect=lambda **_: list(book)),
+        get_positions=AsyncMock(return_value=[]),
+    )
+    coordinator = SimpleNamespace(recover=AsyncMock(return_value=()), orders=lambda: ())
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    application = LiveApplication(replace(composition, venue=venue), clock=SystemClock())
+    notifier = _RecordingNotifier()
+    application._state_notifier = notifier  # type: ignore[assignment]
+    monkeypatch.setattr(application, "_reconcile_positions", AsyncMock())
+    ledger = SimpleNamespace(positions=lambda: ())
+
+    await application._recover(coordinator, venue)  # type: ignore[arg-type]
+    assert len(notifier.sent) == 1
+    await application._observe_account(coordinator, ledger)  # type: ignore[arg-type]
+    assert len(notifier.sent) == 1
+    book.clear()
+    await application._observe_account(coordinator, ledger)  # type: ignore[arg-type]
+    assert len(notifier.sent) == 2
+    assert "no longer lists" in notifier.sent[-1][1]
+
+
+async def test_a_ledger_venue_disagreement_is_announced_when_it_appears_and_when_it_clears(
+    tmp_path: Path,
+) -> None:
+    """불일치 상태가 새로 생길 때·바뀔 때·해소될 때 한 번씩만 알린다."""
+
+    from _unacknowledged_orders import venue_long
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import InstrumentSymbols, PositionReconciliationKind, SystemClock
+
+    class Coordinator:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def orders(self):
+            return ()
+
+        async def reconcile_position(self, expected, observed, *, now, symbol):
+            # The same quantities can come back classified differently; that
+            # is new evidence for the log, not a new state for the operator.
+            self.calls += 1
+            kind = (
+                PositionReconciliationKind.MATCHED
+                if observed is None
+                else PositionReconciliationKind.DISCOVERED
+                if self.calls % 2
+                else PositionReconciliationKind.QUANTITY_CHANGED
+            )
+            return SimpleNamespace(kind=kind)
+
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    application = LiveApplication(composition, clock=SystemClock())
+    application._instrument_symbols = InstrumentSymbols.passthrough()
+    notifier = _RecordingNotifier()
+    application._state_notifier = notifier  # type: ignore[assignment]
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        coordinator = Coordinator()
+        for observed in ([], [venue_long(0.5)], [venue_long(0.5)], [venue_long(0.7)], [], []):
+            await application._reconcile_positions(coordinator, ledger, observed)  # type: ignore[arg-type]
+    finally:
+        store.close()
+
+    assert [message for _level, message in notifier.sent] == [
+        "⚠️ BTC/USDT:USDT: this run's strategies together hold 0 and the venue reports 0.5. "
+        "Nothing is corrected automatically. Exposure-increasing orders on it are held "
+        "until the two agree; orders that reduce what the ledger holds are still sent",
+        "⚠️ BTC/USDT:USDT: this run's strategies together hold 0 and the venue reports 0.7. "
+        "Nothing is corrected automatically. Exposure-increasing orders on it are held "
+        "until the two agree; orders that reduce what the ledger holds are still sent",
+        "✅ BTC/USDT:USDT: this run's strategies and the venue agree again (0). "
+        "Exposure-increasing orders on it are no longer held for the disagreement",
+    ]
+
+
+async def test_a_gap_a_fresh_fill_explains_is_not_announced_until_it_outlasts_the_grace(
+    tmp_path: Path,
+) -> None:
+    """체결 직후 포지션 endpoint 지연은 알림이 아니다. 유예를 넘기면 알린다."""
+
+    from _execution_doubles import MutableClock
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import InstrumentSymbols, OrderSide, PositionReconciliationKind
+
+    kinds = iter(
+        (PositionReconciliationKind.DEFERRED_RECENT_FILL, PositionReconciliationKind.MISSING)
+    )
+
+    class Coordinator:
+        def orders(self):
+            return ()
+
+        async def reconcile_position(self, expected, observed, *, now, symbol):
+            return SimpleNamespace(kind=next(kinds))
+
+    filled_at = datetime(2026, 10, 4, tzinfo=UTC)
+    clock = MutableClock()
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    application = LiveApplication(composition, clock=clock)
+    application._instrument_symbols = InstrumentSymbols.passthrough()
+    notifier = _RecordingNotifier()
+    application._state_notifier = notifier  # type: ignore[assignment]
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        await ledger.apply_fill(
+            pair="BTC/USDT:USDT",
+            strategy_id="demo",
+            side=OrderSide.BUY,
+            quantity=1.0,
+            price=100.0,
+            at=filled_at,
+            order_id="1",
+            client_order_id="demo:1",
+        )
+        clock.current = filled_at + timedelta(seconds=5)
+        await application._reconcile_positions(Coordinator(), ledger, [])  # type: ignore[arg-type]
+        assert notifier.sent == []
+        clock.current = filled_at + timedelta(minutes=5)
+        await application._reconcile_positions(Coordinator(), ledger, [])  # type: ignore[arg-type]
+    finally:
+        store.close()
+
+    (alert,) = notifier.sent
+    assert "hold 1 and the venue reports 0" in alert[1]
 
 
 async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(

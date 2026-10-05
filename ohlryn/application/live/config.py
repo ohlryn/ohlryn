@@ -53,6 +53,12 @@ MEMORY_DIAGNOSTICS_ENV = "OHLRYN_MEMORY_DIAGNOSTICS"
 #: that is merely alive may still be on its way to refusing its checkpoint.
 LIVE_RUN_READY_LINE = "live run ready: recovered and started every strategy"
 
+#: Words the two startup warnings that explain a stuck account always contain.
+#: A deploy reads the restarted unit's journal and names these apart from the
+#: rest, so they are spelled once here and used by the lines that say them.
+UNOWNED_VENUE_ORDERS_MARK = "open order(s) this run does not own"
+POSITION_DISAGREEMENT_MARK = "this run's strategies together hold"
+
 
 @dataclass(frozen=True, slots=True)
 class LiveRunConfig:

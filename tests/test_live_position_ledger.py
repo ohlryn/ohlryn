@@ -660,3 +660,14 @@ async def test_profitable_partial_exit_keeps_the_remaining_entry_cost(store) -> 
     restored = LivePositionLedger(store)
     await restored.restore()
     assert restored.position(_PAIR, "momentum").current_stake_amount == pytest.approx(40.0)
+
+
+async def test_a_disagreement_says_whether_it_was_reported_as_one(store) -> None:
+    """The caller alerts only on what the ledger itself called a disagreement."""
+
+    ledger = LivePositionLedger(store)
+    await _fill(ledger, "momentum", quantity=2.0, client_order_id="momentum:1")
+
+    assert ledger.report_disagreement(_PAIR, _venue(2.0)) is False
+    assert ledger.report_disagreement(_PAIR, _venue(0.0), now=_AT + timedelta(seconds=5)) is False
+    assert ledger.report_disagreement(_PAIR, _venue(0.0), now=_AT + timedelta(minutes=5)) is True

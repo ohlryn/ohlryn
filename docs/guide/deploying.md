@@ -372,6 +372,13 @@ step, and apply prints where the replaced unit is kept (`.before`) and the
 `ohlryn rollback` command back to the previous candidate. `ohlryn rollback`
 waits the same way but only warns when the line never comes, because a release
 built before the line existed never prints it; a crash or restart still fails it.
+Once the run is up, apply reads the WARNING and ERROR lines that invocation
+logged (by the `[WARNING]`/`[ERROR]` level text the run writes, up to 200) and
+prints them under `Startup warnings`, naming venue orders the run does not own
+and ledger/venue disagreements apart from the rest. The receipt keeps them in
+`startup_warnings`. Apply still succeeds with warnings; `--strict` makes it exit
+3 when there are any. Either way the new release is already running and nothing
+is rolled back.
 The bot document is sealed before its verification backtest exists, so it
 cannot name a `verified_run` itself. Instead the deploy ships the one
 `manifest.json` of the run the candidate sealed (never its datasets), checks

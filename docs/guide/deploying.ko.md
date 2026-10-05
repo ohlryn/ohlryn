@@ -326,7 +326,12 @@ needrestart 제외를 검증한 뒤에만 봇을 재시작한다. apply는 재�
 `deployed`로 보고한다. 그 전에 종료·재시작하거나 끝내 출력이 없으면 apply 단계가 실패하고,
 교체된 unit의 보관 위치(`.before`)와 이전 candidate로 되돌리는 `ohlryn rollback` 명령을
 출력한다. `ohlryn rollback`도 같은 방식으로 기다리지만, 이 줄이 생기기 전에 빌드된 release는
-출력하지 않으므로 줄이 없으면 경고만 한다. 종료·재시작은 여전히 실패다. 봇 문서는 검증 백테스트보다 먼저 봉인되므로
+출력하지 않으므로 줄이 없으면 경고만 한다. 종료·재시작은 여전히 실패다. 기동이
+확인되면 apply는 그 실행이 남긴 WARNING·ERROR 줄을 run이 쓴 `[WARNING]`/`[ERROR]` 레벨
+텍스트로 골라(최대 200줄) `Startup warnings` 아래에 출력한다. 소유하지 않은 거래소 주문과
+ledger·거래소 불일치는 나머지와 구분해서 보인다. receipt의 `startup_warnings`에도 남는다.
+경고가 있어도 apply는 성공으로 끝나고, `--strict`를 주면 경고가 있을 때 3으로 끝난다.
+어느 쪽이든 새 release는 이미 실행 중이며 롤백하지 않는다. 봇 문서는 검증 백테스트보다 먼저 봉인되므로
 문서에 `verified_run`을 적을 수 없다. 대신 candidate가 봉인한 검증 run의 `manifest.json`
 하나(데이터셋은 보내지 않는다)를 해시 대조 후 `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`에
 두고, unit이 `OHLRYN_VERIFIED_RUN`으로 그 디렉터리를 모든 전략의 verified run으로 넘긴다.

@@ -172,7 +172,12 @@ _STARTUP_SCENARIOS = {
 
 
 def _run_startup_check(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step, scenario: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    step,
+    scenario: str,
+    journal: str = "",
+    earlier: str = "",
 ) -> tuple[subprocess.CompletedProcess[str], int]:
     """Run the step's script here, against a scripted systemd and journal."""
 
@@ -207,10 +212,19 @@ def _run_startup_check(
         'ticks=$(cat "$CHECK_TICKS")\n'
         # Every run's lines unless asked for one invocation's, as journald does.
         "match=$READY_INVOCATION\n"
+        "filtered=\n"
         'for argument in "$@"; do\n'
-        '  case "$argument" in _SYSTEMD_INVOCATION_ID=*) match=${argument#*=} ;; esac\n'
+        '  case "$argument" in _SYSTEMD_INVOCATION_ID=*) match=${argument#*=}; filtered=1 ;; esac\n'
         "done\n"
         'echo "starting"\n'
+        # An earlier run's lines, which only an unfiltered read returns.
+        'if [ -z "$filtered" ] && [ -n "$EARLIER_LINES" ]; then\n'
+        '  printf "%s\\n" "$EARLIER_LINES"\n'
+        "fi\n"
+        # What a run logged besides the line, for this invocation only.
+        'if [ "$match" = inv-new ] && [ -n "$JOURNAL_LINES" ]; then\n'
+        '  printf "%s\\n" "$JOURNAL_LINES"\n'
+        "fi\n"
         'if [ "$match" = "$READY_INVOCATION" ] &&\n'
         '   [ -n "$READY_AT" ] && [ "$ticks" -ge "$READY_AT" ]; then\n'
         '  echo "$READY_LINE"\n'
@@ -226,6 +240,8 @@ def _run_startup_check(
     monkeypatch.setenv("CHECK_TICKS", str(ticks))
     monkeypatch.setenv("READY_LINE", LIVE_RUN_READY_LINE)
     monkeypatch.setenv("READY_INVOCATION", behaviour.get("invocation", "inv-new"))
+    monkeypatch.setenv("JOURNAL_LINES", journal)
+    monkeypatch.setenv("EARLIER_LINES", earlier)
     for name, key in (
         ("READY_AT", "ready_at"),
         ("INACTIVE_AT", "inactive_at"),
@@ -308,6 +324,200 @@ def test_rollback_tolerates_only_a_missing_line_from_an_older_release(
 
     assert (result.returncode == 0) is passes, result.stderr
     assert ("warning:" in result.stderr) is warns
+
+
+#: A started run's journal as its stream handler writes it: two startup warnings
+#: that explain a stuck account, an unrelated error, and ordinary lines.
+_STARTUP_JOURNAL = "\n".join(
+    (
+        "[2026-10-04 00:00:01,000] [INFO] opening the venue",
+        "[2026-10-04 00:00:02,000] [WARNING] the venue reports 4 open order(s) this run "
+        "does not own; they are observed and left untouched",
+        "[2026-10-04 00:00:02,100] [WARNING] PUMP/USDT:USDT: this run's strategies "
+        "together hold -1234 and the venue reports 0, a difference of 1234. The venue "
+        "remains authoritative",
+        "[2026-10-04 00:00:03,000] [ERROR] strategy demo: SubmitOrder was refused",
+        "Traceback (most recent call last):",
+        "[2026-10-04 00:00:04,000] [INFO] quoted [venue] [WARNING] text is not a level",
+    )
+)
+
+
+@pytest.mark.parametrize(
+    ("require_ready", "scenario"),
+    [(True, "ready"), (False, "ready"), (False, "alive-but-silent")],
+    ids=["deploy", "rollback", "rollback-to-a-release-without-the-line"],
+)
+def test_a_started_bot_reports_its_own_startup_warnings_and_nothing_else(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, require_ready: bool, scenario: str
+) -> None:
+    """기동 직전 WARNING·ERROR만 그 invocation의 journal에서 텍스트 레벨로 고른다."""
+
+    from ohlryn.application.live.rollout import _verify_running_step
+
+    monkeypatch.setattr(
+        "ohlryn.application.live.rollout.STARTUP_SIGNAL_TIMEOUT_SECONDS", _TEST_TIMEOUT
+    )
+    plan, _candidate_document = _plan(tmp_path)
+    step = _verify_running_step(
+        SimpleNamespace(host="ops@example"),  # type: ignore[arg-type]
+        plan.unit_name,
+        require_ready=require_ready,
+    )
+
+    result, _elapsed = _run_startup_check(
+        tmp_path,
+        monkeypatch,
+        step,
+        scenario,
+        journal=_STARTUP_JOURNAL,
+        earlier="[2026-10-03 23:00:00,000] [ERROR] the run this one replaced failed",
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == _STARTUP_JOURNAL.splitlines()[1:4]
+
+
+def test_startup_warnings_name_the_two_that_explain_a_stuck_account_apart() -> None:
+    from ohlryn.application.live.rollout import startup_warnings
+
+    warnings = startup_warnings("\n".join(_STARTUP_JOURNAL.splitlines()[1:4]) + "\n\n")
+
+    assert [warning.kind for warning in warnings] == [
+        "unowned_venue_orders",
+        "position_disagreement",
+        "other",
+    ]
+
+
+async def test_the_runs_own_warnings_carry_the_words_a_deploy_names_them_by(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """런타임 경고 문구가 바뀌면 deploy 분류가 조용히 "other"로 떨어진다."""
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.rollout import startup_warnings
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import ExchangePosition, ExchangePositionDirection, ExchangePositionSide
+
+    application = LiveApplication.__new__(LiveApplication)
+    application._external_order_ids = set()
+    application._unmanaged_orders = 0
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    try:
+        with caplog.at_level(logging.WARNING, logger="ohlryn.live"):
+            application._remember_external_orders(
+                SimpleNamespace(orders=lambda: ()),  # type: ignore[arg-type]
+                [SimpleNamespace(symbol="PUMP/USDT:USDT", client_order_id="x", order_id="1")],
+            )
+            LivePositionLedger(store).report_disagreement(
+                "PUMP/USDT:USDT",
+                ExchangePosition(
+                    symbol="PUMP/USDT:USDT",
+                    leverage=1.0,
+                    mark_price=1.0,
+                    avg_price=1.0,
+                    position_side=ExchangePositionSide.BOTH,
+                    direction=ExchangePositionDirection.SHORT,
+                    position_amount=5.0,
+                    initial_margin=5.0,
+                    maintenance_margin=0.0,
+                    unrealized_pnl=0.0,
+                ),
+            )
+    finally:
+        store.close()
+
+    lines = "\n".join(f"[t] [WARNING] {record.getMessage()}" for record in caplog.records)
+    assert [warning.kind for warning in startup_warnings(lines)] == [
+        "unowned_venue_orders",
+        "position_disagreement",
+    ]
+
+
+def _apply_with_startup_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stdout: str, *extra: str
+) -> tuple[int, dict]:
+    from ohlryn.cli import main
+
+    _manifest_document, plan, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+
+    def succeed(argv, **_kwargs):
+        last = tuple(argv) == plan.steps[-1].argv
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout if last else "", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", succeed)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt",
+        lambda _server, _receipt: None,
+    )
+    monkeypatch.setattr("ohlryn.deployment.local_store.write_deploy_ref", lambda *_args: None)
+    receipts = tmp_path / "receipts"
+    status = main(
+        [
+            "deploy",
+            "apply",
+            "--deploy",
+            str(tmp_path / "deploy.toml"),
+            "--bot",
+            "bot_a",
+            "--candidate",
+            candidate["digest"],
+            "--receipt-dir",
+            str(receipts),
+            "--yes",
+            *extra,
+        ]
+    )
+    receipt = json.loads(next(receipts.glob("*.json")).read_text(encoding="utf-8"))
+    return status, receipt
+
+
+@pytest.mark.parametrize(("strict", "expected"), [(False, 0), (True, 3)], ids=["default", "strict"])
+def test_apply_shows_and_keeps_the_startup_warnings_and_fails_on_them_only_when_strict(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    strict: bool,
+    expected: int,
+) -> None:
+    """2026-10-04: 기동 직전 "소유하지 않은 거래소 주문 4개" 경고가 deploy 출력에 없었다."""
+
+    lines = _STARTUP_JOURNAL.splitlines()[1:4]
+    status, receipt = _apply_with_startup_output(
+        tmp_path, monkeypatch, "\n".join(lines) + "\n", *(["--strict"] if strict else [])
+    )
+
+    assert status == expected
+    assert receipt["status"] == "deployed"
+    assert receipt["startup_warnings"] == [
+        {"kind": "unowned_venue_orders", "line": lines[0]},
+        {"kind": "position_disagreement", "line": lines[1]},
+        {"kind": "other", "line": lines[2]},
+    ]
+    captured = capsys.readouterr()
+    out = captured.out
+    assert out.index("Startup warnings (3):") < out.index("Deployment complete:")
+    assert (
+        out.index("  Venue orders this run does not own:")
+        < out.index(f"    {lines[0]}")
+        < out.index("  Ledger and venue disagree:")
+        < out.index(f"    {lines[1]}")
+        < out.index("  Other warnings and errors:")
+        < out.index(f"    {lines[2]}")
+    )
+    assert ("3 startup warning(s)" in captured.err) is strict
+
+
+def test_apply_without_startup_warnings_says_so_and_succeeds_even_when_strict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    status, receipt = _apply_with_startup_output(tmp_path, monkeypatch, "", "--strict")
+
+    assert status == 0
+    assert receipt["startup_warnings"] == []
+    assert "Startup warnings: none" in capsys.readouterr().out
 
 
 def test_candidate_plan_installs_environment_before_doctor(tmp_path: Path) -> None:

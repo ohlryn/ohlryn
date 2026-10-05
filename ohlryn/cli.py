@@ -69,6 +69,7 @@ def _default_deploy_path(start: Path | None = None) -> Path:
 if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
     from collections.abc import Callable, Iterable
 
+    from ohlryn.application.live.rollout import StartupWarning
     from ohlryn.application.live.runner import AttachedService, LiveApplication
 
 # What a run opens before it can read a single candle. `doctor` answers for the
@@ -463,6 +464,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--yes",
         action="store_true",
         help="Skip the apply confirmation prompt; does not select an action.",
+    )
+    deploy.add_argument(
+        "--strict",
+        action="store_true",
+        help=(
+            "Exit 3 from apply when the restarted bot logged any WARNING or ERROR while it "
+            "started. Without it those lines are printed under 'Startup warnings' and kept "
+            "in the receipt, and apply still exits 0. Either way the new release is "
+            "already running; nothing is rolled back."
+        ),
     )
     deploy.set_defaults(func=run_deploy_dispatch_command, deploy_parser=deploy)
 
@@ -2030,6 +2041,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         VERIFY_STARTED_LABEL,
         build_deploy_plan,
         startup_failure_guidance,
+        startup_warnings,
     )
 
     _route_diagnostics_to_stderr()
@@ -2126,6 +2138,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         print(f"deploy error: cannot start receipt: {exc}", file=sys.stderr)
         return 2
     progress = DeployProgress(plan.steps)
+    warnings: tuple[StartupWarning, ...] = ()
     with progress.watch():
         for index, step in enumerate(plan.steps, start=1):
             progress.step(index - 1, step.label)
@@ -2181,6 +2194,11 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                 print(f"Receipt: {receipt_path}", file=sys.stderr)
                 return 1
             receipt["completed_steps"].append({"index": index, "label": step.label})
+            if step.label == VERIFY_STARTED_LABEL:
+                warnings = startup_warnings(completed.stdout or "")
+                receipt["startup_warnings"] = [
+                    {"kind": warning.kind, "line": warning.line} for warning in warnings
+                ]
             try:
                 save_deploy_receipt(receipt_path, receipt)
             except OSError as exc:
@@ -2188,6 +2206,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                 print(f"Receipt: {receipt_path}; inspect server state", file=sys.stderr)
                 return 2
     progress.finish()
+    _print_startup_warnings(warnings)
     receipt["status"] = "deployed"
     try:
         save_deploy_receipt(receipt_path, receipt)
@@ -2217,7 +2236,43 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         return 2
     print(f"Deployment complete: {plan.bot} -> {plan.candidate_digest}")
     print(f"Receipt: {receipt_path}")
+    if warnings and args.strict:
+        print(
+            f"deploy apply --strict: the bot logged {len(warnings)} startup warning(s); "
+            "the new release is running",
+            file=sys.stderr,
+        )
+        return 3
     return 0
+
+
+#: How a deploy names each kind of startup warning it reads back.
+_STARTUP_WARNING_TITLES = {
+    "unowned_venue_orders": "Venue orders this run does not own",
+    "position_disagreement": "Ledger and venue disagree",
+    "other": "Other warnings and errors",
+}
+
+
+def _print_startup_warnings(warnings: Iterable[StartupWarning]) -> None:
+    """Show what the restarted bot warned about while it started, grouped by kind.
+
+    The two that explain a stuck account -- orders the run will never act on,
+    and a ledger the venue does not agree with -- come first and under their
+    own names, so they are not read past among the rest.
+    """
+
+    warnings = tuple(warnings)
+    if not warnings:
+        print("Startup warnings: none")
+        return
+    print(f"Startup warnings ({len(warnings)}):")
+    for kind, title in _STARTUP_WARNING_TITLES.items():
+        lines = [warning.line for warning in warnings if warning.kind == kind]
+        if lines:
+            print(f"  {title}:")
+            for line in lines:
+                print(f"    {line}")
 
 
 def run_rollback_command(args: argparse.Namespace) -> int:

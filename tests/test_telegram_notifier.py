@@ -915,3 +915,142 @@ async def test_a_resting_ladder_level_is_not_announced_when_it_is_placed(tmp_pat
     placed = [p["text"] for p in telegram.payloads if "Order Placed" in p["text"]]
     assert len(placed) == 1
     assert "entry" in placed[0]
+
+
+class _RecordingTransport:
+    """Stands in for the transport: what the handler would have queued."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    def send_error(self, context: str, error: str) -> None:
+        self.sent.append(error)
+
+
+def _error_record(message: str, *, at: float, key=None, exc=None) -> logging.LogRecord:
+    from ohlryn.application.live.notify import REPEAT_KEY
+
+    record = logging.LogRecord(
+        "ohlryn.application.live.runner",
+        logging.ERROR,
+        __file__,
+        1,
+        message,
+        (),
+        None if exc is None else (type(exc), exc, exc.__traceback__),
+    )
+    record.created = at
+    if key is not None:
+        setattr(record, REPEAT_KEY, key)
+    return record
+
+
+def test_an_error_alert_carries_its_root_cause_in_one_line_without_the_traceback():
+    """증상만 오던 알림이 거래소의 원래 답을 한 줄로 싣는다."""
+
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+    from ohlryn.live.errors import BinanceAPIError, DefinitiveOrderRejection
+
+    transport = _RecordingTransport()
+    handler = TelegramLoggingHandler(transport)  # type: ignore[arg-type]
+    try:
+        try:
+            raise BinanceAPIError(-2019, "Margin is\ninsufficient.")
+        except BinanceAPIError as venue:
+            raise DefinitiveOrderRejection("binance", venue.code, venue.message) from venue
+    except DefinitiveOrderRejection as exc:
+        refused = exc
+
+    handler.emit(_error_record("strategy s: SubmitOrder was refused", at=0.0, exc=refused))
+
+    (alert,) = transport.sent
+    assert alert.splitlines() == [
+        "strategy s: SubmitOrder was refused",
+        "Cause: BinanceAPIError: binance API error -2019: Margin is insufficient.",
+    ]
+    assert "Traceback" not in alert
+
+
+def test_an_error_suppressing_its_context_is_its_own_root_cause():
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    transport = _RecordingTransport()
+    handler = TelegramLoggingHandler(transport)  # type: ignore[arg-type]
+    try:
+        try:
+            raise KeyError("internal")
+        except KeyError:
+            raise ValueError("leverage_admission_refused") from None
+    except ValueError as exc:
+        refused = exc
+
+    handler.emit(_error_record("refused", at=0.0, exc=refused))
+    handler.emit(_error_record("no exception", at=0.0))
+
+    assert transport.sent == [
+        "refused\nCause: ValueError: leverage_admission_refused",
+        "no exception",
+    ]
+
+
+def test_a_repeating_refusal_sends_its_first_alert_and_then_a_periodic_count():
+    """같은 거부가 매 tick 반복돼도 첫 건과 주기 요약만 간다."""
+
+    from datetime import timedelta
+
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    transport = _RecordingTransport()
+    handler = TelegramLoggingHandler(
+        transport,  # type: ignore[arg-type]
+        repeat_summary_interval=timedelta(minutes=10),
+    )
+    stuck = ("s", "SubmitOrder", "PUMPUSDT", "buy", "stop_loss", "-2019")
+    other = ("s", "SubmitOrder", "PUMPUSDT", "buy", "stop_loss", "-4164")
+
+    # One refusal a minute for 25 minutes, and a different code once.
+    for minute in range(25):
+        handler.emit(_error_record(f"refused #{minute}", at=minute * 60.0, key=stuck))
+        if minute == 1:
+            handler.emit(_error_record("another reason", at=90.0, key=other))
+
+    assert transport.sent == [
+        "refused #0",
+        "another reason",
+        "refused #10\nRepeated 10 more times in the last 10m; first at 00:00:00 UTC",
+        "refused #20\nRepeated 10 more times in the last 10m; first at 00:00:00 UTC",
+    ]
+
+
+def test_a_refusal_that_stops_and_returns_reports_what_was_never_counted():
+    from datetime import timedelta
+
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    transport = _RecordingTransport()
+    handler = TelegramLoggingHandler(
+        transport,  # type: ignore[arg-type]
+        repeat_summary_interval=timedelta(minutes=10),
+    )
+    key = ("s", "SubmitOrder", "PUMPUSDT", "buy", "stop_loss", "-2019")
+    for minute in (0, 1, 2):
+        handler.emit(_error_record(f"refused #{minute}", at=minute * 60.0, key=key))
+    # Quiet for longer than the interval: a new episode, not a repeat.
+    handler.emit(_error_record("refused again", at=3600.0, key=key))
+
+    assert transport.sent == [
+        "refused #0",
+        "refused again\n2 more of these were not sent before it stopped at 00:02:00 UTC",
+    ]
+
+
+async def test_a_plain_text_state_alert_is_escaped_for_telegrams_html(tmp_path, telegram):
+    """A state alert names venue values; one carrying `<` must not be refused as bad HTML."""
+
+    async with provider(tmp_path) as notifier:
+        await notifier.notify("warning", "⚠️ PUMP/USDT:USDT: ledger holds -1 < venue 0 & more")
+        await notifier.drain(5.0)
+
+    assert telegram.payloads[0]["text"] == (
+        "[fixture-server]\n⚠️ PUMP/USDT:USDT: ledger holds -1 &lt; venue 0 &amp; more"
+    )

@@ -115,7 +115,8 @@ class TelegramNotifier:
                 f"[{escape(str(self.transport.server_name))}] Live Trader startup complete."
             )
         else:
-            self.transport._log_and_notify(message)
+            # The lifecycle contract carries plain text; Telegram is sent HTML.
+            self.transport._log_and_notify(escape(message))
 
     async def drain(self, timeout: float) -> None:
         budget = (

@@ -28,6 +28,13 @@ logger = logging.getLogger("ohlryn.live")
 #: process that is already going down.
 STARTUP_DRAIN_TIMEOUT = 10.0
 
+#: The log-record attribute that says "this line is that one again". A record
+#: carrying it is a repeat of every earlier record with an equal value -- the
+#: same refusal of the same order for the same reason -- and a handler that
+#: forwards errors to a person may send the first and a periodic count instead
+#: of each one. The log keeps every line; only the forwarding is coalesced.
+REPEAT_KEY = "notify_repeat_key"
+
 
 @runtime_checkable
 class Notifier(Protocol):
@@ -123,6 +130,7 @@ def _ignored(name: str):
 
 
 __all__ = [
+    "REPEAT_KEY",
     "STARTUP_DRAIN_TIMEOUT",
     "Notifier",
     "SilentNotifier",

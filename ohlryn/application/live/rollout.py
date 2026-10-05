@@ -34,7 +34,12 @@ from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from ohlryn.application.live.config import LIVE_RUN_READY_LINE, VERIFIED_RUN_ENV
+from ohlryn.application.live.config import (
+    LIVE_RUN_READY_LINE,
+    POSITION_DISAGREEMENT_MARK,
+    UNOWNED_VENUE_ORDERS_MARK,
+    VERIFIED_RUN_ENV,
+)
 from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OHLRYN_ROOT_ENV, runtime_id
@@ -1389,12 +1394,24 @@ STARTUP_SETTLE_SECONDS = 10
 
 VERIFY_STARTED_LABEL = "verify the bot finishes starting"
 
+#: The most startup warning lines a deploy brings back. A run that warns more
+#: than this in its first seconds has one problem said many times, and the
+#: journal on the server keeps every line.
+STARTUP_WARNING_LIMIT = 200
+
+#: A live run's own WARNING-or-worse line on its stream handler, which is how
+#: it reaches the journal: stderr carries no syslog priority, so the level is
+#: read from the text the run wrote (`runtime_logs._STREAM_FORMAT`).
+_STARTUP_WARNING_PATTERN = r"^\[[^]]*\] \[(WARNING|ERROR|CRITICAL)\] ."
+
 _UNIT_STARTUP_CHECK = """\
 unit=$1
 ready=$2
 timeout=$3
 settle=$4
 strict=$5
+warnings=$6
+limit=$7
 pid=$(systemctl show -P MainPID "$unit") || exit 1
 restarts=$(systemctl show -P NRestarts "$unit") || exit 1
 invocation=$(systemctl show -P InvocationID "$unit") || exit 1
@@ -1402,6 +1419,13 @@ if [ "$pid" = 0 ] || [ -z "$pid" ] || [ -z "$invocation" ]; then
     echo "$unit has no running process" >&2
     exit 1
 fi
+# What this invocation warned about while it started, on stdout; the
+# operator reads it beside the result and the receipt keeps it.
+report_warnings() {
+    journalctl --quiet --no-pager --output=cat "_SYSTEMD_INVOCATION_ID=$invocation" |
+        grep -E -- "$warnings" | head -n "$limit"
+    return 0
+}
 elapsed=0
 seen=
 while :; do
@@ -1425,6 +1449,7 @@ while :; do
         seen=1
     fi
     if [ -n "$seen" ] && [ "$elapsed" -ge "$settle" ]; then
+        report_warnings
         exit 0
     fi
     if [ "$elapsed" -ge "$timeout" ]; then
@@ -1434,6 +1459,7 @@ while :; do
         fi
         echo "warning: $unit stayed up ${timeout}s without printing '$ready';" \
             "a release older than this check never prints it" >&2
+        report_warnings
         exit 0
     fi
 done
@@ -1475,8 +1501,38 @@ def _verify_running_step(
             str(STARTUP_SIGNAL_TIMEOUT_SECONDS),
             str(STARTUP_SETTLE_SECONDS),
             "1" if require_ready else "0",
+            _STARTUP_WARNING_PATTERN,
+            str(STARTUP_WARNING_LIMIT),
         ),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class StartupWarning:
+    """One WARNING-or-worse line the restarted bot logged while it started."""
+
+    kind: str
+    line: str
+
+
+#: The kinds a deploy names apart, each with the words its lines contain.
+STARTUP_WARNING_KINDS: tuple[tuple[str, str], ...] = (
+    ("unowned_venue_orders", UNOWNED_VENUE_ORDERS_MARK),
+    ("position_disagreement", POSITION_DISAGREEMENT_MARK),
+)
+
+
+def startup_warnings(output: str) -> tuple[StartupWarning, ...]:
+    """Read the startup check's stdout as the warnings it brought back."""
+
+    found = []
+    for raw in output.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        kind = next((kind for kind, mark in STARTUP_WARNING_KINDS if mark in line), "other")
+        found.append(StartupWarning(kind, line))
+    return tuple(found)
 
 
 def startup_failure_guidance(
@@ -1630,7 +1686,10 @@ __all__ = [
     "ManagedEnvironmentFile",
     "STARTUP_SETTLE_SECONDS",
     "STARTUP_SIGNAL_TIMEOUT_SECONDS",
+    "STARTUP_WARNING_KINDS",
+    "STARTUP_WARNING_LIMIT",
     "VERIFY_STARTED_LABEL",
+    "StartupWarning",
     "Step",
     "build_bundle",
     "build_deploy_plan",
@@ -1641,4 +1700,5 @@ __all__ = [
     "render_reference_unit",
     "render_unit",
     "startup_failure_guidance",
+    "startup_warnings",
 ]

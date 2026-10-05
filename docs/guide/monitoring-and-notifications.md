@@ -63,6 +63,31 @@ arrives. `live doctor` only reports the provider; it does not test delivery.
 If token/chat values are missing, the provider only logs. Delivery can be lost
 or duplicated, so keep the monitor and saved records available as well.
 
+An error alert carries the logged line and, when an exception caused it, one
+`Cause: <ExceptionType>: <message>` line; the traceback stays in the log. A
+refused order names the strategy, instrument, side, quantity, tag, logical risk
+and the venue's own refusal code and message, for example `SubmitOrder
+PUMP/USDT:USDT BUY 1234 MARKET tag=stop_loss risk=decrease (…) was refused:
+DefinitiveOrderRejection (binance code -2019): Margin is insufficient.` When the
+same refusal (strategy, instrument, side, tag and code) repeats, only the first
+is sent, then a count every 15 minutes while it continues; every refusal is
+still logged.
+
+Two account states are sent when they appear and when they change, not on
+every audit:
+
+- **Venue orders this run does not own.** At startup, when there are any, and
+  whenever a later read lists a different set: each order's instrument, type
+  (conditional or plain), side, quantity and price. The run never touches
+  them, so a stop left by an earlier engine can fire on the venue and close a
+  position the ledger still holds. Exposure-increasing orders on those
+  instruments are held for the rest of the run.
+- **Ledger and venue disagree.** When an instrument's (ledger, venue) quantity
+  pair first disagrees or changes, and once more when they agree again. A gap
+  explained by a fill seconds earlier is not sent. Neither side is corrected;
+  exposure-increasing orders on that instrument wait, while orders that reduce
+  what the ledger holds are still sent.
+
 ## Use another notification channel
 
 Supply a notifier plugin for the channel you use. Set
@@ -70,6 +95,8 @@ Supply a notifier plugin for the channel you use. Set
 when selecting that plugin. The factory is called with one keyword,
 `runtime_directory`, and must accept it. The plugin supplies
 `notify(level, message)` and `drain(timeout)`; event-specific notifications can also use the event integration.
+`level` is `"info"`, `"warning"` (the account-state alerts above) or `"error"`,
+and `message` is plain text.
 [Live execution details](live-trading.md) describe provider selection and delivery.
 Telegram is built in; other channels need a provider implementation.
 

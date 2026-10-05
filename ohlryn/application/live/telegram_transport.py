@@ -3,11 +3,13 @@ import json
 import logging
 import math
 import re
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from html import escape
 
 import aiohttp
 
+from ohlryn.application.live.notify import REPEAT_KEY
 from ohlryn.models.trade import Order, Trade
 
 logger = logging.getLogger(__name__)
@@ -406,15 +408,46 @@ class TelegramTransport:
                 self.queue.task_done()
 
 
+#: How often a refusal that keeps repeating is counted to the operator after
+#: its first alert. Every tick of a stuck exit refuses the same order for the
+#: same reason; one message per tick buries everything else in the chat, while
+#: none after the first hides that it never stopped.
+REPEAT_SUMMARY_INTERVAL = timedelta(minutes=15)
+
+#: The longest root-cause line an alert carries. A venue message is a sentence;
+#: an exception that stringifies a whole response body is not a cause line.
+ROOT_CAUSE_LIMIT = 300
+
+
+@dataclass(slots=True)
+class _Repeats:
+    first_at: float
+    window_from: float
+    last_at: float
+    unsent: int = 0
+
+
 class TelegramLoggingHandler(logging.Handler):
     """
     Logging handler that sends ERROR logs to Telegram.
+
+    The traceback stays in the log; the alert carries its root cause as one
+    line. Records marked with ``REPEAT_KEY`` are coalesced: the first goes out,
+    and while the same key keeps arriving only a count is sent every
+    ``repeat_summary_interval``.
     """
 
-    def __init__(self, notifier: TelegramTransport):
+    def __init__(
+        self,
+        notifier: TelegramTransport,
+        *,
+        repeat_summary_interval: timedelta = REPEAT_SUMMARY_INTERVAL,
+    ):
         super().__init__()
         self.notifier = notifier
         self.setLevel(logging.ERROR)
+        self._interval = repeat_summary_interval.total_seconds()
+        self._repeats: dict[object, _Repeats] = {}
 
     def emit(self, record: logging.LogRecord):
         try:
@@ -425,13 +458,90 @@ class TelegramLoggingHandler(logging.Handler):
                 # and recovery; the ordinary logger still records the error.
                 return
 
-            # Only send the message content, excluding the traceback
+            note = self._admit(record)
+            if note is None:
+                return
+            # The message, its root cause in one line, never the traceback.
             msg = record.getMessage()
+            cause = _root_cause(record.exc_info)
+            if cause is not None:
+                msg += f"\nCause: {cause}"
+            if note:
+                msg += f"\n{note}"
             context = f"Logger: {record.name}"
             # Send asynchronously
             self.notifier.send_error(context, msg)
         except Exception:
             self.handleError(record)
+
+    def _admit(self, record: logging.LogRecord) -> str | None:
+        """Whether a record is sent, and what to say about the repeats it stands for.
+
+        ``None`` drops the record from Telegram. Otherwise the returned text,
+        possibly empty, is appended to the alert.
+        """
+
+        key = getattr(record, REPEAT_KEY, None)
+        if key is None:
+            return ""
+        now = record.created
+        seen = self._repeats.get(key)
+        if seen is None or now - seen.last_at > self._interval:
+            # A new episode. One that went quiet with repeats still uncounted
+            # says so here rather than never.
+            self._repeats[key] = _Repeats(first_at=now, window_from=now, last_at=now)
+            if seen is not None and seen.unsent:
+                return (
+                    f"{seen.unsent} more of these were not sent before it stopped "
+                    f"at {_clock(seen.last_at)}"
+                )
+            return ""
+        seen.last_at = now
+        seen.unsent += 1
+        if now - seen.window_from < self._interval:
+            return None
+        note = (
+            f"Repeated {seen.unsent} more time{'s' if seen.unsent != 1 else ''} in the last "
+            f"{_duration(now - seen.window_from)}; first at {_clock(seen.first_at)}"
+        )
+        seen.window_from = now
+        seen.unsent = 0
+        return note
+
+
+def _root_cause(exc_info: object) -> str | None:
+    """The innermost exception of a logged chain, as ``Type: message``.
+
+    Follows the chain Python would print: an explicit ``__cause__``, else an
+    implicit ``__context__`` unless it was suppressed with ``from None``.
+    """
+
+    if not isinstance(exc_info, tuple) or len(exc_info) < 2:
+        return None
+    exc = exc_info[1]
+    if not isinstance(exc, BaseException):
+        return None
+    seen: set[int] = set()
+    while id(exc) not in seen:
+        seen.add(id(exc))
+        nested = exc.__cause__
+        if nested is None and not exc.__suppress_context__:
+            nested = exc.__context__
+        if nested is None:
+            break
+        exc = nested
+    text = " ".join(str(exc).split())
+    line = f"{type(exc).__name__}: {text}" if text else type(exc).__name__
+    return line if len(line) <= ROOT_CAUSE_LIMIT else line[: ROOT_CAUSE_LIMIT - 1] + "…"
+
+
+def _clock(created: float) -> str:
+    return datetime.fromtimestamp(created, tz=UTC).strftime("%H:%M:%S UTC")
+
+
+def _duration(seconds: float) -> str:
+    minutes = round(seconds / 60)
+    return f"{minutes}m" if minutes < 120 else f"{minutes / 60:.1f}h"
 
 
 async def _retry_after(response: aiohttp.ClientResponse) -> float:
