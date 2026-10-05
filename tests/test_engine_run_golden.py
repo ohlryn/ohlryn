@@ -129,11 +129,11 @@ _CASES: dict[str, dict[str, object]] = {
 # byte is unchanged in all five cases; only manifest.json moves, and in it only
 # strategy_fingerprints.example and the artifact_content_fingerprint over it.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "e3c0de579e7b093f025a0185c21d0c0510ae1697986e0116f49d8a0882dbca24",
-    "levered_liquidation": "716d5b6cddd7fe7e8fda19ac25b75ade77fe9631c17fb32d434588fab714ee7b",
-    "scale_in": "4e21078cd144bf24c691635e857b5dc41d3b37fddee34861aa96e2ec9571bc22",
-    "short_round_trip": "19cdca9724d8e69041329d291a1a798238a70926990fe438bcec5ac425d8e176",
-    "signal_entry_and_exit": "21437a5fe0e64367e9ccfcfde12d04a9d939c891a056853661795794cae1c91d",
+    "contract_multiplier": "9781d0bd7aa53ff92603b5ca81e8de83fb6719a3cf2efcf20faa865d41ae55f4",
+    "levered_liquidation": "8558c8b6c330e200d98963b9aaab0476eadf3c57277d8ebcba04ac61991bfe4a",
+    "scale_in": "68baa8e121d78d52e65df1f273553593066a8b9b88019084093e6d624a6e91a7",
+    "short_round_trip": "f68b52a563b2ac37dcb5740fac6b6301ea5ecc05b8c02b0347f9a5e7a2aa7e5f",
+    "signal_entry_and_exit": "5631bd71e8ba347a64a0ad09ae60cbba3b56b53bcb1da63617fbcbea84b159f2",
 }
 
 

@@ -271,15 +271,22 @@ preserves the positional constructor shape. The engine sets `risk_manager` and
 The surfaces below are described rather than counted, for the reason given at the
 top of this page.
 
-- `TradeExecutor` exposes weighted `get_capital`, raw `current_capital`,
-  `get_equity`, and `has_position`. `get_capital` is realized capital only;
-  `get_equity` adds unrealized profit on the asking strategy's own open
-  positions, marked at the last prices the engine read -- every pair's at
-  once in a backtest candle, one instrument at a time as a live tick walks
-  them, so a pair not yet visited this tick answers from its previous mark.
-  Executable strategy source directly reads raw capital and position state
-  but does not call `executor.get_trades`; concrete executor-only access
-  remains a migration risk and new code should use the protocol surface.
+- A strategy asks for capital with `self.get_capital()`: its share of the
+  account's realized capital (ledger cash in a backtest, the wallet balance
+  live) times its `capital_weight`, the same in both engines.
+  `self.get_capital(include_unrealized=True)` adds the unrealized profit on
+  the strategy's own open positions, unweighted, marked at the last prices
+  the engine read -- every pair's at once in a backtest candle, one
+  instrument at a time as a live tick walks them, so a pair not yet visited
+  this tick answers from its previous mark. Each decision names its basis at
+  the call, so one strategy can size on realized capital and guard on marked
+  capital.
+- `TradeExecutor` exposes the two questions behind that (`get_capital`,
+  `get_equity`), `has_position`, and `current_capital`, which is the whole
+  account before any weight in both engines. Strategy source should not read
+  `current_capital` or call `executor.get_trades`; concrete executor-only
+  access remains a migration risk and new code should use the protocol
+  surface.
 - `DataProvider` exposes defensive OHLCV and analyzed DataFrames plus
   self-contained immutable point-in-time latest-bar mappings.
   `OpenInterestProvider`, `TakerVolumeProvider`, and `FundingRateProvider` are

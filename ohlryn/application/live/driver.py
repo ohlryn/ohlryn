@@ -307,7 +307,7 @@ class LiveStrategyDriver:
         # wrong afterwards, and the backtest has always read capital the same
         # way -- a multiple of what the account holds.
         self._capital_weight = max(float(capital_weight), 0.0)
-        self._executor = DriverTradeExecutor(0.0)
+        self._executor = DriverTradeExecutor(0.0, self._capital_weight)
         self._capital_basis_at: datetime | None = None
         self._repository = DriverRepository()
         self._provider: LiveCandleProvider | None = None
@@ -688,7 +688,7 @@ class LiveStrategyDriver:
         logger.info(
             "strategy %s: %g of the account's %g %s wallet balance",
             self.strategy_id,
-            self._executor.current_capital,
+            self._executor.get_capital(),
             wallet,
             currency,
         )
@@ -703,7 +703,7 @@ class LiveStrategyDriver:
         at the next.
         """
 
-        self._executor.current_capital = wallet_balance * self._capital_weight
+        self._executor.current_capital = wallet_balance
         self._capital_basis_at = at
 
     def _bind_schedule(self) -> None:
@@ -1303,7 +1303,7 @@ class LiveStrategyDriver:
     def capital_observation(self) -> dict[str, Any]:
         """The sizing baseline's amount and provenance, independent of analysis rows."""
         return {
-            "current_capital": self._executor.current_capital,
+            "current_capital": self._executor.get_capital(),
             "capital_weight": self._capital_weight,
             "source": CAPITAL_SOURCE,
             "basis_at": None

@@ -8,6 +8,8 @@
 from datetime import UTC, datetime, timedelta, timezone
 from types import SimpleNamespace
 
+from ohlryn.application.live.driven_services import DriverTradeExecutor
+
 NOW = datetime(2026, 9, 13, tzinfo=UTC)
 INSTRUMENT = "BTC/USDT:USDT"
 
@@ -139,7 +141,7 @@ def _driver(frame):
     driver._selection_universe_snapshot_identity = None
     driver.strategy_id = "example"
     driver._default_strategy = SimpleNamespace(charts={})
-    driver._executor = SimpleNamespace(current_capital=1000.0)
+    driver._executor = DriverTradeExecutor(1000.0)
     driver._capital_weight = 1.0
     driver._capital_basis_at = None
     driver._universe_snapshot_identity = {}

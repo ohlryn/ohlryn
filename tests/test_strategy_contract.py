@@ -319,3 +319,65 @@ def test_data_provider_keeps_optional_market_data_out_of_minimal_contract() -> N
     assert "dataframes" not in DataProvider.__annotations__
     assert "start_date" not in DataProvider.__annotations__
     assert "end_date" not in DataProvider.__annotations__
+
+
+def _capital_strategy(executor):
+    from ohlryn.strategy import IStrategy
+
+    class Strategy(IStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    strategy = Strategy("1h", executor, object(), object())
+    strategy.strategy_id = "A"
+    return strategy
+
+
+def test_get_capital_names_its_basis_and_means_the_same_in_a_backtest_and_live() -> None:
+    """A strategy chooses realized or marked capital by asking, in either engine.
+
+    Both answers are its weighted share; the marked one adds the unrealized
+    profit on its own positions, unweighted. `executor.current_capital` stays
+    the whole account in both engines.
+    """
+
+    import asyncio
+
+    from ohlryn.application.live.driven_services import DriverTradeExecutor
+    from ohlryn.backtest.engine.market import MarketType
+    from ohlryn.backtest.engine.positions import EnsemblePositionManager
+    from ohlryn.backtest.engine.repository import InMemoryRepository
+    from ohlryn.models.trade import PositionSide
+
+    async def backtest_executor() -> EnsemblePositionManager:
+        manager = EnsemblePositionManager(
+            initial_capital=2_000.0,
+            commission_rate=0.0,
+            slippage_rate=0.0,
+            market_type=MarketType.CRYPTO,
+            repository=InMemoryRepository(),
+            strategy_weights={"A": 0.5, "B": 0.5},
+        )
+        await manager.open_position(
+            "BTC/USDT", PositionSide.LONG, 100.0, datetime(2024, 1, 1), 200.0, strategy_id="A"
+        )
+        manager.mark({"BTC/USDT": 110.0})
+        return manager
+
+    backtest = asyncio.run(backtest_executor())
+    live = DriverTradeExecutor(2_000.0, 0.5)
+    (held,) = [trade for trade in backtest.current_trades.values() if trade is not None]
+    live.observe("BTC/USDT", held)
+    live.mark({"BTC/USDT": 110.0})
+
+    for executor in (backtest, live):
+        strategy = _capital_strategy(executor)
+        assert executor.current_capital == pytest.approx(2_000.0)
+        assert strategy.get_capital() == pytest.approx(1_000.0)
+        assert strategy.get_capital(include_unrealized=True) == pytest.approx(1_000.0 + 20.0)

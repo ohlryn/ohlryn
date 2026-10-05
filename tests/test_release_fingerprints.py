@@ -279,9 +279,9 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: warmup_bars retired from IStrategy (and from the pinned strategy above): the
 #: attested source changes, so source/semantic digests change; the rest match.
 _GOLDEN = {
-    "semantic_fingerprint": "ffcfc3513c0d093a2bc3b3c5ed92df805e99cf964de89bb92d73e796d504c5b8",
+    "semantic_fingerprint": "6f550bb509f3216d1603723a69a11c0190b22096715e0ce844b4f5c6fbf3ad94",
     "strategy_source_fingerprint": (
-        "8102a690d9f0b0ca9c54d0a5bfe9ec3e60d7cb4f412497a2b284adc040b2abaa"
+        "78858a196816948759a1159f2a4d4c4ab3d819057cfe73e4be9b1f4807c57549"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

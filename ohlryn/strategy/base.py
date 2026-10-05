@@ -99,7 +99,20 @@ class IStrategy(ABC):
         self.strategy_id: str | None = None
         self._grid_cache_entries: dict[str, list[GridEntry]] = {}
 
-    def get_capital(self) -> float:
+    def get_capital(self, *, include_unrealized: bool = False) -> float:
+        """This strategy's weighted share of the account, the figure to size against.
+
+        Realized capital by default: the account's cash or wallet balance
+        times this strategy's ``capital_weight``, the same in a backtest and
+        live. ``include_unrealized=True`` adds the unrealized profit on this
+        strategy's own open positions -- for a decision that should see what
+        is at stake now rather than what has been banked.
+
+        Ask this rather than reading ``executor.current_capital``, which is
+        the whole account before any weight.
+        """
+        if include_unrealized:
+            return self.executor.get_equity(self.strategy_id)
         return self.executor.get_capital(self.strategy_id)
 
     def export_backtest_state(self) -> Any:

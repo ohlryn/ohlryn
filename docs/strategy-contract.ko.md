@@ -252,15 +252,20 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
 
 아래 표면들은 세는 대신 서술합니다. 이유는 이 문서 첫머리에 적은 것과 같습니다.
 
-- `TradeExecutor`는 가중된 `get_capital`, raw `current_capital`, `get_equity`,
-  `has_position`을 노출합니다. `get_capital`은 realized capital만이고,
-  `get_equity`는 그 위에 묻는 전략 자신이 보유한 포지션의 미실현 손익을
-  더합니다 — 엔진이 마지막으로 읽은 가격으로 mark합니다. 백테스트 캔들은
-  모든 페어를 한 번에 마크하고, 라이브 틱은 한 번에 한 instrument씩 걸어서
-  마크하므로 이번 틱에서 아직 방문하지 않은 페어는 직전 mark로 답합니다.
-  실행 가능한 전략 소스는 raw 자본과 포지션 상태를 직접 읽지만
-  `executor.get_trades`를 호출하지는 않습니다. 구체 executor에만 있는 접근은 이관
-  위험으로 남으므로 새 코드는 프로토콜 표면을 써야 합니다.
+- 전략은 `self.get_capital()`로 자본을 묻습니다. 계정의 실현 자본(백테스트는
+  장부 현금, 라이브는 지갑 잔고)에 그 전략의 `capital_weight`를 곱한 몫이며,
+  두 엔진에서 같습니다. `self.get_capital(include_unrealized=True)`는 여기에
+  전략 자신이 보유한 포지션의 미실현 손익을 weight 없이 더합니다. 엔진이
+  마지막으로 읽은 가격으로 mark합니다. 백테스트 캔들은 모든 페어를 한 번에
+  마크하고, 라이브 틱은 한 번에 한 instrument씩 걸어서 마크하므로 이번 틱에서
+  아직 방문하지 않은 페어는 직전 mark로 답합니다. 판단마다 호출 지점에서 기준을
+  밝히므로, 한 전략이 진입 크기는 실현 자본으로, 방어 판단은 미실현 포함 자본으로
+  할 수 있습니다.
+- `TradeExecutor`는 그 두 질문(`get_capital`, `get_equity`)과 `has_position`,
+  그리고 `current_capital`을 노출합니다. `current_capital`은 두 엔진 모두에서
+  weight를 곱하기 전의 계정 전체 값입니다. 전략 소스는 `current_capital`을 읽거나
+  `executor.get_trades`를 호출하지 않아야 합니다. 구체 executor에만 있는 접근은
+  이관 위험으로 남으므로 새 코드는 프로토콜 표면을 써야 합니다.
 - `DataProvider`는 방어적 OHLCV·analyzed DataFrame과, 자족적이고 불변인
   point-in-time 최신 봉 매핑을 노출합니다. `OpenInterestProvider`·
   `TakerVolumeProvider`·`FundingRateProvider`는 별도의 선택적 capability입니다.

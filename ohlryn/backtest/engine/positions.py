@@ -565,12 +565,8 @@ class PositionManager:
         model = self.cost_model_for(strategy_id)
         return position_value * (model.commission.rate if model.commission.enabled else 0)
 
-    def get_capital(self, config_name: str | None = None) -> float:
+    def get_capital(self, strategy_id: str | None = None) -> float:
         """Available capital. A single-account manager applies no weight."""
-        return self.current_capital
-
-    def get_capital_for_pair(self, pair: str) -> float:
-        """Available capital for a pair. A single-account manager applies no weight."""
         return self.current_capital
 
     def get_position(self, pair: str) -> Trade | None:

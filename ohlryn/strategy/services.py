@@ -12,13 +12,23 @@ from ohlryn.models.trade import Trade
 
 
 class TradeExecutor(Protocol):
-    """Capital and position operations visible to a strategy."""
+    """Capital and position operations visible to a strategy.
 
+    A strategy asks through `IStrategy.get_capital`, which picks between the
+    two capital questions below; the attribute is the engine's own.
+    """
+
+    #: The whole account's realized capital, before any strategy's weight:
+    #: ledger cash in a backtest, the wallet balance live.
     current_capital: float
 
-    def get_capital(self, strategy_id: str | None = None) -> float: ...
+    def get_capital(self, strategy_id: str | None = None) -> float:
+        """The strategy's weighted share of realized capital."""
+        ...
 
-    def get_equity(self, strategy_id: str | None = None) -> float: ...
+    def get_equity(self, strategy_id: str | None = None) -> float:
+        """That share plus unrealized profit on the strategy's own positions."""
+        ...
 
     def has_position(self, pair: str) -> bool: ...
 

@@ -428,8 +428,13 @@ class DriverTradeExecutor:
     same instant.
     """
 
-    def __init__(self, capital: float) -> None:
+    def __init__(self, capital: float, weight: float = 1.0) -> None:
+        #: The account's realized capital -- its wallet balance -- before any
+        #: weight, as the backtest's `current_capital` is its ledger cash. A
+        #: strategy asks `get_capital` for its own share rather than reading
+        #: this.
         self.current_capital = capital
+        self._weight = weight
         self._positions: dict[str, Trade] = {}
         # Refreshed once a tick, by `mark`, before any instrument is decided --
         # so a strategy's equity reads one tick's prices rather than whatever
@@ -450,7 +455,8 @@ class DriverTradeExecutor:
             self._positions[pair] = position
 
     def get_capital(self, strategy_id: str | None = None) -> float:
-        return self.current_capital
+        """This strategy's weighted share of the account's realized capital."""
+        return self.current_capital * self._weight
 
     def mark(self, prices: Mapping[str, float]) -> None:
         """Record this tick's prices for `get_equity` to read.
@@ -462,7 +468,10 @@ class DriverTradeExecutor:
         self._current_prices.update(prices)
 
     def get_equity(self, strategy_id: str | None = None) -> float:
-        """Realized capital plus unrealized profit on positions held here.
+        """This strategy's capital plus unrealized profit on its own positions.
+
+        The profit is not weighted: it sits in this strategy's positions, not
+        in a pool every strategy draws on -- the backtest's rule as well.
 
         Marked at the last prices this tick read: a position on an instrument
         this walk has not reached yet is marked at its previous tick's price,
@@ -475,7 +484,7 @@ class DriverTradeExecutor:
             if price is None:
                 continue
             unrealized_pnl += trade.calculate_unrealized_pnl(price)
-        return self.current_capital + unrealized_pnl
+        return self.get_capital() + unrealized_pnl
 
     def has_position(self, pair: str) -> bool:
         return pair in self._positions

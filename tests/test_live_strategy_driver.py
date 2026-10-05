@@ -673,6 +673,13 @@ def _context(venue, book, now, ledger=None, store=None):
     )
 
 
+def _size_against(driver, capital: float) -> None:
+    """Give a started driver this much capital of its own to size against."""
+
+    weight = driver.capital_observation()["capital_weight"]
+    driver.follow_account(capital / weight, at=datetime.now(UTC))
+
+
 async def _started(
     venue,
     frame,
@@ -2667,7 +2674,7 @@ async def test_an_addition_past_available_capital_is_skipped() -> None:
     driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
     # The held position already commits 100; capital of 150 leaves only 50
     # free, less than the 100 this addition asks for.
-    driver._executor.current_capital = 150.0
+    _size_against(driver, 150.0)
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
     assert await driver.on_tick(_context(venue, book, now, ledger=ledger)) == ()
@@ -2687,7 +2694,7 @@ async def test_an_addition_below_the_venues_minimum_order_is_skipped() -> None:
     _ScalingStrategy.add_stake = 1.0
     _ScalingStrategy.max_position_adjustments = None
     driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
-    driver._executor.current_capital = 10_000.0
+    _size_against(driver, 10_000.0)
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
     assert await driver.on_tick(_context(venue, book, now, ledger=ledger)) == ()
@@ -2713,7 +2720,7 @@ async def test_an_adjustment_that_floors_below_the_minimum_is_skipped(stake, min
     _ScalingStrategy.add_stake = stake
     _ScalingStrategy.max_position_adjustments = None
     driver = await _started(venue, frame, book, strategy_type=_ScalingStrategy)
-    driver._executor.current_capital = 10_000.0
+    _size_against(driver, 10_000.0)
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
     # Raw 0.16 passes the minimum; its tradable floor 0.1 does not.
@@ -2779,7 +2786,7 @@ async def _tick_scaling(
     # The venue this fixture starts from reports no balance, so capital binds
     # to zero; an addition is margin-checked now, and a scaling test is not
     # about that limit, so it is given room to add freely.
-    driver._executor.current_capital = 10_000.0
+    _size_against(driver, 10_000.0)
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
     return await driver.on_tick(_context(venue, book, now, ledger=ledger))
 
@@ -5650,6 +5657,8 @@ async def test_sizing_capital_is_the_wallet_share_and_equity_adds_unrealized_onc
     weight = driver.capital_observation()["capital_weight"]
 
     assert driver._executor.get_capital() == pytest.approx(1.0 * weight)
+    # The executor keeps the whole account, as the backtest's does.
+    assert driver._executor.current_capital == pytest.approx(1.0)
     assert driver.capital_observation()["source"] == "account_wallet_times_weight"
 
     held = SimpleNamespace(calculate_unrealized_pnl=lambda price: 0.5 * weight)
