@@ -5624,3 +5624,48 @@ async def test_a_market_entry_carries_the_price_it_was_decided_at() -> None:
     assert command.intent.order_type is OrderType.MARKET
     assert command.intent.price is None
     assert command.intent.reference_price == 123.0
+
+
+async def test_sizing_capital_is_the_wallet_share_and_equity_adds_unrealized_once() -> None:
+    """기동 때 미실현이 있어도 자본은 지갑 잔고 몫이고, equity는 미실현을 한 번만 더한다.
+
+    바탕값을 equity로 잡으면 get_capital에 기동 시점 미실현이 섞이고, get_equity는
+    보유 포지션의 미실현을 두 번 센다.
+    """
+
+    from types import SimpleNamespace
+
+    from ohlryn.live import AccountBalance
+
+    class WalletVenue(ReplayVenue):
+        async def get_balance(self, *, retry_rate_limit: bool = True):
+            return {
+                "USDT": AccountBalance(
+                    total_equity=1.5, total=1.0, free=1.0, used=0.0, unrealized_pnl=0.5
+                )
+            }
+
+    frame = candles()
+    driver = await _started(WalletVenue(frame), frame, _AlwaysEmpty())
+    weight = driver.capital_observation()["capital_weight"]
+
+    assert driver._executor.get_capital() == pytest.approx(1.0 * weight)
+    assert driver.capital_observation()["source"] == "account_wallet_times_weight"
+
+    held = SimpleNamespace(calculate_unrealized_pnl=lambda price: 0.5 * weight)
+    driver._executor.observe(PAIR, held)  # type: ignore[arg-type]
+    driver._executor.mark({PAIR: 100.0})
+    assert driver._executor.get_equity() == pytest.approx(1.5 * weight)
+
+
+async def test_following_the_account_moves_the_sizing_capital_and_its_basis() -> None:
+    frame = candles()
+    driver = await _started(ReplayVenue(frame), frame, _AlwaysEmpty())
+    weight = driver.capital_observation()["capital_weight"]
+    at = datetime(2026, 10, 5, 1, 0, tzinfo=UTC)
+
+    driver.follow_account(950.0, at=at)
+
+    observed = driver.capital_observation()
+    assert observed["current_capital"] == pytest.approx(950.0 * weight)
+    assert observed["basis_at"] == at.isoformat()

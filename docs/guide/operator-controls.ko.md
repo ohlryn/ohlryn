@@ -179,8 +179,8 @@ cursor는 `truncated`로 알립니다. level은 최소 심각도여서 ERROR에 
 출력하거나 거래를 멈추지 않고 dropped_records로 집계합니다.
 
 capital의 account는 monitor에 보존된 `baseline_at`, `baseline_equity`와 현재 잔고를
-사용합니다. 전략 sizing capital은 `basis_at`과
-`source=startup_account_equity_times_weight`를 별도로 명시하므로 더 긴 거래 이력의
+사용합니다. 전략 sizing capital은 `basis_at`(따라가는 지갑 잔고를 마지막으로 반영한 시각)과
+`source=account_wallet_times_weight`를 별도로 명시하므로 더 긴 거래 이력의
 초기 자본으로 사용하지 않습니다. 비용은 canonical trade ledger의 commission 상태를
 보존하고 funding 이력의 완전성이 인증되기 전에는 null을 반환합니다.
 `observed_funding`은 기록된 값 자체이며 완전성을 뜻하지 않습니다. 이 조회는 누락된

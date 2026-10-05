@@ -320,7 +320,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `timeframe` | backtest와 live 실행이 함께 결정 근거로 쓰는 캔들 |
 | `live.informative_timeframes` | live acquisition이 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
 | `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 이만큼 보유하고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
-| `capital_weight` | 시작 시 account equity 중 이 전략에 배정할 비율 |
+| `capital_weight` | 계정 지갑 잔고(미실현 손익 제외) 중 이 전략이 진입 크기 기준으로 쓰는 비율. run이 계정을 읽을 때마다(`stream_safety_net_seconds`, 기본 5분) 다시 반영된다 |
 | `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
 | `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
 | `live.stop_loss` | 이 전략의 stop을 어디서 강제하는가: `local`·`venue`·`both`. 기본값 `local` |

@@ -206,7 +206,8 @@ minimum severity, so ERROR includes CRITICAL. Limits are 1–5,000 for logs and
 
 Capital preserves the monitor's persisted `baseline_at` and `baseline_equity`,
 account currency and current balances. Strategy sizing capital has a separate
-`basis_at` and `source=startup_account_equity_times_weight`; it is not the initial
+`basis_at` (when the wallet balance it follows was last applied) and
+`source=account_wallet_times_weight`; it is not the initial
 capital for an arbitrarily longer trade history. Cost entries come from the
 canonical trade ledger: commission retains its status, funding is null until
 canonical funding reconciliation certifies completeness, and `observed_funding`

@@ -58,6 +58,7 @@ from ohlryn.application.live.driven_services import (
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.grid_state import grid_attempt_record
 from ohlryn.application.live.monitoring import StrategyMarketState
+from ohlryn.application.live.risk import CAPITAL_SOURCE
 from ohlryn.application.live.selection_state import load_selection, save_selection
 from ohlryn.application.live.shared_config import (
     PROTECTIVE_PLACEMENTS,
@@ -661,10 +662,16 @@ class LiveStrategyDriver:
     async def _bind_capital(self, context: LiveContext) -> None:
         """Give this strategy its share of what the account actually holds.
 
-        Read once, when the run opens. A tick is not the place: a strategy that
-        sized its orders against a balance that moved with every fill would
-        change what it does as it traded, and no backtest of it would mean
-        anything.
+        The wallet balance, not equity: an open position's unrealized profit is
+        not capital yet, and a run restarted beside one would otherwise size
+        every entry until the next restart against a profit it never took.
+        `get_capital` answers this; `get_equity` adds the unrealized part for
+        a strategy that wants it, which counted here as well would count twice.
+
+        Read here once so the first tick has a figure, then followed as the
+        run reads the account (`follow_account`) -- the backtest's capital is
+        its ledger cash, which every closed trade moves, and a live run held
+        to its startup balance would not size the way it was tested.
         """
 
         try:
@@ -676,16 +683,28 @@ class LiveStrategyDriver:
             ) from None
         currency = getattr(context.market, "balance_currency", "")
         holding = balances.get(currency)
-        equity = 0.0 if holding is None else float(holding.total_equity)
-        self._executor.current_capital = equity * self._capital_weight
-        self._capital_basis_at = context.now
+        wallet = 0.0 if holding is None else float(holding.total)
+        self.follow_account(wallet, at=context.now)
         logger.info(
-            "strategy %s: %g of the account's %g %s",
+            "strategy %s: %g of the account's %g %s wallet balance",
             self.strategy_id,
             self._executor.current_capital,
-            equity,
+            wallet,
             currency,
         )
+
+    def follow_account(self, wallet_balance: float, *, at: datetime) -> None:
+        """Size against this share of the account's wallet balance from now on.
+
+        Called with each balance the run reads -- every stream safety-net
+        interval -- so realized profit and loss, fees, funding and transfers
+        reach the sizing capital without a read of its own. Between readings
+        the figure stands still; a trade closed since the last one is counted
+        at the next.
+        """
+
+        self._executor.current_capital = wallet_balance * self._capital_weight
+        self._capital_basis_at = at
 
     def _bind_schedule(self) -> None:
         """Read the parameter schedule this strategy declares, if it declares one.
@@ -1286,7 +1305,7 @@ class LiveStrategyDriver:
         return {
             "current_capital": self._executor.current_capital,
             "capital_weight": self._capital_weight,
-            "source": "startup_account_equity_times_weight",
+            "source": CAPITAL_SOURCE,
             "basis_at": None
             if self._capital_basis_at is None
             else self._capital_basis_at.isoformat(),

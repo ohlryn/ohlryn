@@ -11,6 +11,11 @@ from ohlryn.application.live.monitoring import AccountMonitorObservation
 from ohlryn.application.live.observation import ObservationValue
 from ohlryn.models.trade import Trade
 
+#: Where a live strategy's sizing capital comes from: its weighted share of the
+#: account's wallet balance (unrealized profit excluded), re-read with the
+#: account. ``basis_at`` is when that balance was last applied.
+CAPITAL_SOURCE = "account_wallet_times_weight"
+
 
 @dataclass(frozen=True, slots=True)
 class LiveStrategyRiskInput:
@@ -18,7 +23,7 @@ class LiveStrategyRiskInput:
     trades: tuple[Trade, ...]
     capital: float | None
     basis_at: datetime | None
-    capital_source: str = "startup_account_equity_times_weight"
+    capital_source: str = CAPITAL_SOURCE
 
 
 @dataclass(frozen=True, slots=True)

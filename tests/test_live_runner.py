@@ -1960,6 +1960,40 @@ def make_connector(**credentials):
 '''
 
 
+_WALLET_VENUE = '''
+"""The example venue with a wallet that moves after the run has opened."""
+
+from demo_venue import DemoVenue
+
+from ohlryn.live import AccountBalance
+
+
+class WalletVenue(DemoVenue):
+    def __init__(self, **credentials):
+        super().__init__(**credentials)
+        self.balance_reads = 0
+
+    async def get_balance(self, *, retry_rate_limit=True):
+        # The first read is the startup one; every later one is the monitor's.
+        # Equity carries 100 of unrealized profit that is not capital.
+        self.balance_reads += 1
+        wallet = 1_000.0 if self.balance_reads == 1 else 1_200.0
+        return {
+            "USDT": AccountBalance(
+                total_equity=wallet + 100.0,
+                total=wallet,
+                free=wallet,
+                used=0.0,
+                unrealized_pnl=100.0,
+            )
+        }
+
+
+def make_connector(**credentials):
+    return WalletVenue(**credentials)
+'''
+
+
 _SLEEPING_VENUE = '''
 """The example venue as it was written before the account reads could fail fast."""
 
@@ -2110,6 +2144,7 @@ def _enabled_config(
     (workspace / "recording_venue.py").write_text(_RECORDING_VENUE, encoding="utf-8")
     (workspace / "account_venue.py").write_text(_ACCOUNT_OBSERVATION_VENUE, encoding="utf-8")
     (workspace / "sleeping_venue.py").write_text(_SLEEPING_VENUE, encoding="utf-8")
+    (workspace / "wallet_venue.py").write_text(_WALLET_VENUE, encoding="utf-8")
     (workspace / "sleeping_balance_venue.py").write_text(_SLEEPING_BALANCE_VENUE, encoding="utf-8")
     (workspace / "naming_venue.py").write_text(_NAMING_VENUE_STANDALONE, encoding="utf-8")
 
@@ -2941,6 +2976,72 @@ async def test_a_gap_a_fresh_fill_explains_is_not_announced_until_it_outlasts_th
 
     (alert,) = notifier.sent
     assert "hold 1 and the venue reports 0" in alert[1]
+
+
+async def test_sizing_capital_follows_the_wallet_balance_the_run_reads(tmp_path: Path) -> None:
+    """2026-10-05: 전략 자본이 기동 때 equity로 한 번 고정돼 5일 동안 지갑과 −5% 벌어졌다.
+
+    기동 바탕값은 미실현을 뺀 지갑 잔고이고, run이 계정을 읽을 때마다 그 지갑
+    잔고를 따라간다. 계정을 따로 더 읽지는 않는다.
+    """
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    config = _enabled_config(tmp_path, connector="wallet_venue:make_connector")
+    composition = compose_live_run(load_live_run_config(config))
+    application = LiveApplication(composition, clock=SystemClock())
+    (strategy,) = composition.strategies
+
+    await application.run(max_ticks=1)
+
+    observed = strategy.capital_observation()
+    assert observed["current_capital"] == pytest.approx(1_200.0 * observed["capital_weight"])
+    assert observed["source"] == "account_wallet_times_weight"
+    # One startup read and one monitor read: following costs no read of its own.
+    assert composition.venue.balance_reads == 2
+
+
+async def test_only_a_new_account_reading_moves_the_sizing_capital(tmp_path: Path) -> None:
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.observation import (
+        Availability,
+        AvailabilityReason,
+        ObservationValue,
+    )
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    application = LiveApplication(composition, clock=SystemClock())
+    followed: list[float] = []
+    (strategy,) = composition.strategies
+    strategy.follow_account = lambda wallet, *, at: followed.append(wallet)  # type: ignore[method-assign]
+    readings: list[object] = []
+
+    class Market:
+        async def read(self):
+            return SimpleNamespace(value=SimpleNamespace(account=readings[-1]))
+
+    application._market = Market()  # type: ignore[assignment]
+
+    def reading(wallet: float):
+        return ObservationValue(Availability.AVAILABLE, SimpleNamespace(wallet_balance=wallet))
+
+    readings.append(reading(1_000.0))
+    await application._follow_account()
+    await application._follow_account()
+    readings.append(
+        ObservationValue(Availability.UNKNOWN, None, AvailabilityReason.ACCOUNT_OBSERVATION_FAILED)
+    )
+    await application._follow_account()
+    readings.append(reading(900.0))
+    await application._follow_account()
+
+    assert followed == [1_000.0, 900.0]
 
 
 async def test_halt_convergence_cancels_only_owned_exposure_increasing_orders(

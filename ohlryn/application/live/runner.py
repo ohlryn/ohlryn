@@ -436,6 +436,9 @@ class LiveApplication:
         # account and cash-flow readings, held by identity, and each strategy's
         # sizing capital. See `_record_capital`.
         self._capital_recorded: tuple[object, object, list[dict[str, Any]]] | None = None
+        # The account reading strategies last sized from, held by identity: the
+        # monitor hands back the same one until its next read.
+        self._capital_followed: object | None = None
         # The two things a reader standing beside this run needs, bound as the
         # run reaches them. A transport is attached before either exists, so
         # both stay readable as `None` rather than being promised up front.
@@ -1789,6 +1792,11 @@ class LiveApplication:
                     live_symbols=tuple(trade.pair for trade in context.ledger.positions()),
                 )
             )
+            try:
+                await self._follow_account()
+            except Exception:
+                # The last capital stands; the next reading is tried again.
+                logger.exception("could not size strategies from this account reading")
             await self._record(self._record_capital)
             self._completed_ticks += 1
             ticks += 1
@@ -1841,6 +1849,28 @@ class LiveApplication:
         for service in self._services:
             task = asyncio.create_task(service.serve())
             stack.push_async_callback(_cancel_service, task)
+
+    async def _follow_account(self) -> None:
+        """Hand each strategy the wallet balance the monitor just read.
+
+        The monitor already reads the account every stream safety-net interval
+        for the screen and the capital history; sizing follows that reading
+        rather than asking the venue again. A reading the monitor could not
+        take leaves the last capital standing -- an unknown balance is not a
+        zero one.
+        """
+
+        monitoring = await self._market.read()
+        value = monitoring.value
+        account = None if value is None else value.account
+        if account is None or account is self._capital_followed or account.value is None:
+            return
+        self._capital_followed = account
+        at = self._clock.now()
+        for strategy in self._composition.strategies:
+            follow = getattr(strategy, "follow_account", None)
+            if callable(follow):
+                follow(account.value.wallet_balance, at=at)
 
     async def _record_capital(self) -> None:
         """Record the account's worth when what it is read from has changed.

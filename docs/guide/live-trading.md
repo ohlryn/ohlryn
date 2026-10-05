@@ -330,7 +330,7 @@ Both modes read it. The following is one entry, not a standalone config:
 | `timeframe` | The candles both backtest and live execution decide on |
 | `required_history_bars` | Closed candles the strategy reads before it decides. Live execution keeps this many; a backtest that starts after its data begins loads at least this many first. A scalar applies to every declared timeframe; a map states the primary and each informative timeframe exactly once |
 | `live.informative_timeframes` | Coarser frames live acquisition also reads. Each is refreshed at its declared history budget |
-| `capital_weight` | Fraction of startup account equity made available to this strategy |
+| `capital_weight` | Fraction of the account's wallet balance (unrealized profit excluded) this strategy sizes against; re-read with the account every `stream_safety_net_seconds` (5 minutes by default) |
 | `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
 | `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
 | `live.stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
