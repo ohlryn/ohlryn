@@ -293,6 +293,15 @@ budget. One item on that list does not wait for the interval: a reconnected
 order stream is audited at once, because the gap the dropped socket left is
 precisely the fills nobody pushed.
 
+The other way round, an audit the interval alone made due waits while a
+strategy's entry lead window is open: it would otherwise run before the early
+decision, which has seconds to reach the venue. The last audit succeeded, so its
+reading stands, and the audit runs on the first tick after that candle's close.
+The routine poll of a resting order the venue has already acknowledged waits the
+same way. Nothing else waits — a failed or refused audit, a replaced socket, a
+requested book read, an unhealthy stream, an order still owed its confirmation —
+and a window straight after one that held does not hold.
+
 ### The venues do not push the same way
 
 Verified against [Binance USDⓈ-M user data
@@ -353,6 +362,22 @@ Measured on a deployment host on 2026-09-17: the counter resets at each minute
 boundary and climbs to about 1,600 of the 2,400 ceiling before it does. A run
 that lives there is refused near the end of every minute, which is why refusals
 look periodic even though the calls that draw them are not.
+
+Candle reads are paced by that same number and by nothing else. A read goes out
+at once unless the count reported for the current minute has reached 80% of the
+IP's per-minute weight (`exchangeInfo.rateLimits`, 2,400 when this was written);
+then it waits for the next minute boundary on the venue's clock. A count is
+filed under the minute its request was sent in, so the busy end of one minute
+never holds back the first read of the next — the read a candle-close decision
+is waiting on. Orders and account reads are never held back by it, and the
+venue's 429/418 refusal still stops every request until it expires.
+
+Bybit's public candle endpoint answers with no usage header, so there is nothing
+to pace its candle reads by beforehand, and they are not paced. Its refusal is
+the signal: a `10006` on a candle read holds every candle read in the process —
+not only the refused one — for that read's back-off (1s, doubling on a repeat),
+so reads made side by side do not keep walking into the same refusal. Account
+and order requests are not held by it.
 
 A refusal answered by sleeping inside the tick turns venue congestion into
 trading latency, so the tick's account reads are the ones that do not sleep.

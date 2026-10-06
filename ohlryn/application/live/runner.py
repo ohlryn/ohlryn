@@ -181,6 +181,10 @@ _MIN_SECONDS_BETWEEN_FORCED_AUDITS: float = 10.0
 #: healthy -- the monitor's own default.
 _MONITOR_ACCOUNT_INTERVAL = timedelta(minutes=1)
 
+#: How far past a lead window's opening a tick is woken, so that a timer firing
+#: a little early still starts it inside the window rather than just before it.
+_LEAD_WAKE_MARGIN_SECONDS = 0.05
+
 
 class AccountObservation(Enum):
     """What this tick learned by asking the venue about the account.
@@ -466,6 +470,11 @@ class LiveApplication:
         # last reconciled. Filled from the fill projection, drained by the
         # drive loop alone -- see `_protect_filled`.
         self._protection_due: set[tuple[str, str]] = set()
+        # When the drive loop last started a tick, whatever that tick then did.
+        self._tick_started_at: datetime | None = None
+        # The close of the lead window the last tick fell in, and whether that
+        # window held routine venue reads back. See `_holds_routine_reads`.
+        self._read_window: tuple[datetime, bool] | None = None
         self._submitted = 0
         self._cancelled = 0
         self._suppressed = 0
@@ -1793,6 +1802,7 @@ class LiveApplication:
         overran = False
         while not self._stopping.is_set() and (max_ticks is None or ticks < max_ticks):
             started = loop.time()
+            self._tick_started_at = self._clock.now()
             await self._record(lambda: recorder.tick_started(at=self._clock.now()))
             await self._refresh_dynamic_universes(venue, costs, context, self._clock.now())
             await self._sync_held_prices(context)
@@ -1848,10 +1858,42 @@ class LiveApplication:
                 )
             elif elapsed <= interval:
                 overran = False
-            await self._wait_for_fills(
-                coordinator, safety, context, interval - (elapsed % interval)
-            )
+            await self._wait_for_fills(coordinator, safety, context, self._next_wait(elapsed))
         return ticks
+
+    def _next_wait(self, elapsed: float) -> float:
+        """Seconds until the next tick: the next period boundary, or a lead window first.
+
+        A strategy deciding a candle early needs a tick to *start* inside its
+        lead window, and a period whose phase ignores the candle lands one
+        there at a random offset -- sometimes milliseconds before the close.
+        So the wait ends when the earliest such window opens, if that is
+        sooner -- or if the periodic tick before it would, at this tick's
+        length, still be running when it opens. It adds at most one tick per
+        candle per such strategy: once a tick has begun inside the window, the
+        next one named is a candle away. That keeps the rule above -- an
+        overrunning tick never turns the loop into a poll.
+        """
+
+        interval = self._composition.config.runtime.tick_interval_seconds
+        wait = interval - (elapsed % interval)
+        now = self._clock.now()
+        openings = [
+            opens_at
+            for strategy in self._composition.strategies
+            if callable(next_lead_at := getattr(strategy, "next_lead_at", None))
+            and (opens_at := next_lead_at(now, last_tick_at=self._tick_started_at)) is not None
+        ]
+        if openings:
+            # Just past the opening rather than on it, so a timer that fires a
+            # hair early still starts the tick inside the window.
+            lead = max((min(openings) - now).total_seconds() + _LEAD_WAKE_MARGIN_SECONDS, 0.0)
+            # A periodic tick that would still be running when the window
+            # opens -- judged by how long this one took -- would hold the loop
+            # through the window, so it is skipped for the window's own.
+            if lead <= wait or lead - wait < elapsed:
+                wait = lead
+        return wait
 
     async def _attached(self, stack: AsyncExitStack) -> None:
         """Run every attached service beside the loop, and take it down with the loop.
@@ -2058,6 +2100,8 @@ class LiveApplication:
         coordinator: LiveExecutionCoordinator,
         safety: LedgerSafetyRepository,
         context: LiveContext,
+        *,
+        hold: bool = False,
     ) -> AccountObservation:
         """Gather this tick's advisory account evidence, and say what came of it.
 
@@ -2102,6 +2146,10 @@ class LiveApplication:
         reconnected = self._order_stream_reconnected(epoch)
         healthy = self._order_stream_healthy()
         if not self._account_audit_due(reconnected=reconnected, healthy=healthy):
+            return AccountObservation.NOT_DUE
+        if hold and self._audit_due_only_by_interval(healthy=healthy):
+            # The last reading succeeded and is merely old; it stands until the
+            # lead window's decision is in. `NOT_DUE` says exactly that.
             return AccountObservation.NOT_DUE
         orders_due = self._order_book_audit_due(reconnected=reconnected, healthy=healthy)
 
@@ -2285,6 +2333,51 @@ class LiveApplication:
         interval = self._composition.config.runtime.account_audit_interval_seconds
         return time.monotonic() - self._account_audited_at >= interval
 
+    def _audit_due_only_by_interval(self, *, healthy: bool) -> bool:
+        """Whether nothing but the elapsed interval makes this audit due.
+
+        Not after a failed or refused audit, not for a requested book read, and
+        not while the stream that reports fills in between is unhealthy -- which
+        includes a replaced socket, since healthy means "on the socket the last
+        audit covered": each of those is a reason to look now, not a routine.
+        """
+
+        return (
+            healthy
+            and self._account_audited_at is not None
+            and not self._order_audit_requested
+            and self._account_observation_stand_down_until is None
+            and self._account_observation_failure_streak == 0
+            and self._account_observation_stand_downs == 0
+        )
+
+    def _holds_routine_reads(self, now: datetime) -> bool:
+        """Whether this tick keeps its routine venue reads out of a lead window.
+
+        The account audit and the resting-order poll run before any strategy
+        is asked, so one that comes due inside a lead window is a round trip
+        the early decision waits behind. Inside a window they wait for the
+        tick after its close instead -- one window at most: a window that
+        begins straight after a held one does not hold, so back-to-back
+        windows cannot keep the reads away.
+        """
+
+        closings = [
+            closing
+            for strategy in self._composition.strategies
+            if callable(lead_window_closing := getattr(strategy, "lead_window_closing", None))
+            and (closing := lead_window_closing(now)) is not None
+        ]
+        if not closings:
+            self._read_window = None
+            return False
+        closing = min(closings)
+        if self._read_window is not None and self._read_window[0] == closing:
+            return self._read_window[1]
+        held = self._read_window is None or not self._read_window[1]
+        self._read_window = (closing, held)
+        return held
+
     def _spending_the_congestion_excuse(self) -> bool:
         """Whether "the venue was busy" is still an answer this run will accept."""
 
@@ -2452,7 +2545,8 @@ class LiveApplication:
         *,
         portfolio_only: frozenset[str] | None = None,
     ) -> None:
-        observation = await self._observe_account_if_due(coordinator, safety, context)
+        hold = self._holds_routine_reads(now)
+        observation = await self._observe_account_if_due(coordinator, safety, context, hold=hold)
         # "This run's picture of the venue is current." It is what gates
         # admitting new action: order reconciliation below, and the operator's
         # queue at the end, which claims lifecycle requests only while it is
@@ -2492,7 +2586,11 @@ class LiveApplication:
                 coordinator.poll_resting_every(
                     self._safety_net() if self._order_stream_healthy() else None
                 )
-                changed = await coordinator.tick(now)
+                changed = await (
+                    coordinator.tick(now, hold_resting_polls=True)
+                    if hold and self._order_stream_healthy()
+                    else coordinator.tick(now)
+                )
                 admission = self._decrease_admission
                 if admission is not None:
                     for symbol in {order.symbol for order in changed}:

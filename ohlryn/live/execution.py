@@ -609,6 +609,13 @@ class LiveExecutionCoordinator:
         # ``order_timeout``: the cadence for a run whose order stream is not
         # telling it about fills.
         self._resting_poll: timedelta | None = None
+        # The deadline each resting order's last routine poll set. One whose
+        # deadline is still that is due for nothing but the routine; any other
+        # path that moves it -- a recovery look, a cancel confirmation -- makes
+        # it something else without having to say so here. In memory alone:
+        # after a restart nothing is known to be routine, so nothing is held
+        # back -- see `tick(hold_resting_polls=...)`.
+        self._routine_deadlines: dict[str, datetime] = {}
 
     def poll_resting_every(self, interval: timedelta | None) -> None:
         """Set how often an order placed to rest is asked about.
@@ -939,13 +946,21 @@ class LiveExecutionCoordinator:
             await self._request_cancel_unlocked(order, now)
             return order.snapshot()
 
-    async def tick(self, now: datetime) -> tuple[ExecutionOrderSnapshot, ...]:
+    async def tick(
+        self, now: datetime, *, hold_resting_polls: bool = False
+    ) -> tuple[ExecutionOrderSnapshot, ...]:
         """Retry pending fill delivery, then reconcile due orders.
 
         The returned snapshots name orders whose local fill projection completed
         or whose venue reconciliation changed during this tick. Application
         admission can therefore resume symbol-scoped deferred work without a
         second exchange observation.
+
+        ``hold_resting_polls`` leaves out, for this tick only, a resting order
+        that is due for nothing but its routine poll -- one the venue already
+        acknowledged, still simply open, last seen on that poll. Its deadline
+        is left where it is, so the next tick asks. A submission or a cancel
+        still owed its confirmation is never held.
         """
 
         current = require_utc_datetime(now, "live execution tick now")
@@ -978,6 +993,11 @@ class LiveExecutionCoordinator:
             if not order.status.is_terminal
             and order.deadline <= current
             and self._can_ask_the_venue_about(order)
+            and not (
+                hold_resting_polls
+                and self._routine_deadlines.get(order.intent.client_order_id) == order.deadline
+                and self._listable(order)
+            )
         ]
         for group in self._resting_groups(due_client_ids):
             # Every order confirmed here moves its deadline on, so the loop
@@ -1065,6 +1085,7 @@ class LiveExecutionCoordinator:
                     # restart it is the order's age, and hours on the book would
                     # become hours between polls.
                     order.deadline = self._next_resting_poll(order, current)
+                    self._routine_deadlines[client_order_id] = order.deadline
                     order.updated_at = max(order.updated_at, current)
                     await self._save_and_flush()
                     changed[client_order_id] = order.snapshot()
@@ -1448,6 +1469,7 @@ class LiveExecutionCoordinator:
                 self._replay_unmatched_updates(order)
                 if not order.status.is_terminal:
                     order.deadline = self._next_resting_poll(order, now)
+                    self._routine_deadlines[client_order_id] = order.deadline
                     order.updated_at = max(order.updated_at, now)
                 changed[client_order_id] = order.snapshot()
                 confirmed = True
@@ -1785,6 +1807,7 @@ class LiveExecutionCoordinator:
         ]
         for client_order_id in client_order_ids:
             order = self._orders.pop(client_order_id)
+            self._routine_deadlines.pop(client_order_id, None)
             if (
                 order.order_id is not None
                 and self._client_id_by_order_id.get(order.order_id) == client_order_id

@@ -12,7 +12,11 @@ import asyncio
 import pytest
 
 from ohlryn.live import AsyncRateLimiter
-from ohlryn.live.exchange.rate_limit import AsyncRequestAdmission, LowPriorityRequestDeferred
+from ohlryn.live.exchange.rate_limit import (
+    AsyncRequestAdmission,
+    LowPriorityRequestDeferred,
+    UsedWeightAdmission,
+)
 
 
 async def test_calls_within_the_limit_are_not_delayed() -> None:
@@ -136,3 +140,78 @@ async def test_cost_request_defers_before_network_when_recovery_is_already_activ
             raise AssertionError("a deferred cost request must not reach the network")
     release_recovery.set()
     await recovery_task
+
+
+class _SteppedClock:
+    """A pacing clock that only moves when something waits on it."""
+
+    def __init__(self, now: float) -> None:
+        self.now = now
+        self.slept: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+async def test_a_weight_admission_with_nothing_observed_sends_at_once() -> None:
+    clock = _SteppedClock(1_000.0)
+    admission = UsedWeightAdmission(ceiling=1_920, window=60.0, clock=clock)
+
+    await admission.admit()
+
+    assert clock.slept == []
+
+
+async def test_a_weight_under_the_ceiling_does_not_hold_anything_back() -> None:
+    clock = _SteppedClock(1_200.5)
+    admission = UsedWeightAdmission(ceiling=1_920, window=60.0, clock=clock)
+    admission.observe(1_919, sent_at=1_200.0)
+
+    for _ in range(20):
+        await admission.admit()
+
+    assert clock.slept == []
+
+
+async def test_a_spent_window_waits_for_the_next_one_and_no_longer() -> None:
+    """Binance resets an IP's weight on the minute, so that is all there is to wait."""
+
+    clock = _SteppedClock(1_210.0)
+    admission = UsedWeightAdmission(ceiling=1_920, window=60.0, clock=clock)
+    admission.observe(1_920, sent_at=1_209.0)
+
+    await admission.admit()
+
+    assert clock.slept == [pytest.approx(50.0)]
+
+
+async def test_a_reading_from_the_window_before_does_not_hold_back_this_one() -> None:
+    """A request sent before the boundary was counted in the minute it was sent in.
+
+    Filed under the minute its answer arrived in instead, a busy minute's last
+    count would stop the first candle read after the boundary -- which, for a
+    15-minute candle, is the read the decision is waiting on.
+    """
+
+    clock = _SteppedClock(1_260.05)
+    admission = UsedWeightAdmission(ceiling=1_920, window=60.0, clock=clock)
+    admission.observe(2_300, sent_at=1_259.99)
+
+    await admission.admit()
+
+    assert clock.slept == []
+
+
+async def test_answers_arriving_out_of_order_keep_the_highest_count() -> None:
+    clock = _SteppedClock(1_230.0)
+    admission = UsedWeightAdmission(ceiling=1_920, window=60.0, clock=clock)
+    admission.observe(1_950, sent_at=1_229.0)
+    admission.observe(1_900, sent_at=1_228.0)
+
+    await admission.admit()
+
+    assert clock.slept == [pytest.approx(30.0)]

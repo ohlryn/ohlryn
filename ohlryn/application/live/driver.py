@@ -32,6 +32,7 @@ inventing behaviour rather than reproducing it:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import numbers
@@ -141,6 +142,12 @@ from ohlryn.strategy.schedule_metadata import (
 from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger("ohlryn.live")
+
+#: Candle reads one tick keeps on the wire at once. Enough that a lead-window
+#: tick over a handful of instruments reads them in a round trip or two rather
+#: than one after another; few enough that the venue's weight count comes back
+#: before many more go out, which is what the connector paces candle reads by.
+_REFRESH_CONCURRENCY = 8
 
 
 #: How a decision is spelled inside a client order id. Short and stable: the id
@@ -344,6 +351,10 @@ class LiveStrategyDriver:
         # candle buys nothing -- and on a five-second tick over an hourly
         # strategy, "nothing" was 719 requests an hour.
         self._asked_during: dict[tuple[str, timedelta], datetime] = {}
+        # Series this tick has already read, all at once at its start, so the
+        # walk across instruments does not ask for them again. Inside the lead
+        # window `_is_current` answers no on every tick and could not say so.
+        self._refreshed: set[tuple[str, timedelta]] = set()
         # A declared parameter schedule, resolved once the strategy is built.
         self._schedule: ParameterSchedule | None = None
         self._schedule_cursor: ParameterScheduleCursor | None = None
@@ -1024,6 +1035,7 @@ class LiveStrategyDriver:
         # under the same parameters -- which is the order the backtest applies
         # a schedule in too.
         self._apply_schedule()
+        await self._refresh_due()
         # Set when a ranking strategy could not read its whole universe. It
         # then enters nothing, because it cannot choose between instruments it
         # has not all read -- but what it already holds does not depend on the
@@ -1769,6 +1781,45 @@ class LiveStrategyDriver:
         closes_at = _candle_start(self._now, step) + step
         return closes_at if self._now >= closes_at - self._entry_lead else self._now
 
+    def next_lead_at(self, now: datetime, *, last_tick_at: datetime | None) -> datetime | None:
+        """When the runner must next start a tick for this strategy to decide early.
+
+        A run ticks on a fixed period whose phase has nothing to do with the
+        candle, so a five-second lead on a five-second tick got one tick inside
+        the window at a random offset -- as late as a few milliseconds before
+        the close, after which the candle reads still had to be made. This is
+        the moment the window opens, so a tick can be started there.
+
+        A window already open that no tick has started in is still owed its
+        tick, so its opening -- in the past -- is the answer, and the runner
+        starts one at once. Whether one has is the runner's to say, from when
+        it last started a tick: a tick that never reached this strategy -- the
+        run was paused -- still had its turn, and judging by this strategy's
+        own ticks instead would name the same past opening on every wait.
+        ``None`` for a strategy without a lead.
+        """
+
+        if not self._entry_lead:
+            return None
+        step = parse_timeframe(self._requirements.primary_timeframe)
+        closes_at = _candle_start(now, step) + step
+        opens_at = closes_at - self._entry_lead
+        taken = last_tick_at is not None and opens_at <= last_tick_at < closes_at
+        return opens_at + step if taken else opens_at
+
+    def lead_window_closing(self, now: datetime) -> datetime | None:
+        """The close a lead window open at ``now`` is deciding ahead of, if one is.
+
+        For the runner, which keeps its own routine venue reads out of the way
+        of a decision that has seconds to reach the venue.
+        """
+
+        if not self._entry_lead:
+            return None
+        step = parse_timeframe(self._requirements.primary_timeframe)
+        closes_at = _candle_start(now, step) + step
+        return closes_at if now >= closes_at - self._entry_lead else None
+
     def _in_lead_window(self, step: timedelta) -> bool:
         """Whether this run is inside the stretch it decides a candle early in."""
 
@@ -1811,13 +1862,58 @@ class LiveStrategyDriver:
             return False
         return held.open_time_at(-1) >= forming - step
 
+    async def _refresh_due(self) -> None:
+        """Read every series this tick needs before any instrument is decided.
+
+        Side by side rather than one instrument after another: a decision in
+        the lead window has seconds before its candle closes, and twenty-one
+        sequential round trips for seven instruments over three timeframes
+        were most of them.
+
+        A read that fails is not recorded as read, so the instrument it belongs
+        to asks again on its own turn and its failure is that instrument's
+        alone, raised and logged where it always was.
+        """
+
+        self._refreshed = set()
+        provider = self._provider
+        if provider is None:  # pragma: no cover - start binds it
+            return
+        due = [
+            (symbol, step)
+            for symbol in self._instrument_ids
+            for step in map(parse_timeframe, self._requirements.timeframes)
+            if not self._is_current(symbol, step)
+        ]
+        if len(due) < 2:
+            return
+        admission = asyncio.Semaphore(_REFRESH_CONCURRENCY)
+
+        async def read(symbol: str, step: timedelta) -> None:
+            async with admission:
+                try:
+                    await provider.refresh(symbol, step)
+                except Exception:
+                    logger.debug(
+                        "strategy %s: %s %s was not read ahead of its turn",
+                        self.strategy_id,
+                        symbol,
+                        step,
+                        exc_info=True,
+                    )
+                    return
+            self._asked_during[(symbol, step)] = _candle_start(self._now, step)
+            self._refreshed.add((symbol, step))
+
+        await asyncio.gather(*(read(symbol, step) for symbol, step in due))
+
     async def _prepare_analysis(self, symbol: str) -> None:
         provider, view = self._provider, self._view
         if provider is None or view is None:
             raise LiveConfigError("the live driver was ticked before it was started")
         for timeframe in self._requirements.timeframes:
             step = parse_timeframe(timeframe)
-            if not self._is_current(symbol, step):
+            if (symbol, step) not in self._refreshed and not self._is_current(symbol, step):
                 await provider.refresh(symbol, step)
                 self._asked_during[(symbol, step)] = _candle_start(self._now, step)
         primary = self._requirements.primary_timeframe
@@ -1870,7 +1966,7 @@ class LiveStrategyDriver:
 
         for timeframe in self._requirements.timeframes:
             step = parse_timeframe(timeframe)
-            if self._is_current(symbol, step):
+            if (symbol, step) in self._refreshed or self._is_current(symbol, step):
                 continue
             await provider.refresh(symbol, step)
             self._asked_during[(symbol, step)] = _candle_start(self._now, step)

@@ -74,7 +74,11 @@ from ohlryn.live.exchange.base import (
     UnsupportedOperation,
     floor_to_step,
 )
-from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmission
+from ohlryn.live.exchange.rate_limit import (
+    AsyncRateLimiter,
+    AsyncRequestAdmission,
+    UsedWeightAdmission,
+)
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _loads
 from ohlryn.live.models import (
     AccountBalance,
@@ -110,6 +114,16 @@ _TOO_MANY_ORDERS: Final = -1015
 _THROTTLED: Final = -1008
 _TIMESTAMP_OUTSIDE_WINDOW: Final = -1021
 _SERVER_TIME_ENDPOINT: Final = "/fapi/v1/time"
+
+# The IP's request weight per minute, as `exchangeInfo.rateLimits` published it
+# on 2026-10-06; read from there at initialization, this is only the fallback.
+# The minute is a fixed window that resets on the venue's clock.
+_IP_WEIGHT_PER_MINUTE: Final = 2_400
+_USED_WEIGHT_HEADER: Final = "x-mbx-used-weight-1m"
+# A policy, not a venue fact: the share of that minute candle reads may use
+# before they wait for the next one. The rest is left for this account's orders
+# and account reads, which are never held back, and for other bots on the IP.
+_CANDLE_WEIGHT_SHARE: Final = 0.8
 
 _ORDER_NOT_FOUND: Final = -2013
 _UNKNOWN_ERROR: Final = -1000
@@ -309,6 +323,26 @@ def _time_in_force_wire(value: Any) -> str:
     return value.value if isinstance(value, TimeInForce) else str(value)
 
 
+class _VenueClock:
+    """The venue's clock, as this client has synchronized to it.
+
+    Binance resets an IP's weight on its own minute, not the host's, so the
+    window a request falls in is read from the server-time offset.
+    """
+
+    def __init__(self, client: BinanceFuturesClient) -> None:
+        self._client = client
+
+    def time(self) -> float:
+        # The same offset `_timestamp_ms` signs with, read without going
+        # through it: that one is read once per signed attempt, and stamping
+        # every request would add reads to a clock tests and callers count.
+        return time.time() + self._client._time_offset_ms / 1000
+
+    async def sleep(self, seconds: float) -> None:
+        await asyncio.sleep(seconds)
+
+
 class BinanceFuturesClient(IExchange):
     """Binance USDⓈ-M futures account and order access.
 
@@ -340,10 +374,13 @@ class BinanceFuturesClient(IExchange):
         # fetched"; a failed fetch is not cached, so it is retried.
         self._max_leverage_cache: dict[str, int] | None = None
         self.rate_limiter: AsyncRateLimiter | None = None
-        # A 1,000-row kline costs five IP-weight units. Four such requests a
-        # second use at most half of Binance's 2,400/minute IP budget, leaving
-        # room for this account's other reads and the other bots on the host.
-        self._candle_rate_limiter = AsyncRateLimiter(max_calls=4, period=1.0)
+        # Candle reads wait only when the venue's own count says the minute is
+        # nearly spent, not at a fixed pace: a decision is waiting on them.
+        self._candle_admission = UsedWeightAdmission(
+            ceiling=int(_IP_WEIGHT_PER_MINUTE * _CANDLE_WEIGHT_SHARE),
+            window=60.0,
+            clock=_VenueClock(self),
+        )
         self._rate_limit_until_ms = 0
         self._request_admission = AsyncRequestAdmission()
         self._all_orders_fallback_alerted_symbols: set[str] = set()
@@ -424,8 +461,8 @@ class BinanceFuturesClient(IExchange):
         request_params["signature"] = self._sign(request_params)
         return request_params
 
-    def _record_rate_limit_headers(self, headers: Any) -> None:
-        """Remember the venue's own usage counters, for observability."""
+    def _record_rate_limit_headers(self, headers: Any, *, sent_at: float) -> None:
+        """Remember the venue's own usage counters, and pace candle reads by them."""
 
         if not isinstance(headers, Mapping):
             return
@@ -436,6 +473,9 @@ class BinanceFuturesClient(IExchange):
         }
         if rate_headers:
             self.last_rate_limit_headers = rate_headers
+        for key, value in rate_headers.items():
+            if key.lower() == _USED_WEIGHT_HEADER and value.isdigit():
+                self._candle_admission.observe(int(value), sent_at=sent_at)
 
     async def _request_async(
         self,
@@ -482,7 +522,7 @@ class BinanceFuturesClient(IExchange):
                     endpoint=endpoint,
                 )
             if endpoint == "/fapi/v1/klines":
-                await self._candle_rate_limiter.acquire()
+                await self._candle_admission.admit()
                 if int(time.time() * 1000) < self._rate_limit_until_ms:
                     raise BinanceRateLimited(
                         _RATE_LIMITED,
@@ -507,6 +547,7 @@ class BinanceFuturesClient(IExchange):
                 transport_params = None
             timestamp_error: BinanceAPIError | None = None
             request_started_at = time.monotonic()
+            sent_at = self._candle_admission.now()
             try:
                 async with (
                     self._request_admission.slot(low_priority=low_priority),
@@ -515,7 +556,7 @@ class BinanceFuturesClient(IExchange):
                     ) as response,
                 ):
                     content = await response.read()
-                    self._record_rate_limit_headers(response.headers)
+                    self._record_rate_limit_headers(response.headers, sent_at=sent_at)
                     if response.ok:
                         try:
                             return _loads(content)
@@ -734,6 +775,15 @@ class BinanceFuturesClient(IExchange):
             return
 
         self.exchange_info = data
+        for limit in data.get("rateLimits", ()):
+            if (
+                limit.get("rateLimitType") == "REQUEST_WEIGHT"
+                and limit.get("interval") == "MINUTE"
+                and limit.get("intervalNum") == 1
+                and isinstance(limit.get("limit"), int)
+                and limit["limit"] > 0
+            ):
+                self._candle_admission.ceiling = max(int(limit["limit"] * _CANDLE_WEIGHT_SHARE), 1)
         for symbol_data in data["symbols"]:
             prec: dict[str, str] = {
                 "quantity_step": "0",

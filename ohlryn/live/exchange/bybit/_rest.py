@@ -51,7 +51,12 @@ from ohlryn.live.exchange.base import (
     UnsupportedOperation,
     floor_to_step,
 )
-from ohlryn.live.exchange.rate_limit import AsyncRateLimiter, AsyncRequestAdmission
+from ohlryn.live.exchange.rate_limit import (
+    SYSTEM_PACING_CLOCK,
+    AsyncRateLimiter,
+    AsyncRequestAdmission,
+    PacingClock,
+)
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _dumps, _loads
 from ohlryn.live.models import (
     AccountBalance,
@@ -88,6 +93,7 @@ _RATE_LIMIT_MESSAGES: Final = ("access too frequent", "too many visits")
 _SERVER_ERRORS: Final = frozenset({10016})
 _TIMESTAMP_OUTSIDE_WINDOW: Final = 10002
 _SERVER_TIME_ENDPOINT: Final = "/v5/market/time"
+_CANDLE_ENDPOINT: Final = "/v5/market/kline"
 _ORDER_NOT_FOUND: Final = 110001
 _LEVERAGE_UNCHANGED: Final = 110043
 # Refusals that say the order was not created, from the V5 error-code page
@@ -244,6 +250,13 @@ class BybitFuturesClient(IExchange):
         self.last_rate_limit_headers: dict[str, str] = {}
         self.rate_limiter = AsyncRateLimiter(max_calls=10, period=1.0)
         self._request_admission = AsyncRequestAdmission()
+        # Candle reads are not paced ahead of time: the public endpoint carries
+        # no usage header to pace by, and a fixed pace delays the decision the
+        # reads are for. A refusal is the signal instead, and it holds every
+        # candle read -- not only the refused one -- until its back-off ends,
+        # so reads side by side do not keep walking into the same refusal.
+        self._candle_pacing: PacingClock = SYSTEM_PACING_CLOCK
+        self._candle_cooldown_until = 0.0
         self._time_offset_ms = 0
         self._time_sync_generation = 0
         self._last_time_sync_succeeded = False
@@ -389,7 +402,10 @@ class BybitFuturesClient(IExchange):
         timestamp_retry_used = False
         max_retries = 0 if endpoint == _SERVER_TIME_ENDPOINT and not signed else _MAX_RETRIES
         is_order_submission = method.upper() == "POST" and endpoint == "/v5/order/create"
+        is_candle_read = endpoint == _CANDLE_ENDPOINT
         for attempt in range(max_retries + 1):
+            if is_candle_read:
+                await self._wait_out_candle_cooldown()
             attempt_time_sync_generation = self._time_sync_generation
             query_params = dict(sorted(request_params.items())) if signed else request_params
             query_payload = None
@@ -438,6 +454,14 @@ class BybitFuturesClient(IExchange):
                     if code == _TIMESTAMP_OUTSIDE_WINDOW and signed and attempt < max_retries:
                         timestamp_error = error
                     retryable = code == _RATE_LIMITED or code in _SERVER_ERRORS
+                    candle_refused = is_candle_read and code == _RATE_LIMITED
+                    if candle_refused:
+                        # Every candle read waits this out at the top of its
+                        # next attempt -- this one, and any other, including
+                        # after this one has given up.
+                        self._candle_cooldown_until = max(
+                            self._candle_cooldown_until, self._candle_pacing.time() + rate_delay
+                        )
                     if code == _RATE_LIMITED and not retry_rate_limit:
                         raise error
                     if (
@@ -455,7 +479,8 @@ class BybitFuturesClient(IExchange):
                             attempt + 1,
                             max_retries,
                         )
-                        await asyncio.sleep(delay)
+                        if not candle_refused:
+                            await asyncio.sleep(delay)
                         if code == _RATE_LIMITED:
                             rate_delay *= 2
                         continue
@@ -495,6 +520,10 @@ class BybitFuturesClient(IExchange):
                     raise
                 await asyncio.sleep(float(2**attempt))
         raise AssertionError("unreachable")
+
+    async def _wait_out_candle_cooldown(self) -> None:
+        while (remaining := self._candle_cooldown_until - self._candle_pacing.time()) > 0:
+            await self._candle_pacing.sleep(remaining)
 
     def _request_sync(
         self,

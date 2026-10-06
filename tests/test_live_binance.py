@@ -14,7 +14,6 @@ import hmac
 import itertools
 import json
 import time
-from asyncio import sleep as real_sleep
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -719,19 +718,73 @@ async def test_a_request_weight_refusal_respects_retry_after_without_more_calls(
     assert len(session.requests) == 1
 
 
-async def test_candle_reads_are_paced_even_before_the_venue_refuses(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr("ohlryn.live.exchange.binance._rest.asyncio.sleep", real_sleep)
-    client, session = client_with([], [], [])
-    client._candle_rate_limiter = AsyncRateLimiter(max_calls=2, period=0.1)
+def _kline_answer(used_weight: int) -> FakeResponse:
+    return FakeResponse([], headers={"X-MBX-USED-WEIGHT-1M": str(used_weight)})
 
-    started = asyncio.get_running_loop().time()
-    for _ in range(3):
-        await client.fetch_ohlcv("BTC/USDT:USDT", "1d", limit=1000)
 
-    assert len(session.requests) == 3
-    assert asyncio.get_running_loop().time() - started >= 0.08
+class _VenueMinute:
+    """A venue clock ``second`` seconds into a minute that moves only when waited on."""
+
+    def __init__(self, second: float) -> None:
+        self.now = 1_700_000_040 + second
+        self.slept: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        self.now += seconds
+
+
+def _venue_minute_clock(client, *, second: float) -> list[float]:
+    clock = _VenueMinute(second)
+    client._candle_admission._clock = clock
+    return clock.slept
+
+
+async def test_candle_reads_go_out_back_to_back_while_the_ip_has_weight_to_spare() -> None:
+    """A fixed client-side pace delayed the decision the reads were for.
+
+    An incremental read costs one unit of 2,400 a minute. Waiting a quarter of
+    a second per read, whatever the venue said it had left, put an entry 1.07s
+    past the candle it was meant to precede on 2026-10-06.
+    """
+
+    client, session = client_with(*(_kline_answer(10 + index) for index in range(8)))
+    slept = _venue_minute_clock(client, second=10)
+
+    for _ in range(8):
+        await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+
+    assert len(session.requests) == 8
+    assert slept == []
+
+
+async def test_a_candle_read_waits_out_the_minute_once_the_ip_weight_nears_its_limit() -> None:
+    """The IP's budget is shared with this account's orders and other bots on the host."""
+
+    client, session = client_with(_kline_answer(1_920), _kline_answer(4))
+    slept = _venue_minute_clock(client, second=30)
+
+    await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+    await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+
+    assert len(session.requests) == 2
+    assert slept == [pytest.approx(30.0)]
+
+
+def test_the_weight_ceiling_follows_the_limit_the_venue_publishes() -> None:
+    client, _ = client_with()
+    payload = exchange_info()
+    payload["rateLimits"] = [
+        {"rateLimitType": "REQUEST_WEIGHT", "interval": "MINUTE", "intervalNum": 1, "limit": 1200},
+        {"rateLimitType": "ORDERS", "interval": "MINUTE", "intervalNum": 1, "limit": 1200},
+    ]
+
+    with_instruments(client, payload)
+
+    assert client._candle_admission.ceiling == 960
 
 
 async def test_a_refusal_that_retrying_cannot_fix_is_raised_immediately() -> None:

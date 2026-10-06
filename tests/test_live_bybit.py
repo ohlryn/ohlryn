@@ -354,6 +354,126 @@ async def test_rate_limit_error_retries_with_fresh_requests(
     assert waits == [1.0]
 
 
+class _CandlePacing:
+    """A pacing clock that yields while it waits, so another read can arrive meanwhile."""
+
+    def __init__(self) -> None:
+        self.now = 1_000.0
+        self.slept: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.slept.append(seconds)
+        until = self.now + seconds
+        await asyncio.sleep(0)
+        self.now = max(self.now, until)
+
+
+def _candles_refused() -> FakeResponse:
+    return FakeResponse({"retCode": 10006, "retMsg": "Too many visits"})
+
+
+def _candles() -> FakeResponse:
+    return ok({"list": []})
+
+
+def _stamp_requests(session: FakeSession, pacing: _CandlePacing) -> list[tuple[str, float]]:
+    sent: list[tuple[str, float]] = []
+    request = session.request
+
+    def stamped(method, url, *args, **kwargs):
+        sent.append((str(url).rsplit("/v5/", 1)[-1], pacing.now))
+        return request(method, url, *args, **kwargs)
+
+    session.request = stamped  # type: ignore[method-assign]
+    return sent
+
+
+async def test_a_refused_candle_read_holds_every_candle_read_until_it_eases() -> None:
+    """Bybit refuses candle reads at a close, and only by refusing them.
+
+    Its public candle endpoint carries no usage header, so there is nothing to
+    pace by beforehand. What there is, is the refusal: on 2026-09-20..10-06 every
+    10006 a Bybit bot logged was on `/v5/market/kline`, 5-13s after a 15m close.
+    Each refused read used to back off alone while the next one went straight
+    into the same refusal; side by side reads would make that a herd.
+    """
+
+    client, session = client_with(_candles_refused(), _candles(), _candles())
+    pacing = _CandlePacing()
+    client._candle_pacing = pacing
+    sent = _stamp_requests(session, pacing)
+
+    async def first() -> None:
+        await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+
+    async def meanwhile() -> None:
+        while not sent:
+            await asyncio.sleep(0)
+        await client.fetch_ohlcv("ETH/USDT:USDT", "15m", limit=3)
+
+    await asyncio.gather(first(), meanwhile())
+
+    assert sent[0] == ("market/kline", 1_000.0)
+    assert [at for _, at in sent[1:]] == [1_001.0, 1_001.0]
+
+
+async def test_candle_reads_are_not_paced_once_the_refusal_has_eased() -> None:
+    client, session = client_with(_candles_refused(), _candles(), _candles(), _candles())
+    pacing = _CandlePacing()
+    client._candle_pacing = pacing
+    sent = _stamp_requests(session, pacing)
+
+    await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+    slept = list(pacing.slept)
+    for _ in range(2):
+        await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+
+    assert slept == [1.0]
+    assert pacing.slept == slept
+    assert len(sent) == 4
+
+
+async def test_a_candle_read_that_gives_up_still_holds_the_next_one() -> None:
+    """The last refusal is as much news about the next second as the first was."""
+
+    from ohlryn.live.exchange.bybit._rest import _MAX_RETRIES
+
+    refusals = [_candles_refused() for _ in range(_MAX_RETRIES + 1)]
+    client, session = client_with(*refusals, _candles())
+    pacing = _CandlePacing()
+    client._candle_pacing = pacing
+    sent = _stamp_requests(session, pacing)
+
+    with pytest.raises(ExchangeRateLimited):
+        await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+    gave_up_at = pacing.now
+    await client.fetch_ohlcv("ETH/USDT:USDT", "15m", limit=3)
+
+    assert sent[-1][1] > gave_up_at
+
+
+async def test_an_account_read_is_not_held_by_a_candle_refusal() -> None:
+    client, session = client_with(_candles_refused(), ok({"list": []}), _candles())
+    pacing = _CandlePacing()
+    client._candle_pacing = pacing
+    sent = _stamp_requests(session, pacing)
+
+    async def candles() -> None:
+        await client.fetch_ohlcv("BTC/USDT:USDT", "15m", limit=3)
+
+    async def positions() -> None:
+        while not sent:
+            await asyncio.sleep(0)
+        await client.get_positions()
+
+    await asyncio.gather(candles(), positions())
+
+    assert ("position/list", 1_000.0) in sent
+
+
 async def test_low_priority_rate_limit_refusal_does_not_retry() -> None:
     client, session = client_with(FakeResponse({"retCode": 10006, "retMsg": "Too many visits"}))
 

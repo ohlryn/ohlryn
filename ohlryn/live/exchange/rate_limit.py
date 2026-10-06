@@ -99,6 +99,67 @@ class AsyncRateLimiter:
             return True
 
 
+class UsedWeightAdmission:
+    """Holds a request back only while the venue says this window is nearly spent.
+
+    For a venue that answers every request with how much of a fixed window's
+    request weight the caller's IP has used. A count fixed in advance has to
+    assume the worst request and every other caller on the IP at once, and so
+    waits when nothing is close to a limit; the venue's own count is what is
+    actually left.
+
+    A reading is filed under the window its request was *sent* in. The venue
+    counted it no later than that, so the worst a reading straddling the
+    boundary can do is undercount the new window -- whereas filing it by
+    arrival would carry a spent window's count into a fresh one and hold the
+    first request after the boundary for a whole window.
+
+    Nothing observed in the current window admits at once. The venue's refusal
+    (429, or a ban) remains the backstop, and is handled by the caller.
+    """
+
+    def __init__(self, *, ceiling: int, window: float, clock: PacingClock | None = None) -> None:
+        if ceiling <= 0 or window <= 0:
+            raise ValueError("a weight admission needs a positive ceiling and window")
+        self.ceiling = ceiling
+        self.window = window
+        self._clock = clock or SYSTEM_PACING_CLOCK
+        self._observed_window: int | None = None
+        self._used = 0
+
+    def now(self) -> float:
+        """The clock this admission reads, for stamping when a request was sent."""
+
+        return self._clock.time()
+
+    def observe(self, used: int, *, sent_at: float) -> None:
+        """Record the venue's count from the answer to a request sent at ``sent_at``."""
+
+        window = int(sent_at // self.window)
+        if self._observed_window is None or window > self._observed_window:
+            self._observed_window, self._used = window, used
+        elif window == self._observed_window:
+            self._used = max(self._used, used)
+
+    async def admit(self) -> None:
+        """Return when a request may go out, waiting out the window if it is spent."""
+
+        while True:
+            now = self._clock.time()
+            window = int(now // self.window)
+            if window != self._observed_window or self._used < self.ceiling:
+                return
+            remaining = (window + 1) * self.window - now
+            logger.warning(
+                "venue request weight %d of this window reached the %d ceiling, "
+                "waiting %.2fs for the next one",
+                self._used,
+                self.ceiling,
+                remaining,
+            )
+            await self._clock.sleep(remaining)
+
+
 class AsyncRequestAdmission:
     """Serialize connector requests while giving account recovery first claim.
 
@@ -146,4 +207,5 @@ __all__ = [
     "LowPriorityRequestDeferred",
     "PacingClock",
     "SystemPacingClock",
+    "UsedWeightAdmission",
 ]
