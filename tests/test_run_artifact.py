@@ -1306,3 +1306,25 @@ def test_native_price_input_declarations_are_optional_immutable_and_reader_valid
     _rewrite_manifest(path, lambda m: m.update(price_inputs=[{"strategy_id": "alpha"}]))
     with pytest.raises(ValueError, match="price input"):
         ArtifactReader().read(path)
+
+
+def test_optional_price_declaration_preserves_legacy_positional_manifest_constructor():
+    from ohlryn.backtest import RunManifest
+    from ohlryn.backtest.artifacts import BackendIdentity
+
+    original = _manifest()
+    backend = BackendIdentity("legacy.rust", "1")
+    restored = RunManifest(
+        original.run_id,
+        original.created_at,
+        original.spec,
+        original.strategy_fingerprints,
+        original.data_fingerprints,
+        original.schedule_fingerprints,
+        original.schedule_sources,
+        original.series_fingerprints,
+        backend,
+        None,
+    )
+    assert restored.backend == backend
+    assert restored.price_inputs == ()

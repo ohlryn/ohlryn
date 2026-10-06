@@ -162,7 +162,7 @@ class RunManifest:
     series_fingerprints: Mapping[str, str] = field(default_factory=dict)
     # Native input declarations needed to reconstruct the producer digest without
     # importing strategy code. Omitted for historical and Python artifacts.
-    price_inputs: Sequence[Mapping[str, Any]] = field(default_factory=tuple)
+    price_inputs: Sequence[Mapping[str, Any]] = field(default_factory=tuple, kw_only=True)
     # Absence preserves the v1 built-in Python representation byte for byte.
     # External producers must name themselves; this field is content-hashed.
     backend: BackendIdentity | None = None
