@@ -48,6 +48,7 @@ from ohlryn.live import (
     OrderSide,
     PositionExpectation,
 )
+from ohlryn.live._quantity import quantity_difference, quantity_total
 from ohlryn.models.trade import Order, OrderType, PositionEffect, PositionSide, Trade
 
 logger = logging.getLogger("ohlryn.live")
@@ -134,7 +135,9 @@ class LivePositionLedger:
     def net(self, pair: str) -> float:
         """The signed quantity every strategy together holds of one instrument."""
 
-        return sum(trade.current_amount * trade.side.value for trade in self.positions(pair))
+        return quantity_total(
+            trade.current_amount * trade.side.value for trade in self.positions(pair)
+        )
 
     def expectation(self, pair: str) -> PositionExpectation | None:
         """The account position implied by every strategy's durable ledger."""
@@ -395,7 +398,7 @@ class LivePositionLedger:
         ledger never converts it into a strategy position or order command.
         """
 
-        return _signed(observed) - self.net(pair)
+        return quantity_difference(_signed(observed), self.net(pair))
 
     async def record_residual_evidence(
         self,

@@ -1,6 +1,9 @@
 """Authoritative live costs survive the asynchronous exchange-ledger boundary."""
 
+import sqlite3
 from datetime import UTC, datetime, timedelta
+
+import pytest
 
 from ohlryn.application.live.cost_backfill import backup_sqlite, run_cost_backfill
 from ohlryn.application.live.cost_ledger import LiveCostLedger
@@ -11,7 +14,7 @@ from ohlryn.application.live.observation import (
     RuntimeObservationRecorder,
 )
 from ohlryn.application.live.position_ledger import LivePositionLedger
-from ohlryn.application.live.trade_store import SqliteTradeStore
+from ohlryn.application.live.trade_store import SqliteTradeStore, read_live_trade_snapshot
 from ohlryn.live import ExchangeExecution, ObservedCostEvent, OrderSide
 from ohlryn.live.errors import BinanceAPIError
 
@@ -117,6 +120,247 @@ class BackfillLedger(FundingLedger):
     ) -> list[ExchangeExecution]:
         self.requests.append((symbol, f"{start_date.isoformat()}:{end_date.isoformat()}"))
         return await ExecutionLedger.get_executions(self, symbol, "venue-order-1")
+
+
+@pytest.mark.parametrize("ambiguous", [False, True])
+async def test_backfill_ownership_counts_trades_instead_of_partial_fill_rows(tmp_path, ambiguous):
+    pair = "BTC/USDT:USDT"
+    at = datetime(2026, 10, 6, tzinfo=UTC)
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    ledger = LivePositionLedger(store)
+    try:
+        for index, quantity in enumerate((0.3, 0.5)):
+            owner = "momentum" if not ambiguous or index == 0 else "other"
+            client_id = owner
+            await ledger.apply_fill(
+                pair=pair,
+                strategy_id=owner,
+                side=OrderSide.BUY,
+                quantity=quantity,
+                price=100,
+                at=at + timedelta(seconds=index),
+                order_id="venue-order",
+                client_order_id=client_id,
+                event_id=f"{client_id}:{index}",
+                cumulative_filled_quantity=quantity if ambiguous else (0.3, 0.8)[index],
+                fees=(0.1, 0.2)[index],
+                terminal=ambiguous or index == 1,
+            )
+        execution = ExchangeExecution(
+            symbol="BTCUSDT",
+            order_id="venue-order",
+            execution_id="execution-1",
+            price=100,
+            amount=0.8,
+            quote_amount=80,
+            commission=0.7,
+            commission_asset="USDT",
+            realized_pnl=0,
+            side=OrderSide.BUY,
+            is_maker=False,
+        )
+        for _ in range(2):
+            result = await store.ingest_backfill_commissions(
+                exchange="binance",
+                executions=[execution],
+                symbols={"BTCUSDT": pair},
+                available_order_keys={(pair, "venue-order")},
+                unavailable_order_keys=set(),
+                observed_at=at + timedelta(minutes=1),
+            )
+            assert result == ((0, 1) if ambiguous else (1, 0))
+        if ambiguous:
+            assert (await store.cost_reconcile_snapshot()).pending == 1
+            snapshots = await read_live_trade_snapshot(path)
+            assert all(cost.commission is None for _trade, cost in snapshots)
+        else:
+            (trade,) = await store.get_trades()
+            assert trade.current_amount == 0.8
+            assert trade.fees == 0.7
+            assert [order.amount for order in trade.orders] == [0.3, 0.5]
+            assert sum(order.fees for order in trade.orders) == 0.7
+            assert await store.notification_total_fee(trade.id) == 0.7
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("backfilled", [False, True])
+@pytest.mark.parametrize("funded", [False, True])
+async def test_nonterminal_fill_invalidates_existing_cost_confirmation_without_creating_one(
+    tmp_path, backfilled, funded
+):
+    pair = "BTC/USDT:USDT"
+    at = datetime(2026, 10, 6, tzinfo=UTC)
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    ledger = LivePositionLedger(store)
+    try:
+
+        async def fill(quantity, cumulative, fee):
+            return await ledger.apply_fill(
+                pair=pair,
+                strategy_id="momentum",
+                side=OrderSide.BUY,
+                quantity=quantity,
+                price=100,
+                at=at,
+                order_id="venue-order",
+                client_order_id="managed",
+                event_id=f"managed:{cumulative}",
+                cumulative_filled_quantity=cumulative,
+                fees=fee,
+                terminal=False,
+            )
+
+        first = ExchangeExecution(
+            symbol="BTCUSDT",
+            order_id="venue-order",
+            execution_id="execution-1",
+            price=100,
+            amount=0.3,
+            quote_amount=30,
+            commission=0.7,
+            commission_asset="USDT",
+            realized_pnl=0,
+            side=OrderSide.BUY,
+            is_maker=False,
+        )
+
+        async def backfill(executions):
+            await store.ingest_backfill_commissions(
+                exchange="binance",
+                executions=executions,
+                symbols={"BTCUSDT": pair},
+                available_order_keys={(pair, "venue-order")},
+                unavailable_order_keys=set(),
+                observed_at=at + timedelta(minutes=1),
+            )
+
+        trade = await fill(0.3, 0.3, 0.7)
+        if funded:
+            await store.record_position_residual(symbol=pair, observed_at=at, residual=0)
+            assert await store.ingest_funding_events(
+                exchange="binance",
+                events=[
+                    ObservedCostEvent(
+                        exchange="binance",
+                        symbol="BTCUSDT",
+                        event_type="funding_fee",
+                        event_id="funding-1",
+                        amount=0.4,
+                        asset="USDT",
+                        event_time=at,
+                    )
+                ],
+                symbols={"BTCUSDT": pair},
+                observed_at=at,
+            ) == (1, 0)
+        if backfilled:
+            await backfill([first])
+            assert await store.notification_total_fee(trade.id) == 0.7
+            with sqlite3.connect(path) as broken:
+                broken.execute(
+                    "CREATE TRIGGER reject_partial BEFORE INSERT ON orders "
+                    "WHEN NEW.amount = 0.5 BEGIN SELECT RAISE(ABORT, 'partial rejected'); END"
+                )
+            with pytest.raises(sqlite3.IntegrityError, match="partial rejected"):
+                await fill(0.5, 0.8, 0.2)
+            assert ledger.position(pair, "momentum").current_amount == 0.3
+            assert await store.notification_total_fee(trade.id) == 0.7
+            with sqlite3.connect(path) as repaired:
+                repaired.execute("DROP TRIGGER reject_partial")
+        await fill(0.5, 0.8, 0.2)
+        (persisted,) = await store.get_trades()
+        assert persisted.current_amount == 0.8
+        assert persisted.fees == pytest.approx(0.9)
+        assert persisted.funding_fee == (0.4 if funded else 0)
+        assert [order.fees for order in persisted.orders] == [0.7, 0.2]
+        assert await store.notification_total_fee(trade.id) is None
+        assert (await store.cost_reconcile_snapshot()).pending == int(backfilled)
+        if backfilled:
+            from dataclasses import replace
+
+            await backfill(
+                [
+                    first,
+                    replace(
+                        first,
+                        execution_id="execution-2",
+                        amount=0.5,
+                        quote_amount=50,
+                        commission=0.2,
+                    ),
+                ]
+            )
+            # A redelivery of the same projected fill must keep the new confirmation.
+            await fill(0.5, 0.8, 0.2)
+            assert await store.notification_total_fee(trade.id) == pytest.approx(0.9)
+            assert (await store.cost_reconcile_snapshot()).pending == 0
+        store.close()
+        store = SqliteTradeStore(path)
+        (restored,) = await store.get_trades()
+        assert restored.current_amount == 0.8
+        assert [order.amount for order in restored.orders] == [0.3, 0.5]
+        assert restored.fees == pytest.approx(0.9)
+        assert restored.funding_fee == (0.4 if funded else 0)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("terminal_failure", [False, True])
+async def test_nonterminal_fill_preserves_existing_cost_retry_and_failure_gates(
+    tmp_path, terminal_failure
+):
+    at = datetime(2026, 10, 6, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    try:
+
+        async def fill(quantity, cumulative, terminal):
+            await ledger.apply_fill(
+                pair="BTC/USDT:USDT",
+                strategy_id="momentum",
+                side=OrderSide.BUY,
+                quantity=quantity,
+                price=100,
+                at=at,
+                order_id="venue-order",
+                client_order_id="managed",
+                event_id=f"managed:{cumulative}",
+                cumulative_filled_quantity=cumulative,
+                terminal=terminal,
+            )
+
+        await fill(0.3, 0.3, True)
+        (job,) = await store.claim_due_commission_jobs(
+            now=at, scheduled_before=at, limit=10, lease=timedelta(minutes=1)
+        )
+        await store.defer_commission_reconcile(
+            job,
+            next_attempt_at=at + timedelta(minutes=15),
+            error="rate limited",
+            terminal=terminal_failure,
+        )
+        await fill(0.5, 0.8, False)
+        assert (
+            await store.claim_due_commission_jobs(
+                now=at + timedelta(minutes=1),
+                scheduled_before=at + timedelta(minutes=1),
+                limit=10,
+                lease=timedelta(minutes=1),
+            )
+            == ()
+        )
+        due = await store.claim_due_commission_jobs(
+            now=at + timedelta(minutes=15),
+            scheduled_before=at + timedelta(minutes=15),
+            limit=10,
+            lease=timedelta(minutes=1),
+        )
+        assert len(due) == (0 if terminal_failure else 1)
+    finally:
+        store.close()
 
 
 class FallbackFundingLedger(FundingLedger):

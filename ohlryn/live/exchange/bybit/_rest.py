@@ -28,6 +28,7 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from ohlryn.data.timeframes import parse_timeframe
+from ohlryn.live._quantity import quantity_total
 from ohlryn.live.catalog import (
     InstrumentCatalogEntry,
     InstrumentCatalogSnapshot,
@@ -1303,7 +1304,7 @@ class BybitFuturesClient(IExchange):
         )
         if any(execution.order_id != order.order_id for execution in executions):
             raise ValueError("Bybit execution lookup identity disagrees with the order")
-        quantity = sum(execution.amount for execution in executions)
+        quantity = quantity_total(execution.amount for execution in executions)
         quote = sum(execution.quote_amount for execution in executions)
         if (
             quantity < order.exec_qty

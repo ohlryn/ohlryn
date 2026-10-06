@@ -34,6 +34,7 @@ from ohlryn.live import (
     ExecutionRepository,
     ExecutionStatus,
 )
+from ohlryn.live._quantity import quantity_difference
 from ohlryn.models.trade import OrderType, Trade
 
 
@@ -283,14 +284,24 @@ class TelegramNotifier:
             finally:
                 store.close()
             matches = [
-                (trade, order)
+                trade
                 for trade in trades
-                for order in trade.orders
-                if order.client_order_id == event.client_order_id
+                if any(order.client_order_id == event.client_order_id for order in trade.orders)
             ]
             if len(matches) != 1:
                 raise RuntimeError(f"fill has no unique trade/order for {event.event_id}")
-            trade, order = matches[0]
+            trade = matches[0]
+            fills = [o for o in trade.orders if o.client_order_id == event.client_order_id]
+            # Later increments can already be durable when an older outbox
+            # event is replayed. Its cumulative watermark identifies its fill.
+            # A legacy single row or a capped excess close still uses that row.
+            order = fills[-1]
+            remaining = event.cumulative_filled_quantity
+            for candidate in fills:
+                remaining = quantity_difference(remaining, candidate.amount)
+                if remaining <= 0:
+                    order = candidate
+                    break
             if trade.strategy_id is not None and trade.strategy_id in self._strategy_names:
                 trade.set_custom_data(
                     "live_notification_name", self._strategy_names[trade.strategy_id]

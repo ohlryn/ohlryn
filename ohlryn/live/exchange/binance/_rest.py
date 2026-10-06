@@ -51,6 +51,7 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from ohlryn.data.timeframes import parse_timeframe
+from ohlryn.live._quantity import quantity_total
 from ohlryn.live.catalog import (
     InstrumentCatalogEntry,
     InstrumentCatalogSnapshot,
@@ -1148,7 +1149,6 @@ class BinanceFuturesClient(IExchange):
     def _fills_from_trades(trades: list[Mapping[str, Any]]) -> dict[str, Any]:
         """Aggregate raw fill rows into the totals an order reports."""
 
-        exec_qty = 0.0
         exec_quote = 0.0
         commission = 0.0
         commission_asset = ""
@@ -1158,14 +1158,13 @@ class BinanceFuturesClient(IExchange):
             price = float(trade["price"])
             quote_qty = _float_field(trade, "quoteQty", price * qty)
             trade_commission = _float_field(trade, "commission")
-            exec_qty += qty
             exec_quote += quote_qty
             commission += trade_commission
             fills.append(OrderFill(qty=qty, price=price, commission=trade_commission))
             if not commission_asset:
                 commission_asset = trade.get("commissionAsset", "")
         return {
-            "exec_qty": exec_qty,
+            "exec_qty": quantity_total(fill.qty for fill in fills),
             "exec_quote": exec_quote,
             "commission": commission,
             "commission_asset": commission_asset,

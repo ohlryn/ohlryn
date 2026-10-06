@@ -478,9 +478,20 @@ class PortfolioRebalancer:
             elif order.position_effect in (PositionEffect.REDUCE, PositionEffect.CLOSE):
                 amount -= Decimal(str(order.amount))
                 recorded -= order.amount
-        if position.current_amount not in (recorded, float(amount)):
-            raise PortfolioTargetError(f"incomplete fill history for {position.pair}")
-        return float(amount)
+        decimal_amount = float(amount)
+        current = position.current_amount
+        if current in (recorded, decimal_amount):
+            return decimal_amount
+        # Legacy fills can differ from the lot-aligned current quantity by a
+        # few float steps. Preserve current in that case: flooring a noisy
+        # history total just below it could otherwise leave an entire lot.
+        if math.isfinite(current) and any(
+            math.isfinite(total)
+            and abs(current - total) <= 4 * max(math.ulp(current), math.ulp(total))
+            for total in (recorded, decimal_amount)
+        ):
+            return current
+        raise PortfolioTargetError(f"incomplete fill history for {position.pair}")
 
     async def _order(
         self,

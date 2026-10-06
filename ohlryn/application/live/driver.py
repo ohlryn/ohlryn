@@ -4005,11 +4005,16 @@ def _tag(row: Mapping[str, Any]) -> str | None:
 
 #: How far a ledger amount may sit under a whole lot and still be that lot: the
 #: residue a float sum leaves, never a quantity anyone decided.
-_FLOAT_RESIDUE = 1e-9
+_FLOAT_RESIDUE_ULPS = 4
 
 
 def _is_float_residue_of(lot: float, held: float) -> bool:
-    return lot >= held and math.isclose(lot, held, rel_tol=_FLOAT_RESIDUE, abs_tol=0.0)
+    return (
+        math.isfinite(lot)
+        and math.isfinite(held)
+        and lot >= held
+        and lot - held <= _FLOAT_RESIDUE_ULPS * max(math.ulp(lot), math.ulp(held))
+    )
 
 
 def _shortfall_marker(wanted: str, amount: float) -> str:
@@ -4051,9 +4056,14 @@ def _protected_amount(market: Any, symbol: str, held: float) -> float:
 
     floored = float(market.round_amount_down(symbol, held))
     if floored < held:
-        lifted = float(market.round_amount_down(symbol, held * (1 + _FLOAT_RESIDUE)))
-        if lifted > floored and _is_float_residue_of(lifted, held):
-            return lifted
+        # Probe adjacent floats in order, stopping at the first normal lot.
+        # A relative uplift grows with the holding and can skip several lots.
+        probe = held
+        for _ in range(_FLOAT_RESIDUE_ULPS):
+            probe = math.nextafter(probe, math.inf)
+            lifted = float(market.round_amount_down(symbol, probe))
+            if lifted > floored:
+                return lifted if _is_float_residue_of(lifted, held) else floored
     return floored
 
 

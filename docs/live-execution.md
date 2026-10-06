@@ -166,6 +166,23 @@ count or move the watermark backwards. By default, a market-order partial fill
 is deferred until a terminal cumulative observation, preserving migration
 parity.
 
+Each applied fill increment is retained, including increments with the same
+client order ID. SQLite `orders.fill_index` records its sequence within that
+order: reopening and saving the trade updates those same rows, and later fills
+append rows. The trade and delivery watermark commit atomically. Confirmed
+commission is checked against the venue order quantity once and assigned to
+the first fill row, so multiple fills do not duplicate the order's total fee.
+
+Opening an older database adds `fill_index=0` before updating the unique index;
+lost historical fills are not inferred. Read-only snapshots support both shapes.
+Older writers' two-column upserts cannot write the upgraded index: rolling the
+writer back requires restoring its pre-upgrade database backup as well.
+
+Venue protection probes at most four adjacent floats above the holding in order,
+accepting only the first normalized lot within representational noise. It does
+not grow quantities by a relative percentage, and real fractional remainders
+remain floored. The existing account-level stop reduce-only policy is unchanged.
+
 Updates that arrive with only a venue order ID before the REST acknowledgement
 are checkpointed for 30 seconds and replayed when identity becomes known, but
 only for partial or filled observations while this coordinator owns a pending

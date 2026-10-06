@@ -601,6 +601,257 @@ async def test_saving_a_trade_again_does_not_grow_its_orders(tmp_path: Path) -> 
     store.close()
 
 
+async def test_partial_order_fills_and_confirmed_fees_survive_restart_and_resave(tmp_path):
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.application.live.trade_store import read_open_trades, read_trades_snapshot
+    from ohlryn.live import OrderSide
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    try:
+        ledger = LivePositionLedger(store)
+
+        async def fill(label, side, amount, cumulative, fee, *, terminal=False):
+            return await ledger.apply_fill(
+                pair="BTC/USDT:USDT",
+                strategy_id="momentum",
+                side=side,
+                quantity=amount,
+                price=100,
+                at=_ENTRY,
+                order_id=label,
+                client_order_id=label,
+                fees=fee,
+                event_id=f"{label}:{cumulative}",
+                cumulative_filled_quantity=cumulative,
+                terminal=terminal,
+            )
+
+        await fill("entry", OrderSide.BUY, 0.3, 0.3, 7)
+        await fill("entry", OrderSide.BUY, 0.5, 0.8, 9, terminal=True)
+        store = _reopened(path, store)
+        ledger = LivePositionLedger(store)
+        await ledger.restore()
+        trade = ledger.position("BTC/USDT:USDT", "momentum")
+        assert trade.current_amount == 0.8
+        assert [order.amount for order in trade.orders] == [0.3, 0.5]
+        assert trade.fees == 16
+        await store.save_trade(trade)
+        await store.save_trade(trade)
+        await fill("exit", OrderSide.SELL, 0.3, 0.3, 2)
+        await fill("exit", OrderSide.SELL, 0.4, 0.7, 3)
+        await fill("exit", OrderSide.SELL, 0.4, 0.7, 3)
+        (snapshot,) = await read_open_trades(path)
+        assert snapshot.current_amount == 0.1
+        assert [order.amount for order in snapshot.orders] == [0.3, 0.5, 0.3, 0.4]
+        assert snapshot.fees == 21
+        store = _reopened(path, store)
+        ledger = LivePositionLedger(store)
+        await ledger.restore()
+        closed = await fill("exit", OrderSide.SELL, 0.1, 0.8, 1, terminal=True)
+        await fill("exit", OrderSide.SELL, 0.1, 0.8, 1, terminal=True)
+        assert ledger.position("BTC/USDT:USDT", "momentum") is None
+        assert [order.position_effect for order in closed.orders] == [
+            PositionEffect.OPEN,
+            PositionEffect.ADD,
+            PositionEffect.REDUCE,
+            PositionEffect.REDUCE,
+            PositionEffect.CLOSE,
+        ]
+        assert closed.current_amount == 0
+        assert closed.fees == 22
+        jobs = await store.claim_due_commission_jobs(
+            now=_ENTRY + timedelta(minutes=1),
+            scheduled_before=_ENTRY + timedelta(minutes=1),
+            limit=10,
+            lease=timedelta(minutes=1),
+        )
+        assert len(jobs) == 2
+        for job in jobs:
+            assert await store.commission_expected_quantity(job) == 0.8
+            await store.complete_commission_reconcile(
+                job,
+                exchange="binance",
+                events=[
+                    ObservedCostEvent(
+                        exchange="binance",
+                        symbol="BTCUSDT",
+                        event_type="commission",
+                        event_id=f"fee:{job.venue_order_id}",
+                        amount=2.5 if job.venue_order_id == "entry" else 0.7,
+                        asset="USDT",
+                        event_time=_ENTRY,
+                        order_id=job.venue_order_id,
+                    )
+                ],
+                observed_at=_ENTRY + timedelta(minutes=1),
+            )
+        # A stale in-memory trade must not overwrite the confirmed order costs.
+        await store.save_trade(closed)
+        await store.save_trade(closed)
+        store = _reopened(path, store)
+        for restored in (
+            (await store.get_trades())[0],
+            (await read_trades_snapshot(path))[0],
+            (await read_live_trade_snapshot(path))[0][0],
+        ):
+            assert [order.amount for order in restored.orders] == [0.3, 0.5, 0.3, 0.4, 0.1]
+            assert restored.fees == pytest.approx(3.2)
+            assert sum(order.fees for order in restored.orders) == pytest.approx(3.2)
+            assert sum(o.fees for o in restored.orders if o.order_id == "entry") == 2.5
+            assert sum(o.fees for o in restored.orders if o.order_id == "exit") == 0.7
+    finally:
+        store.close()
+
+
+async def test_a_later_fill_invalidates_old_confirmed_costs_before_saving(tmp_path):
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.live import OrderSide
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    try:
+
+        async def fill(quantity, cumulative, fees):
+            await ledger.apply_fill(
+                pair="BTC/USDT:USDT",
+                strategy_id="momentum",
+                side=OrderSide.BUY,
+                quantity=quantity,
+                price=100,
+                at=_ENTRY,
+                order_id="entry",
+                client_order_id="entry",
+                event_id=f"entry:{cumulative}",
+                cumulative_filled_quantity=cumulative,
+                fees=fees,
+                terminal=True,
+            )
+
+        await fill(0.3, 0.3, 7)
+        (job,) = await store.claim_due_commission_jobs(
+            now=_ENTRY + timedelta(minutes=1),
+            scheduled_before=_ENTRY + timedelta(minutes=1),
+            limit=10,
+            lease=timedelta(minutes=1),
+        )
+        await store.complete_commission_reconcile(
+            job,
+            exchange="binance",
+            events=[
+                ObservedCostEvent(
+                    exchange="binance",
+                    symbol="BTCUSDT",
+                    event_type="commission",
+                    event_id="fee-1",
+                    amount=0.5,
+                    asset="USDT",
+                    event_time=_ENTRY,
+                    order_id="entry",
+                )
+            ],
+            observed_at=_ENTRY + timedelta(minutes=1),
+        )
+        await ledger.restore()
+        await fill(0.5, 0.8, 9)
+        (persisted,) = await store.get_trades()
+        assert persisted.current_amount == 0.8
+        assert [order.fees for order in persisted.orders] == [0.5, 9]
+        assert persisted.fees == 9.5
+    finally:
+        store.close()
+
+
+async def test_legacy_order_identity_is_upgraded_before_a_later_partial_fill(tmp_path):
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    trade = _trade(amount=0.3, stake_amount=30)
+    trade.add_order(_order(amount=0.3, stake_amount=30))
+    await store.save_trade(trade)
+    store.close()
+    with sqlite3.connect(path) as legacy:
+        legacy.execute("DROP INDEX orders_identity")
+        legacy.execute("ALTER TABLE orders DROP COLUMN fill_index")
+        legacy.execute("CREATE UNIQUE INDEX orders_identity ON orders (trade_id, client_order_id)")
+        before = legacy.execute("SELECT id, amount FROM orders").fetchall()
+    read_only = SqliteTradeStore(path, read_only=True)
+    try:
+        assert (await read_only.get_trades())[0].orders[0].amount == 0.3
+    finally:
+        read_only.close()
+    store = SqliteTradeStore(path)
+    try:
+        (restored,) = await store.get_trades()
+        await store.save_trade(restored)
+        restored.add_order(_order(position_effect=PositionEffect.ADD, amount=0.5, stake_amount=50))
+        await store.save_trade(restored)
+        await store.save_trade(restored)
+        store = _reopened(path, store)
+        (saved,) = await store.get_trades()
+        assert saved.current_amount == 0.8
+        assert [order.amount for order in saved.orders] == [0.3, 0.5]
+        # A real later increment can repeat the prior timestamp and quantity.
+        saved.add_order(_order(position_effect=PositionEffect.ADD, amount=0.5, stake_amount=50))
+        await store.save_trade(saved)
+        await store.save_trade(saved)
+        store = _reopened(path, store)
+        (saved,) = await store.get_trades()
+        assert saved.current_amount == 1.3
+        assert [order.amount for order in saved.orders] == [0.3, 0.5, 0.5]
+        with sqlite3.connect(path) as rows:
+            assert (
+                rows.execute("SELECT id, amount FROM orders ORDER BY id").fetchall()[0] == before[0]
+            )
+    finally:
+        store.close()
+
+
+async def test_a_later_partial_fill_rolls_back_its_rows_and_watermark_together(tmp_path):
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.live import OrderSide
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    ledger = LivePositionLedger(store)
+    try:
+
+        async def fill(quantity, cumulative):
+            await ledger.apply_fill(
+                pair="BTC/USDT:USDT",
+                strategy_id="momentum",
+                side=OrderSide.BUY,
+                quantity=quantity,
+                price=100,
+                at=_ENTRY,
+                order_id="entry",
+                client_order_id="entry",
+                event_id=f"entry:{cumulative}",
+                cumulative_filled_quantity=cumulative,
+            )
+
+        await fill(0.3, 0.3)
+        with sqlite3.connect(path) as broken:
+            broken.execute(
+                "CREATE TRIGGER reject_partial BEFORE INSERT ON orders "
+                "WHEN NEW.amount = 0.5 BEGIN SELECT RAISE(ABORT, 'partial rejected'); END"
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="partial rejected"):
+            await fill(0.5, 0.8)
+        assert ledger.position("BTC/USDT:USDT", "momentum").current_amount == 0.3
+        (persisted,) = await store.get_trades()
+        assert persisted.current_amount == 0.3
+        assert [order.amount for order in persisted.orders] == [0.3]
+        assert not await store.fill_projection_applied(
+            event_id="entry:0.8", client_order_id="entry", cumulative_quantity=0.8
+        )
+        with sqlite3.connect(path) as repaired:
+            repaired.execute("DROP TRIGGER reject_partial")
+        await fill(0.5, 0.8)
+        assert (await store.get_trades())[0].current_amount == 0.8
+    finally:
+        store.close()
+
+
 async def test_partial_commission_reconcile_keeps_trade_fee_until_every_order_is_known(
     tmp_path: Path,
 ) -> None:

@@ -41,6 +41,7 @@ from pathlib import Path
 from typing import Any, TypeVar
 
 from ohlryn.live import ExchangeExecution, ObservedCostEvent
+from ohlryn.live._quantity import quantity_total
 from ohlryn.models.trade import (
     Order,
     OrderType,
@@ -98,6 +99,7 @@ CREATE INDEX IF NOT EXISTS trades_open ON trades (is_open, pair, strategy_id);
 CREATE TABLE IF NOT EXISTS orders (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     trade_id INTEGER NOT NULL REFERENCES trades (id) ON DELETE CASCADE,
+    fill_index INTEGER NOT NULL DEFAULT 0,
     order_id TEXT NOT NULL,
     client_order_id TEXT NOT NULL,
     timestamp TEXT NOT NULL,
@@ -116,7 +118,6 @@ CREATE TABLE IF NOT EXISTS orders (
     tag TEXT
 );
 CREATE INDEX IF NOT EXISTS orders_trade ON orders (trade_id, id);
-CREATE UNIQUE INDEX IF NOT EXISTS orders_identity ON orders (trade_id, client_order_id);
 CREATE TABLE IF NOT EXISTS strategy_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -246,6 +247,7 @@ _SCHEMA += CONTROL_SCHEMA
 
 _ORDER_COLUMNS = (
     "trade_id",
+    "fill_index",
     "order_id",
     "client_order_id",
     "timestamp",
@@ -392,10 +394,28 @@ class SqliteTradeStore:
         # The shape is what the file holds, not a number stamped on it. Every
         # table is created if missing and every added column is added if
         # missing, so an older ledger is brought forward on open -- and a
-        # ledger a newer release wrote still opens here, which is what keeps a
-        # rollback possible. A version number would refuse exactly that file.
+        # ledger a newer release wrote still opens here. The fill identity
+        # upgrade below preserves reads, but older two-column upserts cannot
+        # write this index; rollback then needs the pre-upgrade database.
         self._connection.executescript(_SCHEMA)
         _add_missing_columns(self._connection)
+        # Create this only after an older orders table has acquired fill_index.
+        # Existing rows remain the first known fill; missing history is not inferred.
+        self._connection.execute("BEGIN IMMEDIATE")
+        try:
+            columns = [
+                row[2] for row in self._connection.execute("PRAGMA index_info(orders_identity)")
+            ]
+            if columns != ["trade_id", "client_order_id", "fill_index"]:
+                self._connection.execute("DROP INDEX IF EXISTS orders_identity")
+                self._connection.execute(
+                    "CREATE UNIQUE INDEX orders_identity "
+                    "ON orders (trade_id, client_order_id, fill_index)"
+                )
+            self._connection.execute("COMMIT")
+        except BaseException:
+            self._connection.execute("ROLLBACK")
+            raise
 
     def close(self) -> None:
         """Release the file. A closed store answers nothing.
@@ -527,6 +547,16 @@ class SqliteTradeStore:
                     else:
                         self._connection.execute("ROLLBACK")
                     return False
+                if trade.id is not None:
+                    # A late fill extends the quantity a confirmed fee covered.
+                    # Invalidate that confirmation before saving its new costs.
+                    self._schedule_commission_reconcile(
+                        trade,
+                        client_order_id=projection[1],
+                        scheduled_at=projection[3],
+                        new_fill=True,
+                        existing_only=not projection[4],
+                    )
             self._save_trade_row(trade)
             self._save_orders(trade)
             if projection is not None:
@@ -536,7 +566,7 @@ class SqliteTradeStore:
                     "VALUES (?, ?, ?, ?)",
                     projection[:4],
                 )
-                if projection[4]:
+                if projection[4] and original_trade_id is None:
                     self._schedule_commission_reconcile(
                         trade,
                         client_order_id=projection[1],
@@ -563,7 +593,9 @@ class SqliteTradeStore:
             return
         authoritative = self._authoritative_trade_costs(trade.id)
         if authoritative is not None:
-            values["fees"], values["funding_fee"] = authoritative
+            if authoritative[0] is not None:
+                values["fees"] = authoritative[0]
+            values["funding_fee"] = authoritative[1]
         assignments = ", ".join(f"{column} = ?" for column in _COLUMNS)
         self._connection.execute(
             f"UPDATE trades SET {assignments} WHERE id = ?",
@@ -573,28 +605,35 @@ class SqliteTradeStore:
     def _save_orders(self, trade: Trade) -> None:
         """Write the orders this trade is made of, once each.
 
-        Keyed on the client order id within the trade, so saving a trade twice
-        -- which a run does on every change -- records each fill once rather
-        than growing the aggregate every time it is written.
+        The append-only fill sequence within each client order is its durable
+        identity. Re-saving a restored trade updates those same rows; a later
+        partial fill appends one, even when its timestamp and quantity repeat.
         """
 
+        fill_indices: dict[str, int] = {}
+        confirmed_fees: set[tuple[str, str]] = set()
         for order in trade.orders:
             values = _order_row_of(order, trade_id=trade.id)
+            fill_index = fill_indices.get(order.client_order_id, 0)
+            values["fill_index"] = fill_index
+            fill_indices[order.client_order_id] = fill_index + 1
             authoritative_fee = self._authoritative_order_fee(
                 trade.id, order.symbol, order.order_id
             )
             if authoritative_fee is not None:
-                values["fees"] = authoritative_fee
+                identity = (order.symbol, order.order_id)
+                values["fees"] = 0.0 if identity in confirmed_fees else authoritative_fee
+                confirmed_fees.add(identity)
             columns = ", ".join(_ORDER_COLUMNS)
             placeholders = ", ".join("?" for _ in _ORDER_COLUMNS)
             assignments = ", ".join(
                 f"{column} = excluded.{column}"
                 for column in _ORDER_COLUMNS
-                if column not in ("trade_id", "client_order_id")
+                if column not in ("trade_id", "client_order_id", "fill_index")
             )
             self._connection.execute(
                 f"INSERT INTO orders ({columns}) VALUES ({placeholders}) "
-                f"ON CONFLICT(trade_id, client_order_id) DO UPDATE SET {assignments}",
+                f"ON CONFLICT(trade_id, client_order_id, fill_index) DO UPDATE SET {assignments}",
                 tuple(values[column] for column in _ORDER_COLUMNS),
             )
 
@@ -605,6 +644,7 @@ class SqliteTradeStore:
         client_order_id: str,
         scheduled_at: str,
         new_fill: bool = False,
+        existing_only: bool = False,
     ) -> None:
         order = next(
             (
@@ -615,6 +655,16 @@ class SqliteTradeStore:
             None,
         )
         if order is None or not order.order_id or trade.id is None:
+            return
+        if existing_only:
+            # A backfill can confirm a nonterminal partial. A newer fill
+            # invalidates that coverage without creating a premature job.
+            self._connection.execute(
+                "UPDATE commission_reconcile_jobs SET status = 'pending', "
+                "scheduled_at = ?, next_attempt_at = ?, attempt_count = 0 "
+                "WHERE venue_order_id = ? AND symbol = ? AND status = 'succeeded'",
+                (scheduled_at, scheduled_at, order.order_id, trade.pair),
+            )
             return
         self._connection.execute(
             "INSERT INTO commission_reconcile_jobs "
@@ -641,7 +691,7 @@ class SqliteTradeStore:
             ),
         )
 
-    def _authoritative_trade_costs(self, trade_id: int | None) -> tuple[float, float] | None:
+    def _authoritative_trade_costs(self, trade_id: int | None) -> tuple[float | None, float] | None:
         if trade_id is None:
             return None
         commission_complete = self._commission_projection_complete(trade_id)
@@ -659,7 +709,7 @@ class SqliteTradeStore:
         current = self._connection.execute(
             "SELECT fees, funding_fee FROM trades WHERE id = ?", (trade_id,)
         ).fetchone()
-        commission = float(row[0]) if commission_complete else float(current["fees"])
+        commission = float(row[0]) if commission_complete else None
         funding = float(row[1]) if bool(row[2]) else float(current["funding_fee"])
         return commission, funding
 
@@ -707,14 +757,24 @@ class SqliteTradeStore:
             return await asyncio.to_thread(self._held, self._commission_quantity, job)
 
     def _commission_quantity(self, job: CommissionReconcileJob) -> float:
-        row = self._connection.execute(
-            "SELECT COALESCE(SUM(quantity), 0) AS quantity FROM ("
-            "SELECT COALESCE((SELECT MAX(cumulative_quantity) FROM managed_fill_projections "
-            "WHERE client_order_id = orders.client_order_id), orders.amount) AS quantity "
-            "FROM orders WHERE trade_id = ? AND symbol = ? AND order_id = ?)",
+        rows = self._connection.execute(
+            "SELECT client_order_id, amount, "
+            "(SELECT MAX(cumulative_quantity) FROM managed_fill_projections "
+            "WHERE client_order_id = orders.client_order_id) AS cumulative_quantity "
+            "FROM orders WHERE trade_id = ? AND symbol = ? AND order_id = ?",
             (job.trade_id, job.symbol, job.venue_order_id),
-        ).fetchone()
-        return float(row["quantity"])
+        ).fetchall()
+        quantities: dict[str, list[float]] = {}
+        cumulative: dict[str, float] = {}
+        for row in rows:
+            client_id = row["client_order_id"]
+            quantities.setdefault(client_id, []).append(float(row["amount"]))
+            if row["cumulative_quantity"] is not None:
+                cumulative[client_id] = float(row["cumulative_quantity"])
+        return quantity_total(
+            cumulative.get(client_id, quantity_total(fills))
+            for client_id, fills in quantities.items()
+        )
 
     async def notification_total_fee(self, trade_id: int) -> float | None:
         async with self._lock:
@@ -1216,7 +1276,8 @@ class SqliteTradeStore:
             for execution in executions:
                 canonical = symbols.get(execution.symbol)
                 owners = self._connection.execute(
-                    "SELECT trade_id, timestamp FROM orders WHERE symbol = ? AND order_id = ?",
+                    "SELECT trade_id, MIN(timestamp) AS timestamp FROM orders "
+                    "WHERE symbol = ? AND order_id = ? GROUP BY trade_id",
                     (canonical, execution.order_id),
                 ).fetchall()
                 owner_trade_id = int(owners[0]["trade_id"]) if len(owners) == 1 else None
@@ -1265,14 +1326,16 @@ class SqliteTradeStore:
                 *((key, "succeeded") for key in available_order_keys),
                 *((key, "unavailable") for key in unavailable_order_keys),
             ):
-                row = self._connection.execute(
-                    "SELECT orders.trade_id, trades.pair, orders.timestamp FROM orders "
+                owners = self._connection.execute(
+                    "SELECT orders.trade_id, trades.pair, MIN(orders.timestamp) AS timestamp "
+                    "FROM orders "
                     "JOIN trades ON trades.id = orders.trade_id "
-                    "WHERE orders.symbol = ? AND orders.order_id = ?",
+                    "WHERE orders.symbol = ? AND orders.order_id = ? GROUP BY orders.trade_id",
                     (symbol, order_id),
-                ).fetchone()
-                if row is None:
+                ).fetchall()
+                if len(owners) != 1:
                     continue
+                row = owners[0]
                 if (symbol, order_id) in unprojectable_keys:
                     status = "unavailable"
                 affected.add(int(row["trade_id"]))
@@ -1372,11 +1435,14 @@ class SqliteTradeStore:
                 (float(funding["total"]), trade_id),
             )
         self._connection.execute(
-            "UPDATE orders SET fees = COALESCE(("
+            "UPDATE orders SET fees = CASE WHEN id = ("
+            "SELECT MIN(fill.id) FROM orders fill WHERE fill.trade_id = orders.trade_id "
+            "AND fill.symbol = orders.symbol AND fill.order_id = orders.order_id) "
+            "THEN COALESCE(("
             "SELECT SUM(cost_ledger.amount) FROM cost_ledger "
             "WHERE cost_ledger.trade_id = orders.trade_id "
             "AND cost_ledger.event_type = 'commission' "
-            "AND cost_ledger.venue_order_id = orders.order_id), 0) "
+            "AND cost_ledger.venue_order_id = orders.order_id), 0) ELSE 0 END "
             "WHERE trade_id = ? AND order_id IN ("
             "SELECT venue_order_id FROM commission_reconcile_jobs "
             "WHERE trade_id = ? AND status = 'succeeded' "

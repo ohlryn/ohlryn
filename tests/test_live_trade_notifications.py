@@ -4,6 +4,8 @@ import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
+from _execution_doubles import MemoryEventSink
+
 from ohlryn.application.live.bot_config import TelegramSettings
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.telegram import TelegramNotifier
@@ -198,6 +200,37 @@ async def test_restart_keeps_first_deadline_merges_fills_and_confirms_cost_later
         await adapter.emit(second)
         await adapter.process_pending()
         assert len(messages) == 2
+    finally:
+        store.close()
+
+
+async def test_replayed_partial_notifications_match_the_original_fill_watermark(tmp_path):
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), MemoryEventSink(), {"breakout": 10})
+    first = fill(clock, status=ExecutionStatus.PARTIALLY_FILLED)
+    second = fill(
+        clock,
+        event_id="entry:2",
+        fill_quantity=2,
+        fill_quote=202,
+        fill_price=101,
+        cumulative_filled_quantity=3,
+        cumulative_filled_quote=302,
+    )
+    try:
+        await sink.emit(first)
+        await sink.emit(second)
+        # The notifier first sees the original OPEN only after ADD is durable.
+        await adapter.emit(first)
+        await adapter.emit(second)
+        clock.advance(10)
+        await adapter.process_pending()
+        assert len(messages) == 1
+        assert "진입 체결" in messages[0]
+        assert "추가 진입" not in messages[0]
+        assert "× 3 BTC" in messages[0]
     finally:
         store.close()
 

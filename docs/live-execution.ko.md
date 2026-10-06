@@ -99,6 +99,21 @@ Cumulative filled quantity is a monotonic watermark. REST, WebSocket, recovery
 체결을 두 번 세거나 watermark를 뒤로 움직일 수 없습니다. 기본값으로 market order의
 부분 체결은 terminal cumulative 관측까지 미뤄 migration parity를 유지합니다.
 
+반영된 체결 증분은 같은 client order ID에서도 각각 보존합니다. SQLite의
+`orders.fill_index`는 해당 주문 안의 증분 순서이며, 저장·재개방·재저장은 같은 행을
+유지하고 후속 체결만 추가합니다. 체결과 중복 방지 watermark는 한 transaction으로
+저장합니다. 확정 commission은 venue 주문별 전체 수량과 한 번 대조하고, 여러
+체결 행 중 첫 행에 전체 비용을 귀속해 수수료 합계를 중복시키지 않습니다.
+
+기존 DB는 열 때 `fill_index=0`을 추가한 뒤 복합 unique index를 갱신하며, 이미
+잃어버린 체결은 추정 복원하지 않습니다. read-only snapshot은 기존·새 DB를 모두
+읽습니다. 이 upgrade 이후 구버전의 두 열 기준 upsert는 쓸 수 없으므로, writer를
+구버전으로 rollback하려면 upgrade 전 DB 백업도 함께 복원해야 합니다.
+
+거래소 보호 주문은 보유량 위의 인접 float를 최대 4개 순서대로 확인하고, 처음
+만나는 정상 lot만 표현 오차로 보정합니다. 상대 비율로 수량을 키우지 않으며 실제
+fractional remainder는 계속 내립니다. 기존 stop의 계좌 reduce-only 정책은 유지합니다.
+
 REST acknowledgement 전에 venue order ID만 가진 update가 오면 30초 동안 checkpoint해
 두었다가 identity를 알게 될 때 replay합니다. 단, 이 coordinator가 같은 pair의 pending
 order를 소유한 동안 들어온 partial 또는 filled 관측만 대상입니다. 소유하지 않은 account

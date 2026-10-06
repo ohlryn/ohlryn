@@ -1,5 +1,6 @@
 """The exchange stop follows the quantity owned by one strategy."""
 
+import math
 from datetime import timedelta
 from decimal import ROUND_DOWN, Decimal
 
@@ -7,12 +8,14 @@ import pytest
 import test_live_strategy_driver as fixture
 
 from ohlryn.live import (
+    BinanceFuturesClient,
     ExchangePosition,
     ExchangePositionDirection,
     ExchangePositionSide,
     OrderSide,
+    Secret,
 )
-from ohlryn.live.exchange.base import STEP_TOLERANCE, floor_to_step
+from ohlryn.live.exchange.base import floor_to_step
 from ohlryn.models.trade import OrderType
 
 
@@ -1024,25 +1027,31 @@ async def test_lot_step_stop_follows_partial_exits_down_to_the_last_lot():
 
 
 @pytest.mark.parametrize(
-    ("held", "covered"),
-    [(0.0009999999999999992, 0.001), (0.006999999999999999, 0.007), (0.0069, 0.006)],
-    ids=["trade-496-lot", "float-residue", "real-remainder"],
+    ("held", "step", "covered"),
+    [
+        (0.0009999999999999992, "0.001", 0.001),
+        (0.006999999999999999, "0.001", 0.007),
+        (0.0069, "0.001", 0.006),
+        (math.nextafter(1_000_000, 0), "0.0001", 1_000_000),
+        (math.nextafter(10_000, 0), "0.000001", 10_000),
+        (1_000_000.00009, "0.0001", 1_000_000),
+        (6.999999999999, "1", 6),
+    ],
 )
-async def test_the_venue_stop_covers_a_ledger_amount_a_float_hair_under_a_lot(held, covered):
+async def test_the_venue_stop_covers_a_ledger_amount_a_float_hair_under_a_lot(held, step, covered):
     """A live ledger held 0.0009999999999999992 and its stop was sized 0.
 
     The stop reads float residue the way submission does -- as the lot it
     misses -- while a real remainder under a lot still floors.
     """
 
-    step = Decimal("0.001")
     frame = fixture.candles()
     venue = fixture.ReplayVenue(frame)
     venue.price_override = 120.0
-    venue.round_amount = lambda _symbol, value: (
-        f"{floor_to_step(value, step, tolerance=STEP_TOLERANCE):f}"
-    )
-    venue.round_amount_down = lambda _symbol, value: f"{floor_to_step(value, step):f}"
+    normalizer = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
+    normalizer.precisions = {normalizer.clean_symbol(fixture.PAIR): {"quantity_step": step}}
+    venue.round_amount = normalizer.round_amount
+    venue.round_amount_down = normalizer.round_amount_down
     book = fixture._RestingBook()
     ledger = fixture.LivePositionLedger(fixture.MemoryTradeStore())
     await ledger.apply_fill(
@@ -1064,6 +1073,7 @@ async def test_the_venue_stop_covers_a_ledger_amount_a_float_hair_under_a_lot(he
     (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
 
     assert stop.intent.amount == covered
+    assert not stop.intent.reduce_only
     position = ledger.position(fixture.PAIR, fixture.STRATEGY_ID)
     assert position.get_custom_data("live_notification_stop_loss")["venue_amount"] == covered
 

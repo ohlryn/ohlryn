@@ -1,3 +1,5 @@
+import math
+import sqlite3
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -324,14 +326,82 @@ async def test_reduced_ledger_float_residue_completes_without_a_dust_order(held_
     assert len(run.commands) == before
 
 
-async def test_incomplete_persisted_partial_fill_history_cannot_invent_held_quantity(tmp_path):
+@pytest.mark.parametrize(
+    "held_amount,history_amount,step",
+    [
+        (19.48, 19.480000000000004, "0.01"),
+        (19.48, 19.479999999999997, "0.01"),
+        (1e-8, math.nextafter(1e-8, math.inf), "0.0000000001"),
+        (1e-8, math.nextafter(1e-8, 0.0), "0.0000000001"),
+    ],
+)
+async def test_legacy_open_float_noise_does_not_block_rebalance(
+    tmp_path, held_amount, history_amount, step
+):
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    pair = "OLD/USDT:USDT"
+    path = tmp_path / "trades.db"
+    venue = BinanceLotVenue()
+    venue.precisions[venue.clean_symbol(pair)].update(
+        quantity_step=step, min_qty=step, min_notional=step
+    )
+    run = Run(venue, store=SqliteTradeStore(path))
+    try:
+        await run.seed(pair, held_amount)
+        # Legacy rows can retain binary noise in the original fill while the
+        # durable current quantity is already aligned to the venue lot.
+        with sqlite3.connect(path) as legacy:
+            legacy.execute("UPDATE trades SET amount = ? WHERE pair = ?", (history_amount, pair))
+            legacy.execute("UPDATE orders SET amount = ? WHERE symbol = ?", (history_amount, pair))
+        await run.ledger.restore()
+        await run.start()
+        for _ in range(25):
+            await run.tick()
+        assert run.driver._portfolio.state["status"] == "COMPLETE"
+        assert run.commands[0].symbol == pair
+        assert run.commands[0].side is OrderSide.SELL
+        assert run.commands[0].amount == held_amount
+        assert run.ledger.position(pair, "portfolio") is None
+        assert len(run.ledger.positions_of("portfolio")) == 10
+    finally:
+        run.store.close()
+
+
+@pytest.mark.parametrize("held_amount,history_amount", [(19.48, 19.48000001), (1e-8, 1.01e-8)])
+async def test_legacy_open_quantity_mismatch_still_blocks_rebalance(
+    tmp_path, held_amount, history_amount
+):
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    pair = "OLD/USDT:USDT"
+    path = tmp_path / "trades.db"
+    run = Run(BinanceLotVenue(), store=SqliteTradeStore(path))
+    try:
+        await run.seed(pair, held_amount)
+        with sqlite3.connect(path) as legacy:
+            legacy.execute("UPDATE trades SET amount = ? WHERE pair = ?", (history_amount, pair))
+            legacy.execute("UPDATE orders SET amount = ? WHERE symbol = ?", (history_amount, pair))
+        await run.ledger.restore()
+        await run.start()
+        await run.tick()
+        assert run.commands == []
+        assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+        assert "fill history" in run.driver._portfolio.state["reason"]
+    finally:
+        run.store.close()
+
+
+@pytest.mark.parametrize("missing_fill", [False, True])
+async def test_persisted_partial_fill_history_rebalances_only_when_complete(tmp_path, missing_fill):
     from ohlryn.application.live.trade_store import SqliteTradeStore
 
     venue = BinanceLotVenue()
     venue.equity = venue.margin_ceiling = 2000 * 10.01 / 190
     for precision in venue.precisions.values():
         precision["quantity_step"] = "0.01"
-    run = Run(venue, store=SqliteTradeStore(tmp_path / "trades.db"))
+    path = tmp_path / "trades.db"
+    run = Run(venue, store=SqliteTradeStore(path))
     await run.seed(PAIRS[0], 0.8)
     for amount in (0.3, 0.4):
         venue._apply_fill(PAIRS[0], OrderSide.SELL, amount, 100)
@@ -345,12 +415,32 @@ async def test_incomplete_persisted_partial_fill_history_cannot_invent_held_quan
             order_id="partial",
             client_order_id="partial",
         )
+    run.store.close()
+    if missing_fill:
+        with sqlite3.connect(path) as legacy:
+            legacy.execute(
+                "DELETE FROM orders WHERE client_order_id = ? AND amount = ?", ("partial", 0.3)
+            )
+    run.store = SqliteTradeStore(path)
+    run.ledger = LivePositionLedger(run.store)
+    run.coordinator = LiveExecutionCoordinator(
+        venue,
+        MemoryRepository(),
+        LedgerFedSink(run.ledger, MemoryEventSink(), {"portfolio": 1}),
+        clock=run.clock,
+    )
     await run.ledger.restore()
     await run.start()
-    await run.tick()
-    assert run.commands == []
-    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
-    assert "fill history" in run.driver._portfolio.state["reason"]
+    for _ in range(25):
+        await run.tick()
+    if missing_fill:
+        assert run.commands == []
+        assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+        assert "fill history" in run.driver._portfolio.state["reason"]
+    else:
+        assert run.driver._portfolio.state["status"] == "COMPLETE"
+        assert len(run.commands) == 9
+        assert all(command.symbol != PAIRS[0] for command in run.commands)
     run.store.close()
 
 
@@ -492,6 +582,41 @@ async def test_margin_credit_preserves_shared_owners_and_external_order_reservat
             p.current_amount * 100 for p in run.ledger.positions_of("portfolio")
         ) == pytest.approx(1700)
         assert run.venue.positions[pair].position_amount == 2
+
+
+@pytest.mark.parametrize(
+    "venue_amount,residual,allowed", [(100000000.2, 0.0, True), (100000000.2001, 0.0001, False)]
+)
+async def test_decimal_shared_holdings_pass_preflight_and_real_residuals_still_block(
+    venue_amount, residual, allowed
+):
+    venue = CrossMarginVenue()
+    venue.equity = venue.margin_ceiling = 100000000.2 * 100
+    run = Run(venue)
+    pair = PAIRS[0]
+    await run.seed(pair, 100000000.1)
+    await run.ledger.apply_fill(
+        pair=pair,
+        strategy_id="other",
+        side=OrderSide.BUY,
+        quantity=0.1,
+        price=100,
+        at=run.now,
+        order_id="other",
+        client_order_id="other",
+    )
+    venue.positions[pair] = replace(venue.positions[pair], position_amount=venue_amount)
+    assert run.ledger.net(pair) == 100000000.2
+    assert run.ledger.external_residual(pair, venue.positions[pair]) == residual
+    await run.start()
+    await run.tick()
+    if allowed:
+        assert run.driver._portfolio.state["status"] == "RUNNING"
+        assert run.commands[0].side is OrderSide.SELL
+    else:
+        assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+        assert run.commands == []
+        assert "position mismatch" in run.driver._portfolio.state["reason"]
 
 
 async def test_fresh_sync_balance_must_cover_the_entire_missing_portfolio_before_open():

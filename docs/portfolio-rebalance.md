@@ -78,12 +78,13 @@ records each residual's direction, quantity, notional and fraction of captured
 account equity. A missing or wrong-side slot is never dust. Untradeable full
 slots still fail preflight before any close.
 
-Held quantities are reconstructed using decimal arithmetic only when replaying
-persisted fill history with the original binary arithmetic exactly reproduces
-the ledger's recorded quantity. Incomplete history (including a persisted partial
-fill overwritten by another fill of the same order) fails closed. Positions
-without opening-fill evidence retain their recorded quantity. The ledger and
-shared trade model are not modified.
+Held quantities use decimal reconstruction when either the binary or decimal
+fill total exactly matches the ledger. Legacy differences within four adjacent
+float spacings (ULPs) retain the recorded current quantity; genuinely incomplete
+fill history still fails closed. New partial-fill increments are stored separately,
+including fills of the same order. Venue fill aggregation, net strategy quantities
+and external residuals use decimal arithmetic. Positions without opening-fill
+evidence retain their recorded quantity.
 
 `ExchangePosition.releasable_margin` optionally supplies the current, linearly
 attributable margin that a close releases. Binance publishes it for cross
