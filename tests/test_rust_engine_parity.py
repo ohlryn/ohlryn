@@ -168,3 +168,39 @@ def test_portfolio_scenarios_reach_the_paths_they_are_named_for(monkeypatch):
 
     _, trades, _ = simulate(_scenario("portfolio_beside_a_signal_strategy"))
     assert {trade.strategy_id for trade in trades} == {"portfolio", "signals"}
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize(
+    "path", ["entry_hit", "later_hit", "not_hit", "gap_stop", "full_tp", "full_tp_gap"]
+)
+def test_stop_scenarios_reach_their_execution_policy(side, path):
+    current = run_scenario(_scenario(f"partial_stop_{side}_{path}"))
+    trade = current["expected"]["trades"][0]
+    orders = current["expected"]["orders"]
+    sign = 1 if side == "long" else -1
+    if path in ("entry_hit", "later_hit"):
+        assert [order["effect"] for order in orders] == ["open", "reduce", "close"]
+        assert orders[-1]["timestamp"] == orders[-2]["timestamp"]
+        assert orders[-1]["requested_price"] == pytest.approx(
+            trade["entry_price"] * (1 + sign * 0.05)
+        )
+        assert trade["exit_tag"] == "stop_loss"
+        assert sign * (orders[-1]["requested_price"] - orders[0]["requested_price"]) > 0
+    elif path == "not_hit":
+        assert [order["effect"] for order in orders] == ["open", "reduce", "close"]
+        assert orders[-1]["timestamp"] > orders[-2]["timestamp"]
+        assert trade["exit_tag"] == "end_of_data"
+    else:
+        assert [order["effect"] for order in orders] == ["open", "close"]
+        if path == "gap_stop":
+            assert orders[-1]["requested_price"] == 100 - sign * 10
+            assert trade["exit_tag"] == "stop_loss"
+        elif path == "full_tp_gap":
+            assert orders[-1]["requested_price"] == 100 + sign * 15
+            assert trade["exit_tag"] == "take_profit"
+        else:
+            assert orders[-1]["requested_price"] == pytest.approx(
+                trade["entry_price"] * (1 + sign * 0.1)
+            )
+            assert trade["exit_tag"] == "take_profit"

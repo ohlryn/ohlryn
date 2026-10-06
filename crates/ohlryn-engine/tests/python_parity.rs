@@ -54,6 +54,7 @@ struct Rules {
     max_additions: Option<i32>,
     max_open_trades: Option<usize>,
     take_profit_percent: Option<f64>,
+    partial_stop_fraction: Option<f64>,
     signal_lag: usize,
     grid_fractions: Vec<f64>,
     grid_stake: f64,
@@ -73,6 +74,7 @@ impl Rules {
             max_additions: rules["max_additions"].as_i64().map(|value| value as i32),
             max_open_trades: rules["max_open_trades"].as_u64().map(|value| value as usize),
             take_profit_percent: rules["take_profit_percent"].as_f64(),
+            partial_stop_fraction: rules["partial_stop_fraction"].as_f64(),
             signal_lag: rules["signal_lag"].as_u64().unwrap() as usize,
             grid_fractions: floats(&rules["grid_fractions"]),
             grid_stake: rules["grid_stake"].as_f64().unwrap(),
@@ -244,7 +246,9 @@ impl IStrategy for ParityStrategy {
                 };
                 Some(StopLossResult::price_only(stop))
             }
-            StopLossTakeProfitContext::PositionAdjustment => None,
+            StopLossTakeProfitContext::PositionAdjustment => Some(StopLossResult::price_only(
+                ctx.trade.entry_price * (1.0 + sign * self.rules.partial_stop_fraction?),
+            )),
         }
     }
 

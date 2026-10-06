@@ -531,15 +531,10 @@ fn handle_take_profit(
                                 PositionSide::Short => high_price >= new_sl,
                             };
                             if sl_hit {
-                                let fill_sl = match position.side {
-                                    PositionSide::Long => {
-                                        if new_sl > target_price { target_price } else { new_sl }
-                                    }
-                                    PositionSide::Short => {
-                                        if new_sl < target_price { target_price } else { new_sl }
-                                    }
-                                };
-                                if pm.close_position(global_pi, fill_sl, current_time, Some("stop_loss")) {
+                                // The partial TP has already executed in this candle.
+                                // Match Python: close at the updated stop, without
+                                // applying the earlier candle-open gap policy again.
+                                if pm.close_position(global_pi, new_sl, current_time, Some("stop_loss")) {
                                     if let Some(closed) = pm.trades.last() {
                                         let cap = pm.current_capital;
                                         strategy.after_close_position(current_time, pair, closed, cap, &pm.trades);

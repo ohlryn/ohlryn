@@ -153,6 +153,8 @@ class StrategyRules:
     max_open_trades: int | None = None
     # A target that takes this fraction of the position instead of all of it.
     take_profit_percent: float | None = None
+    # A partial close moves the stop this fraction beyond the entry fill.
+    partial_stop_fraction: float | None = None
     # Entries read the drawn entry signal this many candles late. A schedule
     # may move it, which recomputes the strategy's analyzed frame.
     signal_lag: int = 0
@@ -269,11 +271,74 @@ class Scenario:
     # times ``factor`` -- a gap through whatever rests between the two.
     gap_opens: tuple[tuple[str, int, float], ...] = ()
 
+    # Exact OHLC and one entry signal for small execution-policy regressions.
+    scripted_bars: tuple[tuple[float, float, float, float], ...] = ()
+    entry_side: str = "long"
+
     def strategy_runs(self) -> tuple[Run, ...]:
         return self.runs or (Run(_STRATEGY_ID, self.base_timeframe, self.pairs, self.rules),)
 
 
+def _stop_scenario(side: str, path: str) -> Scenario:
+    sign = 1 if side == "long" else -1
+
+    def bar(open_, high, low, close):
+        values = [100 + sign * (value - 100) for value in (open_, high, low, close)]
+        return (values[0], max(values[1:3]), min(values[1:3]), values[3])
+
+    quiet = bar(100, 101, 99, 100)
+    hit = bar(100, 115, 99, 110)
+    bars = [quiet, quiet, hit, bar(110, 111, 109, 110), quiet]
+    if path == "later_hit":
+        bars[2] = quiet
+        bars[3] = hit
+    elif path == "not_hit":
+        bars[2] = quiet
+        bars[3] = bar(108, 115, 107, 110)
+        bars[4] = bar(110, 111, 109, 110)
+    elif path == "gap_stop":
+        bars[2] = quiet
+        bars[3] = bar(90, 92, 88, 90)
+    elif path == "full_tp_gap":
+        bars[2] = quiet
+        bars[3] = bar(115, 116, 114, 115)
+    return Scenario(
+        name=f"partial_stop_{side}_{path}",
+        description=(
+            f"{side} {path}: partial TP updates the stop, "
+            "ordinary gaps and full TP retain their fills."
+        ),
+        rules=StrategyRules(
+            leverage=2,
+            stake_fraction=0.2,
+            stop_fraction=0.05,
+            trailing_fraction=None,
+            take_profit_fraction=0.1,
+            take_profit_percent=None if path.startswith("full_tp") else 0.5,
+            partial_stop_fraction=0.05,
+        ),
+        pairs=("AAA/USDT:USDT",),
+        candles=len(bars),
+        seed=0,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=False,
+        signal_probability=0.0,
+        scripted_bars=tuple(bars),
+        entry_side=side,
+    )
+
+
+STOP_SCENARIOS = tuple(
+    _stop_scenario(side, path)
+    for side in ("long", "short")
+    for path in ("entry_hit", "later_hit", "not_hit", "gap_stop", "full_tp", "full_tp_gap")
+)
+
+
 SCENARIOS: tuple[Scenario, ...] = (
+    *STOP_SCENARIOS,
     Scenario(
         name="cross_signals_stops_additions_funding",
         description=(
@@ -915,6 +980,14 @@ def build_candles(scenario: Scenario) -> dict[str, dict[str, list]]:
             for signal in _SIGNALS:
                 columns[signal].append(int(rng.random() < scenario.signal_probability))
             price = close
+        if scenario.scripted_bars:
+            for index, bar in enumerate(scenario.scripted_bars):
+                for name, value in zip(("open", "high", "low", "close"), bar, strict=True):
+                    columns[name][index] = value
+                for signal in _SIGNALS:
+                    columns[signal][index] = int(
+                        index == 1 and signal == f"enter_{scenario.entry_side}"
+                    )
         for shocked_pair, index, extreme in scenario.shocks:
             if shocked_pair == pair:
                 _hold_into(columns, index, "enter_long" if extreme < 1 else "enter_short")
@@ -1109,6 +1182,11 @@ def _parity_strategy(
             sign = 1.0 if side == PositionSide.LONG else -1.0
             if context == StopLossTakeProfitContext.INITIAL_ENTRY:
                 return trade.entry_price * (1 - sign * rules.stop_fraction)
+            if (
+                context == StopLossTakeProfitContext.POSITION_ADJUSTMENT
+                and rules.partial_stop_fraction is not None
+            ):
+                return trade.entry_price * (1 + sign * rules.partial_stop_fraction)
             if context == StopLossTakeProfitContext.UPDATE and rules.trailing_fraction:
                 trail = current_rate * (1 - sign * rules.trailing_fraction)
                 if trade.stop_loss is None:
@@ -1438,6 +1516,11 @@ def _rules(rules: StrategyRules) -> dict[str, Any]:
         "max_additions": rules.max_additions,
         "max_open_trades": rules.max_open_trades,
         "take_profit_percent": rules.take_profit_percent,
+        **(
+            {"partial_stop_fraction": rules.partial_stop_fraction}
+            if rules.partial_stop_fraction is not None
+            else {}
+        ),
         "signal_lag": rules.signal_lag,
         "grid_fractions": list(rules.grid_fractions),
         "grid_stake": rules.grid_stake,

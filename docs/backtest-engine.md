@@ -14,6 +14,12 @@ account-wide effect is decided before any instrument creates or increases
 exposure. Fill and liquidation prices come from the published resolvers, and
 capital and positions from the account ledger.
 
+After a partial take profit, the strategy may update its stop under
+`POSITION_ADJUSTMENT`. If that stop is reached within the same candle, both
+Python and Rust close the remainder at the new stop price, with the configured
+execution costs. Ordinary stop orders that gap through their stop still fill
+at the candle open; full take profits retain their target-or-open fill policy.
+
 `bar-event` here means that each OHLCV candle advances one causal execution
 step. It does not imply an event bus, arbitrary event types, or a production
 order-event architecture.
