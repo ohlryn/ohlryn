@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Protocol
@@ -42,6 +44,10 @@ CommandHandler = Callable[[dict[str, Any], LiveContext], Awaitable[tuple[str, di
 #: Commands that only take risk off. These are the only ones that may name a
 #: strategy this config no longer declares.
 _CLEANUP_ACTIONS = frozenset({"close_position", "manual_reduce"})
+
+#: Commands that add exposure, or settle one that did. Refused while the run is
+#: paused or has not reconciled its account; everything else is carried out.
+INCREASE_ACTIONS = frozenset({"manual_entry", "manual_add", "resolve_leverage"})
 
 
 class CommandOwner(Protocol):
@@ -83,8 +89,18 @@ class OperatorControl:
         safety: LedgerSafetyRepository,
         admission: StrategyDecreaseAdmission | None = None,
         handlers: Mapping[str, CommandHandler] | None = None,
+        increase_admission: asyncio.Lock | None = None,
+        refuse_increase: Callable[[], str | None] | None = None,
     ) -> None:
         self.handlers = dict(handlers or {})
+        # Held from the limit check through the submission of an increase, and
+        # shared with the strategies' own: two increases checked side by side
+        # could both pass a limit only one of them fits under.
+        self.increase_admission = increase_admission
+        # Why an increase may not go out right now -- paused, account not
+        # reconciled -- or ``None``. Asked when a command arrives, and again
+        # where an increase is admitted: a pause can land in between.
+        self.refuse_increase = refuse_increase or (lambda: None)
         self.store = store
         self.strategies = tuple(strategies)
         self.coordinator = coordinator
@@ -95,77 +111,139 @@ class OperatorControl:
         self._waiting: dict[
             str, tuple[list[tuple[CommandOwner, OrderCommand]], list[dict[str, Any]], set[str]]
         ] = {}
+        # Waiting commands being carried on right now, so an update arriving
+        # mid-way does not start the same one twice.
+        self._resuming: set[str] = set()
+        # What each command still taking risk off is closing, as (strategy,
+        # instrument). Marked under the increase admission, so a strategy entry
+        # admitted after it is held back -- see `blocks_increase`.
+        self._closing: dict[str, set[tuple[str, str]]] = {}
 
-    async def consume(
-        self, context: LiveContext, *, limit: int = 16, reconciliation_ready: bool = True
-    ) -> None:
-        if reconciliation_ready:
-            for request_id, (plan, outcomes, blockers) in tuple(self._waiting.items()):
-                await self._execute(request_id, plan, outcomes, blockers, context)
-        for _ in range(limit):
-            request = self.store.claim(lifecycle_only=not reconciliation_ready)
-            if request is None:
+    async def execute(self, request_id: str, context: LiveContext) -> None:
+        """Carry out one accepted command now, or refuse it now.
+
+        Called by the request that accepted it, in this process, rather than
+        left in the inbox for the next tick: the inbox records the command and
+        its receipt; it is not a queue. A command that cannot be carried out
+        now is refused with the reason, never kept to run later.
+        """
+
+        request = self.store.claim(request_id=request_id)
+        if request is None:
+            # Already carried out, refused or executing: a repeat of a request.
+            return
+        try:
+            action = request["action"]
+            if action in INCREASE_ACTIONS and (refusal := self.refuse_increase()) is not None:
+                raise ControlRejection(refusal)
+            handler = self.handlers.get(action)
+            if handler is not None:
+                status, result = await handler(request, context)
+                self.store.finish(request_id, status, result={"outcomes": [], **result})
                 return
-            request_id = request["request_id"]
+            if not context.orders_enabled:
+                raise ControlRejection("orders_disabled")
+            plan = await self._plan(request, context)
+        except ControlRejection as error:
+            self.store.finish(
+                request_id,
+                "rejected",
+                error={
+                    "code": str(error),
+                    "message": "Command refused before order submission.",
+                },
+            )
+            return
+        except Exception:
+            logger.exception("operator command planning failed")
+            self.store.finish(
+                request_id,
+                "rejected",
+                error={
+                    "code": "planning_failed",
+                    "message": "Could not safely resolve command targets or sizing.",
+                },
+            )
+            return
+        await self._start(request_id, plan, context)
+
+    async def resume(self, context: LiveContext, symbol: str | None = None) -> None:
+        """Carry on the commands waiting for an increase's cancellation to settle.
+
+        Called when an order changes -- a pushed update, a poll's answer -- on
+        ``symbol``, or on any instrument when it is ``None``. A command that is
+        still waiting stays waiting; one whose cancellations have settled sends
+        what it was waiting to send.
+        """
+
+        for request_id, (plan, outcomes, blockers) in tuple(self._waiting.items()):
+            if request_id in self._resuming:
+                continue
+            if symbol is not None and not any(
+                isinstance(command, SubmitOrder) and command.intent.symbol == symbol
+                for _strategy, command in plan
+            ):
+                continue
+            self._resuming.add(request_id)
             try:
-                if request["action"] in {"start", "stop"}:
-                    # Normally carried out where it was accepted; one written
-                    # while no server was there to do so is carried out here.
-                    self.store.apply_lifecycle(request)
-                    continue
-                handler = self.handlers.get(request["action"])
-                if handler is not None:
-                    status, result = await handler(request, context)
-                    self.store.finish(request_id, status, result={"outcomes": [], **result})
-                    continue
-                if not context.orders_enabled:
-                    raise ControlRejection("orders_disabled")
-                plan = await self._plan(request, context)
-            except ControlRejection as error:
-                self.store.finish(
-                    request_id,
-                    "rejected",
-                    error={
-                        "code": str(error),
-                        "message": "Command refused before order submission.",
-                    },
-                )
-                continue
-            except Exception:
-                logger.exception("operator command planning failed")
-                self.store.finish(
-                    request_id,
-                    "rejected",
-                    error={
-                        "code": "planning_failed",
-                        "message": "Could not safely resolve command targets or sizing.",
-                    },
-                )
-                continue
+                await self._execute(request_id, plan, outcomes, blockers, context)
+            finally:
+                self._resuming.discard(request_id)
+                self._settle_closing(request_id)
+
+    async def _start(
+        self,
+        request_id: str,
+        plan: list[tuple[CommandOwner, OrderCommand]],
+        context: LiveContext,
+    ) -> None:
+        try:
             blockers = set()
             cancellations: dict[str, tuple[CommandOwner, OrderCommand]] = {}
-            for strategy, command in plan:
-                if (
-                    isinstance(command, SubmitOrder)
-                    and command.intent.logical_risk is StrategyRisk.DECREASE
-                ):
-                    for pending in self.coordinator.pending_orders(
-                        command.intent.symbol, strategy_id=strategy.strategy_id
+            # Under the increase admission: a strategy entry already admitted has
+            # been sent and is in the pending list below, to be cancelled; one not
+            # admitted yet finds this close marked and is held back.
+            async with self._section():
+                for strategy, command in plan:
+                    if (
+                        isinstance(command, SubmitOrder)
+                        and command.intent.logical_risk is StrategyRisk.DECREASE
                     ):
-                        if pending.logical_risk is StrategyRisk.INCREASE:
-                            blockers.add(pending.client_order_id)
-                            cancellations[pending.client_order_id] = (
-                                strategy,
-                                CancelOrder(pending.client_order_id),
-                            )
+                        self._closing.setdefault(request_id, set()).add(
+                            (strategy.strategy_id, command.intent.symbol)
+                        )
+                        for pending in self.coordinator.pending_orders(
+                            command.intent.symbol, strategy_id=strategy.strategy_id
+                        ):
+                            if pending.logical_risk is StrategyRisk.INCREASE:
+                                blockers.add(pending.client_order_id)
+                                cancellations[pending.client_order_id] = (
+                                    strategy,
+                                    CancelOrder(pending.client_order_id),
+                                )
             plan = [*cancellations.values(), *plan]
             outcomes = [self._outcome(strategy, command, "planned") for strategy, command in plan]
             # Freeze every batch target before the first venue operation.
             self.store.finish(request_id, "executing", result={"outcomes": outcomes})
             await self._execute(request_id, plan, outcomes, blockers, context)
+        finally:
+            self._settle_closing(request_id)
+
+    def _settle_closing(self, request_id: str) -> None:
+        """Drop a command's close-in-progress mark unless it is still waiting to close.
+
+        However the command ended -- carried out, refused, or by an error part
+        way -- a mark left behind would hold that strategy's entries back until
+        the process restarts, with nothing to say why.
+        """
+
+        if request_id not in self._waiting:
+            self._closing.pop(request_id, None)
 
     def blocks_increase(self, strategy_id: str, symbol: str) -> bool:
         if self.admission is not None and self.admission.deferred_request_id(symbol, strategy_id):
+            return True
+        if any((strategy_id, symbol) in closing for closing in self._closing.values()):
             return True
         if any(
             order.logical_risk is StrategyRisk.DECREASE
@@ -219,9 +297,16 @@ class OperatorControl:
                         if held is None:
                             raise ControlRejection("position_already_flat")
                         command = SubmitOrder(replace(command.intent, amount=held.current_amount))
-                if await self.limits(strategy, command, context) is not None:
-                    raise ControlRejection("safety_limit")
-                routed = await self.route(self.coordinator, self.safety, command, context.now)
+                async with self._admission(command):
+                    if (
+                        isinstance(command, SubmitOrder)
+                        and command.intent.logical_risk is StrategyRisk.INCREASE
+                        and (refusal := self.refuse_increase()) is not None
+                    ):
+                        raise ControlRejection(refusal)
+                    if await self.limits(strategy, command, context) is not None:
+                        raise ControlRejection("safety_limit")
+                    routed = await self.route(self.coordinator, self.safety, command, context.now)
                 if routed:
                     status = "submitted" if isinstance(command, SubmitOrder) else "cancel_requested"
                 elif (
@@ -312,6 +397,17 @@ class OperatorControl:
             else "completed"
         )
         self.store.finish(request_id, status, result={"outcomes": outcomes})
+
+    def _admission(self, command: OrderCommand) -> AbstractAsyncContextManager[object]:
+        if (
+            isinstance(command, SubmitOrder)
+            and command.intent.logical_risk is StrategyRisk.INCREASE
+        ):
+            return self._section()
+        return nullcontext()
+
+    def _section(self) -> AbstractAsyncContextManager[object]:
+        return self.increase_admission if self.increase_admission is not None else nullcontext()
 
     @staticmethod
     def _outcome(strategy: CommandOwner, command: OrderCommand, status: str) -> dict[str, Any]:

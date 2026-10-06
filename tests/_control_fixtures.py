@@ -279,3 +279,24 @@ def decrease_intent(
         strategy_id="strategy-a",
         logical_risk=StrategyRisk.DECREASE,
     )
+
+
+async def execute_accepted(control, context):
+    """Carry out every queued command the way the request that accepted it does.
+
+    For checks that accept several commands before looking at what came of them.
+    A request carries out only its own command; this walks them in the order
+    accepted, after carrying on whatever was waiting on an order to settle.
+    """
+
+    await control.resume(context)
+    control.store.drain_lifecycle()
+    with control.store._connect() as connection:
+        queued = [
+            row["request_id"]
+            for row in connection.execute(
+                "SELECT request_id FROM commands WHERE status='queued' ORDER BY rowid"
+            )
+        ]
+    for request_id in queued:
+        await control.execute(request_id, context)

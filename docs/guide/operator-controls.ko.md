@@ -47,6 +47,22 @@ Control opt-in이 없으면 해당 라우트 자체가 없다(404).
 409를 반환한다. 알 수 없는 action, 지원하지 않는 필드, 잘못된 숫자·본문은 422다.
 HTTP 응답을 잃은 경우를 포함해 같은 작업을 재시도할 때는 같은 ID를 사용해야 한다.
 
+요청은 응답하기 전에, 같은 프로세스에서 실행 중인 봇의 주문 인터페이스로 명령을
+실행한다. 돌려받는 receipt가 곧 결과이며, 나중에 실행하겠다는 약속이 아니다. tick은
+인박스를 읽지 않는다. 인박스는 무엇을 요청했고 어떻게 답했는지의 기록이다. 지금 실행할
+수 없는 명령은 지금 거절되며, 이유는 `error.code`에 담긴다.
+
+- `bot_not_running` — 이 API 뒤에 실행 중인 봇이 없거나, 봇이 시작·종료 중이다.
+  나중에 보내려고 보관하지 않는다.
+- `paused` — 봇이 일시 정지 중이고 명령이 노출을 늘린다(`manual_entry`, `manual_add`,
+  `resolve_leverage`). 위험을 줄이는 명령은 실행한다.
+- `account_not_reconciled` — 봇의 마지막 계좌 감사가 성공하지 못했고 명령이 노출을
+  늘린다. 위험을 줄이는 명령은 실행한다.
+
+receipt가 `queued`로 돌아오면 그 순간 인박스가 바빠 실행하지 못한 것이다. 같은
+`request_id`로 같은 요청을 다시 보내면 그때 실행된다. 봇이 시작할 때 아직 queued인 주문성
+명령은 그만큼 늦게 보내지 않고 거절(`bot_not_running`)한다.
+
 `GET /api/v1/commands/{request_id}`로 receipt를 조회한다. 필드는 다음과 같다.
 
 - `request_id`, `action`, UTC `accepted_at`, `updated_at`.
@@ -57,8 +73,10 @@ HTTP 응답을 잃은 경우를 포함해 같은 작업을 재시도할 때는 �
 각 outcome에는 `client_order_id`, `strategy_id`, `instrument_id`, `status`, nullable
 `error`가 있다. 상태는 `planned`, `waiting_for_cancellation`, `submitted`,
 `cancel_requested`, `deferred`, `rejected`, `uncertain`이다. Batch의 부분 성공·실패는
-개별 outcome에 남는다. `completed`는 runner가 요청을 처리했다는 뜻이며, 거래소의
-모든 주문 체결·취소가 끝났다는 뜻이 **아니다**. `deferred`는 canonical decrease
+개별 outcome에 남는다. `completed`는 봇이 요청을 처리했다는 뜻이며, 거래소의
+모든 주문 체결·취소가 끝났다는 뜻이 **아니다**. 증가 주문의 취소 확정을 기다려야 하는
+청산은 `waiting_for_cancellation`과 함께 `executing`으로 남고, tick이 아니라 그 주문의
+업데이트(푸시 또는 조회)가 이어서 진행한다. `deferred`는 canonical decrease
 admission이 보호 주문 뒤에 청산을 내구성 있게 보관했다는 뜻이다. 이후 거래소 상태는
 명령 receipt가 아니라 기존 snapshot과 주문 event stream에서 확인한다.
 
@@ -73,7 +91,7 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 
 | Action | 필드와 동작 |
 | --- | --- |
-| `start`, `stop` | 전략 tick 재개·일시 정지. 관측·체결 reconcile·수동 명령은 계속하며 재시작 후에도 상태가 유지된다. 명령을 보낸 요청이 바로 처리하므로, 돌려받는 영수증은 보통 run의 다음 tick을 기다리지 않고 이미 `completed`다. 그 순간 인박스가 바빠 적용하지 못하면 통째로 `queued`로 남고 run의 다음 tick이 처리한다. |
+| `start`, `stop` | 전략 tick 재개·일시 정지. 관측·체결 reconcile·위험을 줄이는 수동 명령은 계속하며 재시작 후에도 상태가 유지된다. 명령을 보낸 요청이 봇 유무와 관계없이 바로 적용한다. 인박스가 바빠 `queued`로 남은 것은 같은 요청을 다시 보내거나 다음 봇 시작 때 적용된다. |
 | `manual_entry` | `instrument_id`, `side` (`long`/`short`), 선택적 `strategy_id`, `stake_amount`, `leverage`. Stake 생략 시 선택된 native 전략의 `custom_stake_amount`를 사용한다. 해당 전략이 flat이어야 한다. |
 | `manual_add` | `instrument_id`, 양수 `stake_amount`, 선택적 `strategy_id`. 기존 전략 포지션 방향으로 추가한다. |
 | `manual_reduce` | `instrument_id`, 코인 수량인 양수 `amount`, 선택적 `strategy_id`. 소유 수량의 99.9% 이상이면 전량 청산한다. |
@@ -114,8 +132,6 @@ Runner는 venue 호출 전에 claim과 batch 대상 ID를 기록한다. 프로�
 
 Uncertain 또는 부분 완료 batch에 새 ID를 자동으로 부여해 재요청하지 않는다. 먼저
 child outcome과 canonical 주문을 확인한다. 취소 ACK만으로 취소 완료가 되지 않는다.
-Runner가 없거나 reconciliation이 실패하면 요청이 queued로 남을 수 있다. API는
-접수 사실을 기록하며 원격 실행을 보장하지 않는다.
 
 Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않는다. Leverage 변경은
 명시적인 호환성 gap이다. 계약 검증은 offline venue와 임시 runtime/control 디렉터리를

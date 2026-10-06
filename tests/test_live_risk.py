@@ -2,7 +2,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import pytest
-from _control_fixtures import venue_order
+from _control_fixtures import execute_accepted, venue_order
 from _execution_doubles import MemoryEventSink, MutableClock, RecordingExchange, exchange_order
 
 from ohlryn.application.live.persistence import FileExecutionRepository
@@ -91,7 +91,7 @@ async def test_risk_service_preserves_legacy_manual_add_without_scaling(tmp_path
             }
         )
     )
-    await control.consume(context)
+    await execute_accepted(control, context)
     assert inbox.get("scaled-add")["status"] == "completed"
     assert venue.created[-1]["amount"] == 1.0
     assert service.observe.call_args.args[0].strategies[0].trades
@@ -143,7 +143,7 @@ async def test_missing_or_invalid_risk_fails_closed_for_entries_but_preserves_de
             }
         )
     )
-    await control.consume(context)
+    await execute_accepted(control, context)
     assert inbox.get("allowed-close")["result"]["outcomes"][0]["status"] == "deferred"
     store.close()
 

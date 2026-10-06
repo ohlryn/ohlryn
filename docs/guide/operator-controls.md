@@ -54,6 +54,24 @@ changed payload under that ID returns 409. Unknown actions, unsupported fields,
 invalid numbers and malformed requests return 422. The client must reuse the same
 ID when retrying the same operation, including after a lost HTTP response.
 
+The request carries the command out before it answers, through the running
+bot's own order interface in the same process: the receipt it returns is the
+outcome, not a promise of one. No tick reads the inbox; it is the record of what
+was asked and how it was answered. A command that cannot be carried out now is
+refused now, with the reason in `error.code`:
+
+- `bot_not_running` — no bot is running behind this API, or it is starting or
+  stopping. Nothing is held to be sent later.
+- `paused` — the bot is paused, and the command adds exposure (`manual_entry`,
+  `manual_add`, `resolve_leverage`). Commands that take risk off are carried out.
+- `account_not_reconciled` — the bot's last account audit did not succeed, and
+  the command adds exposure. Commands that take risk off are carried out.
+
+A receipt that comes back `queued` means the inbox was too busy to carry the
+command out at that moment; submit the same request again with the same
+`request_id` and it is carried out then. An order command still queued when a
+bot starts is refused (`bot_not_running`) rather than sent that late.
+
 Read the receipt with `GET /api/v1/commands/{request_id}`. Its fields are:
 
 - `request_id`, `action`, UTC `accepted_at` and `updated_at`.
@@ -64,8 +82,11 @@ Read the receipt with `GET /api/v1/commands/{request_id}`. Its fields are:
 Each outcome reports `client_order_id`, `strategy_id`, `instrument_id`, `status`
 and nullable `error`. Statuses are `planned`, `waiting_for_cancellation`,
 `submitted`, `cancel_requested`, `deferred`, `rejected`, or `uncertain`. Mixed batch
-results remain visible individually. `completed` means the runner handled the
-request; it does **not** mean the exchange filled or cancelled every order.
+results remain visible individually. `completed` means the bot handled the
+request; it does **not** mean the exchange filled or cancelled every order. A
+close that has to wait for an increase's cancellation to settle stays
+`executing` with `waiting_for_cancellation`, and is carried on by that order's
+own update -- pushed or polled -- rather than by a tick.
 `deferred` means canonical decrease admission durably retained a close behind
 protective orders. Subsequent exchange state belongs to the existing snapshots
 and order event stream, not the command receipt.
@@ -82,7 +103,7 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 
 | Action | Fields and behavior |
 | --- | --- |
-| `start`, `stop` | Resume/pause strategy ticks. Observation, fill reconciliation and manual commands keep running. Persisted across restart. Carried out by the request that submits it: the receipt it returns normally already reads `completed`, without waiting for the run's next tick. If the inbox is too busy to apply it at that moment, it is left `queued`, whole, and the run's next tick carries it out. |
+| `start`, `stop` | Resume/pause strategy ticks. Observation, fill reconciliation and manual commands that take risk off keep running. Persisted across restart. Applied by the request that submits it, with or without a running bot; one left `queued` by a busy inbox is applied by a repeat of the request or when a bot next starts. |
 | `manual_entry` | `instrument_id`, `side` (`long`/`short`), optional `strategy_id`, `stake_amount`, `leverage`. Omitted stake uses the selected native strategy's `custom_stake_amount`. Must be flat for this strategy. |
 | `manual_add` | `instrument_id`, positive `stake_amount`, optional `strategy_id`. Adds in the existing strategy position's direction. |
 | `manual_reduce` | `instrument_id`, positive `amount` in base-asset units, optional `strategy_id`. At least 99.9% of the owned quantity becomes a full close. |
@@ -129,9 +150,7 @@ avoids guessing that retry is safe.
 
 Do not automatically issue a new ID for an uncertain or partially completed batch.
 Inspect its child outcomes and canonical orders first. A cancellation ACK alone
-is not a completed cancellation. A queued request can remain pending while the
-runner is unavailable or reconciliation fails. The API records receipt, not a
-promise of remote execution.
+is not a completed cancellation.
 
 Force rebalance and backtest execution are not part of this operator slice.
 Leverage changes are an explicit compatibility gap. No production exchange call

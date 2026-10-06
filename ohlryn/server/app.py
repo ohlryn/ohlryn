@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -75,6 +75,7 @@ def create_app(
     reference_directory: Path | None = None,
     current: OperatorDocumentSource | None = None,
     analyzed_rows: Callable[..., list[dict[str, Any]] | None] | None = None,
+    operator_commands: Callable[[str], Awaitable[None]] | None = None,
 ) -> FastAPI:
     """Create an observation API, with separately opted-in operator commands.
 
@@ -101,6 +102,9 @@ def create_app(
     a chart's window of one instrument's analysed candles, which the run holds
     and does not publish. It is required wherever `bot_config` is, because a
     chart drawn without it loses its indicators and says nothing about it.
+    `operator_commands` is the run's own order interface, which carries out an
+    accepted operator command in the request or refuses it; without it an order
+    command is refused, since nothing here could carry it out.
     """
 
     if access_token is not None:
@@ -200,6 +204,7 @@ def create_app(
             username=basic_username,
             password=basic_password,
             allowed_origins=browser_origins,
+            commands=operator_commands,
         )
 
     @app.get("/api/v1/snapshot", response_model=SnapshotDTO)

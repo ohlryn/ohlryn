@@ -271,13 +271,21 @@ class ControlStore:
             ).fetchone()
             return self._receipt(row) if row else None
 
-    def claim(self, *, lifecycle_only: bool = False) -> dict[str, Any] | None:
+    def claim(
+        self, *, lifecycle_only: bool = False, request_id: str | None = None
+    ) -> dict[str, Any] | None:
+        """Take a queued command -- the oldest, or the one named -- for execution."""
+
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             query = "SELECT * FROM commands WHERE status='queued'"
+            arguments: tuple[str, ...] = ()
             if lifecycle_only:
                 query += " AND json_extract(payload, '$.action') IN ('start', 'stop')"
-            row = connection.execute(query + " ORDER BY rowid LIMIT 1").fetchone()
+            if request_id is not None:
+                query += " AND request_id=?"
+                arguments = (request_id,)
+            row = connection.execute(query + " ORDER BY rowid LIMIT 1", arguments).fetchone()
             if row is None:
                 return None
             connection.execute(
@@ -327,13 +335,6 @@ class ControlStore:
             )
             return True
 
-    def apply_lifecycle(self, request: dict[str, Any]) -> None:
-        """Carry out one claimed pause or resume."""
-
-        paused = request["action"] == "stop"
-        self.set_paused(paused)
-        self.finish(request["request_id"], "completed", result={"paused": paused, "outcomes": []})
-
     def finish(
         self,
         request_id: str,
@@ -354,6 +355,33 @@ class ControlStore:
                     json.dumps(error) if error is not None else None,
                     request_id,
                 ),
+            )
+
+    def refuse(self, request_id: str, code: str, message: str) -> None:
+        """Close a command nobody will carry out, if it is still waiting to be."""
+
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE commands SET status='rejected', updated_at=?, error=? "
+                "WHERE request_id=? AND status='queued'",
+                (_now(), json.dumps({"code": code, "message": message}), request_id),
+            )
+
+    def refuse_queued_orders(self, code: str, message: str) -> None:
+        """Close every queued command other than a pause or resume.
+
+        An order command is carried out by the request that submitted it or
+        refused there; one still queued was accepted when nothing could carry
+        it out. Sending it now -- minutes or hours after the operator asked --
+        is not what they asked for.
+        """
+
+        with self._connect() as connection:
+            connection.execute(
+                "UPDATE commands SET status='rejected', updated_at=?, error=? "
+                "WHERE status='queued' "
+                "AND json_extract(payload, '$.action') NOT IN ('start', 'stop')",
+                (_now(), json.dumps({"code": code, "message": message})),
             )
 
     def recover_interrupted(self) -> None:

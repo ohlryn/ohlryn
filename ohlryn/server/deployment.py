@@ -77,6 +77,7 @@ def serving_attachment(
             reference_directory=reference_directory,
             current=application.operator_document,
             analyzed_rows=application.analyzed_rows,
+            operator_commands=application.operator_command,
         )
         return (ApiService(app, host=serving.host, port=serving.port),)
 

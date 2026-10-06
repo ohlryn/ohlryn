@@ -463,6 +463,8 @@ class LiveApplication:
         self._order_binding: Any = None
         self._control_store: ControlStore | None = None
         self._operator_control: OperatorControl | None = None
+        # Strategy and operator increases alike: see `_apply_commands`.
+        self._increase_admission = asyncio.Lock()
         self._stopping = asyncio.Event()
         self._fill_wake = asyncio.Event()
         self._portfolio_resume_ids: set[str] = set()
@@ -713,6 +715,13 @@ class LiveApplication:
                 # request that was executing when the last run died is marked
                 # uncertain, never requeued.
                 self._control_store.recover_interrupted()
+                # A pause or resume left queued is a setting, and still stands.
+                # An order command left queued was accepted when nothing could
+                # carry it out; it is refused, never sent this late.
+                self._control_store.drain_lifecycle()
+                self._control_store.refuse_queued_orders(
+                    "bot_not_running", "The bot was not running when this was accepted."
+                )
                 # Started here, under the acquired directory and before the venue:
                 # an operator whose start-up is slow gets an endpoint that answers
                 # "not observed yet" rather than a refused connection, which is the
@@ -929,7 +938,7 @@ class LiveApplication:
                             at=self._clock.now(), counters=self._counters()
                         )
                     ),
-                    after_projection=lambda symbol: self._resume_decreases(admission, symbol),
+                    after_projection=lambda symbol: self._after_order_change(symbol),
                     on_foreign_update=self._request_order_audit,
                 )
                 stack.push_async_callback(_bounded, fills.close, "the venue order stream")
@@ -1007,6 +1016,8 @@ class LiveApplication:
                     self._breaches_limits,
                     safety,
                     admission,
+                    increase_admission=self._increase_admission,
+                    refuse_increase=self._increase_refusal,
                     handlers={
                         "import_capital_baseline": self._import_capital,
                         "resolve_leverage": self._resolve_leverage,
@@ -1015,6 +1026,9 @@ class LiveApplication:
                         "manual_cash_flow_delete": self._manual_cash_flow_delete,
                     },
                 )
+                # Unwound before the coordinator and the stores it writes to are:
+                # a command arriving after that is refused, not sent into them.
+                stack.callback(setattr, self, "_operator_control", None)
             self._install_signal_handlers(stack)
             await announce(
                 notifier,
@@ -2592,10 +2606,9 @@ class LiveApplication:
                     if hold and self._order_stream_healthy()
                     else coordinator.tick(now)
                 )
-                admission = self._decrease_admission
-                if admission is not None:
-                    for symbol in {order.symbol for order in changed}:
-                        await self._resume_decreases(admission, symbol)
+                for symbol in {order.symbol for order in changed}:
+                    await self._after_order_change(symbol)
+                await self._resume_operator_commands(context, now)
             else:
                 # ``tick`` ends by asking the venue to cancel a due order, which
                 # a read-only run has no capability to do. Skipping it entirely
@@ -2639,12 +2652,8 @@ class LiveApplication:
                 },
             )
             self._live_context = tick_context
-        if self._operator_control is not None:
-            await self._operator_control.consume(
-                tick_context, reconciliation_ready=reconciliation_ready
-            )
-            if self._operator_control.store.status()["paused"]:
-                return
+        if self._operator_control is not None and self._operator_control.store.status()["paused"]:
+            return
         ticked: set[str] = set()
         for strategy in self._composition.strategies:
             if portfolio_only is not None and strategy.strategy_id not in portfolio_only:
@@ -2961,6 +2970,61 @@ class LiveApplication:
             )
         )
 
+    async def operator_command(self, request_id: str) -> None:
+        """Carry out one accepted operator command now, or refuse it now.
+
+        What the API calls, in this process, for a command it has just written
+        to the inbox -- the bot's own order interface, rather than the inbox
+        read on the next tick. One that cannot be carried out now is refused
+        with the reason: the run is not running, or it adds exposure while the
+        run is paused or has not reconciled its account. One that takes risk
+        off is carried out in both of those.
+        """
+
+        store = self._control_store
+        if store is None:
+            return
+        control, context = self._operator_control, self._live_context
+        if control is None or context is None or self._stopping.is_set():
+            store.refuse(request_id, "bot_not_running", "The bot is not running; nothing was sent.")
+            return
+        await control.execute(request_id, replace(context, now=self._clock.now()))
+
+    async def _resume_operator_commands(self, context: LiveContext, now: datetime) -> None:
+        """Carry on commands waiting on an order, in case its update went unannounced.
+
+        Not a command read from the inbox: one already carried out and waiting
+        for an increase's cancellation is carried on here too, because the
+        update that settled that order may have reached the run by a path that
+        does not announce it. A failure here is the command's, not the tick's.
+        """
+
+        if self._operator_control is None:
+            return
+        try:
+            await self._operator_control.resume(replace(context, now=now))
+        except Exception:
+            logger.exception("could not carry on the operator commands waiting on an order")
+
+    def _increase_refusal(self) -> str | None:
+        """Why an operator's increase may not go out right now, if it may not."""
+
+        if self._read_paused() is not False:
+            return "paused"
+        if not self._exposure_reconciliation_ready:
+            return "account_not_reconciled"
+        return None
+
+    async def _after_order_change(self, symbol: str) -> None:
+        """Carry on what was waiting for an order on ``symbol`` to settle."""
+
+        admission = self._decrease_admission
+        if admission is not None:
+            await self._resume_decreases(admission, symbol)
+        control, context = self._operator_control, self._live_context
+        if control is not None and context is not None:
+            await control.resume(replace(context, now=self._clock.now()), symbol)
+
     async def _resume_decreases(
         self,
         admission: StrategyDecreaseAdmission,
@@ -3047,113 +3111,137 @@ class LiveApplication:
         allow_increase: bool,
     ) -> None:
         for command in commands:
-            if (
+            increase = (
                 isinstance(command, SubmitOrder)
                 and command.intent.logical_risk is StrategyRisk.INCREASE
-                and (
-                    not allow_increase
-                    or command.intent.symbol in self._position_mismatch_symbols
-                    or any(
-                        symbol == command.intent.symbol for symbol, _, _ in self._external_order_ids
-                    )
-                )
-            ):
-                self._suppressed += 1
-                logger.warning(
-                    "strategy %s: not submitting exposure-increasing order %s while "
-                    "account or order ownership reconciliation is incomplete",
-                    strategy.strategy_id,
-                    command.intent.client_order_id,
-                )
-                await self._discard_unsent_grid_attempt(context, command)
-                continue
-            if (
-                self._operator_control is not None
-                and isinstance(command, SubmitOrder)
-                and command.intent.logical_risk is StrategyRisk.INCREASE
-                and self._operator_control.blocks_increase(
-                    strategy.strategy_id, command.intent.symbol
-                )
-            ):
-                self._suppressed += 1
-                await self._discard_unsent_grid_attempt(context, command)
-                continue
-            if (
-                isinstance(command, SubmitOrder)
-                and command.intent.logical_risk is StrategyRisk.INCREASE
-                and self._read_paused() is not False
-            ):
-                # A pause is carried out the moment it is accepted, so it can
-                # land after this tick asked its strategies and before what
-                # they answered is sent. What adds exposure is held back; what
-                # takes it off still goes, because holding back a stop loss is
-                # not what pausing means. A pause that cannot be read is
-                # treated as one here, and only here.
-                self._suppressed += 1
-                logger.warning(
-                    "strategy %s: not submitting exposure-increasing order %s; the run "
-                    "was paused while this tick was deciding",
-                    strategy.strategy_id,
-                    command.intent.client_order_id,
-                )
-                await self._discard_unsent_grid_attempt(context, command)
-                continue
-            breach = await self._breaches_limits(strategy, command, context)
-            if breach is not None:
-                self._breached += 1
-                logger.warning(
-                    "strategy %s: not sending this order because %s",
-                    strategy.strategy_id,
-                    breach,
-                )
-                await self._discard_unsent_grid_attempt(context, command)
-                continue
+            )
+            # Held from the checks below through the submission, and shared with
+            # operator commands. Two increases checked side by side could both
+            # pass a limit only one of them fits under; and an operator's close
+            # or pause landing between this check and the send -- the request
+            # runs between this tick's awaits -- must find it either already
+            # sent, or not yet checked.
+            if increase:
+                await self._increase_admission.acquire()
             try:
-                routed = await self._route(coordinator, safety, command, now)
-            except Exception as exc:
-                # Counted as well as logged: otherwise a run whose commands are
-                # all being refused reads exactly like a quiet one, and
-                # "nothing was submitted" looks like "nothing was wanted".
-                self._refused += 1
-                self._order_command_refusal_streak += 1
-                target = _command_target(coordinator, command)
-                code = _refusal_code(exc)
-                # One line that says what and why. The traceback below it is
-                # for whoever debugs the connector; the operator reading an
-                # alert needs the order and the venue's own answer, and a
-                # refusal that repeats every tick is the same news each time.
-                logger.exception(
-                    "strategy %s: %s %s was refused: %s",
-                    strategy.strategy_id,
-                    type(command).__name__,
-                    target.text,
-                    _refusal_reason(exc),
-                    extra={
-                        REPEAT_KEY: (
-                            strategy.strategy_id,
-                            type(command).__name__,
-                            target.symbol,
-                            target.side,
-                            target.tag,
-                            code,
+                if (
+                    isinstance(command, SubmitOrder)
+                    and command.intent.logical_risk is StrategyRisk.INCREASE
+                    and (
+                        not allow_increase
+                        or command.intent.symbol in self._position_mismatch_symbols
+                        or any(
+                            symbol == command.intent.symbol
+                            for symbol, _, _ in self._external_order_ids
                         )
-                    },
-                )
-                threshold = self._composition.config.runtime.order_command_refusal_threshold
-                if threshold == self._order_command_refusal_streak:
-                    await self._trip_safety(
-                        safety,
-                        trigger="order-command-refusals",
-                        reason=(
-                            f"routed order commands were refused {threshold} consecutive "
-                            f"time{'s' if threshold != 1 else ''}"
-                        ),
                     )
-            else:
-                if routed:
-                    self._order_command_refusal_streak = 0
-                else:
+                ):
+                    self._suppressed += 1
+                    logger.warning(
+                        "strategy %s: not submitting exposure-increasing order %s while "
+                        "account or order ownership reconciliation is incomplete",
+                        strategy.strategy_id,
+                        command.intent.client_order_id,
+                    )
                     await self._discard_unsent_grid_attempt(context, command)
+                    continue
+                if (
+                    self._operator_control is not None
+                    and isinstance(command, SubmitOrder)
+                    and command.intent.logical_risk is StrategyRisk.INCREASE
+                    and self._operator_control.blocks_increase(
+                        strategy.strategy_id, command.intent.symbol
+                    )
+                ):
+                    self._suppressed += 1
+                    logger.warning(
+                        "strategy %s: not submitting exposure-increasing order %s while an "
+                        "operator close of %s is in progress",
+                        strategy.strategy_id,
+                        command.intent.client_order_id,
+                        command.intent.symbol,
+                    )
+                    await self._discard_unsent_grid_attempt(context, command)
+                    continue
+                if (
+                    isinstance(command, SubmitOrder)
+                    and command.intent.logical_risk is StrategyRisk.INCREASE
+                    and self._read_paused() is not False
+                ):
+                    # A pause is carried out the moment it is accepted, so it can
+                    # land after this tick asked its strategies and before what
+                    # they answered is sent. What adds exposure is held back; what
+                    # takes it off still goes, because holding back a stop loss is
+                    # not what pausing means. A pause that cannot be read is
+                    # treated as one here, and only here.
+                    self._suppressed += 1
+                    logger.warning(
+                        "strategy %s: not submitting exposure-increasing order %s; the run "
+                        "was paused while this tick was deciding",
+                        strategy.strategy_id,
+                        command.intent.client_order_id,
+                    )
+                    await self._discard_unsent_grid_attempt(context, command)
+                    continue
+                breach = await self._breaches_limits(strategy, command, context)
+                if breach is not None:
+                    self._breached += 1
+                    logger.warning(
+                        "strategy %s: not sending this order because %s",
+                        strategy.strategy_id,
+                        breach,
+                    )
+                    await self._discard_unsent_grid_attempt(context, command)
+                    continue
+                try:
+                    routed = await self._route(coordinator, safety, command, now)
+                except Exception as exc:
+                    # Counted as well as logged: otherwise a run whose commands are
+                    # all being refused reads exactly like a quiet one, and
+                    # "nothing was submitted" looks like "nothing was wanted".
+                    self._refused += 1
+                    self._order_command_refusal_streak += 1
+                    target = _command_target(coordinator, command)
+                    code = _refusal_code(exc)
+                    # One line that says what and why. The traceback below it is
+                    # for whoever debugs the connector; the operator reading an
+                    # alert needs the order and the venue's own answer, and a
+                    # refusal that repeats every tick is the same news each time.
+                    logger.exception(
+                        "strategy %s: %s %s was refused: %s",
+                        strategy.strategy_id,
+                        type(command).__name__,
+                        target.text,
+                        _refusal_reason(exc),
+                        extra={
+                            REPEAT_KEY: (
+                                strategy.strategy_id,
+                                type(command).__name__,
+                                target.symbol,
+                                target.side,
+                                target.tag,
+                                code,
+                            )
+                        },
+                    )
+                    threshold = self._composition.config.runtime.order_command_refusal_threshold
+                    if threshold == self._order_command_refusal_streak:
+                        await self._trip_safety(
+                            safety,
+                            trigger="order-command-refusals",
+                            reason=(
+                                f"routed order commands were refused {threshold} consecutive "
+                                f"time{'s' if threshold != 1 else ''}"
+                            ),
+                        )
+                else:
+                    if routed:
+                        self._order_command_refusal_streak = 0
+                    else:
+                        await self._discard_unsent_grid_attempt(context, command)
+            finally:
+                if increase:
+                    self._increase_admission.release()
 
     def _read_paused(self) -> bool | None:
         """Whether the operator has paused this run; ``None`` when that cannot be read."""

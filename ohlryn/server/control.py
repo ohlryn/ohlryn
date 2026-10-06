@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import sqlite3
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 
 from fastapi import Depends, FastAPI, Request
@@ -23,7 +24,18 @@ def install_control_routes(
     username: str,
     password: str,
     allowed_origins: tuple[str, ...],
+    commands: Callable[[str], Awaitable[None]] | None = None,
 ) -> None:
+    """Accept operator commands and carry each out, or refuse it, in the same request.
+
+    ``commands`` is the bot's own order interface in this process: given a
+    command just written to the inbox, it carries it out now or refuses it
+    with the reason. Without it -- an API serving no running bot -- an order
+    command is refused at once. A pause or resume needs no bot and is applied
+    here either way. The inbox is the record of what was asked and answered,
+    not a queue a tick reads later.
+    """
+
     @app.post("/api/v1/commands", dependencies=[Depends(require_operator)])
     async def submit_command(request: Request) -> JSONResponse:
         body = bytearray()
@@ -47,24 +59,30 @@ def install_control_routes(
             receipt, created = store.accept(command)
         except CommandConflict:
             return JSONResponse(status_code=409, content={"detail": "request_id payload conflict"})
-        if command["action"] in {"start", "stop"}:
-            # Written first, then carried out from the inbox: as durable as a
-            # queued command, without waiting for the run's next tick. An order
-            # command still waits for a tick, which holds the context it needs.
-            try:
+        request_id = command["request_id"]
+        # Written first, then carried out or refused from the inbox -- a repeat
+        # of the same request_id reaches here too, and carries out a command a
+        # busy inbox left queued the first time.
+        try:
+            if command["action"] in {"start", "stop"}:
                 store.drain_lifecycle()
-                receipt = store.get(command["request_id"]) or receipt
-            except sqlite3.Error:
-                # Left queued, whole, unless this one was already done and only
-                # the look for another failed: the receipt is read again to say
-                # which. Either way the run's next tick carries out what is left.
-                logger.warning(
-                    "pause or resume could not all be carried out on arrival; the run's next "
-                    "tick will carry out what is left",
-                    exc_info=True,
+            elif commands is None:
+                store.refuse(
+                    request_id, "bot_not_running", "No bot is running here; nothing was sent."
                 )
-                with suppress(sqlite3.Error):
-                    receipt = store.get(command["request_id"]) or receipt
+            else:
+                await commands(request_id)
+        except sqlite3.Error:
+            # Left queued, whole, unless it was already done and only a later
+            # step failed: the receipt read below says which.
+            logger.warning(
+                "command %s could not be carried out on arrival; submit it again with the "
+                "same request_id",
+                request_id,
+                exc_info=True,
+            )
+        with suppress(sqlite3.Error):
+            receipt = store.get(request_id) or receipt
         return JSONResponse(status_code=202 if created else 200, content=receipt)
 
     @app.get("/api/v1/commands/{request_id}")

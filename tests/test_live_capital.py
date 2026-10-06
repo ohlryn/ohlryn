@@ -348,7 +348,7 @@ async def test_capital_import_rejects_wrong_identity_late_full_history_and_confl
 async def test_capital_import_runs_only_in_runner_and_replays_one_receipt(tmp_path):
     from types import SimpleNamespace
 
-    from _control_fixtures import setup_control
+    from _control_fixtures import execute_accepted, setup_control
 
     from ohlryn.application.live.capital import capital_evidence_digest
     from ohlryn.application.live.control import parse_command
@@ -378,7 +378,7 @@ async def test_capital_import_runs_only_in_runner_and_replays_one_receipt(tmp_pa
     inbox.accept(request)
     # 러너가 쓰는 store가 곧 capital이 쌓이는 파일이다.
     assert (await read_capital(tmp_path)) is None
-    await control.consume(context)
+    await execute_accepted(control, context)
     receipt = inbox.get("capital-import")
     assert receipt["status"] == "completed"
     assert receipt["result"]["outcomes"] == []

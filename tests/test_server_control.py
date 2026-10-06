@@ -147,6 +147,12 @@ def test_huge_numeric_payload_and_oversized_body_are_refused(tmp_path):
 
 
 async def test_http_receipt_runs_real_canonical_cancel_and_deferred_close(tmp_path):
+    """The request carries the command out through the bot's own order interface.
+
+    No tick reads the inbox: the receipt the request returns is the outcome.
+    """
+
+    import httpx
     from _control_fixtures import PAIR, setup_control, venue_order
 
     from ohlryn.live import OrderStatus
@@ -155,27 +161,34 @@ async def test_http_receipt_runs_real_canonical_cancel_and_deferred_close(tmp_pa
     store, ledger, venue, coordinator, admission, context, inbox, control = await setup_control(
         tmp_path
     )
-    client = client_for(tmp_path)
+
+    async def carry_out(request_id):
+        await control.execute(request_id, context)
+
+    app = hosted_app(
+        "bot",
+        tmp_path / "runtime",
+        basic_username="operator",
+        basic_password="fixture:password",
+        access_token=TOKEN,
+        operator_commands=carry_out,
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://bot")
     try:
-        response = client.post(
+        response = await client.post(
             "/api/v1/commands", headers=basic(), json={"request_id": "http-stop", "action": "stop"}
         )
-        # Carried out by the request itself, before any tick consumes the inbox.
         assert response.json()["status"] == "completed"
-        assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is True
-        await control.consume(context)
-        assert (
-            client.get("/api/v1/commands/http-stop", headers=basic()).json()["status"]
-            == "completed"
-        )
-        response = client.post(
+        assert (await client.get("/api/v1/control/status", headers=basic())).json()["paused"]
+
+        # A close takes risk off, so a paused bot still carries it out.
+        response = await client.post(
             "/api/v1/commands",
             headers=basic(),
             json={"request_id": "http-close", "action": "close_position", "instrument_id": PAIR},
         )
         assert response.status_code == 202
-        await control.consume(context)
-        receipt = client.get("/api/v1/commands/http-close", headers=basic()).json()
+        receipt = response.json()
         assert receipt["result"]["outcomes"][0]["status"] == "deferred"
         assert venue.cancelled == ["venue-1"]
         assert ledger.position(PAIR, "strategy-a").current_amount == 1
@@ -194,22 +207,15 @@ async def test_http_receipt_runs_real_canonical_cancel_and_deferred_close(tmp_pa
         assert ledger.position(PAIR, "strategy-a") is None
         assert len(venue.created) == 2
         # Replayed HTTP request does not become another close after fill.
-        assert (
-            client.post(
-                "/api/v1/commands",
-                headers=basic(),
-                json={
-                    "request_id": "http-close",
-                    "action": "close_position",
-                    "instrument_id": PAIR,
-                },
-            ).status_code
-            == 200
+        replay = await client.post(
+            "/api/v1/commands",
+            headers=basic(),
+            json={"request_id": "http-close", "action": "close_position", "instrument_id": PAIR},
         )
-        await control.consume(context)
+        assert replay.status_code == 200
         assert len(venue.created) == 2
     finally:
-        client.close()
+        await client.aclose()
         store.close()
 
 
@@ -260,8 +266,13 @@ def test_a_pause_takes_effect_when_it_is_accepted_not_on_the_next_tick(tmp_path)
     assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is False
 
 
-def test_an_order_command_still_waits_for_the_run(tmp_path):
-    """Only pause and resume are carried out on arrival; an order needs a tick's context."""
+def test_an_order_command_with_no_bot_to_carry_it_out_is_refused(tmp_path):
+    """An API serving no running bot refuses an order at once rather than holding it.
+
+    Held, it would be sent whenever a bot next opened this inbox -- minutes or
+    hours after the operator asked, which is not what they asked for. A pause
+    needs no bot and still applies.
+    """
 
     client = client_for(tmp_path)
 
@@ -272,8 +283,8 @@ def test_an_order_command_still_waits_for_the_run(tmp_path):
     )
     client.post("/api/v1/commands", headers=basic(), json={"request_id": "s", "action": "stop"})
 
-    assert receipt.json()["status"] == "queued"
-    assert client.get("/api/v1/commands/c", headers=basic()).json()["status"] == "queued"
+    assert receipt.json()["status"] == "rejected"
+    assert receipt.json()["error"]["code"] == "bot_not_running"
     assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is True
 
 

@@ -495,6 +495,33 @@ def test_a_run_restarted_into_an_order_the_venue_never_acknowledged_starts(
     assert kept["status"] == "submitting"
 
 
+def test_a_run_refuses_the_orders_left_queued_and_keeps_the_pause(tmp_path, capsys) -> None:
+    """An order command waiting in the inbox was asked for while no bot could act on it.
+
+    Sent at start-up it would go out however long after the operator asked.
+    It is refused instead. A pause left queued is a setting, and is applied.
+    """
+
+    from ohlryn.application.live.control import ControlStore, parse_command
+
+    config = _enabled_config(tmp_path)
+    inbox = ControlStore(tmp_path / "runtime")
+    inbox.accept(
+        parse_command(
+            {"request_id": "stale-close", "action": "close_position", "instrument_id": "BTCUSDT"}
+        )
+    )
+    inbox.accept(parse_command({"request_id": "pause", "action": "stop"}))
+
+    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+
+    stale = inbox.get("stale-close")
+    assert stale["status"] == "rejected"
+    assert stale["error"]["code"] == "bot_not_running"
+    assert inbox.get("pause")["status"] == "completed"
+    assert inbox.status()["paused"] is True
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -3775,8 +3802,6 @@ async def test_a_tick_between_audits_still_admits_operator_action(
     from ohlryn.application.live.runner import AccountObservation, LiveApplication
     from ohlryn.live import SystemClock
 
-    claimed: list[bool] = []
-
     class Coordinator:
         def poll_resting_every(self, interval) -> None:
             pass
@@ -3787,8 +3812,8 @@ async def test_a_tick_between_audits_still_admits_operator_action(
     class Control:
         store = SimpleNamespace(status=lambda: {"paused": False})
 
-        async def consume(self, context, *, reconciliation_ready: bool = True) -> None:
-            claimed.append(reconciliation_ready)
+        async def resume(self, context) -> None:
+            return None
 
     async def no_op(*args, **kwargs) -> None:
         return None
@@ -3819,7 +3844,9 @@ async def test_a_tick_between_audits_still_admits_operator_action(
         Coordinator(), object(), context, datetime.now(UTC)
     )
 
-    assert claimed == [True], "a tick inside the audit's interval has a current picture"
+    assert application._exposure_reconciliation_ready, (
+        "a tick inside the audit's interval has a current picture"
+    )
 
 
 async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
@@ -3847,7 +3874,6 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
     from ohlryn.live import SystemClock
 
     converged: list[bool] = []
-    claimed: list[bool] = []
 
     class Coordinator:
         def poll_resting_every(self, interval) -> None:
@@ -3859,8 +3885,8 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
     class Control:
         store = SimpleNamespace(status=lambda: {"paused": False})
 
-        async def consume(self, context, *, reconciliation_ready: bool = True) -> None:
-            claimed.append(reconciliation_ready)
+        async def resume(self, context) -> None:
+            return None
 
     async def no_op(*args, **kwargs) -> None:
         return None
@@ -3895,7 +3921,9 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
     )
 
     assert converged == [], "a refused venue is not the moment to submit a close"
-    assert claimed == [False], "a tick that did not look must not admit new operator action"
+    assert not application._exposure_reconciliation_ready, (
+        "a tick that did not look must not admit new operator action"
+    )
 
 
 async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_gate(
