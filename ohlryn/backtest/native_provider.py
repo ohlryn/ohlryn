@@ -255,6 +255,18 @@ class NativeBackend:
         # The canonical publisher numbers positions by opening time (a stable sort of the
         # engine's closing order); every stream that names a trade uses that numbering.
         trades = sorted(raw["trades"], key=lambda trade: trade["entry_date"])
+        missing = {item.id for item in cast(tuple[InstrumentSpec, ...], spec.instruments)} - raw[
+            "data_fingerprints"
+        ].keys()
+        if missing:
+            # Rust skips zero-visible-candle candidates. Retain their canonical
+            # empty input fingerprint without masking an omitted nonempty input.
+            from ohlryn.backtest.engine.artifact import _data_fingerprints
+
+            for key, frame in native.assembled.data_provider.dataframes.items():
+                if len(key) == 2 and key[0] in missing and not frame.empty:
+                    raise BackendError("invalid_result", f"missing candle fingerprint: {key[0]}")
+            raw["data_fingerprints"].update(_data_fingerprints(native.assembled, missing))
         return RunArtifact(
             RunManifest(
                 run_id=request.run_id,
@@ -455,8 +467,6 @@ class NativeBackend:
             name = strategy.payload["class_name"]
             if name not in self._parameters:
                 _unsupported(f"unknown Rust strategy {name!r}")
-            if strategy.payload.get("instrument_universe"):
-                _unsupported("Rust provider does not support instrument_universe")
         if spec.data.get("market_type") != "crypto":
             _unsupported("Rust provider requires crypto candle storage")
         if cast(MarkPolicySpec, spec.mark_policy).policy.value != "position_worst":
@@ -565,7 +575,7 @@ class NativeBackend:
                     # The canonical loop skips a pair with no candles in the run ("No data
                     # for pair, skipping"): it is never analyzed, priced or traded. A
                     # universe snapshot lists pairs listed after the window. It then has no
-                    # data fingerprint, so publishing refuses such a run as Python does.
+                    # visible candles; the adapter attests its empty stored input.
                     entry["instrument_ids"].remove(pair)
                     continue
                 _require_order_eligible_opens(base, pair, calendars[entry["id"]])

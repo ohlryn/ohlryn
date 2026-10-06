@@ -234,10 +234,11 @@ def test_an_invalid_symbol_answer_is_an_attested_unavailable_segment(tmp_path: P
     assert not result.complete
     assert [segment.unlisted for segment in result.unavailable_segments] == [True]
     assert "-1121" in result.unavailable_segments[0].reason
-    assert not result.written
-    assert not resolve_candle_destination(
-        "BTC/USDT:USDT", "1d", data_dir=tmp_path / "data", venue="binance"
-    ).exists()
+    assert result.written
+    assert result.candle_count == 3
+    assert not result.source_answered_gaps
+    stored = read_stored_candles(result.path)
+    assert len(stored) == 3
 
 
 def test_any_other_klines_refusal_still_propagates(tmp_path: Path) -> None:
@@ -781,3 +782,16 @@ def test_archive_leading_gap_is_rest_backfilled_from_the_source_boundary(
     )
     assert result.remaining_gaps == ()
     assert result.complete
+
+
+def test_unlisted_symbol_without_any_archive_leaves_no_new_file(tmp_path: Path) -> None:
+    fake = _fake(_FUTURES_2025)
+    fake.archives.clear()
+    fake.checksums.clear()
+    fake.onboard_date = _START
+    fake.klines_status = 400
+    fake.klines_error_body = {"code": -1121, "msg": "Invalid symbol."}
+    result = _download(tmp_path, fake, pair="BTC/USDT:USDT")
+    assert not result.written and result.candle_count == 0
+    assert not result.path.exists()
+    assert any(segment.unlisted for segment in result.unavailable_segments)

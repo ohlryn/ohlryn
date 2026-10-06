@@ -125,7 +125,7 @@ Ohlryn은 파일을 불러올 때 캔들을 한 번 걸러냅니다.
 수집 라이브러리의 `download_binance_funding_rate`, `download_binance_open_interest`,
 `download_binance_taker_volume`, `download_bybit_funding_rate`,
 `download_okx_funding_rate`로 이 파일들을 바로 저장할 수 있습니다.
-현재 CLI 다운로드는 캔들만 지원합니다.
+CLI는 `--funding` 또는 config의 funding 비용 설정으로 실제 funding 정산도 다운로드합니다.
 
 ```python
 class OpenInterestCrossoverStrategy(CrossoverStrategy):
@@ -158,3 +158,46 @@ no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 > 파일이 없는데 펀딩비를 활성화하면 실행을 거부합니다.
 
 ---
+
+## 설정으로 다운로드하기
+
+Vector의 config 다운로드처럼 Ohlryn 전략 설정에서도 종목, 기본·보조 timeframe,
+source, 기간과 funding 비용 설정을 읽습니다. 전략 클래스를 import하거나 기존
+candle 파일을 요구하지 않으므로 빈 데이터 폴더에서도 준비할 수 있습니다.
+
+```sh
+ohlryn download --config configs/sampletrend.json --start 2019-09-01
+ohlryn download --config configs/sampletrend.json --all --start 2019-09-01
+```
+
+첫 명령은 설정의 종목 목록을 받고, 두 번째는 같은 source/상품/quote의 전종목을
+받습니다. `live.instrument_universe`만 선언한 설정은 공개 historical 목록으로
+자동 bootstrap합니다. 여러 `--config` 입력도 받으며 각 전략의 필요한 timeframe만
+요청하고 중복 요청은 합칩니다. 명시적인 CLI pair/timeframe/source/venue/기간/data는
+해당 설정값을 덮어씁니다. 기본 저장 경로는 config의 project/Ohlryn root입니다.
+`data.start/end`를 생략하면 시작은 2017-01-01, 종료는 현재입니다. 준비할 이력 범위는
+`--start`로 지정할 수 있습니다.
+
+## sampletrend용 전종목 다운로드
+
+```sh
+ohlryn download --all --source binance --market-type perpetual --quote USDT \
+  --timeframe 1d --start 2019-09-01 --funding
+ohlryn download --all --source binance --market-type spot --quote USDT \
+  --timeframe 1h --start 2024-01-01
+```
+
+현재 `--all`은 Binance를 지원합니다. 기본 상품은 perpetual, quote는 USDT이며
+config가 있으면 그 상품·quote를 사용합니다. 일간·월간 공개 archive를 페이지 끝까지
+읽고 현재 신규 종목을 더하므로 현재 상장 목록에 없는 과거 종목도 포함합니다.
+현재 metadata에서 다른 계약 상품으로 확인된 종목(예: TRADIFI_PERPETUAL)은
+ordinary perpetual 목록에서 제외합니다. 이는 과거 모든 종목의 경제적 분류를
+증명하는 crypto 전용 catalog는 아닙니다. 다른 거래소의 명시적 종목 다운로드는
+기존대로 지원하며 해당 source의 `--all`은 명시적으로 거부합니다.
+
+funding 비용이 켜진 config는 필요한 perpetual의 실제 funding 정산을 함께 받습니다.
+`--funding`/`--no-funding`으로 덮어쓸 수 있고, 현물에는 funding을 요청하지 않습니다.
+일부 종목/구간을 못 받으면 나머지는 계속하고 기존 0(완전)/1(부분)/2(실패) 종료 코드를
+유지합니다. OI/taker-volume 다운로드는 여전히 라이브러리 경로를 사용합니다.
+백테스트는 준비된 로컬 데이터만 읽으며 다운로드를 자동으로 실행하지 않습니다.
+공개 목록과 source 가용성이 변하면 다음 다운로드 후보도 달라질 수 있습니다.

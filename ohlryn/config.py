@@ -205,12 +205,20 @@ def resolve_backtest_document(
 
 
 def load_backtest_spec_file(
-    path: Path, *, strategy_ids: Sequence[str] | None = None
+    path: Path, *, strategy_ids: Sequence[str] | None = None, data_dir: Path | None = None
 ) -> BacktestSpec:
-    """Load a backtest document and resolve its schedule inputs together."""
+    """Resolve schedules and historical selectors using the effective data root.
+
+    Pass the same ``data_dir`` to execution when overriding the local root.
+    An omitted location uses the config's project/Ohlryn local root.
+    """
 
     resolved = resolve_backtest_document(path, strategy_ids=strategy_ids)
-    return _load_backtest_document(resolved.document, resolved.schedule_sources)
+    if data_dir is None and _needs_historical_discovery(resolved.document):
+        from ohlryn.application.root import resolve_ohlryn_root
+
+        data_dir = resolve_ohlryn_root("local", anchor=path).data
+    return _load_backtest_document(resolved.document, resolved.schedule_sources, data_dir=data_dir)
 
 
 def load_backtest_spec_files(
@@ -218,6 +226,7 @@ def load_backtest_spec_files(
     *,
     strategy_ids: Sequence[str] | None = None,
     workspace_path: Path | None = None,
+    data_dir: Path | None = None,
 ) -> BacktestSpec:
     """Compose compatible candle documents in input order, before selection.
 
@@ -229,7 +238,7 @@ def load_backtest_spec_files(
         raise SpecValidationError("at least one config is required")
     if len(paths) == 1:
         try:
-            return load_backtest_spec_file(paths[0], strategy_ids=strategy_ids)
+            return load_backtest_spec_file(paths[0], strategy_ids=strategy_ids, data_dir=data_dir)
         except (SpecValidationError, EngineAssemblyError) as exc:
             raise SpecValidationError(f"config {Path(paths[0]).resolve()}: {exc}") from exc
     merged: dict[str, Any] | None = None
@@ -238,12 +247,23 @@ def load_backtest_spec_files(
     sources: dict[str, dict[str, str | None]] = {}
     ids: dict[str, Path] = {}
     registry: dict[str, Any] = {}
+    universe_sources: dict[str, Any] = {}
+    universe_membership: dict[str, Any] = {}
     for path in paths:
         path = Path(path).resolve()
         try:
             resolved = resolve_backtest_document(path)
             document = resolved.document
-            spec = _load_backtest_document(document, resolved.schedule_sources)
+            from ohlryn.application.root import resolve_ohlryn_root
+
+            effective_data = (
+                data_dir
+                if data_dir is not None or not _needs_historical_discovery(document)
+                else resolve_ohlryn_root("local", anchor=path).data
+            )
+            spec = _load_backtest_document(
+                document, resolved.schedule_sources, data_dir=effective_data
+            )
             snapshot = json.loads(spec.canonical_json_bytes())
             workspace = dict(snapshot["workspace"])
             workspace.setdefault("source", "external")
@@ -277,7 +297,7 @@ def load_backtest_spec_files(
                     if value != baseline[field]:
                         raise SpecValidationError(f"{field} conflicts with config {paths[0]}")
             assert merged is not None
-            for instrument in document.get("instruments", []):
+            for instrument in snapshot["instruments"]:
                 parsed = _coerce_instrument(instrument, "instruments item")
                 if parsed.id in registry and parsed != _coerce_instrument(
                     registry[parsed.id], "instruments item"
@@ -303,6 +323,8 @@ def load_backtest_spec_files(
                     strategy.setdefault("data", {"exchange": document["data"]["exchange"]})
                 merged["strategies"].append(strategy)
             sources.update(resolved.schedule_sources)
+            universe_sources.update(spec.universe_sources)
+            universe_membership.update(spec.universe_membership)
         except (SpecValidationError, EngineAssemblyError, KeyError) as exc:
             raise SpecValidationError(f"config {path}: {exc}") from exc
     assert merged is not None
@@ -318,8 +340,29 @@ def load_backtest_spec_files(
             raise SpecValidationError(f"unknown strategy id: {sorted(unknown)[0]}")
         merged["strategies"] = [s for s in merged["strategies"] if s["id"] in requested]
         sources = {key: value for key, value in sources.items() if key in requested}
+        universe_sources = {
+            key: value for key, value in universe_sources.items() if key in requested
+        }
+        universe_membership = {
+            key: value for key, value in universe_membership.items() if key in requested
+        }
+        retained: set[str] = set()
+        for strategy in merged["strategies"]:
+            if "instruments" in strategy:
+                retained.update(
+                    _coerce_instrument(item, "instruments item").id
+                    for item in strategy["instruments"]
+                )
+            else:
+                retained.update(universe_membership.get(strategy["id"], ()))
+        merged["instruments"] = [item for key, item in registry.items() if key in retained]
     try:
-        return _load_backtest_document(merged, sources)
+        return _load_backtest_document(
+            merged,
+            sources,
+            universe_sources=universe_sources,
+            universe_membership=universe_membership,
+        )
     except SpecValidationError as exc:
         raise SpecValidationError(f"configs {', '.join(map(str, paths))}: {exc}") from exc
 
@@ -367,14 +410,9 @@ _OLD_FLAT_STRATEGY_LIVE_FIELDS = _STRATEGY_LIVE_FIELDS | frozenset({"data_requir
 #: anything to a simulation -- but both belong in the same document, because a
 #: strategy stated twice is a strategy that can be stated differently.
 _LIVE_ONLY_FIELDS = frozenset({"venue", "runtime"})
-#: A run-level historical snapshot, declared once for the whole document rather
-#: than per strategy. A fixed strategy still states its own ``instruments`` --
-#: this field exists for the strategy that cannot: one declaring
-#: ``instrument_universe`` resolves its selector over the backtest's declared
-#: registry (``assembly._resolve_historical_universe``), and a document whose
-#: only strategy is dynamic would otherwise have no registry to resolve against.
-#: Optional, because a document made entirely of fixed strategies already
-#: builds its registry from them.
+#: An explicit run-level registry freezes the historical cohort for selector
+#: strategies. Without it, selector-only strategies discover local candles;
+#: fixed strategies continue to declare their instruments where they trade.
 _TOP_LEVEL_INSTRUMENT_FIELDS = frozenset({"instruments"})
 #: Earlier documents carried ``schema_version: 1``. It never changed and says
 #: nothing a reader acts on, so it is accepted and ignored, and no longer
@@ -417,15 +455,30 @@ def parse_jsonc(text: str) -> object:
     return parsed
 
 
-def load_backtest_spec(text: str) -> BacktestSpec:
-    """Load a complete backtest spec from one JSONC document."""
+def load_backtest_spec(text: str, *, data_dir: Path | None = None) -> BacktestSpec:
+    """Resolve one JSONC document; selector discovery uses data_dir or the local root."""
 
     config = _require_object(parse_jsonc(text), "complete config")
-    return _load_backtest_document(config, {})
+    return _load_backtest_document(config, {}, data_dir=data_dir)
+
+
+def _needs_historical_discovery(config: Mapping[str, Any]) -> bool:
+    return "instruments" not in config and any(
+        isinstance(strategy, Mapping)
+        and "instruments" not in strategy
+        and isinstance(strategy.get("live"), Mapping)
+        and "instrument_universe" in strategy["live"]
+        for strategy in config.get("strategies", [])
+    )
 
 
 def _load_backtest_document(
-    config: dict[str, Any], schedule_sources: dict[str, dict[str, str | None]]
+    config: dict[str, Any],
+    schedule_sources: dict[str, dict[str, str | None]],
+    *,
+    data_dir: Path | None = None,
+    universe_sources: dict[str, Any] | None = None,
+    universe_membership: dict[str, Any] | None = None,
 ) -> BacktestSpec:
     _validate_top_level_fields(config, _COMPLETE_FIELDS)
     if "strategies" not in config:
@@ -434,17 +487,46 @@ def _load_backtest_document(
     if not isinstance(strategies, list):
         raise SpecValidationError("strategies must be an array")
 
-    resolved_strategies, instruments = _resolve_strategy_instruments(
-        strategies, config.get("instruments")
-    )
+    declared = config.get("instruments")
+    if _needs_historical_discovery(config) and universe_sources is None:
+        from ohlryn.backtest.universe import discover_universes
+
+        if data_dir is None:
+            from ohlryn.application.root import resolve_ohlryn_root
+
+            data_dir = resolve_ohlryn_root("local").data
+        discovered, universe_sources = discover_universes(config, data_dir)
+        declared = discovered or None
+    resolved_strategies, instruments = _resolve_strategy_instruments(strategies, declared)
     payload = _profile_payload(config)
     payload["instruments"] = instruments
     payload["calendar"] = _agreed_calendar(resolved_strategies, config)
+    strategy_configs = tuple(
+        _load_strategy_payload(strategy, "strategies item") for strategy in resolved_strategies
+    )
+    memberships = dict(universe_membership or {})
+    from ohlryn.backtest.universe import resolve_historical_universe
+
+    for strategy in strategy_configs:
+        declaration = strategy.payload
+        if "instrument_universe" not in declaration:
+            continue
+        strategy_id = _require_text(declaration.get("id"), "strategies item id")
+        if strategy_id in memberships:
+            continue
+        receipt = (universe_sources or {}).get(declaration["id"])
+        candidates = tuple(
+            item for item in instruments if receipt is None or item.id in receipt["files"]
+        )
+        memberships[declaration["id"]] = resolve_historical_universe(
+            declaration["instrument_universe"],
+            candidates,
+        )
     return BacktestSpec(
-        strategies=tuple(
-            _load_strategy_payload(strategy, "strategies item") for strategy in resolved_strategies
-        ),
+        strategies=strategy_configs,
+        universe_membership=memberships,
         schedule_sources=schedule_sources,
+        universe_sources=universe_sources or {},
         **cast(Any, payload),
     )
 
@@ -746,6 +828,8 @@ def _load_strategy_payload(value: object, label: str) -> StrategyConfig:
         unknown = sorted(set(live) - _STRATEGY_LIVE_FIELDS)
         if unknown:
             raise SpecValidationError(f"unknown {label} live field: {unknown[0]}")
+        if "instrument_ids" not in payload and "instrument_universe" in live:
+            payload["instrument_universe"] = live["instrument_universe"]
         # Where a protection is enforced decides when it can fire: a venue
         # holds a resting order around the clock, while a locally watched one
         # acts only inside the strategy's calendar. A simulation reads it for

@@ -47,9 +47,10 @@ config 하나와 Strategy config 하나 이상을 사용합니다. Strategy conf
 | `strategies` | Complete에서만 예 | strategy payload의 비어 있지 않은 array | 하나의 shared-account run으로 조립되는 전략들 |
 | `strategy` | Strategy config에서만 예 | strategy payload 하나 | 호출자가 전달한 문서 순서대로 composed run에 추가됨 |
 
-최상위 `instruments` registry는 없습니다. 각 전략이 자신이 거래하는 instrument를
-`strategies[].instruments` 아래에 직접 선언합니다 — 아래 [Strategy payload](#strategy-payload)와
-[Instruments](#instruments)를 참고하세요.
+고정 전략은 `strategies[].instruments`를 선언합니다. 이 배열을 생략한 전략은
+`live.instrument_universe`로 로컬 과거 perpetual 봉을 찾습니다. 최상위
+`instruments`는 selector가 사용할 registry를 고정하는 선택 항목입니다.
+[과거 종목 자동 발견](#historical-instrument-discovery)을 참고하세요.
 
 ## 여러 완전한 candle 문서
 
@@ -182,7 +183,7 @@ timestamp이며 종가는 NYSE의 실제 종료 시점(조기 폐장·DST 포함
 세션 시가에 시장가로 청산합니다. 일봉만으로 장중 실제 체결 시점은 복원하지
 않습니다.
 
-[혼합 source 예제](../examples/mixed-source-backtest/README.md)는 Binance+US와
+[혼합 source 예제](https://github.com/ohlryn/ohlryn/blob/main/examples/mixed-source-backtest/README.md)는 Binance+US와
 Bybit+US 설정, 합성 candle, 명시적인 USD→USDT 1:1 환율을 포함합니다. 주식
 휴장 중에도 crypto 레그가 진행됩니다. `ohlryn doctor --config ... --data ...`로
 실행 전 유효 source와 FX route를 확인할 수 있습니다.
@@ -208,7 +209,7 @@ JSON Schema는 조합 호환성을 위해 strategy payload를 열어 둡니다. 
 |---|---:|---|---|
 | `id` | 예 | 공백이 아닌 문자열; resolved run에서 ID가 고유해야 함 | **실행 반영.** Allocation·position·cache·artifact·schedule에 쓰는 안정적인 strategy instance 식별자입니다. Resolved-spec preflight가 strategy loading이나 candle I/O 전에 중복을 거부하며 artifact 검증도 방어 검사를 유지합니다 |
 | `class_name` | 예 | 공백이 아닌 문자열 | **실행 반영.** Workspace에서 선택할 정확한 `IStrategy` subclass |
-| `instruments` | 예 | 비어 있지 않은 array. 각 항목은 canonical bare id 문자열이거나 완전한 instrument 객체([Instruments](#instruments) 참고); 중복 id 불가 | **실행 반영.** 이 strategy instance가 거래하는 instrument |
+| `instruments` | 고정 cohort | 비어 있지 않은 array. 각 항목은 canonical bare id 문자열이거나 완전한 instrument 객체([Instruments](#instruments) 참고); 중복 id 불가 | **실행 반영.** 이 strategy instance가 거래하는 instrument |
 | `data` | 아니요 | 공백이 아닌 `exchange` 문자열 하나만 담은 object | **실행 반영.** 이 전략의 candle source를 재정의하며 생략 시 최상위 `data.exchange`를 상속합니다 |
 | `timeframe` | 예 | 양의 정수와 `m`, `h`, `d` 중 하나의 조합, 최대 `7d` | **실행 반영.** 배정된 각 instrument에서 요청할 candle frame |
 | `strategy_params` | 아니요 | object 또는 `null`; 생략/`null`이면 class default 사용 | **전략 소유.** 이름은 callable이 아닌 public class attribute여야 하고 값은 default의 넓은 타입과 맞아야 합니다 |
@@ -225,3 +226,66 @@ Parameter 타입 추론, gap 동작, indicator 재계산은
 Class가 `strategy_params`로 노출하지 않는 한 추가 root config field가 아닙니다. 실행
 전에 읽는 이력은 여기에 속하지 않습니다. 그것은 `required_history_bars`이며, 퇴역한
 `warmup_bars` 속성을 아직 선언한 class는 거부됩니다.
+
+## Historical instrument discovery
+
+기존 selector 문법을 그대로 사용합니다:
+
+```json
+"live": {
+  "instrument_universe": {
+    "source": "exchange", "quote": "USDT", "contract": "perpetual",
+    "status": "trading", "refresh_interval_seconds": 300
+  }
+}
+```
+
+전략과 최상위 `instruments` 배열을 생략하면 후보를 자동 구성합니다.
+source는 전략의 `data.exchange` 또는 최상위 `data.exchange`입니다.
+실제 data root의 `<exchange>/futures/`에서
+`BASE_QUOTE_QUOTE-<주 timeframe>-futures.feather` 형태의 candle 파일을
+결정적으로 찾습니다. funding·spot·다른 source/timeframe·봉이 아닌 파일은
+제외합니다. 선언한 informative timeframe의 봉도 있어야 하며, 필요한 입력이
+없거나 settlement metadata가 모호하면 selector 필드와 경로를 포함한 오류로
+거부합니다. 다운로드나 거래소 API 호출은 하지 않습니다.
+
+`status: trading`은 라이브 selector의 기존 문법이며 백테스트에서는 과거
+상장폐지 종목도 남깁니다. 파일 존재는 후보 identity일 뿐 미래 가격·거래량
+필터가 아닙니다. 실제 거래 가능 시점은 기존 봉 가시성·listing/history 규칙이
+정합니다. `--data`는 발견 전에 적용하고 생략 시 기존 project/Ohlryn local root를
+씁니다. 여러 config의 root 충돌 검사와 파일별 workspace·schedule 상대 경로를
+보존합니다. 각 전략의 source와 timeframe을 따로 해석하므로 후보가 섞이지
+않습니다. 최상위 registry를 명시하면 selector cohort를 고정하며, 전략의 고정
+배열은 live selector가 함께 있어도 자동 확장하지 않습니다.
+
+manifest의 `spec.instruments`에 실제 registry가 남고 `spec.universe_membership`에
+파일별 selector membership을 고정합니다. `spec.universe_sources`에는
+전략별 membership과 발견한 파일 경로가 남습니다. receipt는 effective spec
+fingerprint에 포함되고 기존 candle·보조 series fingerprint가 실제 사용 데이터를
+증명합니다. 저장된 후보가 window와 warmup 안에 봉이 없으면 기간·종목·timeframe을
+포함한 빈 입력 fingerprint로 증명하고 registry에는 유지합니다. 누락 파일과는
+구별하며 가격 봉을 만들어 넣지 않습니다. 캐시에 새 파일이 늘어나면 다음 실행의 cohort·receipt·결과가 바뀔
+수 있습니다. 재현하려면 manifest와 데이터를 보관하거나 같은 종목을 명시합니다.
+loader와 실행에는 같은 `data_dir`를 전달해야 하며 다른 root는 실행 전에
+거부합니다. 파일명으로 base·quote settlement·perpetual type을 유도하고 non-unit
+multiplier는 추정하지 않습니다. 특수 metadata는 명시적 객체/registry로 고정합니다.
+
+checkout에서 실행 가능한 작은 예시:
+
+```sh
+ohlryn backtest --config examples/guide-walkthrough/dynamic-universe.jsonc \
+  --data examples/guide-walkthrough/data --output /tmp/ohlryn-dynamic --no-report
+# Add --engine rust after building/installing examples/rust-provider/strategies.
+```
+
+sampletrend-style config도 긴 종목 배열을 위 selector로 바꾸고 class·parameters·이력·
+비용을 유지하면 됩니다. Python에서는 `load_backtest_spec`, `load_backtest_spec_file`,
+`load_backtest_spec_files`와 `run_backtest`/`build_engine`에 같은 `data_dir`를 전달합니다.
+
+구현 기준은 Ohlryn `0cb314afc6723a957d596211b6ec07219458e163`(2026-10-07)입니다.
+비교한 `application/reference/producer.py::historical_cohort`는 active/delisted 목록
+파일을 요구하며 일반 백테스트 발견은 candle 파일을 사용합니다. 엔진 계약 검증은
+`tests/test_historical_universe.py`, 컴파일한 Python/Rust CLI parity는
+`tests/test_rust_provider_example.py`의 selector-only 항목이 소유합니다. 두 backend
+모두 같은 명시 cohort의 거래·equity·비용과 일치합니다. 매매 규칙 tests와 consumer
+pin은 변경하지 않습니다.

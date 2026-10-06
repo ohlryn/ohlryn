@@ -578,3 +578,266 @@ def test_a_source_whose_instrument_information_is_not_read_yet_says_so(venue_cal
     # would be the part that misleads.
     assert code == 0
     assert "no instrument metadata is collected for okx" in capsys.readouterr().err
+
+
+def test_download_config_reads_spot_perp_and_their_required_timeframes(tmp_path, calls):
+    import json
+
+    document = {
+        "data": {"exchange": "binance", "start": "2025-03-01", "end": "2025-04-01"},
+        "cost_model": {"funding": False},
+        "strategies": [
+            {"id": "spot", "instruments": ["BTC/USDT"], "timeframe": "1d"},
+            {
+                "id": "perp",
+                "instruments": ["ETH/USDT:USDT"],
+                "timeframe": "1h",
+                "informative_timeframes": ["4h"],
+            },
+        ],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(document))
+    recorded, _ = calls
+    assert main(["download", "--config", str(path), "--data", str(tmp_path / "data")]) == 0
+    assert [(c["pair"], c["timeframe"]) for c in recorded] == [
+        ("BTC/USDT", "1d"),
+        ("ETH/USDT:USDT", "1h"),
+        ("ETH/USDT:USDT", "4h"),
+    ]
+    assert recorded[0]["start"] == datetime(2025, 3, 1, tzinfo=UTC)
+    assert recorded[0]["end"] == datetime(2025, 4, 1, tzinfo=UTC)
+
+
+def test_config_funding_download_uses_actual_settlements_once_per_perpetual(
+    tmp_path, calls, monkeypatch
+):
+    import json
+    from types import SimpleNamespace
+
+    path = tmp_path / "funded.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": {"exchange": "binance", "start": "2025-03-01"},
+                "cost_model": {"funding": True},
+                "strategies": [
+                    {
+                        "id": "perp",
+                        "instruments": ["ETH/USDT:USDT"],
+                        "timeframe": "1h",
+                        "informative_timeframes": ["1d"],
+                    }
+                ],
+            }
+        )
+    )
+    funding = []
+
+    def download(pair, **kwargs):
+        funding.append((pair, kwargs))
+        return SimpleNamespace(
+            row_count=2,
+            path=Path("funding.feather"),
+            complete=True,
+            remaining_gaps=(),
+            unavailable_segments=(),
+            leading_shortfall=None,
+        )
+
+    monkeypatch.setattr("ohlryn.acquisition.download_binance_funding_rate", download)
+    assert main(["download", "--config", str(path)]) == 0
+    assert [pair for pair, _ in funding] == ["ETH/USDT:USDT"]
+    assert funding[0][1]["start"] == datetime(2025, 3, 1, tzinfo=UTC)
+
+
+def test_all_downloads_historical_perpetuals_and_can_choose_spot(calls, monkeypatch):
+    seen = []
+
+    def symbols(**kwargs):
+        seen.append(kwargs)
+        return (
+            ("OLD/USDT:USDT", "NEW/USDT:USDT")
+            if kwargs["market_type"] == "perpetual"
+            else ("BTC/USDC",)
+        )
+
+    monkeypatch.setattr("ohlryn.acquisition.binance._universe.historical_binance_pairs", symbols)
+    assert main(["download", "--all", "--timeframe", "1d", "--start", "2025-03-01"]) == 0
+    assert [call["pair"] for call in calls[0]] == ["OLD/USDT:USDT", "NEW/USDT:USDT"]
+    calls[0].clear()
+    assert (
+        main(["download", "--all", "--market-type", "spot", "--quote", "USDC", "--timeframe", "1h"])
+        == 0
+    )
+    assert calls[0][0]["pair"] == "BTC/USDC"
+    assert seen[-1]["quote"] == "USDC"
+
+
+def test_config_cli_overrides_source_pairs_timeframe_dates_and_root(tmp_path, calls, monkeypatch):
+    import json
+
+    recorded, _ = calls
+    monkeypatch.setattr(
+        "ohlryn.acquisition.download_bybit_candles",
+        lambda pair, timeframe, **kw: (
+            recorded.append({"pair": pair, "timeframe": timeframe, **kw}) or _result()
+        ),
+    )
+    path = tmp_path / "override.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": {"exchange": "binance", "start": "2020-01-01"},
+                "strategies": [{"id": "s", "instruments": ["BTC/USDT"], "timeframe": "1d"}],
+            }
+        )
+    )
+    assert (
+        main(
+            [
+                "download",
+                "-c",
+                str(path),
+                "--pair",
+                "ETH/USDT:USDT",
+                "--timeframe",
+                "4h",
+                "--source",
+                "bybit",
+                "--venue",
+                "custom",
+                "--start",
+                "2025-03-01",
+                "--end",
+                "2025-04-01",
+                "--data",
+                str(tmp_path / "cache"),
+            ]
+        )
+        == 0
+    )
+    assert recorded == [
+        {
+            "pair": "ETH/USDT:USDT",
+            "timeframe": "4h",
+            "data_dir": tmp_path / "cache",
+            "venue": "custom",
+            "start": datetime(2025, 3, 1, tzinfo=UTC),
+            "end": datetime(2025, 4, 1, tzinfo=UTC),
+            "policy": recorded[0]["policy"],
+        }
+    ]
+
+
+def test_selector_download_bootstraps_without_local_candles(tmp_path, calls, monkeypatch):
+    import json
+
+    from test_historical_universe import SELECTOR
+
+    seen = []
+
+    def symbols(**kw):
+        seen.append(kw)
+        return ("OLD/USDT:USDT", "NEW/USDT:USDT")
+
+    monkeypatch.setattr("ohlryn.acquisition.binance._universe.historical_binance_pairs", symbols)
+    path = tmp_path / "dynamic.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": {"exchange": "binance"},
+                "strategies": [
+                    {"id": "s", "timeframe": "1d", "live": {"instrument_universe": SELECTOR}}
+                ],
+            }
+        )
+    )
+    assert main(["download", "--config", str(path), "--data", str(tmp_path / "fresh")]) == 0
+    assert len(seen) == 1 and len(calls[0]) == 2
+    assert calls[0][0]["start"] == datetime(2017, 1, 1, tzinfo=UTC)
+
+
+def test_all_with_config_expands_fixed_list_and_deduplicates_downloads(
+    tmp_path, calls, monkeypatch
+):
+    import json
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance._universe.historical_binance_pairs",
+        lambda **kw: ("BTC/USDT:USDT", "OLD/USDT:USDT"),
+    )
+    path = tmp_path / "all.json"
+    strategy = {"id": "s", "instruments": ["BTC/USDT:USDT"], "timeframe": "1d"}
+    path.write_text(
+        json.dumps(
+            {"data": {"exchange": "binance"}, "strategies": [strategy, {**strategy, "id": "s2"}]}
+        )
+    )
+    assert main(["download", "--all", "--config", str(path)]) == 0
+    assert [c["pair"] for c in calls[0]] == ["BTC/USDT:USDT", "OLD/USDT:USDT"]
+
+
+def test_invalid_config_batches_fail_before_any_download(tmp_path, calls, capsys):
+    import json
+
+    path = tmp_path / "bad.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": {"exchange": "binance", "start": "2026-01-01", "end": "2025-01-01"},
+                "strategies": [{"id": "s", "instruments": ["BTC/USDT"], "timeframe": "1d"}],
+            }
+        )
+    )
+    assert main(["download", "--config", str(path)]) == 2
+    assert not calls[0]
+    assert "end must be after start" in capsys.readouterr().err
+
+
+def test_config_unsupported_source_timeframe_fails_before_first_candle(tmp_path, calls):
+    import json
+
+    path = tmp_path / "bad-frame.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": {"exchange": "binance"},
+                "strategies": [
+                    {
+                        "id": "s",
+                        "instruments": ["BTC/USDT"],
+                        "timeframe": "1d",
+                        "informative_timeframes": ["17m"],
+                    }
+                ],
+            }
+        )
+    )
+    assert main(["download", "--config", str(path)]) == 2
+    assert not calls[0]
+
+
+def test_funding_failure_preserves_downloaded_candles_and_reports_partial(
+    tmp_path, calls, monkeypatch
+):
+    def unavailable(*args, **kwargs):
+        raise AcquisitionError("funding source refused")
+
+    monkeypatch.setattr("ohlryn.acquisition.download_binance_funding_rate", unavailable)
+    assert (
+        main(
+            [
+                "download",
+                "--pair",
+                "BTC/USDT:USDT",
+                "--timeframe",
+                "1d",
+                "--start",
+                "2025-03-01",
+                "--funding",
+            ]
+        )
+        == 1
+    )
+    assert len(calls[0]) == 1

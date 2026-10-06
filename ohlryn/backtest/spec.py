@@ -520,6 +520,11 @@ class BacktestSpec:
         default_factory=_empty_mapping, compare=False, repr=False
     )
 
+    # Canonical memberships preserve each file's selector cohort after
+    # composition. Discovery receipts additionally record its local inputs.
+    universe_sources: Mapping[str, Any] = field(default_factory=_empty_mapping)
+    universe_membership: Mapping[str, Sequence[str]] = field(default_factory=_empty_mapping)
+
     def __post_init__(self) -> None:
         strategy_values = _require_sequence(self.strategies, "strategies")
         object.__setattr__(
@@ -583,6 +588,24 @@ class BacktestSpec:
             value = _require_mapping(getattr(self, name), name)
             object.__setattr__(self, name, _freeze_mapping(value))
         object.__setattr__(self, "schedule_sources", _freeze_mapping(self.schedule_sources))
+        sources = _require_mapping(self.universe_sources, "universe_sources")
+        _validate_universe_sources(sources, self.strategies, set(ids), self.data)
+        object.__setattr__(self, "universe_sources", _freeze_mapping(sources))
+        memberships = _require_mapping(self.universe_membership, "universe_membership")
+        payloads = {strategy.payload.get("id"): strategy.payload for strategy in self.strategies}
+        for strategy_id, members in memberships.items():
+            label = f"universe_membership.{strategy_id}"
+            payload = payloads.get(strategy_id)
+            if payload is None or "instrument_universe" not in payload:
+                raise SpecValidationError(f"{label} must name a historical selector strategy")
+            members = _require_sequence(members, label)
+            for member in members:
+                _require_nonempty_string(member, f"{label} instrument id")
+            if not members or len(members) != len(set(members)) or not set(members) <= set(ids):
+                raise SpecValidationError(f"{label} requires unique resolved instrument ids")
+            if strategy_id in sources and set(members) != set(sources[strategy_id]["files"]):
+                raise SpecValidationError(f"{label} conflicts with universe_sources files")
+        object.__setattr__(self, "universe_membership", _freeze_mapping(memberships))
         self._canonical_snapshot()
 
     def fingerprint(self) -> str:
@@ -987,6 +1010,47 @@ def _validate_settlement_currencies(
             )
 
 
+def _validate_universe_sources(
+    sources: Mapping[str, Any],
+    strategies: tuple[StrategyConfig, ...],
+    registry_ids: set[str],
+    data: Mapping[str, Any],
+) -> None:
+    payloads = {strategy.payload.get("id"): strategy.payload for strategy in strategies}
+    for strategy_id, receipt in sources.items():
+        label = f"universe_sources.{strategy_id}"
+        payload = payloads.get(strategy_id)
+        if payload is None or "instrument_universe" not in payload or "instrument_ids" in payload:
+            raise SpecValidationError(f"{label} must name a historical selector strategy")
+        receipt = _require_mapping(receipt, label)
+        if set(receipt) != {"basis", "exchange", "quote", "timeframe", "files"}:
+            raise SpecValidationError(
+                f"{label} requires basis, exchange, quote, timeframe and files"
+            )
+        if receipt["basis"] != "local-candle-files-v1":
+            raise SpecValidationError(f"{label}.basis must be local-candle-files-v1")
+        for name in ("exchange", "quote", "timeframe"):
+            _require_nonempty_string(receipt[name], f"{label}.{name}")
+        selector = _require_mapping(payload["instrument_universe"], f"{label} selector")
+        expected = {
+            "exchange": payload.get("data", data).get("exchange"),
+            "quote": selector.get("quote"),
+            "timeframe": payload.get("timeframe"),
+        }
+        for name, value in expected.items():
+            if receipt[name] != value:
+                raise SpecValidationError(f"{label}.{name} conflicts with the strategy")
+        files = _require_mapping(receipt["files"], f"{label}.files")
+        if not files or not set(files) <= registry_ids:
+            raise SpecValidationError(f"{label}.files must name non-empty resolved instruments")
+        for instrument_id, paths in files.items():
+            paths = _require_sequence(paths, f"{label}.files.{instrument_id}")
+            if not paths:
+                raise SpecValidationError(f"{label}.files.{instrument_id} requires candle paths")
+            for path in paths:
+                _require_nonempty_string(path, f"{label}.files.{instrument_id} path")
+
+
 def _validate_strategy_instrument_ids(
     strategies: tuple[StrategyConfig, ...],
     registry_ids: set[str],
@@ -1092,6 +1156,16 @@ def _to_plain(value: object) -> object:
             "data": _to_plain(value.data),
             "workspace": _to_plain(value.workspace),
             "strategies": [_to_plain(strategy) for strategy in value.strategies],
+            **(
+                {"universe_sources": _to_plain(value.universe_sources)}
+                if value.universe_sources
+                else {}
+            ),
+            **(
+                {"universe_membership": _to_plain(value.universe_membership)}
+                if value.universe_membership
+                else {}
+            ),
         }
     if isinstance(value, StrategyConfig):
         return _to_plain(value.payload)

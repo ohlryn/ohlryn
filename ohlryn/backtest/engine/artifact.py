@@ -606,7 +606,9 @@ def _candle_fingerprints(engine: Backtester, instrument_id: str) -> list[tuple[s
         if len(key) != 2:
             continue
         pair, timeframe = key
-        if pair != instrument_id or frame.empty:
+        if pair != instrument_id:
+            continue
+        if frame.empty and not engine.data_provider.has_loaded_candle_file(pair, timeframe):
             continue
         duration = format_timeframe(parse_timeframe(timeframe))
         if duration in found:
@@ -627,6 +629,21 @@ def _frame_fingerprint(
 ) -> str:
     """One loaded frame's fingerprint, asked of the source when it can answer by columns."""
 
+    if frame.empty:
+        # CandleFrame deliberately requires observations. A stored candidate
+        # outside this historical window has none, so attest that bounded
+        # absence separately rather than inventing a candle or dropping its id.
+        snapshot = {
+            "state": "no-visible-candles",
+            "instrument_id": instrument_id,
+            "timeframe": timeframe,
+            "start": engine.data_provider.start_date.isoformat(),
+            "end": engine.data_provider.end_date.isoformat(),
+        }
+        return hashlib.sha256(
+            b"ohlryn.empty-historical-candles.v1\0"
+            + json.dumps(snapshot, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
     by_columns = getattr(engine.data_provider, "candle_fingerprint", None)
     if by_columns is not None:
         return str(by_columns(instrument_id, timeframe, frame))

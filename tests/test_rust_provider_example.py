@@ -199,3 +199,78 @@ def test_informative_inputs_affect_both_engine_attestations(installed, tmp_path)
         before["python"].equity.records, before["rust"].equity.records, strict=True
     ):
         assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8)
+
+
+@pytest.mark.parametrize("outside_window", [False, True])
+def test_selector_only_cli_runs_on_both_backends_with_fixed_cohort_parity(
+    installed, tmp_path, outside_window
+):
+    """Discovery is a host contract; the compiled provider sees the same cohort."""
+    from test_historical_universe import dynamic_document
+
+    from ohlryn.backtest import ArtifactReader
+    from ohlryn.cli import main
+
+    document = dynamic_document()
+    data = DATA
+    members = ["DEMOPERP/USDT:USDT"]
+    if outside_window:
+        import shutil
+
+        import pandas as pd
+
+        data = tmp_path / "data"
+        shutil.copytree(DATA, data)
+        folder = data / "demo-venue/futures"
+        original = pd.read_feather(folder / "DEMOPERP_USDT_USDT-1d-futures.feather")
+        for name, offset in [("NEW", 730), ("OLD", -4000)]:
+            frame = original.copy()
+            frame["date"] += pd.Timedelta(days=offset)
+            frame.to_feather(folder / f"{name}_USDT_USDT-1d-futures.feather")
+            members.append(f"{name}/USDT:USDT")
+        document["cost_model"]["funding"] = False
+        document["strategies"][0]["class_name"] = "CrossoverStrategy"
+        document["data"].update(start="2026-01-01T00:00:00Z", end="2026-07-01T00:00:00Z")
+    fixed = copy.deepcopy(document)
+    fixed["instruments"] = members
+    artifacts = {}
+    for engine in ("python", "rust"):
+        for mode, payload in (("dynamic", document), ("fixed", fixed)):
+            config = tmp_path / f"{mode}.json"
+            config.write_text(json.dumps(payload))
+            output = tmp_path / f"{engine}-{mode}"
+            assert (
+                main(
+                    [
+                        "backtest",
+                        "--config",
+                        str(config),
+                        "--engine",
+                        engine,
+                        "--data",
+                        str(data),
+                        "--output",
+                        str(output),
+                        "--run-id",
+                        "run",
+                        "--created-at",
+                        "2026-10-07T00:00:00Z",
+                        "--no-report",
+                    ]
+                )
+                == 0
+            )
+            artifacts[engine, mode] = ArtifactReader().read(output / "run")
+            manifest = json.loads((output / "run/manifest.json").read_text())
+            assert [i["id"] for i in manifest["spec"]["instruments"]] == members
+            assert set(manifest["data_fingerprints"]) == set(members)
+            if mode == "dynamic":
+                assert manifest["spec"]["universe_sources"]["crossover-perp"]["files"]
+        dynamic, explicit = artifacts[engine, "dynamic"], artifacts[engine, "fixed"]
+        assert dynamic.trades == explicit.trades
+        assert list(dynamic.equity) == list(explicit.equity)
+        assert dynamic.costs == explicit.costs
+        assert len(dynamic.trades) > 0
+    assert np.asarray(artifacts["rust", "dynamic"].equity.equity) == pytest.approx(
+        artifacts["python", "dynamic"].equity.equity, rel=1e-9, abs=1e-8
+    )

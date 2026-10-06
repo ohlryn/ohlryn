@@ -719,6 +719,9 @@ class HistoricalDataSource:
         self.market_type = market_type
         self.exchange = exchange
         self.dataframes: dict[tuple, pd.DataFrame] = {}
+        # A present input with zero visible rows is different from a missing
+        # file. Keep that fact after normalization makes both frames empty.
+        self._loaded_candle_files: set[tuple[str, str]] = set()
         self._candle_reader = _HistoricalFrameReader()
         self._canonical_ohlcv_frames: dict[
             tuple[str, str],
@@ -769,6 +772,14 @@ class HistoricalDataSource:
                 data_dir=self._data_dir,
                 exchange=pair_ex,
             )
+        if resolve_data_file(
+            pair,
+            timeframe,
+            data_dir=self._data_dir,
+            exchange=pair_ex,
+            market_type=pair_mt,
+        ).is_file():
+            self._loaded_candle_files.add(key)
         # Apply the pair's calendar profile. A bar spanning [t, t+timeframe) is
         # kept when it overlaps a session at all, so a daily informative bar
         # survives an intraday session filter.
@@ -784,6 +795,10 @@ class HistoricalDataSource:
         self.dataframes[key] = dataframe
         self._canonical_ohlcv_frames[key] = weakref.ref(dataframe)
         return dataframe
+
+    def has_loaded_candle_file(self, pair: str, timeframe: str) -> bool:
+        """Whether a real stored candle input was read, even with no visible rows."""
+        return (pair, timeframe) in self._loaded_candle_files
 
     def holds_canonical(self, pair: str, timeframe: str, frame: pd.DataFrame) -> bool:
         """Whether ``frame`` is the very frame this source normalized and validated.

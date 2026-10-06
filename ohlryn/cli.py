@@ -684,22 +684,45 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     download.add_argument(
+        "--config",
+        "-c",
+        type=Path,
+        nargs="+",
+        action="extend",
+        help="Read instruments, candle timeframes, source, dates and funding from configs.",
+    )
+    members = download.add_mutually_exclusive_group()
+    members.add_argument(
+        "--all", action="store_true", help="Download Binance's historical symbol universe."
+    )
+    download.add_argument(
+        "--market-type",
+        choices=["spot", "perpetual"],
+        help="Market for --all (default: perpetual, or inferred from config).",
+    )
+    download.add_argument(
+        "--quote", help="Quote currency for --all (default: USDT, or inferred from config)."
+    )
+    download.add_argument(
+        "--funding",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Download actual funding events (config cost switch by default).",
+    )
+    members.add_argument(
         "--pair",
         nargs="+",
-        required=True,
         metavar="PAIR",
         help="Pairs to acquire. BTC/USDT is spot, BTC/USDT:USDT is a USD-margined future.",
     )
     download.add_argument(
         "--timeframe",
         nargs="+",
-        required=True,
         metavar="TIMEFRAME",
         help="Candle timeframes, such as 1h 4h 1d.",
     )
     download.add_argument(
         "--start",
-        required=True,
         help="First day to acquire, as YYYY-MM-DD or an ISO-8601 UTC timestamp ending in Z.",
     )
     download.add_argument(
@@ -713,7 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     download.add_argument(
         "--source",
-        default="binance",
+        default=None,
         choices=sorted(_DOWNLOADERS),
         help="Exchange to read from. Defaults to binance.",
     )
@@ -1713,9 +1736,6 @@ def run_backtest_command(args: argparse.Namespace) -> int:
             return 2
         return _run_allocation_backtest(args, document)
     try:
-        spec = load_backtest_spec_files(
-            configs, strategy_ids=args.strategy_ids, workspace_path=args.workspace
-        )
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
         project = find_project(config)
         needs_root = args.data is None or (
@@ -1761,6 +1781,12 @@ def run_backtest_command(args: argparse.Namespace) -> int:
                 raise OhlrynRootError(
                     f"config {other}: output root conflicts with config {config}; use --output"
                 )
+        spec = load_backtest_spec_files(
+            configs,
+            strategy_ids=args.strategy_ids,
+            workspace_path=args.workspace,
+            data_dir=data_dir,
+        )
         with _backtest_progress() as show_progress:
             publication = run_backtest(
                 spec,
@@ -2952,6 +2978,80 @@ def run_download_command(args: argparse.Namespace) -> int:
     from ohlryn.acquisition import AcquisitionError, TransferPolicy
     from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
 
+    if args.config or args.all:
+        from ohlryn.acquisition.download_config import config_batches
+
+        try:
+            batches = config_batches(
+                args,
+                policy=TransferPolicy(
+                    concurrency=8 if args.concurrency is None else args.concurrency
+                ),
+            )
+            # Validate every request before the first batch can write data.
+            for batch in batches:
+                first = _parse_utc_moment(batch.start, label="start")
+                last = (
+                    datetime.now(UTC)
+                    if batch.end is None
+                    else _parse_utc_moment(batch.end, label="end")
+                )
+                if last <= first:
+                    raise ValueError("end must be after start")
+                if args.no_verify_checksums and batch.source != "binance":
+                    raise ValueError(f"{batch.source} publishes no archive checksums to skip")
+                if batch.funding and _resolve_funding_downloader(batch.source) is None:
+                    raise ValueError(f"{batch.source} has no funding downloader")
+                from ohlryn.acquisition import binance_interval
+                from ohlryn.acquisition.bybit import bybit_interval
+                from ohlryn.acquisition.hyperliquid import hyperliquid_interval
+                from ohlryn.acquisition.okx import okx_bar
+
+                validate = {
+                    "binance": binance_interval,
+                    "bybit": bybit_interval,
+                    "okx": okx_bar,
+                    "hyperliquid": hyperliquid_interval,
+                }[batch.source]
+                for timeframe in batch.timeframes:
+                    validate(timeframe)
+            outcomes = []
+            for batch in batches:
+                options = vars(args) | {
+                    "config": None,
+                    "all": False,
+                    "pair": list(batch.pairs),
+                    "timeframe": list(batch.timeframes),
+                    "source": batch.source,
+                    "venue": batch.venue,
+                    "start": batch.start,
+                    "end": batch.end,
+                    "data": batch.data_dir,
+                    "funding": batch.funding,
+                }
+                outcomes.append(run_download_command(argparse.Namespace(**options)))
+            return (
+                0
+                if all(code == 0 for code in outcomes)
+                else 1
+                if any(code != 2 for code in outcomes)
+                else 2
+            )
+        except (AcquisitionError, OhlrynRootError, ValueError) as exc:
+            print(f"download error: {exc}", file=sys.stderr)
+            return 2
+    if not args.pair or not args.timeframe or not args.start:
+        print(
+            "download error: --pair, --timeframe and --start are required without --config",
+            file=sys.stderr,
+        )
+        return 2
+    if args.source is None:
+        args.source = "binance"
+
+    if args.funding and _resolve_funding_downloader(args.source) is None:
+        print(f"download error: {args.source} has no funding downloader", file=sys.stderr)
+        return 2
     download = _resolve_downloader(args.source)
     venue = args.venue if args.venue is not None else args.source
 
@@ -3024,6 +3124,35 @@ def run_download_command(args: argparse.Namespace) -> int:
         if not acquired:
             return 2
         incomplete = True
+    if args.funding:
+        funding_download = _resolve_funding_downloader(args.source)
+        if funding_download is None:
+            print(f"download error: {args.source} has no funding downloader", file=sys.stderr)
+            return 2
+        for pair in dict.fromkeys(args.pair):
+            if ":" not in pair:
+                continue
+            try:
+                result = funding_download(
+                    pair,
+                    start=start,
+                    end=end,
+                    data_dir=data_dir,
+                    venue=venue,
+                    policy=policy,
+                    **checksum_option,
+                )
+            except AcquisitionError as exc:
+                print(f"funding error: {pair}: {exc}", file=sys.stderr)
+                incomplete = True
+                continue
+            print(f"{pair} funding: {result.row_count} events -> {result.path}")
+            for segment in result.unavailable_segments:
+                print(f"  unavailable funding: {segment.name}: {segment.reason}", file=sys.stderr)
+            for first, last in result.remaining_gaps:
+                print(f"  funding gap: {first.isoformat()} .. {last.isoformat()}", file=sys.stderr)
+            incomplete = incomplete or not result.complete
+
     if not args.no_instrument_metadata:
         incomplete = (
             _record_instruments(args, data_dir=data_dir, venue=venue, policy=policy) or incomplete
@@ -3101,6 +3230,14 @@ def _resolve_downloader(source: str):
     return getattr(acquisition, _DOWNLOADERS[source])
 
 
+def _resolve_funding_downloader(source: str):
+    if source not in {"binance", "bybit", "okx"}:
+        return None
+    from ohlryn import acquisition
+
+    return getattr(acquisition, f"download_{source}_funding_rate")
+
+
 def _resolve_instrument_downloader(source: str):
     import ohlryn.acquisition as acquisition
 
@@ -3116,6 +3253,8 @@ def _parse_utc_moment(value: str, *, label: str) -> datetime:
     down does not depend on the machine that ran it.
     """
 
+    if not isinstance(value, str):
+        raise ValueError(f"{label} must be a date or UTC timestamp string")
     try:
         parsed = date.fromisoformat(value)
     except ValueError:

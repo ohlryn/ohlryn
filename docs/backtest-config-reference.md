@@ -48,9 +48,10 @@ only a single `strategy` payload.
 | `strategies` | yes, Complete only | non-empty array of strategy payloads | Strategies assembled into one shared-account run |
 | `strategy` | yes, Strategy config only | one strategy payload | Added to the composed run in caller-supplied document order |
 
-There is no top-level `instruments` registry. Each strategy declares the
-instruments it trades directly, under `strategies[].instruments` -- see
-[Strategy payloads](#strategy-payloads) and [Instruments](#instruments) below.
+Fixed strategies declare `strategies[].instruments`. A strategy without that
+array can use `live.instrument_universe` to discover locally stored historical
+perpetual candles. Optional root `instruments` freezes the registry used by
+selectors. See [historical discovery](#historical-instrument-discovery).
 
 ## Several complete candle documents
 
@@ -194,7 +195,7 @@ trading calendar even when the strategy's calendar is closed. If only a daily
 OHLC range reveals a protective trigger, the simulation submits a market exit
 at the next eligible session open; it cannot reconstruct the intraday fill.
 
-The runnable [mixed-source example](../examples/mixed-source-backtest/README.md)
+The runnable [mixed-source example](https://github.com/ohlryn/ohlryn/blob/main/examples/mixed-source-backtest/README.md)
 contains Binance+US and Bybit+US configs, synthetic candles, and explicit
 USD→USDT 1:1 conversion. Its crypto leg continues while the stock market is
 closed. `ohlryn doctor --config ... --data ...` prints the effective source and
@@ -224,7 +225,7 @@ unknown field rather than silently ignoring it.
 |---|---:|---|---|
 | `id` | yes | non-blank string; IDs must be unique in the resolved run | **Executed.** Stable strategy-instance identity used for allocation, positions, caches, artifacts, and schedules. Resolved-spec preflight rejects a duplicate before strategy loading or candle I/O; artifact validation retains a defensive check |
 | `class_name` | yes | non-blank string | **Executed.** Exact `IStrategy` subclass selected from the workspace |
-| `instruments` | yes | non-empty array, each item a bare canonical id string or a full instrument object (see [Instruments](#instruments)); no duplicate ids | **Executed.** Instruments this strategy instance trades |
+| `instruments` | fixed cohort | non-empty array, each item a bare canonical id string or a full instrument object (see [Instruments](#instruments)); no duplicate ids | **Executed.** Instruments this strategy instance trades |
 | `data` | no | object containing only a non-blank `exchange` string | **Executed.** Overrides the run-level candle source for this strategy; omitted inherits `data.exchange` |
 | `timeframe` | yes | positive integer plus `m`, `h`, or `d`, at most `7d` | **Executed.** Candle frame requested for every assigned instrument |
 | `strategy_params` | no | object or `null`; omitted/`null` uses the class defaults | **Strategy-owned.** A name must be a non-callable public class attribute and the value must match the default's broad type |
@@ -242,3 +243,72 @@ are not additional root config fields unless the class exposes them through
 `strategy_params`. The history a strategy loads before the run is not one of
 them: it is `required_history_bars`, and a class still declaring the retired
 `warmup_bars` attribute is refused.
+
+## Historical instrument discovery
+
+A selector-only strategy keeps the existing `live.instrument_universe` form:
+
+```json
+"live": {
+  "instrument_universe": {
+    "source": "exchange", "quote": "USDT", "contract": "perpetual",
+    "status": "trading", "refresh_interval_seconds": 300
+  }
+}
+```
+
+Omit the strategy's `instruments` and root `instruments` to discover candidates.
+The source is `strategies[].data.exchange` or inherited `data.exchange`.
+Discovery examines `<effective data root>/<exchange>/futures/` and accepts
+canonical `BASE_QUOTE_QUOTE-<primary timeframe>-futures.feather` candle names.
+Funding, spot, unrelated sources/timeframes, and non-candle files are excluded.
+Every candidate must also have the declared informative candle timeframes;
+missing required inputs and ambiguous settlement metadata are errors, with the
+selector field and source directory identified. No download or live venue call
+occurs. `status: trading` retains the live selector vocabulary; backtests retain
+historical delisted members. A file's existence is a candidate identity, never a
+future price/volume filter. Strategy listing/history and candle visibility rules
+remain responsible for deciding when a candidate can actually trade.
+
+`--data` resolves before discovery. Without it the ordinary project/Ohlryn local
+root is used; multiple configs retain root-conflict checks and each file's own
+workspace/schedule paths. Discovery runs independently for each strategy's
+source and timeframe. An explicit root registry freezes selector membership;
+fixed strategy arrays remain fixed even when a live selector is also present.
+
+The manifest's `spec.instruments` records the resolved registry and
+`spec.universe_membership` freezes each file's selector membership. Optional
+`spec.universe_sources` records strategy membership and discovery file paths.
+These receipts participate in the effective spec fingerprint; existing candle
+and auxiliary-series fingerprints attest the data actually consumed. A stored
+candidate without candles in the window and warmup retains its registry identity
+with a deterministic empty-input fingerprint over instrument, timeframe, and
+reader window. Missing files remain errors; no price candle is invented. New cache
+files may expand the next run's cohort, changing its receipt/fingerprint/results.
+For replay, retain the manifest and its data, or declare the same instruments
+explicitly. Load and execute with the same `data_dir`; a conflicting execution
+root is refused before simulation. Filename shorthand derives base currency,
+quote settlement, perpetual type, and no non-unit contract multiplier. Special
+metadata requires an explicit instrument object/registry.
+
+From this checkout, the small runnable example uses existing guide strategies:
+
+```sh
+ohlryn backtest --config examples/guide-walkthrough/dynamic-universe.jsonc \
+  --data examples/guide-walkthrough/data --output /tmp/ohlryn-dynamic --no-report
+# Add --engine rust after building/installing examples/rust-provider/strategies.
+```
+
+The same selector form can replace the long instruments array of a sampletrend-style
+config while retaining that strategy's class, parameters, history, and costs.
+Python callers pass `data_dir` to `load_backtest_spec`, `load_backtest_spec_file`,
+or `load_backtest_spec_files`, then to `run_backtest`/`build_engine`.
+
+Implementation baseline: Ohlryn `0cb314afc6723a957d596211b6ec07219458e163`
+(2026-10-07), with `application/reference/producer.py::historical_cohort` as the
+comparison source. That reference path requires active/delisted list files;
+ordinary backtest discovery instead uses local candle names. Engine contract
+checks live in `tests/test_historical_universe.py`; compiled Python/Rust CLI
+parity is in `tests/test_rust_provider_example.py` (selector-only case). Both
+backends produce the same trades, equity, and costs as the explicit cohort.
+No trading-rule tests or consumer pins are changed.

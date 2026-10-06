@@ -1,0 +1,18 @@
+{
+  "account": {"settlement_currency": "USDT", "initial_cash": 20000,
+              "margin": {"policy": "cross", "short_enabled": false}},
+  "cost_model": {"commission": 0.0006, "slippage": 0.0002, "funding": true},
+  "mark_policy": "position_worst",
+  "liquidation_policy": 0.005,
+  "data": {"exchange": "demo-venue"},
+  "workspace": {"path": "workspace"},
+  "strategies": [{
+    "id": "crossover-perp", "class_name": "OpenInterestCrossoverStrategy",
+    "timeframe": "1d", "calendar": "always_open", "capital_weight": 0.5,
+    "strategy_params": {"fast": 8, "slow": 30, "stake_amount": 3000.0},
+    "live": {"instrument_universe": {
+      "source": "exchange", "quote": "USDT", "contract": "perpetual",
+      "status": "trading", "refresh_interval_seconds": 300
+    }}
+  }]
+}

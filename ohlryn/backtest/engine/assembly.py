@@ -60,6 +60,7 @@ from ohlryn.backtest.spec import (
     MarginSpec,
     MarkPolicy,
 )
+from ohlryn.backtest.universe import resolve_historical_universe as _resolve_historical_universe
 from ohlryn.calendar import get_calendar
 from ohlryn.strategy import (
     DiagnosticStatus,
@@ -228,8 +229,41 @@ def build_engine(
             "this runtime resolves no cash-account liquidation; state cross or isolated margin"
         )
 
+    for strategy in spec.strategies:
+        receipt = spec.universe_sources.get(strategy.payload.get("id"))
+        if receipt is None:
+            continue
+        declared_source = strategy.payload.get("data", data).get("exchange")
+        requirements = strategy_data_requirements(strategy.payload)
+        for instrument_id, paths in receipt["files"].items():
+            expected_paths = tuple(
+                str(
+                    resolve_data_file(
+                        instrument_id,
+                        tf,
+                        data_dir=resolved_data_dir.resolve(),
+                        exchange=declared_source,
+                        market_type=market_type,
+                    )
+                )
+                for tf in sorted(requirements.timeframes)
+            )
+            if tuple(paths) != expected_paths:
+                raise EngineAssemblyError(
+                    f"universe_sources.{strategy.payload['id']} conflicts with data dir/source; "
+                    "reload the selector config with the effective data_dir"
+                )
+
     payloads = [
-        _strategy_payload(strategy.payload, instruments=spec.instruments)
+        _strategy_payload(
+            strategy.payload,
+            instruments=tuple(
+                item
+                for item in spec.instruments
+                if not spec.universe_membership.get(strategy.payload.get("id"))
+                or item.id in spec.universe_membership[strategy.payload["id"]]
+            ),
+        )
         for strategy in spec.strategies
     ]
     if strategy_catalog is None:
@@ -425,53 +459,6 @@ def _strategy_payload(
     if weight is not None and not _is_positive_number(weight):
         raise EngineAssemblyError("strategy capital_weight must be a number above zero")
     return declared
-
-
-def _resolve_historical_universe(
-    value: object, instruments: tuple[InstrumentSpec, ...]
-) -> list[str]:
-    """Resolve a live selector over the backtest's declared historical snapshot."""
-
-    if not isinstance(value, Mapping):
-        raise EngineAssemblyError("strategy instrument_universe must be an object")
-    allowed = {"source", "quote", "contract", "status", "refresh_interval_seconds"}
-    unknown = sorted(set(value) - allowed)
-    if unknown:
-        raise EngineAssemblyError(f"unknown strategy instrument_universe field: {unknown[0]}")
-    expected = {
-        "source": "exchange",
-        "contract": "perpetual",
-        "status": "trading",
-    }
-    for field, required in expected.items():
-        if value.get(field) != required:
-            raise EngineAssemblyError(f"strategy instrument_universe {field} must be {required!r}")
-    quote = value.get("quote")
-    if type(quote) is not str or not quote.strip():
-        raise EngineAssemblyError("strategy instrument_universe quote must be non-empty")
-    refresh = value.get("refresh_interval_seconds")
-    if type(refresh) is not int or refresh < 1:
-        raise EngineAssemblyError(
-            "strategy instrument_universe refresh_interval_seconds must be positive"
-        )
-    selected = sorted(
-        instrument.id
-        for instrument in instruments
-        if instrument.instrument_type.value == "perpetual"
-        and instrument.settlement_currency == quote
-        and _quote_of(instrument.id) == quote
-    )
-    if not selected:
-        raise EngineAssemblyError(
-            "strategy instrument_universe matched no instruments in the backtest registry"
-        )
-    return selected
-
-
-def _quote_of(instrument_id: str) -> str | None:
-    _base, separator, remainder = instrument_id.partition("/")
-    quote, colon, settlement = remainder.partition(":")
-    return quote if separator and colon and quote == settlement else None
 
 
 def _is_positive_number(value: object) -> bool:

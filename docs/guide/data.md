@@ -133,7 +133,7 @@ Use the same instrument spelling and feather format, with these names:
 The acquisition library can write these files directly through
 `download_binance_funding_rate`, `download_binance_open_interest`,
 `download_binance_taker_volume`, `download_bybit_funding_rate`, and
-`download_okx_funding_rate`. The CLI currently downloads candles only.
+`download_okx_funding_rate`. The CLI also downloads actual funding settlements via `--funding` or the config funding cost switch.
 
 ```python
 class OpenInterestCrossoverStrategy(CrossoverStrategy):
@@ -167,3 +167,50 @@ yet. A missing file cannot establish that.
 > funding enabled.
 
 ---
+
+## Download from a config
+
+Like Vector's config download, Ohlryn reads instruments, primary/informative
+candle timeframes, sources, dates and the funding cost switch from strategy
+configs. It imports no strategy classes and requires no existing candle files,
+so a fresh data directory can be prepared.
+
+```sh
+ohlryn download --config configs/sampletrend.json --start 2019-09-01
+ohlryn download --config configs/sampletrend.json --all --start 2019-09-01
+```
+
+The first command uses the configured instruments; the second expands to all
+symbols matching its source/market/quote. A selector-only
+`live.instrument_universe` bootstraps from the public historical list. Multiple
+configs are accepted, with each strategy's required timeframes and overlapping
+requests merged. Explicit CLI pair/timeframe/source/venue/dates/data override
+matching config fields. Default storage follows the config's project/Ohlryn
+root. Without `data.start/end`, the request spans 2017-01-01 through now. Use
+`--start` to choose the history you need to prepare.
+
+## All symbols for sampletrend
+
+```sh
+ohlryn download --all --source binance --market-type perpetual --quote USDT \
+  --timeframe 1d --start 2019-09-01 --funding
+ohlryn download --all --source binance --market-type spot --quote USDT \
+  --timeframe 1h --start 2024-01-01
+```
+
+`--all` currently supports Binance. Defaults are perpetual/USDT, or the config's
+market/quote when present. Discovery paginates the daily and monthly public
+archives and adds current newly listed symbols, retaining historical members
+absent from today's listing. Symbols identified by current metadata as another
+contract product (such as TRADIFI_PERPETUAL) are excluded from ordinary
+perpetuals. This is not a crypto-only catalog attesting every historical
+instrument's economic classification. Other sources keep their explicit-pair
+download support and refuse unsupported historical `--all` discovery.
+
+Configs enabling funding costs also acquire actual settlements for their
+perpetual instruments. `--funding`/`--no-funding` overrides the switch; spot
+instruments request no funding. Unavailable instruments/windows do not stop the
+remaining requests; exit codes stay 0 (complete), 1 (partial), 2 (failed).
+OI/taker-volume acquisition remains a library operation. Backtests read prepared
+local data and never start acquisition themselves. Public listings and source
+availability may change the next download's candidates.

@@ -20,6 +20,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import partial
@@ -81,7 +82,7 @@ from ohlryn.acquisition.series import (
     resolve_series_destination,
     series_resume_point,
 )
-from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
+from ohlryn.acquisition.store import empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
 
@@ -223,51 +224,57 @@ def download_binance_candles(
                 verify_checksums=verify_checksums,
             )
 
-        def read_range(window_start: datetime, window_end: datetime) -> pd.DataFrame:
-            return fetch_klines(
-                session,
-                url=market.klines_url,
-                symbol=symbol,
-                interval=interval,
-                start=window_start,
-                end=window_end,
-                timeframe=step,
-                page_size=market.page_size,
-                policy=transfer,
-            )
+        rest_unavailable: list[UnavailableSegment] = []
 
-        try:
-            return acquire_candles(
-                pair=pair,
-                timeframe=timeframe,
-                start=start,
-                end=end,
-                data_dir=data_dir,
-                venue=venue,
-                read_range=read_range,
-                # Binance honours the window it is given and pages through it from
-                # the start, so it needs no bounding here.
-                max_candles_per_window=None,
-                bulk=bulk,
-                availability=availability,
-                as_of=moment,
+        def read_range(window_start: datetime, window_end: datetime) -> pd.DataFrame:
+            if rest_unavailable:
+                return empty_candle_frame()
+            try:
+                return fetch_klines(
+                    session,
+                    url=market.klines_url,
+                    symbol=symbol,
+                    interval=interval,
+                    start=window_start,
+                    end=window_end,
+                    timeframe=step,
+                    page_size=market.page_size,
+                    policy=transfer,
+                )
+            except UnlistedSymbolError as exc:
+                # Positive REST unavailability does not invalidate archived
+                # historical candles. Preserve those rows and mark the refusal.
+                rest_unavailable.append(
+                    UnavailableSegment(
+                        f"Binance klines {symbol}",
+                        str(exc),
+                        unlisted=True,
+                    )
+                )
+                return empty_candle_frame()
+
+        result = acquire_candles(
+            pair=pair,
+            timeframe=timeframe,
+            start=start,
+            end=end,
+            data_dir=data_dir,
+            venue=venue,
+            read_range=read_range,
+            max_candles_per_window=None,
+            bulk=bulk,
+            availability=availability,
+            as_of=moment,
+        )
+        return (
+            replace(
+                result,
+                unavailable_segments=(*result.unavailable_segments, *rest_unavailable),
+                source_answered_gaps=False,
             )
-        except UnlistedSymbolError as exc:
-            # The source says the symbol does not exist, so this run learned
-            # nothing it should store: report the instrument as unavailable
-            # and leave whatever was stored untouched.
-            logger.warning("%s unavailable: %s", symbol, exc)
-            destination = resolve_candle_destination(
-                pair, timeframe, data_dir=data_dir, venue=venue
-            )
-            return CandleAcquisitionResult(
-                path=destination,
-                frame=read_stored_candles(destination),
-                written=False,
-                unavailable_segments=(
-                    UnavailableSegment(f"Binance klines {symbol}", str(exc), unlisted=True),
-                ),
-            )
+            if rest_unavailable
+            else result
+        )
     finally:
         if owns_client:
             session.close()
