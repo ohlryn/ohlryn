@@ -111,3 +111,31 @@ test('포지션 상세도 equity 기준 리스크를 보이고, 없으면 그 �
     expect(screen.getByText('Initial Risk')).toBeInTheDocument();
     expect(screen.queryByText('Equity Risk')).not.toBeInTheDocument();
 });
+
+describe('order slippage evidence', () => {
+    const order = {
+        order_id: 'v', client_order_id: 'c', pair: 'BTC/USDT', side: 'SHORT',
+        type: 'LIMIT', price: 101, amount: 2, status: 'FILLED',
+        timestamp: basePosition.entry_time, position_effect: 'open', tag: null,
+        fees: 0, slippage: 20,
+    };
+
+    it('uses the signed percentage and reference from the persisted order', () => {
+        render(<PositionDetailModal position={{
+            ...basePosition, orders: [{
+                ...order, reference_price: 100, slippage_availability: 'available', slippage_pct: -1,
+            }],
+        }} onClose={() => {}} />);
+        expect(screen.getByText('(-1.0000%)')).toBeInTheDocument();
+        expect(screen.getByText('Reference 100')).toBeInTheDocument();
+    });
+
+    it('does not certify legacy zero', () => {
+        render(<PositionDetailModal position={{
+            ...basePosition, orders: [{ ...order, slippage: 0 }],
+        }} onClose={() => {}} />);
+        const cell = screen.getByText('Slippage').closest('table')!.querySelector('tbody tr')!.children[6];
+        expect(cell).toHaveTextContent('Unavailable');
+        expect(cell).not.toHaveTextContent('0.0000');
+    });
+});

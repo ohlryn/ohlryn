@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import type { TradeHistory, RiskReferenceTrade } from '../types';
 import { format } from 'date-fns';
+import { formatSlippage } from '../utils/slippage';
 
 type TradePopoverData =
     | { type: 'live'; trade: TradeHistory }
@@ -135,10 +136,10 @@ export const TradePopover = ({ data, x, y, onClose, onViewDetail }: TradePopover
                         <span className="opacity-60 ml-1">({pnlPct >= 0 ? '+' : ''}{pnlPct.toFixed(2)}%)</span>
                     </span>
                 </div>
-                {(fees === null || fees > 0 || slippage > 0) && (
+                {(isLive || fees === null || fees > 0 || slippage > 0) && (
                     <div className="flex justify-between">
                         <span>Fees / Slip</span>
-                        <span className="font-mono text-gray-500">{fees?.toFixed(2) ?? 'Unavailable'} / {slippage.toFixed(2)}</span>
+                        <span className="font-mono text-gray-500">{fees?.toFixed(2) ?? 'Unavailable'} / {data.type === 'live' ? formatSlippage(slippage, data.trade.slippage_availability, 2) : slippage.toFixed(2)}</span>
                     </div>
                 )}
                 {durationSec > 0 && (

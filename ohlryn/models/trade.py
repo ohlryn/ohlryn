@@ -151,6 +151,9 @@ class Order:
     realized_pnl: float = 0.0
     tag: str | None = None
 
+    #: Live measurement provenance; None does not certify legacy slippage (even zero).
+    reference_price: float | None = None
+
     def __post_init__(self) -> None:
         if not self.order_id:
             self.order_id = str(uuid.uuid4())
@@ -169,6 +172,11 @@ class Order:
             "stake_amount": self.stake_amount,
             "fees": self.fees,
             "slippage": self.slippage,
+            **(
+                {"reference_price": self.reference_price}
+                if self.reference_price is not None
+                else {}
+            ),
             "is_filled": self.is_filled,
             "tag": self.tag,
             "realized_pnl": self.realized_pnl,
@@ -190,6 +198,7 @@ class Order:
             stake_amount=data["stake_amount"],
             fees=data.get("fees", 0.0),
             slippage=data.get("slippage", 0.0),
+            reference_price=data.get("reference_price"),
             is_filled=data.get("is_filled", True),
             tag=data.get("tag"),
             realized_pnl=data.get("realized_pnl", 0.0),

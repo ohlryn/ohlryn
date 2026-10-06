@@ -32,6 +32,7 @@ accounting for the excess.
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta
@@ -174,6 +175,7 @@ class LivePositionLedger:
         cumulative_filled_quantity: float | None = None,
         terminal: bool = False,
         entry_capital: EntryCapital | None = None,
+        reference_price: float | None = None,
     ) -> Trade | None:
         """Apply one venue fill to the strategy that asked for it.
 
@@ -257,8 +259,11 @@ class LivePositionLedger:
                     order_type=order_type,
                     fees=fees,
                     tag=tag,
+                    reference_price=reference_price,
+                    multiplier=multiplier,
                 )
             )
+            trade.slippage = trade.orders[0].slippage
             if risk_scale is not None:
                 trade.custom_data["risk_scale"] = risk_scale
                 trade.custom_data["order_risk_scales"] = {client_order_id: risk_scale}
@@ -320,6 +325,8 @@ class LivePositionLedger:
                 order_type=order_type,
                 fees=fees,
                 tag=tag,
+                reference_price=reference_price,
+                multiplier=held.multiplier,
             )
         )
         if risk_scale is not None:
@@ -507,7 +514,14 @@ def _order(
     order_type: OrderType,
     fees: float,
     tag: str | None,
+    reference_price: float | None,
+    multiplier: float,
 ) -> Order:
+    if reference_price is not None and not all(
+        math.isfinite(value) and value > 0
+        for value in (reference_price, price, quantity, multiplier)
+    ):
+        reference_price = None
     return Order(
         order_id=order_id,
         client_order_id=client_order_id,
@@ -522,6 +536,12 @@ def _order(
         stake_amount=stake,
         fees=fees,
         tag=tag,
+        reference_price=reference_price,
+        slippage=(
+            abs(price - reference_price) * quantity * multiplier
+            if reference_price is not None
+            else 0.0
+        ),
     )
 
 
@@ -599,6 +619,7 @@ class LedgerFedSink:
             tag=event.tag,
             risk_scale=event.risk_scale,
             entry_capital=event.entry_capital,
+            reference_price=event.reference_price,
             event_id=event.event_id,
             cumulative_filled_quantity=event.cumulative_filled_quantity,
             terminal=event.status is not None and event.status.is_terminal,

@@ -246,7 +246,9 @@ callback annotations and returns:
 - `StopLossTakeProfitContext`: `initial_entry`, `position_adjustment`, `update`.
 - `OrderType`, `PositionEffect`, `OrderSpec`, and `Order`: strategy order intent
   and callback-visible execution records. Execution is deferred. These live in
-  `ohlryn.models.trade`.
+  `ohlryn.models.trade`. Live fill records also retain nullable
+  `Order.reference_price`; see [recorded live slippage](live-execution.md#recorded-live-slippage)
+  for amount units, signed reporting percentages and legacy measurement availability.
 - `TakeProfitRequest`: price plus optional `percent`, `amount`, and `tag`.
   `amount` is a quantity, counted in contracts like every other quantity,
   so on an instrument declaring a multiplier it is contracts and not base units.

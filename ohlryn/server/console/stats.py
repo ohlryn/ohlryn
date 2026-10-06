@@ -31,6 +31,15 @@ def trade_order(order, costs_known):
         "tag": order.tag,
         "fees": order.fees if costs_known else None,
         "slippage": order.slippage,
+        "reference_price": order.reference_price,
+        "slippage_availability": "available"
+        if order.reference_price is not None
+        else "unavailable",
+        "slippage_pct": (
+            (order.avg_price / order.reference_price - 1) * 100 * order.side.value
+            if order.reference_price is not None
+            else None
+        ),
     }
 
 
@@ -54,6 +63,9 @@ def _risk(trade) -> dict[str, float | None]:
 def trade_history(trade, cost):
     known = cost.commission is not None and cost.funding is not None
     total_costs = cost.commission + cost.funding if known else None
+    measured = [o for o in trade.orders if o.reference_price is not None]
+    complete = bool(trade.orders) and len(measured) == len(trade.orders)
+    reference_notional = sum(o.reference_price * o.amount * trade.multiplier for o in measured)
     return {
         "trade_id": trade.id,
         "pair": trade.pair,
@@ -75,6 +87,16 @@ def trade_history(trade, cost):
         "net_pnl": trade.pnl - total_costs if known and not trade.is_open else None,
         "cost_availability": "available" if known else "unavailable",
         "slippage": trade.slippage,
+        "slippage_availability": "available"
+        if complete
+        else "partial"
+        if measured
+        else "unavailable",
+        "slippage_pct": (
+            trade.slippage / reference_notional * 100
+            if complete and reference_notional > 0
+            else None
+        ),
         "orders": [trade_order(o, cost.commission is not None) for o in trade.orders],
         "custom_data": trade.custom_data or None,
         "strategy_id": trade.strategy_id,

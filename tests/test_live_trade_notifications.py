@@ -399,7 +399,7 @@ async def test_reference_price_measures_slippage_and_close_keeps_pnl_icon_contra
             event_sequence=1,
         )
         adapter.observe_orders(lambda: (order,))
-        await sink.emit(fill(clock, order_type=OrderType.LIMIT))
+        await sink.emit(fill(clock, order_type=OrderType.LIMIT, reference_price=99))
         await confirm_fee(store, clock, 0.2)
         await apply_local_protection(store, clock.now())
         await adapter.process_pending()
@@ -1027,7 +1027,7 @@ async def test_a_market_fill_measures_slippage_against_its_decision_price(tmp_pa
             reference_price=99,
         )
         adapter.observe_orders(lambda: (order,))
-        await sink.emit(fill(clock))
+        await sink.emit(fill(clock, reference_price=99))
         await confirm_fee(store, clock, 0.2)
         await apply_local_protection(store, clock.now(), stop=90.3437)
         await adapter.process_pending()

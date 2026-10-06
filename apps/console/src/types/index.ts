@@ -58,6 +58,9 @@ export interface Order {
     tag: string | null;
     fees: number | null;
     slippage: number | null;
+    reference_price?: number | null;
+    slippage_availability?: 'available' | 'unavailable';
+    slippage_pct?: number | null;
 }
 
 export interface GridOrder {
@@ -130,6 +133,8 @@ export interface TradeHistory {
     total_costs?: number | null;
     net_pnl?: number | null;
     slippage: number;
+    slippage_availability?: 'available' | 'partial' | 'unavailable';
+    slippage_pct?: number | null;
     orders?: Order[];
     custom_data?: Record<string, unknown>;
     risk_pct?: number | null;

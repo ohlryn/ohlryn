@@ -3,6 +3,7 @@ import { X, TrendingUp, TrendingDown, Clock, DollarSign, Database } from 'lucide
 import { format } from 'date-fns';
 import { getStrategyEntries, riskPctOf } from '../utils/customData';
 import { costColorClass } from '../utils/cost';
+import { OrderSlippage } from './OrderSlippage';
 import { RiskManagementSection } from './RiskManagementSection';
 
 interface PositionDetailModalProps {
@@ -197,8 +198,7 @@ export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailMo
                                                     <span className="text-xs text-gray-500 ml-1">({formatPctFromNotional(order.fees, order.price, order.amount)})</span>
                                                 </td>
                                                 <td className="px-4 py-2.5 text-right font-mono text-yellow-400 whitespace-nowrap">
-                                                    {order.slippage?.toFixed(4) ?? 'Unavailable'}
-                                                    <span className="text-xs text-gray-500 ml-1">({formatPctFromNotional(order.slippage, order.price, order.amount)})</span>
+                                                    <OrderSlippage order={order} />
                                                 </td>
                                                 <td className="px-4 py-2.5 text-center">
                                                     {order.tag ? (

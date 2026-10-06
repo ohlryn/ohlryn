@@ -133,3 +133,44 @@ test('서버가 계산한 리스크를 실현 자본 기준과 equity 기준으�
     expect(screen.getByText('1.21%')).toBeInTheDocument();
     expect(screen.queryByText('50.00%')).not.toBeInTheDocument();
 });
+
+describe('slippage measurement', () => {
+    it('legacy zero is unavailable without measurement evidence', () => {
+        render(<TradeDetailModal trade={{ ...baseTrade, slippage: 0 }} onClose={() => {}} />);
+        const card = screen.getByText('Slippage').parentElement!;
+        expect(card).toHaveTextContent('Unavailable');
+        expect(card).not.toHaveTextContent('0.0000');
+    });
+
+    it('shows measured zero and uses server reference percentage', () => {
+        render(<TradeDetailModal trade={{
+            ...baseTrade, slippage: 0, slippage_availability: 'available', slippage_pct: 0,
+        }} onClose={() => {}} />);
+        const card = screen.getByText('Slippage').parentElement!;
+        expect(card).toHaveTextContent('0.0000');
+        expect(card).toHaveTextContent('(0.0000%)');
+    });
+
+    it('does not present a mixed legacy total as complete', () => {
+        render(<TradeDetailModal trade={{
+            ...baseTrade, slippage: 3, slippage_availability: 'partial', slippage_pct: null,
+        }} onClose={() => {}} />);
+        expect(screen.getByText('Slippage').parentElement).toHaveTextContent('Partial measurement');
+    });
+
+    it('shows order reference and signed favorable percentage', () => {
+        render(<TradeDetailModal trade={{
+            ...baseTrade, slippage: 20, slippage_availability: 'available', slippage_pct: 1,
+            orders: [{
+                order_id: 'v', client_order_id: 'c', pair: 'BTC/USDT', side: 'SHORT',
+                type: 'LIMIT', price: 101, amount: 2, status: 'FILLED',
+                timestamp: baseTrade.entry_time, position_effect: 'open', tag: null,
+                fees: 0, slippage: 20, reference_price: 100,
+                slippage_availability: 'available', slippage_pct: -1,
+            }],
+        }} onClose={() => {}} />);
+        expect(screen.getByText('Reference 100')).toBeInTheDocument();
+        expect(screen.getByText('(-1.0000%)')).toBeInTheDocument();
+        expect(screen.getAllByText(/20.0000/)).toHaveLength(2);
+    });
+});

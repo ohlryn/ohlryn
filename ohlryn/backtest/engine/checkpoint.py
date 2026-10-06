@@ -104,8 +104,12 @@ def _encode(value: Any) -> Any:
                 f.name: _encode(getattr(value, f.name))
                 for f in fields(value)
                 if not (
-                    isinstance(value, spec.InstrumentSpec)
-                    and f.name in {"quantity_step", "min_quantity", "min_notional"}
+                    (
+                        isinstance(value, spec.InstrumentSpec)
+                        and f.name in {"quantity_step", "min_quantity", "min_notional"}
+                        or isinstance(value, trade.Order)
+                        and f.name == "reference_price"
+                    )
                     and getattr(value, f.name) is None
                 )
             },
@@ -134,6 +138,8 @@ def _decode(value: Any) -> Any:
         if cls is spec.InstrumentSpec:
             for key in ("quantity_step", "min_quantity", "min_notional"):
                 saved_fields.setdefault(key, None)
+        if cls is trade.Order:
+            saved_fields.setdefault("reference_price", None)
         if set(saved_fields) != {f.name for f in fields(cls)}:
             raise CheckpointError("engine_state_fields")
         decoded = {key: _decode(item) for key, item in saved_fields.items()}

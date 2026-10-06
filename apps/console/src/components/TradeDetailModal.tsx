@@ -3,6 +3,8 @@ import { X, Clock, TrendingUp, TrendingDown, DollarSign, Database } from 'lucide
 import { format } from 'date-fns';
 import { getStrategyEntries, riskPctOf } from '../utils/customData';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
+import { OrderSlippage } from './OrderSlippage';
+import { formatSlippage } from '../utils/slippage';
 import { RiskManagementSection } from './RiskManagementSection';
 
 interface TradeDetailModalProps {
@@ -129,11 +131,11 @@ export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
                             </span>
                         </div>
                         <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
-                            <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Slippage</label>
+                            <label title="Absolute price difference in quote currency; already included in fill PnL" className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Slippage</label>
                             <span className="font-mono text-yellow-400 text-sm">
-                                {trade.slippage.toFixed(4)}
+                                {formatSlippage(trade.slippage, trade.slippage_availability, 4)}
                                 <span className="text-xs text-gray-500 ml-1.5">
-                                    ({formatTradePct(trade.slippage, trade)})
+                                    ({trade.slippage_availability === 'available' && trade.slippage_pct != null ? `${trade.slippage_pct.toFixed(4)}%` : 'Unavailable'})
                                 </span>
                             </span>
                         </div>
@@ -225,8 +227,7 @@ export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
                                                     <span className="text-xs text-gray-500 ml-1">({formatPctFromNotional(order.fees, order.price, order.amount)})</span>
                                                 </td>
                                                 <td className="px-4 py-2.5 text-right font-mono text-yellow-400 whitespace-nowrap">
-                                                    {order.slippage?.toFixed(4) ?? 'Unavailable'}
-                                                    <span className="text-xs text-gray-500 ml-1">({formatPctFromNotional(order.slippage, order.price, order.amount)})</span>
+                                                    <OrderSlippage order={order} />
                                                 </td>
                                                 <td className="px-4 py-2.5 text-center">
                                                     {order.tag ? (

@@ -322,6 +322,50 @@ apply it twice. A projection failure is still sent to the operations sink and
 then raised so the coordinator retains it in the durable outbox. Fills without
 a managed strategy identity remain external evidence and are never attributed.
 
+### Recorded live slippage
+
+The coordinator resolves a fill's reference from the explicit order price when
+present, otherwise from the market decision's `OrderIntent.reference_price`.
+It carries that value in `FILL_APPLIED.reference_price` in the checkpoint outbox;
+`LedgerFedSink` records it as nullable `Order.reference_price` in the same SQLite
+transaction as the fill and its cumulative watermark. Notifications read that
+persisted reference, independently of the protection order book.
+
+`Order.slippage` and `Trade.slippage` remain non-negative quote-currency amounts,
+not percentages. For a live fill the amount is
+`abs(fill_price - reference_price) * newly_owned_quantity * trade.multiplier`.
+OPEN initializes the total; ADD, REDUCE and CLOSE add only the newly owned fill's
+amount. A capped excess close measures only the quantity owned by that strategy.
+The actual fill price already contains this price difference: neither ledger
+cash nor net PnL subtracts it a second time. Backtest cost/PnL formulas and legacy checkpoint state digests are unchanged;
+model dictionaries and backtest checkpoints omit an unset live reference and
+restore it as None when reading older records.
+
+The notification and Console order `slippage_pct` are signed percentages:
+`(fill_price / reference_price - 1) * 100 * direction`, where buy is +1 and
+sell is -1. Positive means adverse and negative means favorable on either side.
+Both directions contribute their absolute magnitude to the existing amount
+field. The Console trade percentage is that total divided by the sum of each
+fill's reference notional (`reference * quantity * multiplier`), times 100;
+it is an absolute magnitude, not a round-trip signed return.
+
+Console trade/order responses retain their numeric `slippage` fields and add
+`slippage_availability` and nullable `slippage_pct`; orders also expose
+`reference_price`. A trade is `available` only if every recorded fill has
+measurement evidence, `partial` if only some do, and `unavailable` otherwise.
+The trade percentage is null unless complete. Missing/invalid reference or
+required price observations are unmeasured; a valid equal-price fill is measured
+zero. The UI shows unavailable or partial totals without inventing a percentage,
+and displays the order reference and signed percentage separately.
+
+Older SQLite rows, model dictionaries and pending events missing the new field
+remain readable. A writable local store adds a nullable column; read-only legacy
+access does not migrate anything. Legacy zero (or nonzero) without provenance is
+never certified as a new live measurement, and older Console responses without
+availability are displayed as unavailable. No historical backfill is performed.
+New checkpoints containing the added event field require this reader version;
+older strict checkpoint readers cannot consume those new events on rollback.
+
 Grid orders use their durable level key as `tag`. A partially filled terminal
 level is attributed and retired; a zero-fill terminal level may be re-armed
 under one deterministic new wire ID. Pending re-arms and restored checkpoints
@@ -499,14 +543,14 @@ up to ten seconds from the first venue fill event. Additional fills, polling, an
 do not extend that deadline. A batch preserves quantity, average execution price, and
 its first-to-last event timestamps in KST to the second. The projection polls every
 0.5 seconds. Individual notification passes read open trades and trades with a
-waiting notification from the ledger, and never holds fill delivery while it does. Order facts come from the
+waiting notification from the ledger, and never holds fill delivery while it does. Protection order facts come from the
 execution coordinator's in-memory book; until that book is recovered at startup,
 protection remains unconfirmed.
 A caller that uses `TelegramNotifier` outside the live runner binds the book itself with
 `notifier.observe_orders(coordinator.orders)` after recovery. Unbound, venue protection and
-post-exit cleanup stay unconfirmed in every message (bot-local protection needs no book), and
-slippage stays unmeasured for lack of a reference price. Those notifications never complete,
-so they stay queued and their trades are re-read on every pass.
+post-exit cleanup stay unconfirmed in every message (bot-local protection needs no book).
+Slippage instead uses the reference already recorded with the fill. Notifications still requiring those venue facts stay queued,
+and their trades are re-read on every pass.
 
 Local protection requires a persisted successful strategy callback. Venue protection
 requires matching ownership, price and remaining quantity, an active order, and an

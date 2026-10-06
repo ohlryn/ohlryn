@@ -378,6 +378,8 @@ class ExecutionEvent:
     risk_scale_eligible: bool = False
     #: On a fill only, and stored only when set (see the order snapshot).
     entry_capital: EntryCapital | None = field(default=None, metadata={"omit_when_none": True})
+    #: Resolved order price or market decision price, carried in the durable outbox.
+    reference_price: float | None = field(default=None, metadata={"omit_when_none": True})
 
 
 @dataclass(frozen=True, slots=True)
@@ -1853,6 +1855,13 @@ class LiveExecutionCoordinator:
                 fill_price=fill_quote / fill_quantity if fill_quantity > 0 else 0.0,
                 cumulative_filled_quantity=order.cumulative_filled_quantity,
                 cumulative_filled_quote=order.cumulative_filled_quote,
+                reference_price=(
+                    order.intent.price
+                    if order.intent.price is not None
+                    else order.intent.reference_price
+                )
+                if kind is ExecutionEventKind.FILL_APPLIED
+                else None,
                 entry_capital=(
                     order.intent.entry_capital if kind is ExecutionEventKind.FILL_APPLIED else None
                 ),

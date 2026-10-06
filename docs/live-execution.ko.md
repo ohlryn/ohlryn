@@ -232,6 +232,42 @@ redelivered close event는 두 번 적용될 수 없습니다. projection 실패
 sink에 전달한 뒤 다시 raise해 coordinator durable outbox에 남깁니다. managed strategy
 identity가 없는 fill은 external evidence로 남고 임의 귀속하지 않습니다.
 
+### 실거래 슬리피지 기록
+
+coordinator는 명시 주문 가격을 우선하고, 가격이 없는 시장가는 주문 결정의
+`OrderIntent.reference_price`를 기준으로 삼습니다. 이를 checkpoint outbox의
+`FILL_APPLIED.reference_price`에 보존하고 `LedgerFedSink`가 nullable
+`Order.reference_price`로 저장합니다. 체결 기록과 cumulative watermark가 같은
+SQLite transaction에 들어가므로 중복·재시작·수수료 재저장은 다시 합산하지 않습니다.
+알림은 보호 주문 장부와 별개로 이 저장된 기준을 읽습니다.
+
+기존 `Order.slippage`·`Trade.slippage`는 퍼센트가 아닌 비음수 quote 통화 금액입니다.
+실거래에서는 `|체결가−기준가| × 신규 귀속 체결량 × trade.multiplier`를 기록합니다.
+OPEN은 합계를 초기화하고 ADD/REDUCE/CLOSE는 신규 증분만 더합니다. 초과 청산은
+전략이 실제 소유한 수량만 측정합니다. 체결가에 이미 반영된 영향을 cash·net PnL에서
+다시 차감하지 않으며 기존 백테스트 비용·손익 계산과 checkpoint 상태 digest는
+바꾸지 않습니다. 모델 dict와 백테스트 checkpoint는 미설정 live reference를 생략하고
+이전 기록을 읽을 때 None으로 복원합니다.
+
+알림과 Console 주문의 `slippage_pct`는
+`(체결가/기준가−1) × 100 × 방향`입니다. 매수 방향은 +1, 매도는 −1이므로
+불리한 체결은 양수, 유리한 체결은 음수입니다. 기존 금액 필드에는 양쪽의 절대
+크기를 합산합니다. Console 거래 퍼센트는 이 총액을 모든 체결의 기준 명목금액
+합계(`기준가 × 수량 × multiplier`)로 나눈 절대 크기이며 signed 수익률이 아닙니다.
+
+Console은 기존 numeric `slippage`를 유지하고 `slippage_availability`와 nullable
+`slippage_pct`를 추가합니다. 주문에는 `reference_price`도 제공합니다. 모든 체결이
+측정됐으면 `available`, 일부만 측정됐으면 `partial`, 없으면 `unavailable`입니다.
+완전 측정 전 거래 퍼센트는 null입니다. 기준가·필수 가격 관측이 없거나 유효하지
+않으면 미측정이며, 유효한 기준과 같은 체결은 측정된 0입니다. 화면은 미측정·부분
+합계를 숫자로 인증하지 않고, 주문별 기준과 signed 퍼센트를 표시합니다.
+
+필드 없는 기존 모델 dict·SQLite·pending event는 읽을 수 있습니다. writable local
+store는 nullable 열만 추가하고 read-only legacy 조회는 DB를 변경하지 않습니다.
+근거 없는 legacy 0·nonzero와 availability 없는 이전 Console 응답은 미측정으로
+취급하며 과거 backfill은 수행하지 않습니다. 새 event 필드를 담은 checkpoint는
+이 버전 reader가 필요하고, 이전 strict reader로 rollback해 읽을 수는 없습니다.
+
 Grid order는 durable level key를 `tag`로 사용합니다. 부분 체결된 terminal level은
 귀속 후 retire하고, zero-fill terminal level만 deterministic한 새 wire ID로 re-arm할 수
 있습니다. pending re-arm과 복원한 checkpoint가 같은 attempt의 두 번째 제출을 막습니다.
@@ -383,12 +419,12 @@ Standalone application의 built-in Telegram provider는 실행 outbox와 별도�
 보호 근거를 모읍니다. 같은 주문의 추가 체결·조회·재시작은 이 상한을 늦추지 않습니다.
 체결을 묶으면 수량·평균 체결가와 첫~마지막 이벤트의 초 단위 KST 범위를 표시합니다.
 현재 polling 간격은 0.5초입니다. 개별 알림 주기는 원장에서 열린 거래와 알림을
-기다리는 거래를 읽고, 그 읽기 동안 체결 전달을 붙잡지 않습니다. 주문 근거는 실행
+기다리는 거래를 읽고, 그 읽기 동안 체결 전달을 붙잡지 않습니다. 보호 주문 근거는 실행
 코디네이터의 메모리 장부에서 읽으며, 시작 직후 장부 복구 전에는 확인 중으로 남깁니다.
 Live runner 밖에서 `TelegramNotifier`를 쓰면 복구를 마친 뒤
 `notifier.observe_orders(coordinator.orders)`로 장부를 직접 연결해야 합니다. 연결하지 않으면
 거래소 보호와 청산 후 주문 정리가 계속 확인 중으로 나가고(봇 보호는 장부 없이 확인합니다),
-주문 기준 가격이 없어 슬리피지도 미측정으로 남습니다. 그 알림들은 완료되지 않아 대기열에
+슬리피지는 별도로 체결에 저장된 기준 가격을 읽습니다. 거래소 근거가 아직 필요한 알림은 대기열에
 계속 남고, 매 주기 해당 거래를 다시 읽습니다.
 
 봇 보호는 성공한 전략 콜백의 저장 근거로, 거래소 보호는 현재 가격·잔여 수량·주문

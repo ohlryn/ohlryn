@@ -230,7 +230,9 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
 - `StopLossTakeProfitContext`: `initial_entry`, `position_adjustment`, `update`.
 - `OrderType`·`PositionEffect`·`OrderSpec`·`Order`: 전략의 주문 의도와 콜백에
   보이는 실행 기록입니다. 실행은 유보돼 있습니다. `ohlryn.models.trade`에
-  있습니다.
+  있습니다. 실거래 체결은 nullable `Order.reference_price`도 보존합니다.
+  금액 단위·signed 퍼센트·legacy 측정 가용성은
+  [실거래 슬리피지 기록](live-execution.md#recorded-live-slippage)을 따릅니다.
 - `TakeProfitRequest`: 가격과 선택적 `percent`·`amount`·`tag`.
   `amount`는 수량이며 다른 모든 수량과 마찬가지로 계약 수로 셉니다. 따라서
   multiplier를 선언한 종목에서는 base 단위가 아니라 계약 수입니다.
