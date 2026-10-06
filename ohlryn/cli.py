@@ -69,7 +69,7 @@ def _default_deploy_path(start: Path | None = None) -> Path:
 if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
     from collections.abc import Callable, Iterable
 
-    from ohlryn.application.live.rollout import StartupWarning
+    from ohlryn.application.live.rollout import DeployPlan, StartupWarning
     from ohlryn.application.live.runner import AttachedService, LiveApplication
 
 # What a run opens before it can read a single candle. `doctor` answers for the
@@ -1869,6 +1869,41 @@ def _active_remote_candidate(entry: object) -> str | None:
     return active["candidate_digest"]
 
 
+def _stale_pending_line(entry: object) -> str | None:
+    """Name a pending candidate that is the active one, so it is not read as waiting.
+
+    An apply that registered the active candidate and then failed to activate
+    it leaves it pending. Nothing acts on that pointer, and the next deploy of
+    another candidate replaces it; the active release's own registry code has
+    no transition that clears it.
+    """
+
+    if not isinstance(entry, dict):
+        return None
+    pending, active = entry.get("pending"), entry.get("active")
+    if not isinstance(pending, dict) or not isinstance(active, dict):
+        return None
+    if pending.get("candidate_digest") != active.get("candidate_digest"):
+        return None
+    return (
+        "Pending candidate: the active one, left pending by an earlier apply that stopped "
+        "before activating; nothing waits on it, and the next deploy of another candidate "
+        "replaces it"
+    )
+
+
+def _deploy_actions_line(plan: DeployPlan) -> str:
+    if plan.reapply:
+        return (
+            "Ship environment -> check release -> confirm still active -> "
+            "restart services -> verify running"
+        )
+    return (
+        "Ship and verify candidate -> check release -> activate -> "
+        "restart services -> verify running"
+    )
+
+
 def run_deploy_plan_command(args: argparse.Namespace) -> int:
     """Read placement and available artifacts without building or persisting a plan."""
 
@@ -1916,6 +1951,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"Candidate: {args.candidate} unavailable locally: {exc}")
 
+    active = None
     if bot.is_local:
         print("Target: local execution; deploy apply has no remote target")
     else:
@@ -1928,6 +1964,9 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
             print(f"Active candidate: unknown (remote read failed: {exc})")
         else:
             print("Active candidate: " + ("none (first deployment)" if active is None else active))
+            stale = _stale_pending_line(entry)
+            if stale is not None:
+                print(stale)
 
     exact_steps = False
     if args.candidate is not None and not bot.is_local:
@@ -1937,6 +1976,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
                 bot.name,
                 environment_files=(() if bot.environment_file is None else (bot.environment_file,)),
                 candidate_digest=args.candidate,
+                active_candidate_digest=active,
             )
         except _live_boundary_errors() as exc:
             print(f"deploy plan error: exact steps unavailable: {exc}", file=sys.stderr)
@@ -1952,11 +1992,13 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
                 print(line)
             print(f"\nTarget service: {plan.unit_name}")
             print(f"Managed environment files: {len(plan.environment_files)}")
+            if plan.reapply:
+                print(
+                    "This candidate is already active; apply reinstalls its environment "
+                    "and units and restarts it, registry unchanged"
+                )
             print(f"Actions: {len(plan.steps)} exact steps")
-            print(
-                "  Ship and verify candidate -> check release -> activate -> "
-                "restart services -> verify running"
-            )
+            print(f"  {_deploy_actions_line(plan)}")
             if args.verbose or args.show_commands:
                 for index, step in enumerate(plan.steps, start=1):
                     print(f"  {index:2}. {step.label}")
@@ -2059,26 +2101,34 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         else:
             assert bot.server is not None  # noqa: S101 - parsed remote bots name a server
             server = manifest.server(bot.server)
-        plan = build_deploy_plan(
-            manifest,
-            args.bot,
-            environment_files=(() if bot.environment_file is None else (bot.environment_file,)),
-            candidate_digest=args.candidate,
-        )
     except _live_boundary_errors() as exc:
         print(f"deploy error: {exc}", file=sys.stderr)
         return 2
 
     # A previous plan is advisory. Read the target again immediately before
-    # creating a receipt or attempting any rollout step.
-    assert server is not None  # noqa: S101 - local deploy plans are refused above
+    # creating a receipt or attempting any rollout step. The plan is built from
+    # this read: a candidate that is already active is reapplied, not activated.
+    if server is not None:
+        try:
+            entry = read_remote_registry_entry(server, server.managed_root, bot.name)
+            active = _active_remote_candidate(entry)
+        except (OSError, subprocess.CalledProcessError, ValueError) as exc:
+            print(f"deploy error: cannot recheck remote state: {exc}", file=sys.stderr)
+            return 2
+    else:
+        entry = active = None
     try:
-        active = _active_remote_candidate(
-            read_remote_registry_entry(server, server.managed_root, bot.name)
+        plan = build_deploy_plan(
+            manifest,
+            args.bot,
+            environment_files=(() if bot.environment_file is None else (bot.environment_file,)),
+            candidate_digest=args.candidate,
+            active_candidate_digest=active,
         )
-    except (OSError, subprocess.CalledProcessError, ValueError) as exc:
-        print(f"deploy error: cannot recheck remote state: {exc}", file=sys.stderr)
+    except _live_boundary_errors() as exc:
+        print(f"deploy error: {exc}", file=sys.stderr)
         return 2
+    assert server is not None  # noqa: S101 - local deploy plans are refused above
 
     # Read before this plan's own steps run -- the target's registry still
     # names the PREVIOUS candidate only until this deploy activates the new
@@ -2088,14 +2138,20 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     print(f"Deployment review: {plan.bot} -> {plan.server}")
     print(f"Active candidate: {active or 'none (first deployment)'}")
     print(f"New candidate: {plan.candidate_digest}")
-    if active == plan.candidate_digest:
-        print("This candidate is already active; apply will restart the service.")
+    stale = _stale_pending_line(entry)
+    if stale is not None:
+        print(stale)
+    if plan.reapply:
+        print(
+            "This candidate is already active; apply reinstalls its environment and units "
+            "and restarts it, registry unchanged"
+        )
     print(f"Target service: {plan.unit_name}")
     print(f"Managed environment files: {len(plan.environment_files)}")
     print("Review:")
     for line in comparison:
         print(line)
-    print(f"Actions: {len(plan.steps)} steps; transfer, verify, activate, restart, check running")
+    print(f"Actions: {len(plan.steps)} steps; {_deploy_actions_line(plan)}")
     if args.show_commands:
         for index, step in enumerate(plan.steps, start=1):
             print(f"  {index:2}. {step.label}")
@@ -2237,7 +2293,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    print(f"Deployment complete: {plan.bot} -> {plan.candidate_digest}")
+    if plan.reapply:
+        print(f"Reapplied: {plan.bot} -> {plan.candidate_digest} (registry unchanged)")
+    else:
+        print(f"Deployment complete: {plan.bot} -> {plan.candidate_digest}")
     print(f"Receipt: {receipt_path}")
     if warnings and args.strict:
         print(

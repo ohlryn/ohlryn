@@ -512,6 +512,19 @@ _ROLLBACK_SCRIPT = (
     "from ohlryn.deployment import rollback\n"
     "rollback(Path(sys.argv[1]), sys.argv[2], sys.argv[3])\n"
 )
+#: Read-only and stdlib-only: a reapply's candidate is the release already
+#: running, built by whatever engine was current then, so this cannot rely on
+#: a registry function that release may not have.
+_CONFIRM_ACTIVE_SCRIPT = (
+    "import json,sys\n"
+    "from pathlib import Path\n"
+    "root, bot, digest = Path(sys.argv[1]), sys.argv[2], sys.argv[3]\n"
+    "entry = json.loads((root / 'registry' / (bot + '.json')).read_text())\n"
+    "active = entry.get('active') or {}\n"
+    "if active.get('candidate_digest') != digest:\n"
+    "    sys.exit(f'candidate {digest} is no longer active for {bot!r}; '\n"
+    "             'another deploy ran first')\n"
+)
 
 
 def build_candidate_shipment_step(
@@ -565,6 +578,34 @@ def build_activate_step(
 ) -> Step:
     argv = (str(python), "-c", _ACTIVATE_SCRIPT, managed_root.as_posix(), bot, candidate_digest)
     return Step(f"activate the candidate for {bot}", _remote(server, *argv))
+
+
+def build_confirm_active_step(
+    server: ServerSettings,
+    *,
+    managed_root: PurePosixPath,
+    bot: str,
+    candidate_digest: str,
+) -> Step:
+    """Refuse to go on unless ``candidate_digest`` is still this bot's active one.
+
+    A reapply's stand-in for ``build_activate_step``, at the same place in the
+    plan: activating refuses a candidate another deploy replaced in the
+    meantime, and a reapply, which writes nothing to the registry, refuses the
+    same race here rather than reinstalling a unit for a release that is no
+    longer the active one.
+    """
+
+    argv = (
+        "python3",
+        "-I",
+        "-c",
+        _CONFIRM_ACTIVE_SCRIPT,
+        managed_root.as_posix(),
+        bot,
+        candidate_digest,
+    )
+    return Step(f"confirm the candidate is still active for {bot}", _remote(server, *argv))
 
 
 def build_rollback_step(
@@ -668,6 +709,7 @@ __all__ = [
     "build_activate_step",
     "build_candidate_deploy_plan",
     "build_candidate_shipment_step",
+    "build_confirm_active_step",
     "build_materialize_plan",
     "build_materialize_step",
     "build_prepare_step",

@@ -355,6 +355,24 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 ```
 
+Naming the candidate that is already active makes apply **reapply** it, the
+path for changing only an environment file or the unit. Nothing is shipped or
+materialized and the registry is not prepared or activated: apply installs the
+verified run and managed environment files, checks the release with
+`live doctor`, confirms in place of activating that the candidate is still the
+active one, then reinstalls the unit, restarts and checks startup. As with
+`ohlryn rollback`, a missing ready line is only a warning, since the release
+being reapplied may predate it. The registry
+and its event history are unchanged, and the receipt records `reapply: true`.
+If another deploy replaced the active candidate before the confirmation, apply
+stops before touching the unit. `plan` and the apply review list the reapply
+steps, and a reapplied bot that does not finish starting is shown the command
+that restores the replaced `.before` unit. Under earlier versions, an apply of
+the active candidate registered it and then failed to activate it, which can
+leave the active candidate pending as well. That pointer drives nothing and the
+next deploy of another candidate overwrites it; `plan` and apply say it is not
+a candidate waiting to be activated.
+
 Bare `ohlryn deploy --bot ...` and its old `--yes` form are rejected; state
 `plan` or `apply`. `ohlryn deploy` alone prints the available actions. A bot
 with `server = "local"` can be planned and have a candidate built locally, but

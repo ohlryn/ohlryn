@@ -182,6 +182,9 @@ class DeployPlan:
     #: deploys and rollbacks install both; the bundle path installs neither.
     reference_unit_text: str | None = None
     reference_timer_text: str | None = None
+    #: The candidate is the one already active on the host: nothing is shipped
+    #: or registered, only its environment and units are reinstalled.
+    reapply: bool = False
 
     def stdin_for(self, step: Step) -> str | None:
         """The text a staging step writes on the host, fed to it on stdin.
@@ -238,6 +241,7 @@ def build_deploy_plan(
     *,
     environment_files: Sequence[Path] = (),
     candidate_digest: str | None = None,
+    active_candidate_digest: str | None = None,
 ) -> DeployPlan:
     """Every command that puts one bot on its machine, in order.
 
@@ -251,6 +255,11 @@ def build_deploy_plan(
     against the release it produced. Everything from "the plan is the
     product" to "check before restart" still holds; only what gets shipped
     and what the unit points at differ.
+
+    ``active_candidate_digest`` is what the host's registry names active, as
+    the caller just read it. Naming the candidate itself makes this a reapply:
+    the release is already there and active, so only its environment and
+    units are reinstalled and the service restarted.
     """
 
     bot = manifest.bot(bot_name)
@@ -260,6 +269,7 @@ def build_deploy_plan(
             bot_name,
             environment_files=environment_files,
             candidate_digest=candidate_digest,
+            active_candidate_digest=active_candidate_digest,
         )
     if bot.is_local:
         raise LiveConfigError(
@@ -333,6 +343,7 @@ def _build_candidate_deploy_plan(
     *,
     environment_files: Sequence[Path],
     candidate_digest: str,
+    active_candidate_digest: str | None,
 ) -> DeployPlan:
     """The candidate path ``build_deploy_plan`` takes for a capsule/candidate bot.
 
@@ -345,10 +356,17 @@ def _build_candidate_deploy_plan(
     the one that runs. Everything after -- preserve the previous unit, install,
     restart, verify -- reuses the exact same helpers the bundle path does; only
     what gets shipped and what the unit points at differ.
+
+    Reapplying the active candidate ships and registers nothing: the release
+    is materialized and the registry already names it, and ``activate`` refuses
+    the active digest. In activate's place it confirms the candidate is still
+    the active one, so a deploy that replaced it meanwhile stops the reapply
+    before its unit is installed.
     """
 
     from ohlryn.application.live.remote_materialize import (
         build_activate_step,
+        build_confirm_active_step,
         release_python,
         verified_run_directory,
     )
@@ -370,12 +388,17 @@ def _build_candidate_deploy_plan(
         capsule = candidate["capsule"]
         capsule_directory = local_store.capsule_directory(bot.candidate_root, capsule["digest"])
         candidate_path = local_store.candidate_path(bot.candidate_root, candidate_digest)
-        shipment_steps = build_candidate_shipment_plan(
-            server,
-            bot.name,
-            capsule_directory,
-            candidate_path,
-            managed_root=server.managed_root,
+        reapply = candidate["digest"] == active_candidate_digest
+        shipment_steps = (
+            ()
+            if reapply
+            else build_candidate_shipment_plan(
+                server,
+                bot.name,
+                capsule_directory,
+                candidate_path,
+                managed_root=server.managed_root,
+            )
         )
     except ValueError as exc:
         raise LiveConfigError(f"bots.{bot_name}'s candidate is invalid: {exc}") from exc
@@ -444,7 +467,14 @@ def _build_candidate_deploy_plan(
             live_document=live_document,
             verified_run=verified_run,
         ),
-        build_activate_step(
+        build_confirm_active_step(
+            server,
+            managed_root=server.managed_root,
+            bot=bot.name,
+            candidate_digest=candidate["digest"],
+        )
+        if reapply
+        else build_activate_step(
             server,
             release_python(server.managed_root, digest),
             managed_root=server.managed_root,
@@ -462,10 +492,15 @@ def _build_candidate_deploy_plan(
         ),
         *_start_reference_timer(server, bot),
         Step(
-            "restart the bot on the new release",
+            "restart the bot on its active release"
+            if reapply
+            else "restart the bot on the new release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
-        _verify_running_step(server, unit_name),
+        # A reapplied release is the one already running, possibly built before
+        # the run printed its ready line -- the same reason a rollback does not
+        # require it.
+        _verify_running_step(server, unit_name, require_ready=not reapply),
     )
     return DeployPlan(
         bot=bot.name,
@@ -479,6 +514,7 @@ def _build_candidate_deploy_plan(
         candidate_digest=candidate["digest"],
         reference_unit_text=reference_unit_text,
         reference_timer_text=reference_timer_text,
+        reapply=reapply,
     )
 
 
@@ -1479,9 +1515,10 @@ def _verify_running_step(
     cannot answer for it. Until then the same main process must stay active
     with no restart; one that exits, restarts or never says so in time fails.
 
-    ``require_ready`` is off for a rollback only: its target may be a release
-    built before the run printed the line, and refusing a rollback that is in
-    fact running would leave the operator with no way back at all. A crash or
+    ``require_ready`` is off for a rollback and a reapply only: their target may
+    be a release built before the run printed the line. Refusing a rollback
+    that is in fact running would leave the operator with no way back at all,
+    and refusing a reapply would send them back to the unit it replaced. A crash or
     restart still fails it, and a missing line is reported as a warning.
 
     Root, unlike the old check: an unprivileged ssh user cannot read the
@@ -1551,7 +1588,16 @@ def startup_failure_guidance(
         f"read why on {plan.server} with: sudo journalctl -u {plan.unit_name} -n 200",
         f"the unit it replaced is kept at {(UNIT_DIRECTORY / plan.unit_name).as_posix()}.before",
     ]
-    if previous_candidate is not None and previous_candidate != plan.candidate_digest:
+    if plan.reapply:
+        # The candidate did not change; what did is the unit and its
+        # environment, so the way back is the unit this one replaced.
+        unit = (UNIT_DIRECTORY / plan.unit_name).as_posix()
+        lines.append(
+            f"go back to the unit it replaced on {plan.server} with: "
+            f"sudo install -m 0644 -- {unit}.before {unit} && sudo systemctl daemon-reload && "
+            f"sudo systemctl restart {plan.unit_name}"
+        )
+    elif previous_candidate is not None and previous_candidate != plan.candidate_digest:
         lines.append(
             "go back to the previous candidate with: "
             + shlex.join(

@@ -105,6 +105,7 @@ def create_deploy_receipt(
             entry.target.as_posix(): entry.sha256 for entry in plan.environment_files
         },
         "verified_runs": _verified_runs(manifest, plan.bot, plan.candidate_digest),
+        "reapply": plan.reapply,
         "rollback_unit": f"/etc/systemd/system/{plan.unit_name}.before",
         "planned_steps": [step.label for step in plan.steps],
         "status": "planned",

@@ -774,6 +774,10 @@ candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 mani
 6. 재시작한 뒤 같은 unit 프로세스가 active를 유지한 채 run이 시작 완료(복구 통과, 모든 전략
    시작)를 출력할 때까지 기다린다.
 
+이미 활성인 candidate를 다시 적용하면 1·2단계를 건너뛰고, 4단계에서 활성화 대신 그
+candidate가 아직 활성인지 확인한다. 환경 파일과 unit만 다시 설치하고 재시작하며 registry는
+바꾸지 않는다.
+
 로컬 봇은 `ohlryn live run --deploy ...`로 실행하며 원격 deploy 대상이 아니다.
 다른 writer에서 계좌를 옮기는 것은 여전히 별도의 운영 전환이다.
 

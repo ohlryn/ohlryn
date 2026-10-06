@@ -828,6 +828,11 @@ The remote order is **ship, check, then restart**:
 6. restart and wait until the run prints that it finished starting (recovery
    passed, every strategy started) while the same unit process stays active.
 
+Applying the candidate that is already active skips steps 1 and 2, and step 4
+confirms the candidate is still active instead of activating it: only the
+environment files and unit are reinstalled before the restart, and the
+registry is left unchanged.
+
 A local bot is run with `ohlryn live run --deploy ...`; it is not a remote
 deployment target. Moving an account away from another writer is still a
 separate operational cutover.

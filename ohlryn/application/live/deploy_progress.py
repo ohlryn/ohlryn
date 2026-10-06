@@ -25,19 +25,34 @@ class _Phase:
 def _phases(steps: Sequence[Step]) -> tuple[_Phase, ...]:
     """Use rollout's ordered safety boundaries; fall back if a plan differs."""
     labels = [step.label for step in steps]
+    # A reapply confirms the active candidate where a deploy activates one.
+    reapply = any(label.startswith("confirm the candidate is still active") for label in labels)
+    gate, ship, check, restart_label = (
+        (
+            "confirm the candidate is still active",
+            "Ship environment",
+            "Check and confirm",
+            "restart the bot on its active release",
+        )
+        if reapply
+        else (
+            "activate the candidate",
+            "Ship release",
+            "Check and activate",
+            "restart the bot on the new release",
+        )
+    )
     try:
         doctor = labels.index("assemble the new release without running it")
-        activate = next(
-            i for i, label in enumerate(labels) if label.startswith("activate the candidate")
-        )
-        restart = labels.index("restart the bot on the new release")
+        activate = next(i for i, label in enumerate(labels) if label.startswith(gate))
+        restart = labels.index(restart_label)
     except (ValueError, StopIteration):
         return (_Phase("Apply candidate", 0, len(steps)),)
     if not (0 < doctor < activate and activate + 1 < restart < len(steps)):
         return (_Phase("Apply candidate", 0, len(steps)),)
     return (
-        _Phase("Ship release", 0, doctor),
-        _Phase("Check and activate", doctor, activate + 1),
+        _Phase(ship, 0, doctor),
+        _Phase(check, doctor, activate + 1),
         _Phase("Install services", activate + 1, restart),
         _Phase("Restart and verify", restart, len(steps)),
     )

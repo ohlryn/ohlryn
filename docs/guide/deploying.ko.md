@@ -313,6 +313,20 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 ```
 
+이미 활성인 후보를 지정하면 apply는 그 후보를 **재적용**한다. 환경 파일이나 unit만
+바꿀 때 쓰는 경로다. Capsule 전송·materialize와 registry `prepare`·`activate`를
+하지 않는다. 검증 run과 관리 환경 파일을 설치하고 `live doctor`로 release를 확인한 뒤,
+활성화 대신 그 후보가 아직 활성인지 확인하고 unit을 다시 설치해 재시작·기동 확인까지
+한다. 재적용하는 release는 ready 줄이 생기기 전에 빌드됐을 수 있으므로 기동 확인은
+`ohlryn rollback`처럼 그 줄이 없으면 경고만 한다. Registry와 사건 이력은 그대로이며
+receipt에 `reapply: true`가 남는다. 확인 단계
+전에 다른 배포가 활성 후보를 바꿨으면 unit을 건드리기 전에 중단한다. `plan`과 apply
+화면은 재적용 단계 목록을 보여 주고, 재적용한 봇이 기동하지 못하면 교체된 `.before`
+unit으로 되돌리는 명령을 출력한다. 이전 버전에서는 활성 후보의 apply가 등록 후 활성화에서
+실패해 registry의 pending에도 활성 후보가 남을 수 있다. 이 표시는 어떤 동작도 일으키지
+않고 다른 후보를 배포할 때 덮어써진다. `plan`과 apply는 이를 대기 중인 후보가 아니라고
+따로 표시한다.
+
 기존 `ohlryn deploy --bot ...`와 `--yes` 형태는 거부한다. `plan` 또는 `apply`를
 명시해야 한다. `ohlryn deploy`만 입력하면 가능한 동작을 보여 준다.
 `server = "local"`인 봇은 plan 조회와 로컬 candidate 빌드는 가능하지만
