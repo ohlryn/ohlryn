@@ -135,7 +135,7 @@ async def calculate_indicators(self, pair, dataframe):
 | 손절·익절 가격을 기본값에서 바꾸기 | `custom_stop_loss`, `custom_take_profit` | `None`을 반환하면 기본값을 유지합니다. 전달되는 `StopLossTakeProfitContext`가 호출 이유를 알려줍니다: `initial_entry`, `position_adjustment`, `update` |
 | 신호 열이 다루지 않는 이유로 청산 | `custom_exit` | `False`를 반환하면 유지, `(True, "이유")`를 반환하면 그 이유로 청산합니다 |
 | 정해진 가격대에서 거래("그리드") | `grid_entries` | 종목별로 `get_grid_entries_cache`가 캐시합니다. 캐시를 다른 조건에서 무효화해야 할 때만 이것도 바꿔 구현하세요 |
-| 여러 종목이 동시에 조건을 만족할 때 어느 것을 진입할지 순위 매기기·거르기 | `rank_candidates` | 내 전략뿐 아니라 그 tick의 모든 전략의 `EntryCandidate`를 대상으로 실행됩니다 |
+| 여러 종목이 동시에 조건을 만족할 때 어느 것을 진입할지 순위 매기기·거르기 | `rank_candidates` | tick마다 한 번, 내 전략이 자기 종목들에서 만든 `EntryCandidate` 전체를 대상으로 실행됩니다. 다른 전략의 후보는 따로 순위를 매깁니다 |
 | 진입 수량을 정하거나 아예 거부하기 | `custom_stake_amount`, `confirm_trade_entry` | 기본 수량은 전략에 배정된 자본 전체, 기본 확인은 항상 `True`입니다 |
 
 표의 콜백은 바꿔 구현하지 않아도 이미 동작합니다 — 아무것도 바꾸지 않은

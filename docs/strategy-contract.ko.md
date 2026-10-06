@@ -259,8 +259,9 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
   두 엔진에서 같습니다. `self.get_capital(include_unrealized=True)`는 여기에
   전략 자신이 보유한 포지션의 미실현 손익을 weight 없이 더합니다. 엔진이
   마지막으로 읽은 가격으로 mark합니다. 백테스트 캔들은 모든 페어를 한 번에
-  마크하고, 라이브 틱은 한 번에 한 instrument씩 걸어서 마크하므로 이번 틱에서
-  아직 방문하지 않은 페어는 직전 mark로 답합니다. 판단마다 호출 지점에서 기준을
+  마크하고, 라이브는 틱 시작에서 어떤 instrument도 판단하기 전에 보유한 모든
+  페어의 가격을 한 번 읽어 마크합니다. 이번 틱에 가격 읽기가 실패한 페어는 직전
+  mark로 답합니다. 판단마다 호출 지점에서 기준을
   밝히므로, 한 전략이 진입 크기는 실현 자본으로, 방어 판단은 미실현 포함 자본으로
   할 수 있습니다.
 - `TradeExecutor`는 그 두 질문(`get_capital`, `get_equity`)과 `has_position`,
@@ -329,7 +330,8 @@ adjustment·grid·ranking·order 콜백을 실행합니다. filter 그룹은 미
 남습니다.
 
 라이브 전략 driver(`live.strategy_driver`)는 닫힌 캔들 위에서 같은 계약을
-실행합니다. 위 표의 모든 콜백과 함께 `can_short`·`exit_profit_only`·
+실행합니다. 전략이 `live.entry_lead_seconds`를 밝히면 마감까지 그 초 이내로
+남은 형성 중 캔들도 닫힌 것처럼 읽어 실행합니다. 위 표의 모든 콜백과 함께 `can_short`·`exit_profit_only`·
 `max_open_trades`·`position_adjustment_enable`·선언된 레버리지를 읽습니다. 같은
 인스턴스 preflight를 적용합니다. inline `parameter_schedule`과 전략의
 `param_schedule`을 모두 지원하며, live는 현재 구간을 적용하고 범위가 끝난 뒤
@@ -337,7 +339,8 @@ adjustment·grid·ranking·order 콜백을 실행합니다. filter 그룹은 미
 하며, venue leverage는 첫 tick 전에 설정하므로 live의 `custom_leverage`
 schedule은 거부합니다. manifest도 같은 콜백 목록을 진술합니다. 두 runtime은
 `ohlryn.strategy.analyze_signals`를 공유합니다. backtest는 전체 실행 frame에서
-causal column을 준비하고 live는 닫힌 prefix를 분석합니다. backtest는
+causal column을 준비하고 live는 닫힌 prefix를 분석하며, 진입 lead 구간에서는
+형성 중 캔들까지 포함합니다. backtest는
 `bot_start`만 호출하고 `bot_end`는 호출하지 않으며, live는 둘 다 호출합니다.
 
 현재 공개 지원에는 소스 계약, 콜백 값과 service protocol, capability preflight,

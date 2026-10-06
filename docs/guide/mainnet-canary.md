@@ -27,8 +27,10 @@ ohlryn live run --config bot.jsonc
 The observation API is hosted **by the run**, not beside it. `create_app`
 requires the run's own observation and market sources, so the only process that
 can serve for a runtime is the process executing it. There is no second command
-to start and nothing to point at a directory: the application that embeds the
-engine builds the app and attaches it to the run.
+to start and nothing to point at a directory: `ohlryn live run` serves it with
+the `--serve-*` options (see [Monitor and receive notifications](monitoring-and-notifications.md)),
+and an application that embeds the engine builds the app and attaches it to the
+run:
 
 ```python
 from ohlryn.application.live.runner import LiveApplication
@@ -118,11 +120,13 @@ orders, strategies and evidence sections carry `availability`, `reason` and
 |---|---|
 | `available` | The named artifact supports this value. An empty list is known empty. |
 | `unknown` | Do not infer empty or healthy. The runtime may be updating, stale, or may never have recorded that artifact. |
-| `unavailable` | The runtime or artifact cannot be read safely, is corrupt, or uses an unsupported version. |
+| `unavailable` | The runtime or artifact cannot be read safely or is corrupt. |
 
 Reasons are stable v1 strings: `observation-not-recorded`,
-`artifact-not-recorded`, `artifact-corrupt`, `artifact-unsupported`,
+`artifact-not-recorded`, `artifact-corrupt`,
 `execution-not-opened`, `runtime-stale`, `actual-fee-not-recorded`,
+`account-observation-failed`, `account-ledger-unsupported`,
+`account-baseline-unavailable`, `market-observation-failed`,
 `cost-reconcile-pending`, `cost-reconcile-failed` and
 `cost-history-unavailable`. A running process becomes `runtime-stale` after
 three stated tick intervals without a completed tick. A stale process value is
@@ -140,10 +144,9 @@ Each stage requires a clean review of the previous stage's evidence. An
 unavailable, unknown, stale or updating value at the decision point is a stop,
 not a pass.
 
-1. **P0 — offline rehearsal.** Run `live doctor`, the offline example and the
-   server against a disposable runtime. Confirm absent, missing and empty
-   states remain distinguishable and that stopping the server does not affect
-   the run.
+1. **P0 — offline rehearsal.** Run `live doctor` and the offline example with
+   the observation server attached, against a disposable runtime. Confirm
+   absent, missing and empty states remain distinguishable.
 2. **P1 — authenticated read-only shadow.** Only after separate authorization
    for the account and endpoint, use the approved account and the smallest
    approved instrument set. The account need not be exclusive to Ohlryn. Keep
@@ -185,7 +188,7 @@ Stop the canary review and do not enable or increase orders when any of these
 is true:
 
 - any decision-relevant section is `unknown` or `unavailable`, including
-  `runtime-stale`, corrupt or unsupported artifacts;
+  `runtime-stale` or corrupt artifacts;
 - safety is not `running`, is not exposure-allowed, or names an incident that
   has not been reviewed;
 - a revision regresses;
@@ -196,9 +199,11 @@ is true:
 - the account, instrument, size, endpoint or config fingerprint differs from
   the approved review record.
 
-The API is observational. It cannot cancel an order, stop the bot or flatten a
-position. Use the separately approved operational control, not this server, to
-act on a stop condition. A collision advisory is not itself such a condition.
+The observation routes are read-only. Acting on a stop condition -- pausing,
+cancelling, closing -- goes through the operator commands the same server
+carries when it declares Basic credentials (see
+[Operator commands](operator-controls.md)), under the separately approved
+operational control. A collision advisory is not itself such a condition.
 
 ## Evidence to retain
 

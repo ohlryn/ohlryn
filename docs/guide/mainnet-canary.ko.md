@@ -25,8 +25,9 @@ ohlryn live run --config bot.jsonc
 
 관측 API는 run **안에서** 서빙된다. `create_app`은 run 자신의 관측·시장 source를
 필수로 요구하므로, 한 runtime을 위해 답할 수 있는 프로세스는 그 runtime을 실행하는
-프로세스뿐이다. 따로 띄울 명령도, 디렉터리를 가리킬 대상도 없다. 엔진을 임베딩하는
-애플리케이션이 app을 만들어 run에 붙인다.
+프로세스뿐이다. 따로 띄울 명령도, 디렉터리를 가리킬 대상도 없다. `ohlryn live run`은
+`--serve-*` 옵션으로 이를 서빙하고([모니터링하고 알림 받기](monitoring-and-notifications.md) 참고),
+엔진을 임베딩하는 애플리케이션은 app을 만들어 run에 붙인다.
 
 ```python
 from ohlryn.application.live.runner import LiveApplication
@@ -109,11 +110,13 @@ section에는 `availability`, `reason`, `value`가 있다.
 |---|---|
 | `available` | 해당 artifact가 이 값을 뒷받침한다. 빈 list는 비어 있음이 확인된 것이다. |
 | `unknown` | 비어 있거나 healthy하다고 추론하지 않는다. runtime이 갱신 중·stale이거나 artifact를 한 번도 기록하지 않았을 수 있다. |
-| `unavailable` | runtime이나 artifact를 안전하게 읽을 수 없거나, 깨졌거나, 지원하지 않는 version이다. |
+| `unavailable` | runtime이나 artifact를 안전하게 읽을 수 없거나 깨졌다. |
 
 reason은 안정된 v1 문자열이다. `observation-not-recorded`,
-`artifact-not-recorded`, `artifact-corrupt`, `artifact-unsupported`,
+`artifact-not-recorded`, `artifact-corrupt`,
 `execution-not-opened`, `runtime-stale`, `actual-fee-not-recorded`,
+`account-observation-failed`, `account-ledger-unsupported`,
+`account-baseline-unavailable`, `market-observation-failed`,
 `cost-reconcile-pending`, `cost-reconcile-failed`, `cost-history-unavailable`가 있다. 실행 중인
 process가 명시한 tick interval 세 번 동안 완료 tick을 남기지 않으면
 `runtime-stale`이 된다. 진단용 process value는 반환하지만 availability는 여전히
@@ -129,9 +132,9 @@ evidence를 설정된 simulation fee로 바꾸지 않는다.
 각 단계는 앞 단계 evidence를 깨끗하게 검토해야 들어갈 수 있다. 판단 시점의
 unavailable·unknown·stale·updating은 통과가 아니라 정지다.
 
-1. **P0 — offline rehearsal.** `live doctor`, offline example, disposable runtime을
-   대상으로 한 server를 실행한다. absent·missing·empty가 서로 구분되고 server를
-   멈춰도 run에 영향이 없음을 확인한다.
+1. **P0 — offline rehearsal.** disposable runtime을 대상으로 `live doctor`와, 관측
+   server를 붙인 offline example을 실행한다. absent·missing·empty가 서로 구분됨을
+   확인한다.
 2. **P1 — 인증된 읽기 전용 shadow.** 계좌와 endpoint 접근을 별도로 승인받은 뒤에만
    승인된 계좌와 최소 instrument set을 사용한다. 계좌는 Ohlryn 전용일 필요가 없다.
    `runtime.orders`는 `disabled`로 둔다. process·order·position·reconciliation
@@ -168,7 +171,7 @@ enable, credential·account binding, margin/leverage, `max_notional`,
 다음 중 하나라도 참이면 canary review를 멈추고 주문을 열거나 늘리지 않는다.
 
 - 판단에 필요한 section이 `unknown` 또는 `unavailable`이다. `runtime-stale`,
-  corrupt·unsupported artifact를 포함한다.
+  corrupt artifact를 포함한다.
 - safety가 `running`·exposure-allowed가 아니거나 아직 review하지 않은 incident를
   이름 붙인다.
 - revision이 역행했다.
@@ -178,8 +181,9 @@ enable, credential·account binding, margin/leverage, `max_notional`,
   evidence가 있다.
 - account·instrument·size·endpoint·config fingerprint가 승인된 review record와 다르다.
 
-API는 관측 전용이다. 주문을 취소하거나 bot을 멈추거나 position을 평탄화할 수 없다.
-stop condition에는 이 server가 아니라 별도로 승인된 운영 control로 대응한다.
+관측 라우트는 읽기 전용이다. stop condition에 대한 대응(일시정지·취소·청산)은 같은
+server가 Basic 자격 증명을 선언했을 때 제공하는 운영자 명령([운영자 명령](operator-controls.md))으로,
+별도로 승인된 운영 control 아래에서 한다.
 collision advisory 자체는 stop condition이 아니다.
 
 ## 남길 evidence

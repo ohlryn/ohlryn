@@ -2,10 +2,11 @@
 
 전략 콜백이 주고받는 도메인 타입과, 각각이 정확히 무엇을 하는지.
 
-`ohlryn.models.trade`가 콜백에 보이는 타입 10종을 소유합니다: `PositionSide`,
-`OrderType`, `StopLossTakeProfitContext`, `PositionEffect`, `OrderSpec`,
-`TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, `GridEntry`. 전략은
-자기 콜백을 통해 이것들을 만납니다 — 진입 콜백은 `OrderSpec`으로 답하고, 리스크
+`ohlryn.models.trade`가 콜백에 보이는 타입 11종을 소유합니다: `PositionSide`,
+`OrderType`, `StopLossTakeProfitContext`, `PositionEffect`, `EntryTargetContext`,
+`OrderSpec`, `TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, `GridEntry`.
+전략은 자기 콜백을 통해 이것들을 만납니다 — 진입 목표 콜백은 `EntryTargetContext`를
+받고, 진입 콜백은 `OrderSpec`으로 답하고, 리스크
 콜백은 `Trade`를 건네받고, 그리드 콜백은 `GridEntry` 값을 돌려줍니다. 그
 객체들이 무엇을 담고 어떻게 동작하는지가 이 문서입니다.
 

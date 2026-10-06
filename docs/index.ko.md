@@ -25,10 +25,10 @@ Ohlryn은 pre-alpha 단계입니다. 연구 범위와 실거래 접속 범위는
 |---|---|---|
 | 과거 데이터 연구 | 가상자산 feather·주식 parquet 입력, cross/isolated 마진 | 현재 런타임은 cash 마진을 거부함 |
 | 시장 데이터 수집 | [Binance·Bybit·OKX·Hyperliquid](guide/market-data.md) 소스 | 지원 시장과 과거 조회 범위는 소스별로 다름 |
-| 내장 실거래 | Binance USDⓈ-M·Bybit V5 선물 | 현물·주식 실거래 내장 커넥터 없음 |
+| 내장 실거래 | Binance USDⓈ-M·Bybit V5 선물, KIS 미국 주식(현금 계좌, 지정가) | 암호화폐 현물 실거래 내장 커넥터 없음 |
 | 연습 | 내장 Binance USDⓈ-M testnet | Bybit testnet은 직접 만든 커넥터 필요 |
 | 오프라인 예제 | 가상 데이터와 교육용 커넥터 | 현실적인 모의 거래소나 시장 수익성 검증은 제공하지 않음 |
-| 관측 | 읽기 전용 모니터, 거래·비용 기록, 비교 예제 | 서버와 배포 자동화는 환경별 구성 필요 |
+| 관측과 배포 | run이 제공하는 모니터와 운영자 명령, 거래·비용 기록, `deploy`/`rollback` 명령 | 서버 준비와 네트워크 노출은 직접 구성 |
 
 전략의 결과와 받아들일 위험은 사용자가 판단합니다.
 `verified_run`은 연구와 실거래의 정해진 설정을 비교합니다.

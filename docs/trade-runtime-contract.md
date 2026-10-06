@@ -3,10 +3,11 @@
 The domain types a strategy callback receives and returns, and exactly what each
 one does.
 
-`ohlryn.models.trade` owns ten callback-visible types: `PositionSide`,
-`OrderType`, `StopLossTakeProfitContext`, `PositionEffect`, `OrderSpec`,
-`TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, and `GridEntry`. A
-strategy meets them through its callbacks — an entry callback answers with an
+`ohlryn.models.trade` owns eleven callback-visible types: `PositionSide`,
+`OrderType`, `StopLossTakeProfitContext`, `PositionEffect`, `EntryTargetContext`,
+`OrderSpec`, `TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, and
+`GridEntry`. A strategy meets them through its callbacks — an entry-target
+callback receives an `EntryTargetContext`, an entry callback answers with an
 `OrderSpec`, a risk callback is handed a `Trade`, a grid callback returns
 `GridEntry` values — so this is the reference for what those objects carry and
 how they behave.

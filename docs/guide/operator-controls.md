@@ -10,7 +10,7 @@ The inbox lives in the runtime's own ledger (`trades.db`). There is no second
 path to configure, and so none to point at the wrong runtime:
 
 ```python
-application = LiveApplication(composition, clock=clock, control_enabled=True)
+application = LiveApplication(composition, clock=clock)
 app = create_app(
     "bot",
     Path("/srv/bot-runtime"),
@@ -19,6 +19,7 @@ app = create_app(
     basic_username=os.environ["WEB_USERNAME"],
     basic_password=os.environ["WEB_PASSWORD"],
     allowed_origins=["http://localhost:5173"],
+    operator_commands=application.operator_command,
 )
 application.attach(YourHttpService(app))
 ```
@@ -27,22 +28,22 @@ The existing order-enable gate and safety latch still apply. Neither command
 configuration nor `start` enables orders or rearms a safety halt. Runtime JSON
 configuration is unchanged.
 
-The observer needs read access to the runtime and write access only to the control
-directory; the runner holds the existing exclusive runtime lock and writes its
-canonical order, fill and position state. The command database binds itself to
-the canonical runtime path and refuses reuse for another runtime. Keep both paths
-stable across process restarts. This local filesystem boundary assumes trusted
-processes and directory ownership; filesystem write access to the inbox is itself
-an operator capability. Basic credentials require HTTPS or an SSH tunnel when
-transport leaves the host.
+Submitting a command writes to the runtime's ledger, and that file write access
+is itself an operator capability. The runner holds the existing exclusive
+runtime lock and writes its canonical order, fill and position state to the same
+file; because the inbox lives in that ledger, there is no path by which another
+runtime's inbox can be picked up. Without `operator_commands` the inbox still
+records commands, but every order command is refused as `bot_not_running`.
+Basic credentials require HTTPS or an SSH tunnel when transport leaves the host.
 
 ## HTTP contract
 
 `POST /api/v1/commands` requires valid Basic credentials, `application/json`, and
-a request body at most 16 KiB. A browser's `Origin`, when present, must exactly
+a request body at most 16 KiB (1 MiB for `import_capital_baseline` and
+`import_cost_evidence`). A browser's `Origin`, when present, must exactly
 match an explicitly allowed origin. Originless authenticated CLI requests work.
-A valid monitor Bearer gets 403 for POST. Without the control opt-in, these routes
-are absent (404).
+A valid monitor Bearer gets 403 for POST. A server that declares no Basic
+credentials does not carry these routes (404).
 
 ```json
 {"request_id":"operator-20260913-001","action":"stop"}
@@ -91,7 +92,7 @@ own update -- pushed or polled -- rather than by a tick.
 protective orders. Subsequent exchange state belongs to the existing snapshots
 and order event stream, not the command receipt.
 
-`GET /api/v1/control/status` returns `enabled` and persisted `paused`. There
+`GET /api/v1/control/status` returns `enabled`, `runtime_identity` and persisted `paused`. There
 is no heartbeat field: the process that executes commands is the process
 answering this, so being answered at all is that evidence. Python consumers can use
 `ohlryn.application.live.control.read_control_status(runtime_directory)` to read
@@ -106,7 +107,7 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 | `start`, `stop` | Resume/pause strategy ticks. Observation, fill reconciliation and manual commands that take risk off keep running. Persisted across restart. Applied by the request that submits it, with or without a running bot; one left `queued` by a busy inbox is applied by a repeat of the request or when a bot next starts. |
 | `manual_entry` | `instrument_id`, `side` (`long`/`short`), optional `strategy_id`, `stake_amount`, `leverage`. Omitted stake uses the selected native strategy's `custom_stake_amount`. Must be flat for this strategy. |
 | `manual_add` | `instrument_id`, positive `stake_amount`, optional `strategy_id`. Adds in the existing strategy position's direction. |
-| `manual_reduce` | `instrument_id`, positive `amount` in base-asset units, optional `strategy_id`. At least 99.9% of the owned quantity becomes a full close. |
+| `manual_reduce` | `instrument_id`, positive `amount` in base-asset units, optional `strategy_id`. An amount at or above the owned quantity becomes a full close; a remainder below the venue's minimum is decided by decrease admission when the order is sized. |
 | `close_position` | `instrument_id`, optional `strategy_id`. Closes only the selected strategy's owned quantity. |
 | `cancel_order` | `client_order_id` and/or `venue_order_id`; optional strategy/instrument filters. If both IDs are given, both must identify the same managed order. |
 | `cancel_grid_orders` | Optional strategy/instrument filters; only native managed grid orders. |
@@ -114,9 +115,11 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 | `close_all_positions` | Optional strategy/instrument filters; close the frozen set of managed strategy positions. |
 
 Manual orders are market orders. `stake_amount` is quote-currency margin, converted
-using the current price and configured strategy leverage. A leverage override that
-differs from configuration is explicitly rejected: changing a shared account's
-leverage is outside this slice. Strategy/instrument selection must resolve to one
+using the current price and the strategy's leverage. An integer `leverage`
+override (at least 1) sizes the entry and is applied to the symbol through
+durable leverage admission, which admits a change only while the account is
+flat; a change whose outcome is `uncertain` is settled with `resolve_leverage`.
+Strategy/instrument selection must resolve to one
 configured strategy for single-position operations; ambiguous or unknown targets
 are rejected. Symbols use configured canonical instrument spelling. Global
 `*_all_*` operations intentionally cover all eligible configured strategies.
@@ -132,8 +135,8 @@ still pass runner limits, order-enable and exposure safety admission.
 protectors and canonical order/fill reconciliation continue, and so does placing
 the venue stop of a position that fills while paused — an entry sent just before
 the pause, or a manual one — which asks that strategy's stop callback once. A pause that lands
-while a tick is deciding stops that tick from asking any further strategy, and
-holds back the exposure-increasing orders already answered; their decreases —
+while a tick is deciding asks no strategy that has not started deciding, and
+holds back the exposure-increasing orders the others answer; their decreases —
 stop losses, exits — are still sent. Use the safety latch
 for an exposure halt without pausing strategy callbacks. A manual cancellation
 does not disable the strategy; a subsequent strategy tick can request new orders.
@@ -152,12 +155,11 @@ Do not automatically issue a new ID for an uncertain or partially completed batc
 Inspect its child outcomes and canonical orders first. A cancellation ACK alone
 is not a completed cancellation.
 
-Force rebalance and backtest execution are not part of this operator slice.
-Leverage changes are an explicit compatibility gap. No production exchange call
+Force rebalance and backtest execution are not part of this operator slice. No production exchange call
 is required to validate the contract: tests use offline venues and temporary
 runtime/control directories.
 
-Application addon routes can reuse `from ohlryn.server import require_operator` as a FastAPI dependency. `create_app(operator_writes_enabled=True)` explicitly enables this capability without a live command inbox and still requires Basic credentials. Control-directory opt-in also enables it. POST requires JSON; DELETE requires JSON only when it has a body. Browser origins remain exact, and monitor Bearer credentials remain read-only.
+Application addon routes can reuse `from ohlryn.server import require_operator` as a FastAPI dependency. `create_app(operator_writes_enabled=True)` explicitly enables this capability without a live command inbox and still requires Basic credentials. Declaring Basic credentials also enables it. POST requires JSON; DELETE requires JSON only when it has a body. Browser origins remain exact, and monitor Bearer credentials remain read-only.
 
 ## The bundled UI's own routes
 
@@ -170,74 +172,20 @@ does not carry them at all.
 `position_side` and `unrealized_pnl_pct` state what a dashboard
 needs to draw, not what the run is. Nothing in `ohlryn.server.console` is
 exported from `ohlryn.server`, whose public surface stays `create_app`,
-`SnapshotDTO`, `ServedRuntime` and `require_operator`. No stability is
+`ApiService`, `SnapshotDTO`, `ServedRuntime` and `require_operator`. No stability is
 promised to an outside consumer for these paths, these field names or these
 values -- they move when the screen moves. Read the run itself through
 `/api/v1/snapshot` and `/api/v1/performance`.
 
 ## Operator observations and history
 
-The runner publishes `operator.db` while holding the runtime's exclusive writer
-lock. Observers use the public async reader without creating files or opening a
-venue connection:
-
-```python
-from ohlryn.application.live.operator_observation import OperatorObservationReader
-
-reader = OperatorObservationReader(runtime_directory)
-current = await reader.read()
-history = await reader.read_history(
-    strategy_id="momentum", instrument_id="BTC/USDT:USDT", timeframe="1h",
-    since=utc_datetime, limit=0,
-)
-logs = await reader.read_logs(limit=500, level="ERROR")
-costs = await reader.read_costs(limit=200)
-```
-
-Every method returns `ObservationValue[dict]`. Missing operator artifacts report
-`artifact-not-recorded`; malformed and unsupported artifacts report distinct
-reasons. Current reads preserve the last value with unknown freshness when either
-the process or its operator publication falls behind three tick intervals.
-Missing or corrupt process evidence cannot certify a current snapshot. Historical
-queries remain usable independently of a stopped or stale process.
-
-`strategies` contains the actual runtime instance's `charts`, including inherited or
-dynamically changed metadata, and whether each instrument holds analysis
-(`analyzed`). Only an instrument traded by an override carries its own `charts`,
-which then take precedence; analyzed rows are read on request. Rows include only
-candles closed at their stated `as_of`; nonfinite or unavailable analysis scalars
-become JSON null. Historical `since` is inclusive and `before` exclusive, both UTC
-datetimes. `limit=0` reads the complete retained history. A page returns `as_of` and
-an oldest-row ISO `next_cursor`; reuse that `as_of` with `before=next_cursor` to keep
-same-candle revisions from changing subsequent pages.
-
-Selection records actual ranked candidates, selected sides and currently held
-positions. Its `cross_sectional` capability is independent of a dynamic universe.
-Selection time is not claimed as completed rebalance time. Stream observations
-publish registered, active, pending, failed, expected and missing subscriptions;
-failed subscription messages are sanitized. Risk reports disabled until an actual
-risk service is installed; observation does not invent a risk policy.
-
-Runtime logs cover Python loggers during the runner lifetime, redact configured
-credential values, authorization headers and credential fields, and retain the
-latest 50,000 entries. Formatting includes tracebacks. Persistence failures count
-as dropped records without printing the original message or stopping the runner.
-`cursor=None` returns the latest chronological tail. Explicit decimal-string
-cursors read forward; `next_cursor` is a monotonic record identity, not a byte
-offset. `truncated` marks retention overtaking a supplied cursor. `level` is a
-minimum severity, so ERROR includes CRITICAL. Limits are 1–5,000 for logs and
-1–1,000 for costs.
-
-Capital preserves the monitor's persisted `baseline_at` and `baseline_equity`,
-account currency and current balances. Strategy sizing capital has a separate
-`basis_at` (when the wallet balance it follows was last applied) and
-`source=account_wallet_times_weight`; it is not the initial
-capital for an arbitrarily longer trade history. Cost entries come from the
-canonical trade ledger: commission retains its status, funding is null until
-canonical funding reconciliation certifies completeness, and `observed_funding`
-retains the recorded amount without claiming complete history. Reconciliation
-status and provenance travel with the response. These reads never repair or
-import missing financial evidence.
+There is no `operator.db` and no public observation reader any more. The run
+keeps its current state in memory, its logs in `bot.log` in the runtime
+directory (rotated at midnight, 30 days kept; `events.jsonl` is read when it is
+absent), and its capital beside the trades in `trades.db`. Read them from inside
+the run through the observation API -- `/api/v1/snapshot` and
+`/api/v1/performance` -- and, for the bundled UI, the console routes above
+(`/api/v1/console/logs` takes `limit` 1–5,000, a `cursor` and a minimum `level`).
 
 ## Injecting a live risk policy
 

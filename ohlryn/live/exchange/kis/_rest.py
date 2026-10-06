@@ -25,8 +25,9 @@ the way a futures venue would answer would be wrong:
   connector raises instead of handing back a window the caller did not ask for.
   The daily series has no such limit — five years came back on the same account.
 
-Everything here is a read. Order submission, cancellation and the fill ledger
-are refusals, and stay refusals until the order path is designed.
+Orders are limit-only and rest for the session; submission and cancellation
+are implemented. The per-fill ledger is a refusal: the venue publishes an
+order's cumulative fill and average price, not the individual executions.
 """
 
 from __future__ import annotations

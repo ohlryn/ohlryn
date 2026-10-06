@@ -165,7 +165,7 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
   "data": {"exchange": "demo"},
-  "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
+  "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "account_audit_interval_seconds": 1, "orders": "disabled", "safety": {}},
   "strategies": [{
     "id": "demo-momentum", "class_name": "MomentumStrategy",
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
@@ -186,7 +186,7 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `runtime.account_audit_interval_seconds` | 계좌를 거래소와 대조하는 주기. 기본값 60. tick 과 분리된 이유는 서로 다른 질문이기 때문이다 — tick 은 캔들 마감과 주문 만기가 필요로 하는 시계이고, 감사는 거래소가 세는 예산을 쓰는 REST 다. 얼마나 길게 잡을지는 강제청산·ADL 을 얼마나 늦게 알아도 되는가로 정한다. 그 둘이 어떤 체결로도 보고되지 않는 유일한 변화다. 다만 **상한은 고를 수 없고, 혼자 정해지지도 않는다.** 이 감사가 펀딩 수수료가 어느 거래의 것인지 말해 주는 evidence 도 쓰는데, 정산 시각 양쪽 5 분 안에 evidence 가 없으면 그 수수료는 어느 거래에도 붙지 않는다. 그리고 감사는 타이머가 아니라 **마감 이후 첫 tick** 에 발동하므로 tick 주기도 그 한계에 참여한다 — 둘이 함께 너무 넓으면 둘 다 지목해 거부하고, 어느 쪽을 줄일지는 고를 수 있다. tick 주기보다 작은 값은 그냥 매 tick 감사가 된다 |
 | `runtime.stream_safety_net_seconds` | 주문 스트림이 정상일 때 REST 가 그 내용을 다시 확인하는 주기. 기본값 300. 거래소 주문 스트림이 연결돼 있고 마지막 재연결의 대조가 끝났으면 체결은 스트림으로 알고, 걸어 둔 주문(그리드 단계, 거래소 손절)마다의 조회·전체 미체결 주문·화면 잔고는 이 주기로만 읽는다. 같은 종목에서 함께 점검 시각이 된 걸어 둔 주문은 미체결 주문 목록 한 번으로 확인하고, 목록에 없거나 달라진 주문만 하나씩 조회한다. 주문마다 이 주기의 최대 10분의 1만큼 일찍 점검해, 함께 복구된 주문도 점검 시각이 흩어진다. 포지션은 펀딩 evidence 를 쓰므로 `account_audit_interval_seconds` 를 그대로 따른다. 이 run 이 내지 않은 주문의 이벤트가 오면 미체결 주문을 즉시 읽는다. 스트림이 끊겼거나 대조 전이면 걸어 둔 주문을 10 초마다, 미체결 주문을 감사마다 읽는다 — 스트림이 없을 때와 같다 |
 | `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 tick 전에 connector에 선언한 mode의 보장을 요청하며, 방법은 거래소마다 다르다. 백테스트도 같은 필드를 읽는다 |
-| `venue.connector` | custom exchange connector factory. `binance`·`bybit`는 이 줄이 필요 없다 |
+| `venue.connector` | custom exchange connector factory. `binance`·`bybit`·`kis`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
 | `runtime.orders` | `disabled`(기본) 또는 `enabled`. `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다 |
@@ -254,7 +254,7 @@ ohlryn live run  --config strategy-run.jsonc --live live-b.jsonc
 |---|---|
 | 완전한 봇 문서 하나 | `live/v1/bot-config.schema.json` |
 | 전략 절반 | `live/v1/strategy-config.schema.json` |
-| 라이브 절반 | `live/v1/live-config.schema.json` |
+| 라이브 절반 | 별도 schema 없음. 로더가 `venue`·`runtime`만 허용하며, 각 블록 형태는 `bot-config.schema.json`과 같다 |
 
 
 ## venue와 credential
@@ -534,7 +534,13 @@ coordinator가 소유하지 않은 미체결 주문은 identity가 새로 관측
 Ohlryn 주문도 이 counter에 포함된다. Ohlryn은 외부 주문을 가져오거나 취소·교체·
 flatten하지 않는다.
 
-같은 symbol 충돌은 order gate를 닫거나 strategy tick을 멈추지 않는다. Ohlryn은
+같은 symbol 충돌은 order gate를 닫거나 strategy tick을 멈추지 않고, 위험을 줄이는
+주문은 그대로 나간다. 이 실행이 소유하지 않은 일반 거래소 주문(운영자의 수동 지정가
+주문 등)은 아무것도 막지 않는다. 노출 증가 주문을 보류하는 것은 거래소 포지션이 전략
+합과 다른 symbol(이후 감사에서 맞을 때까지)과, 소유하지 않은 조건부 주문(다른 엔진이나
+수동으로 건 손절)이 걸린 symbol(완전한 미체결 조회에 더 이상 보이지 않을 때까지)이다.
+그런 손절은 새 진입이 연 포지션에서 발동해 장부 모르게 닫을 수 있기 때문이다. (Bybit의
+조건부 **지정가** 주문은 일반 지정가로 조회되므로 진입을 보류하지 않는다.) 그 밖에는 Ohlryn이
 verified-run, 명시적 order enable, margin/leverage, safety limit을
 그대로 거쳐 전략 주문을 제출한다. 이후 one-way netting, reduce-only 강제, rejection의
 실제 결과는 거래소가 판정하고 Ohlryn은 그 결과를 관측한다. 실제 계좌 상태를
@@ -845,7 +851,7 @@ candidate가 아직 활성인지 확인한다. 환경 파일과 unit만 다시 �
 계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin과
 live universe·order-policy 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
 aggregate도 저장 aggregate와 대조하지 않는다. resolved `spec` object가 없는
-legacy manifest는 resolved-config 비교 자체를 건너뛴다. 현재 backtest artifact를
+manifest는 거부하므로 봇 문서를 다시 backtest해야 한다. 현재 backtest artifact를
 사용하고 나머지 입력은 명시적으로 검토해야 한다. `live doctor`가 fingerprint를
 계산했다는 사실은 모든 component를 대조했다는 증거가 아니다.
 
@@ -853,7 +859,7 @@ legacy manifest는 resolved-config 비교 자체를 건너뛴다. 현재 backtes
 않은 둘을 거래하는 것이다.
 
 여전히 증명하지 못하는 것은 그 실행이 좋았다고 누가 말했는가다.
-`spec/shared-backtest-live-config.md`는 입력 셋에 대한 preflight를 서술한다 —
+완전한 preflight라면 입력 셋을 묶을 것이다 —
 run artifact, 엔진 build receipt, verification receipt. 배포된 candidate는 그
 체인의 일부를 갖는다. 원래 run manifest 옆에 봉인된 `candidate.json`이 같은 엔진·
 전략 소스·문서·의존성 lock과 대상의 설치·import receipt로 그 실행을 이 대상에
@@ -997,7 +1003,7 @@ consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compa
 | `orders a read-only run cannot manage` | checkpoint에 살아 있는 주문이 있는데 이 실행은 취소할 수 없다. 주문이 활성화된 실행이 그 디렉터리를 넘겨받기 전까지 타임아웃이 구동되지 않는다 |
 | `state: entry-halted` | 신규 노출이 차단됐다. artifact status, reason, current incident id를 읽고 원인을 해결한 뒤 그 incident를 정확히 지정해 re-arm하라 |
 | `artifact: corrupt`, `unreadable` | 신규 노출은 fail-closed이고 CLI는 문서를 `running`으로 고치지 않는다. 보존·진단 뒤 의도적으로 격리하라 |
-| `strategy <id> failed this tick` | 당신의 전략이 예외를 냈다. 그 tick은 잃었고 실행은 계속됐으며 traceback은 진단 스트림에 있다 |
+| `strategy <id> failed this tick` | 당신의 전략이 예외를 냈다. 그 전략의 이번 tick 판단은 잃었고, 같은 tick의 다른 전략 판단과 주문은 계속됐으며 traceback은 진단 스트림에 있다 |
 | `<command> was refused` | coordinator나 거래소가 주문 명령을 거절했다 — 만료된 키, IP 차단, 부족한 증거금, 중복 id. 실행은 계속되고 **종료 코드는 0이 아니다.** 모든 명령이 거부된 실행이 조용한 실행과 똑같이 보이면 안 되기 때문이다 |
 | `publishes no testnet endpoint to ask for` | 그 인자를 받을 수 없는 커넥터에 `venue.testnet`을 요구했다. 리허설 endpoint가 있는 커넥터를 가져와라 — 그 줄을 빼면 실행이 실계좌 endpoint로 간다 |
 | `accepted venue.testnet and reports it is not on a testnet endpoint` | 커넥터가 인자를 받고 반영하지 않았다. 당신이 우회할 것이 아니라 그 커넥터가 고칠 결함이다 |
@@ -1053,11 +1059,11 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 증거의 가장자리를 솔직하게 말하는 것도 계약의 일부다.
 
 - **`verified_run` 대조는 완전한 projection preflight가 아니다.** 엔진 version
-  문자열과 전략 source digest를 확인하며, `spec` object가 있으면 resolved params,
-  schedule, 종목/universe, effective order policy도 비교한다. margin·data
-  requirements·calendar·전체 semantic aggregate는 저장 component와 대조하지
-  않는다. 해당 object가 없는 legacy manifest는 resolved-config 검사를 건너뛴다.
-  build/verification receipt는 발행하지 않으므로 읽지 않는다.
+  문자열(있으면 build attestation 또는 sealed `candidate.json` evidence 포함)과 전략
+  source digest를 확인하고, resolved `spec`을 요구해 params·종목별 params·schedule·
+  고정 historical 종목·data requirements·calendar를 대조한다. margin·live
+  universe·order policy·semantic aggregate는 대조하지 않는다. `spec`이 없는
+  manifest는 거부한다.
 - **어떤 필드도 계좌를 이름 붙이지 않는다.** 따라서 이 gate는 실행을 의도한
   계좌에 묶지 않는다. `verified_run`은 기존 backtest 디렉터리를 가리키며 별도로
   생성할 lock 문서는 없다. 검증 verdict와 비교하지 않는 입력의 확인은 운영자
@@ -1071,8 +1077,9 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   오래 지켜볼 때는 `tick_interval_seconds`를 늘려라.
 - **계좌 evidence는 tick이 아니라 자기 시계로 돈다.** runtime 외부 활동을 정적인
   계좌로 오해하지 않도록 모든 실행은 startup에 한 번, 그 뒤로는
-  `account_audit_interval_seconds`마다 connector의 `get_positions`와
-  `get_open_orders`를 부른다. connector는 `get_open_orders`를 일반·조건부 주문
+  `account_audit_interval_seconds`마다 connector의 `get_positions`를 부른다.
+  `get_open_orders`는 정상 주문 스트림이 없을 때 같은 주기로, 있으면
+  `stream_safety_net_seconds`마다 부른다. connector는 `get_open_orders`를 일반·조건부 주문
   endpoint로 나눠 호출할 수 있다. 주문 스트림이 재연결되면 주기를 기다리지 않고
   즉시 감사한다 — 끊긴 소켓이 남긴 구간이 정확히 폴링이 존재하는 이유다. 이
   read들은 transport의 rate-limit 재시도 없이 나간다. 그래서 거래소가 붐비면
@@ -1115,7 +1122,8 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 - **실행이 열지 않은 포지션은 채택하지도, 교정하지도 않는다.** 각 전략의 포지션은
   자기 체결이 만든 것이므로, 어느 전략도 설명하지 못하는 거래소 보유분은 합과
   거래소 사이의 불일치로 드러난다. 실행은 startup과 runtime 변경 때 그것을
-  보고한다. 충돌 자체는 주문이나 tick을 막지 않는다 — 거래소 숫자를 채택하면
+  보고한다. 불일치는 tick이나 위험을 줄이는 주문을 막지 않고, 이후 감사에서 맞을
+  때까지 그 symbol의 노출 증가 주문만 보류한다 — 거래소 숫자를 채택하면
   남의 포지션을 다음에 건드린 전략에 귀속시키게 되고, 덮어쓰면 존재하지 않는
   장부로 거래하게 된다.
 - **거래소 비용 history에는 단단한 경계가 있다.** worker나 backfill은 거래소가 더
@@ -1139,12 +1147,12 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
   `live` 안에 쓰면 옮겨 간 위치를 알려 주며 거부한다.
 - **calendar를 적용하며, 전략 설정 자신의 것이다.** 백테스트가 쓰는 것과 같은
   함수로 선언된 세션 안으로 캔들을 거르고, 그 calendar가 닫혀 있는 동안에는
-  주문을 보내지 않는다. 하지 **않는** 것은 백테스트 프로필의 calendar와 대조하는
-  일이다 — 한 전략에 대해 두 문서가 서로 다른 세션을 말할 수 있고, 그것을
-  비교하는 코드는 없다.
+  주문을 보내지 않는다. 두 선언을 대조할 필요는 **없다** — calendar는 두 모드가 함께
+  읽는 단일 전략 문서에 있고, 주문 활성 실행은 verified run의 resolved spec과 다르면
+  거부한다(읽기 전용 실행은 이 비교를 하지 않는다).
 
-배포 대상·계획·롤백 receipt는 명세는 있지만 실행 가능하지 않고, 이 runner는
-그것을 구현하지 않는다.
+배포는 `live run`이 아니라 `ohlryn deploy plan|apply|history`와 `ohlryn rollback`이
+실행한다.
 
 ## Telegram 알림
 
@@ -1168,7 +1176,8 @@ Vector adapter나 별도의 event-sink 설정은 필요 없다. 값은 비밀값
 ```
 
 기동 성공·실패, ERROR 로그, 종료, LIMIT 배치, 첫 진입, 추가/부분 축소 체결,
-최종 청산을 기존 Vector 형식으로 보낸다. cross-sectional 전용 요약은 제외다.
+최종 청산을 기존 Vector 형식으로 보낸다. cross-sectional 리밸런싱 결과는 목표마다 요약 하나로
+보내고, 수수료가 확인되면 후속 메시지를 보낸다.
 설정을 생략하면 log-only이며 기존 `runtime.plugins.notifier`도 유지한다.
 두 방식을 동시에 지정하면 거부한다. token/chat 환경값이 없으면 log-only다.
 `live doctor`는 외부 연결이나 비밀값 노출 없이 provider 이름만 보여 준다.

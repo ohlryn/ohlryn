@@ -20,8 +20,8 @@ and market. Write spot pairs as `BTC/USDT` and USDT-settled futures as
 Inverse contracts settled in the underlying coin are not currently supported.
 
 This table covers data acquisition. **Built-in live connectors support Binance
-USDⓈ-M and Bybit V5 futures**. There are no built-in live connectors for spot,
-OKX or Hyperliquid.
+USDⓈ-M and Bybit V5 futures, and KIS US stocks**. There are no built-in live
+connectors for crypto spot, OKX or Hyperliquid.
 
 ## Data used in the example
 

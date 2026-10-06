@@ -11,31 +11,34 @@ Both use the same bot and runtime records.
 
 ## Open the monitor
 
-In another terminal at the repository root, start the read-only observation
-server. Its runtime path must match the bot's `runtime.directory`:
+The bot serves the monitor itself, for as long as it runs. Start it with the
+four `--serve-*` options and the Basic credentials the monitor will ask for:
 
 ```bash
-export OHLRYN_MONITOR_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-python -m ohlryn.server --runtime momentum-btc=examples/trading-workflow/runtime --host 127.0.0.1 --port 8010 --auth-token-env OHLRYN_MONITOR_TOKEN --allow-origin http://127.0.0.1:5173
+export WEB_USERNAME=operator
+export WEB_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+ohlryn live run --config examples/trading-workflow/bot.jsonc --serve-id momentum-btc --serve-host 127.0.0.1 --serve-port 8010 --allow-origin http://127.0.0.1:5173
 ```
 
-In a third terminal, start the monitor UI. This requires Node.js and npm:
+In another terminal, start the console UI. This requires Node.js and npm:
 
 ```bash
-cd apps/monitor
+cd apps/console
 npm install
 npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
 Open `http://127.0.0.1:5173` and add a connection using server URL
-`http://127.0.0.1:8010` and the value of `OHLRYN_MONITOR_TOKEN`. Use a monitor
-token here, not exchange keys. To inspect the generated value in the server
-terminal, run `printenv OHLRYN_MONITOR_TOKEN` before starting the server.
+`http://127.0.0.1:8010` and the `WEB_USERNAME` / `WEB_PASSWORD` values. These
+are the bot's own credentials, not exchange keys. To see the generated password,
+run `printenv WEB_PASSWORD` in the bot's terminal.
 
 Check process/connection status, orders and fills, open positions, profit/loss
 and errors. Missing or stale records should be investigated before trusting a
-number. The monitor is read-only. For a remote bot, use the SSH tunnel setup in
-the [monitor runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/monitor/README.md).
+number. The same credentials also send operator commands from the console; see
+[Operator commands](operator-controls.md). For a remote bot, use the SSH tunnel
+setup in the
+[console README](https://github.com/ohlryn/ohlryn/blob/main/apps/console/README.md).
 
 ## Connect Telegram
 
@@ -58,7 +61,8 @@ environment. Then start the bot. If it is already running, stop it cleanly and
 restart with the same runtime directory to load the settings.
 
 Telegram reports startup/shutdown, errors, accepted limit orders, entries,
-additional fills, partial reductions and final exits. Confirm an actual message
+additional fills, partial reductions, final exits and cross-sectional
+rebalance results. Confirm an actual message
 arrives. `live doctor` only reports the provider; it does not test delivery.
 If token/chat values are missing, the provider only logs. Delivery can be lost
 or duplicated, so keep the monitor and saved records available as well.
@@ -69,7 +73,7 @@ refused order names the strategy, instrument, side, quantity, tag, logical risk
 and the venue's own refusal code and message, for example `SubmitOrder
 PUMP/USDT:USDT BUY 1234 MARKET tag=stop_loss risk=decrease (…) was refused:
 DefinitiveOrderRejection (binance code -2019): Margin is insufficient.` When the
-same refusal (strategy, instrument, side, tag and code) repeats, only the first
+same refusal (strategy, command type, instrument, side, tag and code) repeats, only the first
 is sent, then a count every 15 minutes while it continues; every refusal is
 still logged.
 
@@ -80,8 +84,10 @@ every audit:
   whenever a later read lists a different set: each order's instrument, type
   (conditional or plain), side, quantity and price. The run never touches
   them, so a stop left by an earlier engine can fire on the venue and close a
-  position the ledger still holds. Exposure-increasing orders on those
-  instruments are held for the rest of the run.
+  position the ledger still holds. A plain order holds nothing back; a
+  conditional one holds back exposure-increasing orders on its instrument
+  until a complete read no longer lists it, and the message names those
+  instruments.
 - **Ledger and venue disagree.** When an instrument's (ledger, venue) quantity
   pair first disagrees or changes, and once more when they agree again. A gap
   explained by a fill seconds earlier is not sent. Neither side is corrected;

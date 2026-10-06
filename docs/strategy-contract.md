@@ -278,9 +278,10 @@ top of this page.
   live) times its `capital_weight`, the same in both engines.
   `self.get_capital(include_unrealized=True)` adds the unrealized profit on
   the strategy's own open positions, unweighted, marked at the last prices
-  the engine read -- every pair's at once in a backtest candle, one
-  instrument at a time as a live tick walks them, so a pair not yet visited
-  this tick answers from its previous mark. Each decision names its basis at
+  the engine read -- every pair's at once in a backtest candle, and live every
+  held pair's price read once at the start of the tick, before any instrument
+  is decided; a pair whose price read failed this tick answers from its
+  previous mark. Each decision names its basis at
   the call, so one strategy can size on realized capital and guard on marked
   capital.
 - `TradeExecutor` exposes the two questions behind that (`get_capital`,
@@ -353,7 +354,9 @@ optional entry-control, risk-exit, adjustment, grid, ranking and order
 callbacks. The filter group remains unsupported.
 
 The live strategy driver (`live.strategy_driver`) runs the same contract on the
-candles that have closed: every callback in the table above, together with
+candles that have closed -- or, when the strategy states
+`live.entry_lead_seconds`, also on the forming candle within that many seconds
+of its close, read as if it had closed: every callback in the table above, together with
 `can_short`, `exit_profit_only`, `max_open_trades`, `position_adjustment_enable`
 and the declared leverage. It applies the same instance preflight. Both an
 inline `parameter_schedule` and the strategy's `param_schedule` are supported;
@@ -362,7 +365,8 @@ Scheduled keys must satisfy the strategy's parameter contracts, and live refuses
 scheduled `custom_leverage` because venue leverage is bound before the first tick.
 The manifest entry states the same callback inventory. Both runtimes compose
 signals through `ohlryn.strategy.analyze_signals`; backtest prepares causal
-columns over the full executed frame, while live analyzes the closed prefix.
+columns over the full executed frame, while live analyzes the closed prefix,
+extended to the forming candle inside an entry lead window.
 Backtest invokes `bot_start` but not `bot_end`; live invokes both.
 
 Current public support includes the source contract, callback values and service

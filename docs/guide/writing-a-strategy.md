@@ -143,7 +143,7 @@ override only the ones your strategy needs.
 | Move a stop-loss or take-profit off its default | `custom_stop_loss`, `custom_take_profit` | Return `None` to keep the default. The passed `StopLossTakeProfitContext` says why the callback is running: `initial_entry`, `position_adjustment`, or `update` |
 | Exit for a reason the signal columns do not cover | `custom_exit` | Return `False` to stay in, or `(True, "reason")` to leave with a tagged reason |
 | Trade fixed price levels ("grid") | `grid_entries` | Cached per instrument through `get_grid_entries_cache`; override that too only if the cache should invalidate on a different condition |
-| Rank or filter which instrument enters when several qualify at once | `rank_candidates` | Runs across every strategy's `EntryCandidate` for that tick, not just yours |
+| Rank or filter which instrument enters when several qualify at once | `rank_candidates` | Runs once per tick over every `EntryCandidate` your strategy produced across its instruments; other strategies' candidates are ranked separately |
 | Size an entry, or refuse it outright | `custom_stake_amount`, `confirm_trade_entry` | Default stake is the strategy's whole allotted capital; default confirmation is always `True` |
 
 Everything in this table already runs, whether or not you override it — a

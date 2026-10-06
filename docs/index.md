@@ -26,10 +26,10 @@ Ohlryn is pre-alpha. Research support and live venue support differ:
 |---|---|---|
 | Historical research | Crypto feather and equity parquet inputs; cross/isolated margin | Cash margin is refused by this runtime |
 | Market data download | [Binance, Bybit, OKX and Hyperliquid](guide/market-data.md) sources | Markets and history coverage depend on the source |
-| Built-in live trading | Binance USDⓈ-M and Bybit V5 futures | No built-in spot or equity live connector |
+| Built-in live trading | Binance USDⓈ-M and Bybit V5 futures; KIS US stocks (cash account, limit orders) | No built-in crypto spot live connector |
 | Rehearsal | Built-in Binance USDⓈ-M testnet | Bybit testnet needs a custom connector |
 | Offline examples | Synthetic data and a teaching connector | No realistic paper exchange or market-edge evidence |
-| Observation | Read-only monitor, trade/cost records and comparison example | Hosting and deployment automation are deployment-specific |
+| Observation and deployment | Monitor and operator commands served by the run, trade/cost records, `deploy`/`rollback` commands | Server provisioning and network exposure are yours to set up |
 
 The strategy's results and acceptable risk remain your decisions.
 `verified_run` checks selected research/live settings; it does not approve an

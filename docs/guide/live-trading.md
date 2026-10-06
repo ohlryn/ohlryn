@@ -170,7 +170,7 @@ example directory. Its demo connector is offline and orders stay disabled:
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
   "data": {"exchange": "demo"},
-  "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "orders": "disabled"},
+  "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "account_audit_interval_seconds": 1, "orders": "disabled", "safety": {}},
   "strategies": [{
     "id": "demo-momentum", "class_name": "MomentumStrategy",
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
@@ -191,7 +191,7 @@ example directory. Its demo connector is offline and orders stay disabled:
 | `runtime.account_audit_interval_seconds` | How often the account is audited against the venue. Defaults to 60. Separate from the tick because they answer different questions: the tick is a clock a candle close and an order deadline need, and the audit is a REST cost paid against a budget the venue counts. What sets the floor of usefulness is how late you can afford to hear about a liquidation or an ADL — those are the only changes no fill reports. The ceiling is not yours to choose, and it is not a number on its own: this audit also writes the evidence that says which trade a funding fee belongs to, and a settlement with no evidence within five minutes on each side has its fee recorded against no trade. The audit fires on the first tick at or past its deadline rather than on a timer, so the tick interval takes part in the bound — a pair that is too wide together is refused naming both, whichever one you would rather change. A value below the tick interval simply audits every tick |
 | `runtime.stream_safety_net_seconds` | How often REST still checks what a healthy order stream reports. Defaults to 300. While the venue's order stream is connected and its last reconnection has been reconciled, fills are learned from the stream, and each resting order (a grid level, a venue-side stop), the whole open-order book and the screen's balance are read only this often — resting orders on one instrument that come due together are confirmed by one open-order listing, and only those missing from it or changed are looked up one by one; each comes due up to a tenth of this interval early, so orders restored together drift apart — positions keep `account_audit_interval_seconds`, because they carry the funding evidence. An order event for an order this run did not place reads the order book at once. While the stream is down or unreconciled the run polls resting orders every ten seconds and reads the book on every audit, as without a stream |
 | `account.margin.policy` | `cross`, `isolated` or `cash`. Before the first tick, an order-enabled run asks the connector to assure the declared mode; how it does so depends on the venue. The backtest resolves the same field |
-| `venue.connector` | For a custom exchange connector factory. `binance` and `bybit` need no line |
+| `venue.connector` | For a custom exchange connector factory. `binance`, `bybit` and `kis` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `strategies[]` | One strategy each, stated inline in this same document |
 | `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches |
@@ -263,7 +263,7 @@ needs it because the runtime directory it latches is what the live config names.
 |---|---|
 | One complete bot document | `live/v1/bot-config.schema.json` |
 | Strategy half | `live/v1/strategy-config.schema.json` |
-| Live half | `live/v1/live-config.schema.json` |
+| Live half | no schema of its own: the loader allows only `venue` and `runtime`, shaped as in `bot-config.schema.json` |
 
 
 ## The venue and its credentials
@@ -560,7 +560,16 @@ the open snapshot. A recovered Ohlryn order that a read-only run must leave
 passive also contributes to this counter. Ohlryn neither imports external
 orders nor cancels, replaces or flattens them.
 
-A same-symbol collision does not close the order gate or stop strategy ticks.
+A same-symbol collision does not close the order gate or stop strategy ticks,
+and orders that take risk off still go out. A plain venue order this run does
+not own -- an operator's manual limit order -- holds nothing back.
+Exposure-increasing orders are held back on a symbol whose venue position
+disagrees with the strategies' sum, until a later audit matches it, and on a
+symbol where an unowned conditional order (a stop left by another engine or by
+hand) rests, until a complete open-order read no longer lists it: such a stop
+can fire on the position a new entry opens and close it behind the ledger's
+back. (A Bybit conditional *limit* order is listed as a plain limit order, so
+it does not hold entries back.) Otherwise
 Ohlryn submits the strategy's request through the normal verified-run,
 explicit-enable, margin/leverage and safety-limit checks. The
 venue then owns the actual result: one-way netting, reduce-only enforcement and
@@ -906,8 +915,8 @@ startup.
 The comparison does **not** cover every computed fingerprint component. Margin
 and live universe and order-policy declarations are not compared to the saved run,
 and the computed semantic aggregate is not checked against a saved aggregate.
-Legacy manifests without a resolved `spec` object skip the resolved-config
-comparison entirely. Use a current backtest artifact and review those remaining
+A manifest without a resolved `spec` object is refused; back-test the bot
+document again. Use a current backtest artifact and review those remaining
 inputs explicitly; `live doctor`'s fingerprint calculation is not proof that
 all components were compared.
 
@@ -915,7 +924,7 @@ Every strategy, not any: a process that traded three strategies on the strength
 of one being verified would be trading two that were not.
 
 What this still does not prove is who says the run was good.
-`spec/shared-backtest-live-config.md` describes a preflight over three inputs —
+A complete preflight would bind three inputs —
 the run artifact, an engine build receipt and a verification receipt. A
 deployed candidate carries part of that chain: its sealed `candidate.json`
 beside the original run manifest binds the run to this target through the same
@@ -1074,7 +1083,7 @@ compatibility fixture. Later incompatible shapes require a new API version.
 | `orders a read-only run cannot manage` | The checkpoint has live orders and this run cannot cancel them. Their timeouts are not driven until a run with orders enabled takes the directory over |
 | `state: entry-halted` | New exposure is blocked. Read the artifact status, reason and current incident id; fix the cause and re-arm that exact incident deliberately |
 | `artifact: corrupt` or `unreadable` | Exposure remains fail-closed and the CLI will not repair the document to `running`. Preserve and diagnose it before deliberately quarantining it |
-| `strategy <id> failed this tick` | Your strategy raised. The tick was lost, the run continued, and the traceback is on the diagnostic stream |
+| `strategy <id> failed this tick` | Your strategy raised. Its decision for this tick was lost; the other strategies' decisions and orders in the same tick went on, and the traceback is on the diagnostic stream |
 | `<command> was refused` | The coordinator or the venue rejected an order command — an expired key, an IP ban, too little margin, a duplicate id. The run continues and **exits non-zero**, because a run whose every command was refused otherwise looks exactly like a quiet one |
 | `publishes no testnet endpoint to ask for` | `venue.testnet` was asked of a connector whose signature cannot take it. Bring a connector that has a rehearsal endpoint — dropping the line instead points the run at the live endpoint |
 | `accepted venue.testnet and reports it is not on a testnet endpoint` | The connector took the argument and did not act on it. That is its defect to fix, not yours to work around |
@@ -1136,12 +1145,12 @@ never estimated.
 Being honest about the edge of the evidence is part of the contract:
 
 - **The `verified_run` comparison is not full projection preflight.** It checks
-  the engine version string and strategy source digest, plus resolved parameters,
-  schedule, instruments/universe and effective order policy when a `spec` object
-  exists. It does not compare margin, live execution settings or the full
-  semantic aggregate to saved components. A legacy manifest without that object
-  skips resolved-config checks. Build and verification receipts are not read
-  because Ohlryn does not publish them.
+  the engine version string (and the build attestation or sealed `candidate.json`
+  evidence when present) and the strategy source digest, and requires a resolved
+  `spec`, against which it compares parameters, per-instrument parameters,
+  schedule, fixed historical instruments, data requirements and calendar.
+  Margin, the live universe, order policy and the semantic aggregate are not
+  compared. A manifest without `spec` is refused.
 - **No field in a verified run names an account**, so this gate does not bind
   the run to an intended account. `verified_run` names an existing backtest
   directory; there is no separate lock document to generate. The operator owns
@@ -1154,8 +1163,10 @@ Being honest about the edge of the evidence is part of the contract:
   read-only run left over an order book on a short interval spends a real
   request budget. Lengthen `tick_interval_seconds` for a long watch.
 - **Account evidence runs on its own clock, not on the tick's.** Every run
-  calls the connector's `get_positions` and `get_open_orders` once at startup
-  and then once per `account_audit_interval_seconds`, so runtime external
+  calls the connector's `get_positions` once at startup and then once per
+  `account_audit_interval_seconds`; `get_open_orders` follows the same cadence
+  while no healthy order stream is connected, and otherwise every
+  `stream_safety_net_seconds`, so runtime external
   activity cannot be mistaken for a static account. A connector may fan
   `get_open_orders` out to ordinary and conditional-order endpoints. A
   reconnected order stream audits immediately rather than waiting out the
@@ -1204,7 +1215,9 @@ Being honest about the edge of the evidence is part of the contract:
   strategy's position is what its own fills built, so something the venue holds
   that no strategy accounts for shows up as a disagreement between the sum and
   the venue. The run reports it at startup and whenever it changes at runtime.
-  The collision itself does not block an order or tick: adopting the venue's
+  The disagreement does not stop ticks or orders that take risk off, though it
+  holds back exposure-increasing orders on that symbol until a later audit
+  matches it: adopting the venue's
   number would attribute someone's position to whichever strategy touched it
   next, while overriding it would trade against a book that does not exist.
 - **Venue cost history has a hard edge.** A worker or backfill cannot reconstruct
@@ -1231,12 +1244,13 @@ Being honest about the edge of the evidence is part of the contract:
 - **A calendar is applied, and it is the strategy config's own.** The driver
   filters candles into the declared sessions with the same function a backtest
   filters with, and refuses to send an order while that calendar is shut. What
-  it does *not* do is reconcile the declaration against the backtest profile's
-  calendar — two documents can still name different sessions for one strategy,
-  and nothing compares them.
+  it does *not* need to reconcile two declarations: the calendar lives in the
+  one strategy document both modes read, and an order-enabled run refuses one
+  that differs from its verified run's resolved spec (a read-only run makes no
+  such comparison).
 
-Deployment targets, plans and rollback receipts are specified but not
-executable, and this runner does not implement them.
+Deployment is executed by `ohlryn deploy plan|apply|history` and
+`ohlryn rollback`, not by `live run`.
 
 ## Telegram notifications
 
@@ -1260,8 +1274,8 @@ is needed. Values below are environment variable **names**, never credentials:
 
 This provider sends startup success/failure, ERROR logs, shutdown, accepted LIMIT
 orders, first entry, additional/partial reduction fills, and final exit. The
-messages retain the existing Vector layout. Cross-sectional rebalance summaries
-are not included. Missing token/chat values keep logging-only behavior. Without
+messages retain the existing Vector layout. Cross-sectional rebalance results
+are sent as one summary per target, with a follow-up once fees are confirmed. Missing token/chat values keep logging-only behavior. Without
 `runtime.notifier`, the default remains log-only; `runtime.plugins.notifier`
 continues to accept a custom `module:factory`. Selecting both is an error.
 `live doctor` names the provider without opening Telegram or reporting secrets.

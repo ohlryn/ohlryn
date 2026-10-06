@@ -34,6 +34,61 @@ concrete risk service와 threshold는 composition 경계에 남습니다. coordi
 engine 질문을 위임하며, 두 번째 risk 구현을 정의하거나 승인된 `OrderIntent`의 크기를
 조용히 바꾸지 않습니다.
 
+## 종목 정체성 경계
+
+설정한 instrument id가 애플리케이션·전략·원장·coordinator의 정체성입니다.
+connector는 여전히 거래소 표기로 보내고 파싱합니다. 불변 `InstrumentSymbols`
+registry 하나가 계정이나 주문 관측이 애플리케이션으로 들어올 때만 번역합니다.
+
+### canonical 종목 표기 정책
+
+Ohlryn 라이브 설정은
+[CCXT unified contract naming convention](https://docs.ccxt.com/#/README?id=contract-naming-conventions)을
+바탕으로 한 자체 canonical pair 정책을 씁니다. pair 자체가 시장을 말하므로, 그것과
+어긋날 수 있는 두 번째 시장 유형 플래그가 없습니다. 이것은 Ohlryn의 계약이며 다른
+트레이딩 프레임워크에 대한 런타임·설정 의존을 뜻하지 않습니다. 함께 제공하는 Binance
+USD-M과 Bybit linear connector는 linear perpetual을 거래하므로 라이브 정책은 그 시장
+정체성만 받습니다. spot, inverse 계약, 만기 선물, 옵션은 이 정책을 넓히기 전에 명시적인
+connector 시장 능력 계약이 필요합니다.
+
+| 시장 정체성 | 설정 canonical 형식 | 예 | 라이브 검증 |
+| --- | --- | --- | --- |
+| linear perpetual | `BASE/QUOTE:QUOTE` | `BTC/USDT:USDT` | 대문자 영숫자 통화 코드, settlement는 quote와 같아야 함 |
+| 거래소 전송 | 거래소 표기 | `BTCUSDT` | 설정 canonical id로는 절대 유효하지 않음, wire 별칭으로만 등록 |
+| 미관리 관측 | 위에 등록되지 않은 거래소 보고 심볼 | `MANUALUSDT` | 바이트 그대로 보존, 표기 검증이 외부 활동을 채택하거나 거부하지 않음 |
+
+설정 id는 connector 초기화 전에 검증합니다. 심볼 대조에서는 구분자를 지우고 legacy
+별칭을 대문자로 맞출 수 있지만, 그 키는 애플리케이션 정체성이 아니며 설정 id 정책을
+절대 완화하지 않습니다.
+
+| 경계 | connector 입력 | 애플리케이션 출력 | 알 수 없는 심볼 |
+| --- | --- | --- | --- |
+| 시작 바인딩 | 설정 id + `IExchange.clean_symbol()` | canonical ↔ 거래소 registry | 등록하지 않음 |
+| REST 포지션 | `DOGEUSDT` 같은 `ExchangePosition.symbol` | runner 대조는 `DOGE/USDT:USDT`로 봄 | 미관리로 그대로 보존 |
+| REST 제출 ACK·조회·복구 | 거래소 표기의 `ExchangeOrder.symbol` | coordinator snapshot과 checkpoint는 설정 id를 씀 | 보존, 주문 소유는 여전히 client/order id로 정함 |
+| private 주문 WebSocket | Binance 일반/algo 또는 Bybit batch의 모든 행 | `StreamedFills`가 같은 coordinator 입구로 넣음 | 보존, 심볼만으로는 절대 채택하지 않음 |
+| 시장 WebSocket과 가격 캐시 | `dogeusdt@markPrice@1s` 같은 거래소 topic/key | 전송 키 그대로 | 그대로 |
+
+registry는 `IExchange.initialize()` 전에 바인딩합니다. Binance 초기화는 서명된 계정
+한도 조회를 할 수 있으므로, 이 순서가 하나의 거래소 심볼로 겹치는 두 설정 id를 첫
+private 계정 읽기·쓰기 전에 거부하는 보장입니다. registry는 정체성 라벨만 바꿉니다.
+거래소의 수량·상태·체결·수수료가 그대로 기준입니다.
+
+### 초기화 결정 기록
+
+| 날짜 | 결정 | 이유 | 이후 connector 규칙 |
+| --- | --- | --- | --- |
+| 2026-08-28 | 동기 `IExchange.clean_symbol()`을 세션 전 계약으로 보고 `initialize()` 전에 한 번 바인딩 | `IExchange` 생애주기를 나누거나 decorator를 더하지 않고, Binance가 서명된 초기화 조회를 하기 전에 충돌 거부를 강제함 | 표기에 정말로 초기화된 메타데이터가 필요한 거래소는 별도의 최소 생애주기 계약 검토가 필요함. Binance와 Bybit에는 추측성 단계 추상화를 두지 않음 |
+
+| 공식 계약 확인 2026-08-28 | fixture가 쓰는 심볼·batch 근거 |
+| --- | --- |
+| [Binance USD-M User Data Streams](https://developers.binance.info/en/docs/products/derivatives-trading-usds-futures/user-data-streams)와 [schemas](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/ws-streams/~schemas) | `ORDER_TRADE_UPDATE`와 `ALGO_UPDATE`는 `s`가 거래소 심볼인 주문 객체를 담음. 새 선택 필드는 안전하게 무시함 |
+| [Binance USD-M changelog](https://developers.binance.info/en/docs/products/derivatives-trading-usds-futures/change-log) | 2026-08 변경은 심볼 소유를 바꾸지 않고 선택적 계정·algo 필드를 더함 |
+| [Bybit Get Position Info](https://bybit-exchange.github.io/docs/v5/position) | 포지션 행마다 `BTCUSDT` 형식 거래소 표기의 `symbol`이 있음 |
+| [Bybit private Order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order) | `data`는 배열이고 모든 주문 행에 `symbol`·정체성·상태·`cumExecQty`가 있음. 취소·체결 경합 중 중복 `Filled` 행은 문서화돼 있고 안전함 |
+| [Bybit private Execution stream](https://bybit-exchange.github.io/docs/v5/websocket/private/execution) | 메시지 하나에 체결이 여러 개 있을 수 있음. `execId`·`execQty`·`seq`는 애플리케이션 원장 키가 아니라 선택적 connector 근거로 남음 |
+| [Bybit private Position stream](https://bybit-exchange.github.io/docs/v5/websocket/private/position)과 [V5 changelog](https://bybit-exchange.github.io/docs/changelog/v5) | 포지션 푸시는 심볼을 담은 행의 배열을 씀. 새로 추가된 선택 필드는 무시해도 안전함 |
+
 ## 주문 정체성과 상태
 
 `OrderIntent` 하나는 명시적인 `client_order_id`를 가진 한 번의 semantic attempt입니다.
@@ -354,7 +409,8 @@ tick은 모든 전략에 한꺼번에 묻습니다. 봉을 읽고 판단하는 �
 전략을 도는 백테스트와 다를 수 있습니다.
 
 한 전략이 판단에 실패하면 그 전략의 주문만 잃습니다. 제출이 깨지면(그 제출로 생긴
-체결의 보호 포함) 지금처럼 tick이 실패하고, 그 사이 자기 차례를 기다리던 전략도 제출하지 않습니다. 깨진 것이 진입을
+체결의 손절 주문 제출 포함. 손절 callback 자체의 실패는 로그만 남기고 다음 tick에
+맡깁니다) 지금처럼 tick이 실패하고, 그 사이 자기 차례를 기다리던 전략도 제출하지 않습니다. 깨진 것이 진입을
 막아 두는 장치일 수 있기 때문입니다. 예를 들어 기록하지 못한 안전 halt가 그렇습니다.
 
 tick이 도는 중에 일시정지가 들어오면, 아직 판단을 시작하지 않은 전략에는 묻지
@@ -368,10 +424,12 @@ tick이 도는 중에 일시정지가 들어오면, 아직 판단을 시작하�
 
 그 밖에 전략이 판단 중에 읽고 쓰는 것은 자기 것입니다. ledger의 포지션과 왕복
 거래, 주문 장부의 주문, trade store의 기록(store는 한 번에 한 호출씩 씁니다)이 모두
-전략 기준으로 나뉘어 있고, 전략의 주문은 제출 차례를 통해서만 거래소에 갑니다.
-tick 밖에서 런이 내는 주문은 차례를 거치지 않습니다. 주문이 정리된 뒤 재개되는
-청산과, 요청 안에서 바로 처리되는 운영자 주문 명령이 그렇습니다. 포트폴리오 목표
-전략의 판단은 함께 판단하기 전과 마찬가지로 이런 주문과 겹칠 수 있습니다.
+전략 기준으로 나뉘어 있고, 전략들이 판단하는 동안 전략의 주문은 제출 차례를 통해서만
+거래소에 갑니다. 그 단계 밖에서 나가는 주문은 차례를 거치지 않습니다. tick이 전략에 묻기 전에 보내는 위험
+청산, tick 사이 체결에 거는 손절, 주문이 정리된 뒤 재개되는 청산, 요청 안에서 바로
+처리되는 운영자 주문 명령이 그렇습니다. 이 중 판단 도중에 들어올 수 있는 것은 뒤의
+둘뿐이므로, 포트폴리오 목표 전략의 판단은 함께 판단하기 전과 마찬가지로 이런 주문과
+겹칠 수 있습니다.
 
 ## 저장 파일 읽기와 메모리
 

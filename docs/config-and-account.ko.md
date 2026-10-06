@@ -21,17 +21,18 @@ config에 순서 있는 Strategy config 파일 하나 이상을 더한 것을 �
 
 문서는 형식 버전을 적지 않습니다. `schema_version: 1`을 적은 이전 문서도 그 필드를
 무시한 채 똑같이 읽힙니다. Profile config가 account, cost model,
-calendar, execution policy, mark policy, liquidation policy, data, workspace
-입력을 소유합니다. instrument registry는 소유하지 않습니다 — 각 전략이 자신이
-거래하는 종목을 직접 선언합니다. Strategy config 파일은 `strategy` 페이로드
+execution policy, mark policy, liquidation policy, data, workspace 입력을
+소유합니다. instrument registry와 calendar는 소유하지 않습니다 — 각 전략이 자신이
+거래하는 종목과 자기 `calendar`(기본값 `always_open`)를 직접 선언하며, 런 수준의
+`calendar`는 거부됩니다. Strategy config 파일은 `strategy` 페이로드
 하나만 소유하며, strategy config 파일에 있는 profile 소유 필드는 알 수 없는
 top-level 필드로 거부됩니다.
 
 Field별 허용값과 현재 runtime이 실행하는 더 좁은 범위는
 [backtest config field reference](backtest-config-reference.md)를 참고하세요.
 
-account·instrument·cost·calendar 입력은 필수이고 불변 공개 타입으로
-해석됩니다. 암묵적인 계좌 통화도, 마진 별칭도, 비용 기본값도, `USD == USDT`
+account·instrument·cost 입력은 필수이고 불변 공개 타입으로 해석됩니다. 각
+전략의 calendar는 기본값이 `always_open`입니다. 암묵적인 계좌 통화도, 마진 별칭도, 비용 기본값도, `USD == USDT`
 동치도 없습니다. 계좌의 단일 `settlement_currency`는 그 런의 리포트 통화이기도
 합니다.
 
@@ -75,7 +76,6 @@ entry나 성공 artifact로 기록되지 않습니다.
     "slippage": 0.0002,
     "funding": false,
   },
-  "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1",
   },
@@ -84,6 +84,7 @@ entry나 성공 artifact로 기록되지 않습니다.
   "strategies": [
     {
       "id": "demo",
+      "calendar": "always_open",
       "instruments": [
         {
           "id": "BTC-USD",

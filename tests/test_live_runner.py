@@ -2827,8 +2827,9 @@ async def test_unowned_venue_orders_are_announced_once_per_change_of_the_list(
     (first,) = await audit(stop)
     assert first.splitlines() == [
         "⚠️ The venue lists 1 open order(s) this run does not own. They are left "
-        "untouched -- if one fills, the ledger will not know -- and exposure-increasing "
-        "orders are held for this run on: PUMP/USDT:USDT",
+        "untouched -- if one fills, the ledger will not know. "
+        "Exposure-increasing orders stay held on PUMP/USDT:USDT until a complete read "
+        "confirms their conditional orders are gone.",
         "- PUMP/USDT:USDT STOP_MARKET (conditional) BUY 1234 @ 0.0051 (venue id algo-7)",
     ]
     assert await audit(stop) == []
@@ -2837,9 +2838,11 @@ async def test_unowned_venue_orders_are_announced_once_per_change_of_the_list(
     assert "- BTC/USDT:USDT LIMIT (plain) BUY 10 @ 100 (venue id manual-1)" in second
     assert await audit(limit, stop) == []
     (cleared,) = await audit()
+    # A partial read cannot say the stop is gone, so its hold is still named.
     assert cleared == (
         "✅ The venue no longer lists any open order this run does not own. "
-        "Exposure-increasing orders stay held for this run on: BTC/USDT:USDT, PUMP/USDT:USDT"
+        "Exposure-increasing orders stay held on PUMP/USDT:USDT until a complete read "
+        "confirms their conditional orders are gone."
     )
     assert await audit() == []
     assert {level for level, _message in notifier.sent} == {"warning"}
@@ -4011,25 +4014,27 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
         EmptyCoordinator(),
         [
             SimpleNamespace(
-                symbol="BTC/USDT:USDT", client_order_id="manual-order", order_id="venue-1"
+                symbol="BTC/USDT:USDT",
+                client_order_id="manual-order",
+                order_id="venue-1",
+                type=OrderType.LIMIT,
             )
         ],
     )
-    application._remember_external_orders(EmptyCoordinator(), [])
-    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
-    assert routed == []
-
-    application._external_order_ids.clear()
-    application._position_mismatch_symbols.add("BTC/USDT:USDT")
-    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
-    assert routed == []
-
-    application._position_mismatch_symbols.clear()
+    # An order this run does not own is reported, not a reason to hold back.
     await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
     assert routed == ["grid-entry"]
 
+    application._position_mismatch_symbols.add("BTC/USDT:USDT")
+    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    assert routed == ["grid-entry"]
 
-async def test_the_final_route_blocks_operator_increase_when_order_ownership_is_unknown(
+    application._position_mismatch_symbols.clear()
+    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    assert routed == ["grid-entry", "grid-entry"]
+
+
+async def test_the_final_route_blocks_operator_increase_when_the_position_disagrees(
     tmp_path: Path,
 ) -> None:
     from ohlryn.application.live.composition import compose_live_run
@@ -4054,7 +4059,7 @@ async def test_the_final_route_blocks_operator_increase_when_order_ownership_is_
             strategy_id="demo",
         )
     )
-    application._external_order_ids.add(("BTC/USDT:USDT", "unknown", "venue-1"))
+    application._position_mismatch_symbols.add("BTC/USDT:USDT")
 
     routed = await application._route(object(), object(), command, datetime.now(UTC))  # type: ignore[arg-type]
 

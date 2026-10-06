@@ -6,7 +6,7 @@
 
 아래의 작은 예제는 전략 클래스의 기본 설정값과 자본 비중 `1.0`을 사용합니다.
 `cross`와 `isolated` 계좌에서는 계좌 전체의 레버리지 상한을 두지 않고 공매도 체결을
-허용합니다. 제한이 필요할 때만 추가하세요. 계좌 통화, 비용, 실행 순서는 직접 적어야 합니다.
+허용합니다. 제한이 필요할 때만 추가하세요. 계좌 통화와 비용은 직접 적어야 합니다.
 전략의 거래 시간인 `calendar`는 생략하면 `always_open`입니다. 장 시간이 있는 시장이면 바꾸세요.
 
 ```jsonc
@@ -66,7 +66,6 @@ runtime 지원 범위는
 | `account` | 시작 금액, 정산 통화, 마진 방식. 보고서도 정산 통화를 사용함 |
 | `strategies[].instruments` | 그 전략이 거래하는 것. 별도 최상위 목록이 아니라 거래하는 자리에서 선언합니다 |
 | `cost_model` | 수수료, 슬리피지, 펀딩비 설정 |
-| `execution_policy` | 캔들 하나 안에서 일을 처리하는 순서 |
 | `mark_policy` | 보유 포지션의 가치를 계산할 때 쓸 가격 |
 | `liquidation_policy` | 유지증거금률 |
 | `strategies` | 하나 이상의 전략 |
@@ -90,6 +89,7 @@ runtime 지원 범위는
 | `account.margin.max_leverage` | cross·isolated에는 계좌 전체의 상한 없음 |
 | `account.margin.short_enabled` | cross·isolated에서는 `true` |
 | `strategies[].instruments[].multiplier` (완전한 객체 형태에서만) | 계약 단위를 따로 정하지 않음. 산술에서는 수량 하나를 기초 자산 1단위로 셈 |
+| `execution_policy` | 캔들 안에서 일을 처리하는 유일한 순서인 `candle_event_order_v1`. 해석된 spec에는 어느 쪽이든 기록됨 |
 | `strategies[].calendar` | 24시간 열려 있는 `always_open` |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | 전략 클래스의 기본값 사용 |

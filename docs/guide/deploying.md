@@ -394,7 +394,7 @@ step, and apply prints where the replaced unit is kept (`.before`) and the
 waits the same way but only warns when the line never comes, because a release
 built before the line existed never prints it; a crash or restart still fails it.
 Once the run is up, apply reads the WARNING and ERROR lines that invocation
-logged (by the `[WARNING]`/`[ERROR]` level text the run writes, up to 200) and
+logged (by the `[WARNING]`/`[ERROR]`/`[CRITICAL]` level text the run writes, up to 200) and
 prints them under `Startup warnings`, naming venue orders the run does not own
 and ledger/venue disagreements apart from the rest. The receipt keeps them in
 `startup_warnings`. Apply still succeeds with warnings; `--strict` makes it exit

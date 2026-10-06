@@ -399,17 +399,32 @@ async def test_the_runs_own_warnings_carry_the_words_a_deploy_names_them_by(
     from ohlryn.application.live.rollout import startup_warnings
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.trade_store import SqliteTradeStore
-    from ohlryn.live import ExchangePosition, ExchangePositionDirection, ExchangePositionSide
+    from ohlryn.live import (
+        ExchangePosition,
+        ExchangePositionDirection,
+        ExchangePositionSide,
+        InstrumentSymbols,
+    )
+    from ohlryn.models.trade import OrderType
 
     application = LiveApplication.__new__(LiveApplication)
     application._external_order_ids = set()
+    application._unowned_conditionals = {}
+    application._instrument_symbols = InstrumentSymbols.passthrough()
     application._unmanaged_orders = 0
     store = SqliteTradeStore(tmp_path / "trades.db")
     try:
         with caplog.at_level(logging.WARNING, logger="ohlryn.live"):
             application._remember_external_orders(
                 SimpleNamespace(orders=lambda: ()),  # type: ignore[arg-type]
-                [SimpleNamespace(symbol="PUMP/USDT:USDT", client_order_id="x", order_id="1")],
+                [
+                    SimpleNamespace(
+                        symbol="PUMP/USDT:USDT",
+                        client_order_id="x",
+                        order_id="1",
+                        type=OrderType.LIMIT,
+                    )
+                ],
             )
             LivePositionLedger(store).report_disagreement(
                 "PUMP/USDT:USDT",

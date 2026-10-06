@@ -511,6 +511,11 @@ class LiveApplication:
         self._order_audit_requested = False
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
+        # Unowned conditional orders resting on the venue. Each holds back
+        # exposure-increasing orders on its symbol: a stop someone else left
+        # can fire on the position a new entry opens, and close it behind the
+        # ledger's back. Released only once a complete read no longer lists it.
+        self._unowned_conditionals: dict[tuple[str, str, str], ExchangeOrder] = {}
         # The unowned orders the latest book read listed, and the list the
         # operator was last told about. Only a change is news.
         self._listed_external_orders: dict[tuple[str, str, str], ExchangeOrder] = {}
@@ -1349,7 +1354,7 @@ class LiveApplication:
             0 if self._composition.gate.orders_enabled else len(pending)
         )
         self._unmanaged_orders = self._passive_recovered_orders
-        self._remember_external_orders(coordinator, exchange_snapshot)
+        self._remember_external_orders(coordinator, exchange_snapshot, complete=complete_book)
         await self._announce_external_orders()
 
     async def _recover_prepared_grid(
@@ -1478,14 +1483,27 @@ class LiveApplication:
         self,
         coordinator: LiveExecutionCoordinator,
         observed: Sequence[ExchangeOrder],
-    ) -> None:
-        """Count venue orders this coordinator does not own, without acting on them."""
+        *,
+        complete: bool = False,
+    ) -> set[tuple[str, str, str]]:
+        """Count venue orders this coordinator does not own, without acting on them.
+
+        Returns the held conditional orders this read did not list. A
+        ``complete`` read releases them; any other read may have left the
+        conditional half out, so its silence is a question for a complete one.
+        """
 
         managed = coordinator.orders()
         managed_client_ids = {order.client_order_id for order in managed}
         managed_order_ids = {order.order_id for order in managed if order.order_id is not None}
+        # Keyed by the configured spelling: the venue lists its own, and what
+        # holds an entry back is compared against the intent's symbol.
         listed = {
-            (order.symbol, order.client_order_id, order.order_id): order
+            (
+                self._instrument_symbols.canonical(order.symbol),
+                order.client_order_id,
+                order.order_id,
+            ): order
             for order in observed
             if order.client_order_id not in managed_client_ids
             and order.order_id not in managed_order_ids
@@ -1500,10 +1518,66 @@ class LiveApplication:
                 UNOWNED_VENUE_ORDERS_MARK,
             )
             self._unmanaged_orders += len(new_ids)
-        # A later non-strict account read can omit conditional orders on a
-        # partial venue response. Absence from that read cannot prove an
-        # unowned order is gone, so keep its symbol blocked for this run.
+        # Remembered so each is counted once: a later non-strict read can omit
+        # a conditional order on a partial venue response and list it again
+        # after. A plain unowned order holds nothing back; a conditional one
+        # holds back entries on its symbol until a complete read drops it.
         self._external_order_ids.update(external_ids)
+        for key, order in listed.items():
+            if order.type in CONDITIONAL_ORDER_TYPES:
+                self._unowned_conditionals[key] = order
+        unlisted = set(self._unowned_conditionals) - external_ids
+        if complete:
+            for key in unlisted:
+                del self._unowned_conditionals[key]
+            return set()
+        return unlisted
+
+    async def _confirm_conditionals_gone(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        unlisted: set[tuple[str, str, str]],
+    ) -> None:
+        """Ask a complete read whether held conditional orders are really gone.
+
+        One read per symbol, and only when a held order went unlisted -- which
+        is rare. A connector without a complete read has nothing better to
+        offer than the read just made, so that read answers. A complete read
+        that fails answers nothing, and the hold stays.
+        """
+
+        if not unlisted:
+            return
+        venue = self._composition.venue
+        for symbol in sorted({key[0] for key in unlisted}):
+            held = {key for key in unlisted if key[0] == symbol}
+            try:
+                listed = await venue.get_open_orders_strict(symbol)
+            except UnsupportedOperation:
+                gone = held
+            except Exception:
+                logger.warning(
+                    "could not confirm whether the unowned conditional orders on %s are gone; "
+                    "entries there stay held",
+                    symbol,
+                    exc_info=True,
+                )
+                continue
+            else:
+                still = {
+                    (
+                        self._instrument_symbols.canonical(order.symbol),
+                        order.client_order_id,
+                        order.order_id,
+                    )
+                    for order in listed
+                }
+                gone = held - still
+            for key in gone:
+                self._unowned_conditionals.pop(key, None)
+
+    def _held_by_unowned_conditional(self, symbol: str) -> bool:
+        return any(key[0] == symbol for key in self._unowned_conditionals)
 
     async def _announce_external_orders(self) -> None:
         """Tell the operator which unowned orders the venue lists, when that list changes.
@@ -1521,11 +1595,16 @@ class LiveApplication:
         if current == self._announced_external_orders:
             return
         self._announced_external_orders = current
-        held = sorted({symbol for symbol, _, _ in self._external_order_ids})
+        held = sorted({key[0] for key in self._unowned_conditionals})
+        held_note = (
+            f" Exposure-increasing orders stay held on {', '.join(held)} until a complete read "
+            "confirms their conditional orders are gone."
+            if held
+            else ""
+        )
         if not listed:
             await self._alert(
-                "✅ The venue no longer lists any open order this run does not own. "
-                f"Exposure-increasing orders stay held for this run on: {', '.join(held)}"
+                "✅ The venue no longer lists any open order this run does not own." + held_note
             )
             return
         lines = [_describe_external_order(order) for order in listed.values()]
@@ -1535,9 +1614,10 @@ class LiveApplication:
             shown.append(f"... and {len(lines) - len(shown)} more")
         await self._alert(
             f"⚠️ The venue lists {len(lines)} {UNOWNED_VENUE_ORDERS_MARK}. "
-            "They are left untouched -- if one fills, the ledger will not know -- and "
-            "exposure-increasing orders are held for this run on: "
-            f"{', '.join(held)}\n" + "\n".join(f"- {line}" for line in shown)
+            "They are left untouched -- if one fills, the ledger will not know."
+            + held_note
+            + "\n"
+            + "\n".join(f"- {line}" for line in shown)
         )
 
     async def _alert(self, message: str) -> None:
@@ -1792,7 +1872,8 @@ class LiveApplication:
         )
         await self._reconcile_positions(coordinator, ledger, observed_positions)
         if observed_orders is not None:
-            self._remember_external_orders(coordinator, observed_orders)
+            unlisted = self._remember_external_orders(coordinator, observed_orders)
+            await self._confirm_conditionals_gone(coordinator, unlisted)
             await self._announce_external_orders()
         self._report_undeclared_owners(coordinator, ledger)
 
@@ -2587,9 +2668,12 @@ class LiveApplication:
         # design, because an ambiguous submission may have landed and
         # resubmitting it would close the position twice. A stop that was
         # going to be a tick late became a stop that never fires. Binance and
-        # Bybit now report a rate refusal as `DefinitiveOrderRejection`, which
-        # the closure retries; the wait stays, because sending into a venue
-        # that is refusing reads only spends the budget it is out of.
+        # Bybit now report a rate refusal as `DefinitiveOrderRejection`, so the
+        # target reads refused rather than submitted -- but a refused closure is
+        # not sent again under the same risk event either (see
+        # `RiskClosures.advance`). The wait stays, because sending into a venue
+        # that is refusing reads only spends the budget it is out of, and the
+        # closure's one attempt with it.
         #
         # So the signal that matters here is not "is our picture fresh" but
         # "is the venue refusing us right now". It just refused the cheapest
@@ -3193,10 +3277,7 @@ class LiveApplication:
                     and (
                         not allow_increase
                         or command.intent.symbol in self._position_mismatch_symbols
-                        or any(
-                            symbol == command.intent.symbol
-                            for symbol, _, _ in self._external_order_ids
-                        )
+                        or self._held_by_unowned_conditional(command.intent.symbol)
                     )
                 ):
                     self._suppressed += 1
@@ -3552,7 +3633,6 @@ class LiveApplication:
                 not self._exposure_reconciliation_ready
                 or owned is None
                 or owned.symbol in self._position_mismatch_symbols
-                or any(symbol == owned.symbol for symbol, _, _ in self._external_order_ids)
             ):
                 self._suppressed += 1
                 logger.warning(
@@ -3566,7 +3646,7 @@ class LiveApplication:
             if command.intent.logical_risk is StrategyRisk.INCREASE and (
                 not self._exposure_reconciliation_ready
                 or command.intent.symbol in self._position_mismatch_symbols
-                or any(symbol == command.intent.symbol for symbol, _, _ in self._external_order_ids)
+                or self._held_by_unowned_conditional(command.intent.symbol)
             ):
                 self._suppressed += 1
                 logger.warning(

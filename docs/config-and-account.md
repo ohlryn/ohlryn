@@ -24,17 +24,18 @@ remain compatible and re-export the exact canonical type objects from
 
 A document carries no format version; an older one that still states
 `schema_version: 1` reads the same, the field ignored. The Profile config owns
-account, cost model, calendar, execution policy, mark policy, liquidation
-policy, data, and workspace inputs. It does not own an instrument registry: each strategy
-declares the instruments it trades directly. Strategy config files only own a
+account, cost model, execution policy, mark policy, liquidation policy, data,
+and workspace inputs. It does not own an instrument registry or a calendar:
+each strategy declares the instruments it trades and its own `calendar`
+(default `always_open`), and a run-level `calendar` is refused. Strategy config files only own a
 single `strategy` payload; profile-owned fields in strategy config files are
 rejected as unknown top-level fields.
 
 For a field-by-field list of accepted values and the narrower set the current
 runtime executes, see the [backtest config field reference](backtest-config-reference.md).
 
-Account, instrument, cost, and calendar inputs are required and resolve to
-immutable public types. There are no implicit account currencies, margin
+Account, instrument, and cost inputs are required and resolve to immutable
+public types; each strategy's calendar defaults to `always_open`. There are no implicit account currencies, margin
 aliases, cost defaults, or `USD == USDT` equivalence. The account's single
 `settlement_currency` is also the run's reporting currency.
 
@@ -81,7 +82,6 @@ guardrail. Cash policy remains inherently one-times and long-only.
     "slippage": 0.0002,
     "funding": false,
   },
-  "calendar": "always_open",
   "execution_policy": {
     "event_order": "candle_event_order_v1",
   },
@@ -90,6 +90,7 @@ guardrail. Cash policy remains inherently one-times and long-only.
   "strategies": [
     {
       "id": "demo",
+      "calendar": "always_open",
       "instruments": [
         {
           "id": "BTC-USD",

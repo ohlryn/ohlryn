@@ -465,8 +465,9 @@ therefore depends on how fast each decided that tick, where a backtest walks
 strategies in a fixed order.
 
 One strategy failing to decide costs only its own orders. A submission that
-breaks -- including protecting the fills it made -- still fails the tick, and no strategy still waiting for its turn submits
-on the way down: what broke may be what keeps entries closed, such as a safety
+breaks -- including submitting the stop for the fills it made (a stop callback
+that fails is only logged and left to the next tick) -- still fails the tick,
+and no strategy still waiting for its turn submits on the way down: what broke may be what keeps entries closed, such as a safety
 halt that could not be recorded.
 
 A pause that lands while a tick is under way asks no strategy that has not
@@ -483,11 +484,13 @@ deciding waits for that turn before it submits.
 Everything else a strategy reads and writes while deciding is its own: its
 positions and round trips in the ledger, its orders in the order book, and its
 trade-store records (the store writes one call at a time) are keyed by
-strategy, and a strategy's orders reach the venue only through a submission
-turn. Orders the run sends outside a tick do not take a turn: a decrease
-resumed once an order settles, and an operator's order command, which is
-carried out inside its request. A portfolio target's decision can still meet
-those, as it could before strategies decided side by side.
+strategy, and while strategies are deciding, a strategy's orders reach the
+venue only through a submission turn. Orders sent outside that step do not take
+a turn: risk closures sent before the tick asks its strategies, a stop placed
+for a fill between ticks, a decrease resumed once an order settles, and an
+operator's order command, which is carried out inside its request. Only the
+last two can land while a tick is deciding, so a portfolio target's decision
+can still meet those, as it could before strategies decided side by side.
 
 ## Reading stored files and memory
 

@@ -11,31 +11,32 @@ hide:
 
 ## 모니터 화면 열기
 
-저장소 루트의 다른 터미널에서 읽기 전용 관측 서버를 실행합니다.
-runtime 경로는 봇의 `runtime.directory`와 같아야 합니다.
+모니터는 봇이 실행되는 동안 봇이 직접 제공합니다. `--serve-*` 옵션 네 개와 모니터가
+물을 Basic 자격 증명을 함께 주고 봇을 시작합니다.
 
 ```bash
-export OHLRYN_MONITOR_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
-python -m ohlryn.server --runtime momentum-btc=examples/trading-workflow/runtime --host 127.0.0.1 --port 8010 --auth-token-env OHLRYN_MONITOR_TOKEN --allow-origin http://127.0.0.1:5173
+export WEB_USERNAME=operator
+export WEB_PASSWORD="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+ohlryn live run --config examples/trading-workflow/bot.jsonc --serve-id momentum-btc --serve-host 127.0.0.1 --serve-port 8010 --allow-origin http://127.0.0.1:5173
 ```
 
-세 번째 터미널에서 모니터 화면을 실행합니다. Node.js와 npm이 필요합니다.
+다른 터미널에서 콘솔 화면을 실행합니다. Node.js와 npm이 필요합니다.
 
 ```bash
-cd apps/monitor
+cd apps/console
 npm install
 npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
 `http://127.0.0.1:5173`을 열고 서버 주소 `http://127.0.0.1:8010`과
-`OHLRYN_MONITOR_TOKEN`의 값으로 연결을 추가합니다. 거래소 키가 아닌 모니터용
-토큰을 사용하세요. 생성한 값을 확인하려면 서버를 실행하기 전에 같은 터미널에서
-`printenv OHLRYN_MONITOR_TOKEN`을 실행합니다.
+`WEB_USERNAME` / `WEB_PASSWORD` 값으로 연결을 추가합니다. 거래소 키가 아니라 봇 자신의
+자격 증명입니다. 생성한 비밀번호는 봇 터미널에서 `printenv WEB_PASSWORD`로 확인합니다.
 
 실행·연결 상태, 주문과 체결, 보유 포지션, 손익, 오류를 확인하세요.
 기록이 없거나 오래됐다면 수치를 신뢰하기 전에 원인을 확인합니다.
-화면은 읽기 전용입니다. 원격 서버의 봇을 보려면
-[모니터 운영 안내](https://github.com/ohlryn/ohlryn/blob/main/apps/monitor/README.md)의 SSH 터널 설정을 따르세요.
+같은 자격 증명으로 콘솔에서 운영자 명령도 보낼 수 있습니다.
+[운영자 명령](operator-controls.md)을 참고하세요. 원격 서버의 봇을 보려면
+[콘솔 README](https://github.com/ohlryn/ohlryn/blob/main/apps/console/README.md)의 SSH 터널 설정을 따르세요.
 
 ## 텔레그램 연결하기
 
@@ -57,8 +58,8 @@ npm run dev -- --host 127.0.0.1 --port 5173
 설정합니다. 그다음 봇을 시작하세요. 이미 실행 중이면 정상 종료한 뒤
 같은 runtime 폴더로 재시작해야 설정을 읽습니다.
 
-시작·종료, 오류, 접수된 지정가 주문, 진입, 추가 체결, 일부 축소, 최종 청산을
-알려 줍니다. 메시지가 실제로 도착하는지 확인하세요.
+시작·종료, 오류, 접수된 지정가 주문, 진입, 추가 체결, 일부 축소, 최종 청산,
+교차 단면 리밸런싱 결과를 알려 줍니다. 메시지가 실제로 도착하는지 확인하세요.
 `live doctor`는 제공자만 보여 주며 전송을 시험하지 않습니다.
 토큰·채팅 값이 없으면 로그만 남습니다. 전송이 유실되거나 중복될 수 있으므로
 모니터와 저장된 기록도 함께 확인하세요.
@@ -68,7 +69,7 @@ npm run dev -- --host 127.0.0.1 --port 5173
 logical risk와 거래소의 거부 코드·문장을 함께 적습니다. 예:
 `SubmitOrder PUMP/USDT:USDT BUY 1234 MARKET tag=stop_loss risk=decrease (…) was
 refused: DefinitiveOrderRejection (binance code -2019): Margin is insufficient.`
-같은 거부(전략·심볼·방향·태그·코드)가 반복되면 첫 건만 보내고, 계속되는 동안
+같은 거부(전략·명령 종류·심볼·방향·태그·코드)가 반복되면 첫 건만 보내고, 계속되는 동안
 15분마다 건수를 보냅니다. 로그에는 거부마다 그대로 남습니다.
 
 다음 두 계정 상태는 감사 때마다가 아니라 생기거나 바뀔 때만 보냅니다.
@@ -76,8 +77,9 @@ refused: DefinitiveOrderRejection (binance code -2019): Margin is insufficient.`
 - **이 run이 소유하지 않은 거래소 주문.** 기동 시 1건 이상이면, 그리고 이후
   읽기에서 목록이 달라지면 보냅니다. 각 주문의 심볼·종류(조건부 여부)·방향·수량·
   가격을 적습니다. run은 이 주문을 건드리지 않으므로, 이전 엔진이 남긴 손절이
-  거래소에서 체결돼 ledger가 아직 들고 있는 포지션을 닫을 수 있습니다. 해당 심볼의
-  노출 증가 주문은 그 run이 끝날 때까지 보류됩니다.
+  거래소에서 체결돼 ledger가 아직 들고 있는 포지션을 닫을 수 있습니다. 일반 주문은
+  아무것도 막지 않고, 조건부 주문은 완전한 조회에 더 이상 보이지 않을 때까지 해당
+  심볼의 노출 증가 주문을 보류하며, 메시지가 그 심볼을 적습니다.
 - **ledger와 거래소 불일치.** 심볼의 (ledger 수량, 거래소 수량)이 처음 어긋나거나
   바뀔 때, 그리고 다시 일치할 때 한 번씩 보냅니다. 몇 초 전 체결로 설명되는 차이는
   보내지 않습니다. 어느 쪽도 자동으로 고치지 않습니다. 그 심볼의 노출 증가 주문은

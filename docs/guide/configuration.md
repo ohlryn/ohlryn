@@ -8,7 +8,7 @@ below to check a setting before you change it.
 This smaller example uses the strategy class's default parameters and a capital
 weight of `1.0`. For cross and isolated accounts, it leaves account-level
 leverage uncapped and allows short fills. Add limits only when you need them.
-Account currency, costs, and execution policy must be explicit. A strategy's
+Account currency and costs must be explicit. A strategy's
 calendar defaults to `always_open`; choose a different one if its market has sessions.
 
 ```jsonc
@@ -70,7 +70,6 @@ Check these fields first. The run refuses to start if one is missing.
 | `account` | Starting cash, settlement currency, and margin policy. Reports use the settlement currency too |
 | `strategies[].instruments` | What that strategy trades. Declared where it is traded, not in a separate top-level list |
 | `cost_model` | Commission, slippage, and funding settings |
-| `execution_policy` | The order in which events are handled within a candle |
 | `mark_policy` | The price used to value an open position |
 | `liquidation_policy` | The maintenance margin rate |
 | `strategies` | At least one strategy |
@@ -94,6 +93,7 @@ You can leave these fields out when their defaults fit your run:
 | `account.margin.max_leverage` | No account-level ceiling for cross/isolated |
 | `account.margin.short_enabled` | `true` for cross/isolated |
 | `strategies[].instruments[].multiplier` (full-object form only) | No declared contract unit; one quantity counts as one base unit |
+| `execution_policy` | `candle_event_order_v1`, the only order events within a candle are handled in; the resolved spec records it either way |
 | `strategies[].calendar` | `always_open`, open around the clock |
 | `strategies[].capital_weight` | `1.0` |
 | `strategies[].strategy_params` | Use the strategy class's defaults |

@@ -8,7 +8,7 @@ dependencies are an optional extra:
 
 Credentials are passed to a connector as values. Nothing here reads an
 environment variable, resolves an account profile, or knows where a deployment
-keeps its secrets — ``LiveAccountProfile`` names the environment variables and
+keeps its secrets — the bot document names the environment variables and
 whoever resolves them injects the results, which is what lets one connector
 serve more than one deployment.
 """

@@ -41,9 +41,10 @@ bybit = BybitFuturesClient(api_key=Secret(api_key), secret_key=Secret(secret_key
 ```
 
 `ohlryn.live` never reads an environment variable, never resolves an account
-profile, and never learns which account it is trading. A `LiveAccountProfile`
-records the *names* of the environment variables a deployment uses, and
-whatever resolves them passes the results in here.
+profile, and never learns which account it is trading. The bot document names
+the environment variables a deployment uses (`api_key_env`, `secret_key_env`,
+…), and `ohlryn.application.live.account.resolve_credentials` reads them and
+passes the results in here.
 
 `Secret` redacts its string and representation; only its explicit `reveal()`
 method returns the raw value at a signing or authenticated transport boundary.
@@ -57,7 +58,9 @@ mapping between an account and its secret.
 
 ## Clock synchronization and bounded timestamp recovery
 
-`initialize()` first samples the venue's public server-time endpoint. The
+On Binance and Bybit, `initialize()` first samples the venue's public
+server-time endpoint (KIS authenticates with a token rather than a signed
+timestamp and takes no clock sample). The
 offset uses the midpoint between the local send and receive times, rather than
 pretending the response arrived with zero latency. Concurrent timestamp
 refusals share one refresh; a generation check keeps callers that were already
@@ -105,7 +108,7 @@ for position in positions:
 await client.close()
 ```
 
-After the best-effort clock sample, `initialize()` loads the venue's instrument
+After the best-effort clock sample where there is one, `initialize()` loads the venue's instrument
 constraints and its order rate limit. Do it once before trading: quantities and
 prices are quantized against what it loads, and an order that is not quantized
 is rejected.
@@ -394,8 +397,10 @@ account-observation failure streak alone, and stands the reading down for a
 minute — the window the venue counts in, so the next attempt is asked of a
 fresh budget instead of the exhausted one.
 
-A throttled tick then submits nothing at all — not a risk closure, not an
-operator's manual order. That is worth stating because the opposite is
+A throttled tick then submits no risk closure. An operator's command is carried
+out by the request that sends it, not by a tick: one that adds exposure is
+refused (`account_not_reconciled`) until the account has been read again, while
+one that takes risk off still goes out. The held closure is worth stating because the opposite is
 tempting: a local stop matters most during congestion, so letting convergence
 run through it reads as the protective choice. It was not, when a submission
 the venue refused for request rate came back as an *ambiguous* outcome: an
@@ -403,10 +408,13 @@ ambiguous submission is never retried — it may have landed, and resubmitting
 would close the position twice — so the closure target read `submitted` from
 the next tick onward while nothing was ever placed. Binance and Bybit now
 report a rate refusal, and every other refusal their error pages name as a
-check on the request or the order, as `DefinitiveOrderRejection`, which a
-closure retries. The wait stays: submitting into a venue that is refusing reads
-spends only the budget it is out of, and waiting out the minute closes the
-position.
+check on the request or the order, as `DefinitiveOrderRejection`, so a refused
+closure reads as refused rather than submitted. It is still not sent again under
+the same risk event: its target keeps a fixed order id and stays refused, and a
+new close goes out only when the risk policy reports a breach at a new reference
+time. That is why the wait stays: submitting into a venue that is refusing reads
+spends only the budget it is out of and would spend the closure's one attempt,
+while waiting out the minute keeps it for when it can close the position.
 
 That excuse is spent after one window. A venue reports an hours-long IP ban
 with the code it reports a busy minute with — Binance puts `banned until` in a
@@ -453,8 +461,10 @@ declares what that means rather than absorbing it: `MAX_ACCOUNT_LEVERAGE` is
 enforces all three — each where it can actually be enforced, which is not one
 place. The leverage ceiling is refused at assembly, because a declared leverage
 sizes every order and discovering it per candle would walk the whole run and
-report a strategy that never traded. Margin mode is refused before the runner
-binds an account, because that call does not exist on a venue with no margin.
+report a strategy that never traded. Margin binding is omitted: the runner
+reads `MARGIN_SUPPORTED` and sets neither a margin mode nor leverage on the
+venue, because that call does not exist on a venue with no margin; the connector
+refuses the call if anything does make it.
 
 **Short selling is refused when an intent is actually a short**, in
 `LiveExecutionCoordinator.submit`, and not at assembly: a strategy's `can_short`
@@ -492,10 +502,11 @@ honoured too — the reader does not care where they are, which is the point.
 
 Limit orders only. KIS publishes no market order for overseas stock, so
 `create_order` refuses one by name rather than turning it into an aggressive
-limit at a price nobody chose. An order rests for the session: its
-`time_in_force` is `DAY`, because the venue cancels what is unfilled at the
-close and reporting that as `GTC` would say "until cancelled" about something
-that disappears at the bell.
+limit at a price nobody chose. An order rests for the session: the order
+`create_order` returns carries `time_in_force` `DAY`, because the venue cancels
+what is unfilled at the close and reporting that as `GTC` would say "until
+cancelled" about something that disappears at the bell. Orders read back from
+the open-order and history reads still report `GTC`.
 
 **There is no client order id.** The order body names the account, the venue,
 the ticker, a quantity and a price, and nothing else comes back out. A
@@ -503,9 +514,8 @@ the ticker, a quantity and a price, and nothing else comes back out. A
 call it would look like an identity, and no later read would ever carry it.
 Recognise your own resting orders here by the venue's order id.
 
-That is also why the live candle driver does not run against this venue yet. It
-decides which resting orders are its own by `client_order_id`, and every order
-here would share the same empty one.
+The live candle driver still runs against this venue: the order identity it
+uses is the coordinator's local id, never a venue-stored one.
 
 The connector declares this: `CLIENT_ORDER_ID_SUPPORTED` is `False`, and it
 says what the venue *stores* rather than what can drive it.
@@ -603,7 +613,7 @@ Measured against a live account on 2026-09-17, for AAPL:
 
 | Timeframe | Reaches back | Asked for more |
 | --- | --- | --- |
-| `5m` and every other minute timeframe | **about 34 days** | `KisHistoryUnavailable`, naming the earliest candle the venue would serve |
+| `5m` and every other minute timeframe | **about 34 days** | `KisHistoryUnavailable`, naming the earliest candle the venue would serve, or that it served none |
 | `1d` | at least five years (1,249 bars over 1,818 days) | served |
 
 The minute limit is the venue's, not a page size: asking three weeks back
@@ -611,8 +621,9 @@ returns 2,688 bars, and five, seven and ten weeks back all refuse with the
 *same* boundary. A separately measured figure of about five weeks on
 2026-03-06 agrees, so this is stable rather than incidental.
 
-`fetch_ohlcv` refuses rather than returning the shorter frame the venue was
-willing to give. A silently short warmup is an indicator computed over a window
+Asked for a window by `since`, `fetch_ohlcv` refuses rather than returning the
+shorter frame the venue was willing to give; asked by `limit` alone it returns
+at most what the venue retains. A silently short warmup is an indicator computed over a window
 nobody asked for, and it raises nothing on its own — which is the failure worth
 one exception. Nothing is quantised or padded to hide the boundary.
 

@@ -147,8 +147,9 @@ again; testnet balances and fills do not establish mainnet execution quality.
 
 Repeat the orders-disabled account check, then use the
 [mainnet canary guide](mainnet-canary.md) for the bounded order-enabled trial.
-It explains observation evidence and stop conditions. Infrastructure setup,
-deployment and rollback automation remain deployment-specific work.
+It explains observation evidence and stop conditions. Shipping, rollback and
+receipts are covered by [Deploying a bot](deploying.md); preparing the server
+itself remains yours.
 
 ## 5. Feed live results back into research
 

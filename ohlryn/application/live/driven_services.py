@@ -487,10 +487,10 @@ class DriverTradeExecutor:
         The profit is not weighted: it sits in this strategy's positions, not
         in a pool every strategy draws on -- the backtest's rule as well.
 
-        Marked at the last prices this tick read: a position on an instrument
-        this walk has not reached yet is marked at its previous tick's price,
-        which a backtest never has to do because every pair's candle is
-        already known at once. See the strategy contract for that difference.
+        Marked at the prices this tick read for every held pair before any
+        instrument was decided; a pair whose read failed keeps its previous
+        tick's price, which a backtest never has to do because every pair's
+        candle is already known at once. See the strategy contract.
         """
         unrealized_pnl = 0.0
         for pair, trade in self._positions.items():

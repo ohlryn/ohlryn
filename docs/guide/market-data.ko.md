@@ -20,7 +20,7 @@ Hyperliquid는 `BTC/USDC:USDC`처럼 적습니다.
 코인으로 정산하는 역선물은 현재 수집 범위에 포함되지 않습니다.
 
 이 표는 데이터 수집 범위입니다. **내장 실거래 커넥터는 Binance USDⓈ-M과
-Bybit V5 선물을 지원**합니다. 현물·OKX·Hyperliquid 실거래용 내장 커넥터는 없습니다.
+Bybit V5 선물, KIS 미국 주식을 지원**합니다. 암호화폐 현물·OKX·Hyperliquid 실거래용 내장 커넥터는 없습니다.
 
 ## 예제에 사용할 데이터
 
