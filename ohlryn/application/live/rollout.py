@@ -405,12 +405,18 @@ def _build_candidate_deploy_plan(
     config_document, live_document = _candidate_capsule_documents(capsule, bot)
     verified_manifest, verified_sha256 = _verified_run_manifest(bot, candidate)
     verified_run = verified_run_directory(server.managed_root, candidate["digest"])
-    _outlives_the_release(
-        bot_name,
-        capsule_directory / "payload" / config_document,
-        None if live_document is None else capsule_directory / "payload" / live_document,
-        boundary=capsule_directory.resolve(),
-    )
+    # Reading the documents means this CLI's loader, whose rules may be newer
+    # than the engine sealed with them. A reapplied release is not moved, and
+    # it already runs from where these documents put it; `live doctor` below
+    # still reads them with the release's own engine. A rollback does not read
+    # them here either.
+    if not reapply:
+        _outlives_the_release(
+            bot_name,
+            capsule_directory / "payload" / config_document,
+            None if live_document is None else capsule_directory / "payload" / live_document,
+            boundary=capsule_directory.resolve(),
+        )
     digest = capsule["digest"]
     release = server.managed_root / "releases" / digest
     unit_name = bot.unit_name

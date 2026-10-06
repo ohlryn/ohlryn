@@ -362,7 +362,10 @@ verified run and managed environment files, checks the release with
 `live doctor`, confirms in place of activating that the candidate is still the
 active one, then reinstalls the unit, restarts and checks startup. As with
 `ohlryn rollback`, a missing ready line is only a warning, since the release
-being reapplied may predate it. The registry
+being reapplied may predate it. Nor are its sealed bot documents read again
+with this CLI's loader: `live doctor` on the server checks them with the
+release's own engine, so a candidate stays reapplicable after document rules
+change. The registry
 and its event history are unchanged, and the receipt records `reapply: true`.
 If another deploy replaced the active candidate before the confirmation, apply
 stops before touching the unit. `plan` and the apply review list the reapply

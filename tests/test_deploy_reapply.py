@@ -12,6 +12,7 @@ host would hold. Everything else a plan sends over ssh is recorded, not run.
 
 from __future__ import annotations
 
+import copy
 import json
 import shlex
 import subprocess
@@ -20,10 +21,12 @@ from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 import pytest
+from _bot_configs import BOT
 from test_candidate_deploy import _candidate, _manifest
 from test_deployment_registry import _candidate as _registry_candidate
 from test_deployment_registry import _fake_release, _variant_capsule
 
+from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.remote_materialize import MATERIALIZE_STEP_LABEL
 from ohlryn.application.live.rollout import (
     STAGE_UNIT_LABEL,
@@ -48,10 +51,16 @@ def _remove_cli_logging_handler_after_test():
         logger.removeHandler(handler)
 
 
-def _case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, stale_pending: bool = False):
+def _case(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    stale_pending: bool = False,
+    document: dict | None = None,
+):
     """A bot whose host already runs ``candidate``, on a managed root at ``root``."""
 
-    store, candidate = _candidate(tmp_path)
+    store, candidate = _candidate(tmp_path, document)
     manifest = _manifest(tmp_path, store)
     root = (tmp_path / "runtime").resolve()
     server = replace(manifest.servers["prod"], managed_root=PurePosixPath(root.as_posix()))
@@ -224,6 +233,42 @@ def test_reapply_stops_before_the_unit_when_another_candidate_was_activated_mean
     ), "a unit was staged after the guard failed"
     assert not any("systemctl restart" in call[-1] for call in host.calls)
     assert "no longer active" in capsys.readouterr().err
+
+
+def test_a_candidate_sealed_under_older_document_rules_can_still_be_reapplied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The active release reads its documents with its own engine, which accepted
+    them when it was deployed; this CLI's newer rules are not that release's."""
+
+    document = copy.deepcopy(BOT)
+    document["strategies"][0]["live"]["informative_timeframes"] = []
+    manifest, root, candidate = _case(tmp_path, monkeypatch, document=document)
+    before = _registry_files(root)
+    monkeypatch.setattr(subprocess, "run", _Host(root))
+
+    assert _apply(tmp_path, manifest, candidate) == 0
+
+    assert _registry_files(root) == before
+    assert _receipt(tmp_path)["reapply"] is True
+
+
+def test_a_candidate_that_is_not_active_is_still_read_by_this_cli_before_it_ships(
+    tmp_path: Path,
+) -> None:
+    document = copy.deepcopy(BOT)
+    document["strategies"][0]["live"]["informative_timeframes"] = []
+    store, candidate = _candidate(tmp_path, document)
+    manifest = _manifest(tmp_path, store)
+
+    with pytest.raises(LiveConfigError, match="is now a strategy setting"):
+        build_deploy_plan(
+            manifest,
+            "bot_a",
+            environment_files=(manifest.bot("bot_a").environment_file,),
+            candidate_digest=candidate["digest"],
+            active_candidate_digest="f" * 64,
+        )
 
 
 def test_a_reapply_that_does_not_start_points_back_at_the_unit_it_replaced(

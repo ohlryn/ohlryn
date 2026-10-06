@@ -318,7 +318,8 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 하지 않는다. 검증 run과 관리 환경 파일을 설치하고 `live doctor`로 release를 확인한 뒤,
 활성화 대신 그 후보가 아직 활성인지 확인하고 unit을 다시 설치해 재시작·기동 확인까지
 한다. 재적용하는 release는 ready 줄이 생기기 전에 빌드됐을 수 있으므로 기동 확인은
-`ohlryn rollback`처럼 그 줄이 없으면 경고만 한다. Registry와 사건 이력은 그대로이며
+`ohlryn rollback`처럼 그 줄이 없으면 경고만 한다. 봉인된 봇 문서도 이 CLI의 로더로 다시 읽지 않는다.
+엔진 규칙이 바뀐 뒤에도 재적용할 수 있도록, 문서 확인은 서버의 `live doctor`가 release 자신의 엔진으로 한다. Registry와 사건 이력은 그대로이며
 receipt에 `reapply: true`가 남는다. 확인 단계
 전에 다른 배포가 활성 후보를 바꿨으면 unit을 건드리기 전에 중단한다. `plan`과 apply
 화면은 재적용 단계 목록을 보여 주고, 재적용한 봇이 기동하지 못하면 교체된 `.before`
