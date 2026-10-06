@@ -365,6 +365,45 @@ reports cumulative `executedQty` and client order identity.
 Connector setup and parsing remain documented in
 [Live exchange access](live-exchange.md).
 
+## Live candles shared by strategies
+
+A run reads each candle series once for all of its strategies. The run builds
+one candle cache and every driven strategy subscribes to it, so a series is
+keyed by instrument and timeframe rather than by strategy.
+
+- **One read per series.** A read in flight is joined rather than repeated, and
+  a read that succeeded during this tick counts for every strategy. Inside an
+  entry lead window a series is still read once per tick; outside it, once per
+  candle once the candle before it is held, as before.
+- **Failures are not kept.** Every strategy waiting on a read that failed sees
+  the failure, and the next request asks the venue again. One strategy giving
+  up -- a cancelled or timed-out tick -- does not cancel a read another
+  strategy is waiting on.
+- **History.** The first read and the retention of a series follow the longest
+  history any strategy reading it declared. Each strategy reads the window it
+  would have read on its own: the newest candles it declared out of the first
+  frame it saw, everything that arrived after them, and no more than its own
+  retention. (A first read seeded from the candle store is the exception: on
+  its own a strategy would also keep the bars between the store's end and now
+  on top of its declared history; sharing, it keeps its declared history.) A
+  strategy that starts reading a series later with a longer
+  history makes the next read take the whole window again. A strategy whose
+  universe drops an instrument releases it; the series, its candles and its
+  refresh cursor stay while another strategy reads it.
+- **Snapshots.** Each strategy fixes what it reads when its receive step ends --
+  after the tick's reads, and again after an instrument's own retry -- so a
+  decision never reads one timeframe as it was received and another as a
+  different strategy fetched it since.
+- **One bound.** At most 8 candle reads are in flight for the whole run, not
+  8 per strategy.
+- **Who shares.** Strategies share a series only when they read it the same
+  way: the same calendar, the same candle store, and the same spelling of each
+  timeframe on the wire (`60m` and `1h` are read separately).
+
+Not shared: analysed frames, the moment a strategy's reads are bounded by
+(including its entry lead), and the frame a strategy is handed, which is a copy
+of read-only candle columns.
+
 ## Reading stored files and memory
 
 A live process reads the stored candle files (feather, one file per series) for

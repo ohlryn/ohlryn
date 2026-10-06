@@ -124,7 +124,11 @@ settlement.date <= as_of
 - `LiveCandleProvider`는 `open_time` 기준 점진적 교체, 한정된 retention, 키별
   single-flight refresh를 소유합니다. 공통 point-in-time 읽기는 `as_of`를
   요구하고, `read_current_candles`는 주입된 시계를 쓰는 별도의 라이브 편의
-  메서드입니다.
+  메서드입니다. provider 하나가 여러 reader를 맡을 수 있습니다. 성공한 refresh마다
+  시각을 남기고(`refreshed_at`), 전체 reader의 진행 중 읽기 수를 묶을 수 있으며,
+  시리즈 하나만 잊거나 다시 읽게 할 수 있습니다. 라이브 런의 전략들은 provider
+  하나를 공유하고, 각자 읽기가 끝날 때 고정하는 `LiveCandleSnapshot`으로 읽습니다
+  ([라이브 실행](live-execution.md) 참고).
 
 라이브 소스 프로토콜은 검증된 `CandleFrame` 스냅샷을 돌려줍니다. 구체적인
 거래소 클라이언트, 인증, 스트림 상태, mark 가격, 마감 전 평가 정책은 하위

@@ -22,6 +22,7 @@ from typing import Final
 from ohlryn.application.live.account import (
     resolve_credentials,
 )
+from ohlryn.application.live.candle_cache import LiveCandleCache
 from ohlryn.application.live.config import LiveRunConfig
 from ohlryn.application.live.driver import LiveStrategyDriver
 from ohlryn.application.live.errors import (
@@ -113,7 +114,12 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         except (VenueDeclarationError, AttributeError) as exc:
             raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
         _validate_dynamic_universe(declarations, delegate, config)
-        strategies = tuple(_strategy(declaration, config) for declaration in config.strategies)
+        # One copy of each candle series for the whole run: strategies reading
+        # the same coin at the same timeframe read it from the venue once.
+        candles = LiveCandleCache()
+        strategies = tuple(
+            _strategy(declaration, config, candles) for declaration in config.strategies
+        )
         # Held against the run that verified it while the strategies are still
         # importable from the same workspace they were resolved in.
         verified = _verified(config)
@@ -474,7 +480,11 @@ def _sources_that_did_not_import(catalog: StrategyCatalog[IStrategy]) -> str:
     return f" ({reported})"
 
 
-def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> LiveStrategyDriver:
+def _strategy(
+    shared: SharedStrategyConfig,
+    config: LiveRunConfig,
+    candles: LiveCandleCache,
+) -> LiveStrategyDriver:
     """Wrap one canonical ``IStrategy`` in the driver that runs it live.
 
     The class is found the way a backtest finds it: by name, in the workspace
@@ -520,6 +530,7 @@ def _strategy(shared: SharedStrategyConfig, config: LiveRunConfig) -> LiveStrate
         parameter_schedule=shared.parameter_schedule,
         order_policy=shared.execution_policy,
         candle_store=config.candle_store,
+        candle_cache=candles,
     )
 
 

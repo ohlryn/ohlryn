@@ -302,3 +302,104 @@ def test_live_provider_refuses_a_refresh_that_overlaps_what_it_holds() -> None:
             await provider.refresh("BTC-USDT", timedelta(hours=1))
 
     asyncio.run(exercise())
+
+
+def _hours(start: int, stop: int) -> CandleFrame:
+    return CandleFrame(
+        "BTC-USDT",
+        timedelta(hours=1),
+        [
+            {
+                "open_time": datetime(2026, 1, 1, tzinfo=UTC) + timedelta(hours=hour),
+                "open": 100.0,
+                "high": 110.0,
+                "low": 90.0,
+                "close": 105.0,
+                "volume": 1.0,
+            }
+            for hour in range(start, stop)
+        ],
+    )
+
+
+def test_a_live_snapshot_reads_its_own_window_of_a_longer_shared_series() -> None:
+    """The newest ``history`` candles it first saw, then everything since, up to its own cap."""
+
+    from ohlryn.data.providers import LiveCandleSnapshot
+
+    hour = timedelta(hours=1)
+    reads = [_hours(0, 6), _hours(6, 9)]
+
+    class Source:
+        async def fetch_candles(self, instrument_id, timeframe):
+            return reads.pop(0)
+
+    async def exercise() -> list[int]:
+        provider = LiveCandleProvider(Source(), max_candles=lambda _instrument, _timeframe: 100)
+        snapshot = LiveCandleSnapshot(provider, history={hour: 3}, retention={hour: 4})
+        far = datetime(2027, 1, 1, tzinfo=UTC)
+        seen = []
+        for _ in range(2):
+            await provider.refresh("BTC-USDT", hour)
+            snapshot.pin("BTC-USDT")
+            frame = snapshot.read_candles("BTC-USDT", hour, as_of=far)
+            assert frame is not None
+            seen.append([frame.open_time_at(index).hour for index in range(len(frame))])
+        return seen
+
+    # Six candles held, three of them this reader's; three more arrive and
+    # its own retention of four keeps the newest four of the six it followed.
+    assert asyncio.run(exercise()) == [[3, 4, 5], [5, 6, 7, 8]]
+
+
+def test_a_read_in_flight_when_a_series_is_reread_or_forgotten_leaves_no_trace() -> None:
+    """It started before the series was reset, so what it learned is about the old series.
+
+    Its cursor and its date would make the next read a refresh of history the
+    reset meant to read again, and a forgotten series would come back. A
+    request made after the reset does not join it; it reads after it.
+    """
+
+    hour = timedelta(hours=1)
+    started = datetime(2026, 1, 1, 9, tzinfo=UTC)
+
+    class Source:
+        def __init__(self) -> None:
+            self.gate = asyncio.Event()
+            self.calls = 0
+            self.forgotten: list[tuple[str, timedelta]] = []
+
+        async def fetch_candles(self, instrument_id, timeframe):
+            self.calls += 1
+            if self.calls == 1:
+                await self.gate.wait()
+            return _hours(0, 3 + self.calls)
+
+        def forget(self, instrument_id, timeframe=None):
+            self.forgotten.append((instrument_id, timeframe))
+
+    async def exercise(reset: str) -> None:
+        source = Source()
+        provider = LiveCandleProvider(source, clock=lambda: started)
+        old = asyncio.create_task(provider.refresh("BTC-USDT", hour))
+        await asyncio.sleep(0)
+        if reset == "reread":
+            provider.reread("BTC-USDT", hour)
+        else:
+            provider.forget("BTC-USDT", hour)
+        new = asyncio.create_task(provider.refresh("BTC-USDT", hour))
+        await asyncio.sleep(0)
+        source.gate.set()
+        before_reset = await old
+        frame = await new
+
+        assert source.calls == 2
+        assert frame is not None and len(frame) == 5
+        # Not the answer to the question its own read asked: that one is stale.
+        assert before_reset is frame
+        assert provider.refreshed_at("BTC-USDT", hour) == started
+        # The stale read's cursor was dropped again once it landed.
+        assert source.forgotten.count(("BTC-USDT", hour)) == 2
+
+    asyncio.run(exercise("reread"))
+    asyncio.run(exercise("forget"))

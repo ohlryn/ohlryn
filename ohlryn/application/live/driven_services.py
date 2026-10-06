@@ -49,20 +49,27 @@ class VenueCandleSource:
     declared rather than deriving one back from the duration. Deriving would
     turn a declared ``60m`` into ``1h`` on the wire, which is the same duration
     and not necessarily the same request.
+
+    ``limits`` is the declared history budget per timeframe, or -- for a source
+    several strategies share -- the budget of one series, asked when it is read.
     """
 
     def __init__(
         self,
         venue: IExchange,
         *,
-        limits: Mapping[timedelta, int],
+        limits: Mapping[timedelta, int] | Callable[[str, timedelta], int | None],
         labels: Mapping[timedelta, str],
         calendar: TradingCalendar,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         store: LocalCandleStore | None = None,
     ) -> None:
         self._venue = venue
-        self._limits = limits
+        self._limit_for: Callable[[str, timedelta], int | None] = (
+            (lambda _instrument_id, timeframe: limits.get(timeframe))
+            if isinstance(limits, Mapping)
+            else limits
+        )
         self._labels = labels
         self._calendar = calendar
         self._clock = clock
@@ -77,7 +84,7 @@ class VenueCandleSource:
         label = self._labels.get(timeframe)
         if label is None:  # pragma: no cover - only declared timeframes are asked for
             raise LiveConfigError(f"no declared timeframe spells {timeframe}")
-        limit = self._limits.get(timeframe)
+        limit = self._limit_for(instrument_id, timeframe)
         if limit is None:  # pragma: no cover - assembled from the same declared map
             raise LiveConfigError(f"no history budget was declared for {label}")
         key = (instrument_id, timeframe)
@@ -185,7 +192,7 @@ class VenueCandleSource:
             {name: frame[name].to_numpy(dtype=np.float64) for name in _CANDLE_COLUMNS[1:]},
         )
 
-    def forget(self, instrument_id: str) -> None:
+    def forget(self, instrument_id: str, timeframe: timedelta | None = None) -> None:
         """Drop the refresh cursor for an instrument this run no longer follows.
 
         Left in place, ``_loaded_through`` would outlive the rotation that
@@ -193,9 +200,13 @@ class VenueCandleSource:
         incremental window measured against a stale cursor instead of the
         seeded or whole window a cold instrument gets, and any gap between
         the two is exactly the span a caller merging by open_time never
-        revisits.
+        revisits. With ``timeframe``, only that series' cursor goes.
         """
-        for key in [key for key in self._loaded_through if key[0] == instrument_id]:
+        for key in [
+            key
+            for key in self._loaded_through
+            if key[0] == instrument_id and timeframe in (None, key[1])
+        ]:
             del self._loaded_through[key]
 
     def _seed(

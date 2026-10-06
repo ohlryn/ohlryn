@@ -45,6 +45,7 @@ from typing import Any
 import pandas as pd
 
 from ohlryn.application.live.bot_config import LiveOrderPolicy
+from ohlryn.application.live.candle_cache import LiveCandleCache, StrategyCandles
 from ohlryn.application.live.decrease_sizing import Shortfall, shortfall, swept_amount
 from ohlryn.application.live.driven_capabilities import (
     DRIVER_CAPABILITY,
@@ -54,7 +55,6 @@ from ohlryn.application.live.driven_services import (
     DriverRepository,
     DriverTradeExecutor,
     UnboundDataProvider,
-    VenueCandleSource,
 )
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.grid_state import grid_attempt_record
@@ -91,7 +91,7 @@ from ohlryn.backtest.execution import (
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
 from ohlryn.backtest.spec import InstrumentSpec
 from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible
-from ohlryn.data import CandleFrame, LiveCandleProvider, parse_timeframe
+from ohlryn.data import parse_timeframe
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
     EntryCapital,
@@ -142,12 +142,6 @@ from ohlryn.strategy.schedule_metadata import (
 from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger("ohlryn.live")
-
-#: Candle reads one tick keeps on the wire at once. Enough that a lead-window
-#: tick over a handful of instruments reads them in a round trip or two rather
-#: than one after another; few enough that the venue's weight count comes back
-#: before many more go out, which is what the connector paces candle reads by.
-_REFRESH_CONCURRENCY = 8
 
 
 #: How a decision is spelled inside a client order id. Short and stable: the id
@@ -211,28 +205,6 @@ _GRID = "g"
 _VENUE_TAKE_PROFIT = "vtp"
 
 
-_CHART_HISTORY_BARS = 5_000
-_RETENTION_HEADROOM_BARS = 500
-
-
-def _retained_history(fetch_budget: int) -> int:
-    """Keep more candles than the strategy analyses, so an operator can chart back.
-
-    How many candles a strategy needs to decide and how many an operator wants
-    to look at are two different questions, and they had one answer here: the
-    declared budget went to both the venue source and the provider's retention,
-    so the provider dropped a candle for every one it took. A separately
-    accumulating history store hid that -- charts read it, not the provider --
-    and it stops hiding it the moment that store goes away.
-
-    The numbers are the ones Vector's live provider has always used:
-    ``max(5000, declared + 500)``, where 5000 is also the candle endpoint's
-    maximum page.
-    """
-
-    return max(_CHART_HISTORY_BARS, fetch_budget + _RETENTION_HEADROOM_BARS)
-
-
 class LiveStrategyDriver:
     """One canonical ``IStrategy``, driven as a live decision maker.
 
@@ -260,6 +232,7 @@ class LiveStrategyDriver:
         parameter_schedule: Sequence[Mapping[str, Any]] | None = None,
         order_policy: LiveOrderPolicy | None = None,
         candle_store: LocalCandleStore | None = None,
+        candle_cache: LiveCandleCache | None = None,
     ) -> None:
         if not isinstance(strategy_type, type) or not issubclass(strategy_type, IStrategy):
             raise LivePluginError(
@@ -318,7 +291,6 @@ class LiveStrategyDriver:
         self._executor = DriverTradeExecutor(0.0, self._capital_weight)
         self._capital_basis_at: datetime | None = None
         self._repository = DriverRepository()
-        self._provider: LiveCandleProvider | None = None
         self._view: StrategyDataView | None = None
         # Two maps, because analysing a candle and deciding on it fail
         # differently. Analysis of a closed candle cannot answer differently
@@ -346,15 +318,6 @@ class LiveStrategyDriver:
         # closed. Zero, and nothing below it happens: the run waits for the
         # close as it always did.
         self._entry_lead = timedelta(seconds=max(float(entry_lead_seconds), 0.0))
-        # Which candle this run last asked the venue about, per instrument and
-        # timeframe. A closed candle never changes, so asking twice inside one
-        # candle buys nothing -- and on a five-second tick over an hourly
-        # strategy, "nothing" was 719 requests an hour.
-        self._asked_during: dict[tuple[str, timedelta], datetime] = {}
-        # Series this tick has already read, all at once at its start, so the
-        # walk across instruments does not ask for them again. Inside the lead
-        # window `_is_current` answers no on every tick and could not say so.
-        self._refreshed: set[tuple[str, timedelta]] = set()
         # A declared parameter schedule, resolved once the strategy is built.
         self._schedule: ParameterSchedule | None = None
         self._schedule_cursor: ParameterScheduleCursor | None = None
@@ -370,7 +333,25 @@ class LiveStrategyDriver:
             else tuple(dict(entry) for entry in parameter_schedule)
         )
         self._order_policy = order_policy
-        self._candle_store = candle_store
+        # Series this tick has already read, all at once at its start, so the
+        # walk across instruments does not ask for them again even where the
+        # answer was short of the candle it waited for.
+        self._refreshed: set[tuple[str, timedelta]] = set()
+        # The run's candle series, which this strategy reads and other
+        # strategies of the same run may read too. Subscribed here rather than
+        # at start, so the history every strategy declares is known before any
+        # of them reads: the first read of a shared series is then long enough
+        # for all of them. A driver built on its own reads a cache of its own.
+        self._candles: StrategyCandles = (candle_cache or LiveCandleCache()).subscribe(
+            calendar=self._calendar,
+            labels=self._timeframe_labels,
+            history={
+                duration: self._history_budget(timeframe)
+                for duration, timeframe in self._timeframe_labels.items()
+            },
+            store=candle_store,
+        )
+        self._candles.hold(self._instrument_ids)
         overrides = pair_params or {}
         try:
             validate_strategy_parameters(strategy_type, params, label=f"strategy {strategy_id!r}")
@@ -473,26 +454,9 @@ class LiveStrategyDriver:
         """Bind this run's venue to the data the strategy reads, then open it."""
 
         self._now = context.now
-        history = {
-            duration: self._history_budget(timeframe)
-            for duration, timeframe in self._timeframe_labels.items()
-        }
-        self._provider = LiveCandleProvider(
-            VenueCandleSource(
-                context.market,
-                limits=history,
-                calendar=self._calendar,
-                labels=self._timeframe_labels,
-                clock=lambda: self._now,
-                store=self._candle_store,
-            ),
-            max_candles={
-                duration: _retained_history(budget) for duration, budget in history.items()
-            },
-            clock=lambda: self._now,
-        )
+        self._candles.bind(context.market)
         self._view = StrategyDataView(
-            self._provider, clock=self._data_as_of, timeframes=self._requirements.timeframes
+            self._candles, clock=self._data_as_of, timeframes=self._requirements.timeframes
         )
         for strategy in self._strategies:
             strategy.dp = self._view  # type: ignore[assignment]
@@ -920,7 +884,6 @@ class LiveStrategyDriver:
 
     def _report_shortfall(
         self,
-        provider: LiveCandleProvider,
         symbol: str,
         timeframe: str,
         duration: timedelta,
@@ -934,7 +897,7 @@ class LiveStrategyDriver:
         startup without promising whether a strategy can already decide.
         """
 
-        readable = provider.read_candles(symbol, duration, as_of=self._now)
+        readable = self._candles.read_candles(symbol, duration, as_of=self._now)
         closed = 0 if readable is None else len(readable)
         declared = self._history_budget(timeframe) - 1
         if closed >= declared:
@@ -1000,21 +963,22 @@ class LiveStrategyDriver:
         success while doing it.
         """
 
-        provider = self._provider
-        if provider is None:  # pragma: no cover - start binds it before calling this
-            raise LiveConfigError("the live driver prefetched before it was started")
         for symbol in self._instrument_ids:
             for timeframe in self._requirements.timeframes:
                 duration = parse_timeframe(timeframe)
-                frame = await provider.refresh(symbol, duration)
-                if frame is None:
+                # Another strategy of this run may have read it at this same
+                # start; its answer is this one's.
+                if not self._is_current(symbol, duration):
+                    await self._candles.refresh(symbol, duration, now=self._now)
+                if self._candles.held(symbol, duration) is None:
                     raise LiveConfigError(
                         f"strategy {self.strategy_id!r} declares {timeframe} candles for "
                         f"{symbol}, and this venue published none; a declared series that "
                         "is absent is not the same as one that is empty"
                     )
-                self._asked_during[(symbol, duration)] = _candle_start(self._now, duration)
-                self._report_shortfall(provider, symbol, timeframe, duration)
+            self._candles.pin(symbol)
+            for timeframe in self._requirements.timeframes:
+                self._report_shortfall(symbol, timeframe, parse_timeframe(timeframe))
 
     async def on_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
         """Answer for every instrument whose last closed candle is undecided.
@@ -1607,23 +1571,20 @@ class LiveStrategyDriver:
         instrument and keep a converted copy of each, for a route nothing read.
         """
 
-        provider = self._provider
-        frames: tuple[CandleFrame, ...] = ()
-        if provider is not None:
-            timeframe = parse_timeframe(self._requirements.primary_timeframe)
-            frames = tuple(
-                frame
-                for instrument_id in self._instrument_ids
-                if (
-                    frame := provider.read_candles(
-                        instrument_id,
-                        timeframe,
-                        as_of=self._now,
-                        limit=1,
-                    )
+        timeframe = parse_timeframe(self._requirements.primary_timeframe)
+        frames = tuple(
+            frame
+            for instrument_id in self._instrument_ids
+            if (
+                frame := self._candles.read_candles(
+                    instrument_id,
+                    timeframe,
+                    as_of=self._now,
+                    limit=1,
                 )
-                is not None
             )
+            is not None
+        )
         return StrategyMarketState(
             strategy_id=self.strategy_id,
             primary_timeframe=self._requirements.primary_timeframe,
@@ -1689,9 +1650,11 @@ class LiveStrategyDriver:
         # source cursor were never told to leave. Left alone, a return past
         # one venue page later would merge onto that stale frame and leave the
         # span between them a permanent hole no downstream check looks for.
-        if self._provider is not None:
-            for instrument_id in sorted(set(previous_instrument_ids) - selected):
-                self._provider.forget(instrument_id)
+        # Released rather than dropped outright: another strategy of this run
+        # may still read the same series, and keeps it whole.
+        for instrument_id in sorted(set(previous_instrument_ids) - selected):
+            self._candles.release(instrument_id)
+        self._candles.hold(self._instrument_ids)
         self._universe_snapshot_identity = resolved.snapshot_identity
         self._universe_refresh_at = now + timedelta(seconds=universe.refresh_interval_seconds)
         logger.info(
@@ -1831,6 +1794,9 @@ class LiveStrategyDriver:
     def _is_current(self, symbol: str, step: timedelta) -> bool:
         """Whether asking this venue for this timeframe again would say anything new.
 
+        The answer is shared: a read another strategy of this run made counts
+        as this one's, so a series it read is not read again here.
+
         A closed candle never changes, so once this candle has been asked about
         *and* the answer contained the candle that closed before it, every later
         tick of the same candle would be paying for the same bytes. Nothing in a
@@ -1845,19 +1811,19 @@ class LiveStrategyDriver:
         rather than from what was requested.
         """
 
-        provider = self._provider
-        if provider is None:  # pragma: no cover - start binds it
+        asked = self._candles.refreshed_at(symbol, step)
+        if asked is None:
             return False
         if self._in_lead_window(step):
             # A candle this run is about to decide on is a candle still being
             # written. Its high, its low and its close all move until it
             # closes, so here -- and only here -- every tick has something new
-            # to fetch.
-            return False
+            # to fetch: anything read before this tick's moment is old.
+            return asked == self._now
         forming = _candle_start(self._now, step)
-        if self._asked_during.get((symbol, step)) != forming:
+        if _candle_start(asked, step) != forming:
             return False
-        held = provider.read_candles(symbol, step, as_of=self._now)
+        held = self._candles.latest(symbol, step, as_of=self._now)
         if held is None:
             return False
         return held.open_time_at(-1) >= forming - step
@@ -1868,54 +1834,64 @@ class LiveStrategyDriver:
         Side by side rather than one instrument after another: a decision in
         the lead window has seconds before its candle closes, and twenty-one
         sequential round trips for seven instruments over three timeframes
-        were most of them.
+        were most of them. How many reach the venue at once is bounded for the
+        whole run by the candles it shares, not here.
 
         A read that fails is not recorded as read, so the instrument it belongs
         to asks again on its own turn and its failure is that instrument's
         alone, raised and logged where it always was.
+
+        Ends this strategy's receive step: every instrument's snapshot is fixed
+        here, so an instrument decided later in the walk -- or read across from
+        another -- reads what this tick received, not what another strategy
+        fetched since.
         """
 
         self._refreshed = set()
-        provider = self._provider
-        if provider is None:  # pragma: no cover - start binds it
-            return
         due = [
             (symbol, step)
             for symbol in self._instrument_ids
             for step in map(parse_timeframe, self._requirements.timeframes)
             if not self._is_current(symbol, step)
         ]
-        if len(due) < 2:
-            return
-        admission = asyncio.Semaphore(_REFRESH_CONCURRENCY)
 
         async def read(symbol: str, step: timedelta) -> None:
-            async with admission:
-                try:
-                    await provider.refresh(symbol, step)
-                except Exception:
-                    logger.debug(
-                        "strategy %s: %s %s was not read ahead of its turn",
-                        self.strategy_id,
-                        symbol,
-                        step,
-                        exc_info=True,
-                    )
-                    return
-            self._asked_during[(symbol, step)] = _candle_start(self._now, step)
+            try:
+                await self._candles.refresh(symbol, step, now=self._now)
+            except Exception:
+                logger.debug(
+                    "strategy %s: %s %s was not read ahead of its turn",
+                    self.strategy_id,
+                    symbol,
+                    step,
+                    exc_info=True,
+                )
+                return
             self._refreshed.add((symbol, step))
 
-        await asyncio.gather(*(read(symbol, step) for symbol, step in due))
+        if len(due) > 1:
+            await asyncio.gather(*(read(symbol, step) for symbol, step in due))
+        for symbol in self._instrument_ids:
+            self._candles.pin(symbol)
 
-    async def _prepare_analysis(self, symbol: str) -> None:
-        provider, view = self._provider, self._view
-        if provider is None or view is None:
-            raise LiveConfigError("the live driver was ticked before it was started")
+    async def _receive(self, symbol: str) -> None:
+        """Read what this instrument still lacks, then fix its snapshot again.
+
+        A read that failed ahead of its turn is tried once more here, and its
+        failure is this instrument's alone.
+        """
+
         for timeframe in self._requirements.timeframes:
             step = parse_timeframe(timeframe)
             if (symbol, step) not in self._refreshed and not self._is_current(symbol, step):
-                await provider.refresh(symbol, step)
-                self._asked_during[(symbol, step)] = _candle_start(self._now, step)
+                await self._candles.refresh(symbol, step, now=self._now)
+        self._candles.pin(symbol)
+
+    async def _prepare_analysis(self, symbol: str) -> None:
+        view = self._view
+        if view is None:
+            raise LiveConfigError("the live driver was ticked before it was started")
+        await self._receive(symbol)
         primary = self._requirements.primary_timeframe
         # The cache _publish_analysis would hit, asked before the frame is
         # built rather than after. Every tick of a candle used to project each
@@ -1960,16 +1936,10 @@ class LiveStrategyDriver:
         would be asking for a second position on one signal.
         """
 
-        provider, view = self._provider, self._view
-        if provider is None or view is None:  # pragma: no cover - start binds both
+        view = self._view
+        if view is None:  # pragma: no cover - start binds it
             raise LiveConfigError("the live driver was ticked before it was started")
-
-        for timeframe in self._requirements.timeframes:
-            step = parse_timeframe(timeframe)
-            if (symbol, step) in self._refreshed or self._is_current(symbol, step):
-                continue
-            await provider.refresh(symbol, step)
-            self._asked_during[(symbol, step)] = _candle_start(self._now, step)
+        await self._receive(symbol)
 
         # A round trip that ended since the last tick is announced before
         # anything is decided about the next one, which is the order a backtest
@@ -2015,7 +1985,7 @@ class LiveStrategyDriver:
             # The strategy view can expose the forming candle inside the entry
             # lead window. A ladder follows completed candles only, so read
             # the provider at the real tick time.
-            completed = provider.read_candles(symbol, self._candle, as_of=self._now)
+            completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
             if completed is not None:
                 closed_at = completed.open_time_at(-1)
                 if (

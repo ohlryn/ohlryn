@@ -4798,20 +4798,24 @@ def test_universe_rotation_forgets_the_candle_cache_of_a_dropped_instrument() ->
     Left behind, its frame and refresh cursor would sit unread until the
     instrument rotates back in, and a return past one venue page would then
     merge onto that stale frame and leave the span between them a permanent
-    hole. The provider is told to forget the instrument at the same moment
-    it drops out of the universe, not when it is next asked to refresh one.
+    hole. The run's candles are told this strategy let go of the instrument
+    at the same moment it drops out of the universe, not when it is next
+    asked to refresh one.
     """
 
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
     from ohlryn.application.live.shared_config import InstrumentUniverse
     from ohlryn.live import InstrumentCatalogSnapshot
 
-    class _RecordingProvider:
+    class _RecordingCandles:
         def __init__(self) -> None:
             self.forgotten: list[str] = []
 
-        def forget(self, instrument_id: str) -> None:
+        def release(self, instrument_id: str) -> None:
             self.forgotten.append(instrument_id)
+
+        def hold(self, instrument_ids) -> None:
+            pass
 
     now = datetime(2026, 9, 1, tzinfo=UTC)
     driver = LiveStrategyDriver(
@@ -4832,8 +4836,8 @@ def test_universe_rotation_forgets_the_candle_cache_of_a_dropped_instrument() ->
         ),
         capital_weight=1.0,
     )
-    provider = _RecordingProvider()
-    driver._provider = provider  # type: ignore[assignment]
+    provider = _RecordingCandles()
+    driver._candles = provider  # type: ignore[assignment]
     both = InstrumentCatalogSnapshot.from_entries(
         [
             _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
@@ -4865,7 +4869,7 @@ def test_universe_rotation_forgets_the_candle_cache_of_a_dropped_instrument() ->
 
 
 def test_universe_rotation_without_a_started_provider_does_not_raise() -> None:
-    """A driver resolved before ``start`` has no provider yet to tell."""
+    """A driver resolved before ``start`` has no venue read to drop yet."""
 
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
     from ohlryn.application.live.shared_config import InstrumentUniverse
@@ -4890,7 +4894,6 @@ def test_universe_rotation_without_a_started_provider_does_not_raise() -> None:
         ),
         capital_weight=1.0,
     )
-    assert driver._provider is None
     both = InstrumentCatalogSnapshot.from_entries(
         [
             _catalog_entry("BTC/USDT:USDT", "BTCUSDT", "USDT", "perpetual", "trading"),
@@ -5369,10 +5372,10 @@ async def test_the_provider_retains_more_candles_than_the_strategy_analyses() ->
     # and only the row still in progress is missing from the closed end.
     oldest = opened_at - declared
     expected = len(frame) - 1 - oldest
-    # The monitor caps its rendered view at 500; ask the real provider for its
-    # complete retained frame to distinguish retention from presentation.
-    assert driver._provider is not None
-    stored = driver._provider.read_candles(PAIR, STEP, as_of=venue.now)
+    # The monitor caps its rendered view at 500; ask what the strategy reads
+    # for its complete retained frame to distinguish retention from
+    # presentation.
+    stored = driver._candles.read_candles(PAIR, STEP, as_of=venue.now)
     assert stored is not None
     retained = len(stored)
     assert retained == expected, (

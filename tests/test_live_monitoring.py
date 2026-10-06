@@ -453,7 +453,7 @@ async def test_the_driver_hands_the_monitor_only_each_instruments_last_closed_ca
         commands = await original(self, context)
         timeframe = parse_timeframe(self._requirements.primary_timeframe)
         retained = {
-            instrument_id: self._provider.read_candles(instrument_id, timeframe, as_of=self._now)
+            instrument_id: self._candles.read_candles(instrument_id, timeframe, as_of=self._now)
             for instrument_id in self._instrument_ids
         }
         observed.append((self.monitor_market_state(), retained))

@@ -136,7 +136,11 @@ values, which is what a run's provenance records.
 - `LiveCandleProvider` owns incremental replacement by `open_time`, bounded
   retention, and per-key single-flight refresh. Common point-in-time reads
   require `as_of`; `read_current_candles` is the separate live convenience
-  that uses the injected clock.
+  that uses the injected clock. One provider can serve several readers: it
+  dates each successful refresh (`refreshed_at`), can bound the reads in flight
+  across all of them, and forgets or re-reads a single series. A live run's
+  strategies share one and each reads it through a `LiveCandleSnapshot` it
+  pins when its reads end (see [Live execution](live-execution.md)).
 
 The live source protocol returns validated `CandleFrame` snapshots. Concrete
 exchange clients, authentication, stream health, mark price, and pre-close
