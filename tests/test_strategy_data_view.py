@@ -842,3 +842,31 @@ def test_republishing_a_different_resolution_reads_the_new_open_times() -> None:
     assert len(before) == 2
     assert len(after) == 1
     assert after.index.unit == "s"
+
+
+@pytest.mark.parametrize(
+    "method", ["load_ohlcv_data", "latest_open_time", "get_analyzed_dataframe", "has_analyzed"]
+)
+def test_configured_strategy_view_refuses_undeclared_candle_reads_before_reader(method):
+    class ForbiddenReader:
+        def read_candles(self, *args, **kwargs):
+            raise AssertionError("undeclared requests must not reach shared storage")
+
+    view = StrategyDataView(
+        ForbiddenReader(), clock=lambda: datetime(2026, 1, 1, tzinfo=UTC), timeframes=("15m", "1h")
+    )
+    with pytest.raises(ValueError, match="undeclared candle timeframe '4h'"):
+        getattr(view, method)("BTC-USDT", "4h")
+
+
+def test_two_strategy_views_do_not_share_timeframe_authority():
+    reader = InMemoryCandleReader([_frame()])
+    primary = StrategyDataView(
+        reader, clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC), timeframes=("15m",)
+    )
+    informative = StrategyDataView(
+        reader, clock=lambda: datetime(2026, 1, 1, 2, tzinfo=UTC), timeframes=("15m", "1h")
+    )
+    assert len(informative.load_ohlcv_data("BTC-USDT", "1h")) == 2
+    with pytest.raises(ValueError, match="undeclared"):
+        primary.load_ohlcv_data("BTC-USDT", "1h")

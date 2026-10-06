@@ -1,0 +1,148 @@
+"""Common strategy candle requirements for simulation, live and Reference."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import timedelta
+from types import MappingProxyType
+from typing import Any
+
+from ohlryn.timeframes import parse_timeframe
+
+CLOSED_CANDLE_ONLY = "closed-candle-only"
+_TIMEFRAME = re.compile(r"[1-9][0-9]*[smhdw]\Z")
+
+
+@dataclass(frozen=True, slots=True)
+class StrategyDataRequirements:
+    """What one strategy consumes, resolved from its shared config document.
+
+    The same declaration a backtest loads its series from: the live side
+    subscribes, prefetches and refreshes against it rather than restating the
+    timeframe and the history depth in a second place.
+    """
+
+    primary_timeframe: str
+    informative_timeframes: tuple[str, ...] = ()
+    required_history_bars: Mapping[str, int] | int = 0
+    event_timing: str = CLOSED_CANDLE_ONLY
+
+    def __post_init__(self) -> None:
+        parse_timeframe(self.primary_timeframe)
+        for timeframe in self.informative_timeframes:
+            parse_timeframe(timeframe)
+        if self.primary_timeframe in self.informative_timeframes:
+            raise ValueError(
+                "informative timeframes must not repeat the primary timeframe "
+                f"{self.primary_timeframe!r}"
+            )
+        if len(set(self.informative_timeframes)) != len(self.informative_timeframes):
+            raise ValueError("informative timeframes must not repeat")
+        spellings_by_duration: dict[timedelta, str] = {}
+        for timeframe in self.timeframes:
+            duration = parse_timeframe(timeframe)
+            previous = spellings_by_duration.get(duration)
+            if previous is not None:
+                raise ValueError(
+                    f"timeframes {previous!r} and {timeframe!r} have the same duration"
+                )
+            spellings_by_duration[duration] = timeframe
+        object.__setattr__(
+            self,
+            "required_history_bars",
+            normalize_history_bars(
+                self.required_history_bars,
+                self.timeframes,
+                "required_history_bars",
+            ),
+        )
+        if self.event_timing != CLOSED_CANDLE_ONLY:
+            raise ValueError(
+                f"this driver runs {CLOSED_CANDLE_ONLY!r} strategies; "
+                f"{self.event_timing!r} states a different relationship between a "
+                "candle and a decision"
+            )
+
+    @property
+    def timeframes(self) -> tuple[str, ...]:
+        """Every timeframe a run of this strategy has to keep refreshed."""
+
+        return (self.primary_timeframe, *self.informative_timeframes)
+
+    def history_bars_for(self, timeframe: str) -> int:
+        """The declared history depth for one of this strategy's timeframes."""
+
+        return self.required_history_bars[timeframe]  # type: ignore[index]
+
+
+def normalize_history_bars(
+    value: object,
+    timeframes: tuple[str, ...],
+    label: str,
+) -> Mapping[str, int]:
+    """Normalize scalar compatibility and hold a map to its declared series."""
+
+    if type(value) is int:
+        if value < 0:
+            raise ValueError(f"{label} must be a non-negative integer or timeframe map")
+        return MappingProxyType(dict.fromkeys(timeframes, value))
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{label} must be a non-negative integer or timeframe map")
+    unknown = sorted(set(value) - set(timeframes))
+    if unknown:
+        raise ValueError(f"{label} has undeclared timeframe {unknown[0]!r}")
+    missing = sorted(set(timeframes) - set(value))
+    if missing:
+        raise ValueError(f"{label} requires timeframe {missing[0]!r}")
+    normalized: dict[str, int] = {}
+    for timeframe in timeframes:
+        bars = value[timeframe]
+        if type(bars) is not int or bars < 0:
+            raise ValueError(f"{label} for {timeframe!r} must be a non-negative integer")
+        normalized[timeframe] = bars
+    return MappingProxyType(normalized)
+
+
+def reject_legacy_data_declarations(entry: Mapping[str, Any], *, label: str = "strategy") -> None:
+    """Reject retired spellings, including duplicates, before any interpretation."""
+    if "data_requirements" in entry:
+        raise ValueError(
+            f"{label} data_requirements is no longer supported; move primary_timeframe to "
+            "timeframe, and informative_timeframes, required_history_bars and event_timing "
+            "beside timeframe; remove data_requirements (duplicate declarations are refused)"
+        )
+    live = entry.get("live", {})
+    if not isinstance(live, Mapping):
+        raise ValueError(f"{label} live must be an object")
+    for field in ("informative_timeframes", "required_history_bars", "event_timing"):
+        if field in live:
+            raise ValueError(
+                f"{label} live {field} is now a strategy setting: state {field} beside "
+                "timeframe and remove the live declaration (duplicate declarations are refused)"
+            )
+
+
+def strategy_data_requirements(
+    entry: Mapping[str, Any], *, label: str = "strategy"
+) -> StrategyDataRequirements:
+    """Validate the authored or resolved common declaration, without fallbacks."""
+    reject_legacy_data_declarations(entry, label=label)
+
+    def timeframe(value: object, field: str) -> str:
+        if not isinstance(value, str) or not _TIMEFRAME.fullmatch(value):
+            raise ValueError(f"{label} {field} must be spelled like '15m' or '4h', not {value!r}")
+        return value
+
+    primary = timeframe(entry.get("timeframe"), "timeframe")
+    informative = entry.get("informative_timeframes", [])
+    # Resolved StrategyConfig freezes JSON arrays into tuples.
+    if not isinstance(informative, (list, tuple)):
+        raise ValueError(f"{label} informative_timeframes must be an array")
+    return StrategyDataRequirements(
+        primary_timeframe=primary,
+        informative_timeframes=tuple(timeframe(v, "informative_timeframes") for v in informative),
+        required_history_bars=entry.get("required_history_bars", 0),
+        event_timing=entry.get("event_timing", CLOSED_CANDLE_ONLY),
+    )

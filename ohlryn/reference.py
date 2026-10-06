@@ -12,6 +12,8 @@ import re
 from copy import deepcopy
 from typing import Any
 
+from ohlryn.strategy_data import strategy_data_requirements
+
 #: The one reference artifact format the producer writes and every reader accepts.
 REFERENCE_ARTIFACT_SCHEMA_VERSION = 2
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -28,6 +30,15 @@ def build_reference_identity(
     if len(matches) != 1:
         raise ValueError("reference-strategy-not-unique")
     strategy = deepcopy(matches[0])
+    requirements = strategy_data_requirements(strategy)
+    strategy.update(
+        timeframe=requirements.primary_timeframe,
+        informative_timeframes=list(requirements.informative_timeframes),
+        required_history_bars={
+            tf: requirements.history_bars_for(tf) for tf in requirements.timeframes
+        },
+        event_timing=requirements.event_timing,
+    )
     strategy.pop("live", None)
     for key in ("verified_run", "risk_manager"):
         strategy.pop(key, None)
@@ -91,13 +102,9 @@ def _assess_reference(document, expected_identity, *, now=None):
     if not isinstance(coverage, dict) or coverage.get("complete") is not True:
         return "unavailable", "reference-data-incomplete"
     strategy = expected_identity["settings"]["strategy"]
-    requirements = strategy.get("data_requirements")
-    if isinstance(requirements, dict):
-        primary = requirements["primary_timeframe"]
-        timeframes = {primary, *requirements.get("informative_timeframes", [])}
-    else:
-        primary = strategy["timeframe"]
-        timeframes = {primary}
+    requirements = strategy_data_requirements(strategy)
+    primary = requirements.primary_timeframe
+    timeframes = set(requirements.timeframes)
     pairs = {v if isinstance(v, str) else v["id"] for v in strategy.get("instruments", [])}
     universe = coverage.get("universe")
     if "instrument_universe" in strategy:

@@ -60,8 +60,8 @@ def bot_document(root, workspace) -> dict:
                 "class_name": "FixtureStrategy",
                 "timeframe": "1h",
                 "required_history_bars": 1000,
+                "informative_timeframes": [],
                 "live": {
-                    "informative_timeframes": [],
                     "stop_loss": "local",
                     "take_profit": "local",
                     "entry_lead_seconds": 0.0,

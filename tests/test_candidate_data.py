@@ -30,7 +30,7 @@ def test_candidate_data_identity_changes_with_candles_or_funding(
                         "id": "one",
                         "instruments": ["BTC/USDT:USDT"],
                         "timeframe": "15m",
-                        "live": {"informative_timeframes": ["1h"]},
+                        "informative_timeframes": ["1h"],
                     }
                 ],
             }
@@ -275,7 +275,7 @@ def test_universe_strategy_skips_an_instrument_the_source_says_is_unlisted(
 
 def test_a_skipped_instrument_is_dropped_from_every_timeframe(tmp_path: Path, monkeypatch) -> None:
     strategy = _universe_strategy(_GONE_PAIR, _LIVE_PAIR)
-    strategy["live"]["informative_timeframes"] = ["4h"]
+    strategy["informative_timeframes"] = ["4h"]
     config, calls, _funded = _skip_fixture(
         tmp_path,
         monkeypatch,
@@ -588,7 +588,7 @@ def _three_pair_config(tmp_path: Path, monkeypatch, *, venue: str = "bybit") -> 
                         "id": "one",
                         "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT", "SOL/USDT:USDT"],
                         "timeframe": "15m",
-                        "live": {"informative_timeframes": ["1h"]},
+                        "informative_timeframes": ["1h"],
                     }
                 ],
             }

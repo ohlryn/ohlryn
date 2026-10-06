@@ -165,6 +165,7 @@ def _build(
     pairs=None,
     source_cls=_FrameDataSource,
     pair_params=None,
+    informative_timeframes=(),
     **overrides,
 ):
     pairs = list(pairs or [_PAIR])
@@ -186,6 +187,7 @@ def _build(
         "strategy_runs": [
             StrategyRun(
                 timeframe=_TIMEFRAME,
+                informative_timeframes=informative_timeframes,
                 pairs=pairs,
                 strategy_cls=strategy_cls,
                 strategy_id="example",
@@ -733,6 +735,7 @@ def test_an_instrument_read_at_two_timeframes_is_attested_by_both(tmp_path):
             _InformativeStrategy,
             [100.0, 100.0, 110.0, 120.0, 120.0],
             source_cls=source_cls,
+            informative_timeframes=("4h",),
         )
         trades, equity = engine.run()
         return _publish(engine, tmp_path)

@@ -391,11 +391,9 @@
         "implementation": "synthetic-handler",
         "tag": "one",
         "strategy_name": "synthetic-handler",
-        "live": {
-          "informative_timeframes": [
-            "2h"
-          ]
-        },
+        "informative_timeframes": [
+          "2h"
+        ],
         "strategy_params": {
           "custom_leverage": 2,
           "neutral": true

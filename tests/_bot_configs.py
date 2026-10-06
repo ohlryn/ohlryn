@@ -58,9 +58,8 @@ BOT: dict[str, Any] = {
             "instruments": ["BTC/USDT:USDT"],
             "timeframe": "1h",
             "required_history_bars": 200,
-            "live": {
-                "informative_timeframes": [],
-            },
+            "informative_timeframes": [],
+            "live": {},
             "strategy_params": {"lookback": 20, "stake_amount": 100.0},
             "capital_weight": 1.0,
             "calendar": "always_open",
@@ -88,7 +87,6 @@ def with_strategy(**changes: Any) -> dict[str, Any]:
         changes["informative_timeframes"] = requirements.get("informative_timeframes", [])
         changes["required_history_bars"] = requirements["required_history_bars"]
     live_fields = {
-        "informative_timeframes",
         "instrument_universe",
         "safety_limits",
         "verified_run",

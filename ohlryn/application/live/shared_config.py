@@ -22,10 +22,9 @@ The executable user workflow is described in ``docs/guide/live-trading.md``.
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -36,6 +35,15 @@ from ohlryn.backtest.spec import InstrumentSpec, SpecValidationError, _coerce_in
 from ohlryn.calendar import TradingCalendar, get_calendar
 from ohlryn.data import parse_timeframe
 from ohlryn.live import InstrumentCatalogSnapshot
+from ohlryn.strategy_data import (
+    CLOSED_CANDLE_ONLY as CLOSED_CANDLE_ONLY,
+)
+from ohlryn.strategy_data import (
+    StrategyDataRequirements as StrategyDataRequirements,
+)
+from ohlryn.strategy_data import (
+    strategy_data_requirements,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -54,12 +62,6 @@ logger = logging.getLogger(__name__)
 #: the net that outlives the process, and the local watch for the precise rule.
 PROTECTIVE_PLACEMENTS = ("local", "venue", "both")
 
-#: The one event timing this runtime runs. Stated rather than assumed, because a
-#: requirement document naming another would be describing a different
-#: relationship between a candle and a decision.
-CLOSED_CANDLE_ONLY = "closed-candle-only"
-
-_TIMEFRAME = re.compile(r"^[1-9][0-9]*[smhdw]$")
 _SAFETY_FIELDS = frozenset({"max_notional", "max_open_positions"})
 _UNIVERSE_FIELDS = frozenset({"source", "quote", "contract", "status", "refresh_interval_seconds"})
 _UNIVERSE_SOURCES = ("exchange",)
@@ -120,68 +122,6 @@ class ResolvedInstrumentUniverse:
     instrument_specs: tuple[InstrumentSpec, ...]
     snapshot_identity: str
     observed_at: datetime
-
-
-@dataclass(frozen=True, slots=True)
-class StrategyDataRequirements:
-    """What one strategy consumes, resolved from its shared config document.
-
-    The same declaration a backtest loads its series from: the live side
-    subscribes, prefetches and refreshes against it rather than restating the
-    timeframe and the history depth in a second place.
-    """
-
-    primary_timeframe: str
-    informative_timeframes: tuple[str, ...] = ()
-    required_history_bars: Mapping[str, int] | int = 0
-    event_timing: str = CLOSED_CANDLE_ONLY
-
-    def __post_init__(self) -> None:
-        parse_timeframe(self.primary_timeframe)
-        for timeframe in self.informative_timeframes:
-            parse_timeframe(timeframe)
-        if self.primary_timeframe in self.informative_timeframes:
-            raise LiveConfigError(
-                "informative timeframes must not repeat the primary timeframe "
-                f"{self.primary_timeframe!r}"
-            )
-        if len(set(self.informative_timeframes)) != len(self.informative_timeframes):
-            raise LiveConfigError("informative timeframes must not repeat")
-        spellings_by_duration: dict[timedelta, str] = {}
-        for timeframe in self.timeframes:
-            duration = parse_timeframe(timeframe)
-            previous = spellings_by_duration.get(duration)
-            if previous is not None:
-                raise LiveConfigError(
-                    f"timeframes {previous!r} and {timeframe!r} have the same duration"
-                )
-            spellings_by_duration[duration] = timeframe
-        object.__setattr__(
-            self,
-            "required_history_bars",
-            _history_bars(
-                self.required_history_bars,
-                self.timeframes,
-                "required_history_bars",
-            ),
-        )
-        if self.event_timing != CLOSED_CANDLE_ONLY:
-            raise LiveConfigError(
-                f"this driver runs {CLOSED_CANDLE_ONLY!r} strategies; "
-                f"{self.event_timing!r} states a different relationship between a "
-                "candle and a decision"
-            )
-
-    @property
-    def timeframes(self) -> tuple[str, ...]:
-        """Every timeframe a run of this strategy has to keep refreshed."""
-
-        return (self.primary_timeframe, *self.informative_timeframes)
-
-    def history_bars_for(self, timeframe: str) -> int:
-        """The declared history depth for one of this strategy's timeframes."""
-
-        return self.required_history_bars[timeframe]  # type: ignore[index]
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,12 +193,13 @@ _ENTRY_FIELDS = frozenset(
         "parameter_schedule",
         "calendar",
         "required_history_bars",
+        "informative_timeframes",
+        "event_timing",
         "live",
     }
 )
 _LIVE_FIELDS = frozenset(
     {
-        "informative_timeframes",
         "instrument_universe",
         "safety_limits",
         "verified_run",
@@ -291,7 +232,6 @@ def strategy_settings(
     config_path: Path,
     execution_policy: LiveOrderPolicy | None = None,
     manifest: bool = False,
-    informative_timeframes: tuple[str, ...] | None = None,
 ) -> SharedStrategyConfig:
     """Read one strategy out of a bot document, defaults and all.
 
@@ -308,11 +248,7 @@ def strategy_settings(
     than the authoring ``instruments`` field a bare or full declaration is
     still derived from.
 
-    A run artifact never states ``live.informative_timeframes``: informative
-    series are acquired only by a live run, so a backtest spec leaves them out.
-    ``informative_timeframes`` supplies the series the run being compared with
-    declares, which a timeframe-map ``required_history_bars`` is read against.
-    It applies to a manifest entry only; an authored document states its own.
+    Resolved artifacts carry the same common candle declaration as authored configs.
     """
 
     strategy_id = _text(entry.get("id"), "bot config strategy id")
@@ -322,17 +258,13 @@ def strategy_settings(
             f"{label} instrument_ids is no longer supported; declare this strategy's "
             "instruments directly under its own instruments field"
         )
+    try:
+        requirements = strategy_data_requirements(entry, label=label)
+    except ValueError as exc:
+        raise LiveConfigError(str(exc)) from exc
     _closed(entry, _MANIFEST_ENTRY_FIELDS if manifest else _ENTRY_FIELDS, label)
     live = _object(entry.get("live", {}), f"{label} live")
-    if "required_history_bars" in live and not manifest:
-        raise LiveConfigError(
-            f"{label} live required_history_bars is now a strategy setting: "
-            "state required_history_bars beside timeframe"
-        )
-    # A run published before then still states it there.
-    _closed(
-        live, _LIVE_FIELDS | ({"required_history_bars"} if manifest else set()), f"{label} live"
-    )
+    _closed(live, _LIVE_FIELDS, f"{label} live")
     execution = _object(document.get("execution_policy", {}), "bot config execution_policy")
 
     def stated(name: str, fallback: object = None) -> object:
@@ -351,9 +283,6 @@ def strategy_settings(
     # one would be two places to write it.
     calendar = _calendar(entry.get("calendar"), label)
 
-    requirements = _entry_requirements(
-        entry, live, label, informative_timeframes if manifest else None
-    )
     instrument_ids = (
         _manifest_instrument_ids(entry.get("instrument_ids"), label)
         if manifest
@@ -463,44 +392,6 @@ def _instrument_universe(value: object, label: str) -> InstrumentUniverse | None
     )
 
 
-def _entry_requirements(
-    entry: Mapping[str, Any],
-    live: Mapping[str, Any],
-    label: str,
-    declared_informative: tuple[str, ...] | None = None,
-) -> StrategyDataRequirements:
-    """What candles this strategy needs, however the entry chose to say it.
-
-    ``timeframe`` and ``required_history_bars`` are shared with backtesting: how
-    much closed history a strategy reads is the strategy's own fact, which a
-    backtest starting after its data begins needs as much as a live run does.
-    Informative series are a live-only acquisition concern and stay in the
-    nested block. A published run that predates the shared field states the
-    history depth in the nested block instead.
-    """
-
-    primary = _timeframe(entry.get("timeframe"), f"{label} timeframe")
-    if declared_informative is not None:
-        informative_timeframes = declared_informative
-    else:
-        informative = live.get("informative_timeframes", [])
-        if not isinstance(informative, list):
-            raise LiveConfigError(f"{label} live informative_timeframes must be an array")
-        informative_timeframes = tuple(
-            _timeframe(value, f"{label} live informative_timeframes") for value in informative
-        )
-    bars = _history_bars(
-        entry.get("required_history_bars", live.get("required_history_bars", 0)),
-        (primary, *informative_timeframes),
-        f"{label} required_history_bars",
-    )
-    return StrategyDataRequirements(
-        primary_timeframe=primary,
-        informative_timeframes=informative_timeframes,
-        required_history_bars=bars,
-    )
-
-
 def _capital_weight(value: object, label: str) -> float:
     """What this strategy multiplies the account's capital by.
 
@@ -531,34 +422,6 @@ def _calendar(value: object, label: str) -> TradingCalendar:
         return get_calendar(declared)
     except (ValueError, LookupError) as exc:
         raise LiveConfigError(f"{label} calendar cannot be resolved: {exc}") from exc
-
-
-def _history_bars(
-    value: object,
-    timeframes: tuple[str, ...],
-    label: str,
-) -> Mapping[str, int]:
-    """Normalize scalar compatibility and hold a map to its declared series."""
-
-    if type(value) is int:
-        if value < 0:
-            raise LiveConfigError(f"{label} must be a non-negative integer or timeframe map")
-        return MappingProxyType(dict.fromkeys(timeframes, value))
-    if not isinstance(value, Mapping):
-        raise LiveConfigError(f"{label} must be a non-negative integer or timeframe map")
-    unknown = sorted(set(value) - set(timeframes))
-    if unknown:
-        raise LiveConfigError(f"{label} has undeclared timeframe {unknown[0]!r}")
-    missing = sorted(set(timeframes) - set(value))
-    if missing:
-        raise LiveConfigError(f"{label} requires timeframe {missing[0]!r}")
-    normalized: dict[str, int] = {}
-    for timeframe in timeframes:
-        bars = value[timeframe]
-        if type(bars) is not int or bars < 0:
-            raise LiveConfigError(f"{label} for {timeframe!r} must be a non-negative integer")
-        normalized[timeframe] = bars
-    return MappingProxyType(normalized)
 
 
 def _verified_run(value: object, label: str, config_path: Path) -> Path | None:
@@ -684,13 +547,6 @@ def _manifest_instrument_ids(value: object, label: str) -> tuple[str, ...]:
     if len(set(ids)) != len(ids):
         raise LiveConfigError(f"{label} repeats an instrument")
     return ids
-
-
-def _timeframe(value: object, label: str) -> str:
-    timeframe = _text(value, label)
-    if not _TIMEFRAME.match(timeframe):
-        raise LiveConfigError(f"{label} must be spelled like '15m' or '4h', not {timeframe!r}")
-    return timeframe
 
 
 def _closed(document: Mapping[str, object], allowed: frozenset[str], label: str) -> None:

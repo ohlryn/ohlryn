@@ -63,9 +63,7 @@
       "instruments": [ "BTC/USDT:USDT" ],
       "timeframe": "1h",
       "required_history_bars": 200,
-      "live": {
-        "informative_timeframes": []
-      },
+      "informative_timeframes": [],
       "calendar": "always_open",
       "strategy_params": { "lookback": 20, "stake_amount": 100.0 },
       "capital_weight": 1.0

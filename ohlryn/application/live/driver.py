@@ -480,7 +480,9 @@ class LiveStrategyDriver:
             },
             clock=lambda: self._now,
         )
-        self._view = StrategyDataView(self._provider, clock=self._data_as_of)
+        self._view = StrategyDataView(
+            self._provider, clock=self._data_as_of, timeframes=self._requirements.timeframes
+        )
         for strategy in self._strategies:
             strategy.dp = self._view  # type: ignore[assignment]
         # Swapped in the same place and for the same reason as the data view:

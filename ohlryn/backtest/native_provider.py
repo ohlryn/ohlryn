@@ -525,6 +525,7 @@ class NativeBackend:
                         "id": run.strategy_id,
                         "instrument_ids": [],
                         "timeframe": run.timeframe,
+                        "informative_timeframes": list(run.informative_timeframes),
                         "parameters": params,
                         "capital_weight": run.capital_weight,
                         "schedule": self._schedule(run.strategy_cls.__name__, params, instance),
@@ -548,7 +549,15 @@ class NativeBackend:
             resampled = set(
                 self._native.native_resampled_timeframes(entry["class_name"], parameters)
             )
-            stored = [tf for tf in informative if tf not in resampled]
+            configured = entry["informative_timeframes"]
+            missing = set(informative) - resampled - set(configured) - {entry["timeframe"]}
+            if missing:
+                _unsupported(
+                    f"native strategy requires undeclared informative timeframes: {sorted(missing)}"
+                )
+            # A declared series is always a stored input, including one the
+            # strategy also computes internally from its base frame.
+            stored = configured
             frames: list[tuple[str, str | None, DataFrame]] = []
             for pair in list(entry["instrument_ids"]):
                 base = assembled.data_provider.load_ohlcv_data(pair, entry["timeframe"])
@@ -561,9 +570,11 @@ class NativeBackend:
                     continue
                 _require_order_eligible_opens(base, pair, calendars[entry["id"]])
                 frames.append((pair, None, base))
-                frames.extend(
-                    (pair, tf, assembled.data_provider.load_ohlcv_data(pair, tf)) for tf in stored
-                )
+                for tf in stored:
+                    frame = assembled.data_provider.load_ohlcv_data(pair, tf)
+                    if frame.empty:
+                        _unsupported(f"missing informative candles for {pair} {tf}")
+                    frames.append((pair, tf, frame))
             loaded.append(frames)
         kept = [
             (entry, frames)

@@ -54,7 +54,7 @@ PERFORMED_CHECKS = (
     "digest, git commit and wheel additionally match it, or sealed local-performance "
     "evidence binds the original run to this target with the same engine and strategy code",
     "the strategy source resolves to the digest that run attested",
-    "resolved parameters, historical instruments, timeframe and calendar match",
+    "resolved parameters, historical instruments, data requirements and calendar match",
     "components and aggregate are recomputed for inspection, not compared to a stored aggregate",
 )
 
@@ -265,19 +265,15 @@ def _require_resolved_config_match(
             root=shared.verified_run or shared.path.parent,
             config_path=shared.path,
             manifest=True,
-            informative_timeframes=shared.requirements.informative_timeframes,
         )
     except LiveConfigError as exc:
         raise LiveVerificationError(
             f"the verified run's strategy settings cannot be resolved: {exc}; "
             "back-test this bot document again"
         ) from exc
-    if (
-        previous.requirements.primary_timeframe != shared.requirements.primary_timeframe
-        or previous.calendar != shared.calendar
-    ):
+    if previous.requirements != shared.requirements or previous.calendar != shared.calendar:
         raise LiveVerificationError(
-            f"strategy {shared.strategy_id!r} timeframe or calendar differ "
+            f"strategy {shared.strategy_id!r} data requirements or calendar differ "
             "from the run that verified it; back-test this bot document again"
         )
     current: dict[str, Any] = {

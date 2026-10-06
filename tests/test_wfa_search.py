@@ -329,7 +329,7 @@ class TestConfiguration:
             (None, 40),
             ({"required_history_bars": 40}, 0),
             ({"required_history_bars": 40}, 45),
-            ({"data_requirements": {"required_history_bars": {"1d": 40}}}, 0),
+            ({"required_history_bars": {"1d": 40}}, 0),
         ],
     )
     def test_a_window_warmup_other_than_the_strategy_setting_is_refused(

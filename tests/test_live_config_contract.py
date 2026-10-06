@@ -234,7 +234,7 @@ def test_no_stated_policy_keeps_the_existing_driver_default() -> None:
 
 def test_the_schema_and_parser_accept_the_same_timeframe_history_map(tmp_path: Path) -> None:
     document = _example_document()
-    document["strategies"][0]["live"] = {"informative_timeframes": ["4h"]}
+    document["strategies"][0]["informative_timeframes"] = ["4h"]
     document["strategies"][0]["required_history_bars"] = {"1h": 200, "4h": 80}
     _validator("live", "v1", "bot-config.schema.json").validate(document)
     path = tmp_path / "bot.json"
@@ -248,7 +248,7 @@ def test_the_schema_and_parser_accept_the_same_timeframe_history_map(tmp_path: P
 def test_history_stated_in_the_live_block_is_refused_with_where_it_moved(tmp_path: Path) -> None:
     document = _example_document()
     strategy = document["strategies"][0]
-    strategy["live"]["required_history_bars"] = strategy.pop("required_history_bars")
+    strategy.setdefault("live", {})["required_history_bars"] = strategy.pop("required_history_bars")
     path = tmp_path / "bot.json"
     path.write_text(json.dumps(document), encoding="utf-8")
 
@@ -271,7 +271,7 @@ def test_runtime_closes_the_history_key_relation_json_schema_cannot_express(
     """Structural schema success never bypasses the pre-connector semantic check."""
 
     document = _example_document()
-    document["strategies"][0]["live"] = {"informative_timeframes": ["4h"]}
+    document["strategies"][0]["informative_timeframes"] = ["4h"]
     document["strategies"][0]["required_history_bars"] = budgets
     assert _validator("live", "v1", "bot-config.schema.json").is_valid(document)
     path = tmp_path / "bot.json"

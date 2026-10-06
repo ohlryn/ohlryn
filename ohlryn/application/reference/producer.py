@@ -61,6 +61,7 @@ from ohlryn.reference import (
     build_reference_identity,
 )
 from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
+from ohlryn.strategy_data import strategy_data_requirements
 
 REFERENCE_REFRESH_GRACE = timedelta(minutes=5)
 #: How old a flat point may be and still be restarted from. Past it a refresh
@@ -265,7 +266,9 @@ def build_reference_producers(document: dict, *, config_root: Path) -> dict[str,
     )
     engine_version = _engine_version()
     runner_version = hashlib.sha256(
-        Path(__file__).read_bytes() + Path(__file__).with_name("checkpoint.py").read_bytes()
+        Path(__file__).read_bytes()
+        + Path(__file__).with_name("checkpoint.py").read_bytes()
+        + Path(__file__).parents[2].joinpath("strategy_data.py").read_bytes()
     ).hexdigest()
     producers = {}
     for strategy in document["strategies"]:
@@ -704,12 +707,8 @@ def _refresh_bot(
             if producer_error is not None:
                 raise producer_error
             producer = producers[sid]
-            requirements = strategy.get("data_requirements")
-            primary = (
-                requirements["primary_timeframe"]
-                if isinstance(requirements, dict)
-                else strategy["timeframe"]
-            )
+            requirements = strategy_data_requirements(strategy)
+            primary = requirements.primary_timeframe
             current_artifact = _read_reference(reference_path)
             plan = plan_reference_refresh(
                 ReferenceRefreshContext(
@@ -772,12 +771,7 @@ def _refresh_bot(
                     item if isinstance(item, str) else item["id"]
                     for item in strategy["instruments"]
                 )
-            timeframes = sorted(
-                {
-                    primary,
-                    *(requirements.get("informative_timeframes", []) if requirements else []),
-                }
-            )
+            timeframes = sorted(requirements.timeframes)
             delisted = (
                 set(universe["delisted"])
                 if universe is not None

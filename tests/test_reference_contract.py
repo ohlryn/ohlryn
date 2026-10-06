@@ -19,7 +19,8 @@ def bot_document():
                 "id": "strategy-a",
                 "class_name": "StrategyA",
                 "strategy_params": {"gap": 2},
-                "data_requirements": {"primary_timeframe": "1h", "informative_timeframes": []},
+                "timeframe": "1h",
+                "informative_timeframes": [],
                 "instruments": ["XRP/USDT:USDT"],
                 "capital_weight": 0.5,
             }
@@ -75,6 +76,9 @@ def test_synthetic_22_instances_have_seven_structural_mismatches_and_no_identity
             assert legacy["strategy_name"] == strategy["class_name"]
             assert legacy["timeframe"] == strategy["data_requirements"]["primary_timeframe"]
             assert sorted(legacy["pairs"]) == sorted(strategy["instruments"])
+        requirements = strategy.pop("data_requirements")
+        strategy["timeframe"] = requirements.pop("primary_timeframe")
+        strategy.update(requirements)
         identities.append(
             build_reference_identity(
                 {"venue": row["venue"], "strategies": [strategy]}, row["serving_id"], strategy["id"]

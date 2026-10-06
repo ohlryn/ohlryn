@@ -32,9 +32,8 @@
       "instruments": ["BTC/USDT:USDT"],
       "timeframe": "15m",
       "required_history_bars": {"15m": 640, "1h": 160, "4h": 40},
-      "live": {
-        "informative_timeframes": ["1h", "4h"]
-      },
+      "informative_timeframes": ["1h", "4h"],
+      "live": {},
       "strategy_params": {},
       "capital_weight": 0.5,
       "calendar": "always_open"
@@ -45,9 +44,8 @@
       "instruments": ["PAXG/USDT:USDT"],
       "timeframe": "1h",
       "required_history_bars": 200,
-      "live": {
-        "informative_timeframes": []
-      },
+      "informative_timeframes": [],
+      "live": {},
       "strategy_params": {},
       "capital_weight": 0.5,
       "calendar": "always_open"

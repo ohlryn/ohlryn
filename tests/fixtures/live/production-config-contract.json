@@ -40,8 +40,8 @@
       "instruments": ["BTC/USDT:USDT", "ETH/USDT:USDT"],
       "timeframe": "1h",
       "required_history_bars": 20,
+      "informative_timeframes": [],
       "live": {
-        "informative_timeframes": [],
         "instrument_universe": {
           "source": "exchange",
           "quote": "USDT",

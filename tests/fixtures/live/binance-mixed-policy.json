@@ -35,8 +35,8 @@
       "instruments": ["BTC/USDT:USDT"],
       "timeframe": "1h",
       "required_history_bars": 2,
+      "informative_timeframes": [],
       "live": {
-        "informative_timeframes": [],
         "execution_policy": {
           "orders": {
             "order_type": "LIMIT",
@@ -55,9 +55,8 @@
       "instruments": ["BTC/USDT:USDT"],
       "timeframe": "1h",
       "required_history_bars": 2,
-      "live": {
-        "informative_timeframes": []
-      },
+      "informative_timeframes": [],
+      "live": {},
       "strategy_params": {},
       "capital_weight": 0.5,
       "calendar": "always_open"

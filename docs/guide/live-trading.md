@@ -176,7 +176,7 @@ example directory. Its demo connector is offline and orders stay disabled:
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
     "timeframe": "1h",
     "required_history_bars": 200,
-    "live": {"informative_timeframes": []},
+    "informative_timeframes": [],
     "strategy_params": {"lookback": 20, "stake_amount": 100.0},
     "capital_weight": 1.0
   }]
@@ -312,8 +312,8 @@ Both modes read it. The following is one entry, not a standalone config:
   "calendar": "always_open",
   "timeframe": "1h",
   "required_history_bars": 200,
+  "informative_timeframes": [],
   "live": {
-    "informative_timeframes": [],
     "stop_loss": "both"
   },
   "capital_weight": 1.0
@@ -329,12 +329,16 @@ Both modes read it. The following is one entry, not a standalone config:
 | `calendar` | Which sessions it may trade in. Defaults to `always_open` |
 | `timeframe` | The candles both backtest and live execution decide on |
 | `required_history_bars` | Closed candles the strategy reads before it decides. Live execution keeps this many; a backtest that starts after its data begins loads at least this many first. A scalar applies to every declared timeframe; a map states the primary and each informative timeframe exactly once |
-| `live.informative_timeframes` | Coarser frames live acquisition also reads. Each is refreshed at its declared history budget |
+| `informative_timeframes` | Informative candles shared by live, Python/Rust backtests, candidate verification and Reference. Each is refreshed at its declared history budget |
 | `capital_weight` | Fraction of the account's wallet balance (unrealized profit excluded) this strategy sizes against; re-read with the account every `stream_safety_net_seconds` (5 minutes by default) |
 | `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
 | `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
 | `live.stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
 | `live.take_profit` | The same, for its target |
+
+The common inputs are `timeframe`, `informative_timeframes` and `required_history_bars`. A strategy requesting an undeclared candle timeframe gets an error before data is read, even if storage or a sibling strategy cache contains it. Resampling candles already supplied to the strategy is a computation, not a stored-series request. Legacy `data_requirements` and `live.informative_timeframes` produce migration errors, including duplicate declarations with equal values. Move `primary_timeframe` to `timeframe` and the other data fields beside it. The optional common `event_timing` supports only `"closed-candle-only"`. The history floor `max(1000, value)` and counting bars after calendar filtering are unchanged.
+
+Update the engine and configs together, rebuild the Rust provider against the new engine, and produce new backtest/candidate verification runs with every informative series before deployment. Old Reference identities and checkpoint/flat-resume reuse are invalidated for a full refresh. A fresh 15m series with missing or stale 1h/4h candles is unavailable or stale. Local checks do not complete operational data acquisition, deployment or live/backtest reconciliation.
 
 ### Scope of strategy-owned venue stops
 
@@ -431,8 +435,8 @@ not reconstruct in an adapter:
       "params": {"lookback": 30}
     }],
     "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
+    "informative_timeframes": ["4h", "1d"],
     "live": {
-      "informative_timeframes": ["4h", "1d"],
       "instrument_universe": {
         "source": "exchange", "quote": "USDT", "contract": "perpetual",
         "status": "trading", "refresh_interval_seconds": 300
@@ -891,11 +895,11 @@ That is a backtest run directory you already produced. Assembly reads its
 manifest and compares the engine version string and strategy source digest.
 When the manifest contains a resolved `spec` object, it also compares strategy
 parameters, per-instrument parameters, the inline schedule, fixed historical
-instruments, timeframe and calendar. A mismatch in those checked values refuses
+instruments, timeframe, informative series, history budgets, event timing and calendar. A mismatch in those checked values refuses
 startup.
 
 The comparison does **not** cover every computed fingerprint component. Margin
-and nested live data, universe and order-policy declarations are not compared to the saved run,
+and live universe and order-policy declarations are not compared to the saved run,
 and the computed semantic aggregate is not checked against a saved aggregate.
 Legacy manifests without a resolved `spec` object skip the resolved-config
 comparison entirely. Use a current backtest artifact and review those remaining
@@ -1129,7 +1133,7 @@ Being honest about the edge of the evidence is part of the contract:
 - **The `verified_run` comparison is not full projection preflight.** It checks
   the engine version string and strategy source digest, plus resolved parameters,
   schedule, instruments/universe and effective order policy when a `spec` object
-  exists. It does not compare margin, data requirements, calendar or the full
+  exists. It does not compare margin, live execution settings or the full
   semantic aggregate to saved components. A legacy manifest without that object
   skips resolved-config checks. Build and verification receipts are not read
   because Ohlryn does not publish them.

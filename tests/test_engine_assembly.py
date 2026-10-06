@@ -1045,11 +1045,11 @@ def test_the_history_a_strategy_reads_sets_the_warmup_a_late_start_loads(
         document["strategies"][0]["required_history_bars"] = history
         return _build(workspace, document).strategy_runs[0].required_history_bars
 
-    assert runs(1500) == 1500
-    # Timeframes only a live run fetches are not this run's to load.
-    assert runs({"1h": 1500, "4h": 300}) == {"1h": 1500}
-    with pytest.raises(EngineAssemblyError, match=r"no value for \['1h'\]"):
-        runs({"4h": 300})
+    assert runs(1500) == {"1h": 1500}
+    with pytest.raises(SpecValidationError, match="undeclared timeframe"):
+        runs({"1h": 1500, "4h": 300})
+    with pytest.raises(SpecValidationError, match="requires timeframe"):
+        runs({})
 
 
 def test_a_window_that_does_not_advance_is_refused(workspace: Path) -> None:
@@ -1103,7 +1103,7 @@ def test_a_profile_field_this_runtime_does_not_read_is_refused(
     document = _spec_document()
     document[profile][field] = "anything"
 
-    with pytest.raises(EngineAssemblyError, match=field):
+    with pytest.raises((EngineAssemblyError, SpecValidationError), match=field):
         _build(workspace, document)
 
 
@@ -1117,7 +1117,7 @@ def test_a_strategy_field_this_runtime_does_not_read_is_refused(
     document = _spec_document()
     document["strategies"][0][field] = 1
 
-    with pytest.raises(EngineAssemblyError, match=field):
+    with pytest.raises((EngineAssemblyError, SpecValidationError), match=field):
         _build(workspace, document)
 
 
@@ -1125,7 +1125,7 @@ def test_a_strategy_missing_a_field_the_engine_needs_is_refused(workspace: Path)
     document = _spec_document()
     del document["strategies"][0]["timeframe"]
 
-    with pytest.raises(EngineAssemblyError, match="timeframe"):
+    with pytest.raises((EngineAssemblyError, SpecValidationError), match="timeframe"):
         _build(workspace, document)
 
 
@@ -1378,7 +1378,7 @@ def test_a_malformed_strategy_field_is_refused_rather_than_raised_through(
     document = _spec_document()
     document["strategies"][0][field] = value
 
-    with pytest.raises(EngineAssemblyError, match=field):
+    with pytest.raises((EngineAssemblyError, SpecValidationError), match=field):
         _build(workspace, document)
 
 
@@ -2433,3 +2433,22 @@ async def test_a_crypto_stop_acts_outside_the_strategy_calendar_only_at_the_venu
     trade = engine.repository.trades[0]
     assert engine.pair_session_map[_PAIR] == session
     assert (trade.get_custom_data("exit_tag") == "stop_loss") is stopped
+
+
+def test_strategy_cannot_request_a_timeframe_absent_from_its_config(workspace: Path):
+    source = workspace / "workspace" / "strategies" / "example.py"
+    source.write_text(
+        _STRATEGY.replace(
+            "        return dataframe.copy()",
+            '        self.dp.load_ohlcv_data(pair, "4h")\n        return dataframe.copy()',
+            1,
+        )
+    )
+    # Even stored data must not authorize an undeclared request.
+    stored = workspace / "data" / "example-venue"
+    pd.read_feather(stored / "EXAMPLE_USDT-1h.feather").iloc[::4].to_feather(
+        stored / "EXAMPLE_USDT-4h.feather"
+    )
+    engine = _build(workspace, _spec_document())
+    with pytest.raises(ValueError, match="undeclared.*4h"):
+        engine.run()

@@ -184,9 +184,11 @@ class StrategyDataView:
         *,
         clock: Callable[[], datetime],
         series_reader: MarketSeriesReader | None = None,
+        timeframes: tuple[str, ...] | None = None,
     ) -> None:
         self._reader = reader
         self._clock = clock
+        self._timeframes = None if timeframes is None else frozenset(timeframes)
         # Open interest and taker volume are optional capabilities, so a view
         # composed without a series reader does not have them at all rather
         # than having them and returning nothing.
@@ -199,6 +201,14 @@ class StrategyDataView:
             tuple[str, str], tuple[_AnalyzedSnapshot, datetime, _AnalyzedRow | None]
         ] = {}
 
+    def require_timeframe(self, timeframe: str) -> None:
+        """Refuse reads outside this strategy's authored candle declaration."""
+        if self._timeframes is not None and timeframe not in self._timeframes:
+            raise ValueError(
+                f"undeclared candle timeframe {timeframe!r}; add it to "
+                "informative_timeframes in this strategy's config"
+            )
+
     def latest_open_time(self, pair: str, timeframe: str) -> datetime | None:
         """When the newest candle ``load_ohlcv_data`` would return opened.
 
@@ -207,6 +217,7 @@ class StrategyDataView:
         whole frame to look at its last row.
         """
 
+        self.require_timeframe(timeframe)
         candles = self._reader.read_candles(
             pair,
             parse_timeframe(timeframe),
@@ -215,6 +226,7 @@ class StrategyDataView:
         return None if candles is None else candles.open_time_at(-1)
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
+        self.require_timeframe(timeframe)
         duration = parse_timeframe(timeframe)
         candles = self._reader.read_candles(
             pair,
@@ -289,6 +301,7 @@ class StrategyDataView:
         validated it on the way in -- so it is not scanned again.
         """
 
+        self.require_timeframe(timeframe)
         duration = parse_timeframe(timeframe)
         validated = frame if trusted else validate_strategy_frame(frame)
         if len(validated.index):
@@ -319,6 +332,7 @@ class StrategyDataView:
         return canonical.copy(deep=False)
 
     def publish_analyzed(self, pair: str, timeframe: str, frame: pd.DataFrame) -> None:
+        self.require_timeframe(timeframe)
         duration = parse_timeframe(timeframe)
         # Reject a non-frame before any reader work, so an unusable argument
         # still reports itself rather than whatever the reader does next.
@@ -350,6 +364,7 @@ class StrategyDataView:
         instrument for nothing it reads.
         """
 
+        self.require_timeframe(timeframe)
         return (pair, timeframe) in self._analyzed
 
     def get_analyzed_dataframe(
@@ -407,6 +422,7 @@ class StrategyDataView:
     ) -> tuple[_AnalyzedSnapshot | None, datetime]:
         """Validate a read's arguments and find its snapshot, in that order."""
 
+        self.require_timeframe(timeframe)
         if type(timeframe) is not str:
             parse_timeframe(timeframe)
         analyzed = self._analyzed.get((pair, timeframe))

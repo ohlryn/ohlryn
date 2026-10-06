@@ -452,7 +452,7 @@ def test_live_order_policy_is_not_part_of_the_backtest_attestation(tmp_path: Pat
     [
         ({"calendar": "us_rth"}, True),
         ({"data_requirements": {"primary_timeframe": "4h", "required_history_bars": 200}}, True),
-        ({"data_requirements": {"primary_timeframe": "1h", "required_history_bars": 400}}, False),
+        ({"data_requirements": {"primary_timeframe": "1h", "required_history_bars": 400}}, True),
         (
             {
                 "data_requirements": {
@@ -461,12 +461,12 @@ def test_live_order_policy_is_not_part_of_the_backtest_attestation(tmp_path: Pat
                     "required_history_bars": 200,
                 }
             },
-            False,
+            True,
         ),
     ],
     ids=["calendar", "primary-timeframe", "history", "informative-timeframe"],
 )
-def test_backtest_attestation_covers_timeframe_and_calendar_but_not_history_or_series(
+def test_backtest_attestation_covers_calendar_and_all_data_requirements(
     tmp_path: Path, change: dict, refused: bool
 ) -> None:
     from ohlryn.application.live.errors import LiveVerificationError
@@ -479,21 +479,21 @@ def test_backtest_attestation_covers_timeframe_and_calendar_but_not_history_or_s
     if requirements is not None:
         document["strategies"][0]["timeframe"] = requirements["primary_timeframe"]
         document["strategies"][0]["required_history_bars"] = requirements["required_history_bars"]
-        document["strategies"][0]["live"]["informative_timeframes"] = requirements.get(
+        document["strategies"][0]["informative_timeframes"] = requirements.get(
             "informative_timeframes", []
         )
     path.write_text(json.dumps(document))
 
     if refused:
-        with pytest.raises(LiveVerificationError, match="timeframe or calendar"):
+        with pytest.raises(LiveVerificationError, match="data requirements or calendar"):
             compose_live_run(load_live_run_config(path))
     else:
         assert compose_live_run(load_live_run_config(path)).gate.orders_enabled
 
 
-def test_a_run_published_with_history_in_its_live_block_still_verifies(tmp_path: Path) -> None:
-    # Runs published before the history depth became a strategy setting state
-    # it in the nested live block; the receipts naming them stay good.
+def test_a_legacy_run_requires_reverification_after_data_contract_migration(tmp_path: Path) -> None:
+    from ohlryn.application.live.errors import LiveVerificationError
+
     composition = _authorized_composition(tmp_path)
     path = tmp_path / "runs" / "verified" / "manifest.json"
     manifest = json.loads(path.read_text())
@@ -501,7 +501,8 @@ def test_a_run_published_with_history_in_its_live_block_still_verifies(tmp_path:
     entry["live"] = {"required_history_bars": entry.pop("required_history_bars")}
     path.write_text(json.dumps(manifest))
 
-    assert compose_live_run(composition.config).gate.orders_enabled
+    with pytest.raises(LiveVerificationError, match="back-test this bot document again"):
+        compose_live_run(composition.config)
 
 
 _INFORMATIVE = ["4h", "1d"]
@@ -509,23 +510,19 @@ _HISTORY_MAP = {"1h": 6000, "4h": 150, "1d": 80}
 
 
 def _with_informative_history(tmp_path: Path, budget: int | dict[str, int]):
-    """An authorized run whose live document adds informative series.
-
-    The run's resolved spec states the history budget beside ``timeframe`` and
-    never states ``live.informative_timeframes``, which is live-only; the bot
-    document being deployed states both.
-    """
+    """An authorized run and bot declaring identical common informative inputs."""
 
     composition = _authorized_composition(tmp_path)
     path = composition.config.config_path
     document = json.loads(path.read_text())
     document["strategies"][0]["required_history_bars"] = budget
-    document["strategies"][0]["live"]["informative_timeframes"] = _INFORMATIVE
+    document["strategies"][0]["informative_timeframes"] = _INFORMATIVE
     path.write_text(json.dumps(document))
     manifest_path = tmp_path / "runs" / "verified" / "manifest.json"
     manifest = json.loads(manifest_path.read_text())
     (entry,) = manifest["spec"]["strategies"]
     entry["required_history_bars"] = budget
+    entry["informative_timeframes"] = _INFORMATIVE
     manifest_path.write_text(json.dumps(manifest))
     return path, manifest_path
 

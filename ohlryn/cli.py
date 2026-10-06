@@ -1383,6 +1383,7 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
     """
 
     from ohlryn.backtest.engine.data import resolve_data_file
+    from ohlryn.strategy_data import strategy_data_requirements
 
     data = dict(spec.data)  # type: ignore[attr-defined]
     exchange = str(data.get("exchange", ""))
@@ -1390,7 +1391,8 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
     complete = True
     for strategy in spec.strategies:  # type: ignore[attr-defined]
         payload = dict(strategy.payload)
-        timeframe = str(payload.get("timeframe", ""))
+        requirements = strategy_data_requirements(payload)
+        timeframe = requirements.primary_timeframe
         source = payload.get("data")
         strategy_exchange = (
             source.get("exchange", exchange) if isinstance(source, Mapping) else exchange
@@ -1398,21 +1400,22 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
         strategy_market_type = "stock" if strategy_exchange == "us" else "crypto"
         print(f"  strategy {payload.get('id')!r} -> {payload.get('class_name')} @ {timeframe}")
         for instrument in payload.get("instrument_ids") or ():
-            try:
-                candles = resolve_data_file(
-                    str(instrument),
-                    timeframe,
-                    data_dir=data_dir,
-                    exchange=strategy_exchange,
-                    market_type=strategy_market_type,
-                )
-            except ValueError as exc:
-                print(f"    {instrument}: cannot resolve a candle path -- {exc}")
-                complete = False
-                continue
-            found = candles.exists()
-            complete = complete and found
-            print(f"    {'ok     ' if found else 'MISSING'} {instrument}  {candles}")
+            for timeframe in requirements.timeframes:
+                try:
+                    candles = resolve_data_file(
+                        str(instrument),
+                        timeframe,
+                        data_dir=data_dir,
+                        exchange=strategy_exchange,
+                        market_type=strategy_market_type,
+                    )
+                except ValueError as exc:
+                    print(f"    {instrument}: cannot resolve a candle path -- {exc}")
+                    complete = False
+                    continue
+                found = candles.exists()
+                complete = complete and found
+                print(f"    {'ok     ' if found else 'MISSING'} {instrument}  {candles}")
     return complete
 
 

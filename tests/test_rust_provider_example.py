@@ -143,3 +143,59 @@ def test_what_the_port_cannot_run_is_refused_before_it_runs(installed, tmp_path,
     assert failure.value.code == "unsupported_spec"
     assert expected in str(failure.value)
     assert not (tmp_path / "parity").exists()
+
+
+def test_declared_informative_series_are_required_on_both_engines(installed, tmp_path):
+    document = _document()
+    document["strategies"][0]["informative_timeframes"] = ["4d"]
+    for engine in ("python", "rust"):
+        with pytest.raises((BackendError, ValueError, FileNotFoundError)):
+            _run(document, tmp_path / engine, engine)
+
+
+def test_informative_inputs_affect_both_engine_attestations(installed, tmp_path):
+    import shutil
+
+    import pandas as pd
+
+    from ohlryn.backtest.data_paths import resolve_data_file
+
+    data = tmp_path / "data"
+    shutil.copytree(DATA, data)
+    document = _document()
+    document["strategies"] = [document["strategies"][0]]
+    entry = document["strategies"][0]
+    entry["informative_timeframes"] = ["4d"]
+    entry["required_history_bars"] = {"1d": 1500, "4d": 1200}
+    pair = entry["instruments"][0]
+    source = resolve_data_file(
+        pair, "1d", data_dir=data, exchange="demo-venue", market_type="crypto"
+    )
+    target = resolve_data_file(
+        pair, "4d", data_dir=data, exchange="demo-venue", market_type="crypto"
+    )
+    frame = pd.read_feather(source).iloc[::4].reset_index(drop=True)
+    frame.to_feather(target)
+
+    def run(engine, label):
+        return run_backtest(
+            load_backtest_spec(json.dumps(document)),
+            config_root=EXAMPLE,
+            data_dir=data,
+            output_root=tmp_path / label,
+            engine=engine,
+            run_id="parity",
+            created_at=CREATED,
+        ).artifact
+
+    before = {engine: run(engine, "before-" + engine) for engine in ("python", "rust")}
+    frame.loc[0, "close"] += 0.25
+    frame.to_feather(target)
+    after = {engine: run(engine, "after-" + engine) for engine in ("python", "rust")}
+    for engine in before:
+        assert before[engine].manifest.data_fingerprints != after[engine].manifest.data_fingerprints
+    assert len(before["python"].equity.records) == len(before["rust"].equity.records)
+    for left, right in zip(
+        before["python"].equity.records, before["rust"].equity.records, strict=True
+    ):
+        assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8)

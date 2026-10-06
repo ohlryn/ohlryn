@@ -68,6 +68,7 @@ from ohlryn.strategy import (
     StrategyLoader,
     WorkspaceStrategySource,
 )
+from ohlryn.strategy_data import strategy_data_requirements
 
 # What a `data` profile may say on this path. `dir` and the run window are
 # optional because both have an honest answer without the caller: the config's
@@ -104,7 +105,8 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         # Accepted rather than refused because one document describes one bot:
         # a simulation that rejected the fields its own deployment needs would
         # send the author back to keeping two of them.
-        "data_requirements",
+        "informative_timeframes",
+        "event_timing",
         "margin",
         "safety_limits",
         "verified_run",
@@ -359,77 +361,12 @@ def _located(config_root: Path, declared: object, label: str) -> Path:
         raise EngineAssemblyError(str(exc)) from exc
 
 
-def _declared_timeframe(declared: Mapping[str, Any]) -> Any:
-    """The candle this strategy runs on, in whichever of the two spellings it used.
-
-    ``timeframe`` is the short spelling and the only one a simulation ever
-    needed: it holds the whole series, so a history depth is a number it can
-    always satisfy. A strategy that will also be deployed states
-    ``data_requirements``, because a live run cannot -- it waits for bars, and
-    has to be told how many. Both name the same candle, and reading either here
-    is what lets one document describe one bot.
-
-    Stating both is refused rather than resolved. They are one fact, and the
-    two modes read them in opposite order -- a simulation would run the short
-    spelling while the deployment ran the other -- so a document that says both
-    is a document whose two modes disagree.
-    """
-
-    stated = declared.get("timeframe")
-    requirements = declared.get("data_requirements")
-    if stated is not None and isinstance(requirements, Mapping):
-        primary = requirements.get("primary_timeframe")
-        if primary is not None and primary != stated:
-            raise EngineAssemblyError(
-                f"strategy states timeframe {stated!r} and data_requirements."
-                f"primary_timeframe {primary!r}; they name one candle, so state it once"
-            )
-    if stated is not None:
-        return stated
-    if isinstance(requirements, Mapping):
-        return requirements.get("primary_timeframe")
-    return None
-
-
-def _history_bars(
-    payload: Mapping[str, Any], requirements: Mapping[str, Any], informative: tuple[str, ...]
-) -> int | dict[str, int]:
-    """The history this run loads before its start, for the timeframes it reads.
-
-    A per-timeframe statement may also name timeframes only a live run fetches;
-    a simulation takes the ones it reads and needs each of those named.
-    """
-
-    if "required_history_bars" in payload and "required_history_bars" in requirements:
-        raise EngineAssemblyError(
-            "strategy states required_history_bars and data_requirements."
-            "required_history_bars; state it once"
-        )
-    value = _plain(
-        payload.get("required_history_bars", requirements.get("required_history_bars", 0))
-    )
-    if not isinstance(value, dict):
-        return value
-    timeframes = (payload["timeframe"], *informative)
-    missing = [timeframe for timeframe in timeframes if timeframe not in value]
-    if missing:
-        raise EngineAssemblyError(f"required_history_bars names no value for {missing}")
-    return {timeframe: value[timeframe] for timeframe in timeframes}
-
-
 def declared_history_bars(payload: Mapping[str, Any]) -> dict[str, int]:
-    """The history one strategy entry asks for, per timeframe a simulation reads.
-
-    What the entry states, before the engine's own floor: the number a plan
-    has to agree with when it reserves history for the same strategy.
-    """
-
-    requirements = payload.get("data_requirements") or {}
-    informative = tuple(requirements.get("informative_timeframes", ()))
-    value = _history_bars(payload, requirements, informative)
-    if isinstance(value, dict):
-        return value
-    return dict.fromkeys((payload["timeframe"], *informative), value)
+    """Declared history targets, before the common 1000-bar floor."""
+    try:
+        return dict(strategy_data_requirements(payload).required_history_bars)
+    except ValueError as exc:
+        raise EngineAssemblyError(str(exc)) from exc
 
 
 def _rate(component: Any) -> float:
@@ -440,7 +377,10 @@ def _strategy_payload(
     payload: Mapping[str, Any], *, instruments: tuple[InstrumentSpec, ...]
 ) -> dict[str, Any]:
     declared = dict(payload)
-    declared.setdefault("timeframe", _declared_timeframe(declared))
+    try:
+        strategy_data_requirements(declared)
+    except ValueError as exc:
+        raise EngineAssemblyError(str(exc)) from exc
     missing = sorted(_REQUIRED_STRATEGY_FIELDS - set(declared))
     if missing:
         raise EngineAssemblyError(f"strategy config requires field: {missing[0]}")
@@ -681,14 +621,13 @@ def _strategy_run(
         ]
     source = payload.get("data") or {}
     source_exchange = source.get("exchange")
-    requirements = payload.get("data_requirements") or {}
-    informative = tuple(requirements.get("informative_timeframes", ()))
+    requirements = strategy_data_requirements(payload)
     return StrategyRun(
         timeframe=payload["timeframe"],
         pairs=list(payload["instrument_ids"]),
         strategy_cls=strategy_types[payload["class_name"]],
-        informative_timeframes=informative,
-        required_history_bars=_history_bars(payload, requirements, informative),
+        informative_timeframes=requirements.informative_timeframes,
+        required_history_bars=dict(requirements.required_history_bars),
         strategy_params=parameters or None,
         pair_params=_plain(payload.get("pair_params") or {}) or None,
         capital_weight=float(payload.get("capital_weight", 1.0)),

@@ -171,7 +171,7 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
     "timeframe": "1h",
     "required_history_bars": 200,
-    "live": {"informative_timeframes": []},
+    "informative_timeframes": [],
     "strategy_params": {"lookback": 20, "stake_amount": 100.0},
     "capital_weight": 1.0
   }]
@@ -302,8 +302,8 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
   "calendar": "always_open",
   "timeframe": "1h",
   "required_history_bars": 200,
+  "informative_timeframes": [],
   "live": {
-    "informative_timeframes": [],
     "stop_loss": "both"
   },
   "capital_weight": 1.0
@@ -318,13 +318,17 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `instruments` | 무엇을 거래하는가. canonical `BASE/QUOTE`/`BASE/QUOTE:QUOTE` 형태의 bare id이거나 완전한 instrument 객체 |
 | `calendar` | 어떤 세션에서 거래할 수 있는가. 기본값 `always_open` |
 | `timeframe` | backtest와 live 실행이 함께 결정 근거로 쓰는 캔들 |
-| `live.informative_timeframes` | live acquisition이 함께 읽는 더 굵은 프레임. 각 frame의 선언된 history budget으로 갱신된다 |
+| `informative_timeframes` | 라이브·Python/Rust 백테스트·후보 검증·Reference가 함께 읽는 보조 봉. 각 frame의 선언된 history budget으로 갱신된다 |
 | `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 이만큼 보유하고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
 | `capital_weight` | 계정 지갑 잔고(미실현 손익 제외) 중 이 전략이 진입 크기 기준으로 쓰는 비율. run이 계정을 읽을 때마다(`stream_safety_net_seconds`, 기본 5분) 다시 반영된다 |
 | `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
 | `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
 | `live.stop_loss` | 이 전략의 stop을 어디서 강제하는가: `local`·`venue`·`both`. 기본값 `local` |
 | `live.take_profit` | target에 대해 같은 것 |
+
+`timeframe`, `informative_timeframes`, `required_history_bars`는 전략 공통 입력이다. 저장소나 다른 전략의 cache에 데이터가 있어도, 이 전략이 선언하지 않은 candle timeframe 요청은 데이터 제공 전에 오류로 거부한다. 이미 제공받은 봉을 전략 내부에서 재집계하는 계산은 저장 시리즈 요청이 아니다. `data_requirements`와 `live.informative_timeframes`는 migration 오류로 거부하며, 같은 값의 중복 선언도 허용하지 않는다. 기존 `primary_timeframe`은 `timeframe`으로, 나머지 데이터 항목은 그 옆으로 옮긴다. 이벤트 시점을 명시하려면 공통 `event_timing: "closed-candle-only"`만 지원한다. 이력 기본 floor `max(1000, 값)`과 calendar 필터 뒤 봉 수 계산은 그대로다.
+
+엔진과 설정을 함께 갱신하고, 새 보조 봉을 포함해 백테스트·후보 검증 run을 다시 만든 뒤 배포한다. Rust provider도 새 엔진으로 rebuild한다. 이전 Reference identity와 checkpoint/flat-resume은 재사용하지 않고 full refresh한다. 15m이 최신이어도 1h·4h가 누락되거나 오래됐으면 Reference는 unavailable 또는 stale이다. 코드 검증이 운영 다운로드·배포·실거래 대조를 완료했다는 뜻은 아니다.
 
 ### 전략별 거래소 손절의 범위
 
@@ -415,8 +419,8 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
       "params": {"lookback": 30}
     }],
     "required_history_bars": {"1h": 200, "4h": 100, "1d": 80},
+    "informative_timeframes": ["4h", "1d"],
     "live": {
-      "informative_timeframes": ["4h", "1d"],
       "instrument_universe": {
         "source": "exchange", "quote": "USDT", "contract": "perpetual",
         "status": "trading", "refresh_interval_seconds": 300
@@ -831,11 +835,11 @@ candidate에는 배포용 불변 snapshot만 담긴다. Candidate 선택은 mani
 
 이미 만든 백테스트 실행 디렉터리다. 조립 시 manifest의 엔진 version 문자열과
 전략 source digest를 대조한다. resolved `spec` object가 있으면 strategy params,
-종목별 params, inline schedule, 고정 historical instruments, timeframe, calendar도
+종목별 params, inline schedule, 고정 historical instruments, timeframe, 보조 봉·이력 예산·event timing, calendar도
 비교한다. 이 검사 항목이 다르면 시작을 거부한다.
 
-계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin과 nested
-live data·universe·order-policy 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
+계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin과
+live universe·order-policy 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
 aggregate도 저장 aggregate와 대조하지 않는다. resolved `spec` object가 없는
 legacy manifest는 resolved-config 비교 자체를 건너뛴다. 현재 backtest artifact를
 사용하고 나머지 입력은 명시적으로 검토해야 한다. `live doctor`가 fingerprint를

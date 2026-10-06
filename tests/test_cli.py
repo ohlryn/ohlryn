@@ -864,3 +864,16 @@ def test_the_parser_answers_without_a_subcommand(argv: list[str]) -> None:
         assert exit_info.value.code == 0
     else:
         assert main(argv) == 0
+
+
+def test_doctor_refuses_a_missing_declared_informative_series(tmp_path, capsys):
+    from ohlryn.config import parse_jsonc
+
+    example = _EXAMPLES / "guide-walkthrough"
+    document = parse_jsonc((example / "config.jsonc").read_text())
+    document["workspace"]["path"] = str(example / "workspace")
+    document["strategies"][0]["informative_timeframes"] = ["4d"]
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps(document))
+    assert main(["doctor", "--config", str(config), "--data", str(example / "data")]) == 1
+    assert "4d" in capsys.readouterr().out

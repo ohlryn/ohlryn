@@ -396,7 +396,12 @@ class Backtester:
                 strategy_run.market_type or market_type,
                 strategy_run.exchange or exchange,
             )
-            proxy = StrategyDataProxy(self.data_provider, strategy_run.calendar, run_source)
+            proxy = StrategyDataProxy(
+                self.data_provider,
+                strategy_run.calendar,
+                run_source,
+                timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
+            )
 
             strategy_instance = strategy_run.strategy_cls(
                 timeframe=strategy_run.timeframe,
@@ -423,7 +428,10 @@ class Backtester:
                 if pair in pair_params:
                     # A pair with its own overrides gets its own instance.
                     pair_proxy = StrategyDataProxy(
-                        self.data_provider, strategy_run.calendar, run_source
+                        self.data_provider,
+                        strategy_run.calendar,
+                        run_source,
+                        timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
                     )
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,
@@ -1393,6 +1401,19 @@ class Backtester:
                     raise
                 session.decline(str(exc))
                 session = None
+
+        # Every declared input belongs to this run, even when an indicator does
+        # not happen to ask the provider for it. Load it before publishing an
+        # attestation so missing/stale informative input cannot go unobserved.
+        for index, run in enumerate(self.strategy_runs):
+            sid = run.strategy_id or f"strategy_{index}"
+            for pair in run.pairs:
+                strategy = self.strategy_map[(pair, sid)]
+                if strategy.dp.load_ohlcv_data(pair, run.timeframe).empty:
+                    continue
+                for timeframe in run.informative_timeframes:
+                    if strategy.dp.load_ohlcv_data(pair, timeframe).empty:
+                        raise ValueError(f"missing informative candles for {pair} {timeframe}")
 
         if status_callback:
             status_callback("Loading data and calculating indicators...")

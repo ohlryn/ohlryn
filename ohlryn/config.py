@@ -39,6 +39,7 @@ from ohlryn.backtest.spec import (
     _coerce_instrument,
     _validate_container_nesting,
 )
+from ohlryn.strategy_data import reject_legacy_data_declarations, strategy_data_requirements
 
 __all__ = [
     "MAX_INTEGER_DIGITS",
@@ -239,7 +240,6 @@ _OPAQUE_PROFILE_FIELDS = _PROFILE_FIELDS - _REQUIRED_PROFILE_FIELDS
 # property of the exchange, so neither is repeated in every strategy document.
 _STRATEGY_LIVE_FIELDS = frozenset(
     {
-        "informative_timeframes",
         "instrument_universe",
         "safety_limits",
         "verified_run",
@@ -612,6 +612,14 @@ def _load_strategy_payload(value: object, label: str) -> StrategyConfig:
         if type(exchange) is not str or not exchange.strip():
             raise SpecValidationError(f"{label} data exchange must be a non-empty string")
         payload["data"] = {"exchange": exchange.strip()}
+    try:
+        reject_legacy_data_declarations(payload, label=label)
+        # The spec layer also carries opaque payloads for alternate backends.
+        # Runnable canonical strategies state timeframe; assembly requires it.
+        if "timeframe" in payload:
+            strategy_data_requirements(payload, label=label)
+    except ValueError as exc:
+        raise SpecValidationError(str(exc)) from exc
     old_flat = sorted(set(payload) & _OLD_FLAT_STRATEGY_LIVE_FIELDS)
     if old_flat:
         raise SpecValidationError(f"unknown {label} field: {old_flat[0]}")

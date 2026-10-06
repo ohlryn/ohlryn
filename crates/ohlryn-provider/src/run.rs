@@ -43,6 +43,8 @@ struct Entry {
     id: String,
     instrument_ids: Vec<String>,
     timeframe: String,
+    #[serde(default)]
+    informative_timeframes: Vec<String>,
     parameters: serde_json::Value,
     capital_weight: f64,
     /// Half-open windows `[start_ms, end_ms)` Ohlryn validated; empty without a schedule.
@@ -261,6 +263,16 @@ fn candle_inputs(entries: usize, columns: Vec<CandleInput>) -> Result<Vec<HashMa
         .collect()
 }
 
+fn require_informative_declaration(strategy: &dyn IStrategy, primary: &str, configured: &[String]) -> Result<()> {
+    let resampled = strategy.resampled_informative_timeframes();
+    for tf in strategy.informative_timeframes() {
+        if tf != primary && !resampled.contains(&tf) && !configured.iter().any(|value| value == tf) {
+            return Err(Error::input(format!("undeclared informative timeframe {tf}; add it to informative_timeframes")));
+        }
+    }
+    Ok(())
+}
+
 /// The base frame with every informative timeframe the strategy reads,
 /// computed with the strategy's current parameters and joined.
 ///
@@ -276,8 +288,20 @@ fn merged_frame(
     informative: &BTreeMap<String, DataFrame>,
 ) -> Result<DataFrame> {
     let mut frame = base.clone();
-    for tf in strategy.informative_timeframes() {
-        let mut inf = if strategy.resampled_informative_timeframes().contains(&tf) {
+    let mut timeframes: Vec<String> = informative.keys().cloned().collect();
+    for tf in strategy.resampled_informative_timeframes() {
+        if !timeframes.iter().any(|value| value == tf) {
+            timeframes.push(tf.to_string());
+        }
+    }
+    if strategy.informative_timeframes().contains(&timeframe) {
+        timeframes.push(timeframe.to_string());
+    }
+    for tf in &timeframes {
+        let tf = tf.as_str();
+        let mut inf = if tf == timeframe {
+            base.clone()
+        } else if strategy.resampled_informative_timeframes().contains(&tf) {
             data::resample_ohlcv(base, tf)
         } else {
             informative
@@ -446,6 +470,7 @@ pub fn run_resolved(
     let mut variants: HashMap<(usize, String, String), DataFrame> = HashMap::new();
     for (si, ((strategy, entry), mut candles)) in strategy_pairs.iter().zip(inputs).enumerate() {
         let timeframe = entry.timeframe.as_deref().expect("every entry has a timeframe");
+        require_informative_declaration(*strategy, timeframe, &run.entries[si].informative_timeframes)?;
         // Raw candles are kept so that every schedule variant is rebuilt from the same input.
         let mut raw: RawFrames = Vec::new();
         for pair in &entry.pairs {
@@ -458,12 +483,19 @@ pub fn run_resolved(
             let mut informative = BTreeMap::new();
             let mut supplied = input.informative;
             let resampled = strategy.resampled_informative_timeframes();
-            for tf in strategy.informative_timeframes() {
+            let mut timeframes = run.entries[si].informative_timeframes.clone();
+            for tf in &resampled {
+                if !timeframes.iter().any(|value| value == tf) {
+                    timeframes.push(tf.to_string());
+                }
+            }
+            for tf in &timeframes {
+                let tf = tf.as_str();
                 input_hash.update(tf.as_bytes());
                 input_hash.update([0]);
-                if resampled.contains(&tf) {
-                    // Derived from the base frame already hashed; the marker keeps a
-                    // stored file and a resample from attesting the same inputs.
+                if !run.entries[si].informative_timeframes.iter().any(|configured| configured == tf) {
+                    // Internal-only resamples have no stored input. A timeframe
+                    // also declared in config must be read and hashed below.
                     input_hash.update(b"resampled-from-base");
                     continue;
                 }
@@ -602,8 +634,8 @@ pub fn run_resolved_variants(
         catalog.create(&entry.class_name, &serde_json::Value::Object(params.clone()))
     };
     let representative = create(&input.variants[0]).map_err(Error::Input)?;
-    let informative_timeframes: Vec<String> =
-        representative.informative_timeframes().iter().map(|s| s.to_string()).collect();
+    require_informative_declaration(representative.as_ref(), &entry.timeframe, &entry.informative_timeframes)?;
+    let informative_timeframes = entry.informative_timeframes.clone();
     let resampled: Vec<String> =
         representative.resampled_informative_timeframes().iter().map(|s| s.to_string()).collect();
 
@@ -615,9 +647,6 @@ pub fn run_resolved_variants(
         let mut supplied = input.informative;
         let mut informative = BTreeMap::new();
         for tf in &informative_timeframes {
-            if resampled.contains(tf) {
-                continue;
-            }
             let inf = supplied
                 .remove(tf)
                 .ok_or_else(|| Error::input(format!("no informative candles for {pair} {tf}")))?
@@ -667,10 +696,11 @@ pub fn run_resolved_variants(
         .into_par_iter()
         .map(|(key, params)| {
             let strategy = create(params)?;
-            if strategy.informative_timeframes().iter().map(|s| s.to_string()).collect::<Vec<_>>()
-                != informative_timeframes
+            if strategy.informative_timeframes().iter().any(|tf|
+                *tf != timeframe.as_str() && !informative_timeframes.iter().any(|configured| configured == tf)
+                && !resampled.iter().any(|derived| derived == tf))
             {
-                return Err("variants must read the same informative timeframes".to_string());
+                return Err("variants require undeclared informative timeframes".to_string());
             }
             let mut frames = HashMap::new();
             for (pair, base, informative) in &raw {

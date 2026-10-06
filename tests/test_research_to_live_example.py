@@ -50,15 +50,16 @@ def test_research_publishes_the_training_winner_and_keeps_orders_disabled(
     require_verified(config.strategies, config.workspace, config.execution_policy)
 
 
-def test_published_run_does_not_attest_changed_history_depth(
-    research_output: Path, tmp_path: Path
-) -> None:
+def test_published_run_refuses_changed_history_depth(research_output: Path, tmp_path: Path) -> None:
     document = json.loads((research_output / "bot.json").read_text())
     document["strategies"][0]["required_history_bars"] = 400
     path = tmp_path / "changed.json"
     path.write_text(json.dumps(document))
     config = load_live_run_config(path)
-    require_verified(config.strategies, config.workspace, config.execution_policy)
+    from ohlryn.application.live.errors import LiveVerificationError
+
+    with pytest.raises(LiveVerificationError, match="data requirements"):
+        require_verified(config.strategies, config.workspace, config.execution_policy)
 
 
 def test_research_can_use_supplied_local_data(research_output: Path, tmp_path: Path) -> None:

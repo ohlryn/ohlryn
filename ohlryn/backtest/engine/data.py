@@ -916,6 +916,7 @@ class StrategyDataProxy:
         delegate: HistoricalDataSource,
         calendar: str | None = None,
         source: tuple[MarketType, str] | None = None,
+        timeframes: tuple[str, ...] | None = None,
     ) -> None:
         self._delegate = delegate
         self._source = source
@@ -928,6 +929,7 @@ class StrategyDataProxy:
         self._view = StrategyDataView(
             self._reader,
             clock=lambda: _LATEST_UTC if self._market_time is None else self._market_time,
+            timeframes=timeframes,
         )
         self._raw_keys: set[tuple[str, str]] = set()
         self.dataframes: MutableMapping[tuple[str, str], pd.DataFrame] = _AnalyzedFrameStore(self)
@@ -967,6 +969,7 @@ class StrategyDataProxy:
 
     def load_ohlcv_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         """Load shared raw candles through the canonical frame seam."""
+        self._view.require_timeframe(timeframe)
         if self._source is not None and pair not in self._delegate.traded_pairs:
             market_type, exchange = self._source
             path = resolve_data_file(

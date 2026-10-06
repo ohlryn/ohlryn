@@ -19,6 +19,7 @@ from threading import Event, Lock, Thread
 from ohlryn.application.live.candidate_progress import emit_event
 from ohlryn.backtest.data_paths import resolve_data_file, resolve_series_file
 from ohlryn.config import load_backtest_spec_file, parse_jsonc
+from ohlryn.strategy_data import strategy_data_requirements
 
 #: Instruments checked at once, on a venue whose request budget every download in
 #: the process shares. There the budget, not this, bounds how fast the venue is
@@ -72,13 +73,9 @@ def _requirements(
     for entry in document["strategies"]:
         if "instrument_universe" in entry:
             raise ValueError("candidate data preparation requires fixed strategy instruments")
-        requirements = entry.get("data_requirements") or {}
+        requirements = strategy_data_requirements(entry)
         live = entry.get("live") or {}
-        timeframes = {
-            requirements.get("primary_timeframe", entry["timeframe"]),
-            *requirements.get("informative_timeframes", ()),
-            *live.get("informative_timeframes", ()),
-        }
+        timeframes = requirements.timeframes
         pairs = {_instrument_id(item) for item in entry["instruments"]}
         if live.get("instrument_universe"):
             universes.append(pairs)

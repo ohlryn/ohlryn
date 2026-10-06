@@ -53,7 +53,7 @@ def refresh(tmp_path, monkeypatch):
         path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
         frame = read_stored_candles(path)
         return CandleAcquisitionResult(
-            path, frame[frame["date"] + pd.Timedelta(hours=1) <= as_of], False
+            path, frame[frame["date"] + pd.Timedelta(timeframe) <= as_of], False
         )
 
     monkeypatch.setattr(reference_producer, "ensure_candle_coverage", coverage)
@@ -270,3 +270,23 @@ def test_a_flat_point_from_a_run_without_one_replays_everything(refresh):
     result, _ = refresh(524)
 
     assert (result.state, result.reason) == ("FULL_SUCCESS", "flat_point_none")
+
+
+def test_common_informative_declaration_is_acquired_and_invalidates_flat_resume(refresh):
+    from ohlryn.acquisition.store import resolve_candle_destination
+
+    _store(refresh.data_dir, 900)
+    first, original = refresh(500)
+    assert original["refresh"]["flat_point"] is not None
+    primary = resolve_candle_destination(_PAIR, "1h", data_dir=refresh.data_dir, venue="binance")
+    informative = resolve_candle_destination(
+        _PAIR, "4h", data_dir=refresh.data_dir, venue="binance"
+    )
+    pd.read_feather(primary).iloc[::4].reset_index(drop=True).to_feather(informative)
+    changed, artifact = refresh(
+        524, informative_timeframes=["4h"], required_history_bars={"1h": 200, "4h": 1200}
+    )
+    assert changed.state == "FULL_SUCCESS"
+    assert {row["timeframe"] for row in artifact["coverage"]["series"]} == {"1h", "4h"}
+    assert artifact["identity"]["fingerprint"] != original["identity"]["fingerprint"]
+    assert artifact["refresh"]["generation_id"] != original["refresh"]["generation_id"]

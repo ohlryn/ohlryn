@@ -29,7 +29,6 @@ def _converted_example() -> dict[str, object]:
     data.pop("market_type", None)
     strategy = document["strategies"][0]
     strategy["live"] = {
-        "informative_timeframes": ["4h"],
         "stop_loss": "local",
         "take_profit": "local",
         "entry_lead_seconds": 7,
@@ -42,8 +41,8 @@ def _new_bot_document() -> dict[str, object]:
     document["data"] = {"exchange": "demo"}
     strategy = document["strategies"][0]
     strategy["required_history_bars"] = {"1h": 200, "4h": 50}
+    strategy["informative_timeframes"] = ["4h"]
     strategy["live"] = {
-        "informative_timeframes": ["4h"],
         "stop_loss": "venue",
         "take_profit": "both",
         "entry_lead_seconds": 7,
@@ -156,7 +155,6 @@ def test_strategy_document_refuses_unknown_live_fields() -> None:
     "field",
     [
         "data_requirements",
-        "informative_timeframes",
         "instrument_universe",
         "safety_limits",
         "verified_run",
@@ -170,7 +168,7 @@ def test_strategy_document_refuses_old_flat_live_fields(field: str) -> None:
     document = _converted_example()
     document["strategies"][0][field] = {}
 
-    with pytest.raises(SpecValidationError, match=rf"unknown strategies item field: {field}"):
+    with pytest.raises(SpecValidationError, match=field):
         load_backtest_spec(json.dumps(document))
 
 
