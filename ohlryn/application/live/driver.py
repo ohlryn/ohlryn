@@ -1054,6 +1054,17 @@ class LiveStrategyDriver:
             commands.extend(await self._rank_and_enter(context))
         return tuple(commands)
 
+    @property
+    def decides_from_the_account(self) -> bool:
+        """Whether this strategy's decision reads the whole account, not its own part.
+
+        A portfolio target does: it compares the venue's net position with every
+        strategy's ledger, and reserves margin against every pending order. The
+        runner then lets it decide only between other strategies' submissions.
+        """
+
+        return bool(self._default_strategy.portfolio_rebalance_enable)
+
     def portfolio_resume_token(self):
         state = self._portfolio.state or {}
         return (

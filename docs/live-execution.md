@@ -404,6 +404,47 @@ Not shared: analysed frames, the moment a strategy's reads are bounded by
 (including its entry lead), and the frame a strategy is handed, which is a copy
 of read-only candle columns.
 
+## Strategies decide side by side
+
+A tick asks every strategy at once. Reading candles and deciding do not wait on
+another strategy's reads, decision or orders, so the last strategy in a bot no
+longer decides after every other one has read, decided and submitted.
+
+Submitting is one strategy at a time, in the order decisions end. The gate an
+order passes -- account limits, leverage on the same instrument, the safety
+latch, the rejection streak -- reads what the account holds and has already
+asked for, so each strategy's orders go through it after the previous
+strategy's, and that strategy's fills are protected before the next one's
+orders are let in. A strategy whose decision ends first does not wait for the
+slowest one. When an account limit is nearly full, which strategy gets in first
+therefore depends on how fast each decided that tick, where a backtest walks
+strategies in a fixed order.
+
+One strategy failing to decide costs only its own orders. A submission that
+breaks -- including protecting the fills it made -- still fails the tick, and no strategy still waiting for its turn submits
+on the way down: what broke may be what keeps entries closed, such as a safety
+halt that could not be recorded.
+
+A pause that lands while a tick is under way asks no strategy that has not
+started deciding; what the others answer is still sent, entries excepted.
+
+A portfolio target is the exception to deciding side by side. Its decision
+reads the whole account -- the venue's net position against every strategy's
+ledger, the balance, the margin every pending order reserves -- so it decides
+inside a submission turn, between other strategies' submissions, and submits
+in the same turn. In a bot that runs one, the other strategies still decide
+side by side, but a strategy that finishes while the portfolio target is
+deciding waits for that turn before it submits.
+
+Everything else a strategy reads and writes while deciding is its own: its
+positions and round trips in the ledger, its orders in the order book, and its
+trade-store records (the store writes one call at a time) are keyed by
+strategy, and a strategy's orders reach the venue only through a submission
+turn. Orders the run sends outside a tick do not take a turn: a decrease
+resumed once an order settles, and an operator's order command, which is
+carried out inside its request. A portfolio target's decision can still meet
+those, as it could before strategies decided side by side.
+
 ## Reading stored files and memory
 
 A live process reads the stored candle files (feather, one file per series) for

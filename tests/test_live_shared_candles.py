@@ -240,6 +240,43 @@ async def test_a_lead_window_still_reads_every_tick_once_for_every_strategy() ->
         assert Counter(venue.reads) == Counter(dict.fromkeys(every_series, ticks))
 
 
+@pytest.mark.parametrize("side_by_side", [True, False])
+async def test_strategies_with_different_leads_share_each_ticks_read(side_by_side: bool) -> None:
+    """Seven seconds early and five: one read per tick, not one per strategy.
+
+    Before the five-second window opens only the seven-second strategy wants the
+    candle still forming; the other holds the candle before it and asks for
+    nothing. Once both windows are open, the read made for the tick is both
+    strategies'. Side by side the two asks meet in one read in flight; one after
+    the other, the second finds the tick's read already made.
+    """
+
+    frame = _sixteen_hours()
+    venue = _Venue(frame)
+    run = _Run(venue)
+    cache = LiveCandleCache()
+    seven = _driver("seven", cache, PAIRS, lead=7.0)
+    five = _driver("five", cache, PAIRS, lead=5.0)
+    await run.start(seven, five, now=frame.index[-1].to_pydatetime() + timedelta(seconds=1))
+    every_series = Counter((pair, label) for pair in PAIRS for label in ("1h", *INFORMATIVE))
+
+    # The tick a seven-second window opens with, one inside it, and the one the
+    # five-second window opens with.
+    for seconds_left, reads, five_reads_forming in ((7, 1, False), (6, 2, False), (5, 3, True)):
+        context = run.context(_close_of(frame) - timedelta(seconds=seconds_left))
+        if side_by_side:
+            await asyncio.gather(seven.on_tick(context), five.on_tick(context))
+        else:
+            await seven.on_tick(context)
+            await five.on_tick(context)
+
+        assert Counter(venue.reads) == Counter(dict.fromkeys(every_series, reads))
+        # Inside its own window the five-second strategy reads the candle about
+        # to close, from the read this tick made; before it, the one that closed.
+        newest = five._view.load_ohlcv_data(PAIRS[0], "1h").index[-1]
+        assert newest == frame.index[-1 if five_reads_forming else -2]
+
+
 async def test_a_deciding_strategy_reads_only_the_bars_it_received() -> None:
     """Another strategy's fetch lands in the shared copy, not in this one's snapshot."""
 

@@ -2449,7 +2449,8 @@ class LiveApplication:
 
         This asks the strategy for the same reconciliation a tick runs, so the
         tick that follows finds the stop resting and sends nothing. Only the
-        drive loop calls it, between ticks and between strategies within one,
+        drive loop calls it -- between ticks, and within one right after each
+        strategy's submission, inside the same turn of the submission lock --
         because a handler is not re-entrant: the projection that queued the
         work runs under the coordinator's lock and only signals.
 
@@ -2654,17 +2655,59 @@ class LiveApplication:
             self._live_context = tick_context
         if self._operator_control is not None and self._operator_control.store.status()["paused"]:
             return
+        # Every strategy decides at once: reading candles and deciding does not
+        # wait on another strategy's reads, decision or submission, and the
+        # candles they share are read once. Submitting is one at a time, in the
+        # order decisions end: the gate an order passes reads what the account
+        # holds and has asked for, so it must see every order submitted before
+        # it. A strategy whose decision ends first does not wait for the
+        # slowest to finish deciding.
         ticked: set[str] = set()
-        for strategy in self._composition.strategies:
-            if portfolio_only is not None and strategy.strategy_id not in portfolio_only:
-                continue
+        submission = asyncio.Lock()
+        broken: list[BaseException] = []
+
+        async def submit(strategy: TickHandler, commands: Sequence[OrderCommand]) -> None:
+            if broken:
+                # A submission that broke ends the tick, as it did when
+                # strategies took turns. What broke may be what keeps entries
+                # closed -- a safety halt that could not be recorded -- so no
+                # strategy still waiting its turn is let in on the way down.
+                logger.error(
+                    "strategy %s: not submitting this tick's orders after an earlier "
+                    "submission failed",
+                    strategy.strategy_id,
+                )
+                return
+            try:
+                await self._apply(
+                    coordinator,
+                    safety,
+                    strategy,
+                    commands,
+                    now,
+                    tick_context,
+                    allow_increase=reconciliation_ready,
+                )
+                ticked.add(strategy.strategy_id)
+                # Inside the same turn, so a fill this submission made is
+                # protected before the next strategy's orders are let in --
+                # through the same gate, so its failures end the turns still
+                # waiting too. A strategy still deciding is not asked: a handler
+                # is not re-entrant, and its own tick reconciles its stop.
+                await self._protect_filled(coordinator, safety, ticked=frozenset(ticked))
+            except BaseException as exc:
+                broken.append(exc)
+                raise
+
+        async def decide(strategy: TickHandler) -> Sequence[OrderCommand] | None:
             if self._read_paused() is True:
                 # Paused by a request while this tick was asking strategies:
-                # the ones not asked yet are not asked. What was answered is
-                # still sent, entries excepted -- see `_apply_commands`.
-                break
+                # one that has not started deciding is not asked. What the
+                # others answer is still sent, entries excepted -- see
+                # `_apply_commands`.
+                return None
             try:
-                commands = (
+                return (
                     await strategy.on_tick(tick_context)
                     if portfolio_only is None
                     else await cast(PortfolioTickHandler, strategy).resume_portfolio(tick_context)
@@ -2673,19 +2716,39 @@ class LiveApplication:
                 # One strategy's failure is not a reason to stop managing
                 # another's orders, or to drop the tick that reconciles them.
                 logger.exception("strategy %s failed this tick", strategy.strategy_id)
-                continue
-            await self._apply(
-                coordinator,
-                safety,
-                strategy,
-                commands,
-                now,
-                tick_context,
-                allow_increase=reconciliation_ready,
-            )
-            ticked.add(strategy.strategy_id)
-            # Before the next strategy's candles are fetched, not after them.
-            await self._protect_filled(coordinator, safety, ticked=frozenset(ticked))
+                return None
+
+        async def decide_and_submit(strategy: TickHandler) -> None:
+            if getattr(strategy, "decides_from_the_account", False):
+                # A decision that reads the whole account -- the venue's net
+                # position, the balance, every strategy's pending margin --
+                # would read another strategy's order half-submitted. It
+                # decides between submissions instead, and submits in the
+                # same turn.
+                async with submission:
+                    commands = await decide(strategy)
+                    if commands is not None:
+                        await submit(strategy, commands)
+                return
+            commands = await decide(strategy)
+            if commands is None:
+                return
+            async with submission:
+                await submit(strategy, commands)
+
+        outcomes = await asyncio.gather(
+            *(
+                decide_and_submit(strategy)
+                for strategy in self._composition.strategies
+                if portfolio_only is None or strategy.strategy_id in portfolio_only
+            ),
+            return_exceptions=True,
+        )
+        failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+        for failure in failures[1:]:
+            logger.error("another submission also failed this tick", exc_info=failure)
+        if failures:
+            raise failures[0]
 
     async def _resolve_leverage(
         self, request: dict[str, Any], context: LiveContext
