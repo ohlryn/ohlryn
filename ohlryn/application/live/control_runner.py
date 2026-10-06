@@ -109,11 +109,9 @@ class OperatorControl:
             request_id = request["request_id"]
             try:
                 if request["action"] in {"start", "stop"}:
-                    paused = request["action"] == "stop"
-                    self.store.set_paused(paused)
-                    self.store.finish(
-                        request_id, "completed", result={"paused": paused, "outcomes": []}
-                    )
+                    # Normally carried out where it was accepted; one written
+                    # while no server was there to do so is carried out here.
+                    self.store.apply_lifecycle(request)
                     continue
                 handler = self.handlers.get(request["action"])
                 if handler is not None:

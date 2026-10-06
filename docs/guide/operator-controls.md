@@ -82,7 +82,7 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 
 | Action | Fields and behavior |
 | --- | --- |
-| `start`, `stop` | Resume/pause strategy ticks. Observation, fill reconciliation and manual commands keep running. Persisted across restart. |
+| `start`, `stop` | Resume/pause strategy ticks. Observation, fill reconciliation and manual commands keep running. Persisted across restart. Carried out by the request that submits it: the receipt it returns normally already reads `completed`, without waiting for the run's next tick. If the inbox is too busy to apply it at that moment, it is left `queued`, whole, and the run's next tick carries it out. |
 | `manual_entry` | `instrument_id`, `side` (`long`/`short`), optional `strategy_id`, `stake_amount`, `leverage`. Omitted stake uses the selected native strategy's `custom_stake_amount`. Must be flat for this strategy. |
 | `manual_add` | `instrument_id`, positive `stake_amount`, optional `strategy_id`. Adds in the existing strategy position's direction. |
 | `manual_reduce` | `instrument_id`, positive `amount` in base-asset units, optional `strategy_id`. At least 99.9% of the owned quantity becomes a full close. |
@@ -108,7 +108,12 @@ venue cancel/flatten APIs and external positions are never used. Manual commands
 still pass runner limits, order-enable and exposure safety admission.
 
 `stop` pauses every strategy callback, including local stop-loss logic. Venue
-protectors and canonical order/fill reconciliation continue. Use the safety latch
+protectors and canonical order/fill reconciliation continue, and so does placing
+the venue stop of a position that fills while paused — an entry sent just before
+the pause, or a manual one — which asks that strategy's stop callback once. A pause that lands
+while a tick is deciding stops that tick from asking any further strategy, and
+holds back the exposure-increasing orders already answered; their decreases —
+stop losses, exits — are still sent. Use the safety latch
 for an exposure halt without pausing strategy callbacks. A manual cancellation
 does not disable the strategy; a subsequent strategy tick can request new orders.
 

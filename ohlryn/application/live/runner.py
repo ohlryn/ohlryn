@@ -2452,14 +2452,15 @@ class LiveApplication:
                 break
             self._protection_due -= due
             context = self._live_context
-            if context is None or (
-                self._operator_control is not None
-                and self._operator_control.store.status()["paused"]
-            ):
-                # Nothing is decided while paused, and the first tick has not
-                # run yet otherwise. The tick that runs next reconciles every
-                # held position's stop anyway; keeping these would only spin.
+            if context is None:
+                # The first tick has not run yet. It reconciles every held
+                # position's stop anyway; keeping these would only spin.
                 continue
+            # Not skipped while paused. A paused tick asks no strategy, so a
+            # fill that lands after the pause -- an entry sent just before it,
+            # an operator's manual one -- would otherwise rest unguarded until
+            # the run is resumed. The stop takes risk off, which a pause still
+            # sends; an increase cannot come out of this path.
             context = replace(context, now=self._clock.now())
             for strategy in self._composition.strategies:
                 protect = getattr(strategy, "protect_position", None)
@@ -2648,6 +2649,11 @@ class LiveApplication:
         for strategy in self._composition.strategies:
             if portfolio_only is not None and strategy.strategy_id not in portfolio_only:
                 continue
+            if self._read_paused() is True:
+                # Paused by a request while this tick was asking strategies:
+                # the ones not asked yet are not asked. What was answered is
+                # still sent, entries excepted -- see `_apply_commands`.
+                break
             try:
                 commands = (
                     await strategy.on_tick(tick_context)
@@ -3072,6 +3078,26 @@ class LiveApplication:
                 self._suppressed += 1
                 await self._discard_unsent_grid_attempt(context, command)
                 continue
+            if (
+                isinstance(command, SubmitOrder)
+                and command.intent.logical_risk is StrategyRisk.INCREASE
+                and self._read_paused() is not False
+            ):
+                # A pause is carried out the moment it is accepted, so it can
+                # land after this tick asked its strategies and before what
+                # they answered is sent. What adds exposure is held back; what
+                # takes it off still goes, because holding back a stop loss is
+                # not what pausing means. A pause that cannot be read is
+                # treated as one here, and only here.
+                self._suppressed += 1
+                logger.warning(
+                    "strategy %s: not submitting exposure-increasing order %s; the run "
+                    "was paused while this tick was deciding",
+                    strategy.strategy_id,
+                    command.intent.client_order_id,
+                )
+                await self._discard_unsent_grid_attempt(context, command)
+                continue
             breach = await self._breaches_limits(strategy, command, context)
             if breach is not None:
                 self._breached += 1
@@ -3128,6 +3154,17 @@ class LiveApplication:
                     self._order_command_refusal_streak = 0
                 else:
                     await self._discard_unsent_grid_attempt(context, command)
+
+    def _read_paused(self) -> bool | None:
+        """Whether the operator has paused this run; ``None`` when that cannot be read."""
+
+        if self._operator_control is None:
+            return False
+        try:
+            return bool(self._operator_control.store.status()["paused"])
+        except Exception:
+            logger.exception("could not read whether this run is paused")
+            return None
 
     async def _discard_unsent_grid_attempt(
         self, context: LiveContext, command: OrderCommand

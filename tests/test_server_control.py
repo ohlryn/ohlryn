@@ -57,7 +57,8 @@ def test_basic_commands_have_durable_receipts_and_bearer_remains_read_only(tmp_p
     assert client.post("/api/v1/commands", headers=bearer, json=body).status_code == 403
     assert client.post("/api/v1/commands", json=body).status_code == 401
     receipt = client.post("/api/v1/commands", headers=basic(), json=body)
-    assert receipt.status_code == 202 and receipt.json()["status"] == "queued"
+    # Pausing needs nothing a tick holds, so the request itself carries it out.
+    assert receipt.status_code == 202 and receipt.json()["status"] == "completed"
     replay = client.post("/api/v1/commands", headers=basic(), json=body)
     assert replay.status_code == 200 and replay.json() == receipt.json()
     assert client.get("/api/v1/commands/x", headers=bearer).json() == receipt.json()
@@ -68,7 +69,7 @@ def test_basic_commands_have_durable_receipts_and_bearer_remains_read_only(tmp_p
         ).status_code
         == 409
     )
-    assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is False
+    assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is True
     # 인박스는 그 명령이 만들 주문과 같은 파일에 있다. 별도 commands.db는 없다.
     assert (tmp_path / "runtime" / "trades.db").exists()
     assert not list((tmp_path / "runtime").glob("commands.db"))
@@ -159,9 +160,10 @@ async def test_http_receipt_runs_real_canonical_cancel_and_deferred_close(tmp_pa
         response = client.post(
             "/api/v1/commands", headers=basic(), json={"request_id": "http-stop", "action": "stop"}
         )
-        assert response.json()["status"] == "queued"
-        await control.consume(context)
+        # Carried out by the request itself, before any tick consumes the inbox.
+        assert response.json()["status"] == "completed"
         assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is True
+        await control.consume(context)
         assert (
             client.get("/api/v1/commands/http-stop", headers=basic()).json()["status"]
             == "completed"
@@ -232,3 +234,91 @@ def test_evidence_body_limit_and_public_runtime_identity(tmp_path):
         ).status_code
         == 413
     )
+
+
+def test_a_pause_takes_effect_when_it_is_accepted_not_on_the_next_tick(tmp_path):
+    """No run is ticking here at all, and the pause still holds once the request returns.
+
+    The command is written to the inbox first and carried out from it, so it
+    is as durable as before; what changed is only that it no longer waits up to
+    a tick interval -- two, when a tick overran -- for the loop to read it.
+    """
+
+    client = client_for(tmp_path)
+
+    stopped = client.post(
+        "/api/v1/commands", headers=basic(), json={"request_id": "s", "action": "stop"}
+    )
+    paused = client.get("/api/v1/control/status", headers=basic()).json()["paused"]
+    started = client.post(
+        "/api/v1/commands", headers=basic(), json={"request_id": "r", "action": "start"}
+    )
+
+    assert stopped.json()["result"]["paused"] is True
+    assert paused is True
+    assert started.json()["status"] == "completed"
+    assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is False
+
+
+def test_an_order_command_still_waits_for_the_run(tmp_path):
+    """Only pause and resume are carried out on arrival; an order needs a tick's context."""
+
+    client = client_for(tmp_path)
+
+    receipt = client.post(
+        "/api/v1/commands",
+        headers=basic(),
+        json={"request_id": "c", "action": "cancel_order", "client_order_id": "ohg_x"},
+    )
+    client.post("/api/v1/commands", headers=basic(), json={"request_id": "s", "action": "stop"})
+
+    assert receipt.json()["status"] == "queued"
+    assert client.get("/api/v1/commands/c", headers=basic()).json()["status"] == "queued"
+    assert client.get("/api/v1/control/status", headers=basic()).json()["paused"] is True
+
+
+def test_a_pause_the_inbox_is_too_busy_to_apply_now_is_left_for_the_run(tmp_path, monkeypatch):
+    """The request still answers, with the receipt as it stands; the next tick applies it."""
+
+    import sqlite3
+
+    from ohlryn.application.live.control import ControlStore
+
+    def busy(self):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(ControlStore, "drain_lifecycle", busy)
+    client = client_for(tmp_path)
+
+    response = client.post(
+        "/api/v1/commands", headers=basic(), json={"request_id": "s", "action": "stop"}
+    )
+
+    assert response.status_code == 202
+    assert response.json()["status"] == "queued"
+
+
+def test_a_pause_done_before_the_inbox_got_busy_reads_as_done(tmp_path, monkeypatch):
+    """The receipt says what happened, not what the error suggests."""
+
+    import sqlite3
+
+    from ohlryn.application.live.control import ControlStore
+
+    real = ControlStore._apply_next_lifecycle
+    calls = []
+
+    def first_then_busy(self):
+        calls.append(None)
+        if len(calls) > 1:
+            raise sqlite3.OperationalError("database is locked")
+        return real(self)
+
+    monkeypatch.setattr(ControlStore, "_apply_next_lifecycle", first_then_busy)
+    client = client_for(tmp_path)
+
+    response = client.post(
+        "/api/v1/commands", headers=basic(), json={"request_id": "s", "action": "stop"}
+    )
+
+    assert response.json()["status"] == "completed"

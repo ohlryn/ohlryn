@@ -131,3 +131,42 @@ def test_read_only_status_never_creates_the_ledger(tmp_path):
     store = ControlStore(runtime)
     store.set_paused(True)
     assert read_control_status(runtime)["paused"] is True
+
+
+def test_queued_pauses_and_resumes_are_all_carried_out_in_the_order_accepted(tmp_path):
+    store = ControlStore(tmp_path / "runtime")
+    for request_id, action in (("a", "stop"), ("b", "start"), ("c", "stop")):
+        store.accept(parse_command({"request_id": request_id, "action": action}))
+
+    store.drain_lifecycle()
+
+    assert [store.get(request_id)["status"] for request_id in "abc"] == ["completed"] * 3
+    assert store.status()["paused"] is True
+
+
+def test_a_pause_that_fails_part_way_is_left_queued_rather_than_stranded(tmp_path, monkeypatch):
+    """Claiming it and carrying it out are one write: either both happen or neither.
+
+    Claimed in one transaction and carried out in another, a failure between
+    the two -- the run writing the same file for longer than the timeout --
+    left the pause `executing` and not applied, which nothing but a restart
+    ever looks at again, and a retry under the same ID could not reach.
+    """
+
+    import sqlite3
+
+    store = ControlStore(tmp_path / "runtime")
+    store.accept(parse_command({"request_id": "s", "action": "stop"}))
+
+    def busy():
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(store, "_apply_paused", lambda connection, paused: busy())
+    with pytest.raises(sqlite3.OperationalError):
+        store.drain_lifecycle()
+    monkeypatch.undo()
+
+    assert store.get("s")["status"] == "queued"
+    assert store.status()["paused"] is False
+    # Whoever looks next carries it out: the run's tick, or the next request.
+    assert store.claim(lifecycle_only=True)["request_id"] == "s"

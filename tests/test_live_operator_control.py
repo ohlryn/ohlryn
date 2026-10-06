@@ -106,6 +106,204 @@ async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_
         store.close()
 
 
+async def test_a_pause_that_lands_mid_tick_stops_what_adds_exposure_not_what_takes_it_off(
+    tmp_path,
+):
+    """The request carries a pause out at once, so it can land while a tick is deciding.
+
+    That tick has already asked its strategies, and what they answered is still
+    to be sent. An entry is held back -- the operator said stop -- while a stop
+    loss or an exit goes out, since holding one back is what a pause must not do.
+    """
+
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    store, _, _, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        strategy = control.strategies[0]
+
+        def intent(client_order_id, side, risk):
+            return SubmitOrder(
+                OrderIntent(
+                    client_order_id,
+                    PAIR,
+                    side,
+                    OrderType.MARKET,
+                    0.1,
+                    strategy_id=strategy.strategy_id,
+                    logical_risk=risk,
+                )
+            )
+
+        async def decide_then_paused(_context):
+            # The operator's pause, accepted while this strategy was deciding.
+            inbox.set_paused(True)
+            return (
+                intent("entry", OrderSide.BUY, StrategyRisk.INCREASE),
+                intent("exit", OrderSide.SELL, StrategyRisk.DECREASE),
+            )
+
+        strategy.on_tick = decide_then_paused
+        composition = SimpleNamespace(
+            strategies=(strategy,),
+            config=SimpleNamespace(
+                strategies=(),
+                runtime=SimpleNamespace(
+                    directory=tmp_path / "runtime", account_audit_interval_seconds=0.0
+                ),
+            ),
+            gate=SimpleNamespace(orders_enabled=True),
+        )
+        app = LiveApplication(composition, clock=SimpleNamespace(now=lambda: NOW))
+        app._operator_control = control
+        app._observe_account = AsyncMock()
+        app._converge_safety = AsyncMock()
+        app._breaches_limits = AsyncMock(return_value=None)
+        routed = AsyncMock(return_value=True)
+        app._route = routed
+        coordinator.tick = AsyncMock(return_value=())
+
+        await app._tick(coordinator, control.safety, context, NOW)
+
+        sent = [call.args[2].intent.client_order_id for call in routed.await_args_list]
+        assert sent == ["exit"]
+    finally:
+        store.close()
+
+
+async def test_an_operator_add_is_still_sent_while_the_run_is_paused(tmp_path):
+    """Pausing stops the strategies; the operator's own orders are what remains.
+
+    The mid-tick hold belongs to the strategy path. Put on the route every
+    command shares, it would refuse the manual orders a paused run is meant to
+    keep taking.
+    """
+
+    from ohlryn.live import OrderStatus
+
+    store, _, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        app = control.route.__self__
+        app._operator_control = control
+        app._exposure_reconciliation_ready = True
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
+        inbox.accept(parse_command({"request_id": "pause", "action": "stop"}))
+        inbox.drain_lifecycle()
+        before = len(venue.created)
+
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "add",
+                    "action": "manual_add",
+                    "instrument_id": PAIR,
+                    "stake_amount": 25,
+                }
+            )
+        )
+        await control.consume(context)
+
+        assert inbox.status()["paused"] is True
+        assert inbox.get("add")["status"] == "completed"
+        assert len(venue.created) == before + 1
+    finally:
+        store.close()
+
+
+async def test_a_pause_that_lands_mid_tick_asks_no_further_strategy(tmp_path):
+    """Pausing stops strategy callbacks; one that has not been asked yet is not asked."""
+
+    store, _, _, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        first = control.strategies[0]
+        second = SimpleNamespace(strategy_id="strategy-b", on_tick=AsyncMock(return_value=()))
+
+        async def decide_then_paused(_context):
+            inbox.set_paused(True)
+            return ()
+
+        first.on_tick = decide_then_paused
+        composition = SimpleNamespace(
+            strategies=(first, second),
+            config=SimpleNamespace(
+                strategies=(),
+                runtime=SimpleNamespace(
+                    directory=tmp_path / "runtime", account_audit_interval_seconds=0.0
+                ),
+            ),
+            gate=SimpleNamespace(orders_enabled=True),
+        )
+        app = LiveApplication(composition, clock=SimpleNamespace(now=lambda: NOW))
+        app._operator_control = control
+        app._observe_account = AsyncMock()
+        app._converge_safety = AsyncMock()
+        coordinator.tick = AsyncMock(return_value=())
+
+        await app._tick(coordinator, control.safety, context, NOW)
+
+        second.on_tick.assert_not_called()
+    finally:
+        store.close()
+
+
+async def test_an_unreadable_pause_holds_back_an_entry_and_still_sends_the_exit(
+    tmp_path, monkeypatch
+):
+    """Not knowing whether the run is paused is treated as paused -- for entries only."""
+
+    import sqlite3
+
+    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    store, _, _, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        strategy = control.strategies[0]
+
+        def intent(client_order_id, side, risk):
+            return SubmitOrder(
+                OrderIntent(
+                    client_order_id,
+                    PAIR,
+                    side,
+                    OrderType.MARKET,
+                    0.1,
+                    strategy_id=strategy.strategy_id,
+                    logical_risk=risk,
+                )
+            )
+
+        app = control.route.__self__
+        app._operator_control = control
+        app._breaches_limits = AsyncMock(return_value=None)
+        routed = AsyncMock(return_value=True)
+        app._route = routed
+
+        def unreadable():
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(inbox, "status", unreadable)
+        await app._apply_commands(
+            coordinator,
+            control.safety,
+            strategy,
+            (
+                intent("entry", OrderSide.BUY, StrategyRisk.INCREASE),
+                intent("exit", OrderSide.SELL, StrategyRisk.DECREASE),
+            ),
+            NOW,
+            context,
+            allow_increase=True,
+        )
+
+        assert [call.args[2].intent.client_order_id for call in routed.await_args_list] == ["exit"]
+    finally:
+        store.close()
+
+
 @pytest.mark.parametrize(
     "close_fields",
     [

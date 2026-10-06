@@ -286,6 +286,54 @@ class ControlStore:
             )
             return dict(json.loads(row["payload"]))
 
+    def drain_lifecycle(self) -> None:
+        """Carry out every queued pause and resume, in the order they were accepted.
+
+        Neither needs anything a tick holds -- no market view, no order book --
+        so whoever accepted one may carry it out at once rather than leave it
+        for the run's next tick, which is up to a tick interval away and two
+        when a tick overran. Claimed through the inbox like any command, so a
+        process that dies part-way leaves it `executing` for
+        `recover_interrupted` exactly as before.
+        """
+
+        while self._apply_next_lifecycle():
+            pass
+
+    def _apply_next_lifecycle(self) -> bool:
+        """Claim, apply and complete the oldest queued pause or resume as one write.
+
+        One transaction, so a failure part-way -- the run holding the file
+        longer than the timeout -- rolls all three back and leaves the command
+        `queued` for whoever looks next, rather than `executing` and unapplied
+        where only a restart would find it.
+        """
+
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT * FROM commands WHERE status='queued' "
+                "AND json_extract(payload, '$.action') IN ('start', 'stop') "
+                "ORDER BY rowid LIMIT 1"
+            ).fetchone()
+            if row is None:
+                return False
+            paused = json.loads(row["payload"])["action"] == "stop"
+            self._apply_paused(connection, paused)
+            connection.execute(
+                "UPDATE commands SET status='completed', updated_at=?, result=?, error=NULL "
+                "WHERE request_id=?",
+                (_now(), json.dumps({"paused": paused, "outcomes": []}), row["request_id"]),
+            )
+            return True
+
+    def apply_lifecycle(self, request: dict[str, Any]) -> None:
+        """Carry out one claimed pause or resume."""
+
+        paused = request["action"] == "stop"
+        self.set_paused(paused)
+        self.finish(request["request_id"], "completed", result={"paused": paused, "outcomes": []})
+
     def finish(
         self,
         request_id: str,
@@ -330,9 +378,13 @@ class ControlStore:
 
     def set_paused(self, paused: bool) -> None:
         with self._connect() as connection:
-            connection.execute(
-                "UPDATE control_state SET value=? WHERE key='paused'", (json.dumps(paused),)
-            )
+            self._apply_paused(connection, paused)
+
+    @staticmethod
+    def _apply_paused(connection: sqlite3.Connection, paused: bool) -> None:
+        connection.execute(
+            "UPDATE control_state SET value=? WHERE key='paused'", (json.dumps(paused),)
+        )
 
     def status(self) -> dict[str, Any]:
         with self._connect() as connection:

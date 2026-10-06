@@ -73,7 +73,7 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 
 | Action | 필드와 동작 |
 | --- | --- |
-| `start`, `stop` | 전략 tick 재개·일시 정지. 관측·체결 reconcile·수동 명령은 계속하며 재시작 후에도 상태가 유지된다. |
+| `start`, `stop` | 전략 tick 재개·일시 정지. 관측·체결 reconcile·수동 명령은 계속하며 재시작 후에도 상태가 유지된다. 명령을 보낸 요청이 바로 처리하므로, 돌려받는 영수증은 보통 run의 다음 tick을 기다리지 않고 이미 `completed`다. 그 순간 인박스가 바빠 적용하지 못하면 통째로 `queued`로 남고 run의 다음 tick이 처리한다. |
 | `manual_entry` | `instrument_id`, `side` (`long`/`short`), 선택적 `strategy_id`, `stake_amount`, `leverage`. Stake 생략 시 선택된 native 전략의 `custom_stake_amount`를 사용한다. 해당 전략이 flat이어야 한다. |
 | `manual_add` | `instrument_id`, 양수 `stake_amount`, 선택적 `strategy_id`. 기존 전략 포지션 방향으로 추가한다. |
 | `manual_reduce` | `instrument_id`, 코인 수량인 양수 `amount`, 선택적 `strategy_id`. 소유 수량의 99.9% 이상이면 전량 청산한다. |
@@ -97,7 +97,10 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 수동 명령도 runner limits, 주문 활성화 gate, exposure safety admission을 통과한다.
 
 `stop`은 local stop-loss를 포함한 모든 전략 callback을 정지한다. 거래소 보호 주문과
-canonical 주문·체결 reconciliation은 유지한다. 전략 callback을 멈추지 않고 exposure를
+canonical 주문·체결 reconciliation은 유지하며, 일시 정지 중에 체결된 포지션(정지 직전에 보낸
+진입이나 수동 진입)의 거래소 손절 등록도 유지한다. 이때 그 전략의 손절 callback을 한 번 묻는다. 전략이 판단하는 도중에 일시 정지가 들어오면
+그 tick은 아직 묻지 않은 전략을 더 묻지 않고, 이미 받은 답 중 노출 증가 주문은 보내지 않으며,
+손절·청산 같은 감소 주문은 그대로 보낸다. 전략 callback을 멈추지 않고 exposure를
 중단하려면 safety latch를 사용한다. 수동 취소는 전략을 비활성화하지 않으므로 후속 전략
 tick이 새 주문을 요구할 수 있다.
 

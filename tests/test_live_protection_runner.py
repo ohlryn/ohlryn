@@ -376,3 +376,29 @@ async def test_a_strategy_not_yet_decided_this_tick_places_its_own_stop(
     assert stop.status is OrderStatus.PENDING
     assert stop.price == 50.0 + _AnalysedStop.seen[-1][0]
     assert len({rows for rows, _ in _AnalysedStop.seen}) == 1
+
+
+async def test_a_fill_that_lands_after_a_pause_is_still_protected(
+    tmp_path, monkeypatch, demo_credentials
+):
+    """A pause stops new exposure; it must not leave exposure already taken unguarded.
+
+    A paused tick asks no strategy, so it would never place this stop: an entry
+    sent just before the operator paused fills with nothing resting until the
+    run is resumed. The stop takes risk off, which a pause keeps sending.
+    """
+
+    run = _Run(tmp_path, monkeypatch, defer_fills=True)
+    await run.driver.start(run.context())
+    await run.tick()
+    (entry,) = run.venue.orders.values()
+    run.app._operator_control = SimpleNamespace(
+        store=SimpleNamespace(status=lambda: {"paused": True})
+    )
+
+    await run.fill(entry)
+    await run.app._protect_filled(run.coordinator, run.safety)
+
+    (stop,) = run.stops()
+    assert stop.price == STOP
+    assert run.app._protection_due == set()
