@@ -122,17 +122,38 @@ The old backtest `--report DEFINITION` syntax is removed; use
 The viewer ships with Ohlryn and reads the canonical equity, trades, orders and
 costs. It offers asset/strategy selection, equity/drawdown, monthly/yearly and
 other period returns, trade inspection, linked price charts and JSON export.
-Selected trade PnL is **net**; equity/ROI of an independent selected account is
-unavailable because the artifact records a shared account, not a filtered replay.
-It preserves this distinction instead of reproducing Vector's legacy rebasing.
+Selected trade PnL is **net**. Filters show a **closed-trade net PnL contribution**
+curve: account initial cash plus selected completed trade results, booked at each
+final exit. Partial exits and costs remain in the final net result; their original
+cash timing and intratrade MTM marks are not reconstructed. ROI, CAGR and MDD refer
+to this contribution path, not an independently sized strategy backtest. Open
+trades or missing net results/exit times make the contribution unavailable with a
+reason. Selecting all pairs/strategies returns the original account report.
+
+Annual R maps to canonical gross `annualized_r_multiple`; trade R retains the
+original whole-account risk score even under filters. Average trade return is
+gross PnL / original entry account equity; trade PnL % is net on that same equity.
+Yearly drawdowns come from calendar equity marks, while counts/wins use the final
+exit year and net results. They do not borrow the entry-year gross annual table.
+Selected total costs are gross minus net trade PnL; commission/funding breakdowns
+remain unavailable when the ledger has no per-trade attribution.
 Price charts read only declared run inputs under the supplied data root, including
 warm-up and informative frames, and require the canonical input fingerprint to
-match. Reopening without `--data` retains result analysis and reports why price
+match using that producer's contract. Native runs record optional `price_inputs`
+for internal resamples and auxiliary columns; historical native receipts retain
+full hash verification, including the trading-strategies redacted_22519de132dfa21e marker.
+Reopening without `--data` retains result analysis and reports why price
 charts are unavailable. Missing or changed inputs also state the reason.
 Strategy indicators, per-trade cost attribution and missing account marks are
 unavailable where not persisted; no strategy is rerun. Blank cells do not mean
 zero. The viewer never changes the original artifact/data, and requires neither
 Vector nor the original strategy workspace or its dependencies.
+
+Automatic drawdown charts keep at most 2,000 points, preserving endpoints, asset
+extremes and the worst five episodes' exact peaks/troughs/recoveries with their
+original high-water marks. Default markers show the worst three episodes; **View**
+focuses one and **Full range** restores the complete period. Raw resolution keeps
+every observation. Timezone changes affect display only.
 
 The UI source is in `apps/report` (adapted from Vector at `36b552a8`); to rebuild
 packaged assets run `npm ci --prefix apps/report` and `npm run build --prefix apps/report`.

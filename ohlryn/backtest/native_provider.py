@@ -17,7 +17,7 @@ import json
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import ModuleType
@@ -82,6 +82,7 @@ class NativeRun:
     raw: dict[str, Any]
     assembled: Any
     series_fingerprints: dict[str, str]
+    price_inputs: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,7 @@ class _NativeInput:
     candles: list[tuple[Any, ...]]
     funding: list[tuple[Any, ...]]
     series: list[tuple[Any, ...]]
+    price_inputs: list[dict[str, Any]] = field(default_factory=list)
 
 
 # Column order of the bridge's packed equity (`pack_equity` in crates/ohlryn-provider).
@@ -277,6 +279,7 @@ class NativeBackend:
                 data_fingerprints=raw["data_fingerprints"],
                 schedule_fingerprints=_schedule_fingerprints(native.assembled),
                 series_fingerprints=native.series_fingerprints,
+                price_inputs=native.price_inputs,
             ),
             trades=ArtifactDataset.present(_trades(request.run_id, trades)),
             equity=_artifact_equity(raw["equity"]),
@@ -316,7 +319,12 @@ class NativeBackend:
             "data_fingerprints": dict(data_fingerprints),
             "funding_events": json.loads(funding_events),
         }
-        return NativeRun(raw=raw, assembled=assembled, series_fingerprints=series_fingerprints)
+        return NativeRun(
+            raw=raw,
+            assembled=assembled,
+            series_fingerprints=series_fingerprints,
+            price_inputs=native_input.price_inputs,
+        )
 
     def schedulable_keys(self, class_name: str, fixed_params: Mapping[str, Any]) -> tuple[str, ...]:
         """Expose the compiled strategy's schedule contract for WFA preflight."""
@@ -547,6 +555,7 @@ class NativeBackend:
                 entry["instrument_ids"].append(pair)
             entries.extend(grouped.values())
         loaded: list[list[tuple[str, str | None, DataFrame]]] = []
+        price_inputs: list[dict[str, Any]] = []
         for entry in entries:
             parameters = json.dumps(entry["parameters"])
             informative = self._native.native_informative_timeframes(
@@ -558,6 +567,23 @@ class NativeBackend:
             # exactly as the Python strategy resamples; never read from storage.
             resampled = set(
                 self._native.native_resampled_timeframes(entry["class_name"], parameters)
+            )
+            price_inputs.append(
+                {
+                    "strategy_id": entry["id"],
+                    "instrument_ids": list(entry["instrument_ids"]),
+                    "window": {
+                        "start": _timestamp(_millis(assembled.start_date)),
+                        "end": _timestamp(_millis(assembled.end_date)),
+                        "history_start": _timestamp(_millis(history_start)),
+                    },
+                    "resampled_timeframes": list(
+                        self._native.native_resampled_timeframes(entry["class_name"], parameters)
+                    ),
+                    "auxiliary_series": list(
+                        self._native.native_auxiliary_series(entry["class_name"])
+                    ),
+                }
             )
             configured = entry["informative_timeframes"]
             missing = set(informative) - resampled - set(configured) - {entry["timeframe"]}
@@ -660,7 +686,11 @@ class NativeBackend:
                 != (None, None, None)
             },
         }
-        return _NativeInput(resolved, candles, funding, series), assembled, series_fingerprints
+        return (
+            _NativeInput(resolved, candles, funding, series, price_inputs),
+            assembled,
+            series_fingerprints,
+        )
 
     def _require_declared(self, class_name: str, params: Mapping[str, Any]) -> None:
         unknown = set(params) - self._parameters[class_name].keys()

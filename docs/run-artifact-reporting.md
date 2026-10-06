@@ -114,6 +114,13 @@ present dataset descriptor binds its canonical path, media type, record schema
 version, SHA-256, row count, and ordering key, so the resulting identity binds
 all canonical raw bytes without a recursive manifest hash.
 
+Native manifests may additionally carry `price_inputs`, an optional, content-hashed
+read declaration per strategy/instrument: the resolved run/history window, internal
+resampled timeframes and auxiliary series column names. The viewer uses it to
+reconstruct `ohlryn.native.inputs.v1` from the original stored values, without
+loading strategy code. It leaves historical manifests and candle digest domains
+unchanged; old artifacts are never rewritten.
+
 `manifest_fingerprint` separately hashes the final `manifest.json` bytes.
 `artifact_content_fingerprint` is the raw source key for a rebuilt report;
 `generic-summary` version `1` is the separate report-definition key.

@@ -34,6 +34,7 @@ from ohlryn.backtest.artifacts import (
     BuildAttestation,
     _compute_artifact_content_fingerprint,
     _freeze_json,
+    _freeze_price_inputs,
     _freeze_record_sequence,
     _freeze_root_mapping,
     _thaw_json,
@@ -73,6 +74,7 @@ _V1_MANIFEST_KEYS = {
 # optional here instead of joining the closed set above.
 _V1_OPTIONAL_MANIFEST_KEYS = {
     "series_fingerprints",
+    "price_inputs",
     "backend",
     "build_attestation",
     "schedule_sources",
@@ -690,6 +692,8 @@ def _read_v1(
         manifest["engine_version"],
         "run artifact engine_version",
     )
+    if "price_inputs" in manifest:
+        _freeze_price_inputs(manifest["price_inputs"])
     backend_identity = None
     if "backend" in manifest:
         backend = _require_mapping(manifest["backend"], "run artifact backend")

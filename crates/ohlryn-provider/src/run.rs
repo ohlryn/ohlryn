@@ -766,6 +766,18 @@ mod tests {
         }
     }
 
+    #[test]
+    fn native_price_receipt_contract() {
+        let mut base = frame(&[1767225600000, 1767312000000], &[10.0, 20.0]);
+        base.volume = vec![10.0, 20.0];
+        let input = Sha256::digest(frame_digest(&base));
+        let mut hash = Sha256::new();
+        hash.update(b"ohlryn.native.inputs.v1\0");
+        hash.update(b"alpha:1d\0");
+        hash.update(input);
+        assert_eq!(format!("{:x}", hash.finalize()), "0ce5c4c59bd49e45e287608b79db75e2b8960d063dc25c6a382a7e33d2dcc497");
+    }
+
     const H: i64 = 3_600_000;
 
     #[test]

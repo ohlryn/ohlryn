@@ -50,10 +50,7 @@ def test_report_http_reads_completed_portfolio_and_actual_price_inputs(tmp_path)
         assert candles["trades"][0]["orders"]
         assert get("mdd")["points"]
         assert get("periods?period=monthly")
-        assert (
-            get("summary?strategies=crossover-spot")["availability"]["roi"]["state"]
-            == "unavailable"
-        )
+        assert get("summary?strategies=crossover-spot")["availability"]["roi"]["state"] == "present"
         with urlopen(session.url) as response:
             assert b'<div id="root">' in response.read()
     assert before == {

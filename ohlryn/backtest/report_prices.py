@@ -3,14 +3,21 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ohlryn.backtest.data_paths import resolve_data_file
 from ohlryn.backtest.engine.artifact import _DATA_FINGERPRINT_DOMAIN
-from ohlryn.backtest.engine.data import load_ohlcv_data, load_stock_data
+from ohlryn.backtest.engine.data import (
+    load_ohlcv_data,
+    load_series_data,
+    load_stock_data,
+    resolve_series_file,
+)
 from ohlryn.backtest.engine.sessions import normalize_session_name, warmup_start
 from ohlryn.calendar import get_calendar
 from ohlryn.data import format_timeframe, parse_timeframe
@@ -29,6 +36,9 @@ def verified_prices(
     start: str,
     end: str,
     expected_fingerprint: str | None,
+    backend: str = "python",
+    price_inputs: Sequence[dict[str, Any]] = (),
+    series_fingerprints: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     strategies = spec.get("strategies", [])
     run_start = pd.Timestamp(spec["data"].get("start") or start).to_pydatetime()
@@ -43,6 +53,14 @@ def verified_prices(
             requirements.required_history_bars,
         ).items():
             history_start = min(history_start, warmup_start(run_start, spelling, bars, calendar))
+    if price_inputs:
+        windows = [r["window"] for r in price_inputs if "window" in r]
+        if windows:
+            if any(window != windows[0] for window in windows):
+                raise ValueError("Price chart unavailable: conflicting native input windows.")
+            run_start = pd.Timestamp(windows[0]["start"]).to_pydatetime()
+            run_end = pd.Timestamp(windows[0]["end"]).to_pydatetime()
+            history_start = pd.Timestamp(windows[0]["history_start"]).to_pydatetime()
     relevant = [s for s in strategies if pair in s.get("instrument_ids", [])]
     exchanges = {s.get("data", spec["data"])["exchange"] for s in relevant}
     if len(exchanges) != 1:
@@ -87,11 +105,25 @@ def verified_prices(
         frame = filter_calendar_overlaps(
             frame, get_calendar(calendar), duration, open_time_column="date"
         )
-        fingerprints[format_timeframe(duration)] = DataFrameCandleSource(
-            pair, duration, frame
-        ).fingerprint()
+        if not backend.endswith(".rust"):
+            fingerprints[format_timeframe(duration)] = DataFrameCandleSource(
+                pair, duration, frame
+            ).fingerprint()
         frames[spelling] = frame
-    if len(fingerprints) == 1:
+    if backend.endswith(".rust"):
+        actual = _native_receipt(
+            relevant,
+            frames,
+            backend,
+            price_inputs,
+            pair=pair,
+            data_dir=data_dir,
+            exchange=exchange,
+            start=history_start,
+            end=run_end,
+            series_fingerprints=series_fingerprints or {},
+        )
+    elif len(fingerprints) == 1:
         actual = next(iter(fingerprints.values()))
     else:
         digest = hashlib.sha256(_DATA_FINGERPRINT_DOMAIN)
@@ -115,3 +147,103 @@ def verified_prices(
             index=False, name=None
         )
     ]
+
+
+def _native_frame_digest(frame: pd.DataFrame) -> bytes:
+    """crates/ohlryn-provider/src/run.rs::frame_digest, before analysis.
+
+    The bridge passes only OHLCV and declared auxiliary columns, with epoch
+    milliseconds and little-endian IEEE-754 bits (including missing values).
+    """
+    digest = hashlib.sha256(b"ohlryn.native.frame.v1\0")
+    dates = pd.DatetimeIndex(frame["date"])
+    if (dates.as_unit("ns").asi8 % 1_000_000).any():
+        raise ValueError(
+            "Price chart unavailable: timestamp precision does not match native receipt."
+        )
+    times = dates.as_unit("ms").asi8
+    digest.update(times.astype("<i8").tobytes())
+    for name in sorted(set(frame.columns) - {"date"}):
+        digest.update(name.encode() + b"\0")
+        digest.update(np.asarray(frame[name], dtype="<f8").tobytes())
+    return digest.digest()
+
+
+def _native_receipt(
+    strategies: list[dict[str, Any]],
+    frames: dict[str, pd.DataFrame],
+    backend: str,
+    receipts: Sequence[dict[str, Any]],
+    *,
+    pair: str,
+    data_dir: Path,
+    exchange: str,
+    start: Any,
+    end: Any,
+    series_fingerprints: dict[str, str],
+) -> str:
+    inputs = []
+    for strategy in strategies:
+        primary = strategy["timeframe"]
+        configured = strategy.get("informative_timeframes", [])
+        receipt = next(
+            (
+                r
+                for r in receipts
+                if r["strategy_id"] == strategy["id"] and pair in r["instrument_ids"]
+            ),
+            None,
+        )
+        if receipts and receipt is None:
+            raise ValueError("Price chart unavailable: native input declaration is missing.")
+        resampled = receipt["resampled_timeframes"] if receipt is not None else []
+        # Historical trading-strategies SampleLadderStrategy hashes this internal-only
+        # frame marker. Its stored receipt still has to match; no strategy code
+        # is imported and no stored informative input is replaced by a resample.
+        if (
+            receipt is None
+            and backend == "trading-strategies.rust"
+            and strategy["class_name"] == "SampleLadderStrategy"
+        ):
+            resampled = [strategy.get("strategy_params", {}).get("confirmation_timeframe", "480m")]
+        auxiliary = (
+            receipt["auxiliary_series"]
+            if receipt is not None
+            else [
+                name
+                for name in ("open_interest",)
+                if f"{pair}:{name}:{format_timeframe(parse_timeframe(primary))}"
+                in series_fingerprints
+            ]
+        )
+        base = frames[primary].loc[:, ["date", "open", "high", "low", "close", "volume"]]
+        for name in auxiliary:
+            if name != "open_interest":
+                raise ValueError("Price chart unavailable: unknown native auxiliary input.")
+            path = resolve_series_file(
+                pair, primary, "oi", data_dir=data_dir, exchange=exchange
+            ).resolve()
+            if not path.is_relative_to(data_dir):
+                raise ValueError(
+                    "Price chart unavailable: auxiliary input escapes the approved data root."
+                )
+            series = load_series_data(
+                pair, primary, "oi", start, end, data_dir=data_dir, exchange=exchange
+            )
+            series["date"] = pd.to_datetime(series["date"], utc=True)
+            base = base.merge(series[["date", name]], on="date", how="left", validate="one_to_one")
+        digest = hashlib.sha256(_native_frame_digest(base))
+        for timeframe in [*configured, *(tf for tf in resampled if tf not in configured)]:
+            digest.update(timeframe.encode() + b"\0")
+            digest.update(
+                _native_frame_digest(
+                    frames[timeframe].loc[:, ["date", "open", "high", "low", "close", "volume"]]
+                )
+                if timeframe in configured
+                else b"resampled-from-base"
+            )
+        inputs.append((f"{strategy['id']}:{primary}", digest.digest()))
+    digest = hashlib.sha256(b"ohlryn.native.inputs.v1\0")
+    for label, fingerprint in sorted(inputs):
+        digest.update(label.encode() + b"\0" + fingerprint)
+    return digest.hexdigest()

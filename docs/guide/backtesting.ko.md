@@ -113,13 +113,32 @@ override가 필요합니다. JSON `data.dir` 대신 machine/project root를 사�
 UI는 Ohlryn package에 포함되며 canonical equity·trades·orders·costs를 읽습니다.
 자산/전략 선택, equity/drawdown, 월/연 및 기간별 성과, 거래 상세, 연결된 가격
 차트와 JSON export를 제공합니다. 선택한 거래 PnL은 **순손익**입니다. 공유 계좌의
-선택별 독립 equity/ROI는 artifact에 없어 unavailable로 표시하고 Vector의
-legacy rebasing으로 대체하지 않습니다. 가격 차트는 주어진 data root 안의
-run 입력만 읽고 warm-up/informative frame을 포함해 fingerprint를 대조합니다.
+필터는 계좌 초기 자금에 선택 완료 거래의 순손익을 더한 **완료 거래 순손익 기여
+곡선**을 보여줍니다. 각 거래 결과는 최종 청산 시점에 반영하며 partial exit와 비용은
+그 최종 순손익에 포함됩니다. 원래 현금 발생 시점이나 장중 MTM을 복원한 곡선은 아닙니다.
+ROI·CAGR·MDD는 이 기여 곡선 기준이며 별도로 수량을 계산한 독립 전략 백테스트가
+아닙니다. 미청산 거래나 net PnL/청산 시점 누락이 있으면 이유와 함께 unavailable로
+표시합니다. 모든 종목·전략을 선택하면 원래 계좌 리포트로 돌아갑니다.
+
+Annual R은 canonical gross `annualized_r_multiple`과 연결하고, 필터 거래의 R도
+원래 전체 계좌의 위험 점수를 유지합니다. 평균 거래 수익률은 gross PnL/원래 진입
+계좌 자산이며, 거래 PnL %는 같은 자산을 분모로 한 net 값입니다. 연간 낙폭은 calendar
+계좌 자산 기준이고 거래 수·승률은 최종 청산 연도의 net 결과 기준입니다. entry-year
+기준 gross 연간 표를 섞지 않습니다. 선택 총비용은 gross−net이며, trade 귀속 기록이
+없는 수수료·펀딩 분리는 unavailable과 이유를 유지합니다. 가격 차트는 주어진 data root 안의
+run 입력만 읽고 warm-up/informative frame을 포함해 producer별 계약으로 fingerprint를
+대조합니다. 새 native artifact는 내부 resample/보조 column 선언을 optional `price_inputs`로
+기록합니다. 기존 native receipt도 trading-strategies redacted_22519de132dfa21e의 내부 marker를 포함해
+원본 hash를 검증합니다.
 재열기에 `--data`가 없거나 입력이 변경/누락되면 가격 차트 불가 이유를 표시합니다.
 저장되지 않은 전략 지표·거래별 비용 귀속·account mark는 unavailable이며,
 빈 칸은 0이 아닙니다. 전략 재실행이나 원본 artifact/data 수정은 없고 Vector 및
 원래 전략 workspace/runtime 설치도 필요하지 않습니다.
+
+자동 낙폭 차트는 최대 2,000점을 보내며 양 끝, 자산 극값, 가장 큰 낙폭 5개의 정확한
+peak/trough/recovery와 원래 HWM을 보존합니다. 기본 marker는 큰 낙폭 3개만 표시하고,
+**View**로 한 구간을 선택한 뒤 **Full range**로 전체 기간에 복귀합니다. Raw는 모든
+관측치를 유지하고 timezone은 표시만 바꿉니다.
 
 UI 소스는 Vector `36b552a8`에서 이관한 `apps/report`에 있습니다. package assets는
 `npm ci --prefix apps/report`, `npm run build --prefix apps/report`로 다시 만듭니다.

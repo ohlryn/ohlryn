@@ -1280,3 +1280,29 @@ def test_a_manifest_refuses_a_spec_that_only_has_the_right_method_names() -> Non
             strategy_fingerprints={"alpha": _FINGERPRINT_A},
             data_fingerprints={"BTC-USDT": _FINGERPRINT_A},
         )
+
+
+def test_native_price_input_declarations_are_optional_immutable_and_reader_validated(tmp_path):
+    from ohlryn.backtest import ArtifactReader, LocalRunArtifactStore
+
+    declaration = {
+        "strategy_id": "alpha",
+        "instrument_ids": ["BTC-USDT"],
+        "resampled_timeframes": ["8h"],
+        "auxiliary_series": [],
+        "window": {
+            "start": "2026-07-18T00:00:00Z",
+            "end": "2026-07-19T00:00:00Z",
+            "history_start": "2026-07-17T00:00:00Z",
+        },
+    }
+    artifact = replace(_artifact(), manifest=replace(_manifest(), price_inputs=[declaration]))
+    declaration["resampled_timeframes"].append("1d")
+    assert artifact.manifest.price_inputs[0]["resampled_timeframes"] == ("8h",)
+    path = LocalRunArtifactStore(tmp_path).write(artifact)
+    assert ArtifactReader().read(path).source.run_id == artifact.manifest.run_id
+    from test_reporting import _rewrite_manifest
+
+    _rewrite_manifest(path, lambda m: m.update(price_inputs=[{"strategy_id": "alpha"}]))
+    with pytest.raises(ValueError, match="price input"):
+        ArtifactReader().read(path)

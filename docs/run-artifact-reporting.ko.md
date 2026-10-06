@@ -109,6 +109,12 @@ manifest 서술자에 대한 도메인 분리 SHA-256입니다. present인 각 �
 묶으므로, 결과 정체성이 재귀적 manifest 해시 없이 canonical raw 바이트 전부를
 묶습니다.
 
+Native manifest는 strategy/instrument별 run·history window, 내부 resample timeframe,
+보조 series column 이름을 optional `price_inputs`에 기록할 수 있습니다. 이 선언도
+content hash에 포함하며 viewer는 전략 코드를 불러오지 않고 원본 저장 값으로
+`ohlryn.native.inputs.v1` 지문을 재구성합니다. 기존 manifest와 candle digest domain은
+변경하지 않으며 과거 artifact를 다시 쓰지 않습니다.
+
 `manifest_fingerprint`는 최종 `manifest.json` 바이트를 따로 해시합니다.
 `artifact_content_fingerprint`는 재생성되는 리포트의 raw 소스 키이고,
 `generic-summary` 버전 `1`은 별도의 리포트 definition 키입니다. canonical 거래

@@ -96,6 +96,17 @@ def test_the_guide_run_agrees_with_python_record_for_record(installed, tmp_path)
     assert len(python.trades.records) > 0
     assert native.manifest.schedule_fingerprints == python.manifest.schedule_fingerprints
     assert native.manifest.series_fingerprints == python.manifest.series_fingerprints
+    # Run the canonical reader and real HTTP price path over the native producer.
+    from urllib.parse import urlencode
+    from urllib.request import urlopen
+
+    from ohlryn.backtest.report_session import ReportSession
+
+    artifact = tmp_path / "rust" / "parity"
+    with ReportSession(artifact, data_dir=DATA) as session:
+        for chart in session.projection.manifest["pair_strategies"]:
+            with urlopen(session.url + "api/candles?" + urlencode(chart)) as response:
+                assert json.load(response)["data"]
 
 
 def test_research_candidates_from_one_input_equal_separate_runs(installed, tmp_path):

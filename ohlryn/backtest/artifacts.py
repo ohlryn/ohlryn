@@ -160,6 +160,9 @@ class RunManifest:
     # entirely when this is empty, which is what keeps a run that never opened
     # the axis byte-identical to the same run before the axis existed.
     series_fingerprints: Mapping[str, str] = field(default_factory=dict)
+    # Native input declarations needed to reconstruct the producer digest without
+    # importing strategy code. Omitted for historical and Python artifacts.
+    price_inputs: Sequence[Mapping[str, Any]] = field(default_factory=tuple)
     # Absence preserves the v1 built-in Python representation byte for byte.
     # External producers must name themselves; this field is content-hashed.
     backend: BackendIdentity | None = None
@@ -224,6 +227,7 @@ class RunManifest:
             self.series_fingerprints,
             "run manifest series_fingerprints",
         )
+        price_inputs = _freeze_price_inputs(self.price_inputs)
         _validate_provenance_coverage(
             spec,
             strategy_fingerprints,
@@ -239,6 +243,7 @@ class RunManifest:
         object.__setattr__(self, "schedule_fingerprints", schedule_fingerprints)
         object.__setattr__(self, "schedule_sources", schedule_sources)
         object.__setattr__(self, "series_fingerprints", series_fingerprints)
+        object.__setattr__(self, "price_inputs", price_inputs)
         object.__setattr__(self, "spec_fingerprint", spec.fingerprint())
         # Asked of the spec once, here, and written into the artifact. The
         # reader used to reach into `spec.account.settlement_currency` for it,
@@ -382,6 +387,11 @@ class RunArtifact:
                 else {}
             ),
             **(
+                {"price_inputs": _thaw_json(self.manifest.price_inputs)}
+                if self.manifest.price_inputs
+                else {}
+            ),
+            **(
                 {"series_fingerprints": _thaw_json(self.manifest.series_fingerprints)}
                 if self.manifest.series_fingerprints
                 else {}
@@ -503,6 +513,7 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
         schedule_fingerprints=value.schedule_fingerprints,
         schedule_sources=value.schedule_sources,
         series_fingerprints=value.series_fingerprints,
+        price_inputs=value.price_inputs,
         backend=value.backend,
         build_attestation=value.build_attestation,
     )
@@ -576,6 +587,49 @@ def _validate_provenance_coverage(
         raise SpecValidationError(
             "run manifest schedule_fingerprints keys must name declared strategies"
         )
+
+
+def _freeze_price_inputs(value: object) -> tuple[Mapping[str, Any], ...]:
+    """Validate the optional native read declaration, then detach/freeze it."""
+    from ohlryn.timeframes import parse_timeframe
+
+    inputs = _freeze_json(value, "run manifest price_inputs")
+    if not isinstance(inputs, tuple):
+        raise SpecValidationError("run manifest price_inputs must be an array")
+    seen: set[tuple[str, str]] = set()
+    for entry in inputs:
+        required = {"strategy_id", "instrument_ids", "resampled_timeframes", "auxiliary_series"}
+        if not isinstance(entry, Mapping) or set(entry) - {"window"} != required:
+            raise SpecValidationError("run manifest price input has invalid declaration fields")
+        _require_nonempty_exact_string(entry["strategy_id"], "price input strategy_id")
+        for name in ("instrument_ids", "resampled_timeframes", "auxiliary_series"):
+            values = entry[name]
+            if not isinstance(values, tuple):
+                raise SpecValidationError(f"price input {name} must be an array")
+            for item in values:
+                _require_nonempty_exact_string(item, f"price input {name}")
+                if name == "resampled_timeframes":
+                    parse_timeframe(item)
+            if len(set(values)) != len(values):
+                raise SpecValidationError(f"price input {name} contains duplicates")
+        for pair in entry["instrument_ids"]:
+            key = (entry["strategy_id"], pair)
+            if key in seen:
+                raise SpecValidationError("price input repeats a strategy/instrument")
+            seen.add(key)
+        if "window" in entry:
+            window = entry["window"]
+            if not isinstance(window, Mapping) or set(window) != {"start", "end", "history_start"}:
+                raise SpecValidationError("price input window is invalid")
+            moments = {}
+            for name, timestamp in window.items():
+                _require_nonempty_exact_string(timestamp, "price input window timestamp")
+                moments[name] = require_utc_datetime(
+                    datetime.fromisoformat(timestamp), "price input window"
+                )
+            if not moments["history_start"] <= moments["start"] <= moments["end"]:
+                raise SpecValidationError("price input window is not ordered")
+    return cast(tuple[Mapping[str, Any], ...], inputs)
 
 
 def _copy_fingerprint_mapping(

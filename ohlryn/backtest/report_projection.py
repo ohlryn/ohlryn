@@ -8,19 +8,30 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 
+import numpy as np
 import pandas as pd
 
 from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
+from ohlryn.backtest.report_definitions import _annualized_r_multiple, _r_multiple_distribution
 from ohlryn.backtest.report_summary import report_payload
-from ohlryn.backtest.reporting import DatasetAvailability, DatasetState
+from ohlryn.backtest.reporting import (
+    CanonicalReportModel,
+    DatasetAvailability,
+    DatasetState,
+    EquityPoint,
+)
 
 _SELECTION_REASON = (
-    "Canonical artifacts record shared account equity, not a selected strategy/account replay."
+    "Selected closed-trade net PnL contribution, booked at each final exit, "
+    "on the account initial cash. Partial-exit PnL and costs are included at final exit; "
+    "this is not intratrade cash timing, MTM equity or an independent strategy backtest."
 )
 _ALIASES = {
+    "yearly_r_multiple": "annualized_r_multiple",
     "mdd": "mtm_mdd",
     "lowest_mdd": "intrabar_mdd",
     "trade_mdd": "realized_mdd",
@@ -50,6 +61,8 @@ class ReportProjection:
         self.price_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.summary_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
         self.data_fingerprints = manifest["data_fingerprints"]
+        self.price_inputs = manifest.get("price_inputs", [])
+        self.series_fingerprints = manifest.get("series_fingerprints", {})
         self.manifest: dict[str, Any] = {
             "run_id": self.model.source.run_id,
             "engine": self.model.source.backend.name if self.model.source.backend else "python",
@@ -72,10 +85,37 @@ class ReportProjection:
                 "and are unavailable; strategy code is never rerun."
             ),
         }
+        self.orders_by_trade: dict[str, list[Any]] = {}
+        for order in self.model.orders:
+            if order.trade_id is not None:
+                self.orders_by_trade.setdefault(order.trade_id, []).append(order)
+        self.r_report = REPORT_DEFINITIONS.build("gross-r-multiple", self.model)
+        r_metrics = self.r_report.metrics
+        self.r_scores: dict[str, float] = {
+            row["trade_id"]: row["r_multiple"]
+            for row in cast(list[dict[str, Any]], r_metrics["trade_r_multiples"].value or ())
+        }
+        self.r_reason = r_metrics["trade_r_multiples"].reason
         self.trades = [self._trade(trade) for trade in self.model.trades]
+        self.scope_models: dict[tuple[tuple[str, ...], tuple[str, ...]], CanonicalReportModel] = {}
 
     def _trade(self, trade: Any) -> dict[str, Any]:
-        orders = [order for order in self.model.orders if order.trade_id == trade.trade_id]
+        orders = self.orders_by_trade.get(trade.trade_id, [])
+        equity = self.model.equity_columns()
+        entry_equity = None
+        if trade.opened_at is not None and len(equity):
+            index = (
+                int(
+                    np.searchsorted(
+                        equity.timestamps,
+                        pd.Timestamp(trade.opened_at).as_unit("us").asm8,
+                        side="right",
+                    )
+                )
+                - 1
+            )
+            entry_equity = float(equity.equity[max(index, 0)])
+        return_reason = "Entry account equity or trade result was not recorded."
         closing = [order for order in orders if order.effect in {"reduce", "close"}]
         quantity = sum(float(order.quantity or 0) for order in closing)
         exit_price = (
@@ -95,6 +135,19 @@ class ReportProjection:
             "exit_price": exit_price if trade.closed_at is not None else None,
             "pnl": trade.net_pnl,
             "gross_pnl": trade.gross_pnl,
+            "entry_equity": entry_equity,
+            "pnl_pct": trade.net_pnl / entry_equity * 100
+            if trade.net_pnl is not None and entry_equity
+            else None,
+            "gross_return_pct": trade.gross_pnl / entry_equity * 100
+            if trade.gross_pnl is not None and entry_equity
+            else None,
+            "r_multiple": self.r_scores.get(trade.trade_id),
+            "return_reason": None if trade.net_pnl is not None and entry_equity else return_reason,
+            "r_reason": self.r_reason if trade.trade_id not in self.r_scores else None,
+            "return_basis": (
+                "Net PnL / original account equity at entry; R uses the canonical gross risk score."
+            ),
             "orders": [
                 {
                     "order_id": order.event_id,
@@ -137,42 +190,47 @@ class ReportProjection:
         key = (tuple(sorted(set(pairs))), tuple(sorted(set(strategies))))
         if key in self.summary_cache:
             return self.summary_cache[key]
-        model = self.model
+        model = self._scope_model(pairs, strategies)
         selected = self._selected(pairs, strategies)
-        if pairs or strategies:
-            ids = {t["trade_id"] for t in selected}
-            unavailable = DatasetAvailability(DatasetState.UNAVAILABLE, _SELECTION_REASON)
-            model = replace(
-                model,
-                equity=(),
-                equity_availability=unavailable,
-                trades=tuple(t for t in model.trades if t.trade_id in ids),
-                orders=tuple(o for o in model.orders if o.trade_id in ids),
-                costs=(),
-                costs_availability=DatasetAvailability(
-                    DatasetState.UNAVAILABLE,
-                    "Cost ledger does not attribute every cost event to a trade/strategy.",
-                ),
+        trade_context = replace(
+            model, equity=self.model.equity, equity_availability=self.model.equity_availability
+        )
+        reports = []
+        for name in REPORT_DEFINITIONS.definition_ids():
+            if name == "generic-summary" and not model.equity:
+                continue
+            context = (
+                trade_context
+                if name in {"gross-trade-quality", "gross-r-multiple", "trade-quality"}
+                else model
             )
-        reports = [
-            report_payload(REPORT_DEFINITIONS.build(name, model))
-            for name in REPORT_DEFINITIONS.definition_ids()
-            if not ((pairs or strategies) and name == "generic-summary")
-        ]
-        if pairs or strategies:
-            reports.append(
-                {
-                    "metrics": {
-                        "roi": {"state": "unavailable", "value": None, "reason": _SELECTION_REASON},
-                        "mtm_mdd": {
-                            "state": "unavailable",
-                            "value": None,
-                            "reason": _SELECTION_REASON,
-                        },
-                    }
-                }
-            )
+            report = REPORT_DEFINITIONS.build(name, context)
+            if name == "gross-r-multiple" and (pairs or strategies):
+                scores = [
+                    self.r_scores[t.trade_id] for t in context.trades if t.trade_id in self.r_scores
+                ]
+                scored = tuple(t for t in context.trades if t.trade_id in self.r_scores)
+                distribution = _r_multiple_distribution(
+                    scored, scores or None, self.r_reason or "no-scored-trades"
+                )
+                r_metrics = {**report.metrics, **distribution}
+                r_metrics["annualized_r_multiple"] = _annualized_r_multiple(
+                    r_metrics["mean_r_multiple"], r_metrics["annual_trade_frequency"]
+                )
+                report = replace(report, metrics=r_metrics)
+            reports.append(report_payload(report))
         metrics = {name: metric for report in reports for name, metric in report["metrics"].items()}
+        # UI counts/wins/profit factor use net results consistently with group tables.
+        metrics.update(
+            report_payload(REPORT_DEFINITIONS.build("trade-quality", trade_context))["metrics"]
+        )
+        if not model.equity:
+            for name in ("roi", "mtm_mdd"):
+                metrics[name] = {
+                    "state": "unavailable",
+                    "value": None,
+                    "reason": model.equity_availability.reason,
+                }
         summary = {name: metric["value"] for name, metric in metrics.items()}
         for alias, name in _ALIASES.items():
             summary[alias] = summary.get(name)
@@ -205,14 +263,88 @@ class ReportProjection:
                 }
                 summary[name] = None
         summary["availability"] = metrics
-        summary["accounting"] = self.manifest["accounting"]
+        summary["accounting"] = (
+            _SELECTION_REASON if pairs or strategies else self.manifest["accounting"]
+        )
+        summary["curve_basis"] = (
+            "closed_trade_net_contribution" if pairs or strategies else "canonical_account"
+        )
+        summary["trade_return_basis"] = (
+            "Average trade return and R are gross; "
+            "trade PnL % is net / original entry account equity."
+        )
         self.summary_cache[key] = summary
         return summary
+
+    def _scope_model(self, pairs: list[str], strategies: list[str]) -> CanonicalReportModel:
+        if not (pairs or strategies):
+            return self.model
+        key = (tuple(sorted(set(pairs))), tuple(sorted(set(strategies))))
+        if key in self.scope_models:
+            return self.scope_models[key]
+        ids = {t["trade_id"] for t in self._selected(pairs, strategies)}
+        trades = tuple(t for t in self.model.trades if t.trade_id in ids)
+        reason = None
+        initial = self.spec["account"].get("initial_cash")
+        if not self.model.equity or not isinstance(initial, (int, float)) or initial <= 0:
+            reason = (
+                "Contribution requires the original observation window and positive initial cash."
+            )
+        elif any(t.net_pnl is None or t.closed_at is None for t in trades):
+            reason = (
+                "Contribution requires net PnL and final exit times for every selected trade; "
+                "open-trade cash attribution was not persisted."
+            )
+        points: list[EquityPoint] = []
+        if reason is None:
+            start, end = self.model.equity[0].timestamp, self.model.equity[-1].timestamp
+            events: dict[Any, float] = {}
+            for trade in trades:
+                events[trade.closed_at] = events.get(trade.closed_at, 0) + float(
+                    cast(float, trade.net_pnl)
+                )
+            # Preserve exit instants even when the first close precedes the first
+            # account mark. A synthetic baseline carries no execution event.
+            baseline = min([start, *events])
+            if baseline in events:
+                baseline -= timedelta(seconds=1)
+            # Annual risk rebases at its first observation. Carry the flat
+            # contribution into each calendar year so its first later exit
+            # is measured as an in-year change rather than discarded as carry.
+            for year in range(baseline.year + 1, end.year + 1):
+                boundary = datetime(year, 1, 1, tzinfo=UTC)
+                events.setdefault(boundary, 0)
+            value = float(initial)
+            points.append(EquityPoint(baseline, value, realized_equity=value))
+            for moment, pnl in sorted(events.items()):
+                value += pnl
+                points.append(EquityPoint(moment, value, realized_equity=value))
+            if points[-1].timestamp < end:
+                points.append(EquityPoint(end, value, realized_equity=value))
+        model = replace(
+            self.model,
+            source=replace(self.model.source, account_trade_mdd=False),
+            trades=trades,
+            orders=tuple(o for o in self.model.orders if o.trade_id in ids),
+            equity=tuple(points),
+            equity_availability=DatasetAvailability(DatasetState.UNAVAILABLE, reason)
+            if reason
+            else DatasetAvailability(DatasetState.PRESENT),
+            costs=(),
+            costs_availability=DatasetAvailability(
+                DatasetState.UNAVAILABLE,
+                "Commission/funding components lack trade attribution; "
+                "selected total cost is gross minus net trade PnL.",
+            ),
+        )
+        self.scope_models[key] = model
+        return model
 
     def periods(self, pairs: list[str], strategies: list[str], period: str) -> list[dict[str, Any]]:
         if period not in {"daily", "weekly", "monthly", "yearly"}:
             raise ValueError("period must be daily, weekly, monthly or yearly")
         selected = self._selected(pairs, strategies)
+        model = self._scope_model(pairs, strategies)
 
         def label(moment: Any) -> str:
             moment = pd.Timestamp(moment)
@@ -223,9 +355,9 @@ class ReportProjection:
             return moment.strftime("%Y-%m" if period == "monthly" else "%Y")
 
         rows: dict[str, dict[str, Any]] = {}
-        if not (pairs or strategies):
+        if model.equity:
             if period in {"monthly", "yearly"}:
-                metric = REPORT_DEFINITIONS.build("growth-profile", self.model).metrics[
+                metric = REPORT_DEFINITIONS.build("growth-profile", model).metrics[
                     f"{period}_returns"
                 ]
                 for point in cast(list[dict[str, Any]], metric.value or ()):
@@ -234,9 +366,9 @@ class ReportProjection:
                         "return_pct": point["return"],
                     }
             else:
-                previous = float(self.model.equity[0].equity) if self.model.equity else 0
+                previous = float(model.equity[0].equity) if model.equity else 0
                 buckets: dict[str, list[float]] = {}
-                for observation in self.model.equity:
+                for observation in model.equity:
                     buckets.setdefault(label(observation.timestamp), []).append(
                         float(observation.equity)
                     )
@@ -258,10 +390,40 @@ class ReportProjection:
             row.setdefault("wins", 0)
             row["trade_count"] += 1
             row["wins"] += bool(trade["pnl"] is not None and trade["pnl"] > 0)
+            side = trade["side"]
+            if side in {"long", "short"}:
+                row[f"{side}_trade_count"] = row.get(f"{side}_trade_count", 0) + 1
+                row[f"{side}_wins"] = row.get(f"{side}_wins", 0) + bool(
+                    trade["pnl"] is not None and trade["pnl"] > 0
+                )
             row["net_pnl"] = row.get("net_pnl", 0) + (trade["pnl"] or 0)
         for row in rows.values():
             count = row.setdefault("trade_count", 0)
             row["win_rate_pct"] = row.pop("wins", 0) / count * 100 if count else None
+            for side in ("long", "short"):
+                side_count = row.setdefault(f"{side}_trade_count", 0)
+                row[f"{side}_win_rate_pct"] = (
+                    row.pop(f"{side}_wins", 0) / side_count * 100 if side_count else None
+                )
+        if period == "yearly":
+            risk = REPORT_DEFINITIONS.build("annual-drawdown-profile", model).metrics
+            for field, name in (
+                ("mdd_pct", "annual_mtm_drawdown"),
+                ("lowest_mdd_pct", "annual_intrabar_drawdown"),
+                ("trade_mdd_pct", "annual_realized_drawdown"),
+            ):
+                metric = risk[name]
+                risk_values = {
+                    r["period"]: r["drawdown"]
+                    for r in cast(list[dict[str, Any]], metric.value or ())
+                }
+                for row in rows.values():
+                    row[field] = risk_values.get(row["period"])
+                    row.setdefault("availability", {})[field] = (
+                        metric.reason or "Year has no measurable equity path."
+                        if row[field] is None
+                        else None
+                    )
         return [rows[key] for key in sorted(rows)]
 
     def mdd(
@@ -270,24 +432,25 @@ class ReportProjection:
         mode = query.get("mode", ["equity"])[0]
         if mode not in {"equity", "lowest", "trade"}:
             raise ValueError("mode must be equity, lowest or trade")
-        if pairs or strategies:
+        model = self._scope_model(pairs, strategies)
+        if not model.equity:
             return {
                 "mode": mode,
                 "resolution": "raw",
                 "max_drawdown_pct": None,
                 "points": [],
                 "periods": [],
-                "reason": _SELECTION_REASON,
+                "reason": model.equity_availability.reason,
             }
         peak = None
         peak_time = None
         episode: dict[str, Any] | None = None
         episodes: list[dict[str, Any]] = []
         points: list[dict[str, Any]] = []
-        for point in self.model.equity:
+        for point in model.equity:
             value = (
                 point.equity
-                if mode == "equity" or (mode == "trade" and self.model.source.account_trade_mdd)
+                if mode == "equity" or (mode == "trade" and model.source.account_trade_mdd)
                 else point.min_equity
                 if mode == "lowest"
                 else point.realized_equity
@@ -339,17 +502,40 @@ class ReportProjection:
         )
         resolution = query.get("resolution", ["auto"])[0]
         frequencies = {"1h": "h", "1d": "D", "1w": "W", "1m": "M", "1y": "Y"}
-        if resolution == "auto":
-            resolution = "raw" if len(points) <= 2000 else "1d"
-        if resolution not in {"raw", *frequencies}:
+        if resolution not in {"raw", "auto", *frequencies}:
             raise ValueError("unknown drawdown resolution")
-        if resolution != "raw":
-            buckets: dict[str, list[int]] = {}
-            for index, sample in enumerate(points):
-                stamp = pd.Timestamp(sample["timestamp"]).tz_localize(None)
-                buckets.setdefault(str(stamp.to_period(frequencies[resolution])), []).append(index)
-            keep: set[int] = set()
-            for indices in buckets.values():
+        if resolution != "raw" and points:
+            # Preserve exact evidence for the worst five episodes, plus global
+            # asset extremes, regardless of calendar or budget sampling.
+            important = {points[0]["timestamp"], points[-1]["timestamp"]}
+            for item in sorted(episodes, key=lambda e: e["drawdown_pct"])[:5]:
+                important.update((item["start"], item["trough"], item["recovery"]))
+            keep = {i for i, point in enumerate(points) if point["timestamp"] in important}
+            keep.add(max(range(len(points)), key=lambda i: points[i]["value"]))
+            keep.add(min(range(len(points)), key=lambda i: points[i]["value"]))
+            # Lowest marks can be small at the instant the close sets a new
+            # high, so the value extrema alone do not preserve this HWM step.
+            keep.add(max(range(len(points)), key=lambda i: points[i]["hwm"]))
+            buckets: list[list[int]] = []
+            if resolution == "auto":
+                budget = _number(query, "point_budget", 2000, 50, 10000)
+                # Up to five representatives per bucket, with room reserved for
+                # episode evidence. Every bucket keeps its original value/HWM/DD.
+                count = max(1, (budget - len(keep)) // 5)
+                stride = max(1, (len(points) + count - 1) // count)
+                buckets = [
+                    list(range(i, min(i + stride, len(points))))
+                    for i in range(0, len(points), stride)
+                ]
+            else:
+                calendar_buckets: dict[str, list[int]] = {}
+                for index, sample in enumerate(points):
+                    stamp = pd.Timestamp(sample["timestamp"]).tz_localize(None)
+                    calendar_buckets.setdefault(
+                        str(stamp.to_period(frequencies[resolution])), []
+                    ).append(index)
+                buckets = list(calendar_buckets.values())
+            for indices in buckets:
                 keep.update(
                     (
                         indices[0],
@@ -371,6 +557,10 @@ class ReportProjection:
             "max_drawdown_pct": worst,
             "points": points,
             "periods": episodes,
+            "reason": _SELECTION_REASON if pairs or strategies else None,
+            "basis": "closed_trade_net_contribution"
+            if pairs or strategies
+            else "canonical_account",
         }
 
     def candles(self, query: dict[str, list[str]]) -> dict[str, Any]:
@@ -460,6 +650,9 @@ class ReportProjection:
             start=self.manifest["start_date"],
             end=self.manifest["end_date"],
             expected_fingerprint=self.data_fingerprints.get(pair),
+            backend=self.manifest["engine"],
+            price_inputs=self.price_inputs,
+            series_fingerprints=self.series_fingerprints,
         )
 
     def query(self, route: str, query: dict[str, list[str]]) -> Any:
@@ -489,10 +682,14 @@ class ReportProjection:
         if route == "yearly-detail":
             return self.periods(pairs, strategies, "yearly")
         if route == "equity":
-            if pairs or strategies:
-                return {"state": "unavailable", "reason": _SELECTION_REASON, "points": []}
+            model = self._scope_model(pairs, strategies)
             return {
-                "state": str(self.model.equity_availability.state),
+                "state": str(model.equity_availability.state),
+                "reason": model.equity_availability.reason
+                or (_SELECTION_REASON if pairs or strategies else None),
+                "basis": "closed_trade_net_contribution"
+                if pairs or strategies
+                else "canonical_account",
                 "points": [
                     {
                         "timestamp": _iso(p.timestamp),
@@ -500,7 +697,7 @@ class ReportProjection:
                         "min_equity": p.min_equity,
                         "realized_equity": p.realized_equity,
                     }
-                    for p in self.model.equity
+                    for p in model.equity
                 ],
             }
         if route == "mdd":

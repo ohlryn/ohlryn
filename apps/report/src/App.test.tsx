@@ -1172,3 +1172,34 @@ it('loads the adjacent newer candle page from the current window instead of jump
     expect(queries.some((url) => url.pathname.endsWith('/candles') && url.searchParams.get('after') === responses.candles.data[0].timestamp)).toBe(true)
   })
 })
+
+
+it('limits overview episode markers and restores the full view after focusing', async () => {
+  const periods = Array.from({ length: 40 }, (_, index) => ({
+    ...responses.mdd.periods[0], drawdown_pct: -index - 1,
+    start: `2026-08-${String(index % 20 + 1).padStart(2, '0')}T00:00:00Z`,
+  }))
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const name = new URL(String(input)).pathname.split('/').at(-1) as keyof typeof responses
+    const body = name === 'mdd' ? { ...responses.mdd, periods } : responses[name]
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(body) })
+  }))
+  render(<App />)
+  await screen.findByRole('heading', { name: 'MDD Analysis' })
+  await waitFor(() => expect(chartMocks.markerCalls.at(-1)).toHaveLength(9))
+  fireEvent.click(screen.getAllByRole('button', { name: /View MDD period/ })[0])
+  await waitFor(() => expect(chartMocks.markerCalls.at(-1)).toHaveLength(3))
+  expect(chartMocks.setVisibleRange).toHaveBeenCalled()
+  fireEvent.click(screen.getByRole('button', { name: 'Full range' }))
+  await waitFor(() => expect(chartMocks.markerCalls.at(-1)).toHaveLength(9))
+})
+
+it('refits the full overview range even when no episode is selected', async () => {
+  render(<App />)
+  await screen.findByRole('heading', { name: 'MDD Analysis' })
+  await waitFor(() => expect(chartMocks.fitContent).toHaveBeenCalled())
+  chartMocks.fitContent.mockClear()
+  chartMocks.visibleRange = { from: 1785600000, to: 1785800000 }
+  fireEvent.click(screen.getByRole('button', { name: 'Full range' }))
+  await waitFor(() => expect(chartMocks.fitContent).toHaveBeenCalled())
+})

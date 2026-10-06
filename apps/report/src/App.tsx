@@ -42,6 +42,9 @@ type Trade = {
   r_multiple?: number
   stake_amount?: number
   entry_equity?: number
+  return_reason?: string | null
+  r_reason?: string | null
+  return_basis?: string
   orders?: TradeOrder[]
 }
 type TradeOrder = {
@@ -73,6 +76,7 @@ type PeriodRow = {
   short_trade_count?: number
   short_win_rate_pct?: number
   cost?: number
+  availability?: Record<string, string | null>
 }
 type Candle = {
   timestamp: string
@@ -110,6 +114,7 @@ type ChartSyncGroup = {
 type MddPoint = { timestamp: string; value: number; hwm?: number; drawdown_pct: number }
 type MddPayload = {
   reason?: string
+  basis?: string
   mode: string
   resolution: string
   max_drawdown_pct: number | null
@@ -297,8 +302,8 @@ function TradesTable({ trades, timezone, onViewChart }: { trades: Trade[]; timez
                 <td><span className={`side ${trade.side?.toLowerCase()}`}>{trade.side ?? '—'}</span></td>
                 <td>{compactTimestamp(trade.entry_date, timezone)}</td><td>{trade.exit_date ? compactTimestamp(trade.exit_date, timezone) : 'Open'}</td>
                 <td className={semanticTone('pnl', trade.pnl)}>{valueText(trade.pnl)}</td>
-                <td className={semanticTone('pnl_pct', trade.pnl_pct)}>{valueText(trade.pnl_pct, '%')}</td>
-                <td className={semanticTone('r_multiple', trade.r_multiple)}>{valueText(trade.r_multiple, 'R')}</td>
+                <td title={trade.return_reason ?? trade.return_basis} className={semanticTone('pnl_pct', trade.pnl_pct)}>{valueText(trade.pnl_pct, '%')}</td>
+                <td title={trade.r_reason ?? trade.return_basis} className={semanticTone('r_multiple', trade.r_multiple)}>{valueText(trade.r_multiple, 'R')}</td>
               </tr>
             ))}
           </tbody>
@@ -348,10 +353,13 @@ function PerformanceSummary({ summary }: { summary: Summary }) {
         <th scope="row">{group}</th>
         {metrics.map(([key, label, suffix]) => {
           const value = summaryScalar(summary, key)
-          return <td key={key}><span>{label}</span><strong className={semanticTone(key, value)}>{valueText(value, suffix)}</strong></td>
+          const metadata = (summary.availability as Record<string, { reason?: string }> | undefined)?.[key]
+          const basis = key === 'yearly_r_multiple' || key === 'mean_r_multiple' || key === 'avg_trade_return' ? String(summary.trade_return_basis ?? 'Gross canonical trade scoring') : String(summary.accounting ?? '')
+          return <td title={metadata?.reason ?? basis} key={key}><span>{label}</span><strong className={semanticTone(key, value)}>{valueText(value, suffix)}</strong></td>
         })}
       </tr>)}
     </tbody></table></div>
+    {summary.curve_basis === 'closed_trade_net_contribution' && <p>Selected total costs (gross − net): {valueText(summaryScalar(summary, 'trade_cost_total'))}. Commission/funding components require recorded trade attribution.</p>}
   </section>
 }
 
@@ -363,11 +371,11 @@ function YearlyPerformance({ rows }: { rows: PeriodRow[] }) {
       <tbody>{rows.map((row) => <tr key={row.period}>
         <th scope="row">{row.period}</th>
         <td className={semanticTone('return_pct', row.return_pct)}>{valueText(row.return_pct, '%')}</td>
-        <td className={semanticTone('return_pct', row.long_return_pct)}>{valueText(row.long_return_pct, '%')}</td>
-        <td className={semanticTone('return_pct', row.short_return_pct)}>{valueText(row.short_return_pct, '%')}</td>
-        <td className={semanticTone('mdd', row.mdd_pct)}>{valueText(row.mdd_pct, '%')}</td>
-        <td className={semanticTone('mdd', row.lowest_mdd_pct)}>{valueText(row.lowest_mdd_pct, '%')}</td>
-        <td className={semanticTone('mdd', row.trade_mdd_pct)}>{valueText(row.trade_mdd_pct, '%')}</td>
+        <td title={row.long_return_pct == null ? row.availability?.long_return_pct ?? 'This account mark or side return was not recorded.' : undefined} className={semanticTone('return_pct', row.long_return_pct)}>{valueText(row.long_return_pct, '%')}</td>
+        <td title={row.short_return_pct == null ? row.availability?.short_return_pct ?? 'This account mark or side return was not recorded.' : undefined} className={semanticTone('return_pct', row.short_return_pct)}>{valueText(row.short_return_pct, '%')}</td>
+        <td title={row.mdd_pct == null ? row.availability?.mdd_pct ?? 'This account mark or side return was not recorded.' : undefined} className={semanticTone('mdd', row.mdd_pct)}>{valueText(row.mdd_pct, '%')}</td>
+        <td title={row.lowest_mdd_pct == null ? row.availability?.lowest_mdd_pct ?? 'This account mark or side return was not recorded.' : undefined} className={semanticTone('mdd', row.lowest_mdd_pct)}>{valueText(row.lowest_mdd_pct, '%')}</td>
+        <td title={row.trade_mdd_pct == null ? row.availability?.trade_mdd_pct ?? 'This account mark or side return was not recorded.' : undefined} className={semanticTone('mdd', row.trade_mdd_pct)}>{valueText(row.trade_mdd_pct, '%')}</td>
         <td>{valueText(row.trade_count)}</td>
         <td className={semanticTone('win_rate_pct', row.win_rate_pct)}>{valueText(row.win_rate_pct, '%')}</td>
         <td>{valueText(row.long_trade_count)}</td>
@@ -1181,10 +1189,11 @@ function StrategyTab({ manifest, pairs, strategies, timezone }: { manifest: Mani
   </main>
 }
 
-function MddChart({ payload, timezone, focusPeriod }: {
+function MddChart({ payload, timezone, focusPeriod, resetKey }: {
   payload: MddPayload
   timezone: DisplayTimezone
   focusPeriod: MddPeriod | null
+  resetKey: number
 }) {
   const container = useRef<HTMLDivElement>(null)
   const chart = useRef<ReturnType<typeof createChart> | null>(null)
@@ -1196,12 +1205,12 @@ function MddChart({ payload, timezone, focusPeriod }: {
       layout: { background: { type: ColorType.Solid, color: '#111827' }, textColor: '#9ca3af' },
       localization: { timeFormatter: (time: Time) => chartTimeText(time, timezone) },
       grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
-      timeScale: { timeVisible: true, borderColor: '#374151', tickMarkFormatter: (time: Time, type: TickMarkType) => chartTickText(time, type, timezone) },
+      timeScale: { minBarSpacing: 0.001, lockVisibleTimeRangeOnResize: true, timeVisible: true, borderColor: '#374151', tickMarkFormatter: (time: Time, type: TickMarkType) => chartTickText(time, type, timezone) },
     })
     const asset = instance.addSeries(LineSeries, {
       color: '#22d3ee',
       lineWidth: 2,
-      lineType: payload.mode === 'trade' ? LineType.WithSteps : LineType.Simple,
+      lineType: payload.mode === 'trade' || payload.basis === 'closed_trade_net_contribution' ? LineType.WithSteps : LineType.Simple,
     }, 0)
     asset.setData(payload.points.flatMap((point) => {
       const time = timeValue(point.timestamp)
@@ -1219,20 +1228,30 @@ function MddChart({ payload, timezone, focusPeriod }: {
       const time = timeValue(point.timestamp)
       return time === null ? [] : [{ time, value: point.drawdown_pct }]
     }))
-    const periodMarkers = payload.periods.flatMap((period, index) => [
-      { id: `mdd-${index}-peak`, time: timeValue(period.start), position: 'aboveBar' as const, color: '#fbbf24', shape: 'circle' as const, text: 'Peak' },
-      { id: `mdd-${index}-trough`, time: timeValue(period.trough), position: 'belowBar' as const, color: '#fb7185', shape: 'arrowUp' as const, text: 'Trough' },
-      ...(period.recovery ? [{ id: `mdd-${index}-recovery`, time: timeValue(period.recovery), position: 'aboveBar' as const, color: '#4ade80', shape: 'circle' as const, text: 'Recovery' }] : []),
+    const markedPeriods = focusPeriod ? [focusPeriod] : [...payload.periods].sort((a, b) => a.drawdown_pct - b.drawdown_pct).slice(0, 3)
+    const periodMarkers = markedPeriods.flatMap((period, index) => [
+      { id: `mdd-${index}-peak`, time: timeValue(period.start), position: 'aboveBar' as const, color: '#fbbf24', shape: 'circle' as const, text: index === 0 ? 'Peak' : '' },
+      { id: `mdd-${index}-trough`, time: timeValue(period.trough), position: 'belowBar' as const, color: '#fb7185', shape: 'arrowUp' as const, text: index === 0 ? 'Trough' : '' },
+      ...(period.recovery ? [{ id: `mdd-${index}-recovery`, time: timeValue(period.recovery), position: 'aboveBar' as const, color: '#4ade80', shape: 'circle' as const, text: index === 0 ? 'Recovery' : '' }] : []),
     ]).filter((marker): marker is typeof marker & { time: UTCTimestamp } => marker.time !== null)
       .sort((left, right) => Number(left.time) - Number(right.time))
     createSeriesMarkers(asset, periodMarkers)
+    const element = container.current
+    const recordRange = (range: { from: Time; to: Time } | null) => {
+      if (!range) return
+      element.dataset.visibleFrom = String(range.from)
+      element.dataset.visibleTo = String(range.to)
+    }
+    instance.timeScale().subscribeVisibleTimeRangeChange(recordRange)
     instance.timeScale().fitContent()
+    recordRange(instance.timeScale().getVisibleRange())
     chart.current = instance
     return () => {
       chart.current = null
+      instance.timeScale().unsubscribeVisibleTimeRangeChange(recordRange)
       instance.remove()
     }
-  }, [payload, timezone])
+  }, [payload, timezone, focusPeriod, resetKey])
   useEffect(() => {
     if (!chart.current || !focusPeriod) return
     const from = timeValue(focusPeriod.start)
@@ -1275,6 +1294,7 @@ function MddSection({ pairs, strategies, timezone }: {
 }) {
   const [mode, setMode] = useState('equity')
   const [resolution, setResolution] = useState('auto')
+  const [resetKey, setResetKey] = useState(0)
   const [retry, setRetry] = useState(0)
   const [focus, setFocus] = useState<{ key: string; period: MddPeriod } | null>(null)
   const filterKey = useMemo(() => filterParams(pairs, strategies).toString(), [pairs, strategies])
@@ -1296,13 +1316,13 @@ function MddSection({ pairs, strategies, timezone }: {
   return <section className={`panel mdd-panel${pending ? ' pending' : ''}`} aria-busy={pending}>
     <div className="section-heading"><div><p className="eyebrow">Risk</p><h2>MDD Analysis</h2></div>
       <div className="controls">
-        <label>MDD mode<select aria-label="MDD mode" value={mode} onChange={(event) => setMode(event.target.value)}><option value="equity">Equity</option><option value="lowest">Lowest</option><option value="trade">Trade</option></select></label>
+        <button type="button" className="view-range" onClick={() => { setFocus(null); setResetKey((value) => value + 1) }}>Full range</button><label>MDD mode<select aria-label="MDD mode" value={mode} onChange={(event) => setMode(event.target.value)}><option value="equity">Equity</option><option value="lowest">Lowest</option><option value="trade">Trade</option></select></label>
         <label>Resolution<select aria-label="Resolution" value={resolution} onChange={(event) => setResolution(event.target.value)}><option value="auto">Auto</option><option value="raw">Raw</option><option value="1h">1 hour</option><option value="1d">1 day</option><option value="1w">1 week</option><option value="1m">1 month</option><option value="1y">1 year</option></select></label>
       </div>
     </div>
-    <p role="status">{payload?.reason}</p><div className="mdd-summary"><span>Max drawdown</span><strong className={semanticTone('mdd', payload?.max_drawdown_pct)}>{valueText(payload?.max_drawdown_pct, '%')}</strong><small>{payload?.resolution ?? resolution} · worst point preserved</small></div>
+    <p role="status">{payload?.reason}</p><div className="mdd-summary"><span>Max drawdown</span><strong className={semanticTone('mdd', payload?.max_drawdown_pct)}>{valueText(payload?.max_drawdown_pct, '%')}</strong><small>{payload?.resolution ?? resolution} · worst point preserved · markers: worst 3 or selected episode</small></div>
     <div className="mdd-body">{error ? <div className="empty error"><span>{error}</span><button type="button" className="retry" onClick={() => { setFailure(null); setRetry((value) => value + 1) }}>Retry MDD</button></div> : payload ? <>
-      <MddChart payload={payload} timezone={timezone} focusPeriod={focus?.key === requestKey ? focus.period : null} />
+      <MddChart payload={payload} timezone={timezone} resetKey={resetKey} focusPeriod={focus?.key === requestKey ? focus.period : null} />
       {payload.periods.length > 0 && <MddPeriodsTable periods={payload.periods} timezone={timezone} onSelect={(selected) => setFocus({ key: requestKey, period: selected })} />}
     </> : <div className="empty">Loading MDD…</div>}</div>
   </section>
@@ -1316,7 +1336,7 @@ function filterParams(pairs: string[], strategies: string[]): URLSearchParams {
 }
 
 function Overview({ data, period, onPeriod, tradePage, onTradePage, timezone, pairs, strategies, onViewChart }: { onViewChart: (trade: Trade) => void; data: ReportData; period: string; onPeriod: (value: string) => void; tradePage: number; onTradePage: (value: number) => void; timezone: DisplayTimezone; pairs: string[]; strategies: string[] }) {
-  const filtered = pairs.length > 0 || strategies.length > 0
+  const filtered = data.summary.curve_basis === 'canonical_account' ? false : pairs.length > 0 || strategies.length > 0
   const matchingCharts = (data.manifest.pair_strategies ?? []).filter(({ pair, strategy }) =>
     (pairs.length === 0 || pairs.includes(pair)) && (strategies.length === 0 || strategies.includes(strategy)),
   ).length
@@ -1325,9 +1345,9 @@ function Overview({ data, period, onPeriod, tradePage, onTradePage, timezone, pa
     <section className={`scope-context${filtered ? ' filtered' : ''}`} aria-label="Active report scope">
       <strong>{filtered ? 'Selected trade ledger' : 'Canonical portfolio'}</strong>
       <span>{scopePart(pairs, 'pair', 'pairs')} · {scopePart(strategies, 'strategy', 'strategies')} · {matchingCharts} matching {matchingCharts === 1 ? 'chart' : 'charts'}</span>
-      {filtered && <small>Shared account equity cannot be attributed to this selection. Trade counts and net PnL filter the recorded ledger.</small>}
+      {filtered && <small>Selected completed-trade net PnL contributes to the original initial cash at final exits. Contribution ROI/CAGR/MDD are not an independent strategy backtest.</small>}
     </section>
-    <section className="panel" aria-label="Accounting and availability"><p>{String(data.summary.accounting ?? '')}</p><p>{data.manifest.chart_support}</p><p>Period trade statistics count closed trades. Per-side account returns, period drawdowns and entry-equity percentages are unavailable unless recorded; blank cells do not mean zero.</p><details><summary>Unavailable metrics and reasons</summary><ul>{Object.entries((data.summary.availability ?? {}) as Record<string, { state: string; reason?: string }>).filter(([, metric]) => metric.state !== 'present').map(([name, metric]) => <li key={name}>{name}: {metric.state} — {metric.reason}</li>)}</ul></details></section>
+    <section className="panel" aria-label="Accounting and availability"><p>{String(data.summary.accounting ?? '')}</p><p>{data.manifest.chart_support}</p><p>Period trade statistics count closed trades. Yearly risk follows the calendar equity path. Per-side account returns and missing marks carry reasons; blank cells do not mean zero. Gross average return and R retain original account context.</p><details><summary>Unavailable metrics and reasons</summary><ul>{Object.entries((data.summary.availability ?? {}) as Record<string, { state: string; reason?: string }>).filter(([, metric]) => metric.state !== 'present').map(([name, metric]) => <li key={name}>{name}: {metric.state} — {metric.reason}</li>)}</ul></details></section>
     <div className="overview-ledger">
       <PerformanceSummary summary={data.summary} />
       <YearlyPerformance rows={data.yearlyPeriods} />
