@@ -18,7 +18,7 @@ from _live_driver_fixtures import (
 from ohlryn.application.live.driver import LiveStrategyDriver
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.shared_config import StrategyDataRequirements
-from ohlryn.application.live.tick import LiveContext, LiveOrderBook
+from ohlryn.application.live.tick import CancelOrder, LiveContext, LiveOrderBook
 from ohlryn.live import AccountBalance, LiveExecutionCoordinator, OrderSide
 from ohlryn.live.exchange.binance._rest import BinanceFuturesClient
 from ohlryn.models.trade import PositionSide
@@ -136,7 +136,13 @@ class Run:
             strategy_id="portfolio",
             strategy_type=PortfolioStrategy,
             params={},
-            instrument_ids=PAIRS + ("OLD/USDT:USDT",),
+            instrument_ids=tuple(
+                dict.fromkeys(
+                    PAIRS
+                    + ("OLD/USDT:USDT",)
+                    + tuple(p.pair for p in self.ledger.positions_of("portfolio"))
+                )
+            ),
             capital_weight=0.95,
             requirements=StrategyDataRequirements(primary_timeframe="1h", required_history_bars=18),
         )
@@ -148,8 +154,23 @@ class Run:
         self.venue.now = self.now
         commands = await self.driver.on_tick(self.context())
         for command in commands:
+            if isinstance(command, CancelOrder):
+                await self.coordinator.cancel(command.client_order_id)
+                continue
+            planned = await self.driver.prepare_portfolio_order(self.context(), command)
+            if planned is False:
+                break
             self.commands.append(command.intent)
-            await self.coordinator.submit(command.intent)
+            try:
+                await self.coordinator.submit(command.intent)
+            except Exception:
+                if planned is True:
+                    await self.driver.portfolio_order_result(self.context(), command)
+                raise
+            if planned is True and not await self.driver.portfolio_order_result(
+                self.context(), command
+            ):
+                break
         return commands
 
     async def seed(self, pair, amount):
@@ -164,6 +185,155 @@ class Run:
             order_id=f"seed-{pair}",
             client_order_id=f"seed-{pair}",
         )
+
+
+async def test_all_ten_opens_are_submitted_on_first_dispatch_without_fills():
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    # The first tick may be the close/reduce account barrier; the first
+    # dispatch must contain the entire OPEN phase despite ACK-only replies.
+    for _ in range(2):
+        commands = await run.tick()
+        if commands:
+            break
+    assert len(commands) == 10
+    assert len(run.venue.orders) == 10
+    assert not run.ledger.positions_of("portfolio")
+    identities = set(run.venue.orders)
+    await run.start()
+    await run.tick()
+    assert set(run.venue.orders) == identities
+
+
+async def test_partial_dispatch_restart_submits_only_saved_unsent_identities():
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    await run.tick()
+    commands = await run.driver.on_tick(run.context())
+    assert len(commands) == 10
+    for command in commands[:2]:
+        assert await run.driver.prepare_portfolio_order(run.context(), command)
+        await run.coordinator.submit(command.intent)
+        # Crash after ACK, before recording the local submission receipt.
+    await run.start()
+    resumed = await run.tick()
+    assert [c.intent.client_order_id for c in resumed] == [
+        c.intent.client_order_id for c in commands[2:]
+    ]
+    assert len(run.venue.orders) == 10
+
+
+@pytest.mark.parametrize("reflected", [False, True])
+async def test_ack_reservations_neither_overspend_nor_double_subtract_free(reflected):
+    class ReservedVenue(PortfolioVenue):
+        async def get_balance(self, **kwargs):
+            balance = (await super().get_balance())["USDT"]
+            reserved = sum(o.orig_qty * 100 for o in self.orders.values()) if reflected else 0
+            return {
+                "USDT": replace(balance, free=balance.free - reserved, used=balance.used + reserved)
+            }
+
+    run = Run(ReservedVenue(defer_fills=True))
+    await run.start()
+    await run.tick()
+    await run.tick()
+    assert len(run.venue.orders) == 10
+    assert sum(o.orig_qty * 100 for o in run.venue.orders.values()) <= 1900
+    await run.start()
+    await run.tick()
+    assert len(run.venue.orders) == 10
+
+
+async def test_third_rejection_holds_remaining_orders_then_recovers_same_target():
+    from ohlryn.live.errors import DefinitiveOrderRejection
+
+    class RejectOnce(PortfolioVenue):
+        rejected = False
+
+        async def create_order(self, *args, **kwargs):
+            if len(self.orders) == 2 and not self.rejected:
+                self.rejected = True
+                raise DefinitiveOrderRejection("binance", -2019, "insufficient margin")
+            return await super().create_order(*args, **kwargs)
+
+    run = Run(RejectOnce())
+    await run.start()
+    await run.tick()
+    with pytest.raises(DefinitiveOrderRejection):
+        await run.tick()
+    target = run.driver._portfolio.state["target_id"]
+    assert len(run.venue.orders) == 2
+    for _ in range(10):
+        await run.tick()
+    assert len(run.venue.orders) == 2
+    for _ in range(8):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.driver._portfolio.state["target_id"] == target
+    assert len(run.venue.orders) == 10
+
+
+async def test_legacy_unknown_submission_migrates_without_reissuing_identity():
+    import copy
+
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    await run.tick()
+    commands = await run.driver.on_tick(run.context())
+    state = copy.deepcopy(run.driver._portfolio.state)
+    state.pop("phase_id")
+    state.pop("orders")
+    state["pending"] = vars_intent(commands[0].intent)
+    await run.store.delete_kv(run.driver._portfolio._key)
+    await run.store.set_kv("portfolio.execution.v1:portfolio", state)
+    await run.start()
+    for _ in range(15):
+        await run.tick()
+    assert run.commands == []
+    assert (
+        run.driver._portfolio.state["orders"][0]["client_order_id"]
+        == commands[0].intent.client_order_id
+    )
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+    assert (await run.store.get_kv("portfolio.execution.v1:portfolio"))["phase"] == "MIGRATED_V2"
+
+
+def vars_intent(intent):
+    return {
+        "client_order_id": intent.client_order_id,
+        "symbol": intent.symbol,
+        "side": intent.side.value,
+        "amount": intent.amount,
+        "strategy_id": intent.strategy_id,
+        "logical_risk": intent.logical_risk.value,
+        "sizing_leverage": intent.sizing_leverage,
+    }
+
+
+async def test_execution_plan_and_legacy_fence_are_an_atomic_transaction(tmp_path):
+    import sqlite3
+
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+
+    path = tmp_path / "trades.db"
+    store = SqliteTradeStore(path)
+    try:
+        await store.set_kv("portfolio.execution.v1:portfolio", {"phase": "OPEN"})
+        with sqlite3.connect(path) as connection:
+            connection.execute("""CREATE TRIGGER refuse_fence BEFORE UPDATE ON strategy_state
+                WHEN NEW.key = 'portfolio.execution.v1:portfolio'
+                BEGIN SELECT RAISE(ABORT, 'simulated write failure'); END""")
+        with pytest.raises(sqlite3.IntegrityError, match="simulated write failure"):
+            await store.set_kv_many(
+                {
+                    "portfolio.execution.v2:portfolio": {"phase": "OPEN"},
+                    "portfolio.execution.v1:portfolio": {"phase": "MIGRATED_V2"},
+                }
+            )
+        assert await store.get_kv("portfolio.execution.v2:portfolio") is None
+        assert await store.get_kv("portfolio.execution.v1:portfolio") == {"phase": "OPEN"}
+    finally:
+        store.close()
 
 
 async def test_close_reduce_sync_open_and_restart_use_one_95_percent_budget():
@@ -477,7 +647,7 @@ async def test_lot_normalization_preserves_close_reduce_sync_open_increase_order
     assert [phase for phase, count in observed if count] == [
         "CLOSE",
         "REDUCE",
-        *(["OPEN"] * 8),
+        "OPEN",
         "INCREASE",
     ]
     assert run.commands[-1].symbol == PAIRS[1]
@@ -737,10 +907,8 @@ async def test_disk_restart_restores_target_fills_and_transaction(tmp_path, tick
     await restarted.start()
     await restarted.tick()
     assert all(o.symbol != PAIRS[0] for o in restarted.commands)
-    if ticks == 20:
-        assert restarted.commands == []
-    else:
-        assert len(restarted.commands) == 1
+    assert restarted.commands == []
+    assert len(restarted.ledger.positions_of("portfolio")) == 10
     assert restarted.ledger.position(PAIRS[0], "portfolio").current_amount == pytest.approx(1.9)
     restarted.store.close()
 
@@ -784,10 +952,10 @@ async def test_partial_fill_cannot_advance_or_complete():
     await run.coordinator.on_exchange_update(partial)
     await run.tick()
     state = run.driver.operator_observation(run.context())["selection"]["last_rebalance"]
-    assert state["status"] == "INCOMPLETE"
+    assert state["status"] == "RUNNING"
     for _ in range(5):
         await run.tick()
-    assert len(run.commands) == 1
+    assert len(run.commands) == 10
 
 
 async def test_stop_during_open_phase_halts_target_across_restart(monkeypatch):
@@ -797,7 +965,7 @@ async def test_stop_during_open_phase_halts_target_across_restart(monkeypatch):
     await run.tick()
 
     async def stop(self, **kwargs):
-        return 101.0
+        return 101.0 if kwargs["trade"].pair == PAIRS[0] else None
 
     monkeypatch.setattr(PortfolioStrategy, "custom_stop_loss", stop)
     await run.tick()
@@ -806,7 +974,7 @@ async def test_stop_during_open_phase_halts_target_across_restart(monkeypatch):
     await run.start()
     for _ in range(20):
         await run.tick()
-    assert len(run.commands) == 2
+    assert len(run.commands) == 11
     assert run.driver._portfolio.state["status"] == "INCOMPLETE"
 
 
@@ -891,7 +1059,7 @@ async def test_running_transaction_resumes_off_schedule_and_complete_does_not_re
     await run.start()
     await run.tick()
     await run.tick()
-    assert len(run.commands) == 1
+    assert len(run.commands) == 10
     monkeypatch.setattr(PortfolioStrategy, "portfolio_rebalance_due", lambda self, now: False)
     await run.start()
     for _ in range(20):
@@ -1154,3 +1322,331 @@ async def test_a_portfolio_checkpoint_saved_with_the_old_version_key_restores():
     rebalancer._loaded = False
     await rebalancer.restore(run.context())
     assert rebalancer.state == stored
+
+
+@pytest.mark.parametrize("reflected", [False, True])
+async def test_other_strategy_ack_reservations_are_never_portfolio_capital(reflected):
+    from ohlryn.live import OrderIntent, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    class AccountReservations(PortfolioVenue):
+        async def get_balance(self, **kwargs):
+            balance = (await super().get_balance())["USDT"]
+            reserved = sum(o.orig_qty * 100 for o in self.orders.values()) if reflected else 0
+            return {
+                "USDT": replace(balance, free=balance.free - reserved, used=balance.used + reserved)
+            }
+
+    run = Run(AccountReservations(defer_fills=True))
+    await run.coordinator.submit(
+        OrderIntent(
+            client_order_id="other-pending",
+            symbol="OTHER/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=10,
+            strategy_id="other",
+            logical_risk=StrategyRisk.INCREASE,
+            sizing_leverage=1,
+        )
+    )
+    await run.start()
+    await run.tick()
+    await run.tick()
+    assert len(run.commands) == 10
+    assert sum(o.amount * 100 for o in run.commands) <= 1000
+
+
+async def test_risk_halt_cancels_accepted_entries_and_never_resumes():
+    from ohlryn.live import OrderStatus
+
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    await run.tick()
+    await run.tick()
+    assert len(run.venue.orders) == 10
+    run.entry_scales = {"portfolio": 0.0}
+    await run.tick()
+    assert all(o.status is OrderStatus.CANCELED for o in run.venue.orders.values())
+    run.entry_scales = None
+    await run.start()
+    for _ in range(15):
+        await run.tick()
+    assert len(run.venue.orders) == 10
+    assert run.driver._portfolio.state["halted"]
+
+
+async def test_ambiguous_third_submission_keeps_identity_and_holds_unsent_after_restart():
+    from ohlryn.live.errors import AmbiguousOrderSubmission
+
+    class Uncertain(PortfolioVenue):
+        async def create_order(self, *args, **kwargs):
+            response = await super().create_order(*args, **kwargs)
+            if len(self.orders) == 3:
+                raise AmbiguousOrderSubmission(
+                    "fixture", "timeout", "reply lost after venue accepted"
+                )
+            return response
+
+    run = Run(Uncertain(defer_fills=True))
+    await run.start()
+    await run.tick()
+    with pytest.raises(AmbiguousOrderSubmission):
+        await run.tick()
+    ids = set(run.venue.orders)
+    await run.start()
+    for _ in range(15):
+        await run.tick()
+    assert len(run.commands) == 3
+    assert set(run.venue.orders) == ids
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("explicit_current_margin", [False, True])
+async def test_price_gain_cannot_be_mistaken_for_a_reflected_ack_reservation(
+    explicit_current_margin,
+):
+    from ohlryn.live import OrderIntent, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    class MarkedAccount(PortfolioVenue):
+        async def get_balance(self, **kwargs):
+            return {"USDT": AccountBalance(4000, 4000, 2000, 2000, 0)}
+
+    venue = MarkedAccount(defer_fills=True)
+    venue.price_override = 200
+    run = Run(venue)
+    venue._apply_fill("OTHER/USDT:USDT", OrderSide.BUY, 10, 100)
+    position = venue.positions["OTHER/USDT:USDT"]
+    venue.positions[position.symbol] = replace(
+        position, mark_price=200, releasable_margin=2000 if explicit_current_margin else None
+    )
+    await run.ledger.apply_fill(
+        pair=position.symbol,
+        strategy_id="other",
+        side=OrderSide.BUY,
+        quantity=10,
+        price=100,
+        at=run.now,
+        order_id="other-seed",
+        client_order_id="other-seed",
+    )
+    await run.coordinator.submit(
+        OrderIntent(
+            client_order_id="other-ack",
+            symbol=position.symbol,
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=5,
+            strategy_id="other",
+            logical_risk=StrategyRisk.INCREASE,
+            sizing_leverage=1,
+        )
+    )
+    await run.start()
+    await run.tick()
+    await run.tick()
+    assert len(run.commands) == 10
+    assert sum(o.amount * 200 for o in run.commands) <= 1000
+
+
+async def test_unknown_current_position_margin_does_not_double_charge_new_ack_reservations():
+    class ReflectedWithExistingHoldings(PortfolioVenue):
+        async def get_balance(self, **kwargs):
+            reserved = sum(o.orig_qty * 100 for o in self.orders.values())
+            return {"USDT": AccountBalance(2000, 2000, 1000 - reserved, 1000 + reserved, 0)}
+
+    run = Run(ReflectedWithExistingHoldings(defer_fills=True))
+    run.venue._apply_fill("OTHER/USDT:USDT", OrderSide.BUY, 10, 100)
+    await run.ledger.apply_fill(
+        pair="OTHER/USDT:USDT",
+        strategy_id="other",
+        side=OrderSide.BUY,
+        quantity=10,
+        price=100,
+        at=run.now,
+        order_id="other-seed",
+        client_order_id="other-seed",
+    )
+    await run.start()
+    await run.tick()
+    await run.tick()
+    assert len(run.commands) == 10
+    assert sum(o.amount * 100 for o in run.commands) <= 1000
+
+
+async def test_unknown_margin_mixed_ack_and_fill_preserves_confirmed_reservation_credit():
+    from ohlryn.live import OrderStatus
+
+    class Mixed(PortfolioVenue):
+        async def get_balance(self, **kwargs):
+            held = sum(p.position_amount * 100 for p in self.positions.values())
+            reserved = sum(
+                o.orig_qty * 100 for o in self.orders.values() if o.status is not OrderStatus.FILLED
+            )
+            return {"USDT": AccountBalance(2000, 2000, 2000 - held - reserved, held + reserved, 0)}
+
+        async def create_order(self, *args, **kwargs):
+            self._defer_fills = len(self.orders) != 1
+            return await super().create_order(*args, **kwargs)
+
+    run = Run(Mixed(defer_fills=True))
+    run.venue._apply_fill("OTHER/USDT:USDT", OrderSide.BUY, 10, 100)
+    await run.ledger.apply_fill(
+        pair="OTHER/USDT:USDT",
+        strategy_id="other",
+        side=OrderSide.BUY,
+        quantity=10,
+        price=100,
+        at=run.now,
+        order_id="other-seed",
+        client_order_id="other-seed",
+    )
+    await run.start()
+    await run.tick()
+    await run.tick()
+    assert len(run.commands) == 10
+    assert len(run.venue.orders) == 10
+    assert sum(o.amount * 100 for o in run.commands) <= 1000
+    assert run.driver._portfolio.state["status"] == "RUNNING"
+
+
+async def test_other_owner_reflection_cannot_be_carried_as_own_ack_credit(monkeypatch):
+    from dataclasses import replace
+
+    from ohlryn.live import OrderIntent, OrderStatus, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    class OtherOnlyReflected(PortfolioVenue):
+        async def get_balance(self, **kwargs):
+            held = sum(p.position_amount * 100 for p in self.positions.values())
+            reserved = sum(
+                o.orig_qty * 100
+                for key, o in self.orders.items()
+                if key == "other-ack" and o.status is not OrderStatus.FILLED
+            )
+            return {"USDT": AccountBalance(2000, 2000, 2000 - held - reserved, held + reserved, 0)}
+
+        async def get_current_price(self, symbol):
+            return 100.0 if symbol == "OTHER/USDT:USDT" else self.price_override
+
+    run = Run(OtherOnlyReflected(defer_fills=True))
+    await run.coordinator.submit(
+        OrderIntent(
+            client_order_id="other-ack",
+            symbol="OTHER/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=10,
+            strategy_id="other",
+            logical_risk=StrategyRisk.INCREASE,
+            sizing_leverage=1,
+        )
+    )
+    await run.start()
+    await run.tick()
+    prepare = run.driver.prepare_portfolio_order
+    changed = False
+
+    async def before_third(context, command):
+        nonlocal changed
+        if len(run.commands) == 2 and not changed:
+            changed = True
+            order = run.venue.orders["other-ack"]
+            run.venue._apply_fill(order.symbol, order.side, 10, 100)
+            filled = replace(
+                order, exec_qty=10, exec_quote=1000, avg_price=100, status=OrderStatus.FILLED
+            )
+            run.venue.orders["other-ack"] = filled
+            await run.coordinator.on_exchange_update(filled)
+            run.venue.price_override = 110
+        return await prepare(context, command)
+
+    monkeypatch.setattr(run.driver, "prepare_portfolio_order", before_third)
+    await run.tick()
+    assert len(run.commands) == 2
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+    assert not any(run.driver._portfolio.state.get("reservation_reflected", {}).values())
+
+
+async def test_same_symbol_reversal_waits_for_terminal_close_and_ledger_projection():
+    from dataclasses import replace
+
+    from ohlryn.live import OrderStatus, StrategyRisk
+
+    run = Run(PortfolioVenue(defer_fills=True))
+    pair = PAIRS[6]  # target SHORT; start with a LONG of the same symbol
+    await run.seed(pair, 2)
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == 1
+    close = run.commands[0]
+    assert close.symbol == pair and close.logical_risk is StrategyRisk.DECREASE
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == 1
+    order = run.venue.orders[close.client_order_id]
+    run.venue._apply_fill(pair, close.side, close.amount, 100)
+    filled = replace(
+        order,
+        status=OrderStatus.FILLED,
+        exec_qty=close.amount,
+        exec_quote=close.amount * 100,
+        avg_price=100,
+    )
+    run.venue.orders[close.client_order_id] = filled
+    await run.coordinator.on_exchange_update(filled)
+    run.venue._defer_fills = False
+    for _ in range(3):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.ledger.position(pair, "portfolio").side is PositionSide.SHORT
+    reverse = next(o for o in run.commands[1:] if o.symbol == pair)
+    assert reverse.side is OrderSide.SELL and reverse.logical_risk is StrategyRisk.INCREASE
+    assert reverse.client_order_id != close.client_order_id
+
+
+@pytest.mark.parametrize("restart", [False, True])
+@pytest.mark.parametrize("ack_only", [False, True])
+async def test_halted_target_does_not_block_the_next_cycle(restart, ack_only):
+    from ohlryn.application.live.portfolio import PortfolioRebalancer
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = Run(PortfolioVenue(defer_fills=ack_only))
+    await run.start()
+    for _ in range(3):
+        await run.tick()
+    previous = PortfolioTarget.parse(run.driver._portfolio.state["target"])
+    run.entry_scales = {"portfolio": 0.0}
+    await run.tick()
+    assert run.driver._portfolio.state["halted"]
+    rebalancer = (
+        PortfolioRebalancer("portfolio", 0.95, lambda pair: 1) if restart else run.driver._portfolio
+    )
+    run.entry_scales = None
+    run.now += timedelta(days=14)
+    run.clock.set(run.now)
+    run.venue.now = run.now
+    await run.coordinator.tick(run.now)  # independent confirmation of requested cancellations
+    assert await rebalancer.tick(run.context(), previous) == ()
+    future = replace(
+        previous,
+        request=replace(
+            previous.request,
+            signal_at=previous.request.signal_at + timedelta(days=14),
+            data_through=previous.request.data_through + timedelta(days=14),
+            data_fingerprint="next-cycle",
+        ),
+        weights=tuple(
+            replace(
+                w, side=PositionSide.SHORT if w.side is PositionSide.LONG else PositionSide.LONG
+            )
+            for w in previous.weights
+        ),
+    )
+    commands = await rebalancer.tick(run.context(), future, allow_start=True)
+    assert rebalancer.state["target_id"] == future.identity
+    if not commands:
+        commands = await rebalancer.tick(run.context(), future, allow_start=True)
+    assert len(commands) == 10
+    assert not rebalancer.state.get("halted")

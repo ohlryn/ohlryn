@@ -411,13 +411,15 @@ A fill is projected to the position ledger and durably queued for notification b
 execution delivery returns. Waiting for protection or commission never holds subsequent
 fills or protective execution.
 
-Messages use strategy name/ID and trade ID followed by `[체결]`, `[손익]` for exits,
-`[보호]`, `[비용]`, and `[사유]` sections. Protection and commission are collected for
+Fill messages use compact lines for strategy name/ID and trade ID, execution,
+exit PnL, protection, costs, and reason/time, without section headings or blank
+separators. Entry margin/leverage and costs share their respective lines; adds
+and reductions retain the remaining quantity. Protection and commission are collected for
 up to ten seconds from the first venue fill event. Additional fills, polling, and restart
 do not extend that deadline. A batch preserves quantity, average execution price, and
 its first-to-last event timestamps in KST to the second. The projection polls every
-0.5 seconds. Each pass reads only open trades and trades with a waiting notification
-from the ledger, and never holds fill delivery while it does. Order facts come from the
+0.5 seconds. Individual notification passes read open trades and trades with a
+waiting notification from the ledger, and never holds fill delivery while it does. Order facts come from the
 execution coordinator's in-memory book; until that book is recovered at startup,
 protection remains unconfirmed.
 A caller that uses `TelegramNotifier` outside the live runner binds the book itself with
@@ -445,6 +447,53 @@ recoveries use small follow-up messages. Protection-only initial settings and br
 moves are immediate; continuous changes use a fixed 60-second window from the first
 change. Trade-related protection changes stay in the trade message. Pending fills,
 change windows, and failure/recovery state survive restart.
+
+### Portfolio result notifications
+
+New built-in portfolio transactions send one normal rebalance result instead of
+per-order fills, initial protection changes and individual commission follow-ups.
+There are no normal start/ACK/partial-fill/progress alerts. A diagnosed failure
+sends one grouped result per distinct reason; recovery of the same target may
+send its completion result. No-order/no-change completion is silent.
+
+Attribution is the durable `portfolio.order:{client_order_id}` link to target and
+phase, written before transport. Strategy ID, time proximity or a tag alone never
+suppresses independent stops, take-profits or manual exits. Migrated historical
+v1 cycles retain individual notification policy and are not retroactively summarized.
+Protection failure/recovery and venue/ledger mismatch warnings stay immediate.
+Urgent protection projection runs before summary price enrichment; a slow price
+read has a bounded 250ms enrichment window and leaves valuation unknown.
+
+A normal result waits at most ten seconds after final reconciliation for fees and
+protection. It shows this rebalance's unique close/reduce price PnL, confirmed
+commission for its close/reduce/open/add identities, and their difference only
+when all fees are known. Prior realized reductions, entry fees outside the target
+and funding are excluded; trade-life PnL and averaged per-trade percentages are
+not portfolio period returns. Kept positions' unrealized PnL is separate, using
+current read-only marks; unavailable marks are unknown, never zero or an old mark.
+
+Composition and protection describe actual holdings when the result is dispatched.
+If a stop changes holdings during the ten-second wait, the message separates the
+completed target check from the subsequent composition change. Unequal target
+margin weights use allocated strategy capital and the captured common scale;
+dust or changed composition is not labeled as an exact target weight match.
+The built-in runner binds current prices automatically. Standalone notifier callers
+can bind `observe_portfolio_prices(market.get_current_price)`; absent binding leaves
+current unrealized valuation unknown.
+
+Once every fee in a completed or permanently halted rebalance is confirmed,
+at most one aggregate follow-up reports the latest realized PnL, commission and
+after-fee amount. An ACK-only interrupted order keeps financial tracking open;
+no currently filled rows does not establish a final zero fee while it is live.
+Terminal status/quantity is recorded in a separate journal table before execution
+outbox acknowledgement, so a worker crash, stale result-state write, terminal
+snapshot retirement or restart cannot erase that evidence. Known amounts that
+change after a late terminal fill are detected even without an intermediate poll
+of the invalidated commission job.
+Temporary failure with remaining execution does not spend that final follow-up.
+Result payload, result-state receipt and target/kind dispatch claim commit together
+in `telegram-receipts.sqlite3`; failure then completion is a permitted distinct
+result. Restart does not replay claimed summaries or historical completed trades.
 
 Dispatch receipts claim a local enqueue attempt **before** enqueueing; they prove
 neither Telegram delivery nor exactly-once sending. A crash between claim and enqueue,

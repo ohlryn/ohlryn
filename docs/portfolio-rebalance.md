@@ -100,19 +100,60 @@ subsequent order also checks fresh free margin. Unexpected fees, slippage, price
 moves or another writer can still interrupt execution; these are sizing-price
 quantity limits, not a future market-value guarantee.
 
-Execution proceeds through CLOSE, REDUCE, SYNC, OPEN, INCREASE, RECONCILE. A live
-phase advances only after terminal fills, durable fill projection and fresh venue
-position/balance agreement. Opens are sequential. Each command identity is saved
-before submission in `portfolio.execution.v1:{strategy_id}`. Retired orders
-require durable fill evidence; an unresolved identity blocks further orders.
-The operator observation exposes the checkpoint in `selection.last_rebalance`.
+Execution proceeds through CLOSE, REDUCE, SYNC, OPEN, INCREASE, RECONCILE.
+Every eligible order in one phase is planned and returned in the first dispatch
+round. The runner submits them sequentially through the existing safety, risk,
+ownership and leverage admission; it does not wait for each final fill or the
+next periodic tick before submitting the next order. A refusal, uncertain
+submission or blocked admission holds the remaining unsent commands.
 
-Rejections, partial fills, missing slots, side/size disagreement and failed reads
-remain `INCOMPLETE`; retries wait at least 60 seconds after a diagnosed failure.
-A matching completed target issues no orders on restart. Protective exits, risk
-interruptions, or drift after completion halt that target rather than reopening
-it. Recovery requires a new target or explicit operator investigation; changing
-checkpoint data by hand is not an automatic recovery procedure.
+A phase advances only after all terminal fills, durable ledger projection and
+fresh venue position/balance agreement. Close/reduce phases finish before any
+new exposure, including a reversal of the same instrument. Reservations cover
+all owners' pending exposure as well as the strategy's unsent plan. Venue-used
+margin is compared with explicit current releasable position margin, never entry
+cost. When current position margin is unknown, a saved phase observation credits
+new used-margin growth only across unchanged position/price fingerprints. Confirmed
+credits are retained per pending identity across other normal fills and reduced on
+reservation release; a position/price change cannot create new credit. Unknown
+older reservations remain reserved. Reflected reservations are not subtracted twice.
+
+`portfolio.execution.v2:{strategy_id}` stores the entire phase plan, client IDs,
+unsent/submitting/accepted/filled/failure evidence and per-order reserved margin
+before transport. Partial dispatch resumes saved unsent identities only.
+An ambiguous identity is retained and reconciled through the coordinator;
+absence from its retired book requires durable fill evidence, never a new ID.
+The old single-pending v1 state is migrated atomically with a `MIGRATED_V2` fence
+in `portfolio.execution.v1:{strategy_id}`. Older engines reject that phase;
+downgrading requires an explicit migration, not loading stale v1 state.
+Split rebalance fills preserve their individual quantity/PnL history in the same
+ledger transaction and retain one cumulative order total for cost reconciliation.
+
+Successful fill/terminal projection queues a coalesced portfolio-only wakeup.
+The owning runner consumes it after coordinator locks release, rechecks admission
+and advances only while state changes. It neither reenters event delivery nor
+reevaluates ordinary/ranking strategies ahead of their periodic tick. Signals queued
+while storage/transport is awaited belong to the next resume pass, even when the
+current progress token is unchanged; an empty queue clears its wake event. Periodic
+ticks remain the recovery path for missed events and fresh REST observations.
+
+Normal ACK/partial-fill waits remain RUNNING and send no Telegram progress alert.
+Confirmed rejections, terminal partial cancellation/expiry, missing slots,
+side/size disagreement and failed reads are INCOMPLETE; diagnosed failures wait
+at least 60 seconds before retry. Accepted orders keep their identities and
+reservations. Confirmed failures release only their remaining reservation; the
+next diff uses actual holdings. Final completion compares instruments, direction,
+normalized quantity and permitted dust, not ACK/submission counts.
+
+A matching completed target issues no orders on restart. Protective exits,
+risk interruptions and completed-target drift halt the target. Pending owned
+rebalance entries are canceled on a halt; protection/cleanup continues without
+automatic refills. Halt/retry state applies to that target only. A later validated
+cycle can start a different target after existing pending orders finish and fresh
+account admission succeeds, including after restart. Recovery of the halted target
+itself requires explicit operator investigation; changing checkpoint data by hand is not an automatic recovery procedure.
+`selection.last_rebalance` exposes phase, order states, `progress` counts and
+unfinished symbols. No fixed slot count or investment fraction is engine-wide.
 
 This initial contract requires one strategy configuration (no pair overrides).
 Live requires market execution and local stop/take-profit placement; resting

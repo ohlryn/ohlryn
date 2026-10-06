@@ -20,7 +20,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Protocol
+from typing import Any, Protocol
 
 from ohlryn.application.live.position_ledger import LivePositionLedger
 from ohlryn.live import (
@@ -186,3 +186,11 @@ __all__ = [
     "OrderCommand",
     "SubmitOrder",
 ]
+
+
+class PortfolioTickHandler(TickHandler, Protocol):
+    """Internal runner resume seam; strategy authors still implement IStrategy."""
+
+    def portfolio_resume_token(self) -> tuple[Any, ...]: ...
+
+    async def resume_portfolio(self, context: LiveContext) -> Sequence[OrderCommand]: ...

@@ -458,6 +458,26 @@ class SqliteTradeStore:
             (key, json.dumps(value)),
         )
 
+    async def set_kv_many(self, values: dict[str, Any]) -> None:
+        """Commit one execution plan and its compatibility fence atomically."""
+        rows = [(key, json.dumps(value)) for key, value in values.items()]
+
+        def write() -> None:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                self._connection.executemany(
+                    "INSERT INTO strategy_state (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rows,
+                )
+                self._connection.execute("COMMIT")
+            except BaseException:
+                self._connection.execute("ROLLBACK")
+                raise
+
+        async with self._lock:
+            await asyncio.to_thread(self._held, write)
+
     async def delete_kv(self, key: str) -> None:
         await self._write("DELETE FROM strategy_state WHERE key = ?", (key,))
 
@@ -809,6 +829,14 @@ class SqliteTradeStore:
             (trade_id,),
         )
         return float(rows[0]["total"]) if rows[0]["total"] is not None else None
+
+    async def notification_fill_quantity(self, client_order_id: str) -> float:
+        rows = await self._read(
+            "SELECT COALESCE(MAX(cumulative_quantity), 0) AS quantity "
+            "FROM managed_fill_projections WHERE client_order_id = ?",
+            (client_order_id,),
+        )
+        return float(rows[0]["quantity"])
 
     async def notification_order_fee(
         self, trade_id: int, symbol: str, order_id: str

@@ -1076,6 +1076,51 @@ class LiveStrategyDriver:
             commands.extend(await self._rank_and_enter(context))
         return tuple(commands)
 
+    def portfolio_resume_token(self):
+        state = self._portfolio.state or {}
+        return (
+            state.get("target_id"),
+            state.get("phase"),
+            state.get("phase_id"),
+            state.get("status"),
+            state.get("reason"),
+            state.get("completed_at"),
+            state.get("halted"),
+            tuple(
+                (e["client_order_id"], e["status"], e["filled_quantity"], e.get("retired"))
+                for e in state.get("orders", [])
+            ),
+        )
+
+    async def resume_portfolio(self, context: LiveContext) -> Sequence[OrderCommand]:
+        from ohlryn.strategy.portfolio import PortfolioTarget
+
+        state = self._portfolio.state
+        if (
+            not self._default_strategy.portfolio_rebalance_enable
+            or not state
+            or not state.get("target")
+        ):
+            return ()
+        self._now = context.now
+        if not is_order_eligible(self._calendar, self._now):
+            return ()
+        target = PortfolioTarget.parse(state["target"])
+        await self._mark_open_positions(context)
+        protection = await self._portfolio_protection(context, target)
+        if protection:
+            return (*self._portfolio_halt_cancellations(context), *protection)
+        commands = await self._portfolio.tick(context, target, allow_start=False)
+        return (*self._portfolio_halt_cancellations(context), *commands)
+
+    async def prepare_portfolio_order(self, context: LiveContext, command) -> bool | None:
+        if not isinstance(command, SubmitOrder):
+            return None
+        return await self._portfolio.prepare_submission(context, command.intent.client_order_id)
+
+    async def portfolio_order_result(self, context: LiveContext, command) -> bool:
+        return await self._portfolio.submission_result(context, command.intent.client_order_id)
+
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
         from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
         from ohlryn.strategy.target import holding_inputs
@@ -1114,11 +1159,25 @@ class LiveStrategyDriver:
             strategy.portfolio_snapshot = target
         protection = await self._portfolio_protection(context, target)
         if protection:
-            return protection
-        return await self._portfolio.tick(
+            return (*self._portfolio_halt_cancellations(context), *protection)
+        commands = await self._portfolio.tick(
             context,
             target,
             allow_start=not kept and self._default_strategy.portfolio_rebalance_due(self._now),
+        )
+        return (*self._portfolio_halt_cancellations(context), *commands)
+
+    def _portfolio_halt_cancellations(self, context: LiveContext) -> tuple[CancelOrder, ...]:
+        state = self._portfolio.state
+        if not context.orders_enabled or not state or not state.get("halted"):
+            return ()
+        owned = {e["client_order_id"] for e in state.get("orders", [])}
+        return tuple(
+            CancelOrder(order.client_order_id)
+            for order in context.order_book.pending(strategy_id=self.strategy_id)
+            if order.client_order_id in owned
+            and order.logical_risk is StrategyRisk.INCREASE
+            and order.cancel_requested_at is None
         )
 
     async def _portfolio_protection(

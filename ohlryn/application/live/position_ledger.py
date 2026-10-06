@@ -32,7 +32,7 @@ accounting for the excess.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta
 
@@ -541,10 +541,13 @@ class LedgerFedSink:
         ledger: LivePositionLedger,
         delegate: EventSink,
         leverage: Mapping[str | tuple[str, str], int],
+        *,
+        on_projected: Callable[[ExecutionEvent], None] | None = None,
     ) -> None:
         self._ledger = ledger
         self._delegate = delegate
         self._leverage = leverage
+        self._on_projected = on_projected
 
     async def emit(self, event: ExecutionEvent) -> None:
         projection_error: Exception | None = None
@@ -564,6 +567,12 @@ class LedgerFedSink:
         await self._delegate.emit(event)
         if projection_error is not None:
             raise projection_error
+        if self._on_projected is not None and event.kind in (
+            ExecutionEventKind.FILL_APPLIED,
+            ExecutionEventKind.TERMINAL_CONFIRMED,
+        ):
+            # The coordinator still holds its lock: signal only, never re-enter.
+            self._on_projected(event)
 
     async def _apply(self, event: ExecutionEvent) -> None:
         if event.strategy_id is None or event.side is None:

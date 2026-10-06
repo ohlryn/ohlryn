@@ -83,28 +83,23 @@ def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | N
     if trade.multiplier != 1:
         base = "계약"
     price_text = number(price, trade.get_custom_data("live_notification_price_precision"))
-    execution = f"[체결]\n{price_text} × {number(quantity)} {escape(base)}"
+    execution = f"체결 {price_text} × {number(quantity)} {escape(base)}"
     if effect == "open":
         margin = number(quote * trade.multiplier / trade.leverage)
-        execution += f"\n증거금 {margin} {escape(asset)} · {trade.leverage}배"
-    else:
+        execution += f" · 증거금 {margin} {escape(asset)} · {trade.leverage}배"
+    elif effect in {"add", "reduce"}:
         before = (
             trade.current_amount - quantity if effect == "add" else trade.current_amount + quantity
         )
-        execution += (
-            f"\n보유 {number(before)} → {number(trade.current_amount)} {escape(base)}"
-            f" · 평균가 {number(trade.current_average_price)}"
-        )
+        execution += f"\n보유 {number(before)} → {number(trade.current_amount)} {escape(base)}"
     sections = [header(trade, title), execution]
     if effect == "close":
         label = "잠정 손익" if payload.get("total_fee") is None else "총 실현 손익"
-        sections.append(
-            f"[손익]\n{label} {number(trade.pnl)} {escape(asset)} ({percent(trade.pnl_pct)}%)"
-        )
+        sections.append(f"{label} {number(trade.pnl)} {escape(asset)} ({percent(trade.pnl_pct)}%)")
     elif effect == "reduce":
         pnl = sum(e["pnl"] for e in events)
-        sections.append(f"[손익]\n이번 실현 손익 {number(pnl)} {escape(asset)}")
-    sections.append(f"[보호]\n{protection}")
+        sections.append(f"이번 실현 손익 {number(pnl)} {escape(asset)}")
+    sections.append(protection)
     fee_label = "주문 누적 수수료" if payload.get("previous_batch") else "수수료"
     fee_text = "수수료 미확인" if fee is None else f"{fee_label} {number(fee)} {escape(asset)}"
     if effect == "close":
@@ -114,17 +109,17 @@ def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | N
         )
         funding = payload.get("funding")
         fee_text += (
-            "\n펀딩 미확인"
+            " · 펀딩 미확인"
             if funding is None
-            else f"\n확인된 펀딩 {number(funding)} {escape(asset)}"
+            else f" · 확인된 펀딩 {number(funding)} {escape(asset)}"
         )
     reference = payload.get("reference")
     if reference is not None:
         slip = (price / reference - 1) * 100 * payload["direction"]
-        slip_text = f"슬리피지 {slip:+.4f}% (주문 기준가 {number(reference)})"
+        slip_text = f"슬리피지 {slip:+.4f}%"
     else:
         slip_text = "슬리피지 미측정"
-    sections.append(f"[비용]\n{fee_text}\n{slip_text}")
+    sections.append(f"{fee_text} · {slip_text}")
     tag = events[-1]["tag"] or "전략 거래"
     reason = (
         "손절"
@@ -137,8 +132,8 @@ def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | N
         reason = events[-1]["exit_reason"]
     first, last = min(e["at"] for e in events), max(e["at"] for e in events)
     time = instant(first) if first == last else f"{instant(first)} ~ {instant(last)}"
-    sections.append(f"[사유]\n{escape(reason)}\n체결 {time}")
-    return "\n\n".join(sections)
+    sections.append(f"사유 {escape(reason)} · {time}")
+    return "\n".join(sections)
 
 
 class NotificationJournal:
@@ -161,6 +156,13 @@ class NotificationJournal:
                         client_id TEXT, quantity REAL, PRIMARY KEY(client_id, quantity));
                     CREATE TABLE IF NOT EXISTS notification_batches(
                         id INTEGER PRIMARY KEY, order_key TEXT, payload TEXT, state TEXT);
+                    CREATE TABLE IF NOT EXISTS notification_portfolio_terminals(
+                        target_key TEXT, client_id TEXT, status TEXT, quantity REAL,
+                        PRIMARY KEY(target_key, client_id));
+                    CREATE TABLE IF NOT EXISTS notification_portfolios(
+                        target_key TEXT PRIMARY KEY, state TEXT);
+                    CREATE TABLE IF NOT EXISTS notification_portfolio_dispatch(
+                        receipt_key TEXT PRIMARY KEY, payload TEXT);
                     CREATE TABLE IF NOT EXISTS notification_protection(
                         trade_key TEXT PRIMARY KEY, payload TEXT);
                 """)

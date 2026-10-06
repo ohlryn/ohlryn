@@ -435,6 +435,9 @@ class MemoryTradeStore:
     async def set_kv(self, key, value) -> None:
         self.values[key] = value
 
+    async def set_kv_many(self, values) -> None:
+        self.values.update(values)
+
     async def delete_kv(self, key) -> None:
         self.values.pop(key, None)
 

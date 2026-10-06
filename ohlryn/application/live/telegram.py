@@ -7,7 +7,7 @@ import json
 import logging
 import os
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -67,6 +67,7 @@ class TelegramNotifier:
         self._worker: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()
         self._order_source: Callable[[], tuple[ExecutionOrderSnapshot, ...]] | None = None
+        self._portfolio_prices: Callable[[str], Awaitable[float]] | None = None
 
     def observe_orders(self, source: Callable[[], tuple[ExecutionOrderSnapshot, ...]]) -> None:
         """Read protection facts from the coordinator's own book.
@@ -84,6 +85,10 @@ class TelegramNotifier:
         so they stay queued and their trades are re-read on every pass.
         """
         self._order_source = source
+
+    def observe_portfolio_prices(self, source: Callable[[str], Awaitable[float]]) -> None:
+        """Bind current read-only marks for result-time portfolio valuation."""
+        self._portfolio_prices = source
 
     def _book(self) -> tuple[ExecutionOrderSnapshot, ...] | None:
         """The coordinator's orders now, or ``None`` before the run binds them.
@@ -142,6 +147,27 @@ class TelegramNotifier:
             )
             if await asyncio.to_thread(self._already_dispatched, dispatch_id):
                 return
+            if (
+                event.client_order_id
+                and event.status is not None
+                and event.status.is_terminal
+                and (self.runtime_directory / "trades.db").exists()
+            ):
+                store = SqliteTradeStore(self.runtime_directory / "trades.db", read_only=True)
+                try:
+                    attribution = await store.get_kv(f"portfolio.order:{event.client_order_id}")
+                finally:
+                    store.close()
+                if attribution and attribution.get("summary"):
+                    from ohlryn.application.live.portfolio_notifications import record_terminal
+
+                    await record_terminal(
+                        self._journal,
+                        attribution,
+                        event.client_order_id,
+                        event.status.value,
+                        event.cumulative_filled_quantity,
+                    )
             message = await self._render(event)
             if message is None:
                 return
@@ -280,6 +306,9 @@ class TelegramNotifier:
                     cumulative_quantity=event.cumulative_filled_quantity,
                 ):
                     raise RuntimeError(f"fill projection is not durable for {event.event_id}")
+                attribution = await store.get_kv(f"portfolio.order:{event.client_order_id}")
+                if attribution and attribution.get("summary"):
+                    return None
                 trades = await store.get_trades(pair=event.symbol, strategy_id=event.strategy_id)
             finally:
                 store.close()
@@ -335,6 +364,26 @@ class TelegramNotifier:
             trades.update(
                 (trade.id, trade) for trade in await store.get_trades_by_id(waiting - trades.keys())
             )
+            portfolio_initial = set()
+            for initial_trade in trades.values():
+                if not initial_trade.orders:
+                    continue
+                last = initial_trade.orders[-1]
+                attribution = await store.get_kv(f"portfolio.order:{last.client_order_id}")
+                if attribution and attribution.get("summary"):
+                    protection_row = await self._journal.protection(str(initial_trade.id))
+                    if protection_row.get("portfolio_initialized_count") != len(
+                        initial_trade.orders
+                    ):
+                        portfolio_initial.add(initial_trade.id)
+                        _, ready, _ = protection_state(initial_trade, self._book())
+                        if ready:
+                            protection_row["portfolio_initialized_count"] = len(
+                                initial_trade.orders
+                            )
+                            await self._journal.save_protection(
+                                str(initial_trade.id), protection_row
+                            )
             costs: dict[int, tuple[float | None, float | None, float | None]] = {}
             for row in read:
                 payload = json.loads(row["payload"])
@@ -488,8 +537,24 @@ class TelegramNotifier:
                     orders,
                     self._clock(),
                     self.transport._log_and_notify,
-                    suppress_change=suppress,
+                    suppress_change=suppress or trade.id in portfolio_initial,
                 )
+
+        from ohlryn.application.live.portfolio_notifications import process_results
+
+        portfolio_store = SqliteTradeStore(self.runtime_directory / "trades.db", read_only=True)
+        try:
+            await process_results(
+                portfolio_store,
+                self._journal,
+                self._book(),
+                self._clock(),
+                self._strategy_names,
+                self.transport._log_and_notify,
+                self._portfolio_prices,
+            )
+        finally:
+            portfolio_store.close()
 
     async def _run_pending(self) -> None:
         while not self._stopping.is_set():

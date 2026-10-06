@@ -78,9 +78,11 @@ async def test_unknown_cost_wait_is_bounded_and_does_not_hold_the_fill_sink(tmp_
         text = messages[0]
         assert "⚠️ 진입 체결 · 보호 확인 지연 · BTC/USDT:USDT LONG" in text
         assert "breakout · #1" in text
-        assert "[체결]" in text and "[보호]" in text and "[비용]" in text
+        assert "체결 100 × 1 BTC · 증거금 10 USDT · 10배" in text
+        assert "SL 확인 중" in text
+        assert len(text.splitlines()) <= 7 and "\n\n" not in text
         assert "수수료 미확인" in text and "슬리피지 미측정" in text
-        assert "체결 10-03 10:02:03 KST" in text
+        assert "사유 breakout_high · 10-03 10:02:03 KST" in text
         assert "N/A" not in text
         await adapter.emit(
             fill(clock, event_id="entry:1", occurred_at=clock.now() - timedelta(seconds=10))
@@ -194,7 +196,7 @@ async def test_restart_keeps_first_deadline_merges_fills_and_confirms_cost_later
         await adapter.process_pending()
         assert len(messages) == 2
         assert "지연 항목 확인" in messages[1] and "수수료 0.12 USDT" in messages[1]
-        assert "[체결]" not in messages[1]
+        assert "체결 " not in messages[1]
         adapter = notifier(tmp_path, clock, messages)
         await adapter.emit(first)
         await adapter.emit(second)
@@ -419,9 +421,10 @@ async def test_reference_price_measures_slippage_and_close_keeps_pnl_icon_contra
         await adapter.process_pending()
         assert len(messages) == 2
         assert messages[-1].startswith("💰 청산 완료")
+        assert len(messages[-1].splitlines()) <= 7 and "\n\n" not in messages[-1]
         assert "총 수수료 0.5 USDT" in messages[-1]
         assert "펀딩 미확인" in messages[-1]
-        assert "[사유]\n손절" in messages[-1]
+        assert "사유 손절 ·" in messages[-1]
         assert "손절 변경" not in messages[-1]
     finally:
         store.close()
@@ -463,7 +466,7 @@ async def test_new_fill_add_and_partial_take_profit_share_trade_id_and_update_pr
         await adapter.process_pending()
         assert len(messages) == 3
         assert "부분 청산" in messages[-1] and "이번 실현 손익 10 USDT" in messages[-1]
-        assert "SL 95" in messages[-1] and "[사유]\n익절" in messages[-1]
+        assert "SL 95" in messages[-1] and "사유 익절 ·" in messages[-1]
         assert all("· #1" in message for message in messages)
         clock.advance(61)
         await adapter.process_pending()
@@ -623,7 +626,7 @@ async def test_close_cleanup_without_checkpoint_is_unconfirmed(tmp_path):
         closed = [message for message in messages if "청산 완료" in message]
         assert len(closed) == 1 and closed[0].startswith("❌")
         assert "정리 확인 중" in closed[0] and "정리 ✓" not in closed[0]
-        assert "[사유]\n손절" in closed[0]
+        assert "사유 손절 ·" in closed[0]
     finally:
         store.close()
 
@@ -778,7 +781,7 @@ async def test_fill_landing_after_a_pass_read_costs_waits_for_the_next_pass(tmp_
         fills = [
             (float(quantity), message)
             for message in messages
-            for quantity in re.findall(r"\[체결\]\n[\d,.]+ × ([\d.]+) BTC", message)
+            for quantity in re.findall(r"체결 [\d,.]+ × ([\d.]+) BTC", message)
         ]
         assert sum(quantity for quantity, _ in fills) == 2, messages
         assert all("수수료 미확인" in message for quantity, message in fills if quantity == 2), (
@@ -980,7 +983,7 @@ async def test_a_held_back_fill_still_suppresses_a_protection_change(tmp_path, m
         quantities = [
             float(quantity)
             for message in messages
-            for quantity in re.findall(r"\[체결\]\n[\d,.]+ × ([\d.]+) BTC", message)
+            for quantity in re.findall(r"체결 [\d,.]+ × ([\d.]+) BTC", message)
         ]
         assert quantities == [2], messages
     finally:
@@ -1029,7 +1032,7 @@ async def test_a_market_fill_measures_slippage_against_its_decision_price(tmp_pa
         await apply_local_protection(store, clock.now(), stop=90.3437)
         await adapter.process_pending()
 
-        assert "슬리피지 +1.0101% (주문 기준가 99)" in messages[-1]
+        assert "슬리피지 +1.0101%" in messages[-1]
         # A computed distance reads as two decimals at most.
         assert "SL 90.3437 (−9.66%)" in messages[-1]
 

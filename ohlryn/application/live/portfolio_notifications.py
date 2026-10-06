@@ -1,0 +1,341 @@
+"""Durable built-in portfolio result messages, derived from owned fill rows."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import json
+import math
+from datetime import datetime
+from html import escape
+
+from ohlryn.application.live.trade_notifications import number, protection_state
+from ohlryn.models.trade import PositionEffect
+
+
+async def _record(journal, key):
+    def read(db):
+        row = db.execute(
+            "SELECT state FROM notification_portfolios WHERE target_key = ?", (key,)
+        ).fetchone()
+        record = {} if row is None else json.loads(row[0])
+        terminal = record.setdefault("terminal_orders", {})
+        for fact in db.execute(
+            "SELECT client_id, status, quantity FROM notification_portfolio_terminals "
+            "WHERE target_key = ?",
+            (key,),
+        ):
+            terminal[fact["client_id"]] = {"status": fact["status"], "quantity": fact["quantity"]}
+        return record
+
+    return await journal.run(read)
+
+
+async def record_terminal(journal, attribution, identity, status, quantity):
+    """Keep terminal transport evidence before the execution outbox is acked."""
+    key = f"portfolio.result:{attribution['strategy_id']}:{attribution['target_id']}"
+    # A worker's older result-state upsert cannot erase a concurrently delivered
+    # terminal witness. Its independent row also survives snapshot retirement.
+    await journal.run(
+        lambda db: db.execute(
+            "INSERT INTO notification_portfolio_terminals(target_key, client_id, status, quantity) "
+            "VALUES (?, ?, ?, ?) ON CONFLICT(target_key, client_id) DO UPDATE SET "
+            "status = excluded.status, quantity = excluded.quantity "
+            "WHERE excluded.quantity >= notification_portfolio_terminals.quantity",
+            (key, identity, status, quantity),
+        )
+    )
+
+
+async def _dispatch(journal, target_key, receipt_key, message, record, send):
+    # Result state, payload and local receipt are one durable decision.
+    def claim(db):
+        claimed = db.execute(
+            "INSERT OR IGNORE INTO notification_portfolio_dispatch(receipt_key, payload) "
+            "VALUES (?, ?)",
+            (receipt_key, message),
+        ).rowcount
+        db.execute(
+            "INSERT INTO notification_portfolios(target_key, state) VALUES (?, ?) "
+            "ON CONFLICT(target_key) DO UPDATE SET state = excluded.state",
+            (target_key, json.dumps(record)),
+        )
+        return claimed
+
+    if await journal.run(claim):
+        send(message)
+
+
+def _money(value):
+    return "미확인" if value is None else number(round(value, 8)) + " USDT"
+
+
+def _render(state, name, realized, fee, sl_ready, *, followup=False):
+    complete = state["status"] == "COMPLETE"
+    title = (
+        "리밸런싱 수수료 확인" if followup else ("리밸런싱 완료" if complete else "리밸런싱 미완료")
+    )
+    icon = "✅" if complete or followup else "⚠️"
+    changed = state.get("composition_changed", False)
+    if changed and complete and not followup:
+        title += " · 이후 구성 변경"
+    lines = [f"{icon} {escape(name)} {title}"]
+    if followup:
+        lines.append(
+            f"실현손익 {_money(realized)} · 수수료 {_money(fee)} · "
+            f"차감 후 {_money(None if realized is None else realized - fee)}"
+        )
+        return "\n".join(lines)
+    costs = "수수료 미확인" if fee is None else "수수료 " + _money(fee)
+    line = f"실현손익 {_money(realized)} · {costs}"
+    if fee is not None and realized is not None:
+        line += " · 차감 후 " + _money(realized - fee)
+    lines.append(line)
+    snapshot = state.get("result_snapshot", {})
+    lines.append("보유 미실현손익 " + _money(snapshot.get("unrealized_pnl")))
+    held = snapshot.get("held", [])
+    weights = {w["instrument_id"]: w for w in state.get("target", {}).get("weights", [])}
+    varying = len({w["weight"] for w in weights.values()}) > 1
+    for side, label in ((1, "롱"), (-1, "숏")):
+        slots = [p for p in held if p["side"] == side]
+        names = []
+        for slot in slots[:16]:
+            text = escape(slot["symbol"].split("/")[0])
+            desired = weights.get(slot["symbol"])
+            if (
+                varying
+                and complete
+                and not changed
+                and desired
+                and slot["symbol"] not in state.get("dust", {})
+            ):
+                text += f" (목표 {desired['weight'] * state.get('scale', 1) * 100:g}%)"
+            names.append(text)
+        if len(slots) > 16:
+            names.append(f"외 {len(slots) - 16}")
+        lines.append(f"{label} {len(slots)}: " + (", ".join(names) or "없음"))
+    if varying and complete:
+        lines.append("비중 기준: 전략 배정 자본 · 목표 증거금")
+    planned = state.get("orders", [])
+    counts = {
+        phase: sum(e["phase"] == phase and e["filled_quantity"] > 0 for e in planned)
+        for phase in ("CLOSE", "OPEN", "REDUCE", "INCREASE")
+    }
+    lines.append("청산 {CLOSE} · 신규 {OPEN} · 축소 {REDUCE} · 증액 {INCREASE}".format(**counts))
+    filled = sum(e["status"] == "filled" for e in planned)
+    line = f"체결 {filled}/{len(planned)} · "
+    if changed and complete:
+        line += "완료 시 목표 대조 ✓ · 현재 구성 변경"
+    else:
+        line += "목표 수량 대조 " + ("✓" if complete else "미완료")
+    lines.append(line)
+    if not complete:
+        affected = sorted({e["symbol"] for e in planned if e["status"] != "filled"})
+        if affected:
+            lines.append(
+                "미완료 "
+                + escape(", ".join(affected[:8]))
+                + (f" 외 {len(affected) - 8}" if len(affected) > 8 else "")
+            )
+        lines.append("사유: " + escape(state.get("reason") or "확인 중"))
+    lines.append(
+        f"SL 확인 {sl_ready}/{len(held)}" + (" · 보호 확인 지연" if sl_ready < len(held) else "")
+    )
+    return "\n".join(lines)
+
+
+async def process_results(store, journal, orders, now: datetime, names, send, prices=None):
+    results = await store.get_kv_by_prefix("portfolio.result:")
+    for key, state in results.items():
+        if not state.get("notifications_enabled") or state.get("status") not in (
+            "COMPLETE",
+            "INCOMPLETE",
+        ):
+            continue
+        if state["status"] == "COMPLETE" and not state.get("orders"):
+            continue  # cash/no-change targets still remain observable
+        record = await _record(journal, key)
+        result_id = state["status"] + ":" + (state.get("reason") or "")
+        if (
+            result_id in record.get("sent", [])
+            and not record.get("financial_pending", record.get("fee_pending", False))
+            and (state["status"] == "COMPLETE" or record.get("fee_followup_sent"))
+        ):
+            continue
+        strategy_id = state.get("strategy_id") or state.get("target", {}).get("strategy_id")
+        if not strategy_id:
+            continue
+        trades = await store.get_trades(strategy_id=strategy_id)
+        identities = {e["client_order_id"] for e in state.get("orders", [])}
+        fills = [
+            (t, o)
+            for t in trades
+            for o in t.orders
+            if o.is_filled and o.client_order_id in identities
+        ]
+        realized = sum(
+            o.realized_pnl
+            for _, o in fills
+            if o.position_effect in (PositionEffect.REDUCE, PositionEffect.CLOSE)
+        )
+        book = {o.client_order_id: o for o in orders or ()}
+        expected = 0.0
+        quantities = {}
+        terminal = dict(record.get("terminal_orders", {}))
+        settled = True
+        for entry in state.get("orders", []):
+            identity = entry["client_order_id"]
+            projected = await store.notification_fill_quantity(identity)
+            observed = book.get(identity)
+            quantities[identity] = projected
+            if observed is not None:
+                settled = settled and observed.status.is_terminal
+                if observed.status.is_terminal:
+                    terminal[identity] = {
+                        "status": observed.status.value,
+                        "quantity": observed.cumulative_filled_quantity,
+                    }
+                else:
+                    terminal.pop(identity, None)
+            elif identity in terminal:
+                pass  # Retiring the coordinator snapshot does not reopen a terminal identity.
+            elif entry["status"] not in {
+                "filled",
+                "rejected",
+                "canceled",
+                "expired",
+                "planned",
+                "blocked",
+            }:
+                settled = settled and projected >= entry["amount"] - 1e-10
+            expected += max(
+                projected,
+                entry["filled_quantity"],
+                0.0 if observed is None else observed.cumulative_filled_quantity,
+                terminal.get(identity, {}).get("quantity", 0.0),
+            )
+        if terminal != record.get("terminal_orders", {}):
+            record["terminal_orders"] = terminal
+            await journal.run(
+                lambda db, payload=json.dumps(record), target_key=key: db.execute(
+                    "INSERT INTO notification_portfolios(target_key, state) VALUES (?, ?) "
+                    "ON CONFLICT(target_key) DO UPDATE SET state = excluded.state",
+                    (target_key, payload),
+                )
+            )
+        covered = abs(sum(o.amount for _, o in fills) - expected) <= 1e-8
+        if not covered:
+            realized = None
+        fees = []
+        for trade_id, symbol, venue_id in {(t.id, t.pair, o.order_id) for t, o in fills}:
+            fees.append(await store.notification_order_fee(trade_id, symbol, venue_id))
+        fee = (
+            None
+            if not settled or not covered or any(value is None for value in fees)
+            else sum(fees)
+        )
+        finished = state["status"] == "COMPLETE" or state.get("halted", False)
+        financial_ready = finished and settled and covered and fee is not None
+        financial = {"realized": realized, "fee": fee, "quantities": quantities}
+        financial_changed = record.get("financial") != financial
+        state = copy.deepcopy(state)
+        held = [t for t in trades if t.is_open]
+        prior = state.get("result_snapshot", {}).get("held", [])
+        actual = [
+            {"trade_id": t.id, "symbol": t.pair, "side": t.side.value, "amount": t.current_amount}
+            for t in held
+        ]
+        state["composition_changed"] = actual != prior
+        state["result_snapshot"] = {
+            "held": actual,
+            "captured_at": now.isoformat(),
+            "unrealized_pnl": None,
+        }
+        unrealized = 0.0
+        if not held:
+            state["result_snapshot"]["unrealized_pnl"] = 0.0
+        elif prices is not None and result_id not in record.get("sent", []):
+            try:
+                # Existing stream-backed marks return immediately. A missing
+                # cache/slow REST must not monopolize the notification worker.
+                async with asyncio.timeout(0.25):
+                    for trade in held:
+                        mark = float(await prices(trade.pair))
+                        if not math.isfinite(mark) or mark <= 0:
+                            raise ValueError("invalid current portfolio mark")
+                        unrealized += trade.calculate_unrealized_pnl(mark)
+                state["result_snapshot"]["unrealized_pnl"] = unrealized
+            except Exception:
+                pass  # A failed current reading is unknown, never a prior mark.
+        book = {o.client_order_id: o for o in orders or ()}
+        for entry in state.get("orders", []):
+            observed = book.get(entry["client_order_id"])
+            if observed is not None:
+                entry["filled_quantity"] = observed.cumulative_filled_quantity
+                if observed.status.is_terminal:
+                    entry["status"] = observed.status.value
+        sl_ready = sum(
+            protection_state(t, orders)[2].get("SL", {}).get("ready", False) for t in held
+        )
+        ready = all(protection_state(t, orders)[1] for t in held)
+        name = names.get(strategy_id, strategy_id)
+        if result_id not in record.get("sent", []):
+            captured = state.get("completed_at") or state.get("result_snapshot", {}).get(
+                "captured_at"
+            )
+            elapsed = (now - datetime.fromisoformat(captured)).total_seconds() if captured else 10
+            if state["status"] == "COMPLETE" and elapsed < 10 and (fee is None or not ready):
+                continue
+            message = _render(state, name, realized, fee, sl_ready)
+            record.setdefault("sent", []).append(result_id)
+            record["fee_pending"] = fee is None
+            record["financial_pending"] = not financial_ready
+            record["financial"] = financial
+            await _dispatch(journal, key, key + ":" + result_id, message, record, send)
+        elif (
+            (
+                record.get("financial_pending", record.get("fee_pending", False))
+                or ("financial" in record and financial_changed)
+                or (
+                    state.get("halted")
+                    and "financial" not in record
+                    and expected > sum(e["filled_quantity"] for e in state.get("orders", []))
+                )
+            )
+            and financial_ready
+            and not record.get("fee_followup_sent")
+            and (
+                state["status"] == "COMPLETE"
+                or (
+                    state.get("halted")
+                    and orders is not None
+                    and not any(
+                        o.client_order_id in identities and not o.status.is_terminal for o in orders
+                    )
+                )
+            )
+        ):
+            record.update(
+                fee_pending=False,
+                financial_pending=False,
+                fee_followup_sent=True,
+                financial=financial,
+            )
+            await _dispatch(
+                journal,
+                key,
+                key + ":fee",
+                _render(state, name, realized, fee, sl_ready, followup=True),
+                record,
+                send,
+            )
+        elif not financial_ready and not record.get("financial_pending"):
+            # Older journals may have called zero current fills final while the
+            # order was still live. Reopen tracking, without replaying a result.
+            record["financial_pending"] = True
+            await journal.run(
+                lambda db, payload=json.dumps(record), target_key=key: db.execute(
+                    "UPDATE notification_portfolios SET state = ? WHERE target_key = ?",
+                    (payload, target_key),
+                )
+            )

@@ -106,6 +106,7 @@ from ohlryn.application.live.tick import (
     LiveContext,
     LiveOrderBook,
     OrderCommand,
+    PortfolioTickHandler,
     SubmitOrder,
     TickHandler,
 )
@@ -118,6 +119,7 @@ from ohlryn.live import (
     ExchangeOrder,
     ExchangePosition,
     ExchangeRateLimited,
+    ExecutionEvent,
     ExecutionOrderSnapshot,
     ExecutionPolicy,
     ExecutionRepository,
@@ -457,6 +459,8 @@ class LiveApplication:
         self._control_store: ControlStore | None = None
         self._operator_control: OperatorControl | None = None
         self._stopping = asyncio.Event()
+        self._portfolio_wake = asyncio.Event()
+        self._portfolio_resume_ids: set[str] = set()
         self._submitted = 0
         self._cancelled = 0
         self._suppressed = 0
@@ -833,7 +837,12 @@ class LiveApplication:
             coordinator = LiveExecutionCoordinator(
                 venue,
                 repository,
-                LedgerFedSink(ledger, event_sink, self._leverage_by_strategy()),
+                LedgerFedSink(
+                    ledger,
+                    event_sink,
+                    self._leverage_by_strategy(),
+                    on_projected=self._portfolio_projection,
+                ),
                 policy=self._execution_policy(),
                 instrument_symbols=instrument_symbols,
                 # The delegate's, read at composition. `venue` is what
@@ -966,6 +975,9 @@ class LiveApplication:
             )
             self._live_context = context
             await self._sync_held_prices(context)
+            portfolio_prices = getattr(notifier, "observe_portfolio_prices", None)
+            if callable(portfolio_prices):
+                portfolio_prices(context.market.get_current_price)
             for strategy in self._composition.strategies:
                 stack.push_async_callback(
                     _bounded, strategy.stop, f"strategy {strategy.strategy_id}"
@@ -1780,6 +1792,7 @@ class LiveApplication:
             await self._refresh_dynamic_universes(venue, costs, context, self._clock.now())
             await self._sync_held_prices(context)
             await self._tick(coordinator, safety, context, self._clock.now())
+            await self._resume_portfolios(coordinator, safety, context)
             await self._sync_held_prices(context)
             monitor.observe_account_every(
                 self._safety_net() if self._order_stream_healthy() else _MONITOR_ACCOUNT_INTERVAL
@@ -1829,10 +1842,9 @@ class LiveApplication:
                 )
             elif elapsed <= interval:
                 overran = False
-            with suppress(TimeoutError):
-                await asyncio.wait_for(
-                    self._stopping.wait(), timeout=interval - (elapsed % interval)
-                )
+            await self._wait_for_portfolios(
+                coordinator, safety, context, interval - (elapsed % interval)
+            )
         return ticks
 
     async def _attached(self, stack: AsyncExitStack) -> None:
@@ -2292,12 +2304,65 @@ class LiveApplication:
                 ),
             )
 
+    def _portfolio_projection(self, event: ExecutionEvent) -> None:
+        if event.strategy_id and event.tag == "portfolio_rebalance":
+            self._portfolio_resume_ids.add(event.strategy_id)
+            self._portfolio_wake.set()
+
+    async def _resume_portfolios(self, coordinator, safety, context) -> None:
+        # This is called only by the owning drive loop, after coordinator locks
+        # are released. Periodic ticks and operator consumption share this path.
+        while self._portfolio_resume_ids and not self._stopping.is_set():
+            requested = frozenset(self._portfolio_resume_ids)
+            self._portfolio_resume_ids.clear()
+            self._portfolio_wake.clear()
+            handlers = [
+                cast(PortfolioTickHandler, s)
+                for s in self._composition.strategies
+                if s.strategy_id in requested and callable(getattr(s, "resume_portfolio", None))
+            ]
+            before = {s.strategy_id: s.portfolio_resume_token() for s in handlers}
+            await self._tick(
+                coordinator, safety, context, self._clock.now(), portfolio_only=requested
+            )
+            for strategy in handlers:
+                if before[strategy.strategy_id] != strategy.portfolio_resume_token():
+                    self._portfolio_resume_ids.add(strategy.strategy_id)
+                # Unchanged tokens do not erase signals queued while _tick
+                # awaited storage or transport. Those belong to the next pass.
+        if not self._portfolio_resume_ids:
+            self._portfolio_wake.clear()
+
+    async def _wait_for_portfolios(self, coordinator, safety, context, delay: float) -> None:
+        deadline = asyncio.get_running_loop().time() + delay
+        while not self._stopping.is_set():
+            remaining = deadline - asyncio.get_running_loop().time()
+            if remaining <= 0:
+                return
+            tasks = [
+                asyncio.create_task(self._stopping.wait()),
+                asyncio.create_task(self._portfolio_wake.wait()),
+            ]
+            try:
+                done, _ = await asyncio.wait(
+                    tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if not done or self._stopping.is_set():
+                return
+            await self._resume_portfolios(coordinator, safety, context)
+
     async def _tick(
         self,
         coordinator: LiveExecutionCoordinator,
         safety: LedgerSafetyRepository,
         context: LiveContext,
         now: datetime,
+        *,
+        portfolio_only: frozenset[str] | None = None,
     ) -> None:
         observation = await self._observe_account_if_due(coordinator, safety, context)
         # "This run's picture of the venue is current." It is what gates
@@ -2394,8 +2459,14 @@ class LiveApplication:
             if self._operator_control.store.status()["paused"]:
                 return
         for strategy in self._composition.strategies:
+            if portfolio_only is not None and strategy.strategy_id not in portfolio_only:
+                continue
             try:
-                commands = await strategy.on_tick(tick_context)
+                commands = (
+                    await strategy.on_tick(tick_context)
+                    if portfolio_only is None
+                    else await cast(PortfolioTickHandler, strategy).resume_portfolio(tick_context)
+                )
             except Exception:
                 # One strategy's failure is not a reason to stop managing
                 # another's orders, or to drop the tick that reconciles them.
@@ -2747,6 +2818,38 @@ class LiveApplication:
         *,
         allow_increase: bool,
     ) -> None:
+        prepare = getattr(strategy, "prepare_portfolio_order", None)
+        result = getattr(strategy, "portfolio_order_result", None)
+        for command in commands:
+            portfolio = await prepare(context, command) if callable(prepare) else None
+            if portfolio is False:
+                break
+            await self._apply_commands(
+                coordinator,
+                safety,
+                strategy,
+                (command,),
+                now,
+                context,
+                allow_increase=allow_increase,
+            )
+            if portfolio is True:
+                if not callable(result):
+                    raise RuntimeError("portfolio submission result handler is missing")
+                if not await result(context, command):
+                    break
+
+    async def _apply_commands(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        safety: LedgerSafetyRepository,
+        strategy: TickHandler,
+        commands: Sequence[OrderCommand],
+        now: datetime,
+        context: LiveContext,
+        *,
+        allow_increase: bool,
+    ) -> None:
         for command in commands:
             if (
                 isinstance(command, SubmitOrder)
@@ -3017,10 +3120,17 @@ class LiveApplication:
         cap = limits.get("max_open_positions")
         if cap is not None:
             held = context.ledger.positions_of(strategy.strategy_id)
-            opening = all(trade.pair != intent.symbol for trade in held)
-            if opening and len(held) >= cap:
+            committed = {trade.pair for trade in held}
+            if intent.tag == "portfolio_rebalance":
+                committed.update(
+                    order.symbol
+                    for order in context.order_book.pending(strategy_id=strategy.strategy_id)
+                    if order.logical_risk is StrategyRisk.INCREASE
+                )
+            opening = intent.symbol not in committed
+            if opening and len(committed) >= cap:
                 return (
-                    f"it would open position {len(held) + 1} and this config states "
+                    f"it would open position {len(committed) + 1} and this config states "
                     f"max_open_positions {cap:g}"
                 )
 

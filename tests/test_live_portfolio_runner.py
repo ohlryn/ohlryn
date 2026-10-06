@@ -1,0 +1,261 @@
+"""Offline runner/coordinator integration of portfolio event wakeups."""
+
+import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+from _live_driver_fixtures import MemoryEventSink, MemoryRepository
+from _safety_state import write_running_safety
+from test_live_portfolio import PAIRS, PortfolioVenue, Run
+from test_live_runner import _enabled_config
+
+from ohlryn.application.live.composition import compose_live_run
+from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.position_ledger import LedgerFedSink
+from ohlryn.application.live.runner import AccountObservation, LiveApplication
+from ohlryn.application.live.safety import LedgerSafetyRepository
+from ohlryn.live import LiveExecutionCoordinator, OrderStatus
+
+
+async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strategy(
+    tmp_path, monkeypatch, demo_credentials
+):
+    run = Run(PortfolioVenue(defer_fills=True))
+    for i in range(10):
+        await run.seed(f"OLD{i}/USDT:USDT", 1)
+    await run.start()
+    ordinary = SimpleNamespace(strategy_id="ordinary", on_tick=AsyncMock(return_value=()))
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver, ordinary),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    monkeypatch.setattr(
+        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
+    )
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(
+            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._portfolio_projection
+        ),
+        clock=run.clock,
+    )
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    await app._tick(run.coordinator, safety, run.context(), run.now)
+    assert len(run.venue.orders) == 10
+    assert all(o.side.value == "SELL" for o in run.venue.orders.values())
+    assert ordinary.on_tick.call_count == 1
+    closes = list(run.venue.orders.values())
+    for order in closes[:-1]:
+        filled = replace(
+            order,
+            status=OrderStatus.FILLED,
+            exec_qty=order.orig_qty,
+            avg_price=100,
+            exec_quote=order.orig_qty * 100,
+        )
+        run.venue._apply_fill(order.symbol, order.side, order.orig_qty, 100)
+        await run.coordinator.on_exchange_update(filled)
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    assert len(run.venue.orders) == 10
+    order = closes[-1]
+    filled = replace(
+        order,
+        status=OrderStatus.FILLED,
+        exec_qty=order.orig_qty,
+        avg_price=100,
+        exec_quote=order.orig_qty * 100,
+    )
+    opens_arrived = asyncio.Event()
+    create_order = run.venue.create_order
+
+    async def observe_submission(*args, **kwargs):
+        result = await create_order(*args, **kwargs)
+        if len(run.venue.orders) == 20:
+            opens_arrived.set()
+        return result
+
+    monkeypatch.setattr(run.venue, "create_order", observe_submission)
+    waiter = asyncio.create_task(
+        app._wait_for_portfolios(run.coordinator, safety, run.context(), 5.0)
+    )
+    run.venue._apply_fill(order.symbol, order.side, order.orig_qty, 100)
+    await run.coordinator.on_exchange_update(filled)
+    await run.coordinator.on_exchange_update(filled)  # repeated WS/REST evidence
+    try:
+        await asyncio.wait_for(opens_arrived.wait(), timeout=1.0)
+    finally:
+        app.stop()
+        await waiter
+    assert len(run.venue.orders) == 20
+    assert {o.symbol for o in list(run.venue.orders.values())[10:]} == set(PAIRS)
+    assert ordinary.on_tick.call_count == 1
+    assert run.driver._portfolio.state["status"] == "RUNNING"
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    assert len(run.venue.orders) == 20
+
+
+async def test_ack_only_portfolio_entries_respect_reserved_position_slots(
+    tmp_path, monkeypatch, demo_credentials
+):
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver,),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    app._safety_limits = {"portfolio": {"max_open_positions": 1}}
+    monkeypatch.setattr(
+        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
+    )
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    for _ in range(3):
+        await app._tick(run.coordinator, safety, run.context(), run.now)
+    assert len(run.venue.orders) == 1
+    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
+    assert run.driver._portfolio.state["progress"]["unsent"] == 9
+
+
+async def test_portfolio_resume_preserves_calendar_admission(monkeypatch):
+    run = Run()
+    await run.start()
+    await run.tick()
+    monkeypatch.setattr("ohlryn.application.live.driver.is_order_eligible", lambda *args: False)
+    assert await run.driver.on_tick(run.context()) == ()
+    assert await run.driver.resume_portfolio(run.context()) == ()
+    assert run.venue.orders == {}
+
+
+async def test_failed_ledger_projection_never_wakes_or_advances_the_phase(
+    tmp_path, monkeypatch, demo_credentials
+):
+    from _live_driver_fixtures import MemoryTradeStore
+
+    class FailOnce(MemoryTradeStore):
+        fail = True
+
+        async def save_trade(self, trade):
+            if self.fail and trade.orders[-1].tag == "portfolio_rebalance":
+                self.fail = False
+                raise OSError("simulated ledger write failure")
+            await super().save_trade(trade)
+
+    run = Run(store=FailOnce())
+    await run.seed("OLD/USDT:USDT", 1)
+    await run.start()
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver,),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    monkeypatch.setattr(
+        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
+    )
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(
+            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._portfolio_projection
+        ),
+        clock=run.clock,
+    )
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    await app._tick(run.coordinator, safety, run.context(), run.now)
+    assert len(run.venue.orders) == 1
+    assert not app._portfolio_resume_ids
+    assert run.driver._portfolio.state["phase"] == "CLOSE"
+    assert run.coordinator.has_pending_fill_projection(next(iter(run.venue.orders)))
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    assert len(run.venue.orders) == 1
+    await app._tick(run.coordinator, safety, run.context(), run.now)
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    assert len(run.venue.orders) == 11
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
+async def test_terminal_signals_during_checkpoint_save_are_consumed_without_idle_spin(
+    tmp_path, monkeypatch, demo_credentials
+):
+    from ohlryn.live import ExecutionPolicy
+
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    ordinary = SimpleNamespace(strategy_id="ordinary", on_tick=AsyncMock(return_value=()))
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver, ordinary),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    monkeypatch.setattr(
+        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
+    )
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(
+            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._portfolio_projection
+        ),
+        clock=run.clock,
+        policy=ExecutionPolicy(defer_market_partial_fills=False),
+    )
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    await run.tick()
+    await run.tick()
+    first = next(iter(run.venue.orders.values()))
+    run.venue._apply_fill(first.symbol, first.side, 0.5, 100)
+    partial = replace(
+        first, status=OrderStatus.PARTIALLY_FILLED, exec_qty=0.5, exec_quote=50, avg_price=100
+    )
+    run.venue.orders[first.client_order_id] = partial
+    await run.coordinator.on_exchange_update(partial)
+    await run.driver.on_tick(run.context())  # pending metadata already reflects this first signal
+    save = run.store.set_kv_many
+    injected = False
+
+    async def terminal_during_save(values):
+        nonlocal injected
+        if not injected:
+            injected = True
+            for order in list(run.venue.orders.values()):
+                run.venue._apply_fill(
+                    order.symbol, order.side, order.orig_qty - order.exec_qty, 100
+                )
+                filled = replace(
+                    order,
+                    status=OrderStatus.FILLED,
+                    exec_qty=order.orig_qty,
+                    exec_quote=order.orig_qty * 100,
+                    avg_price=100,
+                )
+                run.venue.orders[order.client_order_id] = filled
+                await run.coordinator.on_exchange_update(filled)
+        await save(values)
+
+    monkeypatch.setattr(run.store, "set_kv_many", terminal_during_save)
+    resume = app._resume_portfolios
+    calls = 0
+
+    async def counted(*args):
+        nonlocal calls
+        calls += 1
+        return await resume(*args)
+
+    monkeypatch.setattr(app, "_resume_portfolios", counted)
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    await app._wait_for_portfolios(run.coordinator, safety, run.context(), 0.02)
+    assert calls <= 2
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert not app._portfolio_resume_ids and not app._portfolio_wake.is_set()
+    assert len(run.venue.orders) == 10
+    assert ordinary.on_tick.call_count == 0
