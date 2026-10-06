@@ -51,6 +51,14 @@ config 하나와 Strategy config 하나 이상을 사용합니다. Strategy conf
 `strategies[].instruments` 아래에 직접 선언합니다 — 아래 [Strategy payload](#strategy-payload)와
 [Instruments](#instruments)를 참고하세요.
 
+## 여러 완전한 candle 문서
+
+`ohlryn backtest --config a.json b.json` 또는 반복 `--config`는 공유 계좌 포트폴리오
+하나로 합칩니다. 파일별 project/schedule 경로를 먼저 해석하고 전략 순서·ID·weight·
+파라미터를 보존합니다. 계좌·기간·정책·workspace 충돌은 거부하며 비용/exchange
+차이는 기존 전략별 override로 옮깁니다. `--strategy`는 전체 입력 ID에 적용합니다.
+단일 allocation 경로는 유지합니다. [브라우저 흐름과 입력 의미](guide/backtesting.md#여러-설정과-로컬-브라우저-보고서)를 참고하세요.
+
 ## Account와 margin
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |

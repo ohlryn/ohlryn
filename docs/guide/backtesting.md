@@ -82,3 +82,57 @@ Parameter search and [further validation](research-to-live.md) are optional tool
 to investigate a strategy more deeply.
 
 **Next:** [Connect your account and run](account-and-trading.md) with the same strategy.
+
+## Several configs and a local browser report
+
+```bash
+ohlryn backtest --config configs/breakout.json configs/pullback.json --engine python --report
+ohlryn backtest --config configs/breakout.json --config configs/pullback.json --report
+ohlryn report /absolute/path/to/runs/run-id --open --data /original/candle/root
+ohlryn report /absolute/path/to/runs/run-id --open --no-browser
+```
+
+Several **complete candle documents** compose one shared account and one artifact.
+Their strategy entries keep file/entry order, IDs, weights, parameters and calendars.
+Weights are not normalized: two `capital_weight: 1.0` entries remain `1.0`.
+Different file defaults for costs or data exchange become strategy overrides;
+explicit strategy overrides take precedence. Account, data window, execution,
+mark/liquidation policy and resolved workspace must agree. Duplicate IDs, invalid
+inputs and conflicts identify the source file/field before publication. Allocation
+backtests still accept exactly one config.
+
+Each document resolves its project workspace and relative schedule references,
+including adjacent `.schedule.json`, before composition. Schedule receipts remain
+in the manifest. `--strategy` selects across the complete merged ID set without
+reordering or rescaling. `--data`, `--workspace` and `--output` remain global
+location overrides; conflicting project data/output roots require an explicit
+override. Data location comes from the machine/project root, not `data.dir` in JSON.
+
+Bare `--report` starts a token-scoped `127.0.0.1` viewer **after publication**.
+The full default `backtest-report` still prints its summary, statistical checks,
+annual/instrument/strategy tables and monthly grid. `--renderer` and `--plain`
+keep their existing meaning; `--no-report` suppresses only that terminal result,
+including when combined with `--report`. The server stays alive until Ctrl-C.
+Headless Linux skips the browser opener and prints the local URL. Opener/server
+failure preserves the completed artifact and prints an absolute reopen command.
+For allocation, `--report` also publishes to `./runs` if no `--output` was supplied.
+The old backtest `--report DEFINITION` syntax is removed; use
+`ohlryn report <artifact> --definition <name>` for metric JSON.
+
+The viewer ships with Ohlryn and reads the canonical equity, trades, orders and
+costs. It offers asset/strategy selection, equity/drawdown, monthly/yearly and
+other period returns, trade inspection, linked price charts and JSON export.
+Selected trade PnL is **net**; equity/ROI of an independent selected account is
+unavailable because the artifact records a shared account, not a filtered replay.
+It preserves this distinction instead of reproducing Vector's legacy rebasing.
+Price charts read only declared run inputs under the supplied data root, including
+warm-up and informative frames, and require the canonical input fingerprint to
+match. Reopening without `--data` retains result analysis and reports why price
+charts are unavailable. Missing or changed inputs also state the reason.
+Strategy indicators, per-trade cost attribution and missing account marks are
+unavailable where not persisted; no strategy is rerun. Blank cells do not mean
+zero. The viewer never changes the original artifact/data, and requires neither
+Vector nor the original strategy workspace or its dependencies.
+
+The UI source is in `apps/report` (adapted from Vector at `36b552a8`); to rebuild
+packaged assets run `npm ci --prefix apps/report` and `npm run build --prefix apps/report`.

@@ -171,6 +171,9 @@ config는 그대로 돕니다. 둘 다 가진 문서는 우선순위를 매기�
 `--report`·`--no-report`입니다. 같은 전략의 두 엔진 실행은 비교 가능해야 하고,
 엔진마다 자기 ROI를 계산하면 비교가 안 됩니다.
 
+값 없는 `--report`는 발행 후 로컬 브라우저 보고서를 엽니다. 지표 이름은 받지
+않으며 output이 없으면 `./runs`에 발행합니다. `--no-report`는 터미널 요약만 끕니다.
+
 ```
 strategy: BalancedRotation
 universe: IEF, QQQ, SPY

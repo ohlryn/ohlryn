@@ -303,8 +303,12 @@ what omitted options become. When those defaults stop being enough, use
 [field reference](docs/backtest-config-reference.md) for its exact accepted
 values. Neither is a checklist for the first run.
 
-A finished run prints a metric set — `generic-summary` by default, another with
-`--report <name>`, none with `--no-report`.
+A finished run prints its terminal summary. `--no-report` suppresses that summary;
+bare `--report` opens the local interactive browser viewer. Several candle documents
+after one `--config` (or repeated `--config`) run as one shared account.
+Reopen with `ohlryn report <artifact> --open --data <original-data-root>`.
+Named metric sets remain available through `ohlryn report <artifact> --definition <name>`;
+the old backtest `--report <name>` syntax has been removed.
 
 The published artifact is the canonical v1 layout: `manifest.json` plus indexed
 raw Parquet datasets under `data/`. `ohlryn report` queries a published artifact

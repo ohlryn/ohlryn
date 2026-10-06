@@ -77,3 +77,49 @@ Rust toolchain이 필요합니다. Rust 전략을 고치거나 프로젝트의 O
 선택해서 사용하는 도구입니다.
 
 **다음:** 같은 전략을 [내 계좌에 연결하고 실행하기](account-and-trading.md)로 이어갑니다.
+
+## 여러 설정과 로컬 브라우저 보고서
+
+```bash
+ohlryn backtest --config configs/breakout.json configs/pullback.json --engine python --report
+ohlryn backtest --config configs/breakout.json --config configs/pullback.json --report
+ohlryn report /absolute/path/to/runs/run-id --open --data /original/candle/root
+ohlryn report /absolute/path/to/runs/run-id --open --no-browser
+```
+
+여러 완전한 candle 문서는 **공유 계좌 하나·artifact 하나**로 합쳐집니다.
+전략의 파일/entry 순서, ID, weight, 파라미터, calendar를 보존하며 weight를
+정규화하지 않습니다. `capital_weight: 1.0` 두 개는 그대로 `1.0`입니다.
+파일별 비용·exchange 기본값 차이는 기존 전략별 override로 옮기고,
+명시한 전략 override가 우선합니다. 계좌·기간·실행/mark/liquidation 정책과
+해석한 workspace는 같아야 합니다. 중복 ID·잘못된 입력·충돌은 발행 전에
+파일/field를 지목해 거부합니다. allocation은 기존처럼 설정 하나만 받습니다.
+
+각 파일의 project workspace, 상대 schedule 경로와 인접 `.schedule.json`을
+먼저 해석해 manifest receipt를 보존합니다. `--strategy`는 전체 병합 ID에
+적용하며 순서/weight를 바꾸지 않습니다. `--data`·`--workspace`·`--output`은
+기존 전역 경로 override입니다. project data/output root가 다르면 명시한
+override가 필요합니다. JSON `data.dir` 대신 machine/project root를 사용합니다.
+
+값 없는 `--report`는 **발행 후** token이 있는 `127.0.0.1` 세션을 열며 Ctrl-C로
+종료합니다. 기본 `backtest-report` 전체 결과표(요약·통계 검증·연간·종목별·전략별·월간표)를
+유지하며 `--renderer`·`--plain` 의미도 같습니다. `--no-report`는 터미널 결과표만 끕니다.
+두 flag를 같이 쓰면 요약 없이 브라우저 보고서를 엽니다. headless Linux에서는
+브라우저 실행을 건너뛰고 URL을 표시합니다. viewer/opener 실패에도 완료 artifact를
+보존하고 절대경로의 재열기 명령을 안내합니다. allocation에서 `--report`를 쓰고
+`--output`이 없으면 `./runs`에 발행합니다. 기존 backtest `--report DEFINITION`은
+제거됐으며 개별 지표 JSON은 `ohlryn report <artifact> --definition <name>`입니다.
+
+UI는 Ohlryn package에 포함되며 canonical equity·trades·orders·costs를 읽습니다.
+자산/전략 선택, equity/drawdown, 월/연 및 기간별 성과, 거래 상세, 연결된 가격
+차트와 JSON export를 제공합니다. 선택한 거래 PnL은 **순손익**입니다. 공유 계좌의
+선택별 독립 equity/ROI는 artifact에 없어 unavailable로 표시하고 Vector의
+legacy rebasing으로 대체하지 않습니다. 가격 차트는 주어진 data root 안의
+run 입력만 읽고 warm-up/informative frame을 포함해 fingerprint를 대조합니다.
+재열기에 `--data`가 없거나 입력이 변경/누락되면 가격 차트 불가 이유를 표시합니다.
+저장되지 않은 전략 지표·거래별 비용 귀속·account mark는 unavailable이며,
+빈 칸은 0이 아닙니다. 전략 재실행이나 원본 artifact/data 수정은 없고 Vector 및
+원래 전략 workspace/runtime 설치도 필요하지 않습니다.
+
+UI 소스는 Vector `36b552a8`에서 이관한 `apps/report`에 있습니다. package assets는
+`npm ci --prefix apps/report`, `npm run build --prefix apps/report`로 다시 만듭니다.

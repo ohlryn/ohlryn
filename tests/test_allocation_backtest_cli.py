@@ -125,13 +125,16 @@ def test_the_summary_and_the_equity_line_read_the_same_series(
     assert round((closed / opened - 1) * 100, 2) == float(roi.group(1))
 
 
-def test_a_named_metric_set_reaches_the_allocation_engine_too(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """--report 는 두 엔진 모두에 닿는다."""
-
+def test_allocation_bare_report_opens_only_after_publication(tmp_path, monkeypatch, capsys):
     from ohlryn.cli import main
 
+    opened = []
+
+    def open_view(artifact, **kwargs):
+        assert (artifact / "manifest.json").is_file()
+        opened.append(artifact)
+
+    monkeypatch.setattr("ohlryn.backtest.report_session.open_report_session", open_view)
     assert (
         main(
             [
@@ -139,16 +142,16 @@ def test_a_named_metric_set_reaches_the_allocation_engine_too(
                 "--config",
                 str(_document(tmp_path)),
                 "--report",
-                "annual-drawdown-profile",
+                "--output",
+                str(tmp_path / "runs"),
+                "--run-id",
+                "allocation",
             ]
         )
         == 0
     )
-    out = capsys.readouterr().out
-    assert "annual-drawdown-profile (USD)" in out
-    assert "annual_mtm_drawdown" in out
-    # 체결 원장이 없는 축은 0 이 아니라 없다고 말한다.
-    assert "annual_realized_drawdown" in out
+    assert opened == [tmp_path / "runs/allocation"]
+    assert "Reopen report:" in capsys.readouterr().out
 
 
 def test_the_axes_an_allocation_run_never_opened_are_declined_not_zeroed(
@@ -213,11 +216,17 @@ def test_one_report_does_not_answer_the_same_question_two_ways(
                 str(_document(tmp_path)),
                 "--renderer",
                 "plain",
-                "--report",
-                "generic-summary",
+                "--output",
+                str(tmp_path / "runs"),
+                "--run-id",
+                "allocation",
             ]
         )
         == 0
+    )
+    capsys.readouterr()
+    assert (
+        main(["report", str(tmp_path / "runs/allocation"), "--definition", "generic-summary"]) == 0
     )
     out = capsys.readouterr().out
 

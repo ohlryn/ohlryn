@@ -141,7 +141,14 @@ def build_parser() -> argparse.ArgumentParser:
             "same run wherever it is checked out."
         ),
     )
-    backtest.add_argument("--config", type=Path, required=True)
+    backtest.add_argument(
+        "--config",
+        type=Path,
+        nargs="+",
+        action="extend",
+        required=True,
+        help="Candle configs sharing one account; repeat or pass several paths.",
+    )
     backtest.add_argument(
         "--strategy",
         dest="strategy_ids",
@@ -177,12 +184,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backtest.add_argument(
         "--report",
-        action="append",
-        metavar="DEFINITION",
-        help=(
-            "Metric set to print in full below the summary. Repeatable. "
-            "Defaults to none -- the summary alone."
-        ),
+        action="store_true",
+        help="Open the completed artifact in a local browser report; Ctrl-C closes the session.",
     )
     backtest.add_argument(
         "--renderer",
@@ -250,6 +253,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--list",
         action="store_true",
         help="List the registered metric sets and exit.",
+    )
+    report.add_argument("--open", action="store_true", help="Open the local interactive viewer.")
+    report.add_argument(
+        "--data",
+        type=Path,
+        help="Original candle input root for verified price charts with --open.",
+    )
+    report.add_argument(
+        "--no-browser", action="store_true", help="Serve --open without launching a browser."
     )
     report.set_defaults(func=run_report_command)
     live = subcommands.add_parser(
@@ -1509,10 +1521,11 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
             reporting_currency=request.reporting_currency,
         )
         with _report_colors(args):
-            for line in render(args.renderer or DEFAULT_RENDERER, model, args.report or []):
+            for line in render(args.renderer or DEFAULT_RENDERER, model, []):
                 print(line)
     print("")
-    if args.output is None:
+    output_root = args.output if args.output is not None else Path("runs") if args.report else None
+    if output_root is None:
         # One sentence for one fact, and it is still true when nothing was
         # asked for: this run left no receipt, so nothing can be pointed at
         # afterwards as evidence of it.
@@ -1533,7 +1546,7 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
                 reporting_currency=request.reporting_currency,
                 params=request.strategy_params,
             ),
-            output_root=args.output,
+            output_root=output_root,
             run_id=args.run_id,
             created_at=args.created_at,
         )
@@ -1542,6 +1555,8 @@ def _run_allocation_backtest(args: argparse.Namespace, document: dict) -> int:
         return 2
     print(f"run_id: {published.artifact.manifest.run_id}")
     print(f"artifact: {published.artifact_path}")
+    if args.report:
+        _open_completed_report(published.artifact_path)
     return 0
 
 
@@ -1660,10 +1675,12 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
     from ohlryn.backtest.allocation.run import is_allocation_document
     from ohlryn.backtest.backends import run_backtest
-    from ohlryn.config import parse_jsonc
+    from ohlryn.config import load_backtest_spec_files, parse_jsonc
     from ohlryn.project import ProjectSettingsError, find_project
 
     _route_diagnostics_to_stderr()
+    configs = args.config
+    config = configs[0]
     # One command for both kinds of backtest, because "backtest" is one idea to
     # whoever runs it. Which engine is an implementation detail, and it is read
     # off the document rather than asked for: a candle config that already
@@ -1675,13 +1692,19 @@ def run_backtest_command(args: argparse.Namespace) -> int:
     # `unknown top-level field: allocation` -- a field it does know, from a
     # document it never reached.
     try:
-        document = parse_jsonc(args.config.read_text(encoding="utf-8"))
+        document = parse_jsonc(config.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, ValueError):
         # A file this cannot parse is left to `_load_spec`, which re-reads it
         # and names the failure. Deciding which engine to route to is not the
         # place to report a syntax error.
         document = None
     if is_allocation_document(document):
+        if len(configs) > 1:
+            print(
+                f"backtest error: config {config}: allocation requires exactly one config",
+                file=sys.stderr,
+            )
+            return 2
         if args.strategy_ids:
             print("backtest error: --strategy requires a candle strategy config", file=sys.stderr)
             return 2
@@ -1690,13 +1713,15 @@ def run_backtest_command(args: argparse.Namespace) -> int:
             return 2
         return _run_allocation_backtest(args, document)
     try:
-        spec = _load_spec(args.config, args.strategy_ids)
+        spec = load_backtest_spec_files(
+            configs, strategy_ids=args.strategy_ids, workspace_path=args.workspace
+        )
         created_at = None if args.created_at is None else _parse_utc_timestamp(args.created_at)
-        project = find_project(args.config)
+        project = find_project(config)
         needs_root = args.data is None or (
             args.output is None and project is not None and project.storage_root is not None
         )
-        local_root = resolve_ohlryn_root("local", anchor=args.config) if needs_root else None
+        local_root = resolve_ohlryn_root("local", anchor=config) if needs_root else None
         if args.data is None:
             assert local_root is not None  # noqa: S101 - required by needs_root
             data_dir = local_root.data
@@ -1707,10 +1732,39 @@ def run_backtest_command(args: argparse.Namespace) -> int:
             output_root = local_root.path / "runs"
         else:
             output_root = args.output if args.output is not None else Path("runs")
+        for other in configs[1:]:
+            other_project = find_project(other)
+            other_root = (
+                resolve_ohlryn_root("local", anchor=other)
+                if args.data is None or args.output is None
+                else None
+            )
+            if (
+                args.data is None
+                and other_root is not None
+                and other_root.data.resolve() != data_dir.resolve()
+            ):
+                raise OhlrynRootError(
+                    f"config {other}: data root conflicts with config {config}; use --data"
+                )
+            other_output = (
+                other_root.path / "runs"
+                if args.output is None
+                and other_project is not None
+                and other_project.storage_root is not None
+                and other_root is not None
+                else output_root
+                if args.output is not None
+                else Path("runs")
+            )
+            if other_output.resolve() != output_root.resolve():
+                raise OhlrynRootError(
+                    f"config {other}: output root conflicts with config {config}; use --output"
+                )
         with _backtest_progress() as show_progress:
             publication = run_backtest(
                 spec,
-                config_root=args.config.parent.resolve(),
+                config_root=config.parent.resolve(),
                 data_dir=data_dir,
                 workspace_path=args.workspace,
                 engine=args.engine,
@@ -1720,23 +1774,41 @@ def run_backtest_command(args: argparse.Namespace) -> int:
                 progress_callback=show_progress,
             )
     except _boundary_errors() + (OhlrynRootError, ProjectSettingsError) as exc:
-        print(f"backtest error: {exc}", file=sys.stderr)
+        inputs = ", ".join(str(path.resolve()) for path in configs)
+        print(f"backtest error: {exc} (configs: {inputs})", file=sys.stderr)
         return 2
     print(f"run_id: {publication.artifact.manifest.run_id}")
     print(f"trades: {len(publication.artifact.trades.records)}")
     print(f"artifact: {publication.artifact_path}")
-    if args.no_report:
-        return 0
-    try:
-        with _report_colors(args):
-            _print_run(
-                args.renderer or BACKTEST_RENDERER, args.report or [], publication.artifact_path
-            )
-    except _report_boundary_errors() as exc:
-        # The run is published either way. A metric set that cannot be built
-        # says so without turning a finished run into a failed command.
-        print(f"report error: {exc}", file=sys.stderr)
+    if not args.no_report:
+        try:
+            with _report_colors(args):
+                _print_run(args.renderer or BACKTEST_RENDERER, [], publication.artifact_path)
+        except _report_boundary_errors() as exc:
+            print(f"report error: {exc}", file=sys.stderr)
+    if args.report:
+        _open_completed_report(publication.artifact_path, data_dir=data_dir)
     return 0
+
+
+def _open_completed_report(
+    artifact: Path, *, data_dir: Path | None = None, no_browser: bool = False
+) -> None:
+    import shlex
+
+    from ohlryn.backtest.report_session import open_report_session
+
+    retry = ["ohlryn", "report", str(artifact.resolve()), "--open"]
+    if data_dir is not None:
+        retry.extend(["--data", str(data_dir.resolve())])
+    print(f"Reopen report: {shlex.join(retry)}", flush=True)
+    try:
+        open_report_session(artifact, data_dir=data_dir, no_browser=no_browser)
+    except Exception as exc:  # noqa: BLE001 - viewer failure cannot undo publication
+        print(
+            f"report viewer error: {exc}; completed artifact: {artifact.resolve()}", file=sys.stderr
+        )
+        print(f"Retry: {shlex.join(retry)}", file=sys.stderr)
 
 
 def _report_colors(args: argparse.Namespace):  # type: ignore[no-untyped-def]
@@ -1777,6 +1849,14 @@ def run_report_command(args: argparse.Namespace) -> int:
     from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
     from ohlryn.backtest.report_summary import report_payload
 
+    if args.open and (args.list or args.definition is not None):
+        print(
+            "report error: --open cannot be combined with --list or --definition", file=sys.stderr
+        )
+        return 2
+    if not args.open and (args.data is not None or args.no_browser):
+        print("report error: --data and --no-browser require --open", file=sys.stderr)
+        return 2
     if args.list:
         for definition_id in REPORT_DEFINITIONS.definition_ids():
             print(definition_id)
@@ -1787,6 +1867,14 @@ def run_report_command(args: argparse.Namespace) -> int:
         return 2
 
     _route_diagnostics_to_stderr()
+    if args.open:
+        try:
+            ArtifactReader().read(args.artifact)
+        except _report_boundary_errors() as exc:
+            print(f"report error: {exc}", file=sys.stderr)
+            return 2
+        _open_completed_report(args.artifact, data_dir=args.data, no_browser=args.no_browser)
+        return 0
     try:
         model = ArtifactReader().read(args.artifact)
         if args.definition is None:

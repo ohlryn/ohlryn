@@ -609,33 +609,14 @@ def test_a_finished_run_prints_how_it_did(tmp_path: Path, capsys) -> None:
     assert grid[0].endswith("|        |")
 
 
-def test_a_named_metric_set_prints_in_full_beside_the_summary(tmp_path: Path, capsys) -> None:
-    """요약은 답이고, `--report`는 그 답 옆에 원자료를 더 놓는 선택이다."""
-    assert (
-        main(
-            [
-                "backtest",
-                "--config",
-                str(_EXAMPLES / "guide-walkthrough" / "config.jsonc"),
-                "--output",
-                str(tmp_path),
-                "--data",
-                str(_EXAMPLES / "guide-walkthrough" / "data"),
-                "--report",
-                "gross-attribution",
-            ]
+def test_backtest_report_is_boolean_and_old_named_metric_arguments_are_rejected(capsys) -> None:
+    assert build_parser().parse_args(["backtest", "--config", "a.json", "--report"]).report is True
+    with pytest.raises(SystemExit) as raised:
+        build_parser().parse_args(
+            ["backtest", "--config", "a.json", "--report", "gross-attribution"]
         )
-        == 0
-    )
-
-    out = capsys.readouterr().out
-    # 요약은 그대로 나오고,
-    assert "ROI" in out
-    assert "월간 수익률" in out
-    # 요청한 묶음만 아래에 붙는다.
-    assert "gross-attribution (USDT)" in out
-    assert "instrument_stats" in out
-    assert "trade-quality (USDT)" not in out
+    assert raised.value.code == 2
+    assert "unrecognized arguments: gross-attribution" in capsys.readouterr().err
 
 
 def test_a_run_can_publish_without_printing_a_metric_set(tmp_path: Path, capsys) -> None:
@@ -661,8 +642,13 @@ def test_a_run_can_publish_without_printing_a_metric_set(tmp_path: Path, capsys)
     assert out.count("\n") == 3
 
 
-def test_an_unbuildable_metric_set_does_not_fail_a_finished_run(tmp_path: Path, capsys) -> None:
-    """런은 이미 발행됐다. 요약을 못 만든 것이 런을 실패로 만들지 않는다."""
+def test_viewer_failure_preserves_finished_artifact_and_prints_reopen_command(
+    tmp_path: Path, monkeypatch, capsys
+) -> None:
+    def fail(*args, **kwargs):
+        raise OSError("opener failed")
+
+    monkeypatch.setattr("ohlryn.backtest.report_session.open_report_session", fail)
     exit_code = main(
         [
             "backtest",
@@ -673,14 +659,18 @@ def test_an_unbuildable_metric_set_does_not_fail_a_finished_run(tmp_path: Path, 
             "--data",
             str(_EXAMPLE / "data"),
             "--report",
-            "nope",
+            "--no-report",
+            "--run-id",
+            "view",
         ]
     )
-
     captured = capsys.readouterr()
     assert exit_code == 0
+    assert (tmp_path / "view/manifest.json").is_file()
     assert "artifact:" in captured.out
-    assert "unknown report definition" in captured.err
+    assert "opener failed" in captured.err
+    assert "Retry: ohlryn report" in captured.err and "--open --data" in captured.err
+    assert "ROI" not in captured.out
 
 
 def test_report_lists_every_registered_metric_set(capsys) -> None:
@@ -877,3 +867,40 @@ def test_doctor_refuses_a_missing_declared_informative_series(tmp_path, capsys):
     config.write_text(json.dumps(document))
     assert main(["doctor", "--config", str(config), "--data", str(example / "data")]) == 1
     assert "4d" in capsys.readouterr().out
+
+
+def test_bare_report_preserves_the_entire_default_terminal_result_table(
+    tmp_path, monkeypatch, capsys
+):
+    monkeypatch.setattr(
+        "ohlryn.backtest.report_session.open_report_session", lambda *args, **kwargs: None
+    )
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(_EXAMPLES / "guide-walkthrough/config.jsonc"),
+                "--data",
+                str(_EXAMPLES / "guide-walkthrough/data"),
+                "--output",
+                str(tmp_path),
+                "--report",
+                "--plain",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    for section in (
+        "Time Range:",
+        "통계적 검증",
+        "연간 수익률",
+        "월간 수익률",
+        "Commission:",
+        "P&L Impact:",
+    ):
+        assert section in out
+    assert "crossover-spot" in out and "crossover-perp" in out
+    assert "DEMO/USDT" in out and "DEMOPERP/USDT:USDT" in out
+    assert "\x1b[" not in out

@@ -52,6 +52,15 @@ There is no top-level `instruments` registry. Each strategy declares the
 instruments it trades directly, under `strategies[].instruments` -- see
 [Strategy payloads](#strategy-payloads) and [Instruments](#instruments) below.
 
+## Several complete candle documents
+
+`ohlryn backtest --config a.json b.json` (or repeated `--config`) composes a
+single shared-account portfolio. File-local project/schedule paths resolve first;
+strategy order, IDs, weights and parameters remain intact. Common account/window/
+policy/workspace conflicts are refused; cost/exchange differences become existing
+strategy overrides. `--strategy` selects across all input IDs. Single allocation
+configs retain their own route. See [the browser workflow and input semantics](guide/backtesting.md#several-configs-and-a-local-browser-report).
+
 ## Account and margin
 
 | Field | Required | Accepted value | Runtime status and meaning |

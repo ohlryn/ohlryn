@@ -67,6 +67,7 @@ __all__ = [
     "TradingCalendarSpec",
     "load_backtest_spec",
     "load_backtest_spec_file",
+    "load_backtest_spec_files",
     "parse_jsonc",
     "resolve_backtest_document",
 ]
@@ -210,6 +211,117 @@ def load_backtest_spec_file(
 
     resolved = resolve_backtest_document(path, strategy_ids=strategy_ids)
     return _load_backtest_document(resolved.document, resolved.schedule_sources)
+
+
+def load_backtest_spec_files(
+    paths: Sequence[Path],
+    *,
+    strategy_ids: Sequence[str] | None = None,
+    workspace_path: Path | None = None,
+) -> BacktestSpec:
+    """Compose compatible candle documents in input order, before selection.
+
+    File-local schedules and project defaults resolve before composition.
+    Source and cost differences become existing strategy overrides; shared
+    account/window/execution/workspace differences are errors.
+    """
+    if not paths:
+        raise SpecValidationError("at least one config is required")
+    if len(paths) == 1:
+        try:
+            return load_backtest_spec_file(paths[0], strategy_ids=strategy_ids)
+        except (SpecValidationError, EngineAssemblyError) as exc:
+            raise SpecValidationError(f"config {Path(paths[0]).resolve()}: {exc}") from exc
+    merged: dict[str, Any] | None = None
+    baseline: dict[str, Any] | None = None
+    baseline_cost: CostModelSpec | None = None
+    sources: dict[str, dict[str, str | None]] = {}
+    ids: dict[str, Path] = {}
+    registry: dict[str, Any] = {}
+    for path in paths:
+        path = Path(path).resolve()
+        try:
+            resolved = resolve_backtest_document(path)
+            document = resolved.document
+            spec = _load_backtest_document(document, resolved.schedule_sources)
+            snapshot = json.loads(spec.canonical_json_bytes())
+            workspace = dict(snapshot["workspace"])
+            workspace.setdefault("source", "external")
+            workspace.setdefault("layout", "nested")
+            workspace["path"] = str(
+                workspace_path.resolve()
+                if workspace_path is not None
+                else (path.parent / workspace.get("path", ".")).resolve()
+            )
+            common = {
+                name: snapshot[name]
+                for name in ("account", "execution_policy", "mark_policy", "liquidation_policy")
+            }
+            common["workspace"] = workspace
+            common["data"] = {
+                key: value
+                for key, value in snapshot["data"].items()
+                if key not in {"exchange", "market_type", "dir"}
+            }
+            if baseline is None:
+                baseline = common
+                baseline_cost = cast(CostModelSpec, spec.cost_model)
+                merged = {
+                    **document,
+                    "workspace": {**snapshot["workspace"], "path": workspace["path"]},
+                    "strategies": [],
+                }
+                merged.pop("instruments", None)
+            else:
+                for field, value in common.items():
+                    if value != baseline[field]:
+                        raise SpecValidationError(f"{field} conflicts with config {paths[0]}")
+            assert merged is not None
+            for instrument in document.get("instruments", []):
+                parsed = _coerce_instrument(instrument, "instruments item")
+                if parsed.id in registry and parsed != _coerce_instrument(
+                    registry[parsed.id], "instruments item"
+                ):
+                    raise SpecValidationError(
+                        f"instruments.{parsed.id} conflicts with earlier config"
+                    )
+                registry[parsed.id] = instrument
+            for entry in document["strategies"]:
+                strategy = dict(entry)
+                strategy_id = strategy["id"]
+                if strategy_id in ids:
+                    raise SpecValidationError(
+                        f"duplicate strategy id {strategy_id!r}; "
+                        f"first declared in {ids[strategy_id]}"
+                    )
+                ids[strategy_id] = path
+                if spec.cost_model != baseline_cost:
+                    strategy.setdefault("cost_model", snapshot["cost_model"])
+                if document.get("data", {}).get("exchange") != merged.get("data", {}).get(
+                    "exchange"
+                ):
+                    strategy.setdefault("data", {"exchange": document["data"]["exchange"]})
+                merged["strategies"].append(strategy)
+            sources.update(resolved.schedule_sources)
+        except (SpecValidationError, EngineAssemblyError, KeyError) as exc:
+            raise SpecValidationError(f"config {path}: {exc}") from exc
+    assert merged is not None
+    if registry:
+        merged["instruments"] = list(registry.values())
+    # Selection uses the complete ID set, and retains file/entry order.
+    if strategy_ids is not None:
+        requested = list(strategy_ids)
+        if not requested or len(requested) != len(set(requested)):
+            raise SpecValidationError("strategy selection requires non-empty, unique ids")
+        unknown = set(requested) - ids.keys()
+        if unknown:
+            raise SpecValidationError(f"unknown strategy id: {sorted(unknown)[0]}")
+        merged["strategies"] = [s for s in merged["strategies"] if s["id"] in requested]
+        sources = {key: value for key, value in sources.items() if key in requested}
+    try:
+        return _load_backtest_document(merged, sources)
+    except SpecValidationError as exc:
+        raise SpecValidationError(f"configs {', '.join(map(str, paths))}: {exc}") from exc
 
 
 _PROFILE_FIELDS = frozenset(

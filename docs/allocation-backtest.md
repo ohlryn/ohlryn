@@ -182,6 +182,10 @@ definitions, the same renderer, and the same `--renderer`, `--report` and
 `--no-report` options. Two runs of one strategy through two engines have to be
 comparable, and they cannot be if each engine computes its own ROI.
 
+Bare `--report` opens the local interactive viewer after publication; it no longer
+accepts a metric definition. It publishes to `./runs` if no output was supplied.
+`--no-report` suppresses the terminal summary only.
+
 ```
 strategy: BalancedRotation
 universe: IEF, QQQ, SPY

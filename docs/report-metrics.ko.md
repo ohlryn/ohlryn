@@ -129,7 +129,8 @@ CLI가 제공하는 `--renderer` 선택지는 3개입니다.
   수수료+슬리피지이고, 모든 값은 소수 둘째 자리로 저장한 수치라 Calmar도 반올림된 CAGR·Trade MDD로
   계산합니다. 색상은 터미널에서만 쓰고 `--plain`으로 끕니다.
 - `summary-grid`는 할당 백테스트의 기본입니다. 압축 요약, 비용 줄, year-by-month 격자를 그린 뒤
-  `--report`로 요청한 definition을 전문으로 출력합니다.
+  값 없는 `--report`로 로컬 브라우저 보고서를 엽니다. 개별 definition은
+  `ohlryn report <artifact> --definition <name>`으로 조회합니다.
 - `plain`은 요청한 각 definition의 모든 지표를 출력하고 unavailable state와 reason을
   보존합니다. Plain layout에 필요한 unit은 표시하지만, 값만으로 분명한 scalar unit과
   structured-value unit은 의도적으로 생략합니다. 요청한 definition이 없으면 요약이 쓰는

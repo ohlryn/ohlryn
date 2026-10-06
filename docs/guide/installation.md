@@ -127,7 +127,8 @@ are relative to the config file. You can therefore run it from another directory
 by passing the correct path to that config in `--config`.
 
 Read the headline numbers first, then the costs and monthly returns.
-To add a metric set below the summary, use `--report <name>`; you can repeat it.
+Use bare `--report` to open the local interactive browser viewer. Query a named metric set
+with `ohlryn report <artifact> --definition <name>`; backtest `--report <name>` was removed.
 Use `--no-report` to hide the report. The summary rounds numbers to two decimal
 places. `ohlryn report` reads the saved values. See [Reading results](reading-results.md)
 for the metric sets and what the numbers mean.

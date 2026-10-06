@@ -140,7 +140,8 @@ The CLI exposes three registered `--renderer` choices:
   value is the two-decimal stored figure, so Calmar is computed from the rounded
   CAGR and Trade MDD. Colors are drawn only at a terminal (`--plain` turns them off).
 - `summary-grid` is the default for an allocation run. It draws the compact summary,
-  cost line, and year-by-month grid, then prints any sets requested with `--report` in full.
+  cost line, and year-by-month grid, while bare `--report` opens the local browser viewer. Query named sets with
+  `ohlryn report <artifact> --definition <name>`.
 - `plain` prints every metric of each requested set and preserves unavailable
   states and reasons. Units are shown where the plain layout needs them; it
   intentionally omits self-evident scalar units and structured-value units.
