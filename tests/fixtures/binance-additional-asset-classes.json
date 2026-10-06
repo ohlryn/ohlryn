@@ -1,0 +1,51 @@
+{
+  "_fixture_source": "https://fapi.binance.com/fapi/v1/exchangeInfo, captured 2026-10-07; representative product fields projected without modification",
+  "symbols": [
+    {
+      "symbol": "MINIMAXUSDT",
+      "baseAsset": "MINIMAX",
+      "quoteAsset": "USDT",
+      "marginAsset": "USDT",
+      "contractType": "TRADIFI_PERPETUAL",
+      "underlyingType": "HK_EQUITY",
+      "underlyingSubType": [
+        "TradFi"
+      ],
+      "status": "TRADING"
+    },
+    {
+      "symbol": "CXMTUSDT",
+      "baseAsset": "CXMT",
+      "quoteAsset": "USDT",
+      "marginAsset": "USDT",
+      "contractType": "TRADIFI_PERPETUAL",
+      "underlyingType": "CN_EQUITY",
+      "underlyingSubType": [
+        "TradFi"
+      ],
+      "status": "TRADING"
+    },
+    {
+      "symbol": "USDBRLUSDT",
+      "baseAsset": "USDBRL",
+      "quoteAsset": "USDT",
+      "marginAsset": "USDT",
+      "contractType": "TRADIFI_PERPETUAL",
+      "underlyingType": "FX",
+      "underlyingSubType": [
+        "TradFi"
+      ],
+      "status": "TRADING"
+    },
+    {
+      "symbol": "BTCUSDT_261225",
+      "baseAsset": "BTC",
+      "quoteAsset": "USDT",
+      "marginAsset": "USDT",
+      "contractType": "CURRENT_QUARTER",
+      "underlyingType": "COIN",
+      "underlyingSubType": [],
+      "status": "TRADING"
+    }
+  ]
+}

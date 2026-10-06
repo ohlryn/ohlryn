@@ -212,12 +212,15 @@ def test_informative_inputs_affect_both_engine_attestations(installed, tmp_path)
         assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8)
 
 
+@pytest.mark.parametrize(
+    "asset_classes", [None, ["equity"], ["commodity"], ["crypto", "equity", "commodity"]]
+)
 @pytest.mark.parametrize("outside_window", [False, True])
 def test_selector_only_cli_runs_on_both_backends_with_fixed_cohort_parity(
-    installed, tmp_path, outside_window
+    installed, tmp_path, outside_window, asset_classes
 ):
     """Discovery is a host contract; the compiled provider sees the same cohort."""
-    from test_historical_universe import dynamic_document
+    from test_historical_universe import classify_test_candles, dynamic_document
 
     from ohlryn.backtest import ArtifactReader
     from ohlryn.cli import main
@@ -242,6 +245,35 @@ def test_selector_only_cli_runs_on_both_backends_with_fixed_cohort_parity(
         document["cost_model"]["funding"] = False
         document["strategies"][0]["class_name"] = "CrossoverStrategy"
         document["data"].update(start="2026-01-01T00:00:00Z", end="2026-07-01T00:00:00Z")
+    if outside_window:
+        classify_test_candles(data)
+    if asset_classes is not None:
+        import shutil
+
+        from ohlryn.instrument_classification import store_binance_universe_metadata
+
+        if data == DATA:
+            data = tmp_path / "data"
+            shutil.copytree(DATA, data)
+        folder = data / "demo-venue/futures"
+        for base in ("AAPL", "XAU"):
+            shutil.copyfile(
+                folder / "DEMOPERP_USDT_USDT-1d-futures.feather",
+                folder / f"{base}_USDT_USDT-1d-futures.feather",
+            )
+        raw = json.loads(
+            (Path(__file__).parent / "fixtures/binance-universe-exchange-info.json").read_text()
+        )
+        store_binance_universe_metadata(raw, data_dir=data, venue="demo-venue")
+        document["strategies"][0]["live"]["instrument_universe"]["asset_classes"] = asset_classes
+        document["strategies"][0]["class_name"] = "CrossoverStrategy"
+        document["cost_model"]["funding"] = False
+        members = members if "crypto" in asset_classes else []
+        if "equity" in asset_classes:
+            members.append("AAPL/USDT:USDT")
+        if "commodity" in asset_classes:
+            members.append("XAU/USDT:USDT")
+    members = sorted(members)
     fixed = copy.deepcopy(document)
     fixed["instruments"] = members
     artifacts = {}

@@ -113,6 +113,10 @@ def resolve_fingerprints(
             "status": shared.instrument_universe.status,
             "refresh_interval_seconds": shared.instrument_universe.refresh_interval_seconds,
         }
+        if shared.instrument_universe.asset_classes != ("crypto",):
+            strategy_payload["instrument_universe"]["asset_classes"] = list(
+                shared.instrument_universe.asset_classes
+            )
     strategy_config = _digest("strategy_config", strategy_payload)
     declared = list(
         shared.parameter_schedule

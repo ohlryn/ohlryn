@@ -201,3 +201,75 @@ funding 비용이 켜진 config는 필요한 perpetual의 실제 funding 정산�
 유지합니다. OI/taker-volume 다운로드는 여전히 라이브러리 경로를 사용합니다.
 백테스트는 준비된 로컬 데이터만 읽으며 다운로드를 자동으로 실행하지 않습니다.
 공개 목록과 source 가용성이 변하면 다음 다운로드 후보도 달라질 수 있습니다.
+
+## 과거 종목 분류 준비
+
+selector-only 백테스트에는 봉 외에 로컬 분류 증거가 필요합니다.
+공개 Binance USDⓈ-M exchangeInfo를 별도로 저장합니다.
+
+```sh
+ohlryn download-universe-metadata --data /path/to/data
+ohlryn download-universe-metadata --data /path/to/data --input old-exchange-info.json
+```
+
+`--venue`는 `data.exchange`가 쓰는 로컬 디렉터리 이름이며 기본값은 `binance`입니다.
+현재 분류 adapter는 Binance만 지원합니다. 다른 거래소는 adapter를 제공하기 전까지
+명시적 instruments를 사용합니다. 이 명령은 봉을 변경하거나 가격 이력을 받지 않습니다.
+공개 API 실패는 exit 2로 보고하고 이전 증거를 보존합니다. 같은 내용의 재수입은
+파일 내용과 수정 시각을 바꾸지 않습니다.
+
+저장 위치는 `<data>/<venue>/futures/universe-metadata/<sha256>.json`입니다.
+version 1 record는 `source: binance`, UTC `observed_at`, raw `payload`를 보존합니다.
+파일명은 payload의 canonical JSON hash이며 reader가 다시 검증합니다. 재현하려면
+봉과 이 파일들을 함께 보존합니다. 시각은 capture/import 시점이지 과거 거래 가능
+시점이 아닙니다. 현재 체결 제약을 과거 봉에 적용하는 것도 아닙니다.
+
+historical/live의 공통 분류는 Binance `PERPETUAL`과 `COIN`/`INDEX` underlying을
+암호화폐로 인정합니다. 오래된 응답의 underlying 생략도 지원합니다.
+`TRADIFI_PERPETUAL`은 기본 제외하며 asset_classes로 equity/commodity를 명시적으로
+포함할 수 있습니다. 만기 계약은 계속 제외합니다. INDEX는 BTCDOM뿐 아니라 과거 DEFI처럼
+Crypto subtype이 없던 암호화폐 지수도 포함합니다. 낯설거나 충돌하는 분류는 미분류로
+남깁니다. PAXG/XAUT 계열 crypto token은 이 계약상 암호화폐이며 원자재 기반 token의
+추가 제외 정책은 별도 결정입니다.
+
+`download --all`이나 기존 체결제약 metadata로 준비한 캐시도 첫 selector-only 실행
+전에 bootstrap해야 합니다. 현재 응답에서 사라진 과거 종목은 authentic 과거
+exchangeInfo를 import해야 합니다. 이름이나 archive 존재로 crypto를 추정하지 않습니다.
+loader는 미분류 후보 전체를 보고하고 실행을 멈추며 조용히 cohort를 줄이지 않습니다.
+이전 crypto 증거는 새 snapshot에서 사라져도 보존하고 현재 non-TRADING 상태도 과거
+후보 제외에 쓰지 않습니다. 분류 충돌과 손상된 snapshot은 오류입니다.
+명시적 instruments를 쓰는 주식·원자재 연구나 검토된 고정 cohort는 자동 발견을
+우회해 계속 실행할 수 있습니다.
+
+새 receipt는 `local-asset-class-candle-files-v3`와 classification basis
+`binance-asset-class-v2`를 사용하며 선택 정책·상품 class·증거 hash·snapshot 경로·시각과
+제외 후보를 기록합니다. 기존 v1/v2 discovery receipt는 고정 registry로 계속 읽습니다.
+v2의 `other`는 other 그대로 보존하며 equity/commodity로 재해석하지 않습니다.
+legacy receipt에 새 non-default 자산군 정책을 붙이면 거부하며 보존한 입력에서
+selector를 다시 해석해야 합니다.
+저장된 raw metadata record는 version 1을 유지하고 다시 쓸 필요가 없습니다.
+새 자산군 정책은 보존한 입력에서 selector를 다시 해석해야 적용됩니다.
+
+`live.instrument_universe.asset_classes`는 선택 항목이며 기본값은 `["crypto"]`입니다.
+허용값은 `crypto`, `equity`, `commodity`이며 비어 있지 않은 모든 조합을 지원합니다.
+equity만 또는 commodity만 선택할 수도 있습니다. 배열은 중복 없는 정확한 문자열로
+구성해야 합니다. 빈 배열·null·문자열·bool·중복·unknown 값은 config 오류입니다.
+배열 순서는 선정 결과를 바꾸지 않습니다. 별도 자산군 CLI flag는 없습니다.
+예를 들어 selector 값은 다음과 같습니다.
+
+```json
+{
+  "source": "exchange", "quote": "USDT", "contract": "perpetual",
+  "status": "trading", "refresh_interval_seconds": 300,
+  "asset_classes": ["crypto", "equity", "commodity"]
+}
+```
+
+Binance의 `contract: perpetual`은 perpetual family를 뜻합니다. `PERPETUAL`의
+COIN/INDEX 상품은 crypto, `TRADIFI_PERPETUAL`의 EQUITY·HK_EQUITY·KR_EQUITY·CN_EQUITY·
+PREMARKET(ETF/pre-IPO 포함)은 equity, COMMODITY는 commodity입니다. FX·지원되지 않는
+TradFi subtype·만기 계약은 지원하는 모든 조합에서 제외합니다. 불명확한 crypto
+metadata는 미분류로 남깁니다. PAXG/XAUT 계열 token은 거래소의 crypto 분류를 유지하며
+commodity opt-in이 이 token을 재분류하지 않습니다. Historical은 보존한 상품 증거를
+사용하며 현재 TRADING 목록과 교집합을 취하지 않습니다. Live는 여전히 TRADING을
+요구합니다. 명시적 historical instruments는 고정 cohort를 유지합니다.

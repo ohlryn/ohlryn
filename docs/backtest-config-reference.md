@@ -257,12 +257,39 @@ A selector-only strategy keeps the existing `live.instrument_universe` form:
 }
 ```
 
+`live.instrument_universe.asset_classes` is optional and defaults to `["crypto"]`.
+Allowed values are `crypto`, `equity`, and `commodity`; any non-empty combination,
+including equity-only or commodity-only, is supported. Arrays must contain unique
+exact strings. Empty arrays, null, strings, booleans, duplicates, and unknown
+values are config errors. Order does not affect selection. There are no separate
+asset-class CLI flags. For example, the selector value can be:
+
+```json
+{
+  "source": "exchange", "quote": "USDT", "contract": "perpetual",
+  "status": "trading", "refresh_interval_seconds": 300,
+  "asset_classes": ["crypto", "equity", "commodity"]
+}
+```
+
+On Binance, `contract: perpetual` selects the perpetual family. `PERPETUAL`
+COIN/INDEX products are crypto; `TRADIFI_PERPETUAL` EQUITY, HK_EQUITY, KR_EQUITY,
+CN_EQUITY, and PREMARKET products (including ETFs/pre-IPO) are equity, and
+COMMODITY products are commodity. FX, unsupported TradFi subtypes, and dated
+contracts are excluded for every supported combination. Unclear crypto metadata
+remains unclassified. PAXG/XAUT-type tokens keep their venue crypto classification;
+commodity opt-in does not reclassify those tokens. Historical selection uses
+preserved product evidence without a current TRADING intersection; live selection
+still requires TRADING. Explicit historical instruments remain a fixed cohort.
+
 Omit the strategy's `instruments` and root `instruments` to discover candidates.
 The source is `strategies[].data.exchange` or inherited `data.exchange`.
-Discovery examines `<effective data root>/<exchange>/futures/` and accepts
+Discovery examines `<effective data root>/<exchange>/futures/`, requires preserved
+[product classifications](guide/data.md#prepare-historical-product-classifications), and accepts
 canonical `BASE_QUOTE_QUOTE-<primary timeframe>-futures.feather` candle names.
 Funding, spot, unrelated sources/timeframes, and non-candle files are excluded.
-Every candidate must also have the declared informative candle timeframes;
+Unclassified local candidates stop discovery; asset classes outside the requested policy are
+excluded before timeframe checks. Every selected candidate must also have the declared informative candle timeframes;
 missing required inputs and ambiguous settlement metadata are errors, with the
 selector field and source directory identified. No download or live venue call
 occurs. `status: trading` retains the live selector vocabulary; backtests retain
@@ -278,7 +305,8 @@ fixed strategy arrays remain fixed even when a live selector is also present.
 
 The manifest's `spec.instruments` records the resolved registry and
 `spec.universe_membership` freezes each file's selector membership. Optional
-`spec.universe_sources` records strategy membership and discovery file paths.
+`spec.universe_sources` records strategy membership, discovery file paths,
+classification snapshot hashes and excluded candidates.
 These receipts participate in the effective spec fingerprint; existing candle
 and auxiliary-series fingerprints attest the data actually consumed. A stored
 candidate without candles in the window and warmup retains its registry identity
@@ -307,7 +335,7 @@ or `load_backtest_spec_files`, then to `run_backtest`/`build_engine`.
 Implementation baseline: Ohlryn `0cb314afc6723a957d596211b6ec07219458e163`
 (2026-10-07), with `application/reference/producer.py::historical_cohort` as the
 comparison source. That reference path requires active/delisted list files;
-ordinary backtest discovery instead uses local candle names. Engine contract
+ordinary backtest discovery instead uses local candle names and preserved product metadata. Engine contract
 checks live in `tests/test_historical_universe.py`; compiled Python/Rust CLI
 parity is in `tests/test_rust_provider_example.py` (selector-only case). Both
 backends produce the same trades, equity, and costs as the explicit cohort.

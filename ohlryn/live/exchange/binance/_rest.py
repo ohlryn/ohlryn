@@ -51,6 +51,7 @@ from urllib.parse import urlencode
 import pandas as pd
 
 from ohlryn.data.timeframes import parse_timeframe
+from ohlryn.instrument_classification import binance_product_class
 from ohlryn.live._quantity import quantity_total
 from ohlryn.live.catalog import (
     InstrumentCatalogEntry,
@@ -894,6 +895,8 @@ class BinanceFuturesClient(IExchange):
             # Binance spells a dated contract as ``BTCUSDT_260925``; only the
             # suffix separates it from the perpetual on the same pair.
             _, _, expiry = symbol.partition("_")
+            asset_class = binance_product_class(row)
+            perpetual = asset_class in {"crypto", "equity", "commodity"}
             entries.append(
                 InstrumentCatalogEntry(
                     instrument_id=instrument_id(base, quote, expiry),
@@ -901,17 +904,16 @@ class BinanceFuturesClient(IExchange):
                     quote=quote,
                     contract=(
                         "perpetual"
-                        if str(row.get("contractType", "")).upper() == "PERPETUAL"
+                        if perpetual
+                        else "unclassified"
+                        if row.get("contractType") == "PERPETUAL"
                         else str(row.get("contractType", "")).lower()
                     ),
+                    asset_class=asset_class,
                     status=str(row.get("status", "unknown")).lower(),
                     currency=base,
                     settlement_currency=str(row.get("marginAsset") or quote),
-                    instrument_type=(
-                        "perpetual"
-                        if str(row.get("contractType", "")).upper() == "PERPETUAL"
-                        else None
-                    ),
+                    instrument_type=("perpetual" if perpetual else None),
                     multiplier=1,
                     order_types=frozenset(
                         OrderType(value)

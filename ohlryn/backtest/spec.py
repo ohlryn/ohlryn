@@ -1023,15 +1023,30 @@ def _validate_universe_sources(
         if payload is None or "instrument_universe" not in payload or "instrument_ids" in payload:
             raise SpecValidationError(f"{label} must name a historical selector strategy")
         receipt = _require_mapping(receipt, label)
-        if set(receipt) != {"basis", "exchange", "quote", "timeframe", "files"}:
-            raise SpecValidationError(
-                f"{label} requires basis, exchange, quote, timeframe and files"
-            )
-        if receipt["basis"] != "local-candle-files-v1":
-            raise SpecValidationError(f"{label}.basis must be local-candle-files-v1")
+        fields = {"basis", "exchange", "quote", "timeframe", "files"}
+        basis = receipt.get("basis")
+        if basis in {"local-classified-candle-files-v2", "local-asset-class-candle-files-v3"}:
+            fields |= {"classification", "excluded"}
+            if basis == "local-asset-class-candle-files-v3":
+                fields.add("asset_classes")
+        elif basis != "local-candle-files-v1":
+            raise SpecValidationError(f"{label}.basis is unsupported")
+        if set(receipt) != fields:
+            raise SpecValidationError(f"{label} requires {sorted(fields)}")
         for name in ("exchange", "quote", "timeframe"):
             _require_nonempty_string(receipt[name], f"{label}.{name}")
         selector = _require_mapping(payload["instrument_universe"], f"{label} selector")
+        from ohlryn.instrument_classification import parse_asset_classes
+
+        try:
+            requested_classes = parse_asset_classes(selector.get("asset_classes", ("crypto",)))
+        except ValueError as exc:
+            raise SpecValidationError(f"{label}: {exc}") from exc
+        if basis != "local-asset-class-candle-files-v3" and requested_classes != ("crypto",):
+            raise SpecValidationError(
+                f"{label}: legacy receipt cannot attest asset_classes opt-in; "
+                "re-resolve the selector from preserved inputs"
+            )
         expected = {
             "exchange": payload.get("data", data).get("exchange"),
             "quote": selector.get("quote"),
@@ -1043,6 +1058,54 @@ def _validate_universe_sources(
         files = _require_mapping(receipt["files"], f"{label}.files")
         if not files or not set(files) <= registry_ids:
             raise SpecValidationError(f"{label}.files must name non-empty resolved instruments")
+        if basis in {"local-classified-candle-files-v2", "local-asset-class-candle-files-v3"}:
+            classification = _require_mapping(receipt["classification"], f"{label}.classification")
+            asset_classes: tuple[str, ...] = ("crypto",)
+            if basis == "local-asset-class-candle-files-v3":
+                try:
+                    asset_classes = parse_asset_classes(receipt["asset_classes"])
+                except ValueError as exc:
+                    raise SpecValidationError(f"{label}: {exc}") from exc
+                if asset_classes != requested_classes:
+                    raise SpecValidationError(f"{label}.asset_classes conflicts with the strategy")
+            expected_basis = (
+                "binance-asset-class-v2"
+                if basis == "local-asset-class-candle-files-v3"
+                else "binance-product-class-v1"
+            )
+            if classification.get("basis") != expected_basis:
+                raise SpecValidationError(f"{label}.classification.basis is unsupported")
+            snapshots = _require_sequence(classification.get("snapshots"), f"{label}.snapshots")
+            fingerprints: set[str] = set()
+            for item in snapshots:
+                item = _require_mapping(item, f"{label} snapshot")
+                for field in ("path", "fingerprint", "observed_at"):
+                    _require_nonempty_string(item.get(field), f"{label} snapshot {field}")
+                fingerprints.add(item["fingerprint"])
+            observations = _require_mapping(
+                classification.get("instruments"), f"{label} classifications"
+            )
+            excluded = _require_sequence(receipt["excluded"], f"{label}.excluded")
+            for pair in (*files, *excluded):
+                entry = _require_mapping(observations.get(pair), f"{label} classification {pair}")
+                product_class = _require_nonempty_string(
+                    entry.get("class"), f"{label} classification {pair} class"
+                )
+                if basis == "local-asset-class-candle-files-v3":
+                    if pair in files:
+                        valid_class = product_class in asset_classes
+                    else:
+                        valid_class = (
+                            product_class in {"crypto", "equity", "commodity", "other"}
+                            and product_class not in asset_classes
+                        )
+                else:
+                    valid_class = product_class == ("crypto" if pair in files else "other")
+                evidence = _require_sequence(entry.get("snapshots"), f"{label} evidence {pair}")
+                if not valid_class or not evidence or not set(evidence) <= fingerprints:
+                    raise SpecValidationError(
+                        f"{label} classification evidence conflicts for {pair}"
+                    )
         for instrument_id, paths in files.items():
             paths = _require_sequence(paths, f"{label}.files.{instrument_id}")
             if not paths:

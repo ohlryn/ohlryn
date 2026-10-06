@@ -1,7 +1,8 @@
 """Resolve perpetual selectors against local historical candle identities.
 
-Discovery reads names, never price/volume or today's exchange registry. Explicit
-run registries remain fixed snapshots. No acquisition or live imports belong here.
+Discovery reads local names and preserved metadata, never price/volume or today's
+exchange registry. Explicit run registries remain fixed snapshots. No acquisition
+or live imports belong here.
 """
 
 from collections.abc import Mapping
@@ -11,13 +12,14 @@ from typing import Any
 from ohlryn.backtest.data_paths import resolve_data_file
 from ohlryn.backtest.schedule_contract import EngineAssemblyError
 from ohlryn.backtest.spec import InstrumentSpec, SpecValidationError, _coerce_instrument
+from ohlryn.instrument_classification import parse_asset_classes, read_universe_classifications
 from ohlryn.strategy_data import strategy_data_requirements
 
 
 def selector_quote(value: object) -> str:
     if not isinstance(value, Mapping):
         raise EngineAssemblyError("strategy instrument_universe must be an object")
-    allowed = {"source", "quote", "contract", "status", "refresh_interval_seconds"}
+    allowed = {"source", "quote", "contract", "status", "refresh_interval_seconds", "asset_classes"}
     unknown = sorted(set(value) - allowed)
     if unknown:
         raise EngineAssemblyError(f"unknown strategy instrument_universe field: {unknown[0]}")
@@ -36,6 +38,10 @@ def selector_quote(value: object) -> str:
         raise EngineAssemblyError(
             "strategy instrument_universe refresh_interval_seconds must be positive"
         )
+    try:
+        parse_asset_classes(value.get("asset_classes", ["crypto"]))
+    except ValueError as exc:
+        raise EngineAssemblyError(str(exc)) from exc
     return quote
 
 
@@ -78,6 +84,9 @@ def discover_universes(
         label = f"strategies[{index}] live.instrument_universe"
         try:
             quote = selector_quote(live["instrument_universe"])
+            asset_classes = parse_asset_classes(
+                live["instrument_universe"].get("asset_classes", ["crypto"])
+            )
             source = strategy.get("data", document.get("data", {}))
             exchange = source.get("exchange") if isinstance(source, Mapping) else None
             if type(exchange) is not str or not exchange.strip():
@@ -92,6 +101,11 @@ def discover_universes(
             folder = data_dir.resolve() / exchange / "futures"
             tail = f"-{timeframe}-futures.feather"
             files: dict[str, list[str]] = {}
+            classes, classification = read_universe_classifications(
+                data_dir=data_dir.resolve(), venue=exchange
+            )
+            unknown: list[str] = []
+            excluded: list[str] = []
             for path in sorted(folder.glob(f"*{tail}")):
                 if not path.is_file():
                     continue
@@ -114,6 +128,13 @@ def discover_universes(
                 )
                 if path != canonical:
                     raise SpecValidationError(f"ambiguous candle filename: {path}")
+                product_class = classes.get(instrument.id)
+                if product_class is None:
+                    unknown.append(instrument.id)
+                    continue
+                if product_class not in asset_classes:
+                    excluded.append(instrument.id)
+                    continue
                 inputs = [
                     resolve_data_file(
                         instrument.id,
@@ -129,6 +150,13 @@ def discover_universes(
                         f"{instrument.id} missing required candle timeframe under {folder}"
                     )
                 files[instrument.id] = [str(candidate) for candidate in inputs]
+            if unknown:
+                raise SpecValidationError(
+                    f"unclassified local instruments ({len(unknown)}): {', '.join(unknown)}; "
+                    "prepare public evidence with ohlryn download-universe-metadata "
+                    "and import archived exchangeInfo for missing historical members; "
+                    "explicit instruments remain available for an intentional fixed cohort"
+                )
             if not files:
                 raise SpecValidationError(
                     f"matched no local {quote} perpetual {timeframe} candles under {folder}"
@@ -139,8 +167,15 @@ def discover_universes(
                 raise SpecValidationError("strategy id must be non-empty")
             if strategy_id in receipts:
                 raise SpecValidationError(f"duplicate strategy id: {strategy_id}")
+            classification["instruments"] = {
+                pair: classification["instruments"][pair]
+                for pair in sorted(set(files) | set(excluded))
+            }
             receipts[strategy_id] = {
-                "basis": "local-candle-files-v1",
+                "basis": "local-asset-class-candle-files-v3",
+                "asset_classes": list(asset_classes),
+                "classification": classification,
+                "excluded": excluded,
                 "exchange": exchange,
                 "quote": quote,
                 "timeframe": timeframe,

@@ -104,6 +104,24 @@ def _candles(tmp_path: Path) -> None:
         }
     )
     frame.to_feather(futures / "EXAMPLE_USDT_USDT-1h-futures.feather")
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    store_binance_universe_metadata(
+        {
+            "symbols": [
+                {
+                    "symbol": "EXAMPLEUSDT",
+                    "baseAsset": "EXAMPLE",
+                    "quoteAsset": "USDT",
+                    "marginAsset": "USDT",
+                    "contractType": "PERPETUAL",
+                    "underlyingType": "COIN",
+                }
+            ]
+        },
+        data_dir=tmp_path / "data",
+        venue="example-venue",
+    )
 
 
 def _document(tmp_path: Path, *, orders: str) -> dict:

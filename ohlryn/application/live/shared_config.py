@@ -34,6 +34,7 @@ from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.backtest.spec import InstrumentSpec, SpecValidationError, _coerce_instrument
 from ohlryn.calendar import TradingCalendar, get_calendar
 from ohlryn.data import parse_timeframe
+from ohlryn.instrument_classification import parse_asset_classes
 from ohlryn.live import InstrumentCatalogSnapshot
 from ohlryn.strategy_data import (
     CLOSED_CANDLE_ONLY as CLOSED_CANDLE_ONLY,
@@ -63,7 +64,9 @@ logger = logging.getLogger(__name__)
 PROTECTIVE_PLACEMENTS = ("local", "venue", "both")
 
 _SAFETY_FIELDS = frozenset({"max_notional", "max_open_positions"})
-_UNIVERSE_FIELDS = frozenset({"source", "quote", "contract", "status", "refresh_interval_seconds"})
+_UNIVERSE_FIELDS = frozenset(
+    {"source", "quote", "contract", "status", "refresh_interval_seconds", "asset_classes"}
+)
 _UNIVERSE_SOURCES = ("exchange",)
 _UNIVERSE_CONTRACTS = ("perpetual",)
 _UNIVERSE_STATUSES = ("trading",)
@@ -78,6 +81,10 @@ class InstrumentUniverse:
     contract: str
     status: str
     refresh_interval_seconds: int
+    asset_classes: tuple[str, ...] = ("crypto",)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "asset_classes", parse_asset_classes(self.asset_classes))
 
     def resolve(self, snapshot: InstrumentCatalogSnapshot) -> ResolvedInstrumentUniverse:
         """Select a stable, sorted set from one authoritative catalog snapshot."""
@@ -88,6 +95,7 @@ class InstrumentUniverse:
             if entry.quote == self.quote
             and entry.contract == self.contract
             and entry.status == self.status
+            and entry.asset_class in self.asset_classes
         )
         valid: list[tuple[Any, InstrumentSpec]] = []
         for entry in matching:
@@ -383,12 +391,17 @@ def _instrument_universe(value: object, label: str) -> InstrumentUniverse | None
         raise LiveConfigError(
             f"{label} instrument_universe refresh_interval_seconds must be a positive integer"
         )
+    try:
+        asset_classes = parse_asset_classes(universe.get("asset_classes", ["crypto"]))
+    except ValueError as exc:
+        raise LiveConfigError(f"{label} instrument_universe: {exc}") from exc
     return InstrumentUniverse(
         source=source,
         quote=_text(universe.get("quote"), f"{label} instrument_universe quote"),
         contract=contract,
         status=status,
         refresh_interval_seconds=refresh,
+        asset_classes=asset_classes,
     )
 
 

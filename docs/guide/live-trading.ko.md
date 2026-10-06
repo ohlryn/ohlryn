@@ -435,8 +435,9 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
 
 먼저 `strategy_params`를 적용하고 종목의 `pair_params`가 그 위를 덮는다. 이어서
 문서의 `parameter_schedule`을 backtest와 같은 interval 의미로 모든 해석된 종목
-instance에 적용한다. 종목별 override는 backtest identity에 포함된다. nested `live`
-block은 backtest spec과 fingerprint에서 의도적으로 빠진다.
+instance에 적용한다. 종목별 override는 backtest identity에 포함된다. live 주문·안전 설정은 backtest spec에서
+빠집니다. instruments를 생략하면 instrument_universe는 historical selector로 보존하고
+그 정책을 해석된 run identity에 포함합니다.
 
 Bot-level order policy는 모든 전략의 기본값이다. 전략 자체의
 `live.execution_policy.orders`는 해당 전략에 대해서만 그 기본값을 대체한다. 두 level 모두
@@ -451,9 +452,41 @@ venue capability validation, driver, live release identity는 모두 이 effecti
 포지션과 주문은 관찰만 하며 adopt·cancel·flatten하거나 전역 거래 중단 근거로 쓰지
 않는다.
 
-Backtest는 `live` block을 무시하고 전략의 고정 snapshot을 실행한다. 따라서 live run은
-검증한 historical snapshot이나 그 fingerprint를 바꾸지 않고 venue catalog에서 변하는
-subset을 선택할 수 있다.
+명시적 instruments가 있으면 backtest는 고정 snapshot을 실행합니다. selector-only
+backtest는 로컬 봉과 보존한 상품 metadata에서 같은 universe 정책을 해석합니다.
+Live는 거래소 catalog의 현재 거래 가능 종목을 해석하며 검증한 historical run을
+다시 쓰지 않습니다.
+
+`live.instrument_universe.asset_classes`는 선택 항목이며 기본값은 `["crypto"]`입니다.
+허용값은 `crypto`, `equity`, `commodity`이며 비어 있지 않은 모든 조합을 지원합니다.
+equity만 또는 commodity만 선택할 수도 있습니다. 배열은 중복 없는 정확한 문자열로
+구성해야 합니다. 빈 배열·null·문자열·bool·중복·unknown 값은 config 오류입니다.
+배열 순서는 선정 결과를 바꾸지 않습니다. 별도 자산군 CLI flag는 없습니다.
+예를 들어 selector 값은 다음과 같습니다.
+
+```json
+{
+  "source": "exchange", "quote": "USDT", "contract": "perpetual",
+  "status": "trading", "refresh_interval_seconds": 300,
+  "asset_classes": ["crypto", "equity", "commodity"]
+}
+```
+
+Binance의 `contract: perpetual`은 perpetual family를 뜻합니다. `PERPETUAL`의
+COIN/INDEX 상품은 crypto, `TRADIFI_PERPETUAL`의 EQUITY·HK_EQUITY·KR_EQUITY·CN_EQUITY·
+PREMARKET(ETF/pre-IPO 포함)은 equity, COMMODITY는 commodity입니다. FX·지원되지 않는
+TradFi subtype·만기 계약은 지원하는 모든 조합에서 제외합니다. 불명확한 crypto
+metadata는 미분류로 남깁니다. PAXG/XAUT 계열 token은 거래소의 crypto 분류를 유지하며
+commodity opt-in이 이 token을 재분류하지 않습니다. Historical은 보존한 상품 증거를
+사용하며 현재 TRADING 목록과 교집합을 취하지 않습니다. Live는 여전히 TRADING을
+요구합니다. 명시적 historical instruments는 고정 cohort를 유지합니다.
+
+선택한 TradFi 상품도 canonical perpetual InstrumentSpec을 사용하지만 계좌 권한은
+별도의 거래소 요건입니다. Binance는 서명된
+[TradFi 약정 endpoint](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)를
+문서화합니다. 주문 활성화 전 운영자가 거래소 약정과 계좌·상품 거래 자격을 준비해야
+합니다. 이 selector는 약정을 서명하거나 계좌를 활성화하지 않습니다. 가격·수량
+increment와 거래 상태는 계속 거래소 정보를 사용합니다.
 
 선언형 `LIMIT`에는 `time_in_force`가 필수이고 intent·checkpoint·connector request까지
 보존된다. `live doctor`는 venue가 요청된 조합을 선언하지 않으면 초기화나 주문 전에

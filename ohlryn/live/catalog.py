@@ -31,6 +31,8 @@ class InstrumentCatalogEntry:
     settlement_currency: str | None = None
     instrument_type: InstrumentType | str | None = None
     multiplier: int | float | None = None
+    # Legacy catalog perpetuals were crypto; providers can explicitly attest a different class.
+    asset_class: str | None = "crypto"
 
     def instrument_spec(self) -> InstrumentSpec | None:
         """Canonical live spec, or ``None`` when the venue row was incomplete."""
@@ -95,6 +97,7 @@ class InstrumentCatalogSnapshot:
                 "quote": entry.quote,
                 "contract": entry.contract,
                 "status": entry.status,
+                "asset_class": entry.asset_class,
                 "order_types": sorted(value.value for value in entry.order_types),
                 "time_in_force": sorted(value.value for value in entry.time_in_force),
                 "currency": entry.currency,

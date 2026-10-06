@@ -241,11 +241,37 @@ Class가 `strategy_params`로 노출하지 않는 한 추가 root config field�
 ```
 
 전략과 최상위 `instruments` 배열을 생략하면 후보를 자동 구성합니다.
+`live.instrument_universe.asset_classes`는 선택 항목이며 기본값은 `["crypto"]`입니다.
+허용값은 `crypto`, `equity`, `commodity`이며 비어 있지 않은 모든 조합을 지원합니다.
+equity만 또는 commodity만 선택할 수도 있습니다. 배열은 중복 없는 정확한 문자열로
+구성해야 합니다. 빈 배열·null·문자열·bool·중복·unknown 값은 config 오류입니다.
+배열 순서는 선정 결과를 바꾸지 않습니다. 별도 자산군 CLI flag는 없습니다.
+예를 들어 selector 값은 다음과 같습니다.
+
+```json
+{
+  "source": "exchange", "quote": "USDT", "contract": "perpetual",
+  "status": "trading", "refresh_interval_seconds": 300,
+  "asset_classes": ["crypto", "equity", "commodity"]
+}
+```
+
+Binance의 `contract: perpetual`은 perpetual family를 뜻합니다. `PERPETUAL`의
+COIN/INDEX 상품은 crypto, `TRADIFI_PERPETUAL`의 EQUITY·HK_EQUITY·KR_EQUITY·CN_EQUITY·
+PREMARKET(ETF/pre-IPO 포함)은 equity, COMMODITY는 commodity입니다. FX·지원되지 않는
+TradFi subtype·만기 계약은 지원하는 모든 조합에서 제외합니다. 불명확한 crypto
+metadata는 미분류로 남깁니다. PAXG/XAUT 계열 token은 거래소의 crypto 분류를 유지하며
+commodity opt-in이 이 token을 재분류하지 않습니다. Historical은 보존한 상품 증거를
+사용하며 현재 TRADING 목록과 교집합을 취하지 않습니다. Live는 여전히 TRADING을
+요구합니다. 명시적 historical instruments는 고정 cohort를 유지합니다.
+
 source는 전략의 `data.exchange` 또는 최상위 `data.exchange`입니다.
 실제 data root의 `<exchange>/futures/`에서
 `BASE_QUOTE_QUOTE-<주 timeframe>-futures.feather` 형태의 candle 파일을
 결정적으로 찾습니다. funding·spot·다른 source/timeframe·봉이 아닌 파일은
-제외합니다. 선언한 informative timeframe의 봉도 있어야 하며, 필요한 입력이
+제외합니다. [보존한 종목 분류](guide/data.md#과거-종목-분류-준비)가 필요하며
+미분류 후보는 실행을 멈춥니다. 정책에 포함하지 않은 자산군은 timeframe 검사 전에 제외하고 선택한 후보에는
+선언한 informative timeframe의 봉도 있어야 하며, 필요한 입력이
 없거나 settlement metadata가 모호하면 selector 필드와 경로를 포함한 오류로
 거부합니다. 다운로드나 거래소 API 호출은 하지 않습니다.
 
@@ -260,7 +286,7 @@ source는 전략의 `data.exchange` 또는 최상위 `data.exchange`입니다.
 
 manifest의 `spec.instruments`에 실제 registry가 남고 `spec.universe_membership`에
 파일별 selector membership을 고정합니다. `spec.universe_sources`에는
-전략별 membership과 발견한 파일 경로가 남습니다. receipt는 effective spec
+전략별 membership과 발견한 파일 경로, 분류 snapshot hash와 제외 후보가 남습니다. receipt는 effective spec
 fingerprint에 포함되고 기존 candle·보조 series fingerprint가 실제 사용 데이터를
 증명합니다. 저장된 후보가 window와 warmup 안에 봉이 없으면 기간·종목·timeframe을
 포함한 빈 입력 fingerprint로 증명하고 registry에는 유지합니다. 누락 파일과는
@@ -284,7 +310,7 @@ sampletrend-style config도 긴 종목 배열을 위 selector로 바꾸고 class
 
 구현 기준은 Ohlryn `0cb314afc6723a957d596211b6ec07219458e163`(2026-10-07)입니다.
 비교한 `application/reference/producer.py::historical_cohort`는 active/delisted 목록
-파일을 요구하며 일반 백테스트 발견은 candle 파일을 사용합니다. 엔진 계약 검증은
+파일을 요구하며 일반 백테스트 발견은 candle 파일과 보존한 종목 분류를 사용합니다. 엔진 계약 검증은
 `tests/test_historical_universe.py`, 컴파일한 Python/Rust CLI parity는
 `tests/test_rust_provider_example.py`의 selector-only 항목이 소유합니다. 두 backend
 모두 같은 명시 cohort의 거래·equity·비용과 일치합니다. 매매 규칙 tests와 consumer

@@ -17,6 +17,36 @@ SELECTOR = {
 }
 
 
+def classify_test_candles(root):
+    """Synthetic exchange observations for authored teaching candle fixtures."""
+    from datetime import UTC, datetime
+
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    for folder in root.glob("*/futures"):
+        pairs = {
+            tuple(p.name.split("-")[0].rsplit("_", 2)) for p in folder.glob("*-futures.feather")
+        }
+        rows = [
+            {
+                "symbol": base + quote,
+                "baseAsset": base,
+                "quoteAsset": quote,
+                "marginAsset": margin,
+                "contractType": "PERPETUAL",
+                "underlyingType": "COIN",
+            }
+            for base, quote, margin in sorted(pairs)
+        ]
+        if rows:
+            store_binance_universe_metadata(
+                {"symbols": rows},
+                data_dir=root,
+                venue=folder.parent.name,
+                observed_at=datetime(2026, 10, 7, tzinfo=UTC),
+            )
+
+
 def dynamic_document():
     document = parse_jsonc((EXAMPLE / "config.jsonc").read_text())
     document["workspace"]["path"] = str(EXAMPLE.parent / "guide-walkthrough/workspace")
@@ -76,7 +106,7 @@ def test_dynamic_cli_matches_explicit_cohort_and_attests_discovery(tmp_path):
     assert manifests[0]["spec"]["instruments"] == manifests[1]["spec"]["instruments"]
     assert manifests[0]["data_fingerprints"] == manifests[1]["data_fingerprints"]
     receipt = manifests[0]["spec"]["universe_sources"]["crossover-perp"]
-    assert receipt["basis"] == "local-candle-files-v1"
+    assert receipt["basis"] == "local-asset-class-candle-files-v3"
     assert receipt["files"]["DEMOPERP/USDT:USDT"] == [
         str(DATA / "demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather")
     ]
@@ -107,6 +137,7 @@ def test_discovery_filters_source_kind_timeframe_and_keeps_historical_members(tm
     (tmp_path / "demo-venue-delisted.json").write_text('["OLD/USDT:USDT"]')
     document = dynamic_document()
     document["data"].update(start="2020-01-01T00:00:00Z", end="2020-01-02T00:00:00Z")
+    classify_test_candles(tmp_path)
     spec = load_backtest_spec(json.dumps(document), data_dir=tmp_path)
     assert [i.id for i in spec.instruments] == [
         "NEW/USDT:USDT",
@@ -143,6 +174,7 @@ def test_strategies_discover_separate_sources_and_timeframes_in_multiple_files(t
         path = tmp_path / f"{i}.json"
         path.write_text(json.dumps(document))
         paths.append(path)
+    classify_test_candles(tmp_path / "data")
     spec = load_backtest_spec_files(paths, data_dir=tmp_path / "data")
     assembled = build_engine(spec, config_root=tmp_path, data_dir=tmp_path / "data")
     assert set(assembled.strategy_map) == {
@@ -287,6 +319,7 @@ def test_same_source_timeframes_do_not_merge_strategy_membership(tmp_path):
     second = copy.deepcopy(document["strategies"][0])
     second.update(id="hourly", timeframe="1h", class_name="CrossoverStrategy")
     document["strategies"].append(second)
+    classify_test_candles(tmp_path / "data")
     spec = load_backtest_spec(json.dumps(document), data_dir=tmp_path / "data")
     assembled = build_engine(spec, config_root=tmp_path, data_dir=tmp_path / "data")
     assert set(assembled.strategy_map) == {
@@ -350,6 +383,7 @@ def test_explicit_selector_registry_stays_frozen_when_composed_with_discovery(tm
         path = tmp_path / f"{index}.json"
         path.write_text(json.dumps(document))
         paths.append(path)
+    classify_test_candles(tmp_path / "data")
     spec = load_backtest_spec_files(paths, data_dir=tmp_path / "data")
     engine = build_engine(spec, config_root=tmp_path, data_dir=tmp_path / "data")
     assert set(engine.strategy_map) == {
@@ -379,6 +413,7 @@ def test_future_and_retired_candidates_publish_without_window_candles(tmp_path):
     document["data"].update(start="2026-01-01T00:00:00Z", end="2026-07-01T00:00:00Z")
     config = tmp_path / "dynamic.json"
     config.write_text(json.dumps(document))
+    classify_test_candles(tmp_path / "data")
     output = tmp_path / "runs"
     assert (
         main(
@@ -404,3 +439,271 @@ def test_future_and_retired_candidates_publish_without_window_candles(tmp_path):
         "OLD/USDT:USDT",
     }
     assert len(manifest["spec"]["instruments"]) == 3
+
+
+def test_public_binance_metadata_filters_tradfi_but_keeps_retired_crypto(tmp_path):
+    from ohlryn.config import load_backtest_spec
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    payload = json.loads(
+        (Path(__file__).parent / "fixtures/binance-universe-exchange-info.json").read_text()
+    )
+    payload["symbols"].append(
+        {
+            "symbol": "OLDUSDT",
+            "baseAsset": "OLD",
+            "quoteAsset": "USDT",
+            "marginAsset": "USDT",
+            "contractType": "PERPETUAL",
+            "underlyingType": "COIN",
+            "status": "SETTLING",
+        }
+    )
+    folder = tmp_path / "demo-venue/futures"
+    folder.mkdir(parents=True)
+    for row in payload["symbols"]:
+        (folder / f"{row['baseAsset']}_USDT_USDT-1d-futures.feather").touch()
+    store_binance_universe_metadata(payload, data_dir=tmp_path, venue="demo-venue")
+    # A later observation no longer lists OLD; the stored evidence survives.
+    store_binance_universe_metadata(
+        {"symbols": payload["symbols"][:-1]}, data_dir=tmp_path, venue="demo-venue"
+    )
+    spec = load_backtest_spec(json.dumps(dynamic_document()), data_dir=tmp_path)
+    assert {i.id for i in spec.instruments} == {
+        "BTC/USDT:USDT",
+        "ETH/USDT:USDT",
+        "BTCDOM/USDT:USDT",
+        "PAXG/USDT:USDT",
+        "OLD/USDT:USDT",
+    }
+    assert spec.universe_sources["crossover-perp"]["classification"]["snapshots"]
+
+
+def test_missing_or_unknown_metadata_fails_without_network_or_cohort_shrink(tmp_path, monkeypatch):
+    import socket
+
+    import pytest
+
+    from ohlryn.config import SpecValidationError, load_backtest_spec
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    def network_forbidden(*args, **kwargs):
+        raise AssertionError("backtest attempted network access")
+
+    monkeypatch.setattr(socket, "socket", network_forbidden)
+    folder = tmp_path / "demo-venue/futures"
+    folder.mkdir(parents=True)
+    for base in ["BTC", "UNKNOWN"]:
+        (folder / f"{base}_USDT_USDT-1d-futures.feather").touch()
+    with pytest.raises(SpecValidationError, match="unclassified local instruments.*BTC.*UNKNOWN"):
+        load_backtest_spec(json.dumps(dynamic_document()), data_dir=tmp_path)
+    store_binance_universe_metadata(
+        {
+            "symbols": [
+                {
+                    "symbol": "BTCUSDT",
+                    "baseAsset": "BTC",
+                    "quoteAsset": "USDT",
+                    "marginAsset": "USDT",
+                    "contractType": "PERPETUAL",
+                }
+            ]
+        },
+        data_dir=tmp_path,
+        venue="demo-venue",
+    )
+    with pytest.raises(SpecValidationError, match="unclassified local instruments.*UNKNOWN"):
+        load_backtest_spec(json.dumps(dynamic_document()), data_dir=tmp_path)
+
+
+def test_bootstrap_cli_import_is_offline_and_content_idempotent(tmp_path):
+    from ohlryn.cli import main
+
+    args = [
+        "download-universe-metadata",
+        "--data",
+        str(tmp_path),
+        "--venue",
+        "demo-venue",
+        "--input",
+        str(Path(__file__).parent / "fixtures/binance-universe-exchange-info.json"),
+    ]
+    assert main(args) == 0
+    paths = list((tmp_path / "demo-venue/futures/universe-metadata").glob("*.json"))
+    assert len(paths) == 1
+    before = (paths[0].read_bytes(), paths[0].stat().st_mtime_ns)
+    assert main(args) == 0
+    assert (paths[0].read_bytes(), paths[0].stat().st_mtime_ns) == before
+
+
+def test_live_and_historical_use_same_public_crypto_products(tmp_path):
+    from ohlryn.application.live.shared_config import InstrumentUniverse
+    from ohlryn.config import load_backtest_spec
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+    from ohlryn.live.exchange.binance import BinanceFuturesClient
+
+    payload = json.loads(
+        (Path(__file__).parent / "fixtures/binance-universe-exchange-info.json").read_text()
+    )
+    client = BinanceFuturesClient.__new__(BinanceFuturesClient)
+    client.exchange_info = payload
+    live = InstrumentUniverse(**SELECTOR).resolve(client.get_instrument_catalog())
+    folder = tmp_path / "demo-venue/futures"
+    folder.mkdir(parents=True)
+    for row in payload["symbols"]:
+        (folder / f"{row['baseAsset']}_USDT_USDT-1d-futures.feather").touch()
+    store_binance_universe_metadata(payload, data_dir=tmp_path, venue="demo-venue")
+    historical = load_backtest_spec(json.dumps(dynamic_document()), data_dir=tmp_path)
+    assert (
+        set(live.instrument_ids)
+        == {i.id for i in historical.instruments}
+        == {
+            "BTC/USDT:USDT",
+            "ETH/USDT:USDT",
+            "BTCDOM/USDT:USDT",
+            "PAXG/USDT:USDT",
+        }
+    )
+
+
+def test_conflicting_and_corrupt_preserved_classification_is_rejected(tmp_path):
+    import pytest
+
+    from ohlryn.config import SpecValidationError, load_backtest_spec
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    folder = tmp_path / "demo-venue/futures"
+    folder.mkdir(parents=True)
+    (folder / "BTC_USDT_USDT-1d-futures.feather").touch()
+    row = {
+        "symbol": "BTCUSDT",
+        "baseAsset": "BTC",
+        "quoteAsset": "USDT",
+        "marginAsset": "USDT",
+        "contractType": "PERPETUAL",
+        "underlyingType": "COIN",
+    }
+    path = store_binance_universe_metadata(
+        {"symbols": [row]}, data_dir=tmp_path, venue="demo-venue"
+    )
+    conflict = store_binance_universe_metadata(
+        {"symbols": [{**row, "contractType": "TRADIFI_PERPETUAL"}]},
+        data_dir=tmp_path,
+        venue="demo-venue",
+    )
+    with pytest.raises(SpecValidationError, match="conflicting universe classification"):
+        load_backtest_spec(json.dumps(dynamic_document()), data_dir=tmp_path)
+    conflict.unlink()
+    record = json.loads(path.read_text())
+    record["payload"]["symbols"][0]["contractType"] = "TRADIFI_PERPETUAL"
+    path.write_text(json.dumps(record))
+    with pytest.raises(SpecValidationError, match="fingerprint mismatch"):
+        load_backtest_spec(json.dumps(dynamic_document()), data_dir=tmp_path)
+
+
+def test_live_refuses_conflicting_or_unfamiliar_underlying_metadata():
+    from ohlryn.application.live.shared_config import InstrumentUniverse
+    from ohlryn.live.exchange.binance import BinanceFuturesClient
+
+    client = BinanceFuturesClient.__new__(BinanceFuturesClient)
+    rows = [
+        {
+            "symbol": b + "USDT",
+            "baseAsset": b,
+            "quoteAsset": "USDT",
+            "marginAsset": "USDT",
+            "contractType": "PERPETUAL",
+            "status": "TRADING",
+            "underlyingType": u,
+        }
+        for b, u in [("BTC", "COIN"), ("STOCK", "EQUITY"), ("UNKNOWN", "NEW_TYPE")]
+    ]
+    client.exchange_info = {"symbols": rows}
+    assert InstrumentUniverse(**SELECTOR).resolve(
+        client.get_instrument_catalog()
+    ).instrument_ids == ("BTC/USDT:USDT",)
+
+
+def test_legacy_crypto_index_without_subtype_is_preserved(tmp_path):
+    from ohlryn.config import load_backtest_spec
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    folder = tmp_path / "demo-venue/futures"
+    folder.mkdir(parents=True)
+    (folder / "DEFI_USDT_USDT-1d-futures.feather").touch()
+    store_binance_universe_metadata(
+        {
+            "symbols": [
+                {
+                    "symbol": "DEFIUSDT",
+                    "baseAsset": "DEFI",
+                    "quoteAsset": "USDT",
+                    "marginAsset": "USDT",
+                    "contractType": "PERPETUAL",
+                    "underlyingType": "INDEX",
+                    "underlyingSubType": ["Index"],
+                    "status": "SETTLING",
+                }
+            ]
+        },
+        data_dir=tmp_path,
+        venue="demo-venue",
+    )
+    assert [
+        i.id
+        for i in load_backtest_spec(json.dumps(dynamic_document()), data_dir=tmp_path).instruments
+    ] == ["DEFI/USDT:USDT"]
+
+
+def test_bootstrap_public_capture_and_offline_failure_are_explicit(tmp_path, monkeypatch, capsys):
+    import httpx
+
+    from ohlryn.acquisition import AcquisitionError
+    from ohlryn.cli import main
+
+    payload = json.loads(
+        (Path(__file__).parent / "fixtures/binance-universe-exchange-info.json").read_text()
+    )
+    requested = []
+
+    def respond(request):
+        requested.append(request)
+        return httpx.Response(200, json=payload)
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.transfer.open_client",
+        lambda policy: httpx.Client(transport=httpx.MockTransport(respond)),
+    )
+    assert main(["download-universe-metadata", "--data", str(tmp_path)]) == 0
+    assert len(requested) == 1
+    assert str(requested[0].url) == "https://fapi.binance.com/fapi/v1/exchangeInfo"
+    paths = list((tmp_path / "binance/futures/universe-metadata").glob("*.json"))
+    before = paths[0].read_bytes()
+
+    def offline(policy):
+        raise AcquisitionError("offline public API")
+
+    monkeypatch.setattr("ohlryn.acquisition.transfer.open_client", offline)
+    assert main(["download-universe-metadata", "--data", str(tmp_path)]) == 2
+    assert "offline public API" in capsys.readouterr().err
+    assert paths[0].read_bytes() == before
+
+
+def test_malformed_bootstrap_does_not_publish_snapshot(tmp_path):
+    from ohlryn.cli import main
+
+    invalid = tmp_path / "invalid.json"
+    invalid.write_text(json.dumps({"symbols": [{}]}))
+    assert (
+        main(
+            [
+                "download-universe-metadata",
+                "--data",
+                str(tmp_path / "data"),
+                "--input",
+                str(invalid),
+            ]
+        )
+        == 2
+    )
+    assert not (tmp_path / "data").exists()

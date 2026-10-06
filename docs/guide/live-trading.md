@@ -452,9 +452,9 @@ not reconstruct in an adapter:
 `strategy_params` is applied first and an instrument's `pair_params` overlays
 it. The document's `parameter_schedule` is then applied to every resolved
 instrument instance with the same interval semantics as backtest. These values,
-including per-instrument overrides, participate in backtest identity. The
-nested `live` block is intentionally absent from the backtest spec and its
-fingerprint.
+including per-instrument overrides, participate in backtest identity. Live order and safety settings are absent from the backtest spec.
+`instrument_universe` is retained as a historical selector when instruments
+are omitted, and its policy participates in that resolved run identity.
 
 The bot-level order policy is the default for every strategy. A strategy's own
 `live.execution_policy.orders` replaces that default for that strategy only. If
@@ -470,9 +470,42 @@ leave the selector are retained only while this strategy still owns a position
 or pending order. External/manual positions and orders are observed but never
 adopted, cancelled, flattened, or used to halt all trading.
 
-Backtest ignores the `live` block and runs the fixed strategy snapshot. A live
-run may select a changing subset from the venue catalog without changing that
-historical snapshot or the fingerprint of the run that verified it.
+With explicit instruments, backtest runs the fixed strategy snapshot. A
+selector-only backtest resolves the same universe policy from local candles and
+preserved product metadata. A live run resolves current trading members from
+the venue catalog; it does not rewrite the verified historical run.
+
+`live.instrument_universe.asset_classes` is optional and defaults to `["crypto"]`.
+Allowed values are `crypto`, `equity`, and `commodity`; any non-empty combination,
+including equity-only or commodity-only, is supported. Arrays must contain unique
+exact strings. Empty arrays, null, strings, booleans, duplicates, and unknown
+values are config errors. Order does not affect selection. There are no separate
+asset-class CLI flags. For example, the selector value can be:
+
+```json
+{
+  "source": "exchange", "quote": "USDT", "contract": "perpetual",
+  "status": "trading", "refresh_interval_seconds": 300,
+  "asset_classes": ["crypto", "equity", "commodity"]
+}
+```
+
+On Binance, `contract: perpetual` selects the perpetual family. `PERPETUAL`
+COIN/INDEX products are crypto; `TRADIFI_PERPETUAL` EQUITY, HK_EQUITY, KR_EQUITY,
+CN_EQUITY, and PREMARKET products (including ETFs/pre-IPO) are equity, and
+COMMODITY products are commodity. FX, unsupported TradFi subtypes, and dated
+contracts are excluded for every supported combination. Unclear crypto metadata
+remains unclassified. PAXG/XAUT-type tokens keep their venue crypto classification;
+commodity opt-in does not reclassify those tokens. Historical selection uses
+preserved product evidence without a current TRADING intersection; live selection
+still requires TRADING. Explicit historical instruments remain a fixed cohort.
+
+Selecting TradFi products uses the same canonical perpetual instrument specs,
+but account permission is a separate venue requirement. Binance documents a
+signed [TradFi agreement endpoint](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade).
+The operator must arrange the venue agreement and account/product eligibility
+before enabling orders. This selector does not sign that agreement or activate
+an account. Price/quantity increments and trading status still come from the venue.
 
 For declarative `LIMIT`, `time_in_force` is required and is preserved through
 the intent, checkpoint, and connector request. `live doctor` rejects a venue

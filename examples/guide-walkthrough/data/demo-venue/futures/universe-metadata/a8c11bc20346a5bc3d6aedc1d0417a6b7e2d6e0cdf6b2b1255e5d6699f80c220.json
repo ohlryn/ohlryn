@@ -1,0 +1,1 @@
+{"observed_at": "2026-10-07T00:00:00+00:00", "payload": {"symbols": [{"baseAsset": "DEMOPERP", "contractType": "PERPETUAL", "marginAsset": "USDT", "quoteAsset": "USDT", "symbol": "DEMOPERPUSDT", "underlyingType": "COIN"}]}, "source": "binance", "version": 1}

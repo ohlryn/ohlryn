@@ -214,3 +214,82 @@ remaining requests; exit codes stay 0 (complete), 1 (partial), 2 (failed).
 OI/taker-volume acquisition remains a library operation. Backtests read prepared
 local data and never start acquisition themselves. Public listings and source
 availability may change the next download's candidates.
+
+## Prepare historical product classifications
+
+Selector-only backtests require local classification evidence in addition to
+candles. Capture the unauthenticated Binance USDⓈ-M exchangeInfo explicitly:
+
+```sh
+ohlryn download-universe-metadata --data /path/to/data
+ohlryn download-universe-metadata --data /path/to/data --input old-exchange-info.json
+```
+
+`--venue` names the local source directory (default `binance`), including an
+alias used by `data.exchange`. This command supports Binance metadata only;
+other sources require explicit instruments until their classification adapters
+exist. It changes no candle files and downloads no price history. A public API
+failure exits 2 and retains every earlier observation. Re-importing the same
+content leaves its bytes and timestamp unchanged.
+
+Observations live at `<data>/<venue>/futures/universe-metadata/<sha256>.json`.
+Each version-1 record contains `source: binance`, UTC `observed_at`, and the
+complete raw `payload`. The filename hashes canonical JSON of the payload;
+readers recompute it. Keep these files with the candles for replay. The timestamp
+records capture/import time, not historical trading eligibility. Product
+classification does not apply current execution constraints to past candles.
+
+The common historical/live classifier accepts Binance `PERPETUAL` with `COIN`
+or `INDEX` underlying types (older responses may omit the underlying type).
+By default, `TRADIFI_PERPETUAL` products are excluded; equity/commodity are
+explicit opt-ins through `asset_classes`. Dated contracts remain excluded. INDEX includes crypto
+indices such as BTCDOM and the retired DEFI contract, even older rows without a
+`Crypto` subtype. Unfamiliar/conflicting fields stay unclassified. PAXG/XAUT-type
+crypto tokens remain crypto under this contract; issuer-backed commodity token
+policy is a separate decision.
+
+Existing caches need this bootstrap before their first selector-only backtest,
+including caches prepared by `download --all` or ordinary instrument-constraint
+acquisition. A current response cannot classify a historical symbol it no longer
+contains. Import authentic older exchangeInfo observations for those members;
+never infer crypto from names or archive presence. The loader lists every
+unclassified local candidate and stops instead of shrinking the historical
+cohort. Earlier crypto observations survive absence in newer snapshots and
+current non-TRADING status. Conflicting preserved classifications and damaged
+snapshots are errors. Explicit `instruments` bypass automatic discovery and can
+still run intentional stock/commodity research or a reviewed fixed cohort.
+
+New discovery receipts use `local-asset-class-candle-files-v3` with classification
+basis `binance-asset-class-v2`, carrying the selected policy, product classes,
+evidence hashes, observation paths/times and excluded candidate IDs.
+Previously resolved v1/v2 discovery receipts remain readable as frozen registries.
+Old v2 `other` is preserved as `other`, not reinterpreted as equity or commodity.
+Attaching a non-default asset policy to a legacy receipt is refused; re-resolve
+the selector from preserved inputs instead.
+Stored raw metadata records remain version 1 and need no rewrite. Re-resolve the
+selector from preserved inputs to apply the new asset-class policy.
+
+`live.instrument_universe.asset_classes` is optional and defaults to `["crypto"]`.
+Allowed values are `crypto`, `equity`, and `commodity`; any non-empty combination,
+including equity-only or commodity-only, is supported. Arrays must contain unique
+exact strings. Empty arrays, null, strings, booleans, duplicates, and unknown
+values are config errors. Order does not affect selection. There are no separate
+asset-class CLI flags. For example, the selector value can be:
+
+```json
+{
+  "source": "exchange", "quote": "USDT", "contract": "perpetual",
+  "status": "trading", "refresh_interval_seconds": 300,
+  "asset_classes": ["crypto", "equity", "commodity"]
+}
+```
+
+On Binance, `contract: perpetual` selects the perpetual family. `PERPETUAL`
+COIN/INDEX products are crypto; `TRADIFI_PERPETUAL` EQUITY, HK_EQUITY, KR_EQUITY,
+CN_EQUITY, and PREMARKET products (including ETFs/pre-IPO) are equity, and
+COMMODITY products are commodity. FX, unsupported TradFi subtypes, and dated
+contracts are excluded for every supported combination. Unclear crypto metadata
+remains unclassified. PAXG/XAUT-type tokens keep their venue crypto classification;
+commodity opt-in does not reclassify those tokens. Historical selection uses
+preserved product evidence without a current TRADING intersection; live selection
+still requires TRADING. Explicit historical instruments remain a fixed cohort.

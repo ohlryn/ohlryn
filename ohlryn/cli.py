@@ -672,6 +672,19 @@ def build_parser() -> argparse.ArgumentParser:
     )
     provider_init.set_defaults(func=run_provider_init_command)
 
+    universe_metadata = subcommands.add_parser(
+        "download-universe-metadata",
+        help="Preserve public Binance product classifications for offline historical selection.",
+    )
+    universe_metadata.add_argument(
+        "--data", type=Path, help="Data root (default: OHLRYN_ROOT/data)."
+    )
+    universe_metadata.add_argument("--venue", default="binance", help="Local source directory.")
+    universe_metadata.add_argument(
+        "--input", type=Path, help="Import a preserved raw exchangeInfo JSON offline."
+    )
+    universe_metadata.set_defaults(func=run_universe_metadata_command)
+
     download = subcommands.add_parser(
         "download",
         help="Acquire public exchange candles into the directory a run reads.",
@@ -2959,6 +2972,38 @@ def _run_download_macro(
         print(
             f"{series.series_id} {series.cadence}: {result.row_count} observations -> {result.path}"
         )
+    return 0
+
+
+def run_universe_metadata_command(args: argparse.Namespace) -> int:
+    """Explicit preparation only: backtest never calls this network path."""
+    import json
+
+    from ohlryn.acquisition import AcquisitionError, TransferPolicy
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    try:
+        data_dir = args.data or resolve_ohlryn_root("local").data
+        if args.input is not None:
+            payload = json.loads(args.input.read_text(encoding="utf-8"))
+        else:
+            from ohlryn.acquisition.binance._instruments import (
+                FUTURES_EXCHANGE_INFO_URL,
+                read_exchange_info,
+            )
+            from ohlryn.acquisition.transfer import open_client
+
+            policy = TransferPolicy()
+            with open_client(policy) as client:
+                payload = read_exchange_info(
+                    client, url=FUTURES_EXCHANGE_INFO_URL, symbol=None, policy=policy
+                )
+        path = store_binance_universe_metadata(payload, data_dir=data_dir, venue=args.venue)
+    except (AcquisitionError, OhlrynRootError, ValueError, OSError) as exc:
+        print(f"universe metadata error: {exc}", file=sys.stderr)
+        return 2
+    print(f"Binance universe metadata -> {path}")
     return 0
 
 
