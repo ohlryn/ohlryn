@@ -39,7 +39,7 @@ async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strateg
         run.venue,
         MemoryRepository(),
         LedgerFedSink(
-            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._portfolio_projection
+            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._fill_projected
         ),
         clock=run.clock,
     )
@@ -80,9 +80,7 @@ async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strateg
         return result
 
     monkeypatch.setattr(run.venue, "create_order", observe_submission)
-    waiter = asyncio.create_task(
-        app._wait_for_portfolios(run.coordinator, safety, run.context(), 5.0)
-    )
+    waiter = asyncio.create_task(app._wait_for_fills(run.coordinator, safety, run.context(), 5.0))
     run.venue._apply_fill(order.symbol, order.side, order.orig_qty, 100)
     await run.coordinator.on_exchange_update(filled)
     await run.coordinator.on_exchange_update(filled)  # repeated WS/REST evidence
@@ -163,7 +161,7 @@ async def test_failed_ledger_projection_never_wakes_or_advances_the_phase(
         run.venue,
         MemoryRepository(),
         LedgerFedSink(
-            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._portfolio_projection
+            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._fill_projected
         ),
         clock=run.clock,
     )
@@ -203,7 +201,7 @@ async def test_terminal_signals_during_checkpoint_save_are_consumed_without_idle
         run.venue,
         MemoryRepository(),
         LedgerFedSink(
-            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._portfolio_projection
+            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._fill_projected
         ),
         clock=run.clock,
         policy=ExecutionPolicy(defer_market_partial_fills=False),
@@ -253,9 +251,9 @@ async def test_terminal_signals_during_checkpoint_save_are_consumed_without_idle
 
     monkeypatch.setattr(app, "_resume_portfolios", counted)
     await app._resume_portfolios(run.coordinator, safety, run.context())
-    await app._wait_for_portfolios(run.coordinator, safety, run.context(), 0.02)
+    await app._wait_for_fills(run.coordinator, safety, run.context(), 0.02)
     assert calls <= 2
     assert run.driver._portfolio.state["status"] == "COMPLETE"
-    assert not app._portfolio_resume_ids and not app._portfolio_wake.is_set()
+    assert not app._portfolio_resume_ids and not app._fill_wake.is_set()
     assert len(run.venue.orders) == 10
     assert ordinary.on_tick.call_count == 0

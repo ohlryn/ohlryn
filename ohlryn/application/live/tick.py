@@ -194,3 +194,11 @@ class PortfolioTickHandler(TickHandler, Protocol):
     def portfolio_resume_token(self) -> tuple[Any, ...]: ...
 
     async def resume_portfolio(self, context: LiveContext) -> Sequence[OrderCommand]: ...
+
+
+class ProtectingTickHandler(TickHandler, Protocol):
+    """Internal runner seam for the stop of a position that has just grown."""
+
+    async def protect_position(
+        self, context: LiveContext, symbol: str
+    ) -> Sequence[OrderCommand]: ...

@@ -1123,6 +1123,43 @@ class LiveStrategyDriver:
     async def portfolio_order_result(self, context: LiveContext, command) -> bool:
         return await self._portfolio.submission_result(context, command.intent.client_order_id)
 
+    async def protect_position(self, context: LiveContext, symbol: str) -> Sequence[OrderCommand]:
+        """The stop of a position that has just grown, asked for between ticks.
+
+        The same reconciliation a tick runs on a held position -- ``_stop_loss``
+        and the venue order it keeps -- so the tick that follows finds the stop
+        already resting and sends nothing. What a tick does first is left out:
+        no candle is fetched, because the stop is wanted now and not after the
+        venue has answered for every timeframe, and no analysis is published,
+        because without that fetch the newest candle held may be one read while
+        it was still being written. The analysis the entry was decided on is
+        the one the stop callback reads; an instrument this process has not
+        analysed yet -- a fill recovered on restart -- is left to its tick,
+        which publishes one first.
+        """
+
+        if (
+            self._default_strategy.portfolio_rebalance_enable
+            or self._stop_loss_placement == "local"
+        ):
+            return ()
+        strategy = self._strategy_by_instrument.get(symbol)
+        held = context.ledger.position(symbol, self.strategy_id)
+        view = self._view
+        if (
+            strategy is None
+            or held is None
+            or view is None
+            or not view.has_analyzed(symbol, self._requirements.primary_timeframe)
+        ):
+            return ()
+        self._now = context.now
+        self._strategy = strategy
+        self._executor.observe(symbol, held)
+        if not is_order_eligible(self._calendar, self._now):
+            return ()
+        return await self._stop_loss(context, symbol, held)
+
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
         from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
         from ohlryn.strategy.target import holding_inputs

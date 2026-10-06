@@ -107,6 +107,7 @@ from ohlryn.application.live.tick import (
     LiveOrderBook,
     OrderCommand,
     PortfolioTickHandler,
+    ProtectingTickHandler,
     SubmitOrder,
     TickHandler,
 )
@@ -459,8 +460,12 @@ class LiveApplication:
         self._control_store: ControlStore | None = None
         self._operator_control: OperatorControl | None = None
         self._stopping = asyncio.Event()
-        self._portfolio_wake = asyncio.Event()
+        self._fill_wake = asyncio.Event()
         self._portfolio_resume_ids: set[str] = set()
+        # (strategy, instrument) pairs whose position grew since its stop was
+        # last reconciled. Filled from the fill projection, drained by the
+        # drive loop alone -- see `_protect_filled`.
+        self._protection_due: set[tuple[str, str]] = set()
         self._submitted = 0
         self._cancelled = 0
         self._suppressed = 0
@@ -841,7 +846,7 @@ class LiveApplication:
                     ledger,
                     event_sink,
                     self._leverage_by_strategy(),
-                    on_projected=self._portfolio_projection,
+                    on_projected=self._fill_projected,
                 ),
                 policy=self._execution_policy(),
                 instrument_symbols=instrument_symbols,
@@ -1792,6 +1797,7 @@ class LiveApplication:
             await self._refresh_dynamic_universes(venue, costs, context, self._clock.now())
             await self._sync_held_prices(context)
             await self._tick(coordinator, safety, context, self._clock.now())
+            await self._protect_filled(coordinator, safety)
             await self._resume_portfolios(coordinator, safety, context)
             await self._sync_held_prices(context)
             monitor.observe_account_every(
@@ -1842,7 +1848,7 @@ class LiveApplication:
                 )
             elif elapsed <= interval:
                 overran = False
-            await self._wait_for_portfolios(
+            await self._wait_for_fills(
                 coordinator, safety, context, interval - (elapsed % interval)
             )
         return ticks
@@ -2304,10 +2310,92 @@ class LiveApplication:
                 ),
             )
 
-    def _portfolio_projection(self, event: ExecutionEvent) -> None:
-        if event.strategy_id and event.tag == "portfolio_rebalance":
+    def _fill_projected(self, event: ExecutionEvent) -> None:
+        if not event.strategy_id:
+            return
+        if event.tag == "portfolio_rebalance":
             self._portfolio_resume_ids.add(event.strategy_id)
-            self._portfolio_wake.set()
+            self._fill_wake.set()
+        elif event.logical_risk is StrategyRisk.INCREASE:
+            self._protection_due.add((event.strategy_id, event.symbol))
+            self._fill_wake.set()
+
+    def _settle_fill_wake(self) -> None:
+        if not self._portfolio_resume_ids and not self._protection_due:
+            self._fill_wake.clear()
+
+    async def _protect_filled(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        safety: LedgerSafetyRepository,
+        *,
+        ticked: frozenset[str] | None = None,
+    ) -> None:
+        """Reconcile the stop of every position that grew, without waiting for a tick.
+
+        A fill reaches the ledger whenever the venue says so -- in the
+        acknowledgement, or pushed a few milliseconds later -- and the position
+        is unprotected from then until its stop rests at the venue. The tick
+        that used to place it came up to one interval later, and fetched
+        candles before it got there: an entry filled at 11:45:01.106 on
+        2026-10-06 had its STOP_MARKET registered 4.8s afterwards.
+
+        This asks the strategy for the same reconciliation a tick runs, so the
+        tick that follows finds the stop resting and sends nothing. Only the
+        drive loop calls it, between ticks and between strategies within one,
+        because a handler is not re-entrant: the projection that queued the
+        work runs under the coordinator's lock and only signals.
+
+        Within a tick, ``ticked`` names the strategies already decided in it;
+        the rest are left for their own ``on_tick``, which comes moments later
+        and publishes the analysis their stop callback reads. Asking one ahead
+        of that would hand a just-restarted strategy an empty frame for its
+        initial-entry stop, and would place a stop the coming tick may move.
+        """
+
+        while not self._stopping.is_set():
+            due = {item for item in self._protection_due if ticked is None or item[0] in ticked}
+            if not due:
+                break
+            self._protection_due -= due
+            context = self._live_context
+            if context is None or (
+                self._operator_control is not None
+                and self._operator_control.store.status()["paused"]
+            ):
+                # Nothing is decided while paused, and the first tick has not
+                # run yet otherwise. The tick that runs next reconciles every
+                # held position's stop anyway; keeping these would only spin.
+                continue
+            context = replace(context, now=self._clock.now())
+            for strategy in self._composition.strategies:
+                protect = getattr(strategy, "protect_position", None)
+                if not callable(protect):
+                    continue
+                for strategy_id, symbol in sorted(due):
+                    if strategy_id != strategy.strategy_id:
+                        continue
+                    try:
+                        commands = await cast(ProtectingTickHandler, strategy).protect_position(
+                            context, symbol
+                        )
+                    except Exception:
+                        logger.exception(
+                            "strategy %s could not protect %s after its fill; the next tick will",
+                            strategy.strategy_id,
+                            symbol,
+                        )
+                        continue
+                    await self._apply_commands(
+                        coordinator,
+                        safety,
+                        strategy,
+                        commands,
+                        context.now,
+                        context,
+                        allow_increase=self._exposure_reconciliation_ready,
+                    )
+        self._settle_fill_wake()
 
     async def _resume_portfolios(self, coordinator, safety, context) -> None:
         # This is called only by the owning drive loop, after coordinator locks
@@ -2315,7 +2403,7 @@ class LiveApplication:
         while self._portfolio_resume_ids and not self._stopping.is_set():
             requested = frozenset(self._portfolio_resume_ids)
             self._portfolio_resume_ids.clear()
-            self._portfolio_wake.clear()
+            self._settle_fill_wake()
             handlers = [
                 cast(PortfolioTickHandler, s)
                 for s in self._composition.strategies
@@ -2330,10 +2418,9 @@ class LiveApplication:
                     self._portfolio_resume_ids.add(strategy.strategy_id)
                 # Unchanged tokens do not erase signals queued while _tick
                 # awaited storage or transport. Those belong to the next pass.
-        if not self._portfolio_resume_ids:
-            self._portfolio_wake.clear()
+        self._settle_fill_wake()
 
-    async def _wait_for_portfolios(self, coordinator, safety, context, delay: float) -> None:
+    async def _wait_for_fills(self, coordinator, safety, context, delay: float) -> None:
         deadline = asyncio.get_running_loop().time() + delay
         while not self._stopping.is_set():
             remaining = deadline - asyncio.get_running_loop().time()
@@ -2341,7 +2428,7 @@ class LiveApplication:
                 return
             tasks = [
                 asyncio.create_task(self._stopping.wait()),
-                asyncio.create_task(self._portfolio_wake.wait()),
+                asyncio.create_task(self._fill_wake.wait()),
             ]
             try:
                 done, _ = await asyncio.wait(
@@ -2353,6 +2440,7 @@ class LiveApplication:
                 await asyncio.gather(*tasks, return_exceptions=True)
             if not done or self._stopping.is_set():
                 return
+            await self._protect_filled(coordinator, safety)
             await self._resume_portfolios(coordinator, safety, context)
 
     async def _tick(
@@ -2458,6 +2546,7 @@ class LiveApplication:
             )
             if self._operator_control.store.status()["paused"]:
                 return
+        ticked: set[str] = set()
         for strategy in self._composition.strategies:
             if portfolio_only is not None and strategy.strategy_id not in portfolio_only:
                 continue
@@ -2481,6 +2570,9 @@ class LiveApplication:
                 tick_context,
                 allow_increase=reconciliation_ready,
             )
+            ticked.add(strategy.strategy_id)
+            # Before the next strategy's candles are fetched, not after them.
+            await self._protect_filled(coordinator, safety, ticked=frozenset(ticked))
 
     async def _resolve_leverage(
         self, request: dict[str, Any], context: LiveContext
