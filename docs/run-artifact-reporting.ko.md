@@ -115,6 +115,15 @@ content hash에 포함하며 viewer는 전략 코드를 불러오지 않고 원�
 `ohlryn.native.inputs.v1` 지문을 재구성합니다. 기존 manifest와 candle digest domain은
 변경하지 않으며 과거 artifact를 다시 쓰지 않습니다.
 
+
+optional `chart_frames`는 producer가 실제 계산한 지표 snapshot을 같은 content 지문에
+묶습니다. strategy/pair/timeframe별 runtime main/subplot 선언, numeric field,
+unavailable 이유, 행 수, canonical `data/chart-<identity-sha256>.parquet` 경로와 SHA-256을
+기록합니다. 파일에는 UTC 마이크로초 timestamp와 nullable Float64 값이 담깁니다.
+파라미터 window와 마지막 window의 유지 구간까지 실제 분석 프레임에서 가져오며,
+viewer는 별도로 검증한 OHLCV와 정확한 timestamp로 연결합니다. 이 추가 필드가 없는
+기존 manifest도 유효하고 실행 ledger는 바뀌지 않습니다.
+
 `manifest_fingerprint`는 최종 `manifest.json` 바이트를 따로 해시합니다.
 `artifact_content_fingerprint`는 재생성되는 리포트의 raw 소스 키이고,
 `generic-summary` 버전 `1`은 별도의 리포트 definition 키입니다. canonical 거래

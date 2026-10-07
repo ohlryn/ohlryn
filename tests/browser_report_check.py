@@ -10,6 +10,7 @@ import argparse
 import hashlib
 import json
 import math
+import shutil
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,10 +32,12 @@ def hashes(root: Path) -> dict[str, str]:
     }
 
 
-def check(artifact: Path, data: Path, chromium: str | None, evidence: Path) -> None:
+def check(
+    artifact: Path, data: Path, chromium: str | None, evidence: Path, workspace: Path | None = None
+) -> None:
     before = hashes(artifact)
     evidence.mkdir(parents=True, exist_ok=True)
-    with ReportSession(artifact, data_dir=data) as session:
+    with ReportSession(artifact, data_dir=data, workspace=workspace) as session:
 
         def get(route, scope=None):
             with urlopen(
@@ -45,8 +48,29 @@ def check(artifact: Path, data: Path, chromium: str | None, evidence: Path) -> N
 
         manifest = get("manifest")
         charts = manifest["pair_strategies"]
+        indicator_counts = []
         for chart in charts:
-            assert get("candles", chart)["data"]
+            candles = get("candles", chart)
+            assert candles["data"]
+            declarations = candles.get("charts", {})
+            names = [
+                *declarations.get("main_plot", {}),
+                *(name for pane in declarations.get("sub_plots", {}).values() for name in pane),
+            ]
+            if workspace:
+                assert names, candles.get("indicator_unavailable")
+                assert not candles.get("indicator_unavailable"), candles
+            for name in names:
+                assert any(row.get(name) is not None for row in candles["data"]), name
+            indicator_counts.append(len(names))
+            if candles.get("has_more"):
+                earlier = get("candles", {**chart, "before": candles["data"][0]["timestamp"]})
+                assert earlier["data"]
+                assert earlier["data"][-1]["timestamp"] < candles["data"][0]["timestamp"]
+                for name in names:
+                    assert name in earlier["data"][-1] or name in candles.get(
+                        "indicator_unavailable", {}
+                    )
         get("summary")
         print("HTTP price/summary checks", flush=True)
         full_mdd = get("mdd")
@@ -81,9 +105,9 @@ def check(artifact: Path, data: Path, chromium: str | None, evidence: Path) -> N
                 page.on("pageerror", lambda error: errors.append(str(error)))
                 page.on(
                     "console",
-                    lambda message: errors.append(message.text)
-                    if message.type == "error"
-                    else None,
+                    lambda message: (
+                        errors.append(message.text) if message.type == "error" else None
+                    ),
                 )
                 page.set_default_timeout(120_000)
                 page.goto(session.url)
@@ -158,13 +182,36 @@ def check(artifact: Path, data: Path, chromium: str | None, evidence: Path) -> N
                 ).locator("tbody tr").first.click()
                 page.get_by_role("button", name="View price chart", exact=True).click()
                 page.wait_for_selector(".candle-chart canvas")
+                toggles = page.get_by_role("button", name="Toggle indicator", exact=False)
+                if any(indicator_counts):
+                    toggles.first.wait_for()
+                    assert toggles.count() >= 2
+                    first_toggle = toggles.first
+                    assert first_toggle.get_attribute("aria-pressed") == "true"
+                    first_toggle.click()
+                    assert first_toggle.get_attribute("aria-pressed") == "false"
+                    first_toggle.click()
+                    assert first_toggle.get_attribute("aria-pressed") == "true"
                 page.screenshot(path=str(evidence / "strategy.png"), full_page=True)
+                if workspace and any(c["strategy"] == "grid" for c in charts):
+                    page.get_by_role("button", name="All pairs", exact=True).click()
+                    page.get_by_role("button", name="All strategies", exact=True).click()
+                    page.get_by_role("button", name="Toggle strategy grid", exact=True).click()
+                    page.get_by_label("Updating report").wait_for(state="hidden")
+                    page.get_by_role(
+                        "button", name="Toggle indicator sma", exact=False
+                    ).first.wait_for()
+                    assert page.get_by_role(
+                        "button", name="Toggle indicator grid_", exact=False
+                    ).count()
+                    page.screenshot(path=str(evidence / "grid.png"), full_page=True)
                 assert not errors, errors
             finally:
                 browser.close()
         print(
             f"PASS: {len(charts)} price charts; full range/resize/timezone/modes; "
-            "3 filter reconciliations/roundtrip; trade price navigation; no browser errors"
+            "3 filter reconciliations/roundtrip; trade price navigation; "
+            "indicator values/toggles; no browser errors"
         )
     assert hashes(artifact) == before, "viewer changed artifact"
 
@@ -174,16 +221,35 @@ def run():
     parser.add_argument("--artifact", type=Path)
     parser.add_argument("--data", type=Path)
     parser.add_argument("--chromium")
+    parser.add_argument("--workspace", type=Path)
     parser.add_argument("--evidence-dir", type=Path, default=Path("/tmp/ohlryn-report-browser"))
     args = parser.parse_args()
     if args.artifact:
         if not args.data:
             parser.error("--artifact requires --data")
-        check(args.artifact, args.data, args.chromium, args.evidence_dir)
+        check(args.artifact, args.data, args.chromium, args.evidence_dir, args.workspace)
     else:
         with TemporaryDirectory() as temp:
             root = Path(temp)
             configs, _ = split_configs(root)
+            workspace = root / "workspace"
+            shutil.copytree(EXAMPLE / "workspace", workspace)
+            source = workspace / "strategies/crossover.py"
+            source.write_text(
+                source.read_text().replace(
+                    "    can_short = False",
+                    """    charts = {
+        'main_plot': {'fast_ma': {'type': 'line', 'color': 'blue'}},
+        'sub_plots': {'slow': {'slow_ma': {'type': 'scatter', 'color': 'orange'}}},
+    }
+    can_short = False""",
+                    1,
+                )
+            )
+            for config in configs:
+                document = json.loads(config.read_text())
+                document["workspace"]["path"] = str(workspace)
+                config.write_text(json.dumps(document))
             assert (
                 main(
                     [

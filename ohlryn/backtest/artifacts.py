@@ -16,7 +16,7 @@ from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from ohlryn import __version__
 from ohlryn.backtest._validation import (
@@ -34,6 +34,9 @@ from ohlryn.backtest.artifact_equity import (
 )
 from ohlryn.backtest.artifact_records import encode_records_parquet
 from ohlryn.backtest.spec import RunSpec, SpecProvenance
+
+if TYPE_CHECKING:
+    from ohlryn.backtest.report_chart_data import ChartData
 
 _RUN_ID_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _FINGERPRINT_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
@@ -339,6 +342,8 @@ class RunArtifact:
         default_factory=lambda: ArtifactDataset.unavailable("v1-order-stream-unavailable")
     )
 
+    report_charts: Sequence[ChartData] = field(default_factory=tuple, kw_only=True)
+
     def __post_init__(self) -> None:
         if type(self.manifest) is not RunManifest:
             raise SpecValidationError("run artifact manifest must be an exact RunManifest")
@@ -357,6 +362,18 @@ class RunArtifact:
                 _validate_dataset_records(name, dataset.records)
         if self.trades.state is not ArtifactDatasetState.PRESENT:
             raise SpecValidationError("run artifact trades dataset must be present")
+        from ohlryn.backtest.report_chart_data import ChartData
+
+        charts = tuple(self.report_charts)
+        for chart in charts:
+            if type(chart) is not ChartData:
+                raise SpecValidationError("run artifact chart must be exact ChartData")
+            if (
+                chart.strategy_id not in self.manifest.strategy_fingerprints
+                or chart.pair not in self.manifest.data_fingerprints
+            ):
+                raise SpecValidationError("chart frame has no canonical strategy/input receipt")
+        object.__setattr__(self, "report_charts", charts)
 
     def serialized_files(self) -> Mapping[str, bytes]:
         """Return the canonical manifest and raw dataset payloads."""
@@ -430,6 +447,16 @@ class RunArtifact:
                     "availability": dataset.state,
                     "reason": dataset.reason,
                 }
+        if self.report_charts:
+            chart_descriptors = []
+            for chart in self.report_charts:
+                payload = chart.encoded()
+                descriptor = chart.descriptor(payload)
+                if descriptor["path"] in files:
+                    raise SpecValidationError("duplicate chart frame")
+                files[descriptor["path"]] = payload
+                chart_descriptors.append(descriptor)
+            manifest_payload["chart_frames"] = chart_descriptors
         manifest_payload["datasets"] = descriptors
         manifest_payload["artifact_content_fingerprint"] = _compute_artifact_content_fingerprint(
             manifest_payload
@@ -473,6 +500,7 @@ class LocalRunArtifactStore:
         artifact = RunArtifact(
             artifact.manifest,
             **{name: getattr(artifact, name) for name in _DATASET_NAMES},
+            report_charts=artifact.report_charts,
         )
         files = artifact.serialized_files()
         root = self.root

@@ -188,6 +188,7 @@ def build_engine_artifact(
             costs=ArtifactDataset.present(_cost_records(resolved_run_id, engine, trades)),
             liquidations=ArtifactDataset.present(_liquidation_records(resolved_run_id, trades)),
             orders=ArtifactDataset.present(_order_records(resolved_run_id, trades, engine)),
+            report_charts=tuple(getattr(engine, "report_charts", ())),
         )
     except SpecValidationError as exc:
         # The canonical record vocabulary is narrower than what the engine holds

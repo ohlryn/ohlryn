@@ -144,10 +144,21 @@ for internal resamples and auxiliary columns; historical native receipts retain
 full hash verification, including the trading-strategies redacted_22519de132dfa21e marker.
 Reopening without `--data` retains result analysis and reports why price
 charts are unavailable. Missing or changed inputs also state the reason.
-Strategy indicators, per-trade cost attribution and missing account marks are
-unavailable where not persisted; no strategy is rerun. Blank cells do not mean
-zero. The viewer never changes the original artifact/data, and requires neither
-Vector nor the original strategy workspace or its dependencies.
+New Python/native runs save the strategy's actual analyzed chart columns and
+runtime `charts` declarations, including scheduled parameters. Main/subplot line
+and scatter series have independent toggles; missing values remain gaps. Reopening
+these snapshots needs no strategy workspace.
+
+For historical native runs without snapshots, opt in with
+`ohlryn report <artifact> --open --data <root> --workspace <original-strategies>`.
+This requires the original provider archive in the uv cache, matching strategy
+sources, Git SDK history, and the Rust/maturin build tools. The viewer verifies the
+original implementation/source and all input receipts before calculating analysis
+columns in an isolated temporary bridge. It never replays trades. Changed or
+unverifiable sources/inputs show an unavailable reason; legacy Python runs lacking
+helper-version receipts also remain unavailable. The original artifact/data are
+read-only. Per-trade cost attribution and missing account marks remain unavailable
+where not persisted. Blank cells do not mean zero; Vector is not required.
 
 Automatic drawdown charts keep at most 2,000 points, preserving endpoints, asset
 extremes and the worst five episodes' exact peaks/troughs/recoveries with their

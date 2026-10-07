@@ -1203,3 +1203,19 @@ it('refits the full overview range even when no episode is selected', async () =
   fireEvent.click(screen.getByRole('button', { name: 'Full range' }))
   await waitFor(() => expect(chartMocks.fitContent).toHaveBeenCalled())
 })
+
+it('renders declared scatter indicators as points and keeps subplot placement', async () => {
+  vi.stubGlobal('fetch', vi.fn((input: RequestInfo | URL) => {
+    const name = new URL(String(input)).pathname.split('/').at(-1) as keyof typeof responses
+    const body = name === 'candles' ? { ...responses.candles,
+      charts: { main_plot: { ema: { type: 'scatter', color: '#123456' } }, sub_plots: { oscillator: { rsi: { type: 'line', color: '#654321' } } } },
+      data: responses.candles.data.map((row) => ({ ...row, ema: 99, rsi: 50 })) } : responses[name]
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(body) })
+  }))
+  render(<App />)
+  await screen.findByRole('heading', { name: 'MDD Analysis' })
+  fireEvent.click(screen.getByRole('tab', { name: 'Strategy Chart' }))
+  await screen.findAllByLabelText('BTC/USDT:USDT strategy chart')
+  expect(chartMocks.addSeries).toHaveBeenCalledWith('LineSeries', expect.objectContaining({ title: 'ema', lineVisible: false, pointMarkersVisible: true }), 0)
+  expect(chartMocks.addSeries).toHaveBeenCalledWith('LineSeries', expect.objectContaining({ title: 'rsi', lineVisible: true }), 1)
+})

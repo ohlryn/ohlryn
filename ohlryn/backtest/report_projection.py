@@ -16,6 +16,7 @@ import numpy as np
 import pandas as pd
 
 from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
+from ohlryn.backtest.artifacts import _thaw_json
 from ohlryn.backtest.report_definitions import _annualized_r_multiple, _r_multiple_distribution
 from ohlryn.backtest.report_summary import report_payload
 from ohlryn.backtest.reporting import (
@@ -52,15 +53,26 @@ def _number(query: dict[str, list[str]], key: str, default: int, minimum: int, m
 
 
 class ReportProjection:
-    def __init__(self, artifact: Path, *, data_dir: Path | None = None):
+    def __init__(
+        self, artifact: Path, *, data_dir: Path | None = None, workspace: Path | None = None
+    ):
         self.model = ArtifactReader().read(artifact)
         manifest = json.loads((artifact / "manifest.json").read_text("utf-8"))
         self.spec = manifest["spec"]
+        self.legacy_charts: Any = None
+        self.legacy_chart_error: str | None = None
+        self.workspace = workspace
+        self.raw_manifest = manifest
         self.data_dir = data_dir.resolve() if data_dir is not None else None
         self.strategies = {s["id"]: s for s in self.spec.get("strategies", [])}
         self.price_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
         self.summary_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
         self.data_fingerprints = manifest["data_fingerprints"]
+        self.artifact_path = artifact
+        self.chart_descriptors = {
+            (row["pair"], row["strategy_id"]): row for row in manifest.get("chart_frames", [])
+        }
+        self.chart_data_cache: dict[tuple[str, str], Any] = {}
         self.price_inputs = manifest.get("price_inputs", [])
         self.series_fingerprints = manifest.get("series_fingerprints", {})
         self.manifest: dict[str, Any] = {
@@ -81,8 +93,9 @@ class ReportProjection:
                 "Slippage is already in fill prices."
             ),
             "chart_support": (
-                "Verified run-input OHLCV only. Strategy indicators were not persisted "
-                "and are unavailable; strategy code is never rerun."
+                "Verified run-input OHLCV and recorded strategy chart values. Legacy analysis "
+                "requires explicitly selected original sources and matching receipts; "
+                "no trading replay."
             ),
         }
         self.orders_by_trade: dict[str, list[Any]] = {}
@@ -542,9 +555,11 @@ class ReportProjection:
                         indices[-1],
                         min(
                             indices,
-                            key=lambda i: points[i]["drawdown_pct"]
-                            if points[i]["drawdown_pct"] is not None
-                            else 0,
+                            key=lambda i: (
+                                points[i]["drawdown_pct"]
+                                if points[i]["drawdown_pct"] is not None
+                                else 0
+                            ),
                         ),
                         min(indices, key=lambda i: points[i]["value"]),
                         max(indices, key=lambda i: points[i]["value"]),
@@ -576,6 +591,36 @@ class ReportProjection:
         if key not in self.price_cache:
             self.price_cache[key] = self._load_prices(pair, strategy)
         all_records = self.price_cache[key]
+        chart = None
+        if key in self.chart_descriptors:
+            if key not in self.chart_data_cache:
+                from ohlryn.backtest.report_chart_data import read_chart_data
+
+                self.chart_data_cache[key] = read_chart_data(
+                    self.artifact_path, self.chart_descriptors[key]
+                )
+                self.chart_data_cache[key].merge(all_records)
+            chart = self.chart_data_cache[key]
+        indicator_reason = None
+        if chart is None and self.workspace is not None and self.data_dir is not None:
+            if self.legacy_chart_error is None:
+                try:
+                    if self.legacy_charts is None:
+                        from ohlryn.backtest.report_chart_restore import LegacyChartRestore
+
+                        self.legacy_charts = LegacyChartRestore(
+                            self.raw_manifest,
+                            self.workspace,
+                            self.data_dir,
+                            self.manifest["start_date"],
+                            self.manifest["end_date"],
+                        )
+                    chart = self.legacy_charts.read(pair, sid)
+                    if chart is not None:
+                        chart.merge(all_records)
+                except (ValueError, OSError, KeyError) as error:
+                    self.legacy_chart_error = str(error)
+            indicator_reason = self.legacy_chart_error
         records = all_records
         before = query.get("before", [None])[0]
         after = query.get("after", [None])[0]
@@ -616,7 +661,14 @@ class ReportProjection:
             "pair": pair,
             "strategy": sid,
             "timeframe": strategy["timeframe"],
-            "charts": {},
+            "charts": _thaw_json(chart.charts) if chart is not None else {},
+            "indicator_unavailable": dict(chart.unavailable)
+            if chart is not None
+            else {
+                "*": indicator_reason
+                or "Analysis values were not persisted; "
+                "provide --workspace to verify original sources."
+            },
             "data": page,
             "has_more": has_older,
             "next_before": page[0]["timestamp"] if has_older else None,

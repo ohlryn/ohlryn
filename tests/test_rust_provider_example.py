@@ -317,3 +317,46 @@ def test_selector_only_cli_runs_on_both_backends_with_fixed_cohort_parity(
     assert np.asarray(artifacts["rust", "dynamic"].equity.equity) == pytest.approx(
         artifacts["python", "dynamic"].equity.equity, rel=1e-9, abs=1e-8
     )
+
+
+def test_native_run_publishes_actual_indicator_columns_and_dynamic_charts(installed, tmp_path):
+    import shutil
+
+    from ohlryn.backtest.report_projection import ReportProjection
+
+    document = _document()
+    workspace = tmp_path / "workspace"
+    shutil.copytree(EXAMPLE.parent / "guide-walkthrough/workspace", workspace)
+    source = workspace / "strategies/crossover.py"
+    source.write_text(
+        source.read_text().replace(
+            "    can_short = False",
+            """    async def bot_start(self):
+        self.charts = {'main_plot': {'fast_ma': {'type': 'line', 'color': 'blue'}},
+                       'sub_plots': {'slow': {'slow_ma': {'type': 'scatter', 'color': 'orange'}}}}
+    can_short = False""",
+            1,
+        )
+    )
+    document["workspace"]["path"] = str(workspace)
+    native = _run(document, tmp_path / "rust", "rust")
+    assert native.report_charts
+    projection = ReportProjection(tmp_path / "rust/parity", data_dir=DATA)
+    payload = projection.candles(
+        {"pair": ["DEMO/USDT"], "strategy": ["crossover-spot"], "limit": ["1000"]}
+    )
+    assert payload["charts"]["main_plot"]["fast_ma"]["color"] == "blue"
+    assert any(row.get("fast_ma") is not None for row in payload["data"])
+    python = _run(document, tmp_path / "python", "python")
+    expected = ReportProjection(tmp_path / "python/parity", data_dir=DATA).candles(
+        {"pair": ["DEMO/USDT"], "strategy": ["crossover-spot"], "limit": ["1000"]}
+    )
+    for actual, want in zip(payload["data"], expected["data"], strict=True):
+        assert actual["timestamp"] == want["timestamp"]
+        for name in ("fast_ma", "slow_ma"):
+            assert actual.get(name) == pytest.approx(want.get(name), nan_ok=True)
+    for name in ("trades", "equity", "orders", "costs", "liquidations"):
+        for left, right in zip(
+            getattr(native, name).records, getattr(python, name).records, strict=True
+        ):
+            assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8)

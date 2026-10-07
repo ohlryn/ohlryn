@@ -19,8 +19,10 @@ from ohlryn.backtest.report_projection import ReportProjection
 
 
 class ReportSession:
-    def __init__(self, artifact: Path, *, data_dir: Path | None = None):
-        self.projection = ReportProjection(Path(artifact), data_dir=data_dir)
+    def __init__(
+        self, artifact: Path, *, data_dir: Path | None = None, workspace: Path | None = None
+    ):
+        self.projection = ReportProjection(Path(artifact), data_dir=data_dir, workspace=workspace)
         self.token = secrets.token_urlsafe(24)
         self.server: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
@@ -134,6 +136,8 @@ class ReportSession:
             if self.thread is not None:
                 self.thread.join(timeout=5)
             self.server = None
+        if self.projection.legacy_charts is not None:
+            self.projection.legacy_charts.close()
         self.stopped.set()
 
     def __enter__(self) -> ReportSession:
@@ -144,10 +148,15 @@ class ReportSession:
 
 
 def open_report_session(
-    artifact: Path, *, data_dir: Path | None = None, browser_opener=None, no_browser: bool = False
+    artifact: Path,
+    *,
+    data_dir: Path | None = None,
+    workspace: Path | None = None,
+    browser_opener=None,
+    no_browser: bool = False,
 ) -> None:  # type: ignore[no-untyped-def]
     """Serve until Ctrl-C; opener failure closes only the viewer, never the run."""
-    with ReportSession(artifact, data_dir=data_dir) as session:
+    with ReportSession(artifact, data_dir=data_dir, workspace=workspace) as session:
         print(f"Report URL: {session.url}", flush=True)
         print("Local report session: press Ctrl-C to close.", flush=True)
         headless = sys.platform not in {"darwin", "win32"} and not (

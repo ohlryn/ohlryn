@@ -256,6 +256,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     report.add_argument("--open", action="store_true", help="Open the local interactive viewer.")
     report.add_argument(
+        "--workspace",
+        type=Path,
+        help="Opt in to verified original-source indicator analysis for legacy runs.",
+    )
+    report.add_argument(
         "--data",
         type=Path,
         help="Original candle input root for verified price charts with --open.",
@@ -1831,7 +1836,11 @@ def run_backtest_command(args: argparse.Namespace) -> int:
 
 
 def _open_completed_report(
-    artifact: Path, *, data_dir: Path | None = None, no_browser: bool = False
+    artifact: Path,
+    *,
+    data_dir: Path | None = None,
+    no_browser: bool = False,
+    workspace: Path | None = None,
 ) -> None:
     import shlex
 
@@ -1840,9 +1849,11 @@ def _open_completed_report(
     retry = ["ohlryn", "report", str(artifact.resolve()), "--open"]
     if data_dir is not None:
         retry.extend(["--data", str(data_dir.resolve())])
+    if workspace is not None:
+        retry.extend(["--workspace", str(workspace.resolve())])
     print(f"Reopen report: {shlex.join(retry)}", flush=True)
     try:
-        open_report_session(artifact, data_dir=data_dir, no_browser=no_browser)
+        open_report_session(artifact, data_dir=data_dir, no_browser=no_browser, workspace=workspace)
     except Exception as exc:  # noqa: BLE001 - viewer failure cannot undo publication
         print(
             f"report viewer error: {exc}; completed artifact: {artifact.resolve()}", file=sys.stderr
@@ -1893,8 +1904,8 @@ def run_report_command(args: argparse.Namespace) -> int:
             "report error: --open cannot be combined with --list or --definition", file=sys.stderr
         )
         return 2
-    if not args.open and (args.data is not None or args.no_browser):
-        print("report error: --data and --no-browser require --open", file=sys.stderr)
+    if not args.open and (args.data is not None or args.no_browser or args.workspace is not None):
+        print("report error: --data, --workspace and --no-browser require --open", file=sys.stderr)
         return 2
     if args.list:
         for definition_id in REPORT_DEFINITIONS.definition_ids():
@@ -1912,7 +1923,9 @@ def run_report_command(args: argparse.Namespace) -> int:
         except _report_boundary_errors() as exc:
             print(f"report error: {exc}", file=sys.stderr)
             return 2
-        _open_completed_report(args.artifact, data_dir=args.data, no_browser=args.no_browser)
+        _open_completed_report(
+            args.artifact, data_dir=args.data, no_browser=args.no_browser, workspace=args.workspace
+        )
         return 0
     try:
         model = ArtifactReader().read(args.artifact)

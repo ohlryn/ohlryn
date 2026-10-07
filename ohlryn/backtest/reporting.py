@@ -75,6 +75,7 @@ _V1_MANIFEST_KEYS = {
 _V1_OPTIONAL_MANIFEST_KEYS = {
     "series_fingerprints",
     "price_inputs",
+    "chart_frames",
     "backend",
     "build_attestation",
     "schedule_sources",
@@ -746,7 +747,18 @@ def _read_v1(
         raise SpecValidationError("run artifact v1 datasets must be known")
     if not set(_REQUIRED_DATASET_NAMES) <= set(descriptors):
         raise SpecValidationError("run artifact v1 datasets must index trades and equity")
-    _validate_v1_layout(path, descriptors)
+    from ohlryn.backtest.report_chart_data import validate_chart_descriptors
+
+    charts = validate_chart_descriptors(manifest.get("chart_frames", []))
+    _validate_v1_layout(path, descriptors, {Path(chart["path"]).name for chart in charts})
+    for chart in charts:
+        chart_path = path / chart["path"]
+        bound = max(2_000_000, chart["row_count"] * (len(chart["fields"]) + 1) * 32 + 2_000_000)
+        if (
+            chart_path.stat().st_size > bound
+            or hashlib.sha256(_read_regular_file(chart_path)).hexdigest() != chart["sha256"]
+        ):
+            raise SpecValidationError("chart frame does not match its canonical receipt")
 
     payloads: dict[str, list[Any]] = {}
     equity: ArtifactEquityColumns | None = None
@@ -818,6 +830,7 @@ def _read_v1(
 def _validate_v1_layout(
     artifact_path: Path,
     descriptors: Mapping[str, Any],
+    chart_files: set[str] | None = None,
 ) -> None:
     if {entry.name for entry in artifact_path.iterdir()} != {"manifest.json", "data"}:
         raise SpecValidationError("run artifact v1 layout contains unexpected entries")
@@ -831,6 +844,7 @@ def _validate_v1_layout(
         for name, descriptor in descriptors.items()
         if isinstance(descriptor, Mapping) and descriptor.get("availability") == "present"
     }
+    expected_files.update(chart_files or ())
     entries = tuple(data_path.iterdir())
     if {entry.name for entry in entries} != expected_files:
         raise SpecValidationError("run artifact v1 layout does not match content index")

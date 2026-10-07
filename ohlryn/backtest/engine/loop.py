@@ -1488,6 +1488,25 @@ class Backtester:
             if progress_callback:
                 progress_callback(i + 1, len(keys), "Loading data and calculating indicators...")
 
+        from ohlryn.backtest.report_chart_data import capture_chart_data
+
+        self.report_charts = []
+        for (pair, sid), frame in dataframes.items():
+            strategy = self.strategy_map[(pair, sid)]
+            if not strategy.charts:
+                continue
+            scheduled = []
+            if strategy.param_schedule:
+                for window, key in zip(
+                    strategy.param_schedule, _schedule_set_keys[(sid, pair)], strict=True
+                ):
+                    scheduled.append(
+                        (window["start"], window["end"], _indicator_dfs[(sid, pair, key)])
+                    )
+            self.report_charts.append(
+                capture_chart_data(sid, pair, strategy.timeframe, strategy.charts, frame, scheduled)
+            )
+
         if session:
             session.analyzed_frames = {
                 **{str(key): frame for key, frame in dataframes.items()},

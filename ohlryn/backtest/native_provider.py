@@ -83,6 +83,7 @@ class NativeRun:
     assembled: Any
     series_fingerprints: dict[str, str]
     price_inputs: list[dict[str, Any]] = field(default_factory=list)
+    report_charts: tuple[Any, ...] = field(default_factory=tuple, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -238,7 +239,7 @@ class NativeBackend:
         }
 
     def run(self, request: BacktestRequest) -> RunArtifact:
-        return self.artifact(request, self.execute(request))
+        return self.artifact(request, self.execute(request, capture_report_charts=True))
 
     def artifact(self, request: BacktestRequest, native: NativeRun) -> RunArtifact:
         """Project one native execution of `request` into the canonical run artifact."""
@@ -288,10 +289,15 @@ class NativeBackend:
             ),
             orders=ArtifactDataset.present(_order_records(request.run_id, trades)),
             liquidations=ArtifactDataset.present(_liquidation_records(request.run_id, trades)),
+            report_charts=native.report_charts,
         )
 
     def execute(
-        self, request: BacktestRequest, *, strategy_catalog: WorkspaceCatalog | None = None
+        self,
+        request: BacktestRequest,
+        *,
+        strategy_catalog: WorkspaceCatalog | None = None,
+        capture_report_charts: bool = False,
     ) -> NativeRun:
         """Validate, resolve and run natively without projecting an artifact.
 
@@ -302,12 +308,37 @@ class NativeBackend:
         caller that assembles many runs from one workspace.
         """
         native_input, assembled, series_fingerprints = self._resolve(request, strategy_catalog)
-        trades, equity, data_fingerprints, funding_events = self._native.run_resolved(
+        from ohlryn.backtest.report_chart_data import (
+            chart_names,
+            producer_chart_declarations,
+            unpack_native_charts,
+        )
+
+        declarations = producer_chart_declarations(assembled) if capture_report_charts else {}
+        report_charts: tuple[Any, ...] = ()
+        args = (
             json.dumps(native_input.run, allow_nan=False),
             native_input.candles,
             native_input.funding,
             native_input.series,
         )
+        if declarations:
+            if not hasattr(self._native, "run_resolved_with_charts"):
+                raise BackendError(
+                    "invalid_result",
+                    "Native provider needs rebuilding to publish analyzed chart values",
+                )
+            requested: dict[str, list[str]] = {}
+            for (_, sid), charts in declarations.items():
+                requested[sid] = list(
+                    dict.fromkeys([*requested.get(sid, []), *chart_names(charts)])
+                )
+            trades, equity, data_fingerprints, funding_events, metadata, packed = (
+                self._native.run_resolved_with_charts(*args, json.dumps(requested, allow_nan=False))
+            )
+            report_charts = unpack_native_charts(metadata, packed, declarations, data_fingerprints)
+        else:
+            trades, equity, data_fingerprints, funding_events = self._native.run_resolved(*args)
         if len(equity) % (8 * len(_EQUITY_COLUMNS)):
             raise BackendError(
                 "invalid_result", "native equity is not a whole number of column rows"
@@ -324,6 +355,7 @@ class NativeBackend:
             assembled=assembled,
             series_fingerprints=series_fingerprints,
             price_inputs=native_input.price_inputs,
+            report_charts=report_charts,
         )
 
     def schedulable_keys(self, class_name: str, fixed_params: Mapping[str, Any]) -> tuple[str, ...]:

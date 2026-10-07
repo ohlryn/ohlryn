@@ -121,6 +121,16 @@ reconstruct `ohlryn.native.inputs.v1` from the original stored values, without
 loading strategy code. It leaves historical manifests and candle digest domains
 unchanged; old artifacts are never rewritten.
 
+
+Optional `chart_frames` descriptors bind producer-analyzed chart snapshots to the
+same content fingerprint. Each strategy/pair/timeframe descriptor records the
+runtime main/subplot declarations, numeric fields, unavailable reasons, row count,
+canonical `data/chart-<identity-sha256>.parquet` path and SHA-256. Files contain UTC
+microsecond timestamps and nullable Float64 columns. Values come from the actual
+analyzed frames, including parameter windows and the final held window; the viewer
+aligns exact timestamps with independently verified OHLCV. Historical manifests
+without this additive field remain valid. Snapshots do not alter execution ledgers.
+
 `manifest_fingerprint` separately hashes the final `manifest.json` bytes.
 `artifact_content_fingerprint` is the raw source key for a rebuilt report;
 `generic-summary` version `1` is the separate report-definition key.

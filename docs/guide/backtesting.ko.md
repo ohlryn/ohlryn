@@ -131,9 +131,19 @@ run 입력만 읽고 warm-up/informative frame을 포함해 producer별 계약�
 기록합니다. 기존 native receipt도 trading-strategies redacted_22519de132dfa21e의 내부 marker를 포함해
 원본 hash를 검증합니다.
 재열기에 `--data`가 없거나 입력이 변경/누락되면 가격 차트 불가 이유를 표시합니다.
-저장되지 않은 전략 지표·거래별 비용 귀속·account mark는 unavailable이며,
-빈 칸은 0이 아닙니다. 전략 재실행이나 원본 artifact/data 수정은 없고 Vector 및
-원래 전략 workspace/runtime 설치도 필요하지 않습니다.
+새 Python/native run은 실제 분석 프레임의 지표와 runtime `charts` 선언을 저장합니다.
+스케줄 파라미터를 적용한 값이며 main/subplot의 line·scatter를 개별 토글할 수 있습니다.
+결측은 차트의 빈 구간으로 남기고 저장된 지표를 재열 때 전략 workspace는 필요 없습니다.
+
+지표를 저장하지 않은 과거 native run은
+`ohlryn report <artifact> --open --data <root> --workspace <original-strategies>`로
+복원을 선택할 수 있습니다. uv cache의 원본 provider archive, 동일한 전략 source,
+Git SDK 이력과 Rust/maturin 빌드 도구가 필요합니다. 원본 구현·source와 전체 입력 지문을
+검증한 뒤 임시 bridge에서 분석 column만 계산하며 거래를 다시 실행하지 않습니다.
+source/입력이 다르거나 검증할 근거가 없으면 unavailable 이유를 표시합니다.
+helper version을 기록하지 않은 과거 Python run도 복원하지 않습니다.
+원본 artifact/data는 수정하지 않습니다. 저장되지 않은 거래별 비용 귀속·account mark는
+계속 unavailable이고 빈 칸은 0이 아닙니다. Vector는 필요하지 않습니다.
 
 자동 낙폭 차트는 최대 2,000점을 보내며 양 끝, 자산 극값, 가장 큰 낙폭 5개의 정확한
 peak/trough/recovery와 원래 HWM을 보존합니다. 기본 marker는 큰 낙폭 3개만 표시하고,

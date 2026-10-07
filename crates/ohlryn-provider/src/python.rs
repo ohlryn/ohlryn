@@ -19,19 +19,21 @@ use crate::{Catalog, Strategy};
 static CATALOG: OnceLock<Catalog> = OnceLock::new();
 
 fn catalog() -> PyResult<&'static Catalog> {
-    CATALOG.get().ok_or_else(|| PyRuntimeError::new_err("the provider module has no strategy catalog"))
+    CATALOG
+        .get()
+        .ok_or_else(|| PyRuntimeError::new_err("the provider module has no strategy catalog"))
 }
 
 fn strategy(name: &str) -> PyResult<&'static Strategy> {
     catalog()?.get(name).map_err(PyValueError::new_err)
 }
 
-fn instance(
-    name: &str,
-    parameters: &str,
-) -> PyResult<Box<dyn ohlryn_engine::strategy::IStrategy>> {
-    let params = serde_json::from_str(parameters).map_err(|e| PyValueError::new_err(format!("{e}")))?;
-    catalog()?.create(name, &params).map_err(PyValueError::new_err)
+fn instance(name: &str, parameters: &str) -> PyResult<Box<dyn ohlryn_engine::strategy::IStrategy>> {
+    let params =
+        serde_json::from_str(parameters).map_err(|e| PyValueError::new_err(format!("{e}")))?;
+    catalog()?
+        .create(name, &params)
+        .map_err(PyValueError::new_err)
 }
 
 fn raise(error: run::Error) -> PyErr {
@@ -55,7 +57,9 @@ pub fn export(
 ) -> PyResult<()> {
     let built = Catalog::new(strategies).map_err(PyValueError::new_err)?;
     if CATALOG.set(built).is_err() {
-        return Err(PyRuntimeError::new_err("the provider module was initialized twice"));
+        return Err(PyRuntimeError::new_err(
+            "the provider module was initialized twice",
+        ));
     }
     m.add("SOURCE_SHA256", source_sha256)?;
     m.add("OHLRYN_BUILD", ohlryn_build)?;
@@ -69,6 +73,8 @@ pub fn export(
     m.add_function(wrap_pyfunction!(native_can_short, m)?)?;
     m.add_function(wrap_pyfunction!(native_portfolio_rebalance_enable, m)?)?;
     m.add_function(wrap_pyfunction!(run_resolved, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_resolved, m)?)?;
+    m.add_function(wrap_pyfunction!(run_resolved_with_charts, m)?)?;
     m.add_function(wrap_pyfunction!(run_resolved_variants, m)?)?;
     Ok(())
 }
@@ -95,22 +101,36 @@ fn native_auxiliary_series(name: &str) -> PyResult<Vec<&'static str>> {
 
 #[pyfunction]
 fn native_timeframes(name: &str) -> PyResult<Option<Vec<&'static str>>> {
-    Ok(strategy(name)?.timeframes.map(|timeframes| timeframes.to_vec()))
+    Ok(strategy(name)?
+        .timeframes
+        .map(|timeframes| timeframes.to_vec()))
 }
 
 #[pyfunction]
 fn native_informative_timeframes(name: &str, parameters: &str) -> PyResult<Vec<String>> {
-    Ok(instance(name, parameters)?.informative_timeframes().iter().map(|s| s.to_string()).collect())
+    Ok(instance(name, parameters)?
+        .informative_timeframes()
+        .iter()
+        .map(|s| s.to_string())
+        .collect())
 }
 
 #[pyfunction]
 fn native_resampled_timeframes(name: &str, parameters: &str) -> PyResult<Vec<String>> {
-    Ok(instance(name, parameters)?.resampled_informative_timeframes().iter().map(|s| s.to_string()).collect())
+    Ok(instance(name, parameters)?
+        .resampled_informative_timeframes()
+        .iter()
+        .map(|s| s.to_string())
+        .collect())
 }
 
 #[pyfunction]
 fn native_schedulable_keys(name: &str, parameters: &str) -> PyResult<Vec<String>> {
-    Ok(instance(name, parameters)?.schedulable_keys().iter().map(|s| s.to_string()).collect())
+    Ok(instance(name, parameters)?
+        .schedulable_keys()
+        .iter()
+        .map(|s| s.to_string())
+        .collect())
 }
 
 #[pyfunction]
@@ -123,9 +143,15 @@ fn native_portfolio_rebalance_enable(name: &str, parameters: &str) -> PyResult<b
     Ok(instance(name, parameters)?.portfolio_rebalance_enable())
 }
 
-fn column<T: Element + Copy>(py: Python<'_>, buffer: &PyBuffer<T>, label: &str) -> PyResult<Vec<T>> {
+fn column<T: Element + Copy>(
+    py: Python<'_>,
+    buffer: &PyBuffer<T>,
+    label: &str,
+) -> PyResult<Vec<T>> {
     if buffer.dimensions() != 1 {
-        return Err(PyValueError::new_err(format!("{label} must be a one-dimensional column")));
+        return Err(PyValueError::new_err(format!(
+            "{label} must be a one-dimensional column"
+        )));
     }
     // PyO3 checks the element kind and size but reads the bytes in native order: a `>f8`
     // column would decode as other numbers without an error, so the byte order is checked here.
@@ -135,7 +161,9 @@ fn column<T: Element + Copy>(py: Python<'_>, buffer: &PyBuffer<T>, label: &str) 
         _ => false,
     };
     if foreign {
-        return Err(PyValueError::new_err(format!("{label} must be in native byte order")));
+        return Err(PyValueError::new_err(format!(
+            "{label} must be in native byte order"
+        )));
     }
     buffer.to_vec(py)
 }
@@ -170,28 +198,34 @@ fn inputs(
 ) -> PyResult<Inputs> {
     let candles = candles
         .into_iter()
-        .map(|(entry, pair, timeframe, timestamps, open, high, low, close, volume)| {
-            let label = format!("{pair} {}", timeframe.as_deref().unwrap_or("base"));
-            Ok(CandleInput {
-                entry,
-                candles: Candles {
-                    timestamps: column(py, &timestamps, &label)?,
-                    open: column(py, &open, &label)?,
-                    high: column(py, &high, &label)?,
-                    low: column(py, &low, &label)?,
-                    close: column(py, &close, &label)?,
-                    volume: column(py, &volume, &label)?,
-                },
-                pair,
-                timeframe,
-            })
-        })
+        .map(
+            |(entry, pair, timeframe, timestamps, open, high, low, close, volume)| {
+                let label = format!("{pair} {}", timeframe.as_deref().unwrap_or("base"));
+                Ok(CandleInput {
+                    entry,
+                    candles: Candles {
+                        timestamps: column(py, &timestamps, &label)?,
+                        open: column(py, &open, &label)?,
+                        high: column(py, &high, &label)?,
+                        low: column(py, &low, &label)?,
+                        close: column(py, &close, &label)?,
+                        volume: column(py, &volume, &label)?,
+                    },
+                    pair,
+                    timeframe,
+                })
+            },
+        )
         .collect::<PyResult<_>>()?;
     let funding = funding
         .into_iter()
         .map(|(pair, timestamps, rates)| {
             let label = format!("{pair} funding");
-            Ok(FundingInput { timestamps: column(py, &timestamps, &label)?, rates: column(py, &rates, &label)?, pair })
+            Ok(FundingInput {
+                timestamps: column(py, &timestamps, &label)?,
+                rates: column(py, &rates, &label)?,
+                pair,
+            })
         })
         .collect::<PyResult<_>>()?;
     let series = series
@@ -222,8 +256,14 @@ fn run_resolved(
 ) -> PyResult<(String, Py<PyBytes>, BTreeMap<String, String>, String)> {
     let catalog = catalog()?;
     let (candles, funding, series) = inputs(py, candles, funding, series)?;
-    let output = run::run_resolved(catalog, resolved_json, candles, funding, series).map_err(raise)?;
-    Ok((output.trades, PyBytes::new(py, &output.equity).unbind(), output.data_fingerprints, output.funding_events))
+    let output =
+        run::run_resolved(catalog, resolved_json, candles, funding, series).map_err(raise)?;
+    Ok((
+        output.trades,
+        PyBytes::new(py, &output.equity).unbind(),
+        output.data_fingerprints,
+        output.funding_events,
+    ))
 }
 
 /// Research variants: each variant's trades JSON, their equity packed in
@@ -239,7 +279,102 @@ fn run_resolved_variants(
     let catalog = catalog()?;
     let (candles, funding, series) = inputs(py, candles, funding, series)?;
     let output = py
-        .allow_threads(|| run::run_resolved_variants(catalog, resolved_json, candles, funding, series))
+        .allow_threads(|| {
+            run::run_resolved_variants(catalog, resolved_json, candles, funding, series)
+        })
         .map_err(raise)?;
-    Ok((output.trades, PyBytes::new(py, &output.equity).unbind(), output.lengths))
+    Ok((
+        output.trades,
+        PyBytes::new(py, &output.equity).unbind(),
+        output.lengths,
+    ))
+}
+
+fn packed_analysis(py: Python<'_>, output: run::AnalysisOutput) -> PyResult<(String, Py<PyBytes>)> {
+    let mut packed = Vec::new();
+    let mut frames = Vec::new();
+    for frame in output.frames {
+        let names: Vec<_> = frame.columns.keys().cloned().collect();
+        frames.push(
+            serde_json::json!({"strategy_id":frame.strategy_id,"pair":frame.pair,
+            "timeframe":frame.timeframe,"row_count":frame.timestamps.len(),"fields":names}),
+        );
+        for time in frame.timestamps {
+            packed.extend_from_slice(&time.to_le_bytes());
+        }
+        for values in frame.columns.values() {
+            for value in values {
+                packed.extend_from_slice(&value.to_bits().to_le_bytes());
+            }
+        }
+    }
+    let metadata =
+        serde_json::json!({"frames":frames,"data_fingerprints":output.data_fingerprints});
+    Ok((metadata.to_string(), PyBytes::new(py, &packed).unbind()))
+}
+
+/// Exactly the production analysis path, without trading or account simulation.
+#[pyfunction]
+fn analyze_resolved(
+    py: Python<'_>,
+    resolved_json: &str,
+    candles: Vec<CandleColumns>,
+    series: Vec<SeriesColumns>,
+    requested_json: &str,
+) -> PyResult<(String, Py<PyBytes>)> {
+    let requested =
+        serde_json::from_str(requested_json).map_err(|e| PyValueError::new_err(format!("{e}")))?;
+    let (candles, _, series) = inputs(py, candles, Vec::new(), series)?;
+    let catalog = catalog()?;
+    let output = py
+        .allow_threads(|| {
+            run::analyze_resolved(catalog, resolved_json, candles, series, &requested)
+        })
+        .map_err(raise)?;
+    packed_analysis(py, output)
+}
+
+#[pyfunction]
+fn run_resolved_with_charts(
+    py: Python<'_>,
+    resolved_json: &str,
+    candles: Vec<CandleColumns>,
+    funding: Vec<FundingColumns>,
+    series: Vec<SeriesColumns>,
+    requested_json: &str,
+) -> PyResult<(
+    String,
+    Py<PyBytes>,
+    BTreeMap<String, String>,
+    String,
+    String,
+    Py<PyBytes>,
+)> {
+    let requested =
+        serde_json::from_str(requested_json).map_err(|e| PyValueError::new_err(format!("{e}")))?;
+    let (candles, funding, series) = inputs(py, candles, funding, series)?;
+    let output = run::run_resolved_with_charts(
+        catalog()?,
+        resolved_json,
+        candles,
+        funding,
+        series,
+        &requested,
+    )
+    .map_err(raise)?;
+    let (metadata, packed) = packed_analysis(
+        py,
+        output.analysis.unwrap_or(run::AnalysisOutput {
+            frames: Vec::new(),
+            data_fingerprints: output.data_fingerprints.clone(),
+        }),
+    )?;
+    Ok((
+        output.trades,
+        PyBytes::new(py, &output.equity).unbind(),
+        output.data_fingerprints,
+        output.funding_events,
+        metadata,
+        packed,
+    ))
 }

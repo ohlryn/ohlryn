@@ -87,15 +87,17 @@ type Candle = {
   volume?: number
   [key: string]: string | number | null | undefined
 }
+type IndicatorConfig = { color?: string; width?: number; type?: string }
 type ChartPayload = {
   pair: string
   strategy: string
   timeframe: string
   charts: {
-    main_plot?: Record<string, { color?: string; width?: number }>
-    sub_plots?: Record<string, Record<string, { color?: string; width?: number }>>
+    main_plot?: Record<string, IndicatorConfig>
+    sub_plots?: Record<string, Record<string, IndicatorConfig>>
   }
   data: Candle[]
+  indicator_unavailable?: Record<string, string>
   has_more: boolean
   has_newer?: boolean
   next_after?: string | null
@@ -696,7 +698,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     const subSeries = Object.values(payload.charts.sub_plots ?? {}).flatMap((pane, paneIndex) =>
       pane && typeof pane === 'object' ? Object.keys(pane).map((name) => ({ name, paneIndex: paneIndex + 1 })) : [],
     )
-    const configs = new Map<string, { color?: string; width?: number }>([
+    const configs = new Map<string, IndicatorConfig>([
       ...Object.entries(payload.charts.main_plot ?? {}),
       ...Object.values(payload.charts.sub_plots ?? {}).flatMap((pane) => Object.entries(pane ?? {})),
     ])
@@ -705,7 +707,12 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       .forEach(({ name, paneIndex }) => {
       const config = configs.get(name) ?? {}
       const width = Math.max(1, Math.min(4, Math.round(config.width ?? (paneIndex === 0 ? 1 : 2)))) as 1 | 2 | 3 | 4
-      const series = instance.addSeries(LineSeries, {
+      const kind = config.type ?? 'line'
+      if (!['line', 'scatter', 'histogram'].includes(kind)) return
+      const series = instance.addSeries(kind === 'histogram' ? HistogramSeries : LineSeries, {
+        lineVisible: kind !== 'scatter',
+        pointMarkersVisible: kind === 'scatter',
+        pointMarkersRadius: width,
         color: config.color ?? '#ef4444',
         lineWidth: width,
         title: name,
@@ -715,7 +722,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       series.setData(payload.data.flatMap((point) => {
         const time = timeValue(point.timestamp)
         const value = point[name]
-        return time !== null && typeof value === 'number' ? [{ time, value }] : []
+        return time === null ? [] : typeof value === 'number' && Number.isFinite(value) ? [{ time, value }] : [{ time }]
       }))
     })
     type PendingMarker = {
@@ -1068,12 +1075,13 @@ function CandlePanel({ pair, strategy, syncGroup, timezone, hiddenIndicators, on
         {comparison && <button type="button" className={focused ? 'active' : ''} aria-label={`Focus ${pair} · ${strategy} chart`} aria-pressed={focused} onClick={onFocus}>Focus</button>}
       </div></div>
       {!visible ? <div className="empty">Chart loads when it approaches the viewport.</div> : error ? <div className="empty error"><span>{error}</span><button type="button" className="retry" onClick={() => load()}>Retry chart</button></div> : !payload ? <div className="empty">Loading chart…</div> : <>
+        {Object.entries(payload.indicator_unavailable ?? {}).length > 0 && <p role="status">{Object.entries(payload.indicator_unavailable ?? {}).map(([name, reason]) => `${name}: ${reason}`).join(' · ')}</p>}
         <div className="chart-meta">
           <div className="chart-stats">{payload.trade_summary.trade_count.toLocaleString()} {payload.trade_summary.trade_count === 1 ? 'trade' : 'trades'} · {valueText(payload.trade_summary.win_rate_pct, '%')} win · {valueText(payload.trade_summary.total_pnl)} PnL ({valueText(payload.trade_summary.total_pnl_pct, '%')})</div>
           {indicatorNames.length > 0 && <div className="indicator-toggles" aria-label={`${pair} indicators`}>{indicatorNames.map((name) => {
             const visible = !strategyHiddenIndicators.has(name)
             const color = indicatorConfigs.get(name)?.color ?? '#ef4444'
-            return <button type="button" aria-label={`Toggle indicator ${name}`} aria-pressed={visible} className={visible ? 'active' : ''} onClick={() => onToggleIndicator(strategy, name)} key={name}><span style={{ backgroundColor: color }} />{name}</button>
+            return <button type="button" title={payload.indicator_unavailable?.[name]} disabled={Boolean(payload.indicator_unavailable?.[name])} aria-label={`Toggle indicator ${name}`} aria-pressed={visible} className={visible ? 'active' : ''} onClick={() => onToggleIndicator(strategy, name)} key={name}><span style={{ backgroundColor: color }} />{name}</button>
           })}</div>}
         </div>
         <CandleChart payload={payload} chartId={`${pair}-${strategy}`} syncGroup={syncGroup} onTradeSelect={selectTrade} onNeedEarlier={loadEarlier} onNeedNewer={loadNewer} hasNewer={hasNewer} timezone={timezone} hiddenIndicators={strategyHiddenIndicators} comparison={comparison} />

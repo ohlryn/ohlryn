@@ -259,6 +259,11 @@ pub fn schedule_variant_params(
         .collect())
 }
 
+/// The same analyzed-frame key used by execution for one schedule entry.
+pub fn schedule_frame_key(strategy: &dyn IStrategy, schedule: &[ParamScheduleEntry], params: &serde_json::Value) -> String {
+    extract_set_key(params, &schedule_analyzed_keys(strategy, schedule))
+}
+
 /// The candidate keys in the schedule that affect the analyzed DataFrame.
 fn schedule_analyzed_keys(strategy: &dyn IStrategy, schedule: &[ParamScheduleEntry]) -> Vec<String> {
     let candidate_keys: Vec<String> = schedule
