@@ -8,6 +8,7 @@ const chartMocks = vi.hoisted(() => ({
   remove: vi.fn(),
   setMarkers: vi.fn(),
   markerCalls: [] as Array<Array<{ id?: string; text?: string }>>,
+  logicalRangeHandlers: [] as Array<(range: { from: number; to: number } | null) => void>,
   rangeHandlers: [] as Array<(range: { from: number; to: number } | null) => void>,
   setVisibleRange: vi.fn(),
   visibleRange: null as { from: number; to: number } | null,
@@ -39,8 +40,16 @@ vi.mock('lightweight-charts', () => ({
     let localCrosshairHandler: ((event: { time?: number }) => void) | null = null
     return ({
     addSeries: chartMocks.addSeries,
+    applyOptions: vi.fn((options) => chartMocks.chartOptions.push(options)),
+    removeSeries: vi.fn(),
+    panes: () => [{ setPreserveEmptyPane: vi.fn() }],
     timeScale: () => ({
       fitContent: chartMocks.fitContent,
+      subscribeVisibleLogicalRangeChange: vi.fn((handler) => chartMocks.logicalRangeHandlers.push(handler)),
+      unsubscribeVisibleLogicalRangeChange: vi.fn((handler) => {
+        const index = chartMocks.logicalRangeHandlers.indexOf(handler)
+        if (index >= 0) chartMocks.logicalRangeHandlers.splice(index, 1)
+      }),
       subscribeVisibleTimeRangeChange: vi.fn((handler) => { localRangeHandler = handler; chartMocks.rangeHandlers.push(handler) }),
       unsubscribeVisibleTimeRangeChange: vi.fn((handler) => {
         if (localRangeHandler === handler) localRangeHandler = null
@@ -48,6 +57,8 @@ vi.mock('lightweight-charts', () => ({
         if (index >= 0) chartMocks.rangeHandlers.splice(index, 1)
       }),
       setVisibleRange: chartMocks.setVisibleRange,
+      setVisibleLogicalRange: chartMocks.setVisibleRange,
+      getVisibleLogicalRange: vi.fn(() => null),
       getVisibleRange: vi.fn(() => chartMocks.visibleRange),
     }),
     subscribeClick: vi.fn((handler) => chartMocks.clickHandlers.push(handler)),
@@ -188,7 +199,9 @@ beforeEach(() => {
   window.history.replaceState(null, '', '/')
   chartMocks.setData.mockClear()
   chartMocks.addSeries.mockClear()
+  chartMocks.remove.mockClear()
   chartMocks.rangeHandlers.length = 0
+  chartMocks.logicalRangeHandlers.length = 0
   chartMocks.setVisibleRange.mockClear()
   chartMocks.visibleRange = null
   chartMocks.clickHandlers.length = 0
@@ -197,6 +210,7 @@ beforeEach(() => {
   chartMocks.clearCrosshairPosition.mockClear()
   chartMocks.fitContent.mockReset()
   chartMocks.markerCalls.length = 0
+  chartMocks.setMarkers.mockImplementation((markers) => chartMocks.markerCalls.push(markers))
   chartMocks.chartOptions.length = 0
   vi.stubGlobal(
     'fetch',
@@ -860,6 +874,7 @@ it('bounds the retained candle window while loading earlier pages', async () => 
   await screen.findByRole('heading', { name: /BTC\/USDT:USDT · alpha/ })
   await waitFor(() => expect(candleRequests).toHaveLength(1))
   await waitFor(() => expect(chartMocks.rangeHandlers).toHaveLength(1))
+  const initialSeriesCount = chartMocks.addSeries.mock.calls.length
   for (let pageIndex = 1; pageIndex < pages.length; pageIndex += 1) {
     const boundary = Date.parse(pages[pageIndex - 1][0]) / 1000
     fireEvent.pointerDown(screen.getByLabelText('BTC/USDT:USDT strategy chart'))
@@ -868,6 +883,8 @@ it('bounds the retained candle window while loading earlier pages', async () => 
     await waitFor(() => expect(candleData()?.some((point) => point.open === pages[pageIndex][1])).toBe(true))
   }
 
+  expect(chartMocks.remove).not.toHaveBeenCalled()
+  expect(chartMocks.addSeries).toHaveBeenCalledTimes(initialSeriesCount)
   expect(candleRequests).toEqual([null, pages[0][0], pages[1][0], pages[2][0]])
   await waitFor(() => expect(candleData()?.filter((point) => point.open !== undefined).map((point) => point.open)).toEqual([70, 80]))
 
@@ -1218,4 +1235,60 @@ it('renders declared scatter indicators as points and keeps subplot placement', 
   await screen.findAllByLabelText('BTC/USDT:USDT strategy chart')
   expect(chartMocks.addSeries).toHaveBeenCalledWith('LineSeries', expect.objectContaining({ title: 'ema', lineVisible: false, pointMarkersVisible: true }), 0)
   expect(chartMocks.addSeries).toHaveBeenCalledWith('LineSeries', expect.objectContaining({ title: 'rsi', lineVisible: true }), 1)
+})
+
+
+it('reuses date formatters during repeated chart tick formatting and preserves UTC/KST rollover', async () => {
+  window.history.replaceState(null, '', '/?tab=strategy&pairs=BTC%2FUSDT%3AUSDT&strategies=alpha')
+  const original = Intl.DateTimeFormat
+  const constructors = vi.spyOn(Intl, 'DateTimeFormat').mockImplementation(function (...args) {
+    return new original(...args)
+  })
+  render(<App />)
+  await screen.findByLabelText('BTC/USDT:USDT strategy chart')
+  const timestamp = Date.parse('2026-08-01T18:00:00Z') / 1000
+  let tick = chartMocks.chartOptions.at(-1)?.timeScale?.tickMarkFormatter
+  expect(tick?.(timestamp, 3)).toBe('18:00')
+  const before = constructors.mock.calls.length
+  for (let index = 0; index < 500; index += 1) tick?.(timestamp + index, 3)
+  expect(constructors.mock.calls.length).toBe(before)
+  fireEvent.change(screen.getByLabelText('Display timezone'), { target: { value: 'Asia/Seoul' } })
+  tick = chartMocks.chartOptions.at(-1)?.timeScale?.tickMarkFormatter
+  expect(tick?.(timestamp, 3)).toBe('03:00')
+  expect(tick?.(timestamp, 2)).toBe('08-02')
+  constructors.mockRestore()
+})
+
+
+it('keeps paging when a continuous drag overshoots all loaded timestamp bars', async () => {
+  window.history.replaceState(null, '', '/?tab=strategy&pairs=BTC%2FUSDT%3AUSDT&strategies=alpha')
+  const requests: URL[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input))
+    const name = url.pathname.split('/').at(-1) as keyof typeof responses
+    requests.push(url)
+    return { ok: true, json: async () => name === 'candles' ? {
+      ...responses.candles, has_more: true, next_before: responses.candles.data[0].timestamp,
+    } : responses[name] }
+  }))
+  render(<App />)
+  const chart = await screen.findByLabelText('BTC/USDT:USDT strategy chart')
+  await waitFor(() => expect(chartMocks.logicalRangeHandlers).toHaveLength(1))
+  fireEvent.pointerDown(chart)
+  act(() => chartMocks.logicalRangeHandlers[0]({ from: -4000, to: -2500 }))
+  await waitFor(() => expect(requests.some((url) => url.searchParams.has('before'))).toBe(true))
+})
+
+
+it('clears retained marker indexes before replacing candle data and restores current markers', async () => {
+  window.history.replaceState(null, '', '/?tab=strategy&pairs=BTC%2FUSDT%3AUSDT&strategies=alpha')
+  serveRecordedOrderWindow()
+  render(<App />)
+  await screen.findByLabelText('BTC/USDT:USDT strategy chart')
+  await waitFor(() => expect(chartMocks.markerCalls.at(-1)?.length).toBeGreaterThan(0))
+  chartMocks.setData.mockImplementationOnce(() => {
+    expect(chartMocks.markerCalls.at(-1)).toEqual([])
+  })
+  fireEvent.click(screen.getByRole('button', { name: 'Toggle indicator ema' }))
+  await waitFor(() => expect(chartMocks.markerCalls.at(-1)?.length).toBeGreaterThan(0))
 })

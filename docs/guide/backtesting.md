@@ -160,6 +160,15 @@ helper-version receipts also remain unavailable. The original artifact/data are
 read-only. Per-trade cost attribution and missing account marks remain unavailable
 where not persisted. Blank cells do not mean zero; Vector is not required.
 
+
+Chart paging retains at most two candle pages. The report verifies original inputs
+and connects analyzed indicators once per cached chart, then selects each page
+through its timestamp index. The viewer reuses chart/series/marker objects across
+pages and caches UTC/KST formatters, including during continuous panning while
+requests are pending. Empty subplot panes retain their declared indexes when
+indicators are toggled. No price or indicator values are resampled for this
+optimization.
+
 Automatic drawdown charts keep at most 2,000 points, preserving endpoints, asset
 extremes and the worst five episodes' exact peaks/troughs/recoveries with their
 original high-water marks. Default markers show the worst three episodes; **View**

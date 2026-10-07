@@ -145,6 +145,13 @@ helper version을 기록하지 않은 과거 Python run도 복원하지 않습�
 원본 artifact/data는 수정하지 않습니다. 저장되지 않은 거래별 비용 귀속·account mark는
 계속 unavailable이고 빈 칸은 0이 아닙니다. Vector는 필요하지 않습니다.
 
+
+차트는 최대 두 candle page를 유지합니다. 원본 입력 검증과 분석 지표 연결은 cache별
+한 번 수행하고 이후 page는 timestamp index로 찾습니다. 연속 이동·로딩 중에도
+chart/series/marker 객체와 UTC/KST formatter를 재사용합니다. 지표 토글로 비는
+subplot pane의 선언 index를 유지하며, 이 최적화에서 가격·지표 값을 resample하지
+않습니다.
+
 자동 낙폭 차트는 최대 2,000점을 보내며 양 끝, 자산 극값, 가장 큰 낙폭 5개의 정확한
 peak/trough/recovery와 원래 HWM을 보존합니다. 기본 marker는 큰 낙폭 3개만 표시하고,
 **View**로 한 구간을 선택한 뒤 **Full range**로 전체 기간에 복귀합니다. Raw는 모든

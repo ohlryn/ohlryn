@@ -11,7 +11,7 @@ import {
   LineType,
   TickMarkType,
 } from 'lightweight-charts'
-import type { MouseEventParams, Time, UTCTimestamp } from 'lightweight-charts'
+import type { IChartApi, ISeriesApi, ISeriesMarkersPluginApi, LogicalRange, MouseEventParams, SeriesType, Time, UTCTimestamp } from 'lightweight-charts'
 
 type Tab = 'overview' | 'strategy'
 type DisplayTimezone = 'UTC' | 'Asia/Seoul'
@@ -225,13 +225,27 @@ function combineCandlePages(pages: LoadedCandlePage[]): ChartPayload {
   }
 }
 
+const timestampFormatters = new Map<DisplayTimezone, Intl.DateTimeFormat>()
+const tickFormatters = new Map<DisplayTimezone, Intl.DateTimeFormat>()
+
+function dateFormatter(timezone: DisplayTimezone, ticks: boolean): Intl.DateTimeFormat {
+  const cache = ticks ? tickFormatters : timestampFormatters
+  let formatter = cache.get(timezone)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(ticks ? 'en-CA' : 'sv-SE', {
+      timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', ...(ticks ? { second: '2-digit' } : {}), hourCycle: 'h23',
+    })
+    cache.set(timezone, formatter)
+  }
+  return formatter
+}
+
 function compactTimestamp(value: string | undefined, timezone: DisplayTimezone = 'UTC'): string {
   if (!value) return '—'
   const timestamp = new Date(value)
   if (Number.isNaN(timestamp.getTime())) return value
-  const formatted = new Intl.DateTimeFormat('sv-SE', {
-    timeZone: timezone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
-  }).format(timestamp)
+  const formatted = dateFormatter(timezone, false).format(timestamp)
   return `${formatted} ${timezone === 'UTC' ? 'UTC' : 'KST'}`
 }
 
@@ -247,11 +261,7 @@ function chartTickText(value: Time, type: TickMarkType, timezone: DisplayTimezon
     : typeof value === 'string'
       ? new Date(value)
       : new Date(Date.UTC(value.year, value.month - 1, value.day))
-  const parts = new Intl.DateTimeFormat('en-CA', {
-    timeZone: timezone,
-    year: 'numeric', month: '2-digit', day: '2-digit',
-    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
-  }).formatToParts(timestamp)
+  const parts = dateFormatter(timezone, true).formatToParts(timestamp)
   const part = (name: Intl.DateTimeFormatPartTypes) => parts.find((item) => item.type === name)?.value ?? ''
   if (type === TickMarkType.Year) return part('year')
   if (type === TickMarkType.Month) return `${part('month')}월`
@@ -644,16 +654,27 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
   comparison: boolean
 }) {
   const container = useRef<HTMLDivElement>(null)
+  const retained = useRef<{
+    instance: IChartApi
+    series: Map<string, ISeriesApi<SeriesType>>
+    markers: ISeriesMarkersPluginApi<Time> | null
+  } | null>(null)
   const hasRegisteredRange = useRef(false)
   const lastRangeCenter = useRef<number | null>(null)
   const lastVisibleRange = useRef<VisibleTimeRange | null>(null)
   const panRangeSpan = useRef<number | null>(null)
   const resize = useResizableChartHeight(comparison ? 420 : 520)
   useLayoutEffect(() => {
-    if (!container.current || payload.data.length === 0) return
-    const instance = createChart(container.current, {
+    if (!container.current || payload.data.length === 0) {
+      retained.current?.instance.remove()
+      retained.current = null
+      hasRegisteredRange.current = false
+      lastRangeCenter.current = null
+      return
+    }
+    const options = {
       autoSize: true,
-      layout: { background: { type: ColorType.Solid, color: '#111827' }, textColor: '#9ca3af' },
+      layout: { background: { type: ColorType.Solid as const, color: '#111827' }, textColor: '#9ca3af' },
       localization: { timeFormatter: (time: Time) => chartTimeText(time, timezone) },
       grid: { vertLines: { color: '#1f2937' }, horzLines: { color: '#1f2937' } },
       timeScale: {
@@ -663,10 +684,25 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
         fixRightEdge: false,
         tickMarkFormatter: (time: Time, type: TickMarkType) => chartTickText(time, type, timezone),
       },
-    })
-    const candles = instance.addSeries(CandlestickSeries, {
+    }
+    if (!retained.current) {
+      retained.current = { instance: createChart(container.current, options), series: new Map(), markers: null }
+    }
+    const state = retained.current
+    const instance = state.instance
+    instance.applyOptions(options)
+    const used = new Set<string>()
+    const getSeries = <T extends SeriesType>(key: string, create: () => ISeriesApi<T>): ISeriesApi<T> => {
+      used.add(key)
+      const existing = state.series.get(key)
+      if (existing) return existing as ISeriesApi<T>
+      const series = create()
+      state.series.set(key, series as ISeriesApi<SeriesType>)
+      return series
+    }
+    const candles = getSeries('candles', () => instance.addSeries(CandlestickSeries, {
       upColor: '#4ade80', downColor: '#fb7185', borderVisible: false, wickUpColor: '#4ade80', wickDownColor: '#fb7185',
-    })
+    }))
     const precision = pricePrecision(payload.data.at(-1)?.close ?? 100)
     candles.applyOptions({
       priceFormat: { type: 'price', precision, minMove: 10 ** -precision },
@@ -676,14 +712,18 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       const time = timeValue(point.timestamp)
       return time === null ? [] : [{ time, open: point.open, high: point.high, low: point.low, close: point.close }]
     })
-    candles.setData([...candleData, ...(hasNewer ? [] : futureCandleWhitespace(payload.data, payload.timeframe))])
+    // Attached markers index into the current candle window; clear them before replacing it.
+    state.markers?.setMarkers([])
+    const future = hasNewer ? [] : futureCandleWhitespace(payload.data, payload.timeframe)
+    const timeline = [...candleData, ...future]
+    candles.setData(timeline)
     if (payload.data.some((point) => typeof point.volume === 'number')) {
-      const volume = instance.addSeries(HistogramSeries, {
+      const volume = getSeries('volume', () => instance.addSeries(HistogramSeries, {
         priceFormat: { type: 'volume' },
         priceScaleId: 'volume',
         lastValueVisible: false,
         priceLineVisible: false,
-      }, 0)
+      }, 0))
       volume.priceScale().applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } })
       volume.setData(payload.data.flatMap((point) => {
         const time = timeValue(point.timestamp)
@@ -709,7 +749,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       const width = Math.max(1, Math.min(4, Math.round(config.width ?? (paneIndex === 0 ? 1 : 2)))) as 1 | 2 | 3 | 4
       const kind = config.type ?? 'line'
       if (!['line', 'scatter', 'histogram'].includes(kind)) return
-      const series = instance.addSeries(kind === 'histogram' ? HistogramSeries : LineSeries, {
+      const series = getSeries(`indicator:${paneIndex}:${kind}:${name}`, () => instance.addSeries(kind === 'histogram' ? HistogramSeries : LineSeries, {
         lineVisible: kind !== 'scatter',
         pointMarkersVisible: kind === 'scatter',
         pointMarkersRadius: width,
@@ -718,13 +758,18 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
         title: name,
         lastValueVisible: true,
         priceLineVisible: false,
-      }, paneIndex)
+      }, paneIndex))
       series.setData(payload.data.flatMap((point) => {
         const time = timeValue(point.timestamp)
         const value = point[name]
         return time === null ? [] : typeof value === 'number' && Number.isFinite(value) ? [{ time, value }] : [{ time }]
       }))
     })
+    // Keep declared subplot indexes stable when a toggle empties a pane.
+    instance.panes().forEach((pane) => pane.setPreserveEmptyPane(true))
+    for (const [key, series] of state.series) {
+      if (!used.has(key)) { instance.removeSeries(series); state.series.delete(key) }
+    }
     type PendingMarker = {
       id: string
       time: UTCTimestamp
@@ -810,7 +855,8 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       } else timeSelections.set(timeKey, selection)
       return marker
     })
-    createSeriesMarkers(candles, markers)
+    if (state.markers) state.markers.setMarkers(markers)
+    else state.markers = createSeriesMarkers(candles, markers)
     let suppressRangeEcho = false
     let suppressCrosshairEcho = false
     let crosshairEchoTimer: number | undefined
@@ -845,6 +891,13 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       maybeLoadAdjacent(visibleRange)
       syncGroup.publish(chartId, visibleRange)
     }
+    const handleLogicalRange = (range: LogicalRange | null) => {
+      // Timestamp ranges clamp to the first/last bars during an overshoot.
+      // Logical bounds still identify which loaded edge needs another page.
+      if (!range || suppressRangeEcho) return
+      if (range.from < 0 && payload.has_more) onNeedEarlier()
+      else if (range.to > payload.data.length - 1 && hasNewer) onNeedNewer()
+    }
     const handleClick = (event: MouseEventParams) => {
       const byId = typeof event.hoveredObjectId === 'string' ? markerSelections.get(event.hoveredObjectId) : undefined
       const byTime = event.time === undefined ? undefined : timeSelections.get(chartTimeKey(event.time))
@@ -870,19 +923,52 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       }
       return match
     }
+    const restoreRange = (range: VisibleTimeRange) => {
+      if (typeof range.from !== 'number' || typeof range.to !== 'number' || timeline.length < 2
+          || (Number(range.from) >= Number(timeline[0].time)
+              && Number(range.to) <= Number(timeline.at(-1)!.time))) {
+        instance.timeScale().setVisibleRange(range)
+        return
+      }
+      // setVisibleRange clamps both endpoints to the first bar outside a loaded window.
+      // Restore by logical coordinates there, preserving span until paging catches up.
+      const atTime = (time: number) => {
+        let low = 0; let high = timeline.length
+        while (low < high) {
+          const middle = Math.floor((low + high) / 2)
+          if (Number(timeline[middle].time) < time) low = middle + 1
+          else high = middle
+        }
+        const right = Math.max(1, Math.min(timeline.length - 1, low))
+        const left = right - 1
+        return left + (time - Number(timeline[left].time)) /
+          (Number(timeline[right].time) - Number(timeline[left].time))
+      }
+      instance.timeScale().setVisibleLogicalRange({
+        from: atTime(Number(range.from)), to: atTime(Number(range.to)),
+      } as LogicalRange)
+    }
     const loadInitialRange = !hasRegisteredRange.current
     if (loadInitialRange) {
       instance.timeScale().fitContent()
       lastVisibleRange.current = instance.timeScale().getVisibleRange()
     } else if (lastVisibleRange.current) {
-      instance.timeScale().setVisibleRange(lastVisibleRange.current)
+      restoreRange(lastVisibleRange.current)
     }
     instance.timeScale().subscribeVisibleTimeRangeChange(handleRange)
+    instance.timeScale().subscribeVisibleLogicalRangeChange(handleLogicalRange)
     instance.subscribeClick(handleClick)
     instance.subscribeCrosshairMove(handleCrosshair)
     const claimPanControl = () => {
       suppressRangeEcho = false
       panRangeSpan.current = numericRangeSpan(lastVisibleRange.current ?? instance.timeScale().getVisibleRange())
+      handleLogicalRange(instance.timeScale().getVisibleLogicalRange())
+    }
+    const reclaimDragControl = (event: PointerEvent) => {
+      if (event.buttons !== 0) {
+        suppressRangeEcho = false
+        handleLogicalRange(instance.timeScale().getVisibleLogicalRange())
+      }
     }
     const claimWheelControl = (event: WheelEvent) => {
       suppressRangeEcho = false
@@ -892,6 +978,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     }
     const chartElement = container.current
     chartElement.addEventListener('pointerdown', claimPanControl, true)
+    chartElement.addEventListener('pointermove', reclaimDragControl, true)
     chartElement.addEventListener('wheel', claimWheelControl, { passive: true, capture: true })
     hasRegisteredRange.current = true
     const unregister = syncGroup.register(
@@ -899,7 +986,7 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
       (range, loadAdjacent) => {
         armRangeEchoSuppression()
         lastVisibleRange.current = range
-        instance.timeScale().setVisibleRange(range)
+        restoreRange(range)
         maybeLoadAdjacent(range, loadAdjacent)
       },
       (time) => {
@@ -914,14 +1001,21 @@ function CandleChart({ payload, chartId, syncGroup, onTradeSelect, onNeedEarlier
     return () => {
       unregister()
       instance.timeScale().unsubscribeVisibleTimeRangeChange(handleRange)
+      instance.timeScale().unsubscribeVisibleLogicalRangeChange(handleLogicalRange)
       instance.unsubscribeClick(handleClick)
       instance.unsubscribeCrosshairMove(handleCrosshair)
       chartElement.removeEventListener('pointerdown', claimPanControl, true)
+      chartElement.removeEventListener('pointermove', reclaimDragControl, true)
       chartElement.removeEventListener('wheel', claimWheelControl, true)
       if (crosshairEchoTimer !== undefined) window.clearTimeout(crosshairEchoTimer)
-      instance.remove()
     }
   }, [payload, chartId, syncGroup, onTradeSelect, onNeedEarlier, onNeedNewer, hasNewer, timezone, hiddenIndicators, comparison])
+  useLayoutEffect(() => () => {
+    retained.current?.instance.remove()
+    retained.current = null
+    hasRegisteredRange.current = false
+    lastRangeCenter.current = null
+  }, [chartId, syncGroup])
   if (payload.data.length === 0) return <div className="empty">No candles for this selection.</div>
   return <div className="chart-resize-frame" style={{ height: resize.height, width: '100%', minWidth: 0 }}>
     <div className="chart candle-chart" ref={container} aria-label={`${payload.pair} strategy chart`} />

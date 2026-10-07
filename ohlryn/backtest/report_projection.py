@@ -66,6 +66,7 @@ class ReportProjection:
         self.data_dir = data_dir.resolve() if data_dir is not None else None
         self.strategies = {s["id"]: s for s in self.spec.get("strategies", [])}
         self.price_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self.price_time_index: dict[tuple[str, str], pd.DatetimeIndex] = {}
         self.summary_cache: dict[tuple[tuple[str, ...], tuple[str, ...]], dict[str, Any]] = {}
         self.data_fingerprints = manifest["data_fingerprints"]
         self.artifact_path = artifact
@@ -591,15 +592,14 @@ class ReportProjection:
         if key not in self.price_cache:
             self.price_cache[key] = self._load_prices(pair, strategy)
         all_records = self.price_cache[key]
-        chart = None
+        chart = self.chart_data_cache.get(key)
         if key in self.chart_descriptors:
             if key not in self.chart_data_cache:
                 from ohlryn.backtest.report_chart_data import read_chart_data
 
-                self.chart_data_cache[key] = read_chart_data(
-                    self.artifact_path, self.chart_descriptors[key]
-                )
-                self.chart_data_cache[key].merge(all_records)
+                restored = read_chart_data(self.artifact_path, self.chart_descriptors[key])
+                restored.merge(all_records)
+                self.chart_data_cache[key] = restored
             chart = self.chart_data_cache[key]
         indicator_reason = None
         if chart is None and self.workspace is not None and self.data_dir is not None:
@@ -618,44 +618,45 @@ class ReportProjection:
                     chart = self.legacy_charts.read(pair, sid)
                     if chart is not None:
                         chart.merge(all_records)
+                        self.chart_data_cache[key] = chart
                 except (ValueError, OSError, KeyError) as error:
                     self.legacy_chart_error = str(error)
             indicator_reason = self.legacy_chart_error
-        records = all_records
+        if key not in self.price_time_index:
+            self.price_time_index[key] = pd.DatetimeIndex(
+                [record["timestamp"] for record in all_records], tz="UTC"
+            )
+        index = self.price_time_index[key]
         before = query.get("before", [None])[0]
         after = query.get("after", [None])[0]
         if before and after:
             raise ValueError("before and after cannot be combined")
+        start, end = 0, len(all_records)
         if before or after:
             cutoff = pd.Timestamp(before or after)
             if cutoff.tz is None:
                 raise ValueError("price cursor must carry a timezone")
-            records = [
-                r
-                for r in records
-                if (
-                    pd.Timestamp(r["timestamp"]) < cutoff
-                    if before
-                    else pd.Timestamp(r["timestamp"]) > cutoff
-                )
-            ]
+            if before:
+                end = int(index.searchsorted(cutoff, side="left"))
+            else:
+                start = int(index.searchsorted(cutoff, side="right"))
         limit = _number(query, "limit", 1500, 1, 5000)
-        page = records[:limit] if after else records[-limit:]
+        page = (
+            all_records[start : min(start + limit, end)]
+            if after
+            else all_records[max(start, end - limit) : end]
+        )
         has_older = bool(page and page[0]["timestamp"] != all_records[0]["timestamp"])
         has_newer = bool(page and page[-1]["timestamp"] != all_records[-1]["timestamp"])
         trades = self._selected([pair], [sid])
+        page_start = pd.Timestamp(page[0]["timestamp"]) if page else None
+        page_end = pd.Timestamp(page[-1]["timestamp"]) if page else None
         visible_trades = [
             trade
             for trade in trades
             if page
-            and (
-                trade["entry_date"] is None
-                or pd.Timestamp(trade["entry_date"]) <= pd.Timestamp(page[-1]["timestamp"])
-            )
-            and (
-                trade["exit_date"] is None
-                or pd.Timestamp(trade["exit_date"]) >= pd.Timestamp(page[0]["timestamp"])
-            )
+            and (trade["entry_date"] is None or pd.Timestamp(trade["entry_date"]) <= page_end)
+            and (trade["exit_date"] is None or pd.Timestamp(trade["exit_date"]) >= page_start)
         ]
         return {
             "pair": pair,

@@ -235,3 +235,75 @@ def test_price_pages_move_forward_from_the_viewed_trade_window(tmp_path):
     assert later["data"][0]["timestamp"] > early["data"][-1]["timestamp"]
     assert later["data"][-1]["timestamp"] < "2026-02-08T00:00:00+00:00"
     assert early["has_newer"] and early["next_after"] == early["data"][-1]["timestamp"]
+
+
+def test_warm_legacy_candle_paging_reuses_analysis_and_timestamp_index(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pandas as pd
+
+    from ohlryn.backtest.report_chart_data import ChartData
+    from ohlryn.backtest.report_projection import ReportProjection
+
+    paths, _ = split_configs(tmp_path)
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                *map(str, paths),
+                "--data",
+                str(EXAMPLE / "data"),
+                "--output",
+                str(tmp_path / "runs"),
+                "--run-id",
+                "paging",
+                "--no-report",
+            ]
+        )
+        == 0
+    )
+    projection = ReportProjection(
+        tmp_path / "runs/paging", data_dir=EXAMPLE / "data", workspace=EXAMPLE / "workspace"
+    )
+    scope = {"pair": ["DEMO/USDT"], "strategy": ["crossover-spot"], "limit": ["10"]}
+    # Real receipt-verified price path, with the already-restored chart frame at its boundary.
+    prices = projection._load_prices("DEMO/USDT", projection.strategies["crossover-spot"])
+    times = (
+        pd.DatetimeIndex([row["timestamp"] for row in prices])
+        .tz_convert(None)
+        .as_unit("us")
+        .to_numpy()
+    )
+    chart = ChartData(
+        "crossover-spot",
+        "DEMO/USDT",
+        "1d",
+        {"main_plot": {"signal": {}}},
+        times,
+        {"signal": np.arange(len(times), dtype=float)},
+        {},
+    )
+    projection.legacy_charts = SimpleNamespace(read=lambda *_: chart)
+    first = projection.candles(scope)
+    assert first["data"][-1]["signal"] == len(times) - 1
+
+    def repeated_merge(*_):
+        raise AssertionError("warm paging repeated full-history indicator merge")
+
+    monkeypatch.setattr(ChartData, "merge", repeated_merge)
+    original_timestamp = pd.Timestamp
+    parses = []
+
+    def count_timestamp(*args, **kwargs):
+        parses.append(args)
+        return original_timestamp(*args, **kwargs)
+
+    monkeypatch.setattr(pd, "Timestamp", count_timestamp)
+    older = projection.candles({**scope, "before": [first["data"][0]["timestamp"]]})
+    assert len(parses) < 25, "warm paging reparsed the complete candle history"
+    assert {k: v for k, v in older["data"][-1].items() if k != "signal"} == prices[-11]
+    assert older["data"][-1]["signal"] == len(times) - 11
+    newer = projection.candles({**scope, "after": [older["data"][-1]["timestamp"]]})
+    assert newer["data"] == first["data"]
