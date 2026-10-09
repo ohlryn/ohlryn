@@ -185,12 +185,15 @@ def download_binance_candles(
     verify_checksums: bool = True,
     as_of: datetime | None = None,
     client: Any | None = None,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] | None = None,
 ) -> CandleAcquisitionResult:
     """Acquire ``pair`` candles into the file the backtest loader will open.
 
     Existing candles are kept and merged with, never replaced wholesale, and
     the last stored candle is re-fetched so one written before it closed is
     corrected. Only candles whose interval has ended by ``as_of`` are stored.
+    ``by_market`` shares one ``exchangeInfo`` across downloads (see
+    ``BinanceCandleBatch``).
     """
 
     transfer = TransferPolicy() if policy is None else policy
@@ -208,6 +211,7 @@ def download_binance_candles(
             market=market,
             symbol=symbol,
             policy=transfer,
+            by_market=by_market,
         )
 
         def bulk(bulk_start: datetime, bulk_end: datetime) -> BulkOutcome:
@@ -647,12 +651,14 @@ def download_binance_funding_rate(
     verify_checksums: bool = True,
     as_of: datetime | None = None,
     client: Any | None = None,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] | None = None,
 ) -> SeriesAcquisitionResult:
     """Acquire actual USD-M funding settlements from archive plus REST.
 
     ``incremental=True`` treats an existing published prefix as covered and
     resumes from its latest observation.  The default honours an older start as
-    an explicit backfill request.
+    an explicit backfill request. ``by_market`` shares one ``exchangeInfo``
+    across downloads (see ``BinanceCandleBatch``).
     """
 
     transfer = TransferPolicy() if policy is None else policy
@@ -670,6 +676,7 @@ def download_binance_funding_rate(
             verify_checksums=verify_checksums,
             as_of=as_of,
             session=session,
+            by_market=by_market,
         )
     finally:
         if owns_client:
@@ -780,6 +787,100 @@ _BULK_FUNDING_HORIZON = timedelta(days=3)
 #: The longest settlement interval a USD-M perpetual has. A symbol missing from
 #: a bulk window at least this long did not merely not settle in it.
 _LONGEST_FUNDING_INTERVAL = timedelta(hours=8)
+
+
+class BinanceCandleBatch:
+    """Downloads for many pairs that share one client and one ``exchangeInfo``.
+
+    Each pair's candle or funding download reads the futures ``exchangeInfo`` for
+    its ``onboardDate`` -- a megabyte about every listed contract -- and opened a
+    client of its own. A sampletrend reference refresh covers five hundred perpetuals,
+    so it asked for that megabyte five hundred times in a few minutes on an IP the
+    live bots share. One batch asks once; a failure is remembered and answered for
+    every later pair as the missing ``onboardDate`` evidence it already was.
+
+    ``download`` has ``download_binance_candles``'s shape and ``download_funding``
+    ``download_binance_funding_rate``'s, so each can stand in wherever that is
+    passed as a downloader. Funding still reads pair by pair here; sharing a
+    bulk tail across symbols is ``BinanceFundingBatch``'s job. The client opens
+    on the first download, not on construction: a run with nothing to fetch needs
+    neither a socket nor the optional ``httpx`` dependency. Not safe to call from
+    several threads at once.
+    """
+
+    def __init__(self, *, policy: TransferPolicy | None = None, client: Any | None = None) -> None:
+        self._policy = TransferPolicy() if policy is None else policy
+        self._session: Any | None = client
+        self._owns_client = client is None
+        self._by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] = {}
+
+    def close(self) -> None:
+        if self._owns_client and self._session is not None:
+            self._session.close()
+            self._session = None
+
+    def __enter__(self) -> BinanceCandleBatch:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self.close()
+
+    def _client(self) -> Any:
+        if self._session is None:
+            self._session = open_client(self._policy)
+        return self._session
+
+    def download(
+        self,
+        pair: str,
+        timeframe: str,
+        *,
+        start: datetime,
+        end: datetime,
+        data_dir: Path,
+        venue: str = BINANCE_VENUE,
+        verify_checksums: bool = True,
+        as_of: datetime | None = None,
+    ) -> CandleAcquisitionResult:
+        return download_binance_candles(
+            pair,
+            timeframe,
+            start=start,
+            end=end,
+            data_dir=data_dir,
+            venue=venue,
+            policy=self._policy,
+            verify_checksums=verify_checksums,
+            as_of=as_of,
+            client=self._client(),
+            by_market=self._by_market,
+        )
+
+    def download_funding(
+        self,
+        pair: str,
+        *,
+        start: datetime,
+        end: datetime,
+        data_dir: Path,
+        venue: str = BINANCE_VENUE,
+        incremental: bool = False,
+        verify_checksums: bool = True,
+        as_of: datetime | None = None,
+    ) -> SeriesAcquisitionResult:
+        return download_binance_funding_rate(
+            pair,
+            start=start,
+            end=end,
+            data_dir=data_dir,
+            venue=venue,
+            incremental=incremental,
+            policy=self._policy,
+            verify_checksums=verify_checksums,
+            as_of=as_of,
+            client=self._client(),
+            by_market=self._by_market,
+        )
 
 
 class BinanceFundingBatch:
@@ -1107,6 +1208,7 @@ def download_binance_taker_volume(
 
 
 __all__ = [
+    "BinanceCandleBatch",
     "BinanceFundingBatch",
     "trading_binance_pairs",
     "BINANCE_VENUE",

@@ -44,7 +44,7 @@ def test_candidate_data_identity_changes_with_candles_or_funding(
     value = {"close": 100.0, "funding": 0.001}
     first = datetime(2024, 1, 1, tzinfo=UTC)
 
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
         path.parent.mkdir(parents=True, exist_ok=True)
         frame = pd.DataFrame({"date": [pd.Timestamp(first)], "close": [value["close"]]})
@@ -53,7 +53,7 @@ def test_candidate_data_identity_changes_with_candles_or_funding(
         replacement.replace(path)
         return SimpleNamespace(frame=frame, complete=True, written=True)
 
-    def funding(pair, *, data_dir, venue, start, end, as_of):
+    def funding(pair, *, data_dir, venue, start, end, as_of, download=None):
         path = resolve_series_destination(
             pair, "8h", "funding_rate", data_dir=data_dir, venue=venue
         )
@@ -193,7 +193,7 @@ def _skip_fixture(
     calls: list[str] = []
     funded: list[str] = []
 
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         calls.append(f"{pair} {timeframe}")
         path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -210,7 +210,7 @@ def _skip_fixture(
             source_answered_gaps=pair in answered,
         )
 
-    def funding(pair, *, data_dir, venue, start, end, as_of):
+    def funding(pair, *, data_dir, venue, start, end, as_of, download=None):
         funded.append(pair)
         path = resolve_series_destination(
             pair, "8h", "funding_rate", data_dir=data_dir, venue=venue
@@ -613,7 +613,7 @@ def _stores(started: dict[str, datetime], funding_starts: dict[str, datetime], *
 
     import time
 
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         if delay is not None:
             time.sleep(delay(pair, timeframe))
         first = started[f"{pair} {timeframe}"]
@@ -623,7 +623,7 @@ def _stores(started: dict[str, datetime], funding_starts: dict[str, datetime], *
         )
         return SimpleNamespace(frame=frame, complete=True, written=True)
 
-    def funding(pair, *, data_dir, venue, start, end, as_of):
+    def funding(pair, *, data_dir, venue, start, end, as_of, download=None):
         funding_starts[pair] = start
         _write_feather(
             resolve_series_destination(pair, "8h", "funding_rate", data_dir=data_dir, venue=venue),
@@ -642,7 +642,7 @@ def test_candidate_series_are_checked_concurrently(tmp_path: Path, monkeypatch) 
     config = _three_pair_config(tmp_path, monkeypatch)
     meeting = threading.Barrier(2, timeout=5)
 
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         meeting.wait()
         frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
         _write_feather(
@@ -720,7 +720,7 @@ def test_the_first_failing_series_in_order_is_the_one_reported(tmp_path: Path, m
 
     config = _three_pair_config(tmp_path, monkeypatch)
 
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         if (pair, timeframe) == ("BTC/USDT:USDT", "15m"):
             time.sleep(0.2)
             raise RuntimeError("first series failed")
@@ -820,7 +820,7 @@ def test_a_binance_candidate_is_still_checked_one_instrument_at_a_time(
     lock = threading.Lock()
     _unused, funding = _stores({}, {})
 
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         with lock:
             inside["now"] += 1
             inside["most"] = max(inside["most"], inside["now"])
@@ -861,7 +861,7 @@ def test_instruments_not_yet_started_when_one_fails_are_never_started(
     )
     asked: list[str] = []
 
-    def candle(pair, timeframe, *, data_dir, venue, as_of, start):
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
         asked.append(pair)
         if pair == pairs[0]:
             raise RuntimeError("the first instrument failed")
@@ -880,3 +880,96 @@ def test_instruments_not_yet_started_when_one_fails_are_never_started(
     # Two workers: the failing one and its neighbour, plus at most the one the
     # freed worker picked up before the queue was cancelled.
     assert set(asked) <= set(pairs[:3])
+
+
+def _binance_run(tmp_path: Path, monkeypatch, pairs: list[str], *, shared: bool):
+    """One candidate preparation against a fake Binance; returns (result, requests)."""
+
+    import httpx
+    from _binance_fixtures import FakeBinance
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps(
+            {
+                "strategies": [
+                    {
+                        "id": "sampletrend",
+                        "instruments": pairs,
+                        "timeframe": "1d",
+                        "cost_model": {"funding": True},
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(
+            data={
+                "exchange": "binance",
+                "market_type": "crypto",
+                "start": "2024-01-01",
+            }
+        ),
+    )
+    fake = FakeBinance(
+        archives={},
+        checksums={},
+        klines_first=datetime(2024, 1, 1, tzinfo=UTC),
+        klines_last=datetime(2024, 1, 10, tzinfo=UTC),
+    )
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/fapi/v1/fundingRate":
+            assert fake.requests is not None
+            fake.requests.append(request)
+            return httpx.Response(200, json=[])
+        return fake.handle(request)
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance.open_client",
+        lambda _policy: httpx.Client(transport=httpx.MockTransport(handle)),
+    )
+    if not shared:
+        # The injected downloader is what is under test; without it each series
+        # takes the default path and opens its own client.
+        import ohlryn.application.live.candidate_data as module
+        from ohlryn.acquisition import coverage
+
+        monkeypatch.setattr(
+            module,
+            "ensure_candle_coverage",
+            lambda *a, download=None, **k: coverage.ensure_candle_coverage(*a, **k),
+        )
+        monkeypatch.setattr(
+            module,
+            "ensure_funding_coverage",
+            lambda *a, download=None, **k: coverage.ensure_funding_coverage(*a, **k),
+        )
+    result = prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 11, tzinfo=UTC)
+    )
+    assert fake.requests is not None
+    return result, fake.requests
+
+
+def test_a_binance_candidate_reads_exchange_info_once_for_every_series(
+    tmp_path: Path, monkeypatch
+) -> None:
+    pairs = [f"{name}/USDT:USDT" for name in ("AAA", "BBB", "CCC", "DDD")]
+
+    shared, requests = _binance_run(tmp_path / "shared", monkeypatch, pairs, shared=True)
+    unshared, baseline = _binance_run(tmp_path / "unshared", monkeypatch, pairs, shared=False)
+
+    def exchange_info(seen):
+        return [r for r in seen if r.url.path == "/fapi/v1/exchangeInfo"]
+
+    # Four candle series and four funding series: one read instead of eight.
+    assert len(exchange_info(requests)) == 1
+    assert len(exchange_info(baseline)) == 2 * len(pairs)
+    # The batch changes what is asked, never what is stored.
+    assert shared["data_digest"] == unshared["data_digest"]
+    assert sorted(shared["files"]) == sorted(unshared["files"])

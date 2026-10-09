@@ -611,6 +611,20 @@ clamp하고 — 실측: 1001·1500·5000이 모두 오류 없이 정확히 1000�
 futures 엔드포인트는 1500을 넘으면 `-1130`으로 거부합니다. 짧은 페이지를 끝으로
 읽는 루프는 한 페이지 만에 멈춥니다.
 
+요청 `limit`은 거래소 상한이 아니라 그 창에 들어갈 수 있는 최대 봉 수
+`(end - start) // timeframe + 1`과 상한 중 작은 값입니다(Binance·Bybit 공통,
+`window_candle_limit`). futures klines는 `limit` 크기로 가중치가 매겨져 — 실측: 2봉 1,
+1500봉 10 — 매일 도는 갱신의 꼬리 1~2봉을 1500 페이지로 요청하면 같은 IP의 다른
+봇이 쓸 한도를 먼저 소진합니다. 이 값은 창이 candle grid에 맞지 않아도 실제 봉 수보다
+작아지지 않으므로, 큰 창을 최신 쪽부터 잘라 답하는 Bybit에서도 가장 오래된 봉이
+빠지지 않습니다.
+
+한 refresh의 Binance 캔들 획득은 HTTP client 하나와 futures `exchangeInfo` 응답
+하나를 `BinanceCandleBatch`로 공유합니다. 종목마다 약 1MB의 `exchangeInfo`를 다시
+받던 것이 종목 수와 무관한 1회가 됩니다. 후보 데이터 확인(`prepare_candidate_data`)도 Binance에서는
+캔들과 funding download를 같은 batch(`download` · `download_funding`)로 흘려, 빌드 한 번의
+`exchangeInfo`가 1회입니다. 동시성은 바뀌지 않아 Binance는 여전히 한 번에 한 종목입니다.
+
 ## 출처
 
 캔들 소스는 2026-08-09, 파생 시리즈 소스와 changelog는 2026-08-10에 라이브

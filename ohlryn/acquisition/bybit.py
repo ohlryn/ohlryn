@@ -43,7 +43,7 @@ from ohlryn.acquisition.instruments import (
     build_snapshot,
     require_pairs,
 )
-from ohlryn.acquisition.pipeline import acquire_candles, as_utc
+from ohlryn.acquisition.pipeline import acquire_candles, as_utc, window_candle_limit
 from ohlryn.acquisition.result import (
     CandleAcquisitionResult,
     SeriesAcquisitionResult,
@@ -165,6 +165,7 @@ def download_bybit_candles(
     category = category_for_pair(pair)
     symbol = symbol_for_pair(pair)
     interval = bybit_interval(timeframe)
+    step = parse_timeframe(timeframe)
 
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
@@ -183,6 +184,7 @@ def download_bybit_candles(
                 symbol=symbol,
                 category=category,
                 interval=interval,
+                timeframe=step,
                 start=window_start,
                 end=window_end,
                 policy=transfer,
@@ -598,6 +600,7 @@ def read_klines(
     symbol: str,
     category: BybitCategory,
     interval: str,
+    timeframe: timedelta,
     start: datetime,
     end: datetime,
     policy: TransferPolicy,
@@ -617,7 +620,9 @@ def read_klines(
             "interval": interval,
             "start": _to_millis(start),
             "end": _to_millis(end),
-            "limit": MAX_CANDLES_PER_REQUEST,
+            "limit": window_candle_limit(
+                start, end, timeframe=timeframe, ceiling=MAX_CANDLES_PER_REQUEST
+            ),
         },
         # The endpoint reports every fault through its envelope, so an HTTP
         # status this layer would read as "absent" never arrives.

@@ -335,6 +335,29 @@ def _tail_start(
     return fallback if covered is None else covered + timeframe
 
 
+def window_candle_limit(
+    start: datetime,
+    end: datetime,
+    *,
+    timeframe: timedelta,
+    ceiling: int,
+) -> int:
+    """How many candles a request for ``[start, end]`` can at most return.
+
+    Asking for the ceiling when the window holds two candles costs the venue
+    the same page either way but is billed by the page size on some of them
+    (Binance futures weighs ``limit=1500`` at 10 and ``limit=2`` at 1), and a
+    daily refresh is mostly two-candle tails. ``(end - start) // timeframe + 1``
+    is an upper bound whatever the window's alignment to the candle grid, so it
+    never under-asks: a venue that answers an over-large window from its newest
+    end therefore cannot drop the oldest candle.
+    """
+
+    if end < start:
+        return 1
+    return max(1, min(ceiling, (end - start) // timeframe + 1))
+
+
 def request_windows(
     start: datetime,
     end: datetime,
@@ -484,4 +507,5 @@ __all__ = [
     "gaps_within",
     "request_windows",
     "resume_point",
+    "window_candle_limit",
 ]

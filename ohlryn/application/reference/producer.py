@@ -28,6 +28,7 @@ import os
 import tempfile
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -37,7 +38,11 @@ from typing import Literal
 
 import pandas as pd
 
-from ohlryn.acquisition.binance import BinanceFundingBatch, trading_binance_pairs
+from ohlryn.acquisition.binance import (
+    BinanceCandleBatch,
+    BinanceFundingBatch,
+    trading_binance_pairs,
+)
 from ohlryn.acquisition.bybit import trading_bybit_pairs
 from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
 from ohlryn.acquisition.series import resolve_series_destination
@@ -642,6 +647,9 @@ def refresh_bot(
     spent the endpoint's five-minute allowance several times over. The bulk read
     costs the same whatever the universe -- about six requests a day of history
     for every symbol -- so a narrow one still asks pair by pair, which is fewer.
+    Candles always share one client and one ``exchangeInfo`` through
+    ``BinanceCandleBatch``, whatever the width: that read is a megabyte a pair
+    otherwise.
     """
 
     arguments = {
@@ -653,19 +661,16 @@ def refresh_bot(
         "producers": producers,
         "result_sink": result_sink,
     }
-    if (
-        funding is not None
-        or document.get("venue", {}).get("exchange") != "binance"
-        or len(_perpetual_instruments(document)) < _BULK_FUNDING_MIN_PAIRS
-    ):
+    if document.get("venue", {}).get("exchange") != "binance":
         return _refresh_bot(document, runtime_id, reference_dir, funding=funding, **arguments)
-    with BinanceFundingBatch() as batch:
+    with ExitStack() as stack:
+        candles = stack.enter_context(BinanceCandleBatch()).download
+        if funding is None and len(_perpetual_instruments(document)) >= _BULK_FUNDING_MIN_PAIRS:
+            funding = partial(
+                _acquire_funding, download=stack.enter_context(BinanceFundingBatch()).download
+            )
         return _refresh_bot(
-            document,
-            runtime_id,
-            reference_dir,
-            funding=partial(_acquire_funding, download=batch.download),
-            **arguments,
+            document, runtime_id, reference_dir, funding=funding, candles=candles, **arguments
         )
 
 
@@ -679,6 +684,7 @@ def _refresh_bot(
     as_of: datetime | None = None,
     run=None,
     funding=None,
+    candles=None,
     clock=None,
     producers: dict[str, dict] | None = None,
     result_sink: Callable[[ReferenceRefreshResult], None] | None = None,
@@ -739,7 +745,7 @@ def _refresh_bot(
             if native["data"]["exchange"] != venue:
                 raise ValueError("bot-data-venue-mismatch")
             candle_download = (
-                None
+                candles
                 if venue in _AUTOMATIC_ACQUISITION_SOURCES
                 else _refuse_automatic_acquisition(venue)
             )

@@ -310,6 +310,7 @@ def _refresh_trailing_store(
     trading: set[str],
     downloads: set[str] | None = None,
     quoted_flat: bool = False,
+    downloaders: list | None = None,
 ):
     """Refresh a strategy whose OLD pair stopped 26 days before the others.
 
@@ -317,7 +318,8 @@ def _refresh_trailing_store(
     download actually extends to the refresh instant (all it trades, unless the
     test says otherwise). Every other pair gets nothing past what is on disk.
     ``quoted_flat`` stores OLD as Binance serves a settled contract: its last
-    price, no volume, every hour up to BTC's last candle.
+    price, no volume, every hour up to BTC's last candle. ``downloaders``
+    collects the ``download`` each coverage call was handed.
     """
 
     extended = trading if downloads is None else downloads
@@ -350,6 +352,8 @@ def _refresh_trailing_store(
 
     def coverage(pair, timeframe, *, data_dir, venue, as_of, download):
         asked[pair] = as_of
+        if downloaders is not None:
+            downloaders.append(download)
         path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
         frame = pd.read_feather(path)
         frame = frame[frame["date"] + pd.Timedelta(hours=1) <= as_of]
@@ -581,3 +585,80 @@ def test_a_wide_binance_refresh_shares_one_funding_batch_across_its_pairs(
     (batch,) = opened
     assert batch.closed
     assert seen["funding"].keywords == {"download": batch.download}
+
+
+@pytest.mark.parametrize(("venue", "shared"), [("binance", True), ("bybit", False)])
+def test_a_binance_refresh_downloads_its_candles_through_one_shared_batch(
+    tmp_path, monkeypatch, venue, shared
+) -> None:
+    from ohlryn.application.reference import producer as reference_producer
+
+    opened: list[object] = []
+
+    class Batch:
+        def __init__(self) -> None:
+            opened.append(self)
+            self.closed = False
+
+        def download(self, *args, **kwargs):  # pragma: no cover - identity only
+            raise AssertionError
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            self.closed = True
+
+    seen: dict[str, object] = {}
+
+    def inner(document, runtime_id, reference_dir, *, candles=None, **kwargs):
+        seen["candles"] = candles
+        seen["open_while_running"] = [not batch.closed for batch in opened]
+        return {}
+
+    monkeypatch.setattr(reference_producer, "BinanceCandleBatch", Batch)
+    monkeypatch.setattr(reference_producer, "_refresh_bot", inner)
+    document = bot()
+    document["venue"]["exchange"] = venue
+
+    reference_producer.refresh_bot(document, "bot", tmp_path, config_root=tmp_path)
+
+    if not shared:
+        assert opened == [] and seen["candles"] is None
+        return
+    (batch,) = opened
+    assert seen["candles"] == batch.download
+    assert seen["open_while_running"] == [True]
+    assert batch.closed
+
+
+def test_every_candle_acquisition_of_a_refresh_goes_through_the_batch_downloader(
+    tmp_path, monkeypatch
+) -> None:
+    from ohlryn.application.reference import producer as reference_producer
+
+    class Batch:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc) -> None:
+            pass
+
+        def download(self, *args, **kwargs):  # pragma: no cover - identity only
+            raise AssertionError
+
+    batch = Batch()
+    monkeypatch.setattr(reference_producer, "BinanceCandleBatch", lambda: batch)
+    downloaders: list = []
+
+    succeeded, stem, asked, _ = _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+        downloaders=downloaders,
+    )
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert len(downloaders) == len(asked) > 1
+    assert all(download == batch.download for download in downloaders)

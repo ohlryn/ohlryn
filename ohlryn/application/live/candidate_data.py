@@ -11,7 +11,7 @@ import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -194,8 +194,32 @@ def prepare_candidate_data(
     A changed file means a changed candidate input, even when the capsule is
     unchanged. The five-minute grace avoids requesting a just-closed candle
     before the public source has published it.
+
+    On Binance every download of the run shares one client and one
+    ``exchangeInfo`` (``BinanceCandleBatch``): each series asked for its own, a
+    megabyte per series, and a 677-instrument universe asked for 1,354 of them.
     """
 
+    with ExitStack() as stack:
+        return _prepare_candidate_data(
+            config,
+            data_dir=data_dir,
+            snapshot_dir=snapshot_dir,
+            acquire=acquire,
+            as_of=as_of,
+            stack=stack,
+        )
+
+
+def _prepare_candidate_data(
+    config: Path,
+    *,
+    data_dir: Path,
+    snapshot_dir: Path | None,
+    acquire: bool,
+    as_of: datetime | None,
+    stack: ExitStack,
+) -> dict[str, object]:
     spec = load_backtest_spec_file(config)
     document = parse_jsonc(config.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
@@ -203,6 +227,14 @@ def prepare_candidate_data(
     venue = spec.data["exchange"]
     market_type = spec.data["market_type"]
     acquire = acquire and market_type == "crypto" and venue in {"binance", "bybit"}
+    candle_downloads: dict[str, object] = {}
+    funding_downloads: dict[str, object] = {}
+    if acquire and venue == "binance":
+        from ohlryn.acquisition.binance import BinanceCandleBatch
+
+        batch = stack.enter_context(BinanceCandleBatch())
+        candle_downloads = {"download": batch.download}
+        funding_downloads = {"download": batch.download_funding}
     moment = (as_of or datetime.now(UTC) - timedelta(minutes=5)).astimezone(UTC)
     end = min(moment, _moment(spec.data["end"])) if "end" in spec.data else moment
     # A server's already stored prefix is incidental state. Use the same
@@ -284,7 +316,13 @@ def prepare_candidate_data(
             )
             with _heartbeat(f"{pair} {timeframe}"):
                 result = ensure_candle_coverage(
-                    pair, timeframe, data_dir=data_dir, venue=venue, as_of=end, start=start
+                    pair,
+                    timeframe,
+                    data_dir=data_dir,
+                    venue=venue,
+                    as_of=end,
+                    start=start,
+                    **candle_downloads,
                 )
             if not result.complete or result.frame.empty:
                 reason = None
@@ -386,6 +424,7 @@ def prepare_candidate_data(
                 start=first_by_pair[pair],
                 end=end,
                 as_of=moment,
+                **funding_downloads,
             )
         if not result.complete:
             raise ValueError(

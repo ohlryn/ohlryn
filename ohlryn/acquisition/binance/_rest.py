@@ -24,6 +24,7 @@ from typing import Any, Final
 import pandas as pd
 
 from ohlryn.acquisition.errors import AcquisitionError, HttpRefusal, UnlistedSymbolError
+from ohlryn.acquisition.pipeline import window_candle_limit
 from ohlryn.acquisition.store import CANDLE_COLUMNS, canonical_candle_frame, empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch
 
@@ -67,7 +68,15 @@ def fetch_klines(
                 "interval": interval,
                 "startTime": cursor,
                 "endTime": final,
-                "limit": page_size,
+                # Only as many candles as the rest of the window can hold: the
+                # futures endpoint bills by page size, and a refresh asks for a
+                # tail of one or two candles.
+                "limit": window_candle_limit(
+                    _from_millis(cursor),
+                    _from_millis(final),
+                    timeframe=timeframe,
+                    ceiling=page_size,
+                ),
             },
             policy=policy,
             sleep=sleep,
@@ -165,6 +174,10 @@ def _rows_to_frame(rows: list[list[Any]]) -> pd.DataFrame:
 def _to_millis(value: datetime) -> int:
     moment = value if value.tzinfo is not None else value.replace(tzinfo=UTC)
     return int(moment.timestamp() * 1000)
+
+
+def _from_millis(value: int) -> datetime:
+    return datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=value)
 
 
 __all__ = ["FUTURES_KLINES_URL", "SPOT_KLINES_URL", "fetch_klines"]
