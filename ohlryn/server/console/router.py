@@ -640,6 +640,10 @@ class _Runtime:
                         in (ProcessStatus.RUNNING, ProcessStatus.UPDATING)
                         and not (control and control["paused"]),
                         "exchange": self.config.venue.exchange,
+                        # What the run actually does with orders, read from the
+                        # process rather than the document: `paper` is the one
+                        # a reader must never mistake for the account.
+                        "order_mode": process.order_mode,
                         "last_updated": process.last_tick_at,
                         "current_price": prices.get((strategy.strategy_id, pair)),
                         # The venue's own tick, when it named one. This used to

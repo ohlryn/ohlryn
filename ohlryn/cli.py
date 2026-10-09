@@ -302,7 +302,9 @@ def build_parser() -> argparse.ArgumentParser:
             "last checkpoint, and drives every strategy on the config's tick "
             "interval until it is asked to stop. Order writes stay structurally "
             "unreachable unless the config states runtime.orders 'enabled' "
-            "and every strategy still matches the backtest run that verified it."
+            "and every strategy still matches the backtest run that verified it. "
+            "runtime.orders 'paper' passes the same check and fills every order "
+            "in the run's own book instead of at the venue."
         ),
     )
     for command in (live_doctor, live_run):

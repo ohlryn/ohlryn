@@ -76,6 +76,29 @@ def describe(composition: LiveComposition) -> Iterator[str]:
     yield f"orders: {composition.gate.summary}"
     for reason in composition.gate.reasons:
         yield f"  closed because {reason}"
+    yield from _paper(composition)
+
+
+def _paper(composition: LiveComposition) -> Iterator[str]:
+    """What a paper run fills against, said where the order mode is.
+
+    Worth its lines because the numbers here are assumptions, not the
+    venue's: a result read later is only as good as the fee and slippage it
+    was simulated with.
+    """
+
+    paper = composition.config.runtime.paper
+    if not composition.gate.paper or paper is None:
+        return
+    venue = composition.config.venue.exchange
+    currency = composition.venue.balance_currency
+    yield f"  paper book {_display(composition.config.runtime.directory)}/paper_venue.db"
+    yield f"  starts with {paper.starting_balance:g} {currency} when the book is new"
+    yield (
+        f"  fills at {venue}'s public price: maker {paper.maker_fee:.4%}, "
+        f"taker {paper.taker_fee:.4%}, market slippage {paper.slippage_bps:g}bp"
+    )
+    yield f"  no order reaches {venue}, and no key is read"
 
 
 def _account_ceiling(config: LiveRunConfig) -> str:

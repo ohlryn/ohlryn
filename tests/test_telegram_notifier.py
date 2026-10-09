@@ -566,7 +566,7 @@ async def test_native_runner_failure_drains_before_teardown_and_closes_after_err
         venue=venue,
         venue_reference="fixture",
         strategies=(),
-        gate=decide_order_gate(account_id="fixture", config_requested=False, verified=False),
+        gate=decide_order_gate(account_id="fixture", mode="disabled", verified=False),
         # Read from this venue rather than defaulted: a composition holding
         # declarations that are not its venue's would be a fixture that agrees
         # with nothing.

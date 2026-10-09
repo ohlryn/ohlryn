@@ -255,6 +255,32 @@ async def test_dashboard_uses_canonical_process_and_strategy_metadata(runtime):
 
 
 @pytest.mark.asyncio
+async def test_dashboard_says_which_order_mode_the_process_runs_in(runtime):
+    """paper 실행은 봇 목록에서 실계좌와 구분된다. 값은 문서가 아니라 프로세스에서 온다."""
+
+    path, _, now = runtime
+    async with client_for(path) as client:
+        disabled = (await client.get("/api/v1/console/bots")).json()
+    paper = RuntimeObservationRecorder()
+    await paper.started(
+        at=now - timedelta(seconds=20),
+        orders_enabled=True,
+        tick_interval_seconds=5,
+        order_mode="paper",
+    )
+    await paper.running(at=now)
+    await paper.tick_started(at=now)
+    await paper.tick_completed(at=now, counters=RunCounters())
+    _SOURCES["recorder"] = paper
+    resting(path.parent / "runtime")
+    async with client_for(path) as client:
+        result = (await client.get("/api/v1/console/bots")).json()
+
+    assert disabled["bots"][0]["order_mode"] == "disabled"
+    assert result["bots"][0]["order_mode"] == "paper"
+
+
+@pytest.mark.asyncio
 async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(runtime):
     """틱이 도는 중에도 포지션이 보인다. 다만 지어낸 값이어서는 안 된다.
 

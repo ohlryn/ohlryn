@@ -43,6 +43,7 @@ from ohlryn.live.models import (
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
+    FundingRate,
     MarginMode,
     ObservedCostEvent,
     TimeInForce,
@@ -508,6 +509,21 @@ class IExchange(ABC):
         raise UnsupportedOperation(
             f"{self.name} does not support account-wide funding fee ledger collection"
         )
+
+    async def get_funding_rates(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> list[FundingRate]:
+        """The funding rates the venue settled for a symbol over a window.
+
+        Public market data rather than an account's ledger, oldest first. What
+        a paper book charges a position it simulates, because it has no
+        account ledger at the venue to read instead.
+        """
+
+        raise UnsupportedOperation(f"{self.name} does not publish settled funding rates")
 
     async def get_account_cash_flows(
         self,

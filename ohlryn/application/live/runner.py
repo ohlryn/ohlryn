@@ -739,6 +739,7 @@ class LiveApplication:
                         at=self._clock.now(),
                         orders_enabled=self._composition.gate.orders_enabled,
                         tick_interval_seconds=config.runtime.tick_interval_seconds,
+                        order_mode=self._composition.gate.mode,
                     )
                 )
                 # First, and before anything that can fail. A notifier opened after
@@ -1038,8 +1039,7 @@ class LiveApplication:
             await announce(
                 notifier,
                 "info",
-                f"live run started on {venue.name} with orders "
-                f"{'enabled' if self._composition.gate.orders_enabled else 'disabled'}",
+                f"live run started on {venue.name} with orders {self._composition.gate.mode}",
             )
             stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
             if on_ready is not None:
@@ -1161,6 +1161,7 @@ class LiveApplication:
                     shared.strategy_id: shared.class_name
                     for shared in self._composition.config.strategies
                 },
+                paper=self._composition.gate.paper,
             )
         if self._composition.config.runtime.notifier is None:
             return SilentNotifier()

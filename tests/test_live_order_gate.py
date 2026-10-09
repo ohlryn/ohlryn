@@ -30,7 +30,9 @@ pytestmark = pytest.mark.usefixtures("demo_credentials")
 
 
 def _gate(*, config: bool, verified: bool) -> object:
-    return decide_order_gate(account_id="demo", config_requested=config, verified=verified)
+    return decide_order_gate(
+        account_id="demo", mode="enabled" if config else "disabled", verified=verified
+    )
 
 
 def test_neither_gate_alone_opens_the_order_path() -> None:

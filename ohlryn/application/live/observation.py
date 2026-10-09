@@ -30,6 +30,7 @@ from ohlryn.live import (
 from ohlryn.models.trade import OrderType, PositionSide, Trade
 
 _RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_ORDER_MODES = frozenset({"disabled", "paper", "enabled"})
 
 
 class Availability(StrEnum):
@@ -92,6 +93,10 @@ class ProcessObservation:
     orders_enabled: bool
     tick_interval_seconds: float
     ticks: int
+    #: ``disabled``, ``paper`` or ``enabled``. ``orders_enabled`` is true for
+    #: both of the last two, because both write orders; this says whether
+    #: they reach the venue or a paper book.
+    order_mode: str = "disabled"
 
 
 @dataclass(frozen=True, slots=True)
@@ -409,6 +414,7 @@ class RuntimeObservationRecorder:
             "last_tick_at": None,
             "stopped_at": None,
             "orders_enabled": False,
+            "order_mode": "disabled",
             "tick_interval_seconds": 0.0,
             "ticks": 0,
             "counters": _counters_document(RunCounters()),
@@ -420,13 +426,18 @@ class RuntimeObservationRecorder:
         at: datetime,
         orders_enabled: bool,
         tick_interval_seconds: float,
+        order_mode: str | None = None,
     ) -> None:
+        mode = order_mode or ("enabled" if orders_enabled else "disabled")
+        if mode not in _ORDER_MODES or (mode != "disabled") is not orders_enabled:
+            raise ValueError(f"order mode {mode!r} does not agree with orders_enabled")
         async with self._lock:
             self._phase = ProcessStatus.STARTING
             self._document.update(
                 status=self._visible_status().value,
                 started_at=_instant(at),
                 orders_enabled=orders_enabled,
+                order_mode=mode,
                 tick_interval_seconds=tick_interval_seconds,
             )
             await self._publish()
@@ -540,6 +551,7 @@ def _process_of(document: dict[str, object]) -> ProcessObservation:
         orders_enabled=orders_enabled,
         tick_interval_seconds=_positive_number(document["tick_interval_seconds"]),
         ticks=_nonnegative_integer(document["ticks"]),
+        order_mode=str(document["order_mode"]),
     )
 
 

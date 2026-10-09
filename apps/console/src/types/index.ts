@@ -5,6 +5,8 @@ export interface BotStatus {
     config_name: string;
     is_running: boolean;
     exchange: string;
+    /** What the run does with orders. `paper` fills in the run's own book, never at the venue. */
+    order_mode?: 'disabled' | 'paper' | 'enabled';
     last_updated: string | null;
     current_price: number | null;
     price_precision: number;

@@ -133,6 +133,12 @@ using the **same runtime directory**. A period with no signals proves none of th
 order path. A market fill alone does not test cancellation; exercise a supported
 limit-order policy separately, backtesting it again if you change the order policy.
 
+To watch the same order path against the live market instead of a rehearsal
+venue, without an account, set `runtime.orders` to `paper`: orders fill in the
+run's own book at the venue's real prices and fees you state. See
+[Paper trading](live-trading.md#paper-trading) for what it models and what it
+does not.
+
 Before restarting, confirm the prior process exited and the runtime lock was
 released. Follow the recovery instructions in the live chapter for stale locks.
 Safety halt prevents new exposure; it is not an instruction to flatten every

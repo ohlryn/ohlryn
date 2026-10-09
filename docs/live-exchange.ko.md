@@ -51,6 +51,25 @@ bybit = BybitFuturesClient(api_key=Secret(api_key), secret_key=Secret(secret_key
 artifact로 새어 나갈 수 없습니다. 이 패키지는 계좌와 비밀값의 대응 관계를 아예
 가지고 있지 않기 때문입니다.
 
+### credential 없이: 공개 시장만
+
+Binance와 Bybit 커넥터는 credential 없이도 만들 수 있습니다. 모의 거래(paper)
+실행이 시장을 읽는 방식입니다([모의 거래](guide/live-trading.md#모의-거래paper)).
+
+```python
+market = BinanceFuturesClient()  # both keys or neither
+await market.initialize()
+frame = await market.fetch_ohlcv("BTC/USDT:USDT", "1m", limit=100)
+```
+
+이런 클라이언트는 봉·가격·종목 규칙·정산된 펀딩비를 읽고, 계좌에 속한 것은
+읽지 않습니다. 서명이 필요한 요청은 아무것도 보내기 전에 `CredentialsNotGiven`을
+냅니다. Binance에서는 주문이 rate-limit 슬롯을 잡기 전에 거부됩니다.
+Binance에서 `initialize()`는 계좌에만 물을 수 있는 주문 rate limit을 건너뛰고,
+`get_max_leverage()`는 계좌의 레버리지 브래킷을 묻지 않고 `None`(모름)을
+답합니다. 스트리밍할 계좌가 없으므로 `order_stream()`은 `UnsupportedOperation`을 냅니다. 어떤 클라이언트인지는
+`public_only`로 알 수 있습니다. KIS는 공개 쪽이 없어 항상 credential이 필요합니다.
+
 ## 시계 동기화와 제한된 timestamp recovery
 
 Binance와 Bybit에서 `initialize()`는 먼저 거래소의 public server-time endpoint를
@@ -150,6 +169,11 @@ one-way mode에서는 `BOTH`, hedge mode에서는 `LONG`/`SHORT`입니다. `dire
   그러지 않으면 레버리지 구간을 발표하지 않는 거래소의 모든 페어가 막힙니다.
 - `get_all_futures_pairs()`는 커넥터가 페어를 열거하지 않을 때 빈 리스트를
   반환합니다. 이는 거래소에 페어가 없다는 뜻이 아닙니다.
+- `get_funding_rates(symbol, start, end)`는 거래소가 *정산*해 모두에게 공표한
+  펀딩비를 오래된 순서로 `FundingRate` 값으로 돌려줍니다(거래소가 비율 옆에 가격을
+  공표하지 않으면 `mark_price`는 `None`). 시장 데이터이지 계좌 원장이 아닙니다.
+  원장은 `get_funding_fee_events()`입니다. Binance와 Bybit가 구현하고, 그 밖에서는
+  `UnsupportedOperation`을 냅니다.
 - Bybit UTA는 margin mode를 계좌 전체 설정으로 제공합니다. 공용
   `set_margin_mode(symbol, ...)`는 Bybit에서 명시적으로 미지원입니다. 이 호출이
   관련 없는 포지션까지 바꾼다면 symbol-scoped 계약을 위반하기 때문입니다.
@@ -211,6 +235,19 @@ ticker는 snapshot 뒤에 부분 delta가 오므로, 매니저가 마지막 snap
 
 Private 주문 push에는 주문이 여러 개 들어올 수 있습니다. `parse_order_streams()`의
 반환 리스트를 모두 소비해야 하며, 주문 push가 아닌 메시지는 빈 리스트를 반환합니다.
+
+**어떤 스트림에 credential이 필요한가.** 시장 스트림(`StreamType.FUTURES`: Binance
+`markPrice`, Bybit `tickers`)은 공개이므로 필요 없습니다. private 스트림은 계좌의
+것입니다. Binance는 API 키로 발급받는 listen key로 열고 Bybit는 소켓을 인증하므로,
+두 매니저 모두 credential 없는 `StreamType.PRIVATE`를 거부합니다.
+
+**binding의 manager가 갖춰야 하는 것.** 거래소는 스트림을 `MarketStreamBinding`이나
+`OrderStreamBinding`으로 실행에 건넵니다. 그 `manager`의 타입은 실행이 실제로 부르는
+멤버만 적은 Protocol인 `MarketStreamManager`와 `OrderStreamManager`입니다. 그래서
+모든 `BaseStreamManager`가 여기에 해당하고, 다른 거래소의 스트림을 감싼 객체처럼 그
+멤버를 가진 것이면 무엇이든 됩니다. 실행은 manager에 `get_subscription_status()`,
+`connected`, `connection_epoch`가 있으면 그것도 읽습니다. 뒤의 둘이 없으면 살아 있는
+주문 스트림과 조용한 스트림을 구분하지 못하므로, 스트림이 없을 때처럼 계속 폴링합니다.
 
 위 Bybit V5 동작은 2026-08-21 공식
 [API 문서](https://bybit-exchange.github.io/docs/v5/guide),

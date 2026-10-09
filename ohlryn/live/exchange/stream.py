@@ -33,7 +33,7 @@ import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol
 
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import LiveDependencyError
@@ -478,6 +478,49 @@ class SubscriptionManager:
             logger.info("cleared active and pending subscriptions for reconnection")
 
 
+class MarketStreamManager(Protocol):
+    """What a run calls on the manager behind a :class:`MarketStreamBinding`.
+
+    Every :class:`BaseStreamManager` is one. A venue whose prices do not come
+    from a socket of its own -- a wrapper over another venue's stream, say --
+    can hand over anything with these members. A run also reads
+    ``get_subscription_status()`` where the manager has it, and reports the
+    subscription state as unknown where it does not.
+    """
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    async def subscribe(self, stream: str) -> int: ...
+
+    async def unsubscribe(self, stream: str) -> int: ...
+
+    def add_stream_data_handler(self, stream: str, callback: Callable) -> None: ...
+
+    def parse_mark_price_stream(self, stream_data: StreamData) -> MarkPrice | None: ...
+
+
+class OrderStreamManager(Protocol):
+    """What a run calls on the manager behind an :class:`OrderStreamBinding`.
+
+    Every :class:`BaseStreamManager` is one. A run also reads ``connected``
+    and ``connection_epoch`` where the manager has them: without both it
+    cannot tell a live stream from a quiet one, so it keeps polling at the
+    pace it would with no stream at all.
+    """
+
+    async def start(self) -> None: ...
+
+    async def stop(self) -> None: ...
+
+    async def subscribe(self, stream: str) -> int: ...
+
+    def add_user_stream_event_handler(self, event_type: str, callback: Callable) -> None: ...
+
+    def parse_order_streams(self, stream_data: StreamData) -> list[ExchangeOrder]: ...
+
+
 @dataclass(frozen=True, slots=True)
 class OrderStreamBinding:
     """A venue's push feed for its own order updates, and how to read it.
@@ -492,7 +535,7 @@ class OrderStreamBinding:
     connector Ohlryn has never seen can offer a stream on its own terms.
     """
 
-    manager: BaseStreamManager
+    manager: OrderStreamManager
     #: Every user-data event this venue publishes order life under. More than
     #: one where a venue keeps conditional orders apart from ordinary ones, as
     #: Binance does -- reading only the ordinary event would hear every entry
@@ -510,7 +553,7 @@ class MarketStreamBinding:
     builds the mapping and a consumer only subscribes to what it is handed.
     """
 
-    manager: BaseStreamManager
+    manager: MarketStreamManager
     #: The instrument as the caller spells it, to the stream that carries it.
     mark_price_streams: Mapping[str, str]
 

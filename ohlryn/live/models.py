@@ -249,6 +249,22 @@ class MarkPrice:
 
 
 @dataclass(frozen=True, slots=True)
+class FundingRate:
+    """One settled funding rate, as the venue publishes it to everyone.
+
+    Public market data, not an account's ledger: it says what a position held
+    at ``funding_time`` paid per unit of notional, not what any account paid.
+    ``mark_price`` is the price the venue settled against, or ``None`` where
+    the venue does not publish it beside the rate.
+    """
+
+    symbol: str
+    rate: float
+    funding_time: datetime
+    mark_price: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class ObservedCostEvent:
     """A cost the exchange actually charged, as a signed amount.
 
@@ -324,6 +340,7 @@ __all__ = [
     "ExchangePosition",
     "ExchangePositionDirection",
     "ExchangePositionSide",
+    "FundingRate",
     "MarginMode",
     "MarkPrice",
     "ObservedCostEvent",

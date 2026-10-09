@@ -37,6 +37,16 @@ class LiveDependencyError(LiveError):
     """
 
 
+class CredentialsNotGiven(LiveError):
+    """A connector built without credentials was asked to sign a request.
+
+    Raised before anything is sent. A connector built this way reads the
+    venue's public market -- candles, prices, instrument rules -- and nothing
+    else, which is what a paper run is: it decides on the real market and
+    keeps its account in its own book, so there is no account to sign for.
+    """
+
+
 class InvalidClientOrderIdentity(ValueError, LiveError):
     """A local or restored client order id cannot cross a venue boundary."""
 
@@ -221,6 +231,7 @@ __all__ = [
     "BinanceRateLimited",
     "BybitAPIError",
     "BybitRateLimited",
+    "CredentialsNotGiven",
     "DefinitiveOrderRejection",
     "ExchangeAPIError",
     "ExchangeRateLimited",

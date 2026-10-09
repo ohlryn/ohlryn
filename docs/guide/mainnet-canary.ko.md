@@ -103,8 +103,10 @@ filesystem path, credential,
 account id, raw venue payload, private strategy/config field는 노출하지 않는다.
 검증된 [v1 snapshot 예제](../examples/live-observation-v1.json)를 참고한다. `safety`는
 자체 `artifact_status`를 가진 직접적인 effective projection이라 safety artifact가
-missing·invalid여도 `entry-halted`로 남는다. process, orders, strategies, evidence
-section에는 `availability`, `reason`, `value`가 있다.
+missing·invalid여도 `entry-halted`로 남는다. process 값의 `order_mode`는
+`disabled`, `paper`, `enabled` 중 하나다. `orders_enabled`는 뒤의 둘 모두에서
+true이므로, 체결을 계좌의 것으로 읽기 전에 `order_mode`를 본다. process, orders,
+strategies, evidence section에는 `availability`, `reason`, `value`가 있다.
 
 | 상태 | 운영자 의미 |
 |---|---|

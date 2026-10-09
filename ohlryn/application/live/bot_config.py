@@ -36,10 +36,33 @@ from ohlryn.models.trade import OrderType
 
 EVENT_ORDER = "candle_event_order_v1"
 
-#: The two order modes. ``disabled`` is not a default a caller may drift out of
-#: by editing one field: opening writes needs this *and* a verified run whose
-#: fingerprints still match what is about to trade.
-ORDER_MODES = ("disabled", "enabled")
+#: The three order modes. ``disabled`` is not a default a caller may drift out
+#: of by editing one field: opening writes needs this *and* a verified run whose
+#: fingerprints still match what is about to trade. ``paper`` passes the same
+#: gate and writes to a book this process keeps instead of to the venue.
+ORDER_MODES = ("disabled", "paper", "enabled")
+
+#: What each venue charges a regular account, as fractions of notional, for a
+#: paper run that states no fee of its own. The base tier, because that is
+#: what an account starts at and a simulation should not assume a discount.
+#: Binance USDⓈ-M VIP 0 (https://www.binance.com/en/fee/futureFee) and Bybit
+#: perpetual non-VIP (https://www.bybit.com/en/help-center/article/Trading-Fee-Structure).
+PAPER_DEFAULT_FEES: Final = {
+    "binance": (0.0002, 0.0005),
+    "bybit": (0.0002, 0.00055),
+}
+#: Price impact a paper market order pays against the price it saw, in basis
+#: points. A real market order crosses the spread and walks the book; filling
+#: one at the very price that was read would make every paper result a little
+#: better than any account could reach.
+PAPER_DEFAULT_SLIPPAGE_BPS: Final = 2.0
+#: Ten percent. Past it a sell would fill near nothing, and no market this
+#: simulates moves that far against an order that is filled at once.
+_PAPER_MAX_SLIPPAGE_BPS: Final = 1000.0
+#: Venues a paper run cannot stand in front of. KIS publishes its own
+#: rehearsal account, and its cash-equity rules are not what the paper book
+#: simulates.
+_PAPER_REFUSED_EXCHANGES: Final = frozenset({"kis"})
 
 #: Each strategy still states the instruments it trades under its own
 #: ``instruments`` key, read by ``shared_config.strategy_settings``. The
@@ -99,11 +122,13 @@ _RUNTIME_FIELDS = frozenset(
         "account_audit_interval_seconds",
         "stream_safety_net_seconds",
         "orders",
+        "paper",
         "plugins",
         "safety",
         "notifier",
     }
 )
+_PAPER_FIELDS = frozenset({"starting_balance", "maker_fee", "taker_fee", "slippage_bps"})
 _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
 _SAFETY_FIELDS = frozenset(
     {"account_observation_failure_threshold", "order_command_refusal_threshold"}
@@ -179,6 +204,19 @@ class TelegramSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class PaperSettings:
+    """How a paper run's book fills what it is sent, and what it starts with."""
+
+    #: The settlement-currency balance the book opens with.
+    starting_balance: float
+    #: Fractions of notional: ``0.0002`` is 0.02%.
+    maker_fee: float
+    taker_fee: float
+    #: What a market order pays against the price it saw, in basis points.
+    slippage_bps: float
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeSettings:
     """The process: where its durable state lives and how often it wakes."""
 
@@ -194,13 +232,16 @@ class RuntimeSettings:
     #: While the stream is down the run polls at ``order_timeout`` and audits
     #: open orders with every account audit instead.
     stream_safety_net_seconds: float
-    orders_enabled: bool
+    #: One of :data:`ORDER_MODES`.
+    orders: str
     repository: str | None
     event_sink: str | None
     notifier: str | None
     account_observation_failure_threshold: int | None
     order_command_refusal_threshold: int | None
     telegram: TelegramSettings | None = None
+    #: How the paper book fills, present exactly when ``orders`` is ``paper``.
+    paper: PaperSettings | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -317,16 +358,34 @@ def read_venue(document: Mapping[str, Any]) -> VenueSettings:
 
     venue = _object(document.get("venue"), "bot config venue")
     _closed(venue, _VENUE_FIELDS, "bot config venue")
-    credentials = _object(venue.get("credentials"), "bot config venue credentials")
-    _closed(credentials, _CREDENTIAL_FIELDS, "bot config venue credentials")
-    if not any(all(name in credentials for name in pair) for pair in _CREDENTIAL_PAIRS):
-        wanted = " or ".join(" + ".join(pair) for pair in _CREDENTIAL_PAIRS)
-        raise LiveConfigError(f"bot config venue credentials requires {wanted}")
+    exchange = _text(venue.get("exchange"), "bot config venue exchange")
     testnet = venue.get("testnet", False)
     if type(testnet) is not bool:
         raise LiveConfigError("bot config venue testnet must be true or false")
+    if _order_mode(document) == "paper":
+        # Refused rather than ignored. A paper run reaches the venue without
+        # keys, so a key named here would be read by nothing -- and the one
+        # document that must never be mistaken for a funded account is the
+        # one that looks most like it.
+        if "credentials" in venue:
+            raise LiveConfigError(
+                "a paper run reaches the venue without keys; drop venue.credentials, "
+                "or state runtime.orders 'enabled' to trade the account they open"
+            )
+        if testnet:
+            raise LiveConfigError(
+                "a paper run decides on the venue's live market; drop venue.testnet, "
+                "which would feed it a rehearsal market instead"
+            )
+        credentials: dict[str, Any] = {}
+    else:
+        credentials = _object(venue.get("credentials"), "bot config venue credentials")
+        _closed(credentials, _CREDENTIAL_FIELDS, "bot config venue credentials")
+        if not any(all(name in credentials for name in pair) for pair in _CREDENTIAL_PAIRS):
+            wanted = " or ".join(" + ".join(pair) for pair in _CREDENTIAL_PAIRS)
+            raise LiveConfigError(f"bot config venue credentials requires {wanted}")
     return VenueSettings(
-        exchange=_text(venue.get("exchange"), "bot config venue exchange"),
+        exchange=exchange,
         market=_text(venue.get("market"), "bot config venue market"),
         position_mode=_text(venue.get("position_mode"), "bot config venue position_mode"),
         connector=(
@@ -394,12 +453,8 @@ def read_runtime(
             f"trade and this run's reported cost is quietly short by them. Use at most "
             f"{allowed:g}s, or shorten the tick"
         )
-    # Stated as the value itself. An object holding one field said the same
-    # thing in more characters, and every reader had to learn the wrapper
-    # before they could read the switch.
-    mode = runtime.get("orders", "disabled")
-    if mode not in ORDER_MODES:
-        raise LiveConfigError(f"bot config runtime orders must be one of {list(ORDER_MODES)}")
+    mode = _order_mode(document)
+    paper = _read_paper(document, runtime, mode)
     plugins = _object(runtime.get("plugins", {}), "bot config runtime plugins")
     _closed(plugins, _PLUGIN_FIELDS, "bot config runtime plugins")
     safety = _object(runtime.get("safety", {}), "bot config runtime safety")
@@ -411,7 +466,8 @@ def read_runtime(
         tick_interval_seconds=float(interval),
         account_audit_interval_seconds=float(audit),
         stream_safety_net_seconds=float(safety_net),
-        orders_enabled=mode == "enabled",
+        orders=mode,
+        paper=paper,
         repository=_optional_reference(plugins, "repository"),
         event_sink=_optional_reference(plugins, "event_sink"),
         notifier=_optional_reference(plugins, "notifier"),
@@ -422,6 +478,93 @@ def read_runtime(
             safety, "order_command_refusal_threshold"
         ),
     )
+
+
+def _order_mode(document: Mapping[str, Any]) -> str:
+    """The order mode a document states, read where both its readers need it."""
+
+    runtime = document.get("runtime")
+    if not isinstance(runtime, Mapping):
+        # Refused by `read_runtime`, which is the reader that owns the block.
+        return "disabled"
+    # Stated as the value itself. An object holding one field said the same
+    # thing in more characters, and every reader had to learn the wrapper
+    # before they could read the switch.
+    mode = runtime.get("orders", "disabled")
+    if mode not in ORDER_MODES:
+        raise LiveConfigError(f"bot config runtime orders must be one of {list(ORDER_MODES)}")
+    return mode
+
+
+def _read_paper(
+    document: Mapping[str, Any], runtime: Mapping[str, Any], mode: str
+) -> PaperSettings | None:
+    """How the paper book fills, with what each venue charges where nothing is stated.
+
+    A block on a run that is not paper is refused: a starting balance nobody
+    reads looks like a statement about the account the run trades.
+    """
+
+    if mode != "paper":
+        if "paper" in runtime:
+            raise LiveConfigError("bot config runtime paper applies only to runtime.orders 'paper'")
+        return None
+    stated = _object(runtime.get("paper", {}), "bot config runtime paper")
+    _closed(stated, _PAPER_FIELDS, "bot config runtime paper")
+    venue = document.get("venue")
+    exchange = venue.get("exchange") if isinstance(venue, Mapping) else None
+    if exchange in _PAPER_REFUSED_EXCHANGES:
+        raise LiveConfigError(
+            f"runtime.orders 'paper' does not simulate {exchange!r}; use the venue's own "
+            "rehearsal account through venue.testnet instead"
+        )
+    defaults = PAPER_DEFAULT_FEES.get(exchange) if isinstance(exchange, str) else None
+    fees = []
+    for index, name in enumerate(("maker_fee", "taker_fee")):
+        if name in stated:
+            fees.append(_fraction(stated[name], f"bot config runtime paper {name}"))
+        elif defaults is not None:
+            fees.append(defaults[index])
+        else:
+            raise LiveConfigError(
+                f"bot config runtime paper requires {name}: no default is known for "
+                f"exchange {exchange!r}"
+            )
+    if "starting_balance" in stated:
+        balance = stated["starting_balance"]
+        label = "bot config runtime paper starting_balance"
+    else:
+        # The backtest's own starting cash, so a paper run opens where the run
+        # that verified it opened rather than at a number nobody chose.
+        account = document.get("account")
+        balance = account.get("initial_cash") if isinstance(account, Mapping) else None
+        label = "bot config runtime paper starting_balance (or account.initial_cash)"
+    if type(balance) is bool or not isinstance(balance, (int, float)) or not balance > 0:
+        raise LiveConfigError(f"{label} must be a number above zero")
+    slippage = stated.get("slippage_bps", PAPER_DEFAULT_SLIPPAGE_BPS)
+    if (
+        type(slippage) is bool
+        or not isinstance(slippage, (int, float))
+        or not 0 <= slippage < _PAPER_MAX_SLIPPAGE_BPS
+    ):
+        raise LiveConfigError(
+            "bot config runtime paper slippage_bps must be from 0 up to "
+            f"{_PAPER_MAX_SLIPPAGE_BPS:g} (basis points)"
+        )
+    return PaperSettings(
+        starting_balance=float(balance),
+        maker_fee=fees[0],
+        taker_fee=fees[1],
+        slippage_bps=float(slippage),
+    )
+
+
+def _fraction(value: object, label: str) -> float:
+    if type(value) is bool or not isinstance(value, (int, float)) or not 0 <= value < 0.01:
+        raise LiveConfigError(
+            f"{label} must be a fraction of notional from 0 up to 0.01 (0.0005 is 0.05%)"
+        )
+    return float(value)
 
 
 def _read_notifier(
@@ -583,7 +726,10 @@ def _plugin_reference(value: object, label: str) -> str:
 __all__ = [
     "EVENT_ORDER",
     "ORDER_MODES",
+    "PAPER_DEFAULT_FEES",
+    "PAPER_DEFAULT_SLIPPAGE_BPS",
     "AccountSettings",
+    "PaperSettings",
     "RuntimeSettings",
     "LiveOrderPolicy",
     "VenueSettings",

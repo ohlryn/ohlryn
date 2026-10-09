@@ -144,6 +144,24 @@ class JsonlEventSink:
             os.fsync(handle.fileno())
 
 
+def checkpoint_records_orders(path: Path) -> bool:
+    """Whether the checkpoint at ``path`` holds an order a run placed.
+
+    Read without decoding the aggregate, because the question is asked of a
+    directory before a run adopts it. A file that cannot be read or parsed
+    answers yes: something wrote it, and an unreadable checkpoint is not an
+    empty one.
+    """
+
+    try:
+        document = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+    return isinstance(document, dict) and bool(document.get("orders"))
+
+
 class RuntimeDirectory:
     """Exclusive ownership of one runtime directory, for one process at a time.
 
@@ -287,4 +305,5 @@ __all__ = [
     "FileExecutionRepository",
     "JsonlEventSink",
     "RuntimeDirectory",
+    "checkpoint_records_orders",
 ]

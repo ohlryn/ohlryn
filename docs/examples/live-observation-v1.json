@@ -24,7 +24,8 @@
       "stopped_at": null,
       "orders_enabled": false,
       "tick_interval_seconds": 5.0,
-      "ticks": 12
+      "ticks": 12,
+      "order_mode": "disabled"
     }
   },
   "orders": {

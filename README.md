@@ -196,7 +196,10 @@ the run, never dropped during it.
 
 The default run **cannot** place an order. Enabling orders requires
 `runtime.orders: "enabled"` and a matching `verified_run` for every strategy.
-There is no extra order-enabling command flag or generated release lock. Durable
+There is no extra order-enabling command flag or generated release lock.
+`runtime.orders: "paper"` passes the same check and fills every order in a book
+the run keeps, against the venue's live market and without keys
+([Paper trading](docs/guide/live-trading.md#paper-trading)). Durable
 safety-control further restricts exposure: missing or invalid safety state
 effectively halts entries. Start at
 [Trading live](docs/guide/live-trading.md).

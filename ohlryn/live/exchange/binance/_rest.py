@@ -63,6 +63,7 @@ from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
     BinanceAPIError,
     BinanceRateLimited,
+    CredentialsNotGiven,
     DefinitiveOrderRejection,
     ExchangeRateLimited,
     InvalidClientOrderIdentity,
@@ -90,6 +91,7 @@ from ohlryn.live.models import (
     ExchangePosition,
     ExchangePositionDirection,
     ExchangePositionSide,
+    FundingRate,
     MarginMode,
     ObservedCostEvent,
     OrderFill,
@@ -351,6 +353,11 @@ class BinanceFuturesClient(IExchange):
     them. This class does not know the name of the environment variable they
     came from, which account profile selected them, or how a deployment stores
     them.
+
+    Built without either, it reads the public market only: candles, prices and
+    instrument rules. It sends no API key header and refuses every signed
+    request before it leaves the process, which is what a paper run needs --
+    it decides on the real market and keeps its account in its own book.
     """
 
     BASE_URL = "https://fapi.binance.com"
@@ -358,8 +365,17 @@ class BinanceFuturesClient(IExchange):
     REQUIRED_CREDENTIALS = ("api_key", "secret_key")
     INSTRUMENT_CATALOG_SUPPORTED = True
 
-    def __init__(self, api_key: Secret, secret_key: Secret, testnet: bool = False) -> None:
-        if not isinstance(api_key, Secret) or not isinstance(secret_key, Secret):
+    def __init__(
+        self,
+        api_key: Secret | None = None,
+        secret_key: Secret | None = None,
+        testnet: bool = False,
+    ) -> None:
+        if (api_key is None) != (secret_key is None):
+            raise TypeError("api_key and secret_key are given together or not at all")
+        if api_key is not None and (
+            not isinstance(api_key, Secret) or not isinstance(secret_key, Secret)
+        ):
             raise TypeError("api_key and secret_key must be Secret values")
         self.name = "binance"
         self.api_key = api_key
@@ -394,18 +410,34 @@ class BinanceFuturesClient(IExchange):
     # ---- transport -------------------------------------------------------
 
     @property
+    def public_only(self) -> bool:
+        """Whether this client was built without credentials."""
+
+        return self.api_key is None
+
+    def _headers(self) -> dict[str, str]:
+        """What every request carries: the API key only when there is one."""
+
+        headers = {"Content-Type": "application/json"}
+        if self.api_key is not None:
+            headers["X-MBX-APIKEY"] = self.api_key.reveal()
+        return headers
+
+    @property
     def session(self) -> Any:
         """The synchronous session, opened on first use."""
 
         if self._session is None:
             requests = require_requests()
             self._session = requests.Session()
-            self._session.headers.update(
-                {"X-MBX-APIKEY": self.api_key.reveal(), "Content-Type": "application/json"}
-            )
+            self._session.headers.update(self._headers())
         return self._session
 
     def _sign(self, params: dict[str, Any]) -> str:
+        if self.secret_key is None:
+            raise CredentialsNotGiven(
+                "this Binance client was built without credentials and cannot sign a request"
+            )
         query_string = urlencode(params)
         return hmac.new(
             self.secret_key.reveal().encode("utf-8"),
@@ -496,12 +528,7 @@ class BinanceFuturesClient(IExchange):
 
         aiohttp = require_aiohttp()
         if not self.async_session:
-            self.async_session = aiohttp.ClientSession(
-                headers={
-                    "X-MBX-APIKEY": self.api_key.reveal(),
-                    "Content-Type": "application/json",
-                }
-            )
+            self.async_session = aiohttp.ClientSession(headers=self._headers())
 
         url = f"{self.base_url}{endpoint}"
         params = params or {}
@@ -724,6 +751,10 @@ class BinanceFuturesClient(IExchange):
                 exc_info=True,
             )
         self._load_exchange_info()
+        if self.public_only:
+            # The order rate limit is the account's, read by a signed request,
+            # and a client without credentials places no order to pace.
+            return
         await self._init_rate_limiter()
 
     async def _init_rate_limiter(self) -> None:
@@ -743,6 +774,10 @@ class BinanceFuturesClient(IExchange):
     async def _order_acquire(self) -> None:
         """Take an order-rate slot, initializing the limiter if needed."""
 
+        if self.public_only:
+            raise CredentialsNotGiven(
+                "this Binance client was built without credentials and places no order"
+            )
         if self.rate_limiter is None:
             logger.warning("rate limiter not initialized, initializing now")
             await self.initialize()
@@ -985,6 +1020,10 @@ class BinanceFuturesClient(IExchange):
         not cached: ``None`` means unknown, and the next call tries again.
         """
 
+        if self.public_only:
+            # The bracket table is an account read; without credentials the
+            # answer is the one this method already gives for "not known".
+            return None
         if self._max_leverage_cache is None:
             try:
                 data = await self._request_async("GET", "/fapi/v1/leverageBracket", signed=True)
@@ -1560,6 +1599,10 @@ class BinanceFuturesClient(IExchange):
                 "the Binance stream manager publishes only a production websocket host, "
                 "so a testnet run reads its fills by polling"
             )
+        if self.public_only:
+            raise UnsupportedOperation(
+                "a Binance client built without credentials has no account to stream"
+            )
         return OrderStreamBinding(
             manager=BinanceStreamManager(
                 stream_type=StreamType.PRIVATE,
@@ -2068,6 +2111,50 @@ class BinanceFuturesClient(IExchange):
                 break
             page_number += 1
         return events
+
+    async def get_funding_rates(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> list[FundingRate]:
+        """Settled rates from the public ``fundingRate`` history, oldest first.
+
+        Unsigned: the history is the market's, readable without an account.
+        ``markPrice`` is the price each rate settled against; an older row
+        that predates the field reports none.
+        """
+
+        venue_symbol = self.clean_symbol(symbol)
+        rates: list[FundingRate] = []
+        cursor = int(start_date.timestamp() * 1000)
+        end_ms = int(end_date.timestamp() * 1000)
+        while cursor <= end_ms:
+            rows = await self._request_async(
+                "GET",
+                "/fapi/v1/fundingRate",
+                params={
+                    "symbol": venue_symbol,
+                    "startTime": cursor,
+                    "endTime": end_ms,
+                    "limit": 1000,
+                },
+                retry_rate_limit=False,
+                low_priority=True,
+            )
+            if not isinstance(rows, list):
+                raise ValueError(f"unexpected fundingRate response: {str(rows)[:200]}")
+            for row in rows:
+                mark = row.get("markPrice")
+                rates.append(
+                    FundingRate(
+                        symbol=venue_symbol,
+                        rate=float(row["fundingRate"]),
+                        funding_time=datetime.fromtimestamp(int(row["fundingTime"]) / 1000, tz=UTC),
+                        mark_price=float(mark) if mark not in (None, "") else None,
+                    )
+                )
+            if len(rows) < 1000:
+                break
+            cursor = int(rows[-1]["fundingTime"]) + 1
+        return rates
 
     async def get_funding_fee_events(
         self,

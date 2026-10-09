@@ -189,7 +189,8 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `venue.connector` | custom exchange connector factory. `binance`·`bybit`·`kis`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
-| `runtime.orders` | `disabled`(기본) 또는 `enabled`. `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다 |
+| `runtime.orders` | `disabled`(기본), `paper` 또는 `enabled`. `paper`와 `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다. `paper`는 계좌 대신 실행 자신의 장부에서 체결한다([모의 거래](#모의-거래paper)) |
+| `runtime.paper` | `runtime.orders: "paper"`일 때만: paper 장부의 시작 잔고·수수료·슬리피지 |
 | `runtime.safety.account_observation_failure_threshold` | 자동 진입 halt까지 허용할 연속 account-observation 실패 횟수. 생략하면 이 trigger는 꺼진다. 거래소가 요청 빈도를 이유로 거부한 **첫** 읽기는 여기 세지 않는다 — 그것은 그 분이 붐볐다는 뜻이지 계좌를 볼 수 없다는 뜻이 아니며, 실행은 세는 대신 그 읽기를 1분 쉰다. 그 다음 window 가 부른 거부는 다른 실패와 똑같이 센다. 거래소가 같은 코드로 보고하는 IP ban 도 그래서 이 threshold 에 닿는다. 단위에 주의하라 — 거부는 stand-down 당 한 번이므로, 이 threshold 는 그 실패 종류에 대해서만 tick 이 아니라 1 분 window 를 센다. 변명이 다한 런은 계좌를 다시 볼 때까지 매 tick 을 unreconciled 로 보고하기도 하는데, 이 설정이 없어도 남는 보호는 그쪽이다 |
 | `runtime.safety.order_command_refusal_threshold` | 자동 진입 halt까지 허용할 연속 routed order-command 거부 횟수. 생략하면 이 trigger는 꺼진다 |
 | `runtime.plugins.repository` | 휴대용 파일 저장소 대신 쓸 당신의 `ExecutionRepository` |
@@ -938,6 +939,95 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
     모든 줄을 읽었는지, 그리고 다른 전략의 checkpoint가 남지 않은 runtime
     디렉터리에서 시작하는지. 아래 절차로 그 runtime의 safety state도 명시적으로
     초기화하라. `runtime.orders: "enabled"`가 대신 초기화해 주지 않는다.
+
+## 모의 거래(paper)
+
+`runtime.orders: "paper"`는 검증된 전략을 계좌 없이 거래소의 실제 시장에서
+돌린다. 봉·가격·종목 규칙·정산된 펀딩비는 모두 거래소 공개 엔드포인트에서 읽은
+거래소 자신의 값이고, 주문은 프로세스가 다른 상태 옆에 두는 장부에서 체결된다.
+그 사이의 driver·runner·coordinator·`trades.db` 전략별 원장·거래소 SL/TP·안전
+래치·모니터 API·콘솔·텔레그램은 자금이 걸린 실행과 같은 코드를 탄다. 차이는 실행이
+건네받는 venue 객체 하나에 갇혀 있기 때문이다.
+
+```jsonc
+{
+  "venue": {"exchange": "binance", "market": "futures", "position_mode": "one-way"},
+  "runtime": {
+    "directory": "runtime",
+    "orders": "paper",
+    "paper": {"starting_balance": 10000, "slippage_bps": 2}
+  }
+}
+```
+
+| 필드 | 뜻 |
+|---|---|
+| `runtime.paper.starting_balance` | **새** 장부가 시작하는 정산 통화 잔고. 기본값은 검증한 백테스트의 시작 현금인 `account.initial_cash`. 이미 있는 장부는 자기 잔고를 유지한다 |
+| `runtime.paper.maker_fee` / `taker_fee` | notional 대비 비율(`0.0005`는 0.05%). 기본값은 거래소 일반 등급: Binance USDⓈ-M 0.02% / 0.05%, Bybit 무기한 0.02% / 0.055%. 기본값을 모르는 거래소는 둘 다 적어야 한다 |
+| `runtime.paper.slippage_bps` | taker 체결이 본 가격보다 불리하게 치르는 폭(basis point). 기본값 2 |
+
+paper 문서가 적으면 안 되는 것은 무시하지 않고 거부한다. `venue.credentials`(키를
+읽지 않으며, 키를 적은 문서는 자금 계좌 문서처럼 보인다), `venue.testnet`(리허설
+시장은 다른 시장이다), `kis` 거래소(자체 모의투자 계좌가 있다), 그리고 paper가 아닌
+실행의 `runtime.paper` 블록이다.
+
+**같은 관문을 통과한다.** paper도 모든 전략이 `verified_run`과 일치해야 한다.
+받는 것은 계좌를 여는 권한과 다른 타입의 paper 권한이고, 그것으로 바꿀 수 있는
+것은 paper 장부뿐이다. `live doctor`는 키를 내보내지 않아도 통과하며
+`orders: paper`, 장부 경로, 체결에 쓰는 수수료와 슬리피지를 출력한다. runtime의
+safety state는 다른 실행처럼 초기화하라(아래 절). 새 `trades.db`는 paper에서도
+`entry-halted`로 시작한다.
+
+**장부가 체결하는 방식.**
+
+- 시장가는 실행이 본 가격에서 `slippage_bps`만큼 불리하게 즉시 체결되고 taker
+  수수료를 낸다. 백테스트와 같은 부호 규칙이다.
+- 교차하는 지정가는 즉시 taker로 체결되되 지정가보다 나쁘지 않다. 교차하지 않으면
+  대기하다가 가격이 닿을 때 자기 가격에 maker로 체결된다. 교차할 post-only는
+  만료되고, 대기하게 될 IOC·FOK도 만료된다.
+- `STOP_MARKET`·`TAKE_PROFIT_MARKET`은 가격이 트리거를 넘을 때까지 대기하다가
+  트리거됐음을 보고하고 시장가로 체결된다. 놓자마자 트리거될 주문은 거래소처럼
+  거부한다.
+- `reduce_only`는 포지션 기준으로 지키고, 장부가 증거금을 댈 수 없는 노출 증가
+  주문은 거부한다. 레버리지는 실행이 설정한 값이다.
+- 펀딩은 포지션을 들고 있던 동안 거래소가 공표한 모든 정산 시각에, 그 순간의
+  포지션에 대해, 정산된 비율과 가격으로 매긴다. 자금 실행의 거래소 원장과 같은
+  비용 원장을 거쳐 `trades.db`에 들어간다.
+
+대기 주문은 실행의 가격 스트림이 밀어 주는 가격마다, 주문을 내거나 조회하기
+직전마다, 그리고 최근에 밀려온 가격이 없으면 REST로 읽은 가격에 대해 1초마다
+검사한다. 그 사이에 넘었다가 되돌아온 가격은 보지 못한다. 계좌 조회는 아무것도
+체결하지 않고 장부를 그대로 보고한다. 장부가 스스로 체결한 것은 그 순간 프로세스
+내부 주문 스트림으로 실행에 전달된다. 자금 실행이 거래소 스트림이 연결된 동안
+체결을 듣는 방식과 같다.
+
+**남기는 것.** `runtime/paper_venue.db`가 모든 주문·체결·포지션·레버리지 설정·펀딩
+정산과 잔고를 가진다. 재시작하면 이것을 다시 읽고, 원장 대 거래소 대조까지 자금
+실행이 거래소에서 복구하는 것과 똑같이 복구한다. 지우면 새 계좌로 시작한다.
+`trades.db`와 서로를 설명하므로 둘을 함께 보관하라.
+
+paper 실행과 계좌 실행은 `runtime.directory`를 함께 쓰지 않는다. `trades.db` 원장은
+자기가 어느 계좌를 설명하는지 모르므로, 조립 단계에서 paper 장부가 있는 디렉터리는
+계좌 실행(`disabled` 포함)에 대해 거부하고, 계좌 실행이 주문이나 거래를 기록한
+디렉터리는 paper 실행에 대해 거부한다. 전략을 paper에서 계좌로 옮기는 것은 새
+디렉터리이고, safety state도 다시 초기화한다.
+
+**드러나는 곳.** 모니터 API의 process 절은 `orders_enabled: true` 옆에
+`order_mode: "paper"`를 싣고, 콘솔은 봇에 Paper 배지를 붙이며, 텔레그램은 이
+실행의 모든 메시지에서 서버 이름을 `<이름> · PAPER`로 적는다.
+
+| | `disabled` | `paper` | testnet | `enabled` |
+|---|---|---|---|---|
+| 판단하는 시장 | 실제 | 실제 | 리허설 거래소의 시장 | 실제 |
+| 주문 | 없음 | 실행 자신의 장부에서 체결 | 리허설 거래소 | 실계좌 |
+| 원장·보호 주문·복구 경로 | 타지 않음 | 탄다 | 탄다 | 탄다 |
+| 키 | 필요 | 없음 | 리허설 키 | 필요 |
+| verified run 요구 | 아니오 | 예 | 예 | 예 |
+
+paper가 모델링하지 않는 것: 호가 깊이, 대기열 순번, 부분 체결, 청산, 자동
+디레버리징(ADL). paper 체결은 실제 주문이 받을 수도 있었던 체결이지 받았을 체결이
+아니다. 그러니 paper 결과는 실제 시장에서의 전략과 엔진의 처리로 읽고, 계좌가 벌었을
+금액으로 읽지 않는다.
 
 ## Runtime safety-control
 

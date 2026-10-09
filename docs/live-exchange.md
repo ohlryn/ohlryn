@@ -56,6 +56,29 @@ That split is what lets one connector serve more than one account, and it is
 why a credential cannot leak into a run artifact: this package never holds the
 mapping between an account and its secret.
 
+### Without credentials: the public market only
+
+Binance and Bybit connectors can be built with no credentials at all, which
+is how a paper run reads the market (see
+[Paper trading](guide/live-trading.md#paper-trading)):
+
+```python
+market = BinanceFuturesClient()  # both keys or neither
+await market.initialize()
+frame = await market.fetch_ohlcv("BTC/USDT:USDT", "1m", limit=100)
+```
+
+Such a client reads candles, prices, instrument rules and settled funding
+rates, and nothing that belongs to an account. A request that would need a
+signature raises `CredentialsNotGiven` before anything is sent, and on Binance
+an order is refused before it takes a rate-limit slot. On Binance,
+`initialize()` skips the order rate limit, which only an account can be asked
+for, and `get_max_leverage()` answers `None` (unknown) without asking for the
+account's leverage brackets.
+`order_stream()` raises `UnsupportedOperation`, because there is no account to
+stream. `public_only` says which kind of client you hold. KIS has no public
+half and always needs credentials.
+
 ## Clock synchronization and bounded timestamp recovery
 
 On Binance and Bybit, `initialize()` first samples the venue's public
@@ -161,6 +184,12 @@ emptily:
   would block every pair on every venue that publishes no leverage brackets.
 - `get_all_futures_pairs()` returns an empty list when a connector does not
   enumerate pairs, which is not the same as the venue listing none.
+- `get_funding_rates(symbol, start, end)` returns the funding rates the venue
+  *settled* and published to everyone, oldest first, as `FundingRate` values
+  (`mark_price` is `None` where the venue publishes none beside the rate).
+  It is market data, not an account's ledger — `get_funding_fee_events()` is
+  the ledger. Binance and Bybit implement it; elsewhere it raises
+  `UnsupportedOperation`.
 - Bybit UTA exposes margin mode as an account-wide setting. The shared
   `set_margin_mode(symbol, ...)` operation is deliberately unsupported there:
   making that call change unrelated positions would violate its symbol-scoped
@@ -229,6 +258,21 @@ nothing if no complete snapshot is available yet.
 Private order pushes can contain more than one order. Call
 `parse_order_streams()` and consume every item in the returned list; a message
 that is not an order push returns an empty list.
+
+**Which stream needs credentials.** A market stream (`StreamType.FUTURES`:
+Binance `markPrice`, Bybit `tickers`) is public and needs none. A private
+stream is the account's: Binance opens it with a listen key that an API key
+requests, and Bybit authenticates the socket, so both managers refuse
+`StreamType.PRIVATE` without credentials.
+
+**What a binding's manager has to be.** A venue hands its streams to a run as
+a `MarketStreamBinding` or `OrderStreamBinding`. Their `manager` is typed by
+what the run calls on it — `MarketStreamManager` and `OrderStreamManager`,
+both protocols — so every `BaseStreamManager` is one, and so is anything else
+with those members, such as a wrapper over another venue's stream. A run also
+reads `get_subscription_status()`, `connected` and `connection_epoch` where a
+manager has them; without the last two it cannot tell a live order stream
+from a quiet one, and keeps polling as if there were no stream.
 
 The Bybit V5 behavior above was checked against the official
 [API documentation](https://bybit-exchange.github.io/docs/v5/guide),

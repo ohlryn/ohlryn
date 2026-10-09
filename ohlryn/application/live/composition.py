@@ -31,13 +31,16 @@ from ohlryn.application.live.errors import (
 )
 from ohlryn.application.live.orders import (
     OrderGateDecision,
+    PaperBook,
     build_venue,
     decide_order_gate,
     missing_credentials,
 )
+from ohlryn.application.live.persistence import CHECKPOINT_FILE, checkpoint_records_orders
 from ohlryn.application.live.plugins import load_plugin, plugin_path
 from ohlryn.application.live.shared_config import SharedStrategyConfig
 from ohlryn.application.live.tick import TickHandler
+from ohlryn.application.live.trade_store import ledger_records_history
 from ohlryn.application.live.verified import require_verified
 from ohlryn.live import IExchange, Secret
 from ohlryn.live.exchange.declarations import VenueDeclarationError, VenueDeclarations
@@ -90,6 +93,10 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
     """Put one live run together without starting it."""
 
     venue_settings = config.venue
+    paper = config.order_mode == "paper"
+    _require_runtime_of_this_mode(config)
+    # A paper run names no keys, so it resolves none: the connector is built
+    # for the public market and has no account to sign for.
     credentials = resolve_credentials(venue_settings.credential_envs)
     reference = _venue_reference(config)
     with plugin_path(config.workspace):
@@ -98,6 +105,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
             credentials,
             testnet=venue_settings.testnet,
             token_cache_path=_token_cache_path(config),
+            public_only=paper,
         )
         _validate_execution_policies(delegate, config.strategies)
         # Read here, where the venue first exists, so a malformed declaration is
@@ -130,19 +138,76 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         )
     gate = decide_order_gate(
         account_id=venue_settings.exchange,
-        config_requested=config.orders_requested,
+        mode=config.order_mode,
         verified=verified,
     )
 
     return LiveComposition(
         config=config,
-        venue=build_venue(delegate, gate.authorization),
+        venue=build_venue(delegate, gate.authorization, paper=_paper_book(config, gate)),
         venue_reference=reference,
         strategies=strategies,
         gate=gate,
         declarations=declarations,
         testnet_confirmed=_testnet_confirmation(delegate),
     )
+
+
+#: The file a paper run keeps its simulated account in, beside its other state.
+PAPER_BOOK_NAME: Final = "paper_venue.db"
+
+
+def _require_runtime_of_this_mode(config: LiveRunConfig) -> None:
+    """Refuse a runtime directory whose ledger describes the other kind of account.
+
+    The ledger in ``trades.db`` is shared by every mode, because nothing above
+    the venue knows which one it runs in. So a directory a paper run used holds
+    paper positions and orders, and a run on the account restoring it would
+    reconcile them against an account that never held them; the reverse hands
+    a paper book, which starts empty, a ledger of real positions to close.
+    Read here, before anything is opened, from what the directory already
+    holds: a paper book, or orders and trades the account made.
+    """
+
+    directory = config.runtime.directory
+    holds_paper = (directory / PAPER_BOOK_NAME).is_file()
+    if config.order_mode == "paper":
+        if not holds_paper and _holds_account_history(directory):
+            raise LiveConfigError(
+                f"runtime directory {directory} holds the ledger of a run on the account "
+                "(or a trades.db this check could not read); a paper run needs a "
+                "runtime.directory of its own"
+            )
+    elif holds_paper:
+        raise LiveConfigError(
+            f"runtime directory {directory} holds a paper book ({PAPER_BOOK_NAME}) and the "
+            "ledger of the paper run that kept it; a run on the account needs a "
+            "runtime.directory of its own"
+        )
+
+
+def _holds_account_history(directory: Path) -> bool:
+    """Whether a run has recorded an order or a trade here.
+
+    A directory whose safety state was initialized and nothing else is still
+    new, which is how a deployment prepares one before its first run. Each
+    store answers for its own file, and one it cannot read answers yes.
+    """
+
+    return checkpoint_records_orders(directory / CHECKPOINT_FILE) or ledger_records_history(
+        directory / "trades.db"
+    )
+
+
+def _paper_book(config: LiveRunConfig, gate: OrderGateDecision) -> PaperBook | None:
+    """The book a paper grant trades on, named but not opened."""
+
+    if not gate.paper:
+        return None
+    settings = config.runtime.paper
+    if settings is None:  # pragma: no cover - the config reader always sets it for paper
+        raise LiveConfigError("a paper run states no paper settings")
+    return PaperBook(settings=settings, path=config.runtime.directory / PAPER_BOOK_NAME)
 
 
 def _verified(config: LiveRunConfig) -> bool:
@@ -306,6 +371,7 @@ def _venue(
     *,
     testnet: bool,
     token_cache_path: Path | None = None,
+    public_only: bool = False,
 ) -> IExchange:
     """Build the connector, asking for a rehearsal endpoint only when one is stated.
 
@@ -335,13 +401,21 @@ def _venue(
     try:
         venue = factory(**keywords)
     except Exception as exc:  # noqa: BLE001 - the reference is the useful context
+        hint = (
+            "; a paper run builds its connector without credentials, so the connector "
+            "has to accept being built for the public market alone"
+            if public_only
+            else ""
+        )
         raise LivePluginError(
             f"live connector {reference!r} failed to build: "
-            f"{_without_credentials(str(exc), credentials)}"
+            f"{_without_credentials(str(exc), credentials)}{hint}"
         ) from None
     if not isinstance(venue, IExchange):
         raise LivePluginError(f"live connector {reference!r} did not build an IExchange")
-    sleeping = _reads_that_would_sleep(venue)
+    # A paper run never makes these reads on the connector -- its book answers
+    # them -- so whether the connector could be asked to fail fast is moot.
+    sleeping = () if public_only else _reads_that_would_sleep(venue)
     if sleeping:
         raise LivePluginError(
             f"live connector {reference!r} does not accept retry_rate_limit on "
@@ -356,6 +430,10 @@ def _venue(
             f"live connector {reference!r} accepted venue.testnet and reports it is not "
             "on a testnet endpoint"
         )
+    if public_only:
+        # Nothing to check: the connector was asked for the public market, and
+        # what it would need to sign is exactly what this run must not hold.
+        return venue
     try:
         absent = missing_credentials(venue, credentials)
     except (VenueDeclarationError, AttributeError) as exc:

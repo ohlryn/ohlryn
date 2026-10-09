@@ -18,13 +18,30 @@
         },
         "instruments": {"$ref": "../../backtest/v1/common.schema.json#/$defs/instrumentRegistry"}
       }
+    },
+    {
+      "if": {
+        "required": ["runtime"],
+        "properties": {"runtime": {"required": ["orders"], "properties": {"orders": {"const": "paper"}}}}
+      },
+      "then": {
+        "properties": {
+          "venue": {
+            "not": {"anyOf": [{"required": ["credentials"]}, {"required": ["testnet"], "properties": {"testnet": {"const": true}}}]},
+            "properties": {"exchange": {"not": {"const": "kis"}}}
+          }
+        }
+      },
+      "else": {
+        "properties": {"venue": {"required": ["credentials"]}, "runtime": {"not": {"required": ["paper"]}}}
+      }
     }
   ],
   "unevaluatedProperties": false,
   "$defs": {
     "venue": {
       "type": "object",
-      "required": ["exchange", "market", "position_mode", "credentials"],
+      "required": ["exchange", "market", "position_mode"],
       "properties": {
         "exchange": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
         "market": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
@@ -47,7 +64,17 @@
           "maximum": 180
         },
         "stream_safety_net_seconds": {"type": "number", "exclusiveMinimum": 0},
-        "orders": {"enum": ["disabled", "enabled"]},
+        "orders": {"enum": ["disabled", "paper", "enabled"]},
+        "paper": {
+          "type": "object",
+          "properties": {
+            "starting_balance": {"type": "number", "exclusiveMinimum": 0},
+            "maker_fee": {"type": "number", "minimum": 0, "exclusiveMaximum": 0.01},
+            "taker_fee": {"type": "number", "minimum": 0, "exclusiveMaximum": 0.01},
+            "slippage_bps": {"type": "number", "minimum": 0, "exclusiveMaximum": 1000}
+          },
+          "additionalProperties": false
+        },
         "safety": {
           "type": "object",
           "properties": {

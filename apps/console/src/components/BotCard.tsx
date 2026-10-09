@@ -14,6 +14,14 @@ export const BotCard = ({ bot, onClick }: BotCardProps) => {
             className={`bg-surface rounded-xl p-6 border border-border-subtle transition-all group relative shadow-card ${onClick ? 'hover:border-blue-500/40 cursor-pointer hover:shadow-card-hover hover:-translate-y-0.5 hover:shadow-glow' : 'opacity-80'}`}
         >
             <div className="absolute top-4 right-4 flex gap-2">
+                {bot.order_mode === 'paper' && (
+                    <div
+                        className="px-2 py-1 rounded-lg text-xs font-medium border bg-amber-500/10 text-amber-400 border-amber-500/20"
+                        title="Paper trading: orders fill in this run's own book and none reaches the venue"
+                    >
+                        Paper
+                    </div>
+                )}
                 {bot.position_side && (
                     <div className={clsx(
                         "px-2 py-1 rounded-lg text-xs font-medium border flex items-center gap-1",

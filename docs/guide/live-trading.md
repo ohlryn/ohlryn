@@ -194,7 +194,8 @@ example directory. Its demo connector is offline and orders stay disabled:
 | `venue.connector` | For a custom exchange connector factory. `binance`, `bybit` and `kis` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `strategies[]` | One strategy each, stated inline in this same document |
-| `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches |
+| `runtime.orders` | `disabled` (the default), `paper` or `enabled`. `paper` and `enabled` also need every strategy to name a `verified_run` that still matches; `paper` fills in the run's own book instead of the account ([Paper trading](#paper-trading)) |
+| `runtime.paper` | Only with `runtime.orders: "paper"`: the paper book's starting balance, fees and slippage |
 | `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger. The first read the venue refuses for request rate is not one of these: it says the minute was busy, not that the account cannot be seen, and the run stands the reading down for a minute instead of counting it. A refusal drawn by the *next* window counts like any other failure, so an IP ban — which venues report with the same code — still reaches this threshold. Note the unit: because a refusal happens once per stand-down, this threshold counts one-minute windows for that failure kind where it counts ticks for every other one. A run whose excuse is spent also reports itself unreconciled on every tick until it sees the account again, which is the part that does not depend on this setting being present |
 | `runtime.safety.order_command_refusal_threshold` | Optional consecutive routed order-command refusals before an automatic entry halt. Omit it to disable this trigger |
 | `runtime.plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
@@ -1010,6 +1011,106 @@ trading edited strategy semantics.
     start with a runtime directory that has no checkpoint from another
     strategy. Initialize that runtime's safety state explicitly as described
     below; `runtime.orders: "enabled"` does not do it for you.
+
+## Paper trading
+
+`runtime.orders: "paper"` runs a verified strategy against the venue's live
+market without an account. Every candle, price, instrument rule and settled
+funding rate is the venue's own, read from its public endpoints; every order
+fills in a book the process keeps beside its other state. Everything between
+the two — the driver, the runner, the coordinator, the per-strategy ledger in
+`trades.db`, venue-side stops and targets, the safety latch, the monitor API,
+the console and Telegram — runs the code a funded run runs, because the
+difference is confined to the venue object the run is handed.
+
+```jsonc
+{
+  "venue": {"exchange": "binance", "market": "futures", "position_mode": "one-way"},
+  "runtime": {
+    "directory": "runtime",
+    "orders": "paper",
+    "paper": {"starting_balance": 10000, "slippage_bps": 2}
+  }
+}
+```
+
+| Field | What it states |
+|---|---|
+| `runtime.paper.starting_balance` | Settlement-currency balance a **new** book opens with. Defaults to `account.initial_cash`, the cash the verifying backtest started with. An existing book keeps its own balance |
+| `runtime.paper.maker_fee` / `taker_fee` | Fractions of notional (`0.0005` is 0.05%). Default to the venue's regular tier: Binance USDⓈ-M 0.02% / 0.05%, Bybit perpetual 0.02% / 0.055%. A venue with no known default has to state both |
+| `runtime.paper.slippage_bps` | What a taker fill pays against the price it saw, in basis points. Defaults to 2 |
+
+What a paper document must not state is refused rather than ignored:
+`venue.credentials` (no key is read, and a document naming one looks like a
+funded one), `venue.testnet` (a rehearsal market is a different market), the
+`kis` venue (it has its own rehearsal account) and a `runtime.paper` block on a
+run that is not paper.
+
+**It passes the same gate.** Paper still needs every strategy to match its
+`verified_run`; what it is granted is a paper authorization, a different type
+from the one that opens the account, and the only thing it can be exchanged
+for is the paper book. `live doctor` prints `orders: paper`, the book's path
+and the fees and slippage it fills with, and needs no key exported. Initialize
+the runtime's safety state as for any run (see below): a new `trades.db` starts
+`entry-halted` in paper too.
+
+**How the book fills.**
+
+- A market order fills at once at the price the run sees, moved against it by
+  `slippage_bps`, and pays the taker fee — the backtest's sign rule.
+- A limit order that crosses fills at once as a taker, no worse than its limit.
+  One that does not rests and fills at its own price, as a maker, once the
+  price reaches it. A post-only order that would cross expires; an IOC or FOK
+  order that would rest expires.
+- `STOP_MARKET` and `TAKE_PROFIT_MARKET` rest until the price crosses their
+  trigger, report themselves triggered and fill as market orders. One that
+  would trigger at once is refused, as the venues refuse it.
+- `reduce_only` is held to the position, and an order that adds exposure the
+  book cannot margin is refused. Leverage is what the run sets.
+- Funding is charged at every settlement the venue published while a position
+  was held, on the position held at that instant, at the settled rate and
+  price. It reaches `trades.db` through the same cost ledger a funded run's
+  venue ledger does.
+
+Resting orders are checked against every price pushed on the run's price
+stream, before an order is placed or looked up, and once a second against a
+price read by REST while none has been pushed recently, so a level crossed and
+recrossed between two of those is not seen. An account read never fills
+anything; it reports the book as it stands. What the book fills on its own is
+pushed to the run on an in-process order stream the moment it happens, the way
+a funded run hears its venue while the venue's stream is connected.
+
+**What it keeps.** `runtime/paper_venue.db` holds every order, fill, position,
+leverage setting, funding charge and the balance. A restart reads it back and
+recovers exactly as a funded run recovers from the venue, ledger-against-venue
+reconciliation included. Deleting it starts a new account; keep it beside
+`trades.db`, because each describes the other.
+
+A paper run and a run on the account never share a `runtime.directory`. The
+ledger in `trades.db` does not know which kind of account it describes, so
+assembly refuses a directory that holds a paper book for a run on the account
+(`disabled` included), and refuses a directory where a run on the account has
+recorded orders or trades for a paper run. Moving a strategy from paper to the
+account is a new directory, with its safety state initialized again.
+
+**How it shows.** The monitor API's process section carries
+`order_mode: "paper"` beside `orders_enabled: true`, the console marks the bot
+with a Paper badge, and every Telegram message from the run names the server as
+`<name> · PAPER`.
+
+| | `disabled` | `paper` | testnet | `enabled` |
+|---|---|---|---|---|
+| Market it decides on | live | live | the rehearsal venue's | live |
+| Orders | none | filled in the run's own book | the rehearsal venue's | the account's |
+| Ledger, stops, recovery exercised | no | yes | yes | yes |
+| Keys | yes | none | rehearsal keys | yes |
+| Verified run required | no | yes | yes | yes |
+
+What paper does not model: order-book depth, queue position, partial fills,
+liquidation and auto-deleveraging. A paper fill is one a real order could have
+had, not the one it would have had, so read a paper result as the strategy and
+the engine's handling of it on the live market — not as what the account
+would have made.
 
 ## Runtime safety-control
 

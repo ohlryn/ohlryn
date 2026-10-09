@@ -46,12 +46,18 @@ class TelegramNotifier:
         *,
         clock: Callable[[], datetime] | None = None,
         strategy_names: Mapping[str, str] | None = None,
+        paper: bool = False,
     ) -> None:
         self.runtime_directory = runtime_directory
+        self._paper = paper
+        server_name = os.getenv(settings.server_name_env)
         self.transport = TelegramTransport(
             os.getenv(settings.token_env),
             os.getenv(settings.chat_id_env),
-            os.getenv(settings.server_name_env),
+            # Every message carries the server's name, so a paper run says so
+            # in the one place no message leaves out: a fill reported from a
+            # paper book must never be read as one from the account.
+            f"{server_name or 'live'} · PAPER" if paper else server_name,
         )
         self._handler = TelegramLoggingHandler(self.transport)
         self._events: EventSink = JsonlEventSink(runtime_directory / "events.jsonl")
@@ -117,8 +123,13 @@ class TelegramNotifier:
             self._startup_failed = message.startswith("live run failed to start:")
             self.transport.send_error("Logger: ohlryn.live", message)
         elif message.startswith("live run started on "):
+            paper = (
+                " PAPER trading: orders fill in this run's own book and none reaches the venue."
+                if self._paper
+                else ""
+            )
             self.transport.send_message(
-                f"[{escape(str(self.transport.server_name))}] Live Trader startup complete."
+                f"[{escape(str(self.transport.server_name))}] Live Trader startup complete.{paper}"
             )
         else:
             # The lifecycle contract carries plain text; Telegram is sent HTML.

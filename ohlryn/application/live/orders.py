@@ -16,6 +16,12 @@ Two independent things have to agree before that happens:
 The declaration and verification evidence are authored by different acts, so
 neither a config edit nor a stale run artifact opens the write path alone.
 
+``orders: "paper"`` passes the same two gates and is granted a different
+authorization type. :func:`build_venue` answers that one with a
+:class:`~ohlryn.application.live.paper.PaperExchange` -- a book this process
+keeps -- and never with the venue connector, so a paper grant cannot be spent
+on a real order.
+
 The verified-run gate is deliberately narrower than an account authorization.
 It holds the referenced run to its published shape and ``verified`` verdict,
 requires the engine about to run, and compares the resolved strategy component
@@ -29,10 +35,12 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Final
 
 import pandas as pd
 
+from ohlryn.application.live.bot_config import PaperSettings
 from ohlryn.application.live.errors import OrdersNotEnabledError
 from ohlryn.application.live.streams import MarkPriceCache
 from ohlryn.live import (
@@ -52,6 +60,15 @@ from ohlryn.live import (
 from ohlryn.live.exchange.declarations import VenueDeclarationError
 from ohlryn.live.exchange.declarations import declared as declared_by
 from ohlryn.models.trade import OrderType
+
+
+@dataclass(frozen=True, slots=True)
+class PaperBook:
+    """Where a paper run keeps its account, and how that account fills."""
+
+    settings: PaperSettings
+    path: Path
+
 
 # Held by an authorization rather than accepted as an argument, so an
 # authorization cannot be constructed by a caller that did not go through
@@ -78,25 +95,56 @@ class OrderAuthorization:
 
 
 @dataclass(frozen=True, slots=True)
+class PaperAuthorization:
+    """Evidence that every gate was passed by a run that trades on paper.
+
+    A type of its own rather than a flag on :class:`OrderAuthorization`, so
+    the one function that turns a grant into a venue cannot hand this one the
+    connector: there is no field to forget to check.
+    """
+
+    account_id: str
+    grant: object = None
+
+    def __post_init__(self) -> None:
+        if self.grant is not _GRANT:
+            raise TypeError("a paper authorization is granted by decide_order_gate only")
+
+
+@dataclass(frozen=True, slots=True)
 class OrderGateDecision:
     """What the gate decided, and -- when it stayed closed -- why."""
 
-    authorization: OrderAuthorization | None
+    authorization: OrderAuthorization | PaperAuthorization | None
     reasons: tuple[str, ...]
 
     @property
     def orders_enabled(self) -> bool:
+        """Whether this run writes orders at all, to the venue or to its paper book."""
+
         return self.authorization is not None
 
     @property
+    def paper(self) -> bool:
+        return isinstance(self.authorization, PaperAuthorization)
+
+    @property
+    def mode(self) -> str:
+        """``disabled``, ``paper`` or ``enabled``: what this run actually does."""
+
+        if self.authorization is None:
+            return "disabled"
+        return "paper" if self.paper else "enabled"
+
+    @property
     def summary(self) -> str:
-        return "enabled" if self.orders_enabled else "disabled"
+        return self.mode
 
 
 def decide_order_gate(
     *,
     account_id: str,
-    config_requested: bool,
+    mode: str,
     verified: bool,
 ) -> OrderGateDecision:
     """Open order writes only when both gates agree, and say what closed one.
@@ -109,8 +157,10 @@ def decide_order_gate(
     strategy still matches the run that verified it.
     """
 
+    if mode not in ("disabled", "paper", "enabled"):
+        raise ValueError(f"unknown order mode {mode!r}")
     reasons: list[str] = []
-    if not config_requested:
+    if mode == "disabled":
         reasons.append("config states runtime.orders 'disabled'")
     if not verified:
         # Returned here rather than after the other so an unverified strategy
@@ -120,6 +170,11 @@ def decide_order_gate(
         return OrderGateDecision(authorization=None, reasons=tuple(reasons))
     if reasons:
         return OrderGateDecision(authorization=None, reasons=tuple(reasons))
+    if mode == "paper":
+        return OrderGateDecision(
+            authorization=PaperAuthorization(account_id=account_id, grant=_GRANT),
+            reasons=(),
+        )
     return OrderGateDecision(
         authorization=OrderAuthorization(account_id=account_id, grant=_GRANT),
         reasons=(),
@@ -368,33 +423,52 @@ class ReadOnlyExchange(IExchange):
         return await self.__delegate.get_account_funding_fee_events(start_date, end_date)
 
 
-def build_venue(delegate: IExchange, authorization: OrderAuthorization | None) -> IExchange:
+def build_venue(
+    delegate: IExchange,
+    authorization: OrderAuthorization | PaperAuthorization | None,
+    *,
+    paper: PaperBook | None = None,
+) -> IExchange:
     """The only way a write-capable venue reaches a live run.
 
     Without an authorization the delegate is wrapped and never handed on, so
-    there is no path from a default ``ohlryn live run`` to an order write.
+    there is no path from a default ``ohlryn live run`` to an order write. A
+    paper authorization is answered with a paper venue reading the delegate's
+    public market, and never with the delegate itself.
     """
 
     if not isinstance(delegate, IExchange):
         raise TypeError("a live venue must implement IExchange")
     if authorization is None:
+        if paper is not None:
+            raise TypeError("a paper book needs a paper authorization")
         return ReadOnlyExchange(delegate)
+    if isinstance(authorization, PaperAuthorization):
+        if paper is None:
+            raise TypeError("a paper authorization needs the paper book it trades on")
+        from ohlryn.application.live.paper import PaperExchange
+
+        return PaperExchange(delegate, settings=paper.settings, path=paper.path)
     if not isinstance(authorization, OrderAuthorization):
         raise TypeError("order authorization must be an OrderAuthorization")
+    if paper is not None:
+        raise TypeError("an order authorization trades the venue, not a paper book")
     return delegate
 
 
 def _refusal(action: str) -> str:
     return (
         f"this run cannot {action} a venue: it holds a read-only venue capability. "
-        "Orders open only with runtime.orders 'enabled' in the config and every "
-        "strategy still matching the run that verified it."
+        "Orders open only with runtime.orders 'enabled' (or 'paper') in the config and "
+        "every strategy still matching the run that verified it."
     )
 
 
 __all__ = [
     "OrderAuthorization",
     "OrderGateDecision",
+    "PaperAuthorization",
+    "PaperBook",
     "ReadOnlyExchange",
     "build_venue",
     "decide_order_gate",

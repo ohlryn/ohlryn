@@ -49,8 +49,9 @@ class DemoVenue(IExchange):
     name = "demo"
     REQUIRED_CREDENTIALS = ("api_key", "secret_key")
 
-    def __init__(self, api_key: Secret, secret_key: Secret) -> None:
+    def __init__(self, api_key: Secret | None = None, secret_key: Secret | None = None) -> None:
         # Taken as values and never revealed: this fixture has nothing to sign.
+        # A paper run builds it with neither, as it builds every connector.
         self._credentials = (api_key, secret_key)
         self._orders: dict[str, ExchangeOrder] = {}
         self.opened = False
@@ -196,12 +197,12 @@ class DemoVenue(IExchange):
         return []
 
 
-def make_connector(api_key: Secret, secret_key: Secret) -> DemoVenue:
+def make_connector(api_key: Secret | None = None, secret_key: Secret | None = None) -> DemoVenue:
     """What the live config's ``connector`` reference names.
 
     The keywords are the ones the account profile's credential fields resolve
     to, so a venue that needs a passphrase declares ``passphrase_env`` and
-    receives ``passphrase`` here.
+    receives ``passphrase`` here. A paper run passes none.
     """
 
     return DemoVenue(api_key=api_key, secret_key=secret_key)

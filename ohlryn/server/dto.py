@@ -38,6 +38,7 @@ class ProcessDTO(_DTO):
     orders_enabled: bool
     tick_interval_seconds: float
     ticks: int
+    order_mode: Literal["disabled", "paper", "enabled"]
 
 
 class SafetyDTO(_DTO):

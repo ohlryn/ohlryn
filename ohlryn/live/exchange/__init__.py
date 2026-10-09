@@ -11,7 +11,9 @@ from ohlryn.live.exchange.stream import (
     BaseStreamManager,
     ConnectionManager,
     MarketStreamBinding,
+    MarketStreamManager,
     OrderStreamBinding,
+    OrderStreamManager,
     SubscriptionManager,
 )
 
@@ -19,7 +21,9 @@ __all__ = [
     "AsyncRateLimiter",
     "BaseStreamManager",
     "MarketStreamBinding",
+    "MarketStreamManager",
     "OrderStreamBinding",
+    "OrderStreamManager",
     "BinanceFuturesClient",
     "BinanceStreamManager",
     "BybitFuturesClient",

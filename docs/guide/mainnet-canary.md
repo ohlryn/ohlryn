@@ -112,9 +112,11 @@ credentials, account ids, raw
 venue payloads or private strategy/config fields. See the validated
 [example v1 snapshot](../examples/live-observation-v1.json). `safety` is a
 direct effective projection with its own `artifact_status`; it remains
-`entry-halted` when the safety artifact is missing or invalid. The process,
-orders, strategies and evidence sections carry `availability`, `reason` and
-`value`:
+`entry-halted` when the safety artifact is missing or invalid. The process
+value's `order_mode` is `disabled`, `paper` or `enabled`; `orders_enabled` is
+true for both of the last two, so read `order_mode` before treating a fill as
+the account's. The process, orders, strategies and evidence sections carry
+`availability`, `reason` and `value`:
 
 | State | Operator meaning |
 |---|---|

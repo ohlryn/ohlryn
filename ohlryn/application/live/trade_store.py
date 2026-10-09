@@ -1918,6 +1918,36 @@ async def read_cost_reconcile_snapshot(path: Path) -> CostReconcileSnapshot:
     return await asyncio.to_thread(_read_cost_reconcile_snapshot, Path(path))
 
 
+def ledger_records_history(path: Path) -> bool:
+    """Whether the ledger at ``path`` holds a trade or an order.
+
+    Read without writing, before a run adopts the directory. A WAL database
+    whose side files are gone -- which is how a clean shutdown leaves it on
+    most builds -- cannot be opened read-only, but has nothing pending
+    either, so it is read as immutable. A ledger that cannot be read answers
+    yes: refusing is what keeps a run from adopting a ledger it could not look
+    inside.
+    """
+
+    path = Path(path)
+    if not path.is_file():
+        return False
+    wal = path.with_name(path.name + "-wal")
+    mode = "mode=ro" if wal.exists() else "immutable=1"
+    try:
+        connection = sqlite3.connect(f"{path.resolve().as_uri()}?{mode}", uri=True)
+        try:
+            return any(
+                connection.execute(f"SELECT 1 FROM {table} LIMIT 1").fetchone() is not None
+                for table in ("trades", "orders")
+                if has_tables(connection, table)
+            )
+        finally:
+            connection.close()
+    except sqlite3.Error:
+        return True
+
+
 def has_tables(connection: sqlite3.Connection, *names: str) -> bool:
     """Whether every named table exists in this file."""
 

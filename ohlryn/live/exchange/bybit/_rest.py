@@ -39,6 +39,7 @@ from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
     BybitAPIError,
     BybitRateLimited,
+    CredentialsNotGiven,
     DefinitiveOrderRejection,
     InvalidClientOrderIdentity,
     LiveDependencyError,
@@ -67,6 +68,7 @@ from ohlryn.live.models import (
     ExchangePosition,
     ExchangePositionDirection,
     ExchangePositionSide,
+    FundingRate,
     MarginMode,
     ObservedCostEvent,
     OrderSide,
@@ -230,14 +232,22 @@ def _fee_detail(value: Any) -> tuple[float, str]:
 
 
 class BybitFuturesClient(IExchange):
-    """Bybit V5 linear futures account and order access."""
+    """Bybit V5 linear futures account and order access.
+
+    Built without credentials, it reads the public market only and refuses
+    every signed request before it leaves the process.
+    """
 
     BASE_URL = "https://api.bybit.com"
     REQUIRED_CREDENTIALS = ("api_key", "secret_key")
     INSTRUMENT_CATALOG_SUPPORTED = True
 
-    def __init__(self, api_key: Secret, secret_key: Secret) -> None:
-        if not isinstance(api_key, Secret) or not isinstance(secret_key, Secret):
+    def __init__(self, api_key: Secret | None = None, secret_key: Secret | None = None) -> None:
+        if (api_key is None) != (secret_key is None):
+            raise TypeError("api_key and secret_key are given together or not at all")
+        if api_key is not None and (
+            not isinstance(api_key, Secret) or not isinstance(secret_key, Secret)
+        ):
             raise TypeError("api_key and secret_key must be Secret values")
         self.name = "bybit"
         self.api_key = api_key
@@ -268,7 +278,17 @@ class BybitFuturesClient(IExchange):
             self._session = require_requests().Session()
         return self._session
 
+    @property
+    def public_only(self) -> bool:
+        """Whether this client was built without credentials."""
+
+        return self.api_key is None
+
     def _sign(self, payload: str, timestamp: str, recv_window: str) -> str:
+        if self.api_key is None or self.secret_key is None:
+            raise CredentialsNotGiven(
+                "this Bybit client was built without credentials and cannot sign a request"
+            )
         origin = f"{timestamp}{self.api_key.reveal()}{recv_window}{payload}"
         return hmac.new(
             self.secret_key.reveal().encode(), origin.encode(), hashlib.sha256
@@ -355,12 +375,14 @@ class BybitFuturesClient(IExchange):
             body = _dumps(params)
             payload = body
         if signed:
+            signature = self._sign(payload, timestamp, recv_window)
+            assert self.api_key is not None  # `_sign` refuses a client without one
             headers.update(
                 {
                     "X-BAPI-API-KEY": self.api_key.reveal(),
                     "X-BAPI-TIMESTAMP": timestamp,
                     "X-BAPI-RECV-WINDOW": recv_window,
-                    "X-BAPI-SIGN": self._sign(payload, timestamp, recv_window),
+                    "X-BAPI-SIGN": signature,
                 }
             )
         return headers, query, body
@@ -1234,6 +1256,10 @@ class BybitFuturesClient(IExchange):
 
         from ohlryn.live.exchange.bybit._stream import BybitStreamManager
 
+        if self.public_only:
+            raise UnsupportedOperation(
+                "a Bybit client built without credentials has no account to stream"
+            )
         return OrderStreamBinding(
             manager=BybitStreamManager(
                 stream_type=StreamType.PRIVATE,
@@ -1561,6 +1587,46 @@ class BybitFuturesClient(IExchange):
             # millisecond later and cannot duplicate a settlement.
             window_start = window_end + timedelta(milliseconds=1)
         return events
+
+    async def get_funding_rates(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> list[FundingRate]:
+        """Settled rates from the public funding history, oldest first.
+
+        The venue pages newest first and publishes no mark price beside the
+        rate, so each row carries none.
+        """
+
+        venue_symbol = self.clean_symbol(symbol)
+        found: dict[int, FundingRate] = {}
+        end_ms = int(end_date.timestamp() * 1000)
+        start_ms = int(start_date.timestamp() * 1000)
+        while end_ms >= start_ms:
+            response = await self._request_async(
+                "GET",
+                "/v5/market/funding/history",
+                params={
+                    "category": "linear",
+                    "symbol": venue_symbol,
+                    "startTime": start_ms,
+                    "endTime": end_ms,
+                    "limit": 200,
+                },
+                retry_rate_limit=False,
+                low_priority=True,
+            )
+            rows = response.get("result", {}).get("list", [])
+            for row in rows:
+                stamp = int(row["fundingRateTimestamp"])
+                found[stamp] = FundingRate(
+                    symbol=venue_symbol,
+                    rate=float(row["fundingRate"]),
+                    funding_time=datetime.fromtimestamp(stamp / 1000, tz=UTC),
+                )
+            if len(rows) < 200:
+                break
+            end_ms = min(int(row["fundingRateTimestamp"]) for row in rows) - 1
+        return [found[stamp] for stamp in sorted(found)]
 
     async def get_funding_fee_events(
         self, symbol: str, start_date: datetime, end_date: datetime

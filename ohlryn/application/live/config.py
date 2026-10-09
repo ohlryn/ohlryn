@@ -82,7 +82,7 @@ class LiveRunConfig:
 
     @property
     def orders_requested(self) -> bool:
-        """Whether this document asks for order writes at all.
+        """Whether this document asks for order writes at all, paper ones included.
 
         The config is the switch. There is no second one to type on the command
         line: a deployed process is started by a unit file that was written
@@ -92,7 +92,13 @@ class LiveRunConfig:
         second copy of the operator's intent.
         """
 
-        return self.runtime.orders_enabled
+        return self.runtime.orders != "disabled"
+
+    @property
+    def order_mode(self) -> str:
+        """``disabled``, ``paper`` or ``enabled``, as the document states it."""
+
+        return self.runtime.orders
 
 
 def load_live_run_config(
