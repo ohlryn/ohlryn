@@ -18,6 +18,8 @@ classifiers = [
   "Topic :: Office/Business :: Financial :: Investment",
 ]
 dependencies = [
+  # Public data downloads are part of the default CLI.
+  "httpx>=0.28,<1",
   "jsonschema>=4.22,<5",
   "packaging>=24,<27",
   "numpy>=2,<3",
@@ -31,9 +33,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-download = [
-  "httpx>=0.28,<1",
-]
 # Live exchange access is the only part of this package that authenticates and
 # opens a long-lived socket, so what it needs stays out of a default install.
 # These are the transports the connectors were written against; they are pinned
@@ -55,9 +54,9 @@ server = [
   "uvicorn>=0.35,<1",
 ]
 # The candidate builder selects this single runtime contract. Keep optional
-# capabilities independent for library users while deployment gets all three.
+# capabilities independent for library users while deployment adds live/server.
 deploy = [
-  "ohlryn[download,live,server]",
+  "ohlryn[live,server]",
 ]
 # What a strategy project's PEP 517 build of its Rust provider needs beside
 # Ohlryn (`build-backend = "ohlryn.provider_backend"`): the project's

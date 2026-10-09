@@ -215,8 +215,9 @@ def test_the_install_step_matches_where_the_package_actually_is(guide: str) -> N
     assert "source .venv/bin/activate" in installation
     assert "uv pip install git+ssh://git@github.com/ohlryn/ohlryn" in installation
     assert "ohlryn doctor\n```\n\n```\nOhlryn" in installation
-    assert "uv sync --extra download" in data
-    assert "python -m pip install -e '.[download]'" in data
+    assert "uv sync\n" in data
+    assert "python -m pip install -e ." in data
+    assert "--extra download" not in data
     assert re.search(r"pip install ['\"]?ohlryn", guide) is None
 
 

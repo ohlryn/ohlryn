@@ -399,7 +399,7 @@ def acquire_instrument(
     it is returned as a result. Nothing is written on any failing path: a
     zero-length or half-filled file would later be read as the venue's answer.
 
-    A missing optional dependency is the one thing not reported this way. It is
+    A missing download dependency is the one thing not reported this way. It is
     not a fact about the instrument, and reporting it per pair would answer "we
     could not read BTC/USDT" to a machine that has no HTTP client installed at
     all — once per pair, with the sentence naming the fix nowhere in sight.

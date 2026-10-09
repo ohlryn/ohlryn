@@ -9,11 +9,10 @@ everything it writes goes through the canonical validation in
 [the market data contract](market-data.md), and where it writes is answered by
 `resolve_data_file` or `resolve_series_file` rather than restated here.
 
-This is the only part of Ohlryn that opens a network connection. The client it
-needs is an optional extra:
+The public HTTP client is included in a normal Ohlryn install:
 
 ```bash
-uv sync --extra download
+uv sync
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ohlryn download --source okx --pair BTC/USDT:USDT --timeframe 1d --start 2024-01-01
 ```
@@ -21,9 +20,10 @@ ohlryn download --source okx --pair BTC/USDT:USDT --timeframe 1d --start 2024-01
 `--source` names the exchange to read from and, unless `--venue` says otherwise,
 the directory a run will declare as its exchange.
 
-Importing `ohlryn.acquisition` does not require that extra — planning URLs,
+Importing `ohlryn.acquisition` does not load the HTTP client — planning URLs,
 decoding archives and validating frames are pure — and the modules that reach
-the network raise `AcquisitionDependencyError` naming what to install. `doctor`
+the network raise `AcquisitionDependencyError` with repair guidance for an
+incomplete installation. `doctor`
 does not check for it, because a run that only reads local candles never needs
 it.
 

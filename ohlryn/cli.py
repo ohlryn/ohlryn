@@ -697,8 +697,8 @@ def build_parser() -> argparse.ArgumentParser:
             "Downloads public exchange candles into the same layout the backtest "
             "loader opens, so a run needs no further conversion. Existing files "
             "are merged with rather than replaced, and only candles whose "
-            "interval has closed are stored. Needs the optional download "
-            "dependency: pip install 'ohlryn[download]'"
+            "interval has closed are stored. Download dependencies are included "
+            "in a normal Ohlryn install."
         ),
     )
     download.add_argument(
@@ -3266,7 +3266,7 @@ def _record_instruments(
 
 
 # Named here rather than imported at module scope so ``--help`` and every other
-# command keep working without the optional download dependency installed.
+# command avoid loading the network client before it is needed.
 _DOWNLOADERS: dict[str, str] = {
     "binance": "download_binance_candles",
     "bybit": "download_bybit_candles",

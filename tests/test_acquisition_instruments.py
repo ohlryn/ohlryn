@@ -536,7 +536,7 @@ def test_a_missing_download_dependency_names_what_to_install_rather_than_the_pai
     # HTTP client installed, and every other entry point in this package lets
     # that one exception through for the same reason.
     def missing(*_args, **_kwargs):
-        raise AcquisitionDependencyError("install it with: pip install 'ohlryn[download]'")
+        raise AcquisitionDependencyError("httpx is missing; repair or reinstall Ohlryn")
 
     monkeypatch.setattr("ohlryn.acquisition.binance._instruments.fetch", missing)
 

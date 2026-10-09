@@ -32,14 +32,14 @@ Use `ohlryn download` to save public exchange candles in the required folders.
 No format conversion is needed afterward:
 
 ```bash
-uv sync --extra download
+uv sync
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ```
 
-If you installed with pip, add the download extra to that editable checkout:
+Download dependencies are included by default. For an editable pip install:
 
 ```bash
-python -m pip install -e '.[download]'
+python -m pip install -e .
 ```
 
 Choose the market with the pair: `BTC/USDT` means spot and `BTC/USDT:USDT`
@@ -50,9 +50,9 @@ accept an API key.
 
 Check these points before relying on the downloaded data:
 
-- **Install the optional network client.** The rest of Ohlryn runs without it,
-  so `doctor` does not check it. A download attempted without it tells you what
-  to install.
+- **Use a complete Ohlryn install.** The HTTP client is included by default.
+  If it is missing, the download reports the dependency and asks you to repair
+  or reinstall Ohlryn with your package manager.
 - **You can resume a download.** Running it again starts from the last stored
   candle and merges new data with existing data.
 - **Check the exit code for completeness.** `0` means all requested intervals

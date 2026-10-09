@@ -530,11 +530,13 @@ def test_a_timeframe_binance_does_not_publish_is_refused() -> None:
         binance_interval("7m")
 
 
-def test_the_optional_download_dependency_says_what_to_install(monkeypatch) -> None:
+def test_an_incomplete_install_names_the_missing_dependency_and_repair(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "httpx", None)
 
-    with pytest.raises(AcquisitionDependencyError, match=r"ohlryn\[download\]"):
+    with pytest.raises(AcquisitionDependencyError, match="httpx.*normal Ohlryn install") as error:
         require_httpx()
+    assert "Repair or reinstall" in str(error.value)
+    assert "optional" not in str(error.value)
 
 
 _STRATEGY = """

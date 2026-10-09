@@ -8,11 +8,11 @@ class AcquisitionError(Exception):
 
 
 class AcquisitionDependencyError(AcquisitionError):
-    """Raised when the optional download dependency is not installed.
+    """Raised when an incomplete installation lacks a download dependency.
 
-    Acquisition is the only part of this package that opens a socket, so the
-    dependency it needs is optional and this is the sentence a caller sees
-    instead of an ``ImportError`` from somewhere inside the transfer layer.
+    The HTTP client ships with a normal Ohlryn install. This exception names
+    the missing dependency instead of leaking an ``ImportError`` from inside
+    the transfer layer, so the caller can diagnose and repair the installation.
     """
 
 

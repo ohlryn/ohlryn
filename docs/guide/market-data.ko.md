@@ -32,7 +32,7 @@ Bybit V5 선물, KIS 미국 주식을 지원**합니다. 암호화폐 현물·OK
 추가 패키지를 설치합니다.
 
 ```bash
-python -m pip install -e '.[download,live,server]'
+python -m pip install -e '.[live,server]'
 ```
 
 ## 가격 데이터 내려받기

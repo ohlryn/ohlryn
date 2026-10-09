@@ -131,7 +131,7 @@ datasets in a local RunArtifact. There is one executable backtest path; see the
 reads, so nothing converts in between:
 
 ```bash
-pip install '.[download]'   # from this checkout
+pip install .   # from this checkout; includes download dependencies
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h 4h --start 2024-01-01 --data ./data
 ```
 
@@ -143,8 +143,8 @@ than left to look like a quiet market: the command exits 1 when it wrote a file
 that is incomplete. See the
 [market data acquisition contract](docs/market-data-acquisition.md).
 
-The network client is an optional extra, so a default install still has no
-dependency that can open a socket.
+Public download dependencies are included in a normal install. Authenticated
+live connectors and the server use their own optional extras.
 
 ## Live exchange access
 

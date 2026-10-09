@@ -31,14 +31,14 @@ Ohlryn은 설정에 등록된 종목과 맞는 파일만 엽니다. 폴더의 �
 다운로드 후 형식을 바꿀 필요가 없습니다.
 
 ```bash
-uv sync --extra download
+uv sync
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ```
 
-pip로 설치했다면 해당 저장소에 다운로드용 추가 패키지를 설치하세요.
+다운로드 의존성은 기본 설치에 포함됩니다. pip로 editable 설치하려면 다음을 실행하세요.
 
 ```bash
-python -m pip install -e '.[download]'
+python -m pip install -e .
 ```
 
 종목 표기로 시장을 고릅니다. `BTC/USDT`는 현물, `BTC/USDT:USDT`는 USD 증거금
@@ -48,8 +48,8 @@ python -m pip install -e '.[download]'
 
 다운로드한 데이터를 쓰기 전에 다음을 확인하세요.
 
-- **네트워크용 추가 패키지를 설치하세요.** Ohlryn의 나머지 기능은 이 패키지 없이도
-  동작하므로 `doctor`는 검사하지 않습니다. 설치하지 않고 다운로드하면 설치할 항목을 알려줍니다.
+- **Ohlryn을 의존성과 함께 설치하세요.** HTTP 클라이언트는 기본 설치에 포함됩니다.
+  누락됐다면 다운로드가 의존성 이름과 package manager를 통한 복구·재설치 안내를 표시합니다.
 - **중단한 다운로드를 이어갈 수 있습니다.** 다시 실행하면 마지막으로 저장한 캔들부터
   시작하고 기존 데이터에 새 데이터를 합칩니다.
 - **종료 코드로 누락 여부를 확인하세요.** `0`은 요청한 구간이 모두 있다는 뜻입니다.

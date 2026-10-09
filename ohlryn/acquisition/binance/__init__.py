@@ -804,7 +804,7 @@ class BinanceCandleBatch:
     passed as a downloader. Funding still reads pair by pair here; sharing a
     bulk tail across symbols is ``BinanceFundingBatch``'s job. The client opens
     on the first download, not on construction: a run with nothing to fetch needs
-    neither a socket nor the optional ``httpx`` dependency. Not safe to call from
+    neither a socket nor an HTTP client. Not safe to call from
     several threads at once.
     """
 

@@ -8,11 +8,10 @@
 쓰는지는 여기서 다시 진술하지 않고 `resolve_data_file` 또는
 `resolve_series_file`이 답합니다.
 
-Ohlryn에서 네트워크 연결을 여는 유일한 부분입니다. 필요한 클라이언트는 선택
-extra입니다.
+공개 HTTP 클라이언트는 Ohlryn 기본 설치에 포함됩니다.
 
 ```bash
-uv sync --extra download
+uv sync
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ohlryn download --source okx --pair BTC/USDT:USDT --timeframe 1d --start 2024-01-01
 ```
@@ -20,9 +19,9 @@ ohlryn download --source okx --pair BTC/USDT:USDT --timeframe 1d --start 2024-01
 `--source`는 어느 거래소에서 읽을지, 그리고 `--venue`가 달리 말하지 않는 한
 런이 자기 exchange로 선언할 디렉터리를 지정합니다.
 
-`ohlryn.acquisition`을 import하는 것만으로는 그 extra가 필요하지 않습니다 —
+`ohlryn.acquisition`을 import하는 것만으로는 HTTP 클라이언트를 로드하지 않습니다 —
 URL 계획, 아카이브 디코딩, 프레임 검증은 순수합니다 — 네트워크에 닿는 모듈이
-무엇을 설치해야 하는지 이름을 담아 `AcquisitionDependencyError`를 냅니다.
+설치가 불완전하면 의존성 이름과 복구 안내를 담아 `AcquisitionDependencyError`를 냅니다.
 `doctor`는 이것을 검사하지 않는데, 로컬 캔들만 읽는 런에는 결코 필요하지 않기
 때문입니다.
 

@@ -1426,6 +1426,7 @@ name = "ohlryn"
 version = "0.0.1a0"
 source = { editable = "." }
 dependencies = [
+    { name = "httpx" },
     { name = "jsonschema" },
     { name = "numpy" },
     { name = "packaging" },
@@ -1440,14 +1441,10 @@ deploy = [
     { name = "aiohttp" },
     { name = "cryptography" },
     { name = "fastapi" },
-    { name = "httpx" },
     { name = "orjson" },
     { name = "requests" },
     { name = "uvicorn" },
     { name = "websockets" },
-]
-download = [
-    { name = "httpx" },
 ]
 live = [
     { name = "aiohttp" },
@@ -1511,11 +1508,11 @@ requires-dist = [
     { name = "aiohttp", marker = "extra == 'live'", specifier = ">=3.12,<4" },
     { name = "cryptography", marker = "extra == 'live'", specifier = ">=43,<47" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.116,<1" },
-    { name = "httpx", marker = "extra == 'download'", specifier = ">=0.28,<1" },
+    { name = "httpx", specifier = ">=0.28,<1" },
     { name = "jsonschema", specifier = ">=4.22,<5" },
     { name = "maturin", marker = "extra == 'provider'", specifier = ">=1.9,<2" },
     { name = "numpy", specifier = ">=2,<3" },
-    { name = "ohlryn", extras = ["download", "live", "server"], marker = "extra == 'deploy'" },
+    { name = "ohlryn", extras = ["live", "server"], marker = "extra == 'deploy'" },
     { name = "orjson", marker = "extra == 'live'", specifier = ">=3.11,<4" },
     { name = "packaging", specifier = ">=24,<27" },
     { name = "pandas", specifier = ">=3,!=3.0.4,<4" },
@@ -1526,7 +1523,7 @@ requires-dist = [
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.35,<1" },
     { name = "websockets", marker = "extra == 'live'", specifier = ">=15,<17" },
 ]
-provides-extras = ["download", "live", "server", "deploy", "provider"]
+provides-extras = ["live", "server", "deploy", "provider"]
 
 [package.metadata.requires-dev]
 dev = [

@@ -1,10 +1,9 @@
 """Acquiring public exchange candles and series into the canonical layout.
 
-This is the only part of Ohlryn that opens a network connection, so the client
-it needs lives behind the optional ``download`` extra. Importing this package
-does not require that extra — planning URLs, decoding archives and validating
-frames are all pure — and the modules that reach the network raise
-:class:`AcquisitionDependencyError` naming what to install.
+The HTTP client is included in a normal Ohlryn install. Importing this package
+does not load it — planning URLs, decoding archives and validating frames are
+all pure — and the modules that reach the network raise
+:class:`AcquisitionDependencyError` if an incomplete installation needs repair.
 
 The layout itself is not restated here. ``resolve_data_file`` and
 ``resolve_series_file`` already answer where readers look, and this package

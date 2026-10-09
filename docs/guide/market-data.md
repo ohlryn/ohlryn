@@ -33,7 +33,7 @@ If needed, follow [installation](installation.md), then install the extras used
 by the four chapters:
 
 ```bash
-python -m pip install -e '.[download,live,server]'
+python -m pip install -e '.[live,server]'
 ```
 
 ## Download the prices

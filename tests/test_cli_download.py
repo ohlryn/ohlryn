@@ -547,7 +547,7 @@ def test_a_run_wide_metadata_failure_is_one_sentence_rather_than_a_traceback(
     calls, monkeypatch, capsys
 ) -> None:
     def refuse(pairs, **kwargs):
-        raise AcquisitionError("acquiring market data needs the optional download dependency")
+        raise AcquisitionError("acquiring market data needs httpx; repair or reinstall Ohlryn")
 
     monkeypatch.setattr("ohlryn.acquisition.download_binance_instruments", refuse)
 

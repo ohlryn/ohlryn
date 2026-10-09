@@ -317,8 +317,8 @@ def test_public_docs_include_the_market_data_acquisition_contract():
     assert "market-data-acquisition.md" in index
     for statement in (
         "ohlryn.acquisition",
-        # The optional dependency and what says so.
-        "uv sync --extra download",
+        # Downloads work with the default install; the import guard diagnoses damage.
+        "HTTP client is included in a normal Ohlryn install",
         "AcquisitionDependencyError",
         "Every exchange source uses public, unauthenticated endpoints and reads no API key",
         # FRED is the one credentialed source, and how the key travels is a boundary.

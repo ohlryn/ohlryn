@@ -1,4 +1,4 @@
-"""HTTP transfer policy and the guarded optional dependency behind it.
+"""HTTP transfer policy and the guarded HTTP dependency behind it.
 
 The numbers here are transport parameters, not research policy. Changing a
 retry count or a concurrency limit does not change *which* candles a caller
@@ -111,14 +111,14 @@ class RequestBudget:
 
 
 def require_httpx() -> Any:
-    """Return the ``httpx`` module, or say what to install."""
+    """Return the default HTTP dependency, or diagnose an incomplete install."""
 
     try:
         import httpx
-    except ImportError as exc:  # pragma: no cover - exercised only without the extra
+    except ImportError as exc:
         raise AcquisitionDependencyError(
-            "acquiring market data needs the optional download dependency. "
-            "Install it with: pip install 'ohlryn[download]'"
+            "acquiring market data needs httpx, which is included in a normal Ohlryn install. "
+            "Repair or reinstall Ohlryn with your package manager to restore its dependencies."
         ) from exc
     return httpx
 

@@ -380,7 +380,7 @@ def test_a_batch_it_did_not_open_the_client_for_leaves_that_client_open() -> Non
 
 
 def test_a_batch_that_downloads_nothing_never_opens_a_client(monkeypatch) -> None:
-    # A refresh whose plans all skip must not need the optional httpx extra.
+    # A refresh whose plans all skip must not open an HTTP client.
     from ohlryn.acquisition import binance as binance_module
 
     def refuse(_policy):  # pragma: no cover - failing is the point
