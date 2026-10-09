@@ -74,6 +74,13 @@ def test_the_same_release_resolves_to_the_same_numbers(tmp_path: Path) -> None:
     assert _resolve(tmp_path).semantic == _resolve(tmp_path).semantic
 
 
+def test_historical_source_metadata_preserves_live_release_identity(tmp_path: Path) -> None:
+    baseline = _resolve(tmp_path)
+    override = _resolve(tmp_path, data={"exchange": "bybit"})
+
+    assert baseline == override
+
+
 def test_an_integral_parameter_hashes_the_same_however_it_was_written(
     tmp_path: Path,
 ) -> None:

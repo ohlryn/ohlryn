@@ -74,8 +74,8 @@ class LiveRunConfig:
     venue: VenueSettings
     execution_policy: LiveOrderPolicy | None
     #: Where this run reads history it already has. Declared by the same
-    #: ``data`` block the backtest half of the document declares, so one
-    #: document cannot point its two halves at different candles.
+    #: run-level ``data`` block. Strategy historical source overrides apply
+    #: only to backtests; live drivers share this store and the bound venue.
     candle_store: LocalCandleStore | None
     strategies: tuple[SharedStrategyConfig, ...]
     workspace_layout: str = "nested"

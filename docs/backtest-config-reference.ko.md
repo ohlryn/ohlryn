@@ -166,6 +166,18 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 crypto 파일 구조를 사용합니다. 혼합 source run에서 primary candle 파일이 없으면
 실제 해석한 경로와 함께 거부합니다.
 
+Live loader와 오프라인 `live doctor`도 같은 전략 override를 검증하고 수용하며,
+resolved run manifest의 전략 항목에도 동일한 검증을 적용합니다. `data`는 공백이
+아닌 `exchange` 문자열 하나만 담아야 합니다. 빈 object, null, 잘못된 타입이나
+추가 필드는 거부하고 문자열 양끝 공백은 제거합니다. Live에서는 historical
+metadata로 보존하며 모든 전략이 root candle store와 단일 `venue` feed/order
+connector를 공유합니다. 예를 들어 root `data.exchange: binance`에 WFA만
+`data.exchange: bybit`를 선언하면 Grid의 historical source는 Binance이고 WFA
+backtest는 Bybit candle을 읽습니다. 별도 live feed나 store를 만들지는 않습니다.
+Historical exchange metadata는 live release fingerprint와 verified-run 설정 비교
+대상에 포함되지 않습니다. Manifest 선언을 검증하지만 live feed의 원천을 입증하는
+것은 아닙니다.
+
 CLI 런은 `<OHLRYN_ROOT>/data`에서 Candle을 읽습니다. 로컬 기본값은
 `~/.local/share/ohlryn/data`이고 한 번의 실행은 `--data`로 덮어쓸 수 있습니다.
 `exchange`가 `us`이면 `stock`, 그 외에는 `crypto` market type을 유도합니다.

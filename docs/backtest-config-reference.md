@@ -178,6 +178,18 @@ sources within one run. Exchange `us` uses the stock file layout; other values
 use the crypto layout. A mixed-source run refuses a missing primary candle file
 and reports its resolved path.
 
+Live loading and offline `live doctor` accept and validate the same strategy
+override, including resolved run-manifest entries. It must contain only a
+non-blank `exchange` string; empty, null, malformed and extra-field objects
+are refused, and surrounding whitespace is trimmed. Live retains it as
+historical metadata: every strategy still uses the run-level candle store
+and the single `venue` feed/order connector. For example, root
+`data.exchange: binance` with only WFA's `data.exchange: bybit` leaves Grid's
+historical source on Binance and selects Bybit candles for WFA backtests.
+It does not select a second live feed or store. Historical exchange metadata
+is outside the live release fingerprint and verified-run settings comparison;
+the manifest declaration is validated but does not attest live feed provenance.
+
 CLI runs read candles from `<OHLRYN_ROOT>/data`; the local default is
 `~/.local/share/ohlryn/data`, and `--data` overrides it for one run. Exchange
 `us` derives the `stock` market type; every other exchange derives `crypto`.

@@ -138,6 +138,96 @@ def test_a_combined_document_accepts_strategy_owned_cost_models(tmp_path: Path) 
     assert [strategy.strategy_id for strategy in config.strategies] == ["demo-momentum"]
 
 
+def test_mixed_historical_sources_load_without_changing_live_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    import copy
+
+    from _bot_configs import demo_venue_class
+
+    from ohlryn.cli import main
+    from ohlryn.config import load_backtest_spec
+
+    document = _example_document()
+    document["workspace"]["path"] = str(_EXAMPLE / "workspace")
+    document["runtime"]["directory"] = str(tmp_path / "runtime")
+    document["data"] = {"exchange": "binance"}
+    grid = document["strategies"][0]
+    grid["id"] = "grid"
+    wfa = copy.deepcopy(grid)
+    wfa.update(id="wfa", instruments=["ETH/USDT:USDT"], data={"exchange": " bybit "})
+    document["strategies"].append(wfa)
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    config = load_live_run_config(path)
+
+    assert config.candle_store is not None
+    assert config.candle_store.exchange == "binance"
+    assert config.venue.exchange == "demo"
+    assert config.strategies[0].historical_data_exchange is None
+    assert config.strategies[1].historical_data_exchange == "bybit"
+    _validator("live", "v1", "bot-config.schema.json").validate(document)
+
+    snapshot = load_backtest_spec(json.dumps(document)).snapshot()
+    assert snapshot["data"]["exchange"] == "binance"
+    assert "data" not in snapshot["strategies"][0]
+    assert snapshot["strategies"][1]["data"] == {"exchange": "bybit"}
+
+    async def refuse_network(*args, **kwargs):
+        raise AssertionError("offline doctor must not connect")
+
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "initialize", refuse_network)
+    monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "synthetic-key")
+    monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "synthetic-secret")
+    assert main(["live", "doctor", "--config", str(path)]) == 0
+    output = capsys.readouterr().out
+    assert output.count("  connector ") == 1
+    assert "venue: demo" in output
+    assert "strategy 'grid'" in output
+    assert "strategy 'wfa'" in output
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        None,
+        {},
+        "bybit",
+        [],
+        {"exchange": ""},
+        {"exchange": " "},
+        {"exchange": 1},
+        {"exchange": False},
+        {"venue": "bybit"},
+        {"exchange": "bybit", "start": "2026-01-01T00:00:00Z"},
+    ],
+)
+def test_historical_override_is_strict_in_authored_and_resolved_configs(
+    tmp_path: Path, override: object
+) -> None:
+    from ohlryn.application.live.shared_config import strategy_settings
+    from ohlryn.backtest.spec import SpecValidationError
+    from ohlryn.config import load_backtest_spec
+
+    document = _example_document()
+    entry = document["strategies"][0]
+    entry["data"] = override
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert not _validator("live", "v1", "bot-config.schema.json").is_valid(document)
+    with pytest.raises(LiveConfigError, match="data"):
+        load_live_run_config(path)
+    with pytest.raises(SpecValidationError, match="data"):
+        load_backtest_spec(json.dumps(document))
+
+    resolved = dict(entry)
+    resolved["instrument_ids"] = resolved.pop("instruments")
+    with pytest.raises(LiveConfigError, match="data"):
+        strategy_settings(document, resolved, root=tmp_path, config_path=path, manifest=True)
+
+
 @pytest.mark.parametrize("version", [None, 1, 2])
 def test_a_bot_document_reads_the_same_with_or_without_the_old_version_field(
     version: int | None, tmp_path: Path

@@ -44,6 +44,7 @@ from ohlryn.strategy_data import (
 )
 from ohlryn.strategy_data import (
     strategy_data_requirements,
+    strategy_historical_exchange,
 )
 
 logger = logging.getLogger(__name__)
@@ -175,6 +176,10 @@ class SharedStrategyConfig:
     #: Effective primary-order policy after strategy override and bot default
     #: resolution. ``None`` preserves the driver's existing OrderSpec behavior.
     execution_policy: LiveOrderPolicy | None = None
+    #: Validated backtest candle-source override. Live keeps one venue feed
+    #: and the run-level candle store; this metadata creates neither a store
+    #: nor a connector and is outside the live release fingerprint.
+    historical_data_exchange: str | None = None
 
     def params_for(self, instrument_id: str) -> dict[str, Any]:
         """Base parameters overlaid by this instrument's declared overrides."""
@@ -198,6 +203,7 @@ _ENTRY_FIELDS = frozenset(
         # strategy declared. Live execution does not price simulated fills,
         # but it must accept the same document the backtest half executes.
         "cost_model",
+        "data",
         "parameter_schedule",
         "calendar",
         "required_history_bars",
@@ -268,6 +274,7 @@ def strategy_settings(
         )
     try:
         requirements = strategy_data_requirements(entry, label=label)
+        historical_exchange = strategy_historical_exchange(entry, label=label)
     except ValueError as exc:
         raise LiveConfigError(str(exc)) from exc
     _closed(entry, _MANIFEST_ENTRY_FIELDS if manifest else _ENTRY_FIELDS, label)
@@ -321,6 +328,7 @@ def strategy_settings(
         safety_limits=_safety_limits(live.get("safety_limits"), label),
         verified_run=_verified_run(live.get("verified_run"), label, root),
         execution_policy=execution_policy,
+        historical_data_exchange=historical_exchange,
     )
 
 

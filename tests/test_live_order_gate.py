@@ -416,6 +416,29 @@ def test_direct_workspace_uses_the_same_source_for_live_and_verification(tmp_pat
     assert _authorized_composition(tmp_path, workspace_layout="direct").gate.orders_enabled
 
 
+def test_verified_run_accepts_valid_historical_source_metadata(tmp_path: Path) -> None:
+    composition = _authorized_composition(tmp_path)
+    path = composition.config.config_path
+    document = json.loads(path.read_text())
+    document["strategies"][0]["data"] = {"exchange": " bybit "}
+    path.write_text(json.dumps(document))
+    manifest_path = tmp_path / "runs" / "verified" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text())
+    manifest["spec"]["strategies"][0]["data"] = {"exchange": "bybit"}
+    manifest_path.write_text(json.dumps(manifest))
+
+    resolved = load_live_run_config(path)
+    assert resolved.strategies[0].historical_data_exchange == "bybit"
+    assert compose_live_run(resolved).gate.orders_enabled
+
+    manifest["spec"]["strategies"][0]["data"] = {}
+    manifest_path.write_text(json.dumps(manifest))
+    from ohlryn.application.live.errors import LiveVerificationError
+
+    with pytest.raises(LiveVerificationError, match="data must contain only exchange"):
+        compose_live_run(resolved)
+
+
 def test_verified_identity_includes_resolved_strategy_and_pair_parameters(tmp_path: Path) -> None:
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config

@@ -113,6 +113,7 @@
         "cost_model": {
           "$ref": "../../backtest/v1/common.schema.json#/$defs/costModel"
         },
+        "data": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/data"},
         "calendar": {"$ref": "../../backtest/v1/common.schema.json#/$defs/calendar"},
         "required_history_bars": {"$ref": "../../backtest/v1/common.schema.json#/$defs/requiredHistoryBars"},
         "live": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyLive"}

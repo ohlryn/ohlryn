@@ -15,6 +15,26 @@ CLOSED_CANDLE_ONLY = "closed-candle-only"
 _TIMEFRAME = re.compile(r"[1-9][0-9]*[smhdw]\Z")
 
 
+def strategy_historical_exchange(entry: Mapping[str, Any], *, label: str) -> str | None:
+    """Validate an optional candle-source override; omission inherits the run source.
+
+    Exchange names are local historical directory names, not connector names.
+    A present declaration must contain exactly one non-blank exchange string.
+    """
+
+    if "data" not in entry:
+        return None
+    source = entry["data"]
+    if not isinstance(source, Mapping):
+        raise ValueError(f"{label} data must be an object")
+    if set(source) != {"exchange"}:
+        raise ValueError(f"{label} data must contain only exchange")
+    exchange = source["exchange"]
+    if type(exchange) is not str or not exchange.strip():
+        raise ValueError(f"{label} data exchange must be a non-empty string")
+    return exchange.strip()
+
+
 @dataclass(frozen=True, slots=True)
 class StrategyDataRequirements:
     """What one strategy consumes, resolved from its shared config document.
