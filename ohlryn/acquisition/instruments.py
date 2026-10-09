@@ -340,6 +340,9 @@ def _write_snapshots(snapshots: tuple[InstrumentSnapshot, ...], path: Path) -> N
     every remaining pair unobserved over one bad directory.
     """
 
+    from ohlryn.acquisition.control import check_cancelled
+
+    check_cancelled()
     body = "".join(
         json.dumps(item.to_record(), ensure_ascii=False, sort_keys=True) + "\n"
         for item in snapshots

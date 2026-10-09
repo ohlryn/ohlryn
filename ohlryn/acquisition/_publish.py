@@ -17,6 +17,8 @@ from uuid import uuid4
 
 import pandas as pd
 
+from ohlryn.acquisition.control import check_cancelled
+
 
 def as_utc(value: datetime) -> datetime:
     """Read a moment as UTC, treating a naive one as already being UTC."""
@@ -32,6 +34,7 @@ def atomic_write_frame(canonical: pd.DataFrame, path: Path) -> None:
     rename is what makes the new bytes visible all at once.
     """
 
+    check_cancelled()
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f"{path.name}.{os.getpid()}.{uuid4().hex}.partial")
     try:

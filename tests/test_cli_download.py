@@ -638,6 +638,7 @@ def test_config_funding_download_uses_actual_settlements_once_per_perpetual(
         funding.append((pair, kwargs))
         return SimpleNamespace(
             row_count=2,
+            written=True,
             path=Path("funding.feather"),
             complete=True,
             remaining_gaps=(),

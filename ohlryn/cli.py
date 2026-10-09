@@ -10,7 +10,7 @@ import shlex
 import sys
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import ModuleType
@@ -766,9 +766,15 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     download.add_argument(
+        "--jobs",
+        type=int,
+        default=4,
+        help="Download jobs running at once (default: 4). Distinct from archive --concurrency.",
+    )
+    download.add_argument(
         "--concurrency",
         type=int,
-        help="Archive files fetched at once. Defaults to the transfer policy.",
+        help="Archive files fetched at once per Binance job (default: 8). Separate from --jobs.",
     )
     download.add_argument(
         "--no-verify-checksums",
@@ -3021,248 +3027,10 @@ def run_universe_metadata_command(args: argparse.Namespace) -> int:
 
 
 def run_download_command(args: argparse.Namespace) -> int:
-    """Acquire every requested pair and timeframe, reporting what is incomplete.
+    """Plan all batches and execute bounded jobs with one progress renderer."""
+    from ohlryn.application.download import run_download
 
-    An incomplete acquisition exits non-zero without being an error: the files
-    are written and usable, and the exit code is what lets a caller notice that
-    a source did not answer instead of reading the gap as a quiet market.
-
-    A pair the source refuses -- one delisted since, say -- is reported and
-    skipped rather than ending the run: in a universe of hundreds, one refusal
-    would otherwise leave every pair after it unread. The run is an error only
-    when nothing was acquired at all.
-    """
-
-    from ohlryn.acquisition import AcquisitionError, TransferPolicy
-    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
-
-    if args.config or args.all:
-        from ohlryn.acquisition.download_config import config_batches
-
-        try:
-            batches = config_batches(
-                args,
-                policy=TransferPolicy(
-                    concurrency=8 if args.concurrency is None else args.concurrency
-                ),
-            )
-            # Validate every request before the first batch can write data.
-            for batch in batches:
-                first = _parse_utc_moment(batch.start, label="start")
-                last = (
-                    datetime.now(UTC)
-                    if batch.end is None
-                    else _parse_utc_moment(batch.end, label="end")
-                )
-                if last <= first:
-                    raise ValueError("end must be after start")
-                if args.no_verify_checksums and batch.source != "binance":
-                    raise ValueError(f"{batch.source} publishes no archive checksums to skip")
-                if batch.funding and _resolve_funding_downloader(batch.source) is None:
-                    raise ValueError(f"{batch.source} has no funding downloader")
-                from ohlryn.acquisition import binance_interval
-                from ohlryn.acquisition.bybit import bybit_interval
-                from ohlryn.acquisition.hyperliquid import hyperliquid_interval
-                from ohlryn.acquisition.okx import okx_bar
-
-                validate = {
-                    "binance": binance_interval,
-                    "bybit": bybit_interval,
-                    "okx": okx_bar,
-                    "hyperliquid": hyperliquid_interval,
-                }[batch.source]
-                for timeframe in batch.timeframes:
-                    validate(timeframe)
-            outcomes = []
-            for batch in batches:
-                options = vars(args) | {
-                    "config": None,
-                    "all": False,
-                    "pair": list(batch.pairs),
-                    "timeframe": list(batch.timeframes),
-                    "source": batch.source,
-                    "venue": batch.venue,
-                    "start": batch.start,
-                    "end": batch.end,
-                    "data": batch.data_dir,
-                    "funding": batch.funding,
-                }
-                outcomes.append(run_download_command(argparse.Namespace(**options)))
-            return (
-                0
-                if all(code == 0 for code in outcomes)
-                else 1
-                if any(code != 2 for code in outcomes)
-                else 2
-            )
-        except (AcquisitionError, OhlrynRootError, ValueError) as exc:
-            print(f"download error: {exc}", file=sys.stderr)
-            return 2
-    if not args.pair or not args.timeframe or not args.start:
-        print(
-            "download error: --pair, --timeframe and --start are required without --config",
-            file=sys.stderr,
-        )
-        return 2
-    if args.source is None:
-        args.source = "binance"
-
-    if args.funding and _resolve_funding_downloader(args.source) is None:
-        print(f"download error: {args.source} has no funding downloader", file=sys.stderr)
-        return 2
-    download = _resolve_downloader(args.source)
-    venue = args.venue if args.venue is not None else args.source
-
-    try:
-        data_dir = args.data or resolve_ohlryn_root("local").data
-        start = _parse_utc_moment(args.start, label="start")
-        end = datetime.now(tz=UTC) if args.end is None else _parse_utc_moment(args.end, label="end")
-    except (OhlrynRootError, ValueError) as exc:
-        print(f"download error: {exc}", file=sys.stderr)
-        return 2
-
-    policy = TransferPolicy()
-    if args.concurrency is not None:
-        try:
-            policy = replace(policy, concurrency=args.concurrency)
-        except AcquisitionError as exc:
-            print(f"download error: {exc}", file=sys.stderr)
-            return 2
-
-    # Only the archive-backed source has anything to verify a checksum against.
-    checksum_option = (
-        {"verify_checksums": not args.no_verify_checksums} if args.source == "binance" else {}
-    )
-    if args.no_verify_checksums and args.source != "binance":
-        print(
-            f"download error: {args.source} publishes no archive checksums to skip",
-            file=sys.stderr,
-        )
-        return 2
-
-    incomplete = False
-    acquired = 0
-    refused: list[str] = []
-    for pair in args.pair:
-        for timeframe in args.timeframe:
-            try:
-                result = download(
-                    pair,
-                    timeframe,
-                    start=start,
-                    end=end,
-                    data_dir=data_dir,
-                    venue=venue,
-                    policy=policy,
-                    **checksum_option,
-                )
-            except AcquisitionError as exc:
-                print(f"download error: {pair} {timeframe}: {exc}", file=sys.stderr)
-                refused.append(f"{pair} {timeframe}")
-                continue
-            acquired += 1
-            print(f"{pair} {timeframe}: {result.candle_count} candles -> {result.path}")
-            for segment in result.unavailable_segments:
-                print(f"  unavailable: {segment.name}: {segment.reason}", file=sys.stderr)
-            if result.leading_shortfall is not None:
-                first_missing, last_missing = result.leading_shortfall
-                print(
-                    "  leading shortfall: "
-                    f"{first_missing.isoformat()} .. {last_missing.isoformat()}",
-                    file=sys.stderr,
-                )
-            for first_missing, last_missing in result.remaining_gaps:
-                print(
-                    f"  gap: {first_missing.isoformat()} .. {last_missing.isoformat()}",
-                    file=sys.stderr,
-                )
-            incomplete = incomplete or not result.complete
-    if refused:
-        print(f"not acquired: {len(refused)} of {len(refused) + acquired}", file=sys.stderr)
-        if not acquired:
-            return 2
-        incomplete = True
-    if args.funding:
-        funding_download = _resolve_funding_downloader(args.source)
-        if funding_download is None:
-            print(f"download error: {args.source} has no funding downloader", file=sys.stderr)
-            return 2
-        for pair in dict.fromkeys(args.pair):
-            if ":" not in pair:
-                continue
-            try:
-                result = funding_download(
-                    pair,
-                    start=start,
-                    end=end,
-                    data_dir=data_dir,
-                    venue=venue,
-                    policy=policy,
-                    **checksum_option,
-                )
-            except AcquisitionError as exc:
-                print(f"funding error: {pair}: {exc}", file=sys.stderr)
-                incomplete = True
-                continue
-            print(f"{pair} funding: {result.row_count} events -> {result.path}")
-            for segment in result.unavailable_segments:
-                print(f"  unavailable funding: {segment.name}: {segment.reason}", file=sys.stderr)
-            for first, last in result.remaining_gaps:
-                print(f"  funding gap: {first.isoformat()} .. {last.isoformat()}", file=sys.stderr)
-            incomplete = incomplete or not result.complete
-
-    if not args.no_instrument_metadata:
-        incomplete = (
-            _record_instruments(args, data_dir=data_dir, venue=venue, policy=policy) or incomplete
-        )
-    return 1 if incomplete else 0
-
-
-def _record_instruments(
-    args: argparse.Namespace, *, data_dir: Path, venue: str, policy: object
-) -> bool:
-    """Record what the source publishes about each pair, and say what it did not.
-
-    Asked once per pair rather than once per pair and timeframe: an increment is
-    a property of the instrument, and the USDⓈ-M endpoint answers with every
-    listed contract whatever is asked of it.
-
-    A failure here is reported and counted as an incomplete acquisition, but it
-    never turns into the exit code for "nothing usable": the candles this run
-    wrote are still on disk and still correct.
-    """
-
-    from ohlryn.acquisition import AcquisitionError
-
-    downloader = _resolve_instrument_downloader(args.source)
-    if downloader is None:
-        print(
-            f"note: no instrument metadata is collected for {args.source} yet",
-            file=sys.stderr,
-        )
-        return False
-
-    try:
-        results = downloader(args.pair, data_dir=data_dir, venue=venue, policy=policy)
-    except AcquisitionError as exc:
-        # Per-pair failures are already results rather than exceptions, so what
-        # reaches here is about the run as a whole -- a missing download
-        # dependency, which has one sentence worth printing rather than one per
-        # pair. The candles keep their exit code either way.
-        print(f"instrument metadata error: {exc}", file=sys.stderr)
-        return True
-    incomplete = False
-    for result in results:
-        if result.complete:
-            state = "recorded" if result.written else "unchanged"
-            print(f"{result.pair} instrument: {state} -> {result.path}")
-            continue
-        print(
-            f"  instrument unavailable: {result.pair}: {result.unavailable_reason}",
-            file=sys.stderr,
-        )
-        incomplete = True
-    return incomplete
+    return run_download(args)
 
 
 # Named here rather than imported at module scope so ``--help`` and every other

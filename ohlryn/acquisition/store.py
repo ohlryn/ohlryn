@@ -172,6 +172,9 @@ def write_candles(frame: pd.DataFrame, path: Path) -> None:
     writers interleave into the same buffer and then promote the mix.
     """
 
+    from ohlryn.acquisition.control import check_cancelled
+
+    check_cancelled()
     canonical = canonical_candle_frame(frame)
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f"{path.name}.{os.getpid()}.{uuid4().hex}.partial")

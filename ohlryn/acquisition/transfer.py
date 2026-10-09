@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ohlryn import __version__
+from ohlryn.acquisition.control import check_cancelled, is_controlled, observe, pause
 from ohlryn.acquisition.errors import AcquisitionDependencyError, AcquisitionError, HttpRefusal
 
 _USER_AGENT = f"ohlryn/{__version__}"
@@ -96,6 +97,7 @@ class RequestBudget:
         """Return when one more request fits, sleeping out the window if not."""
 
         while True:
+            check_cancelled()
             with self._lock:
                 now = self._clock()
                 while self._calls and now - self._calls[0] >= self.period:
@@ -107,7 +109,8 @@ class RequestBudget:
                 wait = (
                     gap if len(self._calls) < self.max_calls else self._calls[0] + self.period - now
                 )
-            self._sleep(max(wait, 0.0))
+            observe("rate")
+            pause(max(wait, 0.0), self._sleep)
 
 
 def require_httpx() -> Any:
@@ -161,40 +164,63 @@ def fetch(
     httpx = require_httpx()
     last_failure = ""
     for attempt in range(1, policy.max_attempts + 1):
+        check_cancelled()
         if budget is not None:
             # Every attempt, retries included: the venue counts each one.
             budget.acquire()
+        observe("network", url)
         try:
             # A body means the source answers reads over POST, as Hyperliquid
             # does; the retry and back-off rules are the same either way.
-            response = (
-                client.get(url, params=params)
-                if json_body is None
-                else client.post(url, json=json_body)
-            )
+            if is_controlled() and isinstance(client, httpx.Client):
+                # Check between decoded body chunks too: a continuously trickling
+                # archive must not keep a cancelled job alive indefinitely.
+                with client.stream(
+                    "GET" if json_body is None else "POST",
+                    url,
+                    params=params if json_body is None else None,
+                    json=json_body,
+                ) as response:
+                    chunks = []
+                    for chunk in response.iter_bytes():
+                        check_cancelled()
+                        chunks.append(chunk)
+                    content = b"".join(chunks)
+                    status, headers = response.status_code, response.headers
+            else:
+                response = (
+                    client.get(url, params=params)
+                    if json_body is None
+                    else client.post(url, json=json_body)
+                )
+                content = bytes(response.content)
+                status, headers = response.status_code, response.headers
         except httpx.HTTPError as exc:
+            check_cancelled()
             last_failure = f"{type(exc).__name__}: {exc}"
         else:
-            if response.status_code == 200:
-                content = bytes(response.content)
+            observe("processing")
+            if status == 200:
                 # Some venues report a rate limit inside a 200 body rather than
                 # with a status. Without asking the caller about the body, the
                 # back-off this policy exists for would never run for them.
                 if retryable_body is None or not retryable_body(content):
                     return content
                 last_failure = "rate limited in the response envelope"
-            elif response.status_code in absent_statuses:
+            elif status in absent_statuses:
                 return None
-            elif response.status_code not in _RETRYABLE_STATUSES:
-                raise HttpRefusal(response.status_code, url, bytes(response.content))
+            elif status not in _RETRYABLE_STATUSES:
+                raise HttpRefusal(status, url, content)
             else:
-                last_failure = f"HTTP {response.status_code}"
-                retry_after = _retry_after_seconds(response.headers)
+                last_failure = f"HTTP {status}"
+                retry_after = _retry_after_seconds(headers)
                 if retry_after is not None and attempt < policy.max_attempts:
-                    sleep(min(retry_after, policy.max_backoff))
+                    observe("retry")
+                    pause(min(retry_after, policy.max_backoff), sleep)
                     continue
         if attempt < policy.max_attempts:
-            sleep(policy.backoff_for(attempt))
+            observe("retry")
+            pause(policy.backoff_for(attempt), sleep)
     raise AcquisitionError(
         f"gave up on {url} after {policy.max_attempts} attempts ({last_failure})"
     )

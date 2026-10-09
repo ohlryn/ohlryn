@@ -18,13 +18,15 @@ handed bounded windows by ``ohlryn.acquisition.pipeline``.
 from __future__ import annotations
 
 import logging
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from functools import partial
 from pathlib import Path
+from threading import RLock
 from typing import Any, Final
 
 import pandas as pd
@@ -58,6 +60,7 @@ from ohlryn.acquisition.binance._series import (
     read_metrics_archive,
     read_taker_archive,
 )
+from ohlryn.acquisition.control import check_cancelled, inherit_scope, observe
 from ohlryn.acquisition.errors import (
     AcquisitionDependencyError,
     AcquisitionError,
@@ -292,6 +295,7 @@ def download_binance_instruments(
     policy: TransferPolicy | None = None,
     as_of: datetime | None = None,
     client: Any | None = None,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] | None = None,
 ) -> tuple[InstrumentAcquisitionResult, ...]:
     """Record what Binance publishes about each pair's execution constraints.
 
@@ -310,7 +314,7 @@ def download_binance_instruments(
     moment = datetime.now(tz=UTC) if as_of is None else as_utc(as_of)
     session: Any = open_client(transfer) if client is None else client
     owns_client = client is None
-    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] = {}
+    by_market = {} if by_market is None else by_market
     # ``partial`` rather than a lambda: these closures are built one per pair in
     # a loop, and a lambda would leave every one of them reading the last pair.
     read_instrument = partial(
@@ -400,6 +404,24 @@ def _read_binance_instrument(
     )
 
 
+class SharedExchangeInfo(dict[BinanceMarket, Mapping[str, Any] | AcquisitionError]):
+    """One single-flight exchangeInfo cache shared by CLI jobs and metadata."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.lock = RLock()
+
+    @contextmanager
+    def guard(self) -> Iterator[None]:
+        while not self.lock.acquire(timeout=0.1):
+            observe("shared")
+        try:
+            check_cancelled()
+            yield
+        finally:
+            self.lock.release()
+
+
 def _shared_exchange_info(
     client: Any,
     *,
@@ -414,12 +436,16 @@ def _shared_exchange_info(
     spend the whole retry budget rediscovering the same outage.
     """
 
-    if market not in by_market:
-        try:
-            by_market[market] = _exchange_info(client, market=market, symbol=None, policy=policy)
-        except AcquisitionError as exc:
-            by_market[market] = exc
-    remembered = by_market[market]
+    with by_market.guard() if isinstance(by_market, SharedExchangeInfo) else nullcontext():
+        check_cancelled()
+        if market not in by_market:
+            try:
+                by_market[market] = _exchange_info(
+                    client, market=market, symbol=None, policy=policy
+                )
+            except AcquisitionError as exc:
+                by_market[market] = exc
+        remembered = by_market[market]
     if isinstance(remembered, AcquisitionError):
         raise remembered
     return remembered
@@ -513,7 +539,7 @@ def _download_archive(
             return None, UnavailableSegment(segment.name, str(exc))
 
     with ThreadPoolExecutor(max_workers=policy.concurrency) as pool:
-        outcomes = list(pool.map(read, segments))
+        outcomes = list(pool.map(inherit_scope(read), segments))
 
     return BulkOutcome(
         frames=[frame for frame, _ in outcomes if frame is not None and not frame.empty],
@@ -616,7 +642,7 @@ def _download_series_segments(
             return None, UnavailableSegment(segment.name, str(exc)), segment.start
 
     with ThreadPoolExecutor(max_workers=policy.concurrency) as pool:
-        outcomes = list(pool.map(read, segments))
+        outcomes = list(pool.map(inherit_scope(read), segments))
     uncovered_starts = {start for _, _, start in outcomes if start is not None}
     return (
         [frame for frame, _, _ in outcomes if frame is not None and not frame.empty],

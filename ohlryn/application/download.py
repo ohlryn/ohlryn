@@ -1,0 +1,347 @@
+"""Plan and run bounded acquisition jobs without concurrent destination writers."""
+
+from __future__ import annotations
+
+import argparse
+import sys
+from collections.abc import Callable
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from functools import partial
+from pathlib import Path
+from queue import Empty, SimpleQueue
+from threading import Event
+from typing import Any
+
+from ohlryn.acquisition import AcquisitionError, TransferPolicy
+from ohlryn.acquisition.control import AcquisitionCancelled, AcquisitionControl, acquisition_scope
+from ohlryn.acquisition.download_config import DownloadBatch, config_batches
+from ohlryn.acquisition.instruments import resolve_instrument_destination
+from ohlryn.acquisition.series import resolve_series_destination
+from ohlryn.acquisition.store import resolve_candle_destination
+from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
+
+
+@dataclass
+class DownloadJob:
+    kind: str
+    label: str
+    destinations: frozenset[Path]
+    action: Callable[[], Any]
+    dependencies: set[int] = field(default_factory=set)
+
+
+def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
+    from ohlryn.acquisition import binance_interval
+    from ohlryn.acquisition.binance import SharedExchangeInfo
+    from ohlryn.acquisition.bybit import bybit_interval
+    from ohlryn.acquisition.hyperliquid import hyperliquid_interval
+    from ohlryn.acquisition.okx import okx_bar
+    from ohlryn.cli import (
+        _parse_utc_moment,
+        _resolve_downloader,
+        _resolve_funding_downloader,
+        _resolve_instrument_downloader,
+    )
+
+    workers = getattr(args, "jobs", 4)
+    if workers < 1:
+        raise ValueError("--jobs must be at least 1")
+    policy = TransferPolicy(concurrency=8 if args.concurrency is None else args.concurrency)
+    if args.config or args.all:
+        batches = config_batches(args, policy=policy)
+    else:
+        if not args.pair or not args.timeframe or not args.start:
+            raise ValueError("--pair, --timeframe and --start are required without --config")
+        source = args.source or "binance"
+        batches = [
+            DownloadBatch(
+                source,
+                args.venue or source,
+                tuple(args.pair),
+                tuple(args.timeframe),
+                args.start,
+                args.end,
+                args.data or resolve_ohlryn_root("local").data,
+                bool(args.funding),
+            )
+        ]
+    jobs: list[DownloadJob] = []
+    unique: dict[tuple[Any, ...], int] = {}
+    source_for_path: dict[Path, str] = {}
+    groups: dict[tuple[str, str, Path], tuple[list[str], set[int], Any]] = {}
+    shared_info = SharedExchangeInfo()
+    moment = datetime.now(UTC)
+
+    def add(key: tuple[Any, ...], job: DownloadJob, source: str) -> int:
+        if key in unique:
+            return unique[key]
+        for path in job.destinations:
+            previous = source_for_path.setdefault(path, source)
+            if previous != source:
+                raise ValueError(f"conflicting download sources for destination {path}")
+        unique[key] = len(jobs)
+        jobs.append(job)
+        return len(jobs) - 1
+
+    # Complete validation and planning before any candle/funding write.
+    for batch in batches:
+        first = _parse_utc_moment(batch.start, label="start")
+        last = moment if batch.end is None else _parse_utc_moment(batch.end, label="end")
+        if last <= first:
+            raise ValueError("end must be after start")
+        if args.no_verify_checksums and batch.source != "binance":
+            raise ValueError(f"{batch.source} publishes no archive checksums to skip")
+        funded = _resolve_funding_downloader(batch.source) if batch.funding else None
+        if batch.funding and funded is None:
+            raise ValueError(f"{batch.source} has no funding downloader")
+        validate = {
+            "binance": binance_interval,
+            "bybit": bybit_interval,
+            "okx": okx_bar,
+            "hyperliquid": hyperliquid_interval,
+        }[batch.source]
+        for timeframe in batch.timeframes:
+            validate(timeframe)
+        options: dict[str, Any] = {
+            "start": first,
+            "end": last,
+            "data_dir": batch.data_dir,
+            "venue": batch.venue,
+            "policy": policy,
+        }
+        if batch.source == "binance":
+            options.update(verify_checksums=not args.no_verify_checksums, by_market=shared_info)
+        group_key = (batch.source, batch.venue, batch.data_dir.resolve())
+        pairs, candle_ids, metadata = groups.setdefault(group_key, ([], set(), None))
+        download = _resolve_downloader(batch.source)
+        batch_candles: set[int] = set()
+        for pair in dict.fromkeys(batch.pairs):
+            if pair not in pairs:
+                pairs.append(pair)
+            for timeframe in dict.fromkeys(batch.timeframes):
+                path = resolve_candle_destination(
+                    pair, timeframe, data_dir=batch.data_dir, venue=batch.venue
+                ).resolve()
+                key = ("candles", batch.source, path, first, last)
+                identifier = add(
+                    key,
+                    DownloadJob(
+                        "candles",
+                        f"{batch.source} {pair} {timeframe}",
+                        frozenset({path}),
+                        partial(download, pair, timeframe, **options),
+                    ),
+                    batch.source,
+                )
+                batch_candles.add(identifier)
+                candle_ids.add(identifier)
+        for pair in dict.fromkeys(batch.pairs):
+            if funded is not None and ":" in pair:
+                path = resolve_series_destination(
+                    pair,
+                    "8h",
+                    "funding_rate",
+                    data_dir=batch.data_dir,
+                    venue=batch.venue,
+                ).resolve()
+                identifier = add(
+                    ("funding", batch.source, path, first, last),
+                    DownloadJob(
+                        "funding",
+                        f"{batch.source} {pair} funding",
+                        frozenset({path}),
+                        partial(funded, pair, **options),
+                        set(batch_candles),
+                    ),
+                    batch.source,
+                )
+                jobs[identifier].dependencies.update(batch_candles)
+        if not args.no_instrument_metadata:
+            downloader = _resolve_instrument_downloader(batch.source)
+            if downloader is not None:
+                metadata_options: dict[str, Any] = {
+                    "data_dir": batch.data_dir,
+                    "venue": batch.venue,
+                    "policy": policy,
+                }
+                if batch.source == "binance":
+                    metadata_options["by_market"] = shared_info
+                metadata = partial(downloader, pairs, **metadata_options)
+        groups[group_key] = (pairs, candle_ids, metadata)
+    for (source, venue, root), (pairs, dependencies, action) in groups.items():
+        if action is not None:
+            destinations = frozenset(
+                resolve_instrument_destination(pair, data_dir=root, venue=venue).resolve()
+                for pair in pairs
+            )
+            add(
+                ("metadata", source, venue, root),
+                DownloadJob(
+                    "metadata",
+                    f"{source} instrument metadata ({len(pairs)} pairs)",
+                    destinations,
+                    action,
+                    dependencies,
+                ),
+                source,
+            )
+    return jobs
+
+
+def result_messages(job: DownloadJob, result: Any) -> tuple[str, list[tuple[str, bool]]]:
+    messages: list[tuple[str, bool]] = []
+    if job.kind == "metadata":
+        failed = False
+        written = False
+        for item in result:
+            written |= item.written
+            if item.complete:
+                state = "recorded" if item.written else "unchanged"
+                messages.append((f"{item.pair} instrument: {state} -> {item.path}", False))
+            else:
+                failed = True
+                messages.append(
+                    (f"  instrument unavailable: {item.pair}: {item.unavailable_reason}", True)
+                )
+        return ("failed" if failed else "success" if written else "skip"), messages
+    label = job.label.split(" ", 1)[1]
+    count = result.candle_count if job.kind == "candles" else result.row_count
+    units = "candles" if job.kind == "candles" else "events"
+    messages.append((f"{label}: {count} {units} -> {result.path}", False))
+    for segment in result.unavailable_segments:
+        name = "unavailable funding" if job.kind == "funding" else "unavailable"
+        messages.append((f"  {name}: {segment.name}: {segment.reason}", True))
+    if getattr(result, "leading_shortfall", None) is not None:
+        first, last = result.leading_shortfall
+        messages.append((f"  leading shortfall: {first.isoformat()} .. {last.isoformat()}", True))
+    for first, last in result.remaining_gaps:
+        name = "funding gap" if job.kind == "funding" else "gap"
+        messages.append((f"  {name}: {first.isoformat()} .. {last.isoformat()}", True))
+    return ("failed" if not result.complete else "success" if result.written else "skip"), messages
+
+
+def run_download(args: argparse.Namespace) -> int:
+    from ohlryn.application.download_progress import DownloadProgress
+
+    print("planning download jobs...", flush=True)
+    try:
+        jobs = plan_download(args)
+    except KeyboardInterrupt:
+        print("download cancelled during planning", file=sys.stderr, flush=True)
+        return 130
+    except (AcquisitionError, OhlrynRootError, ValueError) as exc:
+        print(f"download error: {exc}", file=sys.stderr, flush=True)
+        return 2
+    workers = getattr(args, "jobs", 4)
+    if not args.no_instrument_metadata:
+        from ohlryn.cli import _resolve_instrument_downloader
+
+        for source in dict.fromkeys(job.label.split(" ", 1)[0] for job in jobs):
+            if _resolve_instrument_downloader(source) is None:
+                print(
+                    f"note: no instrument metadata is collected for {source} yet",
+                    file=sys.stderr,
+                    flush=True,
+                )
+    cancelled = Event()
+    events: SimpleQueue[tuple[int, str, str]] = SimpleQueue()
+    results: dict[int, str] = {}
+    acquired: set[int] = set()
+    refused: set[int] = set()
+    pending = list(range(len(jobs)))
+    running: dict[Future[Any], int] = {}
+    held: set[Path] = set()
+    pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="ohlryn-download")
+
+    def execute(identifier: int) -> Any:
+        control = AcquisitionControl(
+            cancelled,
+            lambda phase, detail: events.put((identifier, phase, detail)),
+        )
+        with acquisition_scope(control):
+            return jobs[identifier].action()
+
+    with DownloadProgress(jobs, workers) as progress:
+
+        def finish(future: Future[Any], identifier: int) -> None:
+            job = jobs[identifier]
+            held.difference_update(job.destinations)
+            try:
+                if future.cancelled():
+                    raise AcquisitionCancelled("queued job cancelled")
+                result = future.result()
+                state, messages = result_messages(job, result)
+                if job.kind == "candles":
+                    acquired.add(identifier)
+            except AcquisitionCancelled:
+                state, messages = "cancelled", []
+            except Exception as exc:
+                name = {
+                    "candles": "download",
+                    "funding": "funding",
+                    "metadata": "instrument metadata",
+                }[job.kind]
+                label = "" if job.kind == "metadata" else f"{job.label.split(' ', 1)[1]}: "
+                state, messages = "failed", [(f"{name} error: {label}{exc}", True)]
+                if job.kind == "candles":
+                    refused.add(identifier)
+            results[identifier] = state
+            progress.finished(identifier, state, messages)
+
+        try:
+            while pending or running:
+                for identifier in list(pending):
+                    job = jobs[identifier]
+                    if len(running) >= workers:
+                        break
+                    if not job.dependencies <= results.keys() or held & job.destinations:
+                        continue
+                    pending.remove(identifier)
+                    if job.dependencies and not job.dependencies & acquired:
+                        results[identifier] = "skip"
+                        progress.finished(identifier, "skip", [])
+                        continue
+                    held.update(job.destinations)
+                    progress.started(identifier)
+                    running[pool.submit(execute, identifier)] = identifier
+                done, _ = wait(running, timeout=0.1, return_when=FIRST_COMPLETED)
+                while True:
+                    try:
+                        identifier, phase, detail = events.get_nowait()
+                    except Empty:
+                        break
+                    progress.event(identifier, phase, detail)
+                for future in sorted(done, key=lambda item: running[item]):
+                    identifier = running.pop(future)
+                    finish(future, identifier)
+                progress.refresh()
+        except KeyboardInterrupt:
+            cancelled.set()
+            for future in running:
+                future.cancel()
+            progress.cancelled()
+        finally:
+            # Cooperative request/budget/backoff/write checks stop extra work;
+            # an in-flight HTTP operation retains its configured transport timeout.
+            if cancelled.is_set():
+                while unfinished := [future for future in running if not future.done()]:
+                    wait(unfinished, timeout=0.1, return_when=FIRST_COMPLETED)
+                    progress.refresh()
+            pool.shutdown(wait=True, cancel_futures=True)
+            while True:
+                try:
+                    identifier, phase, detail = events.get_nowait()
+                except Empty:
+                    break
+                progress.event(identifier, phase, detail)
+            for future, identifier in sorted(running.items(), key=lambda item: item[1]):
+                finish(future, identifier)
+    if cancelled.is_set():
+        return 130
+    if refused:
+        print(f"not acquired: {len(refused)} of {len(refused) + len(acquired)}", file=sys.stderr)
+    if not acquired:
+        return 2
+    return 1 if "failed" in results.values() else 0

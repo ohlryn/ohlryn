@@ -91,6 +91,7 @@ test = [
   # The anchor check slugifies headings with the site's own slugifier rather
   # than a copy of its rules, so a link can only pass here if it resolves there.
   "pymdown-extensions>=10,<11",
+  "pyte>=0.8,<1",
 ]
 dev = [
   { include-group = "test" },

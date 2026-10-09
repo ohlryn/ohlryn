@@ -612,6 +612,17 @@ usable. A pair the source refuses -- one delisted since, for instance -- is
 reported and skipped, and the rest are still acquired; the run then exits 1, or
 2 if every pair was refused.
 
+CLI job execution is bounded by `--jobs` (default 4), separately from
+`--concurrency` (archive files per Binance job, default 8). One plan covers all
+config batches, merges exact duplicates and serializes the actual candle,
+funding and metadata destinations. Each pair's funding and metadata are not
+repeated per timeframe. Parallel Binance jobs and their metadata share one
+single-flight exchangeInfo response per futures market, including a remembered outage;
+spot retains its existing per-symbol queries and failure isolation. The
+existing venue request budgets remain shared. Acquisition outside this CLI's
+control scope retains its library behavior. See [parallel jobs and progress](guide/data.md#parallel-jobs-and-progress)
+for rendering, cancellation and transport-timeout behavior.
+
 Gaps are never invented. A missing candle is reported, never interpolated or
 carried forward, exactly as the candle contract requires.
 

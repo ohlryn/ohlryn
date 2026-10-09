@@ -543,6 +543,15 @@ gap pass나 `ensure_candle_coverage`가 요청하는 50개를 넘는 구간, 거
 종목(예: 그 뒤로 상장폐지된 종목)은 보고하고 건너뛰며 나머지는 계속 받습니다. 이때
 종료 코드는 1이고, 모든 종목이 거부되면 2입니다.
 
+CLI 작업 병렬 수는 `--jobs`(기본 4), Binance 작업별 archive 파일 병렬 수는
+`--concurrency`(기본 8)로 구분합니다. 여러 config/batch의 정확한 중복을 합치고
+실제 candle·funding·metadata destination은 하나씩 쓰며, 종목의 funding·metadata를
+timeframe마다 반복하지 않습니다. 병렬 Binance 작업과 metadata는 futures 시장별 exchangeInfo
+응답과 실패를 한 번만 획득해 공유하고 기존 거래소 요청 제한도 공유합니다.
+Spot은 기존 종목별 조회와 실패 격리를 유지합니다.
+CLI control scope 밖의 library 호출은 기존 동작을 유지합니다. 화면·취소·전송 timeout은
+[병렬 작업과 진행 표시](guide/data.md#병렬-작업과-진행-표시)를 참고하세요.
+
 구멍은 결코 지어내지 않습니다. 빠진 캔들은 캔들 계약이 요구하는 그대로 보간되지도
 이월되지도 않고 보고됩니다.
 

@@ -59,6 +59,33 @@ Check these points before relying on the downloaded data:
   are present. `1` means files were saved but gaps remain. `2` means no usable
   data arrived. Gaps are reported; Ohlryn does not invent missing candles.
 
+## Parallel jobs and progress
+
+`--jobs` controls concurrent download jobs (default: **4**). A candle job is
+one pair/timeframe/window; funding and instrument metadata are counted as
+separate stages. All config batches share one plan. Exact duplicates are
+merged, and jobs targeting the same file run one at a time. An omitted end
+resolves to one UTC instant for the whole plan.
+
+`--concurrency` keeps its existing meaning: archive files fetched at once
+**per Binance job** (default: **8**). It does not set the number of pair jobs.
+For example, `--jobs 2 --concurrency 3` allows two jobs, each fetching up to
+three archive files. REST request limits are shared within the process.
+
+On a TTY, a temporary Rich screen shows completed/total jobs, active
+pair/timeframe, elapsed time, the latest outcome, and network, retry or request
+budget waits. Narrow panes and resize use the actual terminal cell width;
+there is no invented per-page percentage. Worker logs use one terminal writer.
+The temporary screen is restored on completion or cancellation, followed by
+the result lines and one final summary. Non-TTY output uses flushed,
+append-only planning/start/wait/completion/error messages without cursor codes.
+
+Ctrl+C stops new jobs, retries and budget waits, checks cancellation between
+response chunks, closes clients and returns **130**. An in-flight socket read
+keeps the existing transport timeout; an atomic file write already started is
+allowed to finish. Other job failures preserve the existing 0/1/2 completeness
+codes and do not discard successful jobs.
+
 ## What else it records
 
 The download also saves order rules in `{venue}/{instrument}-instrument.jsonl`:
