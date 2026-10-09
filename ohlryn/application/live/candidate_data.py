@@ -90,6 +90,14 @@ def _requirements(
     return sorted(candles), funded, universes, fixed
 
 
+def _timeframe_step(timeframe: str) -> timedelta:
+    # Imported here: the module must load without the numeric stack, and the
+    # timeframe vocabulary lives beside it.
+    from ohlryn.data import parse_timeframe
+
+    return parse_timeframe(timeframe)
+
+
 @contextmanager
 def _heartbeat(label: str):
     """Keep a slow public download visibly alive without changing its API."""
@@ -250,6 +258,11 @@ def _prepare_candidate_data(
     excluded: dict[str, str] = {}
     paths: set[Path] = set()
     first_by_pair: dict[str, datetime] = {}
+    #: Where each instrument's last closed candle ends. A backtest reads no
+    #: funding past it, so it is as far as funding is worth asking for: asked
+    #: for to "now", a refresh's evidence (which stops at the candle it covered)
+    #: is outdated within minutes and every pair is requested again.
+    closed_by_pair: dict[str, datetime] = {}
     tasks = len(candles) + len(funded)
     location = os.environ.get("OHLRYN_PROGRESS_LOCATION", "local")
     _progress(
@@ -282,10 +295,11 @@ def _prepare_candidate_data(
 
     def check_candles(
         item: tuple[str, list[tuple[int, str]]],
-    ) -> tuple[set[Path], datetime | None, str | None]:
+    ) -> tuple[set[Path], datetime | None, datetime | None, str | None]:
         pair, series = item
         pair_paths: set[Path] = set()
         pair_first: datetime | None = None
+        pair_closed: datetime | None = None
         for index, timeframe in series:
             path = resolve_data_file(
                 pair,
@@ -366,9 +380,11 @@ def _prepare_candidate_data(
                     total=tasks,
                     status="excluded",
                 )
-                return set(), None, reason
+                return set(), None, None, reason
             first = result.frame["date"].min().to_pydatetime()
             pair_first = first if pair_first is None else min(first, pair_first)
+            closed = result.frame["date"].max().to_pydatetime() + _timeframe_step(timeframe)
+            pair_closed = closed if pair_closed is None else max(closed, pair_closed)
             pair_paths.add(path)
             completed.report(
                 f"data {index}/{tasks}: {pair} {timeframe} ready "
@@ -378,11 +394,11 @@ def _prepare_candidate_data(
                 total=tasks,
                 status="updated" if result.written else "unchanged",
             )
-        return pair_paths, pair_first, None
+        return pair_paths, pair_first, pair_closed, None
 
     # A funding series starts at its instrument's first candle, so every candle
     # series is settled before any funding one is asked for.
-    for pair, (pair_paths, pair_first, reason) in zip(
+    for pair, (pair_paths, pair_first, pair_closed, reason) in zip(
         series_of,
         _each_concurrently(check_candles, list(series_of.items()), workers=workers),
         strict=True,
@@ -393,6 +409,8 @@ def _prepare_candidate_data(
         paths |= pair_paths
         if pair_first is not None:
             first_by_pair[pair] = pair_first
+        if pair_closed is not None:
+            closed_by_pair[pair] = pair_closed
 
     def check_funding(item: tuple[int, str]) -> Path:
         index, pair = item
@@ -422,7 +440,7 @@ def _prepare_candidate_data(
                 data_dir=data_dir,
                 venue=venue,
                 start=first_by_pair[pair],
-                end=end,
+                end=min(end, closed_by_pair[pair]),
                 as_of=moment,
                 **funding_downloads,
             )

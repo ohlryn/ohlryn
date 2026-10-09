@@ -882,7 +882,14 @@ def test_instruments_not_yet_started_when_one_fails_are_never_started(
     assert set(asked) <= set(pairs[:3])
 
 
-def _binance_run(tmp_path: Path, monkeypatch, pairs: list[str], *, shared: bool):
+def _binance_run(
+    tmp_path: Path,
+    monkeypatch,
+    pairs: list[str],
+    *,
+    shared: bool,
+    as_of: datetime = datetime(2024, 1, 11, tzinfo=UTC),
+):
     """One candidate preparation against a fake Binance; returns (result, requests)."""
 
     import httpx
@@ -949,9 +956,7 @@ def _binance_run(tmp_path: Path, monkeypatch, pairs: list[str], *, shared: bool)
             "ensure_funding_coverage",
             lambda *a, download=None, **k: coverage.ensure_funding_coverage(*a, **k),
         )
-    result = prepare_candidate_data(
-        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 11, tzinfo=UTC)
-    )
+    result = prepare_candidate_data(config, data_dir=tmp_path / "data", as_of=as_of)
     assert fake.requests is not None
     return result, fake.requests
 
@@ -973,3 +978,94 @@ def test_a_binance_candidate_reads_exchange_info_once_for_every_series(
     # The batch changes what is asked, never what is stored.
     assert shared["data_digest"] == unshared["data_digest"]
     assert sorted(shared["files"]) == sorted(unshared["files"])
+
+
+def test_funding_is_asked_only_through_each_instruments_last_closed_candle(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A backtest reads no funding past its last candle, so none is asked for."""
+
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps(
+            {
+                "cost_model": {"funding": True},
+                "strategies": [
+                    {
+                        "id": "daily",
+                        "instruments": ["LIVE/USDT:USDT", "ENDED/USDT:USDT"],
+                        "timeframe": "1d",
+                    },
+                    {
+                        "id": "intraday",
+                        "instruments": ["FAST/USDT:USDT"],
+                        "timeframe": "15m",
+                        "informative_timeframes": ["1h"],
+                    },
+                ],
+            }
+        )
+    )
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data.load_backtest_spec_file",
+        lambda _path: SimpleNamespace(data={"exchange": "binance", "market_type": "crypto"}),
+    )
+    first = datetime(2024, 1, 1, tzinfo=UTC)
+    last_open = {
+        ("LIVE/USDT:USDT", "1d"): datetime(2024, 1, 10, tzinfo=UTC),
+        ("ENDED/USDT:USDT", "1d"): datetime(2024, 1, 5, tzinfo=UTC),
+        # The longest candle series decides: 11:30 beats 11:00.
+        ("FAST/USDT:USDT", "15m"): datetime(2024, 1, 10, 11, 15, tzinfo=UTC),
+        ("FAST/USDT:USDT", "1h"): datetime(2024, 1, 10, 10, tzinfo=UTC),
+    }
+    asked: dict[str, tuple[datetime, datetime]] = {}
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
+        dates = pd.date_range(first, last_open[(pair, timeframe)], freq=timeframe_freq[timeframe])
+        frame = pd.DataFrame({"date": dates, "close": 1.0})
+        _write_feather(
+            resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue), frame
+        )
+        return SimpleNamespace(frame=frame, complete=True, written=True)
+
+    def funding(pair, *, data_dir, venue, start, end, as_of, download=None):
+        asked[pair] = (start, end)
+        _write_feather(
+            resolve_series_destination(pair, "8h", "funding_rate", data_dir=data_dir, venue=venue),
+            pd.DataFrame({"date": [pd.Timestamp(start)], "funding_rate": [0.001]}),
+        )
+        return SimpleNamespace(complete=True, written=True)
+
+    timeframe_freq = {"1d": "1D", "15m": "15min", "1h": "1h"}
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_funding_coverage", funding)
+
+    prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 12, tzinfo=UTC)
+    )
+
+    assert asked == {
+        "LIVE/USDT:USDT": (first, datetime(2024, 1, 11, tzinfo=UTC)),
+        "ENDED/USDT:USDT": (first, datetime(2024, 1, 6, tzinfo=UTC)),
+        "FAST/USDT:USDT": (first, datetime(2024, 1, 10, 11, 30, tzinfo=UTC)),
+    }
+
+
+def test_a_later_build_the_same_day_asks_the_exchange_for_no_funding(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Evidence reaching the last closed candle stays good for the whole UTC day."""
+
+    pairs = ["AAA/USDT:USDT", "BBB/USDT:USDT"]
+    morning = datetime(2024, 1, 11, tzinfo=UTC)
+    evening = datetime(2024, 1, 11, 18, tzinfo=UTC)
+
+    _, first_requests = _binance_run(tmp_path, monkeypatch, pairs, shared=True, as_of=morning)
+    result, later_requests = _binance_run(tmp_path, monkeypatch, pairs, shared=True, as_of=evening)
+
+    def funding(seen):
+        return [r for r in seen if "fundingRate" in r.url.path]
+
+    assert len(funding(first_requests)) == len(pairs)
+    assert funding(later_requests) == []
+    assert len(result["files"]) == 2 * len(pairs)

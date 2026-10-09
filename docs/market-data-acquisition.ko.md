@@ -625,6 +625,10 @@ futures 엔드포인트는 1500을 넘으면 `-1130`으로 거부합니다. 짧�
 캔들과 funding download를 같은 batch(`download` · `download_funding`)로 흘려, 빌드 한 번의
 `exchangeInfo`가 1회입니다. 동시성은 바뀌지 않아 Binance는 여전히 한 번에 한 종목입니다.
 
+후보 데이터 확인은 funding을 `now - 5분`이 아니라 그 종목의 마지막 완료봉 종료(여러 timeframe이면
+가장 늦은 것)까지만 받습니다. 백테스트는 마지막 봉 너머의 funding을 읽지 않고, 참조 갱신이 남긴
+funding 근거도 그 시각까지 덮으므로 같은 UTC 날짜의 다음 빌드는 거래소에 funding을 묻지 않습니다.
+
 ## 출처
 
 캔들 소스는 2026-08-09, 파생 시리즈 소스와 changelog는 2026-08-10에 라이브
