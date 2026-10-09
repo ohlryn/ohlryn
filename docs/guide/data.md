@@ -209,7 +209,13 @@ ohlryn download --config configs/sampletrend.json --all --start 2019-09-01
 
 The first command uses the configured instruments; the second expands to all
 symbols matching its source/market/quote. A selector-only
-`live.instrument_universe` bootstraps from the public historical list. Multiple
+`live.instrument_universe` bootstraps from the public historical list, leaving
+out the pairs no classification evidence names a class for -- the stored
+observations plus the exchangeInfo this download records (stored observations
+alone with `--no-universe-metadata`). Their candles would stop the next
+selector-only backtest as unclassified, so the run names them on a
+`left out N unclassified selector pairs: ...` line and still exits `0`. A pair a
+fixed list or `--pair` states, and `--all`, are downloaded as stated. Multiple
 configs are accepted, with each strategy's required timeframes and overlapping
 requests merged. Explicit CLI pair/timeframe/source/venue/dates/data override
 matching config fields. Default storage follows the config's project/Ohlryn

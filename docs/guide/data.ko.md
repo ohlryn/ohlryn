@@ -195,7 +195,11 @@ ohlryn download --config configs/sampletrend.json --all --start 2019-09-01
 
 첫 명령은 설정의 종목 목록을 받고, 두 번째는 같은 source/상품/quote의 전종목을
 받습니다. `live.instrument_universe`만 선언한 설정은 공개 historical 목록으로
-자동 bootstrap합니다. 여러 `--config` 입력도 받으며 각 전략의 필요한 timeframe만
+자동 bootstrap하되, 분류 증거(저장된 관측과 이번 download가 기록할 exchangeInfo,
+`--no-universe-metadata`이면 저장된 관측만)로 class를 정할 수 없는 종목은 뺍니다. 그 봉은
+다음 selector-only 백테스트를 미분류로 멈추게 하므로, 제외한 종목을
+`left out N unclassified selector pairs: ...` 줄로 알리고 `0`으로 종료합니다. 고정 목록이나
+`--pair`로 지정한 종목과 `--all`은 지정한 대로 받습니다. 여러 `--config` 입력도 받으며 각 전략의 필요한 timeframe만
 요청하고 중복 요청은 합칩니다. 명시적인 CLI pair/timeframe/source/venue/기간/data는
 해당 설정값을 덮어씁니다. 기본 저장 경로는 config의 project/Ohlryn root입니다.
 `data.start/end`를 생략하면 시작은 2017-01-01, 종료는 현재입니다. 준비할 이력 범위는

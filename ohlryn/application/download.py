@@ -32,10 +32,22 @@ class DownloadJob:
     dependencies: set[int] = field(default_factory=set)
 
 
-def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
+@dataclass(frozen=True)
+class DownloadPlan:
+    jobs: list[DownloadJob]
+    #: Selector pairs left out: no classification evidence names their class.
+    unclassified: tuple[str, ...] = ()
+
+
+def plan_download(args: argparse.Namespace) -> DownloadPlan:
     from ohlryn import acquisition
     from ohlryn.acquisition import binance_interval
-    from ohlryn.acquisition.binance import BinanceMarket, SharedExchangeInfo, market_for_pair
+    from ohlryn.acquisition.binance import (
+        BinanceMarket,
+        SharedExchangeInfo,
+        market_for_pair,
+        unclassified_binance_pairs,
+    )
     from ohlryn.acquisition.bybit import bybit_interval
     from ohlryn.acquisition.hyperliquid import hyperliquid_interval
     from ohlryn.acquisition.okx import okx_bar
@@ -45,14 +57,30 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
         _resolve_funding_downloader,
         _resolve_instrument_downloader,
     )
-    from ohlryn.instrument_classification import universe_metadata_folder
+    from ohlryn.instrument_classification import unclassified_pairs, universe_metadata_folder
 
     workers = getattr(args, "jobs", 4)
     if workers < 1:
         raise ValueError("--jobs must be at least 1")
     policy = TransferPolicy(concurrency=8 if args.concurrency is None else args.concurrency)
+    shared_info = SharedExchangeInfo()
+    left_out: dict[str, None] = {}
+
+    def unclassified(venue: str, root: Path, pairs: tuple[str, ...]) -> tuple[str, ...]:
+        # Declining the universe pass leaves the store as it is, so only the
+        # observations already there will classify what this run writes.
+        found = (
+            unclassified_pairs(pairs, data_dir=root, venue=venue)
+            if args.no_universe_metadata
+            else unclassified_binance_pairs(
+                pairs, data_dir=root, venue=venue, policy=policy, by_market=shared_info
+            )
+        )
+        left_out.update(dict.fromkeys(found))
+        return found
+
     if args.config or args.all:
-        batches = config_batches(args, policy=policy)
+        batches = config_batches(args, policy=policy, unclassified=unclassified)
     else:
         if not args.pair or not args.timeframe or not args.start:
             raise ValueError("--pair, --timeframe and --start are required without --config")
@@ -74,7 +102,6 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
     source_for_path: dict[Path, str] = {}
     groups: dict[tuple[str, str, Path], tuple[list[str], set[int], Any]] = {}
     universes: dict[tuple[str, Path], Any] = {}
-    shared_info = SharedExchangeInfo()
     moment = datetime.now(UTC)
 
     def add(key: tuple[Any, ...], job: DownloadJob, source: str) -> int:
@@ -223,7 +250,7 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
             ),
             "binance",
         )
-    return jobs
+    return DownloadPlan(jobs, tuple(sorted(left_out)))
 
 
 def result_messages(job: DownloadJob, result: Any) -> tuple[str, list[tuple[str, bool]]]:
@@ -268,13 +295,14 @@ def run_download(args: argparse.Namespace) -> int:
 
     print("planning download jobs...", flush=True)
     try:
-        jobs = plan_download(args)
+        plan = plan_download(args)
     except KeyboardInterrupt:
         print("download cancelled during planning", file=sys.stderr, flush=True)
         return 130
     except (AcquisitionError, OhlrynRootError, ValueError) as exc:
         print(f"download error: {exc}", file=sys.stderr, flush=True)
         return 2
+    jobs = plan.jobs
     workers = getattr(args, "jobs", 4)
     if not args.no_instrument_metadata:
         from ohlryn.cli import _resolve_instrument_downloader
@@ -381,6 +409,13 @@ def run_download(args: argparse.Namespace) -> int:
                 progress.event(identifier, phase, detail)
             for future, identifier in sorted(running.items(), key=lambda item: item[1]):
                 finish(future, identifier)
+    if plan.unclassified:
+        # A backtest would refuse their candles; asking for them only stops it.
+        print(
+            f"left out {len(plan.unclassified)} unclassified selector pairs: "
+            + ", ".join(plan.unclassified),
+            flush=True,
+        )
     if cancelled.is_set():
         return 130
     if refused:

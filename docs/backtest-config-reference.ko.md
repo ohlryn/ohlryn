@@ -321,8 +321,8 @@ sampletrend-style config도 긴 종목 배열을 위 selector로 바꾸고 class
 `load_backtest_spec_files`와 `run_backtest`/`build_engine`에 같은 `data_dir`를 전달합니다.
 
 구현 기준은 Ohlryn `0cb314afc6723a957d596211b6ec07219458e163`(2026-10-07)입니다.
-비교한 `application/reference/producer.py::historical_cohort`는 active/delisted 목록
-파일을 요구하며 일반 백테스트 발견은 candle 파일과 보존한 종목 분류를 사용합니다. 엔진 계약 검증은
+백테스트 발견은 candle 파일과 보존한 종목 분류를 사용합니다. 배포된 reference는 다시 발견하지
+않고 후보가 해석한 membership을 읽습니다(`application/reference/producer.py::candidate_cohort`). 엔진 계약 검증은
 `tests/test_historical_universe.py`, 컴파일한 Python/Rust CLI parity는
 `tests/test_rust_provider_example.py`의 selector-only 항목이 소유합니다. 두 backend
 모두 같은 명시 cohort의 거래·equity·비용과 일치합니다. 매매 규칙 tests와 consumer

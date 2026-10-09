@@ -37,6 +37,15 @@ def test_same_strategy_name_in_different_bots_or_venues_cannot_share_reference()
     assert expected != build_reference_identity(other, "bot-a", "strategy-a")
 
 
+def test_a_fixed_list_identity_is_unchanged_by_the_released_cohort():
+    """Pinned at fa4cb41, before selector-only cohorts came from the release."""
+
+    identity = build_reference_identity(bot_document(), "bot-a", "strategy-a")
+    assert identity["fingerprint"] == (
+        "98765acc8c00d38b986b3c420463a1248699213275cefa4d424cd0cb4f077fd6"
+    )
+
+
 def test_settings_change_invalidates_but_paths_and_risk_policy_do_not():
     doc = bot_document()
     expected = build_reference_identity(doc, "bot-a", "strategy-a")
@@ -197,7 +206,7 @@ def test_funding_boolean_shorthand_is_supported():
     )
 
 
-def test_dynamic_reference_attests_historical_cohort_and_retired_boundaries():
+def test_dynamic_reference_attests_its_released_cohort_and_retired_boundaries():
     import hashlib
 
     from ohlryn.reference import assess_reference
@@ -206,7 +215,7 @@ def test_dynamic_reference_attests_historical_cohort_and_retired_boundaries():
     bot = bot_document()
     s = bot["strategies"][0]
     s.pop("instruments")
-    s["instrument_universe"] = {
+    s.setdefault("live", {})["instrument_universe"] = {
         "source": "exchange",
         "quote": "USDT",
         "contract": "perpetual",
@@ -220,15 +229,29 @@ def test_dynamic_reference_attests_historical_cohort_and_retired_boundaries():
         == "reference-historical-universe-missing"
     )
     active, retired = "XRP/USDT:USDT", "OLD/USDT:USDT"
+    digest = hashlib.sha256(
+        json.dumps(sorted([active, retired]), separators=(",", ":")).encode()
+    ).hexdigest()
+    # The listing-file cohort is not a basis this producer writes any more.
     doc["coverage"]["universe"] = {
         "basis": "historical-candle-cohort-v1",
         "active": [active],
         "delisted": [retired],
         "source": {"active": {"sha256": "a" * 64}, "delisted": {"sha256": "b" * 64}},
-        "cohort_sha256": hashlib.sha256(
-            json.dumps(sorted([active, retired]), separators=(",", ":")).encode()
-        ).hexdigest(),
+        "cohort_sha256": digest,
     }
+    assert (
+        assess_reference(doc, doc["identity"], now=now)[1]
+        == "reference-historical-universe-missing"
+    )
+    doc["coverage"]["universe"] = {
+        "basis": "candidate-membership-cohort-v1",
+        "members": [retired, active],
+        "source": {"document": "candidate/universe-membership.json", "strategy": "strategy-a"},
+        "cohort_sha256": digest,
+    }
+    # Every member is covered, a retired one through its historical end.
+    assert assess_reference(doc, doc["identity"], now=now)[1] == "reference-coverage-missing"
     doc["coverage"]["series"].append(
         {
             "pair": retired,
@@ -240,11 +263,16 @@ def test_dynamic_reference_attests_historical_cohort_and_retired_boundaries():
         }
     )
     assert assess_reference(doc, doc["identity"], now=now) == ("available", None)
-    doc["coverage"]["universe"]["cohort_sha256"] = "bad"
-    assert (
-        assess_reference(doc, doc["identity"], now=now)[1]
-        == "reference-historical-universe-invalid"
-    )
+    for broken in (
+        {"cohort_sha256": "bad"},
+        {"members": [retired, active, active]},
+    ):
+        tampered = json.loads(json.dumps(doc))
+        tampered["coverage"]["universe"].update(broken)
+        assert (
+            assess_reference(tampered, doc["identity"], now=now)[1]
+            == "reference-historical-universe-invalid"
+        )
 
 
 def test_a_delisted_instrument_is_closed_early_only_if_it_trails_by_the_backtest_rule():

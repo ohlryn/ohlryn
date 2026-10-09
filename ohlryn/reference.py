@@ -18,6 +18,15 @@ from ohlryn.strategy_data import strategy_data_requirements
 REFERENCE_ARTIFACT_SCHEMA_VERSION = 2
 _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _PROFILE = ("account", "cost_model", "execution_policy", "mark_policy", "liquidation_policy")
+#: A selector-only strategy is referenced on the members its candidate was
+#: verified on, which the release carries beside the bot document.
+HISTORICAL_COHORT_BASIS = "candidate-membership-cohort-v1"
+
+
+def cohort_sha256(members) -> str:
+    """The digest a historical cohort is identified by: its sorted members."""
+
+    return hashlib.sha256(json.dumps(sorted(members), separators=(",", ":")).encode()).hexdigest()
 
 
 def historical_selector(strategy: dict[str, Any]) -> dict[str, Any] | None:
@@ -127,20 +136,13 @@ def _assess_reference(document, expected_identity, *, now=None):
     pairs = {v if isinstance(v, str) else v["id"] for v in strategy.get("instruments", [])}
     universe = coverage.get("universe")
     if "instrument_universe" in strategy:
-        if not isinstance(universe, dict) or universe.get("basis") != "historical-candle-cohort-v1":
+        if not isinstance(universe, dict) or universe.get("basis") != HISTORICAL_COHORT_BASIS:
             return "unverified", "reference-historical-universe-missing"
-        pairs = set(universe.get("active", [])) | set(universe.get("delisted", []))
-        if not pairs or not universe.get("source"):
+        members = universe.get("members")
+        if not isinstance(members, list) or not members or not universe.get("source"):
             return "unverified", "reference-historical-universe-missing"
-        active, delisted = set(universe.get("active", [])), set(universe.get("delisted", []))
-        digest = hashlib.sha256(
-            json.dumps(sorted(pairs), separators=(",", ":")).encode()
-        ).hexdigest()
-        if not active or active & delisted or universe.get("cohort_sha256") != digest:
-            return "unverified", "reference-historical-universe-invalid"
-        if any(
-            not universe["source"].get(kind, {}).get("sha256") for kind in ("active", "delisted")
-        ):
+        pairs = set(members)
+        if len(pairs) != len(members) or universe.get("cohort_sha256") != cohort_sha256(pairs):
             return "unverified", "reference-historical-universe-invalid"
     expected_series = {(pair, tf) for pair in pairs for tf in timeframes}
     rows = coverage.get("series", [])
@@ -156,24 +158,19 @@ def _assess_reference(document, expected_identity, *, now=None):
             raise ValueError("reference-timezone-required")
         return result.astimezone(UTC)
 
-    if universe:
-        delisted = set(universe.get("delisted", []))
-    else:
-        # Claimed by the producer, and held to the rule it claims: a pair it
-        # closed early must trail the newest pair by more than the backtest's
-        # delisting threshold, or it is a pair that simply was not refreshed.
-        delisted = {row["pair"] for row in rows if "historical_end" in row}
-        if delisted:
-            from ohlryn.backtest.engine.data import DELISTED_AFTER
+    # Claimed by the producer, and held to the rule it claims: a pair it closed
+    # early must trail the newest pair by more than the backtest's delisting
+    # threshold, or it is a pair that simply was not refreshed.
+    delisted = {row["pair"] for row in rows if "historical_end" in row}
+    if delisted:
+        from ohlryn.backtest.engine.data import DELISTED_AFTER
 
-            closes = {
-                row["pair"]: timestamp(row["last_close"])
-                for row in rows
-                if row["timeframe"] == primary
-            }
-            listed_since = max(closes.values()) - DELISTED_AFTER
-            if any(closes.get(pair, listed_since) >= listed_since for pair in delisted):
-                return "unavailable", "reference-historical-end-invalid"
+        closes = {
+            row["pair"]: timestamp(row["last_close"]) for row in rows if row["timeframe"] == primary
+        }
+        listed_since = max(closes.values()) - DELISTED_AFTER
+        if any(closes.get(pair, listed_since) >= listed_since for pair in delisted):
+            return "unavailable", "reference-historical-end-invalid"
     data_end = timestamp(document["data_end"])
     if timestamp(document["data_start"]) >= data_end:
         return "unavailable", "reference-data-window-invalid"

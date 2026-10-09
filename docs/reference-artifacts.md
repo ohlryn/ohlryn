@@ -95,17 +95,28 @@ producer changes.
 
 ## Dynamic historical universe
 
-sampletrend uses the current strategy parameters and selector, with a historical
-candidate cohort assembled from active **and delisted** instruments for that
-venue/quote/contract. Record the sorted cohort and its digest, source lists and
-per-instrument candle coverage. The existing engine sees only bars available at
-simulation time (including its history requirement); an instrument with no bar
-at that time is not a candidate. The cohort must never be replaced by today's
-active registry alone. Label this basis `historical-candle-cohort-v1`; it is a
-candle-availability reconstruction, not an assertion that archived exchange
-status snapshots exist. Missing historical cohort evidence is unavailable, not
-an implicit fallback to current symbols. Delisted members end at their recorded
-historical boundary; active members must reach the requested completed bar.
+A selector-only strategy (no fixed `instruments`, only
+`live.instrument_universe`) uses the current strategy parameters and selector,
+with the historical cohort its candidate was verified on: the members the build
+resolved from local candles and classification evidence, active **and
+delisted**, which the release carries beside the bot document as
+`payload/candidate/universe-membership.json`. The refresh reads them from the
+directory of the `--config` document, so a server whose data holds no listing
+files or classification metadata references the same cohort. Record the sorted
+members, their digest and the membership source (document and strategy id,
+not file bytes: the file names every selector-only strategy in the bot) under
+basis `candidate-membership-cohort-v1`, plus per-instrument candle coverage.
+The existing engine sees only bars available at simulation time (including its
+history requirement); an instrument with no bar at that time is not a
+candidate. The cohort must never be replaced by today's active registry or by
+the host's local store: a missing membership file or strategy entry fails the
+refresh, naming both. Which members have delisted is decided at refresh time by
+the rule a fixed list follows (the stored candles trail the newest pair by more
+than the backtest's delisting threshold **and** the venue no longer lists the
+pair); delisted members end at that recorded historical boundary, active
+members must reach the requested completed bar. The cohort changes only with a
+new release; an instrument the live selector adds after the build is traded
+live but not referenced until the next candidate.
 
 ## Console
 

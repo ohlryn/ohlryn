@@ -328,7 +328,9 @@ observations, and carries them in the capsule as
 members, without the history they were resolved from, and treats every one as
 a snapshot member above. The local snapshot also freezes the classification
 observations, so a new observation changes the local data fingerprint. A
-server starting the bot validates the document without resolving any history.
+server starting the bot validates the document without resolving any history,
+and its reference refresh is run on that same membership, read from the
+release beside the bot document (see [Reference artifacts](../reference-artifacts.md)).
 
 For a remote bot, a separate capsule is built for the target. Both capsules
 must carry the same engine commit and wheel bytes, strategy source, bot documents

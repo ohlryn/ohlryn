@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from collections.abc import Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -229,3 +229,31 @@ def read_universe_classifications(
             p: {"class": c, "snapshots": evidence[p]} for p, c in sorted(classes.items())
         },
     }
+
+
+def unclassified_pairs(
+    pairs: Iterable[str],
+    *,
+    data_dir: Path,
+    venue: str,
+    observe: Callable[[], Mapping[str, Any] | None] | None = None,
+) -> tuple[str, ...]:
+    """The pairs no classification evidence names a product class for.
+
+    The question a selector-only backtest asks of every local candle file, where
+    a pair left unknown stops the run. Preserved observations answer first;
+    ``observe`` is asked for a further one -- the response a download is about
+    to record -- only when they leave some pair unknown. It returns ``None``
+    when there is none, and an observation that cannot be read adds nothing.
+    """
+
+    known, _ = read_universe_classifications(data_dir=data_dir, venue=venue)
+    missing = tuple(pair for pair in dict.fromkeys(pairs) if known.get(pair) is None)
+    if not missing or observe is None:
+        return missing
+    observation = observe()
+    try:
+        incoming = {} if observation is None else _payload_classes(observation)
+    except ValueError:
+        incoming = {}
+    return tuple(pair for pair in missing if incoming.get(pair) is None)

@@ -14,6 +14,7 @@ from pathlib import Path
 import pytest
 from _bot_configs import bot
 
+from ohlryn.application.live.candidate_data import UNIVERSE_MEMBERSHIP_DOCUMENT
 from ohlryn.application.reference.producer import (
     ReferenceRefreshContext,
     assess_reference_producer,
@@ -312,6 +313,7 @@ def _refresh_trailing_store(
     quoted_flat: bool = False,
     downloaders: list | None = None,
     selector_only: bool = False,
+    membership: dict | None = None,
 ):
     """Refresh a strategy whose OLD pair stopped 26 days before the others.
 
@@ -321,8 +323,9 @@ def _refresh_trailing_store(
     ``quoted_flat`` stores OLD as Binance serves a settled contract: its last
     price, no volume, every hour up to BTC's last candle. ``downloaders``
     collects the ``download`` each coverage call was handed. ``selector_only``
-    states no list: the strategy's live selector and the stored cohort lists
-    (OLD delisted) say what it is referenced on.
+    states no list, and lays the document out as a server runs it: in a
+    release's payload, beside the candidate ``membership`` when one is given,
+    over a data directory holding candles alone.
     """
 
     extended = trading if downloads is None else downloads
@@ -383,6 +386,7 @@ def _refresh_trailing_store(
     document = bot()
     document["venue"]["exchange"] = document["data"]["exchange"] = "binance"
     document["strategies"][0]["instruments"] = sorted(_ENDS)
+    config_root = tmp_path
     if selector_only:
         del document["strategies"][0]["instruments"]
         document["strategies"][0]["live"]["instrument_universe"] = {
@@ -392,15 +396,22 @@ def _refresh_trailing_store(
             "status": "trading",
             "refresh_interval_seconds": 300,
         }
-        (data_dir / "binance-pairs.json").write_text(json.dumps(sorted(trading)))
-        (data_dir / "binance-delisted.json").write_text(json.dumps(sorted(set(_ENDS) - trading)))
+        config_root = tmp_path / "release" / "payload"
+        config_root.mkdir(parents=True)
+        (config_root / "bot.json").write_text(json.dumps(document))
+        if membership is not None:
+            path = config_root / UNIVERSE_MEMBERSHIP_DOCUMENT
+            path.parent.mkdir()
+            path.write_text(json.dumps(membership))
+        # Candles alone: no listing file, no classification metadata.
+        assert {p.suffix for p in data_dir.rglob("*") if p.is_file()} == {".feather"}
     strategy_id = document["strategies"][0]["id"]
     reference_dir = tmp_path / "reference"
     outcomes = refresh_bot(
         document,
         "sampletrend",
         reference_dir,
-        config_root=tmp_path,
+        config_root=config_root,
         data_directory=data_dir,
         as_of=_AS_OF,
         clock=lambda: _AS_OF,
@@ -437,23 +448,76 @@ def test_a_delisted_instrument_is_referenced_through_its_last_candle(tmp_path, m
     assert artifact["data_end"] == datetime(2026, 9, 27, 12, tzinfo=UTC).isoformat()
 
 
-def test_a_selector_only_strategy_is_referenced_on_its_historical_cohort(
+def test_a_selector_only_strategy_is_referenced_on_its_released_membership(
     tmp_path, monkeypatch
 ) -> None:
-    """No fixed list: the live selector names the cohort, the stored lists its members."""
+    """No fixed list: the release's candidate membership is the cohort.
 
+    A server's data holds candles and nothing else -- no listing files, no
+    classification metadata -- so the cohort comes from the membership the
+    candidate resolved and the release carries beside the bot document. Which
+    member has delisted is asked as it is for a fixed list.
+    """
+
+    strategy_id = bot()["strategies"][0]["id"]
+    members = sorted(_ENDS, reverse=True)
     succeeded, stem, asked, listings = _refresh_trailing_store(
-        tmp_path, monkeypatch, trading={"BTC/USDT:USDT", "ETH/USDT:USDT"}, selector_only=True
+        tmp_path,
+        monkeypatch,
+        trading={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+        selector_only=True,
+        membership={strategy_id: members, "another": ["XRP/USDT:USDT"]},
     )
 
     failure = stem.with_suffix(".failure.json")
     assert succeeded, failure.exists() and failure.read_text()
-    # The cohort lists say OLD is delisted; the venue's listing is not asked.
-    assert listings == []
+    assert listings == [["OLD/USDT:USDT"]]
     assert asked["OLD/USDT:USDT"] == _ENDS["OLD/USDT:USDT"]
     artifact = json.loads(stem.with_suffix(".ref.json").read_text())
-    assert artifact["coverage"]["universe"]["delisted"] == ["OLD/USDT:USDT"]
+    series = {row["pair"]: row for row in artifact["coverage"]["series"]}
+    assert series["OLD/USDT:USDT"]["historical_end"] == _ENDS["OLD/USDT:USDT"].isoformat()
+    # Identified by this strategy's members alone: neither their order nor
+    # another strategy's entry in the same file moves it.
+    assert artifact["coverage"]["universe"] == {
+        "basis": "candidate-membership-cohort-v1",
+        "members": sorted(_ENDS),
+        "source": {"document": UNIVERSE_MEMBERSHIP_DOCUMENT, "strategy": strategy_id},
+        "cohort_sha256": hashlib.sha256(
+            json.dumps(sorted(_ENDS), separators=(",", ":")).encode()
+        ).hexdigest(),
+    }
     assert artifact["identity"]["settings"]["strategy"]["instrument_universe"]["quote"] == "USDT"
+
+
+@pytest.mark.parametrize(
+    ("membership", "message"),
+    [
+        (lambda _strategy: None, "does not exist"),
+        (lambda _strategy: {"another": ["BTC/USDT:USDT"]}, "names no members for strategy"),
+        (lambda strategy: {strategy: []}, "must be instrument ids"),
+    ],
+)
+def test_a_selector_only_strategy_without_its_membership_fails_naming_it(
+    tmp_path, monkeypatch, membership, message
+) -> None:
+    """Never today's registry or the local store in its place: the refresh fails."""
+
+    strategy_id = bot()["strategies"][0]["id"]
+    succeeded, stem, asked, _ = _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading=set(_ENDS),
+        selector_only=True,
+        membership=membership(strategy_id),
+    )
+
+    assert not succeeded
+    assert asked == {}
+    reason = json.loads(stem.with_suffix(".failure.json").read_text())["reason"]
+    assert message in reason
+    assert repr(strategy_id) in reason
+    assert str(tmp_path / "release" / "payload" / UNIVERSE_MEMBERSHIP_DOCUMENT) in reason
+    assert not stem.with_suffix(".ref.json").exists()
 
 
 def test_a_settled_contract_quoted_flat_is_referenced_through_its_last_trade(

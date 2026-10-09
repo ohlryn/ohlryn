@@ -47,6 +47,7 @@ from ohlryn.acquisition.bybit import trading_bybit_pairs
 from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
 from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
+from ohlryn.application.live.candidate_data import UNIVERSE_MEMBERSHIP_DOCUMENT
 from ohlryn.application.reference.checkpoint import (
     FlatRestart,
     ReferenceExecution,
@@ -61,9 +62,11 @@ from ohlryn.backtest.spec import CostModelSpec
 from ohlryn.config import load_backtest_spec
 from ohlryn.data import parse_timeframe
 from ohlryn.reference import (
+    HISTORICAL_COHORT_BASIS,
     REFERENCE_ARTIFACT_SCHEMA_VERSION,
     assess_reference,
     build_reference_identity,
+    cohort_sha256,
     historical_selector,
 )
 from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
@@ -93,7 +96,7 @@ __all__ = [
     "assess_reference_producer",
     "atomic_json",
     "build_reference_producers",
-    "historical_cohort",
+    "candidate_cohort",
     "plan_reference_refresh",
     "reference_cadence_slot",
     "refresh_bot",
@@ -488,32 +491,37 @@ def atomic_json(path: Path, document: dict) -> None:
             temporary.unlink(missing_ok=True)
 
 
-def historical_cohort(data_dir: Path, venue: str, selector: dict) -> dict:
-    """Require both source lists; never silently substitute today's registry."""
-    if selector.get("contract") != "perpetual" or selector.get("status") != "trading":
-        raise ValueError("unsupported-reference-universe")
-    quote = selector["quote"]
-    suffix = f"/{quote}:{quote}"
-    lists, sources = {}, {}
-    for kind, name in [("active", "pairs"), ("delisted", "delisted")]:
-        path = data_dir / f"{venue}-{name}.json"
-        payload = path.read_bytes()
-        values = json.loads(payload)
-        if not isinstance(values, list) or any(not isinstance(pair, str) for pair in values):
-            raise ValueError(f"invalid historical cohort list: {path}")
-        lists[kind] = sorted({pair for pair in values if pair.endswith(suffix)})
-        sources[kind] = {"path": str(path), "sha256": hashlib.sha256(payload).hexdigest()}
-    lists["delisted"] = sorted(set(lists["delisted"]) - set(lists["active"]))
-    cohort = sorted(set(lists["active"]) | set(lists["delisted"]))
-    if not lists["active"]:
-        raise ValueError("historical cohort has no active members")
+def candidate_cohort(config_root: Path, strategy_id: str) -> dict:
+    """The members a selector-only strategy's release was verified on.
+
+    Its candidate resolved them from the build host's history and the release
+    carries them beside the bot document, so a host whose data holds no listing
+    or classification evidence -- every server -- references the same members.
+    Which of them have since delisted is the venue's answer at refresh time,
+    by the same rule a fixed list is held to; the cohort itself changes only
+    with a new release. It is identified by its members alone, not by the
+    file's bytes: the file also names every other selector-only strategy.
+    """
+
+    path = config_root / UNIVERSE_MEMBERSHIP_DOCUMENT
+    try:
+        memberships = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise ValueError(
+            f"selector-only strategy {strategy_id!r} needs its candidate membership; "
+            f"{path} does not exist (deploy the bot from a candidate build)"
+        ) from None
+    members = memberships.get(strategy_id) if isinstance(memberships, dict) else None
+    if members is None:
+        raise ValueError(f"{path} names no members for strategy {strategy_id!r}")
+    if not isinstance(members, list) or not members or not all(type(m) is str for m in members):
+        raise ValueError(f"{path} members of strategy {strategy_id!r} must be instrument ids")
+    cohort = sorted(set(members))
     return {
-        "basis": "historical-candle-cohort-v1",
-        **lists,
-        "source": sources,
-        "cohort_sha256": hashlib.sha256(
-            json.dumps(cohort, separators=(",", ":")).encode()
-        ).hexdigest(),
+        "basis": HISTORICAL_COHORT_BASIS,
+        "members": cohort,
+        "source": {"document": UNIVERSE_MEMBERSHIP_DOCUMENT, "strategy": strategy_id},
+        "cohort_sha256": cohort_sha256(cohort),
     }
 
 
@@ -772,10 +780,9 @@ def _refresh_bot(
             if not resolved_data_dir.is_absolute():
                 resolved_data_dir = config_root / resolved_data_dir
             universe = None
-            selector = historical_selector(strategy)
-            if selector is not None:
-                universe = historical_cohort(resolved_data_dir, venue, selector)
-                pairs = sorted(set(universe["active"]) | set(universe["delisted"]))
+            if historical_selector(strategy) is not None:
+                universe = candidate_cohort(config_root, sid)
+                pairs = universe["members"]
                 registry = {
                     item if isinstance(item, str) else item["id"]: item
                     for item in native.get("instruments", [])
@@ -787,11 +794,7 @@ def _refresh_bot(
                     for item in strategy["instruments"]
                 )
             timeframes = sorted(requirements.timeframes)
-            delisted = (
-                set(universe["delisted"])
-                if universe is not None
-                else _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
-            )
+            delisted = _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
             rows, starts, closes, funding_rows = [], {}, [], []
             pair_ends = {}
             for pair in pairs:

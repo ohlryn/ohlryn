@@ -277,11 +277,13 @@ def test_a_selector_only_candidate_carries_its_local_membership_to_the_server(
 
     The demo perpetual is classified locally; the capsule then carries that
     membership, the server check is handed it, and the local performance run
-    resolves the same member from the frozen snapshot alone.
+    resolves the same member from the frozen snapshot alone. The reference
+    refresh, run with the payload's bot document, finds the same members.
     """
 
     import ohlryn.application.live.build_candidate as builder
     from ohlryn.application.live.candidate_data import UNIVERSE_MEMBERSHIP_DOCUMENT
+    from ohlryn.application.reference.producer import candidate_cohort
     from ohlryn.instrument_classification import store_binance_universe_metadata
 
     project = tmp_path / "demo"
@@ -336,6 +338,10 @@ def test_a_selector_only_candidate_carries_its_local_membership_to_the_server(
         handed.append(
             json.loads((directory / "payload" / UNIVERSE_MEMBERSHIP_DOCUMENT).read_text())
         )
+        # The reference unit's --config is this document; its directory is the
+        # root the refresh reads the cohort from.
+        assert (directory / "payload" / config_document).is_file()
+        handed.append(candidate_cohort(directory / "payload", "crossover-spot")["members"])
         result = target_check(capsule)
         result["inputs"] = data_identity("server")
         return result
@@ -356,6 +362,7 @@ def test_a_selector_only_candidate_carries_its_local_membership_to_the_server(
     assert handed == [
         UNIVERSE_MEMBERSHIP_DOCUMENT,
         {"crossover-spot": ["DEMOPERP/USDT:USDT"]},
+        ["DEMOPERP/USDT:USDT"],
     ]
     assert any("/universe-metadata/" in name for name in built.local_inputs["files"])
     run = local_store.run_artifact_directory(bot.candidate_root, built.candidate_digest)

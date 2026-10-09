@@ -4,6 +4,7 @@ No strategy imports or local candle discovery: a fresh machine must be able to
 prepare inputs before it can build a resolved backtest specification.
 """
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,8 +28,20 @@ class DownloadBatch:
     funding: bool
 
 
-def config_batches(args: Any, *, policy: Any) -> list[DownloadBatch]:
-    """CLI fields override matching document fields, with stable de-duplication."""
+def config_batches(
+    args: Any,
+    *,
+    policy: Any,
+    unclassified: Callable[[str, Path, tuple[str, ...]], tuple[str, ...]] | None = None,
+) -> list[DownloadBatch]:
+    """CLI fields override matching document fields, with stable de-duplication.
+
+    A selector-only strategy's pairs are the venue's whole history, some of it
+    delisted before any classification was preserved. Its backtest refuses a
+    local candle it cannot classify, so ``unclassified(venue, root, pairs)``
+    names those to leave out. A list the document or ``--pair`` states, and
+    ``--all``, are asked for as stated.
+    """
     batches: list[DownloadBatch] = []
     roots: set[Path] = set()
     universes: dict[tuple[str, str, str], tuple[str, ...]] = {}
@@ -120,6 +133,12 @@ def config_batches(args: Any, *, policy: Any) -> list[DownloadBatch]:
                             }
                         )
                     )
+                    if not args.all and unclassified is not None:
+                        # The evidence classifies perpetuals; a selector widened
+                        # to spot with --market-type has nothing to ask it.
+                        perpetuals = tuple(pair for pair in pairs if ":" in pair)
+                        unknown = set(unclassified(venue, root, perpetuals))
+                        pairs = tuple(pair for pair in pairs if pair not in unknown)
                 else:
                     if not isinstance(declared, list) or not declared:
                         raise ValueError(

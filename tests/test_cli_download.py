@@ -26,6 +26,7 @@ from ohlryn.acquisition import (
     InstrumentSnapshot,
     UnavailableSegment,
 )
+from ohlryn.acquisition.binance import unclassified_binance_pairs
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.cli import main
 from ohlryn.instrument_classification import UniverseMetadataRecord
@@ -90,7 +91,10 @@ def instruments(monkeypatch):
 
 @pytest.fixture
 def universe(monkeypatch):
-    """Record each universe-metadata job; the stand-in classifies nothing new."""
+    """Record each universe-metadata job; the stand-in classifies nothing new.
+
+    Every selector pair counts as classified, so planning asks no venue.
+    """
 
     recorded: list[dict] = []
 
@@ -99,6 +103,9 @@ def universe(monkeypatch):
         return UniverseMetadataRecord(None, 0)
 
     monkeypatch.setattr("ohlryn.acquisition.download_binance_universe_metadata", download)
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance.unclassified_binance_pairs", lambda pairs, **kwargs: ()
+    )
     return recorded
 
 
@@ -901,6 +908,9 @@ def listings(monkeypatch, calls):
     monkeypatch.setattr(
         "ohlryn.acquisition.download_binance_universe_metadata", download_binance_universe_metadata
     )
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance.unclassified_binance_pairs", unclassified_binance_pairs
+    )
     monkeypatch.setattr("ohlryn.acquisition.binance._exchange_info", exchange_info)
     monkeypatch.setattr("ohlryn.acquisition.binance.open_client", lambda policy: Client())
     return served, asked
@@ -1066,3 +1076,189 @@ def test_config_and_all_record_one_universe_per_destination(
     assert [(call["data_dir"], call["venue"]) for call in universe] == [
         (tmp_path / "data", "binance")
     ]
+
+
+# --------------------------------------------------------------------------
+# A selector's pairs that no classification evidence names
+# --------------------------------------------------------------------------
+
+
+def _selector_download(root: Path, monkeypatch, *extra: str, strategies=()) -> int:
+    """Download a selector-only strategy whose history holds OLD, NEW and GONE."""
+
+    import json
+
+    from test_historical_universe import SELECTOR
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance._universe.historical_binance_pairs",
+        lambda **kwargs: ("GONE/USDT:USDT", "NEW/USDT:USDT", "OLD/USDT:USDT"),
+    )
+    path = root / "dynamic.json"
+    path.write_text(
+        json.dumps(
+            {
+                "data": {"exchange": "binance", "start": "2025-03-01"},
+                "cost_model": {"funding": False},
+                "strategies": [
+                    {"id": "s", "timeframe": "1d", "live": {"instrument_universe": SELECTOR}},
+                    *strategies,
+                ],
+            }
+        )
+    )
+    return main(
+        [
+            "download",
+            "--config",
+            str(path),
+            "--data",
+            str(root / "data"),
+            "--no-instrument-metadata",
+            *extra,
+        ]
+    )
+
+
+def _preserve(root: Path, *bases: str) -> None:
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    listing = _listing(*((base, "PERPETUAL") for base in bases), server_time=0)
+    store_binance_universe_metadata(listing, data_dir=root / "data")
+
+
+def test_a_selector_pair_no_evidence_classifies_is_left_out_and_named(
+    listings, calls, tmp_path, monkeypatch, capsys
+) -> None:
+    """DOTECO, LEND and MBL: delisted before any exchangeInfo was preserved.
+
+    Their candles would stop the next selector-only backtest as unclassified.
+    OLD is classified by a preserved observation, NEW by this run's response
+    -- the one the universe pass then records -- and GONE by neither.
+    """
+
+    served, asked = listings
+    _preserve(tmp_path, "OLD")
+    served.append(_listing(("NEW", "PERPETUAL"), server_time=1))
+
+    assert _selector_download(tmp_path, monkeypatch) == 0
+
+    assert [call["pair"] for call in calls[0]] == ["NEW/USDT:USDT", "OLD/USDT:USDT"]
+    # Planning and the universe pass share one response.
+    assert asked == ["usd-m-futures"]
+    out = capsys.readouterr().out
+    assert "left out 1 unclassified selector pairs: GONE/USDT:USDT" in out
+    assert "universe metadata: 1 new classifications ->" in out
+
+
+def test_a_selector_whose_pairs_are_all_classified_leaves_nothing_out(
+    listings, calls, tmp_path, monkeypatch, capsys
+) -> None:
+    served, _ = listings
+    _preserve(tmp_path, "OLD", "NEW", "GONE")
+    served.append(_listing(("NEW", "PERPETUAL"), server_time=1))
+
+    assert _selector_download(tmp_path, monkeypatch) == 0
+
+    assert len(calls[0]) == 3
+    assert "left out" not in capsys.readouterr().out
+
+
+def test_a_stated_list_pair_or_all_is_asked_for_classified_or_not(
+    listings, calls, tmp_path, monkeypatch, capsys
+) -> None:
+    """Only a selector's own expansion is filtered; a stated request is kept."""
+
+    served, _ = listings
+    served.append(_listing(server_time=1))
+    fixed = {"id": "f", "timeframe": "1d", "instruments": ["GONE/USDT:USDT"]}
+
+    assert _selector_download(tmp_path, monkeypatch, strategies=[fixed]) == 0
+    assert [call["pair"] for call in calls[0]] == ["GONE/USDT:USDT"]
+    assert "left out 3 unclassified selector pairs" in capsys.readouterr().out
+
+    for extra in (("--pair", "GONE/USDT:USDT"), ("--all",)):
+        calls[0].clear()
+        assert _selector_download(tmp_path, monkeypatch, *extra) == 0
+        assert "GONE/USDT:USDT" in [call["pair"] for call in calls[0]]
+        assert "left out" not in capsys.readouterr().out
+
+
+def test_declining_the_universe_pass_classifies_by_preserved_evidence_alone(
+    listings, calls, tmp_path, monkeypatch, capsys
+) -> None:
+    """This run's response is not recorded, so it cannot classify what it writes."""
+
+    served, asked = listings
+    _preserve(tmp_path, "OLD")
+    served.append(_listing(("NEW", "PERPETUAL"), server_time=1))
+
+    assert _selector_download(tmp_path, monkeypatch, "--no-universe-metadata") == 0
+
+    assert [call["pair"] for call in calls[0]] == ["OLD/USDT:USDT"]
+    assert asked == []
+    assert (
+        "left out 2 unclassified selector pairs: GONE/USDT:USDT, NEW/USDT:USDT"
+        in capsys.readouterr().out
+    )
+
+
+def test_an_unanswered_listing_leaves_out_what_only_it_could_classify(
+    listings, calls, tmp_path, monkeypatch, capsys
+) -> None:
+    served, _ = listings
+    _preserve(tmp_path, "OLD")
+    served.append(AcquisitionError("exchangeInfo refused"))
+
+    assert _selector_download(tmp_path, monkeypatch) == 1
+
+    assert [call["pair"] for call in calls[0]] == ["OLD/USDT:USDT"]
+    captured = capsys.readouterr()
+    assert "left out 2 unclassified selector pairs" in captured.out
+    assert "universe metadata error: exchangeInfo refused" in captured.err
+
+
+def test_a_selector_widened_to_spot_is_not_held_to_perpetual_evidence(
+    listings, calls, tmp_path, monkeypatch, capsys
+) -> None:
+    served, asked = listings
+    served.append(_listing(server_time=1))
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance._universe.historical_binance_pairs",
+        lambda **kwargs: ("BTC/USDT", "ETH/USDT"),
+    )
+    path = tmp_path / "dynamic.json"
+    import json
+
+    from test_historical_universe import SELECTOR
+
+    path.write_text(
+        json.dumps(
+            {
+                "data": {"exchange": "binance", "start": "2025-03-01"},
+                "strategies": [
+                    {"id": "s", "timeframe": "1d", "live": {"instrument_universe": SELECTOR}}
+                ],
+            }
+        )
+    )
+
+    assert (
+        main(
+            [
+                "download",
+                "--config",
+                str(path),
+                "--data",
+                str(tmp_path / "data"),
+                "--market-type",
+                "spot",
+                "--no-instrument-metadata",
+            ]
+        )
+        == 0
+    )
+
+    assert [call["pair"] for call in calls[0]] == ["BTC/USDT", "ETH/USDT"]
+    assert asked == []
+    assert "left out" not in capsys.readouterr().out

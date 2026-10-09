@@ -345,9 +345,9 @@ Python callers pass `data_dir` to `load_backtest_spec`, `load_backtest_spec_file
 or `load_backtest_spec_files`, then to `run_backtest`/`build_engine`.
 
 Implementation baseline: Ohlryn `0cb314afc6723a957d596211b6ec07219458e163`
-(2026-10-07), with `application/reference/producer.py::historical_cohort` as the
-comparison source. That reference path requires active/delisted list files;
-ordinary backtest discovery instead uses local candle names and preserved product metadata. Engine contract
+(2026-10-07). Backtest discovery uses local candle names and preserved product
+metadata; a deployed reference does not rediscover, it reads the membership its
+candidate resolved (`application/reference/producer.py::candidate_cohort`). Engine contract
 checks live in `tests/test_historical_universe.py`; compiled Python/Rust CLI
 parity is in `tests/test_rust_provider_example.py` (selector-only case). Both
 backends produce the same trades, equity, and costs as the explicit cohort.

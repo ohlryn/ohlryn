@@ -91,6 +91,7 @@ from ohlryn.data import parse_timeframe
 from ohlryn.instrument_classification import (
     UniverseMetadataRecord,
     record_binance_universe_metadata,
+    unclassified_pairs,
 )
 
 logger = logging.getLogger(__name__)
@@ -371,6 +372,44 @@ def download_binance_universe_metadata(
         if client is None:
             session.close()
     return record_binance_universe_metadata(payload, data_dir=data_dir, venue=venue)
+
+
+def unclassified_binance_pairs(
+    pairs: Any,
+    *,
+    data_dir: Path,
+    venue: str = BINANCE_VENUE,
+    policy: TransferPolicy | None = None,
+    client: Any | None = None,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] | None = None,
+) -> tuple[str, ...]:
+    """The perpetuals a selector-only backtest still could not classify.
+
+    The evidence is what the store will hold once a download that records
+    universe metadata finishes: every preserved observation, plus the
+    ``exchangeInfo`` it shares with that recording -- asked for only when the
+    preserved ones leave some pair unknown. An unanswered listing adds nothing,
+    as the recording it would have fed fails too.
+    """
+
+    transfer = TransferPolicy() if policy is None else policy
+
+    def observe() -> Mapping[str, Any] | None:
+        session: Any = open_client(transfer) if client is None else client
+        try:
+            return _shared_exchange_info(
+                session,
+                market=BinanceMarket.USD_M_FUTURES,
+                policy=transfer,
+                by_market={} if by_market is None else by_market,
+            )
+        except AcquisitionError:
+            return None
+        finally:
+            if client is None:
+                session.close()
+
+    return unclassified_pairs(require_pairs(pairs), data_dir=data_dir, venue=venue, observe=observe)
 
 
 def trading_binance_pairs(
