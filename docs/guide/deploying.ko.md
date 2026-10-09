@@ -69,7 +69,9 @@ live bot을 시작하거나 거래소에 접속하거나 배포하지 않는다.
 빌드한다. 기존 후보에는 봉인된 엔진과 의존성이 그대로 남는다. Apply는 재빌드하지 않는다.
 
 `local`은 **실행 위치**이며 paper 거래나 testnet이 아니다. 조립된 봇은 기본적으로
-주문이 enabled이고 실거래 endpoint를 사용한다. Fixture 자격증명으로
+주문이 enabled이고 실거래 endpoint를 사용한다. environment 파일이 `ACCOUNT=paper`라고
+적을 때만 paper 계좌에서 거래한다([전략 문서와 environment 파일](#전략-문서와-environment-파일)).
+Fixture 자격증명으로
 `ohlryn live run --deploy ...`을 실행하지 않는다. 실제 원격 봇은 검토된
 `[servers.NAME]`과 `server = "NAME"`, 실제 데이터·자격증명으로 바꾼 뒤
 `build-candidate`를 실행한 뒤 `deploy plan --candidate DIGEST`를 확인하고
@@ -145,14 +147,21 @@ Environment 파일은 `EXCHANGE`(`binance` 또는 `bybit`)로 거래소를 선�
 않는 값이면 거절하며, 거절 메시지에는 파일과 변수 이름만 나오고 파일의 값은 나오지
 않는다.
 
+반면 전략 문서의 `data.start`는 봇에 실린다. candidate 검증이 내려받고 훑는 이력이
+거기서 시작하고, 그래서 모든 레퍼런스 갱신도 거기서 시작한다. 없으면 이력은 각
+종목의 상장 시점부터이고, 1분봉 전략이라면 갱신마다 수백만 봉을 다시 훑는다. 한 봇의
+전략 문서들은 같은 `data.start`를 적거나 모두 적지 않는다. `data.end`는 싣지 않는다.
+배포된 봇의 레퍼런스는 방금 닫힌 봉까지 계속 닿아야 하기 때문이다.
+
 Environment 파일은 거래소, 그 자격증명 값, monitor 로그인, 그리고 알림을 끄지
 않았다면 Telegram 설정을 담는다.
 
 | 변수 | 필수 조건 | 용도 |
 |---|---|---|
 | `EXCHANGE` | 항상 | `binance` 또는 `bybit`. 거래할 거래소, 아래 자격증명 이름, candidate 검증 데이터를 정한다 |
-| `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | `EXCHANGE=binance`일 때 | 거래소 자격증명 |
-| `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | `EXCHANGE=bybit`일 때 | 거래소 자격증명 |
+| `ACCOUNT` | 선택 | `paper`이면 봇이 스스로 두는 paper 계좌, 비우면 키가 여는 계좌 |
+| `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | `EXCHANGE=binance`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
+| `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | `EXCHANGE=bybit`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
 | `WEB_USERNAME`, `WEB_PASSWORD` | 항상 | 봇 monitor의 Basic 로그인 |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | `notifications = "none"`이 아닐 때 | 봇 메시지를 보낼 곳 |
 | `SERVER_NAME` | `notifications = "none"`이 아닐 때 | 모든 Telegram 메시지 앞에 붙는 서버 이름 |
@@ -170,6 +179,15 @@ TELEGRAM_CHAT_ID=...
 SERVER_NAME=trading1
 ```
 
+paper 봇의 파일은 키 대신 paper 계좌를 적는다.
+
+```bash
+EXCHANGE=binance
+ACCOUNT=paper
+WEB_USERNAME=operator
+WEB_PASSWORD=...
+```
+
 Bybit 봇은 `EXCHANGE=bybit`와 함께 `BYBIT_API_KEY`, `BYBIT_SECRET_KEY`를 쓴다.
 `EXCHANGE`가 가리키지 않는 거래소의 자격증명과 표에 없는 변수는 배포가 읽지
 않는다. 다만 파일 전체가 서버에 unit 환경으로 설치되므로 봇에 필요한 값만 둔다.
@@ -177,6 +195,15 @@ Bybit 봇은 `EXCHANGE=bybit`와 함께 `BYBIT_API_KEY`, `BYBIT_SECRET_KEY`를 �
 권한은 `0600`으로 둔다. Telegram 변수 세 개가 필요 없는 봇은
 `notifications = "none"`으로 설정한다. Ohlryn은 활성 봇 둘이 같은 거래소
 계좌를 소유하는지 확인할 때만 API 키를 해시하며 키를 출력하거나 저장하지 않는다.
+
+`ACCOUNT=paper`이면 조립 문서는 `runtime.orders: "enabled"`를 그대로 두고 자격증명
+대신 `venue.paper`를 적는다. 그래서 봇은 거래소의 실제 시장으로 판단하고, 주문은
+runtime 디렉터리의 paper 계좌에서 백테스트가 가정한 시작 현금·수수료·슬리피지로 체결한다
+([모의 거래](live-trading.md#모의-거래paper)). 같은 verified run gate를 거친다. 키는
+필요 없고, 파일에 키가 있어도 아무도 읽지 않으며 어떤 계좌도 소유한 것으로 세지
+않는다. `ACCOUNT`는 `paper`이거나 비어 있어야 하며, 다른 값은 짐작하지 않고
+거부한다. paper 봇 이름은 따로 둔다. 계좌 원장이 있는 runtime 디렉터리는 paper
+실행을 거부하고, 그 반대도 거부한다.
 
 ## TOML manifest
 

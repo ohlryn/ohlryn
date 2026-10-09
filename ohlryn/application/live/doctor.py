@@ -87,7 +87,7 @@ def _paper(composition: LiveComposition) -> Iterator[str]:
     was simulated with.
     """
 
-    paper = composition.config.runtime.paper
+    paper = composition.config.venue.paper
     if not composition.gate.paper or paper is None:
         return
     venue = composition.config.venue.exchange

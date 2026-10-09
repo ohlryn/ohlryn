@@ -44,7 +44,11 @@ def write_paper_bot(
     verified: bool = True,
     runtime: dict[str, Any] | None = None,
 ) -> Path:
-    """Write a bot document in ``mode`` and, unless told not to, the run that verified it."""
+    """Write a bot document in ``mode`` and, unless told not to, the run that verified it.
+
+    ``mode`` is the run's order mode: ``paper`` writes ``runtime.orders: enabled``
+    beside a ``venue.paper`` account.
+    """
 
     from ohlryn import __version__
     from ohlryn.application.live.config import load_live_run_config
@@ -66,12 +70,13 @@ def write_paper_bot(
     document["workspace"] = {"source": "external", "path": str(workspace)}
     venue = {**document["venue"], "connector": f"{connector_module}:make_connector"}
     if mode == "paper":
+        # A paper account in place of the keys. The demo venue is not one this
+        # package knows a fee for.
         venue.pop("credentials")
+        venue["paper"] = {"maker_fee": 0.0002, "taker_fee": 0.0005, **(paper or {})}
     document["venue"] = venue
-    document["runtime"] = {**document["runtime"], "orders": mode, **(runtime or {})}
-    if mode == "paper":
-        # The demo venue is not one this package knows a fee for.
-        document["runtime"]["paper"] = {"maker_fee": 0.0002, "taker_fee": 0.0005, **(paper or {})}
+    orders = "enabled" if mode == "paper" else mode
+    document["runtime"] = {**document["runtime"], "orders": orders, **(runtime or {})}
     if verified:
         document["strategies"][0]["live"]["verified_run"] = str(run)
     config = write_bot(tmp_path, document)

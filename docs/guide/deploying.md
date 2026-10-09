@@ -83,7 +83,11 @@ build a new candidate. An existing candidate keeps its sealed engine and
 dependencies. Applying a candidate never rebuilds it.
 
 `local` means **where the process executes**, not paper trading or a testnet.
-The assembled bot has orders enabled and a live endpoint by default. Never use
+The assembled bot has orders enabled and a live endpoint by default; a bot
+trades a paper account instead only when its environment file says
+`ACCOUNT=paper` (see
+[Strategy documents and the environment file](#strategy-documents-and-the-environment-file)).
+Never use
 `ohlryn live run --deploy ...` with fixture credentials. For a real remote bot,
 change the manifest to a reviewed `[servers.NAME]` and `server = "NAME"`, use
 real reviewed data and credentials, build a candidate, inspect
@@ -165,14 +169,23 @@ own, and bots on different exchanges can share one strategy document. A
 missing, empty or unsupported `EXCHANGE` is refused; the refusal names only the
 file and the variable, never a value from the file.
 
+A strategy document's `data.start`, by contrast, is carried into the bot: it
+is where the history that candidate verification downloads and walks begins,
+and so where every reference refresh begins too. Without it that history runs
+from each instrument's listing, which for a one-minute strategy is millions of
+candles walked again on every refresh. Every strategy document of one bot
+states the same `data.start` or none. `data.end` is not carried, because a
+deployed bot's reference has to keep reaching the candle that just closed.
+
 The environment file holds the exchange, its credential values, the monitor
 login and, unless notifications are off, the Telegram settings:
 
 | Variable | Required | Used for |
 |---|---|---|
 | `EXCHANGE` | always | `binance` or `bybit`: the venue, the credential names below, and the data the candidate is verified on |
-| `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | when `EXCHANGE=binance` | exchange credentials |
-| `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | when `EXCHANGE=bybit` | exchange credentials |
+| `ACCOUNT` | optional | `paper` for a paper account the bot keeps itself; unset for the account the keys open |
+| `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | when `EXCHANGE=binance`, unless `ACCOUNT=paper` | exchange credentials |
+| `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | when `EXCHANGE=bybit`, unless `ACCOUNT=paper` | exchange credentials |
 | `WEB_USERNAME`, `WEB_PASSWORD` | always | Basic login of the bot's monitor |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | unless `notifications = "none"` | where the bot sends its messages |
 | `SERVER_NAME` | unless `notifications = "none"` | the label every Telegram message starts with |
@@ -190,6 +203,15 @@ TELEGRAM_CHAT_ID=...
 SERVER_NAME=trading1
 ```
 
+A paper bot's file names a paper account instead of keys:
+
+```bash
+EXCHANGE=binance
+ACCOUNT=paper
+WEB_USERNAME=operator
+WEB_PASSWORD=...
+```
+
 A Bybit bot writes `EXCHANGE=bybit` with `BYBIT_API_KEY` and
 `BYBIT_SECRET_KEY` instead. Credentials of the exchange `EXCHANGE` does not
 name, and any variable not in the table, are not read by the deploy; the whole
@@ -200,6 +222,17 @@ Use mode `0600`. Set `notifications = "none"` for a bot that should not require
 the three Telegram variables. Ohlryn hashes the API key only to reject two
 enabled bots that would own the same exchange account; it never prints or stores
 the key.
+
+With `ACCOUNT=paper` the assembled document keeps `runtime.orders: "enabled"`
+and states `venue.paper` in place of credentials, so the bot decides on the
+venue's real market and fills its orders in a paper account in its runtime
+directory at the cash, commission and slippage its backtest assumed
+([Paper trading](live-trading.md#paper-trading)). It is held to the same
+verified-run gate. It needs no keys; keys its file does hold are read by
+nothing and claim no account. `ACCOUNT` is `paper` or unset, and any other
+value is refused rather than guessed. Give a paper bot a name of its own: a
+runtime directory that holds an account's ledger refuses a paper run, and the
+reverse.
 
 ## The TOML manifest
 

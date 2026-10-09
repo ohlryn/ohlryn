@@ -204,9 +204,9 @@ def _paper_book(config: LiveRunConfig, gate: OrderGateDecision) -> PaperBook | N
 
     if not gate.paper:
         return None
-    settings = config.runtime.paper
-    if settings is None:  # pragma: no cover - the config reader always sets it for paper
-        raise LiveConfigError("a paper run states no paper settings")
+    settings = config.venue.paper
+    if settings is None:  # pragma: no cover - a paper grant is given only for venue.paper
+        raise LiveConfigError("a paper run states no paper account")
     return PaperBook(settings=settings, path=config.runtime.directory / PAPER_BOOK_NAME)
 
 

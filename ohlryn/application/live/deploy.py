@@ -43,6 +43,11 @@ _BOT_FIELDS = frozenset(
 )
 #: The exchange a bot trades on, declared in its environment file.
 EXCHANGE_ENV = "EXCHANGE"
+#: Which account on it, declared beside the exchange: unset for the account the
+#: file's keys open, or ``paper`` for a paper account the bot keeps itself,
+#: filled against the venue's public market and needing no keys.
+ACCOUNT_ENV = "ACCOUNT"
+PAPER_ACCOUNT = "paper"
 #: The API key and secret variable names each supported exchange reads.
 CREDENTIAL_ENVS = {
     "binance": ("BINANCE_API_KEY", "BINANCE_SECRET_KEY"),
@@ -258,7 +263,10 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
     Structural runtime-id and port collisions are rejected while parsing.
     Account ownership needs the operator's environment files, so it is
     reported here as findings without ever retaining or printing secret
-    values.
+    values. A paper bot owns no account: it needs no keys, and keys its file
+    does hold are read by nothing and claim no account. That is what lets one
+    file serve a bot first as paper and then, without its ``ACCOUNT`` line,
+    funded.
     """
 
     findings: list[str] = []
@@ -271,7 +279,12 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
             environment = read_deploy_environment(bot.environment_file)
             exchange = deploy_exchange(environment, bot.environment_file)
             credential_names = CREDENTIAL_ENVS[exchange]
-            required_names = [*credential_names, "WEB_USERNAME", "WEB_PASSWORD"]
+            paper = deploy_account(environment, bot.environment_file) == PAPER_ACCOUNT
+            required_names = [
+                *(() if paper else credential_names),
+                "WEB_USERNAME",
+                "WEB_PASSWORD",
+            ]
             if bot.notifications != "none":
                 required_names.extend(["TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID", "SERVER_NAME"])
             missing = [name for name in required_names if not environment.get(name)]
@@ -279,6 +292,8 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
                 raise LiveConfigError(
                     f"environment file requires {', '.join(missing)} for {exchange}"
                 )
+            if paper:
+                continue
             api_key_name = credential_names[0]
             api_key = environment.get(api_key_name)
             assert api_key
@@ -467,6 +482,25 @@ def deploy_exchange(environment: Mapping[str, str], path: Path | None) -> str:
             f"environment file {path} {EXCHANGE_ENV} {state}; it must be one of: {supported}"
         )
     return exchange
+
+
+def deploy_account(environment: Mapping[str, str], path: Path | None) -> str | None:
+    """The account a bot's environment file declares in ``ACCOUNT``, if any.
+
+    ``None`` is the account the file's keys open; ``paper`` is a paper account.
+    Anything else is refused rather than read as either: a misspelled
+    ``paper`` taken for the keys' account would trade money the operator meant
+    to keep out of it.
+    """
+
+    account = environment.get(ACCOUNT_ENV, "").strip().lower()
+    if not account:
+        return None
+    if account != PAPER_ACCOUNT:
+        raise LiveConfigError(
+            f"environment file {path} {ACCOUNT_ENV} must be {PAPER_ACCOUNT!r} or unset"
+        )
+    return account
 
 
 def read_deploy_environment(path: Path | None) -> dict[str, str]:

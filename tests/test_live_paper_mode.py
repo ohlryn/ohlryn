@@ -1,4 +1,4 @@
-"""`runtime.orders: "paper"`: the setting, the gate it passes and the venue it is handed.
+"""A paper account: the setting, the gate it passes and the venue it is handed.
 
 A paper run is held to everything a funded run is held to before it may write
 an order -- the config asks, and every strategy still matches the run that
@@ -18,7 +18,7 @@ from _bot_configs import BOT, write_bot
 from _paper_fixtures import write_paper_bot
 from test_telegram_notifier import telegram  # noqa: F401 - the fixture, shared
 
-from ohlryn.application.live.bot_config import PAPER_DEFAULT_FEES, PaperSettings
+from ohlryn.application.live.bot_config import PaperSettings
 from ohlryn.application.live.composition import PAPER_BOOK_NAME, compose_live_run
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.doctor import check_live_config
@@ -46,11 +46,14 @@ def _no_keys(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("OHLRYN_DEMO_SECRET_KEY", raising=False)
 
 
-def _paper_document(**runtime: object) -> dict:
+def _paper_document(**paper: object) -> dict:
+    """A run that sends its orders to a paper account rather than to keys."""
+
     document = copy.deepcopy(BOT)
     document["venue"].pop("credentials")
     document["venue"]["exchange"] = "binance"
-    document["runtime"] = {**document["runtime"], "orders": "paper", **runtime}
+    document["venue"]["paper"] = dict(paper)
+    document["runtime"] = {**document["runtime"], "orders": "enabled"}
     return document
 
 
@@ -62,31 +65,77 @@ def test_a_paper_document_states_no_keys_and_takes_the_backtest_cash(tmp_path: P
 
     assert config.order_mode == "paper"
     assert config.orders_requested
+    assert config.runtime.orders == "enabled"
     assert config.venue.credential_envs == {}
-    # 시작 자본을 따로 적지 않으면 그 전략을 검증한 백테스트의 시작 현금이다.
-    assert config.runtime.paper == PaperSettings(
-        starting_balance=10000.0, maker_fee=0.0002, taker_fee=0.0005, slippage_bps=2.0
+    # 적지 않은 값은 그 전략을 검증한 백테스트의 가정이다: 시작 현금, 수수료, 슬리피지.
+    assert config.venue.paper == PaperSettings(
+        starting_balance=10000.0, maker_fee=0.0005, taker_fee=0.0005, slippage_bps=0.0
     )
 
 
-@pytest.mark.parametrize("exchange", sorted(PAPER_DEFAULT_FEES))
-def test_each_shipped_venue_has_its_regular_fee_by_default(tmp_path: Path, exchange: str) -> None:
-    document = _paper_document()
-    document["venue"] = {**document["venue"], "exchange": exchange}
-    document["venue"].pop("connector")
+def test_a_funded_document_trades_the_account_its_keys_open(tmp_path: Path) -> None:
+    document = copy.deepcopy(BOT)
+    document["runtime"] = {**document["runtime"], "orders": "enabled"}
 
-    paper = load_live_run_config(write_bot(tmp_path, document)).runtime.paper
+    config = load_live_run_config(write_bot(tmp_path, document))
+
+    assert config.order_mode == "enabled"
+    assert config.venue.paper is None
+
+
+def test_unstated_costs_are_the_backtests_in_either_spelling(tmp_path: Path) -> None:
+    """백테스트 cost_model의 수수료·슬리피지를 그대로 쓴다(축약형도)."""
+
+    document = _paper_document()
+    document["cost_model"] = {"commission": 0.0006, "slippage": 0.0002, "funding": True}
+
+    paper = load_live_run_config(write_bot(tmp_path, document)).venue.paper
 
     assert paper is not None
-    assert (paper.maker_fee, paper.taker_fee) == PAPER_DEFAULT_FEES[exchange]
+    assert (paper.maker_fee, paper.taker_fee) == (0.0006, 0.0006)
+    assert paper.slippage_bps == pytest.approx(2.0)
+
+
+def test_a_strategys_own_cost_model_is_the_one_its_backtest_charged(tmp_path: Path) -> None:
+    document = _paper_document()
+    document["strategies"][0]["cost_model"] = {
+        "commission": 0.0004,
+        "slippage": 0.0001,
+        "funding": False,
+    }
+
+    paper = load_live_run_config(write_bot(tmp_path, document)).venue.paper
+
+    assert paper is not None
+    assert paper.taker_fee == 0.0004
+    assert paper.slippage_bps == pytest.approx(1.0)
+
+
+def test_strategies_charged_differently_are_charged_the_highest(tmp_path: Path) -> None:
+    """한 paper 계좌는 주문의 전략을 모르므로, 백테스트 비용이 다르면 가장 높은 값을 쓴다."""
+
+    document = _paper_document()
+    document["strategies"][0]["cost_model"] = {
+        "commission": 0.0004,
+        "slippage": 0.0003,
+        "funding": False,
+    }
+    second = copy.deepcopy(document["strategies"][0])
+    second["id"] = "second"
+    second["cost_model"] = {"commission": 0.001, "slippage": False, "funding": False}
+    document["strategies"].append(second)
+
+    paper = load_live_run_config(write_bot(tmp_path, document)).venue.paper
+
+    assert paper is not None
+    assert (paper.maker_fee, paper.taker_fee) == (0.001, 0.001)
+    assert paper.slippage_bps == pytest.approx(3.0)
 
 
 def test_stated_paper_values_replace_the_defaults(tmp_path: Path) -> None:
-    document = _paper_document(
-        paper={"starting_balance": 500, "maker_fee": 0, "taker_fee": 0.0004, "slippage_bps": 0}
-    )
+    document = _paper_document(starting_balance=500, maker_fee=0, taker_fee=0.0004, slippage_bps=0)
 
-    paper = load_live_run_config(write_bot(tmp_path, document)).runtime.paper
+    paper = load_live_run_config(write_bot(tmp_path, document)).venue.paper
 
     assert paper == PaperSettings(
         starting_balance=500.0, maker_fee=0.0, taker_fee=0.0004, slippage_bps=0.0
@@ -98,26 +147,27 @@ def test_stated_paper_values_replace_the_defaults(tmp_path: Path) -> None:
     [
         (
             lambda d: d["venue"].update(credentials={"api_key_env": "K", "secret_key_env": "S"}),
-            "drop venue.credentials",
+            "states both credentials and paper",
         ),
         (lambda d: d["venue"].update(testnet=True), "drop venue.testnet"),
         (
             lambda d: d["venue"].update(exchange="kis"),
             "does not simulate 'kis'",
         ),
-        (lambda d: d["runtime"].update(paper={"fee": 1}), "unknown bot config runtime paper field"),
-        (lambda d: d["runtime"].update(paper={"taker_fee": 0.05}), "taker_fee must be a fraction"),
-        (lambda d: d["runtime"].update(paper={"maker_fee": -0.1}), "maker_fee must be a fraction"),
+        (lambda d: d["runtime"].update(orders="disabled"), "traded by a run that sends orders"),
+        (lambda d: d["venue"].update(paper={"fee": 1}), "unknown bot config venue paper field"),
+        (lambda d: d["venue"].update(paper={"taker_fee": 0.05}), "taker_fee must be a fraction"),
+        (lambda d: d["venue"].update(paper={"maker_fee": -0.1}), "maker_fee must be a fraction"),
         (
-            lambda d: d["runtime"].update(paper={"slippage_bps": -1}),
+            lambda d: d["venue"].update(paper={"slippage_bps": -1}),
             "slippage_bps must be from 0 up to 1000",
         ),
         (
-            lambda d: d["runtime"].update(paper={"slippage_bps": 1000}),
+            lambda d: d["venue"].update(paper={"slippage_bps": 1000}),
             "slippage_bps must be from 0 up to 1000",
         ),
         (
-            lambda d: d["runtime"].update(paper={"starting_balance": 0}),
+            lambda d: d["venue"].update(paper={"starting_balance": 0}),
             "starting_balance must be a number above zero",
         ),
         (
@@ -136,24 +186,17 @@ def test_a_paper_document_is_refused_for_what_it_cannot_mean(
         load_live_run_config(write_bot(tmp_path, document))
 
 
-def test_a_venue_with_no_known_fee_has_to_state_one(tmp_path: Path) -> None:
-    """데모 커넥터처럼 기본 수수료를 모르는 거래소는 수수료를 적어야 한다."""
+@pytest.mark.parametrize(
+    "runtime",
+    [{"orders": "paper"}, {"orders": "paper", "paper": {"slippage_bps": 2}}, {"paper": {}}],
+)
+def test_the_old_paper_format_says_where_paper_went(tmp_path: Path, runtime: dict) -> None:
+    """예전 표기(runtime.orders 'paper', runtime.paper)는 venue.paper로 옮기라고 알려 준다."""
 
     document = _paper_document()
-    document["venue"]["exchange"] = "demo"
-    document["runtime"]["paper"] = {"maker_fee": 0.0001}
-    with pytest.raises(LiveConfigError, match="requires taker_fee: no default is known"):
-        load_live_run_config(write_bot(tmp_path, document))
+    document["runtime"] = {**document["runtime"], **runtime}
 
-
-@pytest.mark.parametrize("mode", ["disabled", "enabled"])
-def test_a_paper_block_on_another_mode_is_refused(
-    tmp_path: Path, mode: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    document = copy.deepcopy(BOT)
-    document["runtime"] = {**document["runtime"], "orders": mode, "paper": {}}
-
-    with pytest.raises(LiveConfigError, match="applies only to runtime.orders 'paper'"):
+    with pytest.raises(LiveConfigError, match="venue.paper"):
         load_live_run_config(write_bot(tmp_path, document))
 
 
@@ -180,17 +223,20 @@ def test_the_published_schema_agrees_with_the_reader(tmp_path: Path) -> None:
     schema = json.loads((root / "live" / "v1" / "bot-config.schema.json").read_text())
     validator = Draft202012Validator(schema, registry=registry)
 
-    paper = _paper_document(paper={"slippage_bps": 1, "maker_fee": 0, "taker_fee": 0})
+    paper = _paper_document(slippage_bps=1, maker_fee=0, taker_fee=0)
     assert not list(validator.iter_errors(paper))
     with_keys = _paper_document()
     with_keys["venue"]["credentials"] = {"api_key_env": "K", "secret_key_env": "S"}
     assert list(validator.iter_errors(with_keys))
+    not_sending = _paper_document()
+    not_sending["runtime"]["orders"] = "disabled"
+    assert list(validator.iter_errors(not_sending))
+    old_mode = _paper_document()
+    old_mode["runtime"]["orders"] = "paper"
+    assert list(validator.iter_errors(old_mode))
     funded_without_keys = copy.deepcopy(BOT)
     funded_without_keys["venue"].pop("credentials")
     assert list(validator.iter_errors(funded_without_keys))
-    stray = copy.deepcopy(BOT)
-    stray["runtime"]["paper"] = {}
-    assert list(validator.iter_errors(stray))
 
 
 # ---- the gate ----------------------------------------------------------------

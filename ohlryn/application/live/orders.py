@@ -16,8 +16,9 @@ Two independent things have to agree before that happens:
 The declaration and verification evidence are authored by different acts, so
 neither a config edit nor a stale run artifact opens the write path alone.
 
-``orders: "paper"`` passes the same two gates and is granted a different
-authorization type. :func:`build_venue` answers that one with a
+A venue that states ``paper`` in place of ``credentials`` -- a paper account --
+passes the same two gates and is granted a different authorization type.
+:func:`build_venue` answers that one with a
 :class:`~ohlryn.application.live.paper.PaperExchange` -- a book this process
 keeps -- and never with the venue connector, so a paper grant cannot be spent
 on a real order.
@@ -459,7 +460,7 @@ def build_venue(
 def _refusal(action: str) -> str:
     return (
         f"this run cannot {action} a venue: it holds a read-only venue capability. "
-        "Orders open only with runtime.orders 'enabled' (or 'paper') in the config and "
+        "Orders open only with runtime.orders 'enabled' in the config and "
         "every strategy still matching the run that verified it."
     )
 

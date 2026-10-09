@@ -751,3 +751,136 @@ def test_assembly_still_validates_the_backtest_half_of_a_selector_only_bot(
 
     with pytest.raises(LiveConfigError, match="assembled bot 'alpha_bot' is invalid"):
         assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
+_KEYLESS = {
+    **{name: value for name, value in _ENVIRONMENT.items() if not name.startswith("BINANCE_")},
+    "ACCOUNT": "paper",
+}
+
+
+def _paper_deployment(tmp_path: Path, environment: dict[str, str] | None = None) -> Path:
+    """A bot whose environment file declares a paper account."""
+
+    path = _deployment(tmp_path)
+    _write_environment(tmp_path / "bot.env", _KEYLESS if environment is None else environment)
+    return path
+
+
+def test_a_paper_bot_assembles_a_keyless_paper_document(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(_paper_deployment(tmp_path))
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    path = tmp_path / "assembled.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert document["runtime"]["orders"] == "enabled"
+    assert document["venue"]["paper"] == {}
+    assert "credentials" not in document["venue"]
+    assert load_live_run_config(path).order_mode == "paper"
+
+
+def test_a_bot_whose_file_states_no_account_trades_the_keys_account(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(_deployment(tmp_path))
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert document["runtime"]["orders"] == "enabled"
+    assert "paper" not in document["venue"]
+    assert document["venue"]["credentials"] == {
+        "api_key_env": "BINANCE_API_KEY",
+        "secret_key_env": "BINANCE_SECRET_KEY",
+    }
+
+
+def test_a_paper_bot_needs_no_keys_and_owns_no_account(tmp_path: Path) -> None:
+    path = _paper_deployment(tmp_path)
+    with path.open("a", encoding="utf-8") as stream:
+        # A second keyless paper bot on the same file: no account to share.
+        stream.write(
+            """
+[bots.beta]
+server = "local"
+strategies = ["one.json"]
+environment_file = "bot.env"
+monitor_port = 8011
+"""
+        )
+
+    assert check_deployments(load_deploy_manifest(path)) == []
+
+
+def test_a_paper_bot_still_needs_its_monitor_login(tmp_path: Path) -> None:
+    path = _paper_deployment(
+        tmp_path, {name: value for name, value in _KEYLESS.items() if name != "WEB_PASSWORD"}
+    )
+
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1 and "WEB_PASSWORD" in findings[0]
+
+
+def test_a_paper_bot_with_keys_reads_none_and_claims_no_account(tmp_path: Path) -> None:
+    """키가 있는 env로도 paper 봇은 통과하고, 같은 키의 실계좌 봇과 충돌하지 않는다."""
+
+    path = _paper_deployment(tmp_path, {**_ENVIRONMENT, "ACCOUNT": "paper"})
+    _write_environment(tmp_path / "funded.env")
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            """
+[bots.funded]
+server = "local"
+strategies = ["one.json"]
+environment_file = "funded.env"
+monitor_port = 8011
+"""
+        )
+    manifest = load_deploy_manifest(path)
+
+    assert check_deployments(manifest) == []
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    assert "credentials" not in document["venue"]
+
+
+@pytest.mark.parametrize("account", ["papper", "keys", "enabled"])
+def test_an_account_other_than_paper_is_refused_not_guessed(tmp_path: Path, account: str) -> None:
+    findings = check_deployments(
+        load_deploy_manifest(_paper_deployment(tmp_path, {**_KEYLESS, "ACCOUNT": account}))
+    )
+
+    assert len(findings) == 1 and "ACCOUNT must be 'paper' or unset" in findings[0]
+
+
+def _with_data(tmp_path: Path, name: str, **data: str) -> None:
+    path = tmp_path / "repository" / name
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["data"] = {**document["data"], **data}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+
+def test_a_stated_history_start_bounds_the_assembled_bot(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    for name in ("one.json", "two.json"):
+        _with_data(tmp_path, name, start="2026-09-01T00:00:00Z", end="2026-09-30T00:00:00Z")
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    # The start bounds verification and every reference refresh; an end would
+    # stop the reference at a candle that has long closed, so it is not carried.
+    assert document["data"] == {"exchange": "binance", "start": "2026-09-01T00:00:00Z"}
+
+
+def test_strategy_documents_of_one_bot_state_one_history_start(tmp_path: Path) -> None:
+    path = _deployment(tmp_path)
+    _with_data(tmp_path, "one.json", start="2026-09-01T00:00:00Z")
+    manifest = load_deploy_manifest(path)
+
+    with pytest.raises(LiveConfigError, match="data.start differs"):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
+def test_an_unbounded_bot_states_only_its_exchange(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(_deployment(tmp_path))
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert document["data"] == {"exchange": "binance"}

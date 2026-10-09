@@ -193,9 +193,9 @@ example directory. Its demo connector is offline and orders stay disabled:
 | `account.margin.policy` | `cross`, `isolated` or `cash`. Before the first tick, an order-enabled run asks the connector to assure the declared mode; how it does so depends on the venue. The backtest resolves the same field |
 | `venue.connector` | For a custom exchange connector factory. `binance`, `bybit` and `kis` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
+| `venue.paper` | In place of `venue.credentials`: a paper account the run keeps itself, with its starting balance, fees and slippage ([Paper trading](#paper-trading)). Needs `runtime.orders: "enabled"` |
 | `strategies[]` | One strategy each, stated inline in this same document |
-| `runtime.orders` | `disabled` (the default), `paper` or `enabled`. `paper` and `enabled` also need every strategy to name a `verified_run` that still matches; `paper` fills in the run's own book instead of the account ([Paper trading](#paper-trading)) |
-| `runtime.paper` | Only with `runtime.orders: "paper"`: the paper book's starting balance, fees and slippage |
+| `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches. Where the orders go is the venue's account: the one `venue.credentials` opens, or `venue.paper` |
 | `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger. The first read the venue refuses for request rate is not one of these: it says the minute was busy, not that the account cannot be seen, and the run stands the reading down for a minute instead of counting it. A refusal drawn by the *next* window counts like any other failure, so an IP ban — which venues report with the same code — still reaches this threshold. Note the unit: because a refusal happens once per stand-down, this threshold counts one-minute windows for that failure kind where it counts ticks for every other one. A run whose excuse is spent also reports itself unreconciled on every tick until it sees the account again, which is the part that does not depend on this setting being present |
 | `runtime.safety.order_command_refusal_threshold` | Optional consecutive routed order-command refusals before an automatic entry halt. Omit it to disable this trigger |
 | `runtime.plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
@@ -1014,8 +1014,9 @@ trading edited strategy semantics.
 
 ## Paper trading
 
-`runtime.orders: "paper"` runs a verified strategy against the venue's live
-market without an account. Every candle, price, instrument rule and settled
+A venue that states `paper` in place of `credentials` runs a verified strategy
+against the venue's live market without an account: `runtime.orders:
+"enabled"` sends the orders, and they go to a paper account. Every candle, price, instrument rule and settled
 funding rate is the venue's own, read from its public endpoints; every order
 fills in a book the process keeps beside its other state. Everything between
 the two — the driver, the runner, the coordinator, the per-strategy ledger in
@@ -1025,26 +1026,28 @@ difference is confined to the venue object the run is handed.
 
 ```jsonc
 {
-  "venue": {"exchange": "binance", "market": "futures", "position_mode": "one-way"},
-  "runtime": {
-    "directory": "runtime",
-    "orders": "paper",
+  "venue": {
+    "exchange": "binance",
+    "market": "futures",
+    "position_mode": "one-way",
     "paper": {"starting_balance": 10000, "slippage_bps": 2}
-  }
+  },
+  "runtime": {"directory": "runtime", "orders": "enabled"}
 }
 ```
 
 | Field | What it states |
 |---|---|
-| `runtime.paper.starting_balance` | Settlement-currency balance a **new** book opens with. Defaults to `account.initial_cash`, the cash the verifying backtest started with. An existing book keeps its own balance |
-| `runtime.paper.maker_fee` / `taker_fee` | Fractions of notional (`0.0005` is 0.05%). Default to the venue's regular tier: Binance USDⓈ-M 0.02% / 0.05%, Bybit perpetual 0.02% / 0.055%. A venue with no known default has to state both |
-| `runtime.paper.slippage_bps` | What a taker fill pays against the price it saw, in basis points. Defaults to 2 |
+| `venue.paper.starting_balance` | Settlement-currency balance a **new** book opens with. Defaults to `account.initial_cash`, the cash the verifying backtest started with. An existing book keeps its own balance |
+| `venue.paper.maker_fee` / `taker_fee` | Fractions of notional (`0.0005` is 0.05%). Default to the commission the backtest charged (`cost_model.commission`, a strategy's own over the document's), for both: the backtest does not tell making from taking. Where strategies charged differently, the highest |
+| `venue.paper.slippage_bps` | What a taker fill pays against the price it saw, in basis points. Defaults to the backtest's `cost_model.slippage` (`0.0002` is 2), the highest where strategies differ |
 
 What a paper document must not state is refused rather than ignored:
-`venue.credentials` (no key is read, and a document naming one looks like a
-funded one), `venue.testnet` (a rehearsal market is a different market), the
-`kis` venue (it has its own rehearsal account) and a `runtime.paper` block on a
-run that is not paper.
+`venue.credentials` beside it (a run trades one account, and a document
+naming keys looks like a funded one), `venue.testnet` (a rehearsal market is a
+different market), the `kis` venue (it has its own rehearsal account) and
+`runtime.orders: "disabled"` (a paper account is traded by a run that sends
+orders). An `{}` states a paper account with every default.
 
 **It passes the same gate.** Paper still needs every strategy to match its
 `verified_run`; what it is granted is a paper authorization, a different type
@@ -1111,6 +1114,15 @@ liquidation and auto-deleveraging. A paper fill is one a real order could have
 had, not the one it would have had, so read a paper result as the strategy and
 the engine's handling of it on the live market — not as what the account
 would have made.
+
+One paper account charges every strategy of a run the same commission and
+slippage. Orders reach the book through the venue interface, which carries no
+strategy, so where a run's strategies backtested with different `cost_model`
+rates and `venue.paper` states none, each is charged the highest of them: no
+strategy's paper result comes out better than its own backtest assumed, and a
+strategy that assumed less pays more here than it did there. State the costs
+in `venue.paper`, or give such strategies paper bots of their own, to compare
+each with its backtest exactly.
 
 ## Runtime safety-control
 

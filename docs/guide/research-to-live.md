@@ -134,8 +134,10 @@ order path. A market fill alone does not test cancellation; exercise a supported
 limit-order policy separately, backtesting it again if you change the order policy.
 
 To watch the same order path against the live market instead of a rehearsal
-venue, without an account, set `runtime.orders` to `paper`: orders fill in the
-run's own book at the venue's real prices and fees you state. See
+venue, without an account, state `venue.paper` in place of `venue.credentials`
+and keep `runtime.orders` `enabled`: orders fill in the run's own paper account
+at the venue's real prices, paying the commission and slippage its backtest
+assumed unless you state your own. See
 [Paper trading](live-trading.md#paper-trading) for what it models and what it
 does not.
 

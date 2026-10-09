@@ -82,7 +82,7 @@ class LiveRunConfig:
 
     @property
     def orders_requested(self) -> bool:
-        """Whether this document asks for order writes at all, paper ones included.
+        """Whether this document asks for order writes at all, to a paper account too.
 
         The config is the switch. There is no second one to type on the command
         line: a deployed process is started by a unit file that was written
@@ -92,13 +92,20 @@ class LiveRunConfig:
         second copy of the operator's intent.
         """
 
-        return self.runtime.orders != "disabled"
+        return self.runtime.orders == "enabled"
 
     @property
     def order_mode(self) -> str:
-        """``disabled``, ``paper`` or ``enabled``, as the document states it."""
+        """``disabled``, ``paper`` or ``enabled``: whether orders go, and to which account.
 
-        return self.runtime.orders
+        Two statements in the document: ``runtime.orders`` says whether the run
+        sends orders, and ``venue.paper`` in place of ``venue.credentials`` says
+        they go to a paper account.
+        """
+
+        if not self.orders_requested:
+            return "disabled"
+        return "paper" if self.venue.paper is not None else "enabled"
 
 
 def load_live_run_config(

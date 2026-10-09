@@ -12,8 +12,10 @@ from typing import Any
 
 from ohlryn.application.live.deploy import (
     CREDENTIAL_ENVS,
+    PAPER_ACCOUNT,
     BotDeployment,
     ServerSettings,
+    deploy_account,
     deploy_exchange,
     read_deploy_environment,
 )
@@ -37,6 +39,9 @@ _SHARED_FIELDS = (
     ("execution_policy",),
     ("mark_policy",),
     ("liquidation_policy",),
+    # Where the bot's history begins: one window per bot, because candidate
+    # verification and every reference refresh walk the assembled document.
+    ("data", "start"),
 )
 
 
@@ -52,7 +57,10 @@ def assemble_bot_document(
         raise LiveConfigError(f"bots.{bot.name} names no strategy documents")
     # The environment file declares the exchange: it decides the credential
     # names, the venue, and the data the candidate is verified on.
-    exchange = deploy_exchange(read_deploy_environment(bot.environment_file), bot.environment_file)
+    environment = read_deploy_environment(bot.environment_file)
+    exchange = deploy_exchange(environment, bot.environment_file)
+    # And which account on it: the keys', or a paper account (``ACCOUNT=paper``).
+    paper = deploy_account(environment, bot.environment_file) == PAPER_ACCOUNT
     sources = [_read_strategy(path) for path in bot.strategies]
     first_path, first = sources[0]
     for path, document in sources[1:]:
@@ -165,10 +173,18 @@ def assemble_bot_document(
             "market": "futures",
             "position_mode": "one-way",
             "testnet": False,
-            "credentials": {
-                "api_key_env": CREDENTIAL_ENVS[exchange][0],
-                "secret_key_env": CREDENTIAL_ENVS[exchange][1],
-            },
+            # A paper account in place of the keys: the bot reaches the venue's
+            # public market only, with the paper defaults.
+            **(
+                {"paper": {}}
+                if paper
+                else {
+                    "credentials": {
+                        "api_key_env": CREDENTIAL_ENVS[exchange][0],
+                        "secret_key_env": CREDENTIAL_ENVS[exchange][1],
+                    }
+                }
+            ),
         },
         # The top-level value remains the source-compatible default. Every
         # strategy also carries its actual model, which execution now reads.
@@ -178,7 +194,15 @@ def assemble_bot_document(
         ),
         "mark_policy": copy.deepcopy(first["mark_policy"]),
         "liquidation_policy": copy.deepcopy(first["liquidation_policy"]),
-        "data": {"exchange": exchange},
+        # The exchange is the environment file's. A stated ``start`` bounds the
+        # history candidate verification downloads and walks, and so every
+        # reference refresh too -- what keeps a one-minute bot from walking
+        # every candle since its listing. ``end`` is never carried: a deployed
+        # bot's reference has to keep reaching the candle that just closed.
+        "data": {
+            "exchange": exchange,
+            **({"start": first["data"]["start"]} if "start" in first["data"] else {}),
+        },
         "runtime": runtime,
         "strategies": strategies,
     }

@@ -188,9 +188,9 @@ bot 문서 하나가 프로세스와 inline `strategies[]`를 서술한다. 아�
 | `account.margin.policy` | `cross`·`isolated`·`cash`. 주문 활성 실행은 첫 tick 전에 connector에 선언한 mode의 보장을 요청하며, 방법은 거래소마다 다르다. 백테스트도 같은 필드를 읽는다 |
 | `venue.connector` | custom exchange connector factory. `binance`·`bybit`·`kis`는 이 줄이 필요 없다 |
 | `venue.testnet` | 커넥터에 리허설 endpoint를 요청한다. 그 요청을 받을 수 없는 커넥터는 조용히 실계좌 쪽을 쓰지 않고 거부한다 |
+| `venue.paper` | `venue.credentials` 대신: 실행이 스스로 두는 paper 계좌와 그 시작 잔고·수수료·슬리피지([모의 거래](#모의-거래paper)). `runtime.orders: "enabled"`가 필요하다 |
 | `strategies[]` | 전략 하나씩. 같은 문서 안에 직접 적는다 |
-| `runtime.orders` | `disabled`(기본), `paper` 또는 `enabled`. `paper`와 `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다. `paper`는 계좌 대신 실행 자신의 장부에서 체결한다([모의 거래](#모의-거래paper)) |
-| `runtime.paper` | `runtime.orders: "paper"`일 때만: paper 장부의 시작 잔고·수수료·슬리피지 |
+| `runtime.orders` | `disabled`(기본) 또는 `enabled`. `enabled`는 각 전략이 지금도 일치하는 `verified_run`을 가리킬 것을 함께 요구한다. 주문이 가는 곳은 venue의 계좌다. `venue.credentials`가 여는 계좌이거나 `venue.paper`다 |
 | `runtime.safety.account_observation_failure_threshold` | 자동 진입 halt까지 허용할 연속 account-observation 실패 횟수. 생략하면 이 trigger는 꺼진다. 거래소가 요청 빈도를 이유로 거부한 **첫** 읽기는 여기 세지 않는다 — 그것은 그 분이 붐볐다는 뜻이지 계좌를 볼 수 없다는 뜻이 아니며, 실행은 세는 대신 그 읽기를 1분 쉰다. 그 다음 window 가 부른 거부는 다른 실패와 똑같이 센다. 거래소가 같은 코드로 보고하는 IP ban 도 그래서 이 threshold 에 닿는다. 단위에 주의하라 — 거부는 stand-down 당 한 번이므로, 이 threshold 는 그 실패 종류에 대해서만 tick 이 아니라 1 분 window 를 센다. 변명이 다한 런은 계좌를 다시 볼 때까지 매 tick 을 unreconciled 로 보고하기도 하는데, 이 설정이 없어도 남는 보호는 그쪽이다 |
 | `runtime.safety.order_command_refusal_threshold` | 자동 진입 halt까지 허용할 연속 routed order-command 거부 횟수. 생략하면 이 trigger는 꺼진다 |
 | `runtime.plugins.repository` | 휴대용 파일 저장소 대신 쓸 당신의 `ExecutionRepository` |
@@ -942,8 +942,9 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
 
 ## 모의 거래(paper)
 
-`runtime.orders: "paper"`는 검증된 전략을 계좌 없이 거래소의 실제 시장에서
-돌린다. 봉·가격·종목 규칙·정산된 펀딩비는 모두 거래소 공개 엔드포인트에서 읽은
+venue가 `credentials` 대신 `paper`를 적으면 검증된 전략을 계좌 없이 거래소의
+실제 시장에서 돌린다. `runtime.orders: "enabled"`가 주문을 보내고, 주문은 paper
+계좌로 간다. 봉·가격·종목 규칙·정산된 펀딩비는 모두 거래소 공개 엔드포인트에서 읽은
 거래소 자신의 값이고, 주문은 프로세스가 다른 상태 옆에 두는 장부에서 체결된다.
 그 사이의 driver·runner·coordinator·`trades.db` 전략별 원장·거래소 SL/TP·안전
 래치·모니터 API·콘솔·텔레그램은 자금이 걸린 실행과 같은 코드를 탄다. 차이는 실행이
@@ -951,25 +952,27 @@ verified-run 대조가 수정된 전략 의미를 거래하지 못하게 하는 
 
 ```jsonc
 {
-  "venue": {"exchange": "binance", "market": "futures", "position_mode": "one-way"},
-  "runtime": {
-    "directory": "runtime",
-    "orders": "paper",
+  "venue": {
+    "exchange": "binance",
+    "market": "futures",
+    "position_mode": "one-way",
     "paper": {"starting_balance": 10000, "slippage_bps": 2}
-  }
+  },
+  "runtime": {"directory": "runtime", "orders": "enabled"}
 }
 ```
 
 | 필드 | 뜻 |
 |---|---|
-| `runtime.paper.starting_balance` | **새** 장부가 시작하는 정산 통화 잔고. 기본값은 검증한 백테스트의 시작 현금인 `account.initial_cash`. 이미 있는 장부는 자기 잔고를 유지한다 |
-| `runtime.paper.maker_fee` / `taker_fee` | notional 대비 비율(`0.0005`는 0.05%). 기본값은 거래소 일반 등급: Binance USDⓈ-M 0.02% / 0.05%, Bybit 무기한 0.02% / 0.055%. 기본값을 모르는 거래소는 둘 다 적어야 한다 |
-| `runtime.paper.slippage_bps` | taker 체결이 본 가격보다 불리하게 치르는 폭(basis point). 기본값 2 |
+| `venue.paper.starting_balance` | **새** 장부가 시작하는 정산 통화 잔고. 기본값은 검증한 백테스트의 시작 현금인 `account.initial_cash`. 이미 있는 장부는 자기 잔고를 유지한다 |
+| `venue.paper.maker_fee` / `taker_fee` | notional 대비 비율(`0.0005`는 0.05%). 기본값은 백테스트가 매긴 수수료(`cost_model.commission`, 전략에 따로 있으면 그것)이고 둘에 똑같이 쓴다. 백테스트는 maker와 taker를 나누지 않기 때문이다. 전략마다 다르면 가장 높은 값이다 |
+| `venue.paper.slippage_bps` | taker 체결이 본 가격보다 불리하게 치르는 폭(basis point). 기본값은 백테스트의 `cost_model.slippage`(`0.0002`는 2), 전략마다 다르면 가장 높은 값이다 |
 
-paper 문서가 적으면 안 되는 것은 무시하지 않고 거부한다. `venue.credentials`(키를
-읽지 않으며, 키를 적은 문서는 자금 계좌 문서처럼 보인다), `venue.testnet`(리허설
-시장은 다른 시장이다), `kis` 거래소(자체 모의투자 계좌가 있다), 그리고 paper가 아닌
-실행의 `runtime.paper` 블록이다.
+paper 문서가 적으면 안 되는 것은 무시하지 않고 거부한다. 함께 적은
+`venue.credentials`(실행은 한 계좌만 거래하며, 키를 적은 문서는 자금 계좌 문서처럼
+보인다), `venue.testnet`(리허설 시장은 다른 시장이다), `kis` 거래소(자체 모의투자
+계좌가 있다), 그리고 `runtime.orders: "disabled"`(paper 계좌는 주문을 보내는 실행이
+거래한다)다. `{}`는 모든 기본값을 쓰는 paper 계좌다.
 
 **같은 관문을 통과한다.** paper도 모든 전략이 `verified_run`과 일치해야 한다.
 받는 것은 계좌를 여는 권한과 다른 타입의 paper 권한이고, 그것으로 바꿀 수 있는
@@ -1028,6 +1031,13 @@ paper가 모델링하지 않는 것: 호가 깊이, 대기열 순번, 부분 체
 디레버리징(ADL). paper 체결은 실제 주문이 받을 수도 있었던 체결이지 받았을 체결이
 아니다. 그러니 paper 결과는 실제 시장에서의 전략과 엔진의 처리로 읽고, 계좌가 벌었을
 금액으로 읽지 않는다.
+
+paper 계좌 하나는 실행의 모든 전략에 같은 수수료와 슬리피지를 매긴다. 주문은 전략
+정보가 없는 거래소 인터페이스로 장부에 오기 때문이다. 그래서 전략마다 백테스트
+`cost_model` 요율이 다르고 `venue.paper`가 값을 적지 않으면, 그중 가장 높은 값을 모두에
+매긴다. 어느 전략의 paper 결과도 제 백테스트 가정보다 유리하지 않지만, 낮게 가정한
+전략은 백테스트보다 더 낸다. 백테스트와 정확히 비교하려면 `venue.paper`에 비용을 적거나
+그런 전략을 각자의 paper 봇으로 나눈다.
 
 ## Runtime safety-control
 

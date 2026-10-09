@@ -134,8 +134,9 @@ ohlryn live run --config /path/to/testnet.json --max-ticks 2
 시험하고, 주문 정책을 바꿨다면 해당 설정으로 백테스트도 다시 하세요.
 
 같은 주문 경로를 리허설 거래소가 아닌 실제 시장에서 계좌 없이 보려면
-`runtime.orders`를 `paper`로 둡니다. 주문은 거래소의 실제 가격과 직접 적은 수수료로
-실행 자신의 장부에서 체결됩니다. 무엇을 모델링하고 무엇을 하지 않는지는
+`venue.credentials` 대신 `venue.paper`를 적고 `runtime.orders`는 `enabled`로 둡니다.
+주문은 거래소의 실제 가격으로 실행 자신의 paper 계좌에서 체결되며, 수수료와
+슬리피지는 따로 적지 않으면 백테스트가 가정한 값을 씁니다. 무엇을 모델링하고 무엇을 하지 않는지는
 [모의 거래](live-trading.md#모의-거래paper)를 보세요.
 
 재시작 전에 이전 프로세스 종료와 runtime 잠금 해제를 확인하세요.
