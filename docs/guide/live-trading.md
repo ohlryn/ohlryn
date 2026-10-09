@@ -462,8 +462,9 @@ neither level declares one, the live driver keeps the strategy's existing
 `OrderSpec` behavior. `live doctor`, venue capability validation, the driver,
 and live release identity all use this same effective policy.
 
-A strategy states fixed `instruments` as its reproducible historical snapshot.
-An optional `live.instrument_universe` is resolved from the catalog the
+A strategy states fixed `instruments` as its reproducible historical snapshot,
+`live.instrument_universe` alone (selector-only), or both; stating neither is a
+config error. A `live.instrument_universe` is resolved from the catalog the
 initialized exchange connector publishes, refreshed at the declared cadence,
 and logged with a deterministic `sha256:` snapshot identity. Instruments that
 leave the selector are retained only while this strategy still owns a position
@@ -473,7 +474,8 @@ adopted, cancelled, flattened, or used to halt all trading.
 With explicit instruments, backtest runs the fixed strategy snapshot. A
 selector-only backtest resolves the same universe policy from local candles and
 preserved product metadata. A live run resolves current trading members from
-the venue catalog; it does not rewrite the verified historical run.
+the venue catalog; it does not rewrite the verified historical run. Until the
+first catalog read, a selector-only strategy shows no instruments in the console.
 
 `live.instrument_universe.asset_classes` is optional and defaults to `["crypto"]`.
 Allowed values are `crypto`, `equity`, and `commodity`; any non-empty combination,
@@ -943,10 +945,13 @@ manifest and compares the engine version string and strategy source digest.
 When the manifest contains a resolved `spec` object, it also compares strategy
 parameters, per-instrument parameters, the inline schedule, fixed historical
 instruments, timeframe, informative series, history budgets, event timing and calendar. A mismatch in those checked values refuses
-startup.
+startup. A selector-only strategy has no fixed list to compare; its selector's
+membership policy (every field except `refresh_interval_seconds`, which decides
+no historical member) is compared instead, so a fixed run cannot verify a
+selector-only document, or the reverse.
 
 The comparison does **not** cover every computed fingerprint component. Margin
-and live universe and order-policy declarations are not compared to the saved run,
+and the live refresh interval and order-policy declarations are not compared to the saved run,
 and the computed semantic aggregate is not checked against a saved aggregate.
 A manifest without a resolved `spec` object is refused; back-test the bot
 document again. Use a current backtest artifact and review those remaining
@@ -1181,8 +1186,9 @@ Being honest about the edge of the evidence is part of the contract:
   the engine version string (and the build attestation or sealed `candidate.json`
   evidence when present) and the strategy source digest, and requires a resolved
   `spec`, against which it compares parameters, per-instrument parameters,
-  schedule, fixed historical instruments, data requirements and calendar.
-  Margin, the live universe, order policy and the semantic aggregate are not
+  schedule, fixed historical instruments (or a selector-only strategy's
+  membership policy), data requirements and calendar.
+  Margin, the live refresh interval, order policy and the semantic aggregate are not
   compared. A manifest without `spec` is refused.
 - **No field in a verified run names an account**, so this gate does not bind
   the run to an intended account. `verified_run` names an existing backtest

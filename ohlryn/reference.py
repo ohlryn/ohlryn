@@ -20,6 +20,22 @@ _COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
 _PROFILE = ("account", "cost_model", "execution_policy", "mark_policy", "liquidation_policy")
 
 
+def historical_selector(strategy: dict[str, Any]) -> dict[str, Any] | None:
+    """The selector a strategy's reference cohort is drawn from, if it has one.
+
+    A strategy stating a fixed list is referenced on that list; its live
+    selector only says what it trades today. One stating no list is referenced
+    on the cohort its selector describes.
+    """
+
+    if "instrument_universe" in strategy:
+        return strategy["instrument_universe"]
+    live = strategy.get("live") or {}
+    if "instruments" not in strategy and "instrument_universe" in live:
+        return live["instrument_universe"]
+    return None
+
+
 def build_reference_identity(
     bot_document: dict[str, Any], runtime_id: str, strategy_id: str
 ) -> dict[str, Any]:
@@ -30,6 +46,9 @@ def build_reference_identity(
     if len(matches) != 1:
         raise ValueError("reference-strategy-not-unique")
     strategy = deepcopy(matches[0])
+    selector = historical_selector(strategy)
+    if selector is not None:
+        strategy["instrument_universe"] = deepcopy(selector)
     requirements = strategy_data_requirements(strategy)
     strategy.update(
         timeframe=requirements.primary_timeframe,

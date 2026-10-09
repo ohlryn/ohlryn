@@ -227,8 +227,16 @@ funding 비용이 켜진 config는 필요한 perpetual의 실제 funding 정산�
 
 ## 과거 종목 분류 준비
 
-selector-only 백테스트에는 봉 외에 로컬 분류 증거가 필요합니다.
-공개 Binance USDⓈ-M exchangeInfo를 별도로 저장합니다.
+selector-only 백테스트에는 봉 외에 로컬 분류 증거가 필요합니다. `ohlryn download`가
+이를 함께 기록합니다. USDⓈ-M 무기한 선물이 포함된 Binance download(종목 지정,
+`--config`, `--all`)는 봉 job이 이미 읽은 exchangeInfo를 데이터 디렉터리와 venue마다
+한 번 저장합니다. 저장된 관측에 없는 종목 분류가 생길 때만 저장하므로, 반복
+download가 이력을 키우거나 selector receipt가 기록하는 snapshot 목록을 바꾸지 않습니다.
+이때는 `unchanged`로 표시합니다. 실패하거나 저장된 증거와 분류가 충돌하면 봉은 남기고
+아무것도 쓰지 않은 채 `1`로 종료합니다. `--no-universe-metadata`로 건너뛸 수 있으며
+`--no-instrument-metadata`와는 별개입니다.
+
+봉 없이 관측만 저장하거나 보관한 응답을 가져오려면 전용 명령을 씁니다.
 
 ```sh
 ohlryn download-universe-metadata --data /path/to/data

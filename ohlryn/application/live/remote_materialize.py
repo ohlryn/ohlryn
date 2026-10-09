@@ -169,9 +169,15 @@ def verify_capsule_over_ssh(
     *,
     capsule_digest: str,
     config_document: str,
+    universe_membership: str | None = None,
     progress: CandidateProgress | None = None,
 ) -> dict:
-    """Prepare server data and attest installation/imports, never performance."""
+    """Prepare server data and attest installation/imports, never performance.
+
+    ``universe_membership`` names the capsule document holding the members the
+    candidate's selector-only strategies resolved to locally. The server
+    prepares exactly those, with no history of its own to resolve them from.
+    """
     capsule = read_artifact(capsule_directory / "capsule.json")
     if capsule["digest"] != capsule_digest:
         raise ValueError("capsule differs from reviewed identity")
@@ -240,6 +246,14 @@ def verify_capsule_over_ssh(
             config,
             "--data",
             (server.root / "data").as_posix(),
+            *(
+                ()
+                if universe_membership is None
+                else (
+                    "--universe-membership",
+                    (release / "payload" / universe_membership).as_posix(),
+                )
+            ),
         )
         if progress:
             prepared = run_streamed(

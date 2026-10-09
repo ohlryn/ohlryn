@@ -18,8 +18,12 @@ from threading import Event, Lock, Thread
 
 from ohlryn.application.live.candidate_progress import emit_event
 from ohlryn.backtest.data_paths import resolve_data_file, resolve_series_file
-from ohlryn.config import load_backtest_spec_file, parse_jsonc
+from ohlryn.config import load_backtest_spec, load_backtest_spec_file, parse_jsonc
 from ohlryn.strategy_data import strategy_data_requirements
+
+#: Where a candidate capsule carries the members its selector-only strategies
+#: were resolved to, so a host without that history prepares the same ones.
+UNIVERSE_MEMBERSHIP_DOCUMENT = "candidate/universe-membership.json"
 
 #: Instruments checked at once, on a venue whose request budget every download in
 #: the process shares. There the budget, not this, bounds how fast the venue is
@@ -53,8 +57,36 @@ def _moment(value: object) -> datetime:
     return moment.replace(tzinfo=UTC) if moment.tzinfo is None else moment.astimezone(UTC)
 
 
+def _selector_only(document: Mapping[str, object]) -> list[str]:
+    """Strategies whose only instrument declaration is a live selector."""
+
+    strategies = document.get("strategies")
+    return [
+        entry["id"]
+        for entry in (strategies if isinstance(strategies, list) else [])
+        if isinstance(entry, dict)
+        and "instruments" not in entry
+        and isinstance(entry.get("live"), dict)
+        and "instrument_universe" in entry["live"]
+    ]
+
+
+def universe_membership(document: dict, *, data_dir: Path) -> dict[str, list[str]]:
+    """Each selector-only strategy's members, resolved once from local evidence.
+
+    Empty when every strategy states a fixed list, so such a candidate carries
+    nothing it did not carry before.
+    """
+
+    selector_only = _selector_only(document)
+    if not selector_only:
+        return {}
+    spec = load_backtest_spec(json.dumps(document), data_dir=data_dir)
+    return {strategy: list(spec.universe_membership[strategy]) for strategy in selector_only}
+
+
 def _requirements(
-    document: dict,
+    document: dict, membership: Mapping[str, Sequence[str]]
 ) -> tuple[list[tuple[str, str]], set[str], list[set[str]], set[str]]:
     """What to read, plus which instruments a live exchange universe covers.
 
@@ -62,8 +94,9 @@ def _requirements(
     tolerable. A strategy declaring ``live.instrument_universe`` trades whatever
     the exchange lists as trading when it runs, so its fixed ``instruments`` are
     a historical snapshot: one the exchange no longer carries can never be
-    traded live. Every other strategy needs each of its instruments for its
-    backtest to mean anything.
+    traded live. A selector-only strategy's members are that snapshot too, read
+    from its resolved ``membership``. Every other strategy needs each of its
+    instruments for its backtest to mean anything.
     """
 
     candles: set[tuple[str, str]] = set()
@@ -76,7 +109,11 @@ def _requirements(
         requirements = strategy_data_requirements(entry)
         live = entry.get("live") or {}
         timeframes = requirements.timeframes
-        pairs = {_instrument_id(item) for item in entry["instruments"]}
+        pairs = (
+            {_instrument_id(item) for item in entry["instruments"]}
+            if "instruments" in entry
+            else set(membership[entry["id"]])
+        )
         if live.get("instrument_universe"):
             universes.append(pairs)
         else:
@@ -195,12 +232,17 @@ def prepare_candidate_data(
     snapshot_dir: Path | None = None,
     acquire: bool = True,
     as_of: datetime | None = None,
+    universe_membership: Mapping[str, Sequence[str]] | None = None,
 ) -> dict[str, object]:
     """Fill missing closed candles/funding and fingerprint exact stored files.
 
     Progress goes to stderr; stdout belongs to the CLI's one JSON result.
     A changed file means a changed candidate input, even when the capsule is
-    unchanged. The five-minute grace avoids requesting a just-closed candle
+    unchanged. A selector-only strategy prepares ``universe_membership`` when
+    given (a host without the history it was resolved from), else what
+    ``data_dir`` resolves it to; its preserved classification observations are
+    inputs too, since a backtest of the snapshot resolves its members from
+    them. The five-minute grace avoids requesting a just-closed candle
     before the public source has published it.
 
     On Binance every download of the run shares one client and one
@@ -215,6 +257,7 @@ def prepare_candidate_data(
             snapshot_dir=snapshot_dir,
             acquire=acquire,
             as_of=as_of,
+            universe_membership=universe_membership,
             stack=stack,
         )
 
@@ -226,12 +269,18 @@ def _prepare_candidate_data(
     snapshot_dir: Path | None,
     acquire: bool,
     as_of: datetime | None,
+    universe_membership: Mapping[str, Sequence[str]] | None,
     stack: ExitStack,
 ) -> dict[str, object]:
-    spec = load_backtest_spec_file(config)
     document = parse_jsonc(config.read_text(encoding="utf-8"))
     if not isinstance(document, dict):
         raise ValueError("candidate document must be an object")
+    selector_only = _selector_only(document)
+    spec = (
+        load_backtest_spec_file(config, data_dir=data_dir, universe_membership=universe_membership)
+        if selector_only
+        else load_backtest_spec_file(config)
+    )
     venue = spec.data["exchange"]
     market_type = spec.data["market_type"]
     acquire = acquire and market_type == "crypto" and venue in {"binance", "bybit"}
@@ -251,7 +300,9 @@ def _prepare_candidate_data(
     start = (
         _moment(spec.data["start"]) if "start" in spec.data else datetime(2017, 1, 1, tzinfo=UTC)
     )
-    candles, funded, universes, fixed = _requirements(document)
+    candles, funded, universes, fixed = _requirements(
+        document, spec.universe_membership if selector_only else {}
+    )
     # Only an instrument no fixed strategy needs may be left out, and only on
     # positive evidence that nothing can fill it (see ``unfillable`` below).
     skippable = set().union(*universes) - fixed
@@ -476,6 +527,10 @@ def _prepare_candidate_data(
             total=None,
             status="excluded",
         )
+    if selector_only:
+        from ohlryn.instrument_classification import universe_metadata_folder
+
+        paths.update(universe_metadata_folder(data_dir, venue).glob("*.json"))
     files: dict[str, str] = {}
     _progress(
         f"data: freezing {len(paths)} input files",

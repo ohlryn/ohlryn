@@ -28,6 +28,7 @@ from ohlryn.acquisition import (
 )
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.cli import main
+from ohlryn.instrument_classification import UniverseMetadataRecord
 
 
 def _snapshot(pair: str = "BTC/USDT") -> InstrumentSnapshot:
@@ -88,7 +89,21 @@ def instruments(monkeypatch):
 
 
 @pytest.fixture
-def calls(monkeypatch, instruments):
+def universe(monkeypatch):
+    """Record each universe-metadata job; the stand-in classifies nothing new."""
+
+    recorded: list[dict] = []
+
+    def download(**kwargs):
+        recorded.append(kwargs)
+        return UniverseMetadataRecord(None, 0)
+
+    monkeypatch.setattr("ohlryn.acquisition.download_binance_universe_metadata", download)
+    return recorded
+
+
+@pytest.fixture
+def calls(monkeypatch, instruments, universe):
     """Record what the command asked the downloader for."""
 
     recorded: list[dict] = []
@@ -337,7 +352,7 @@ def test_a_refused_pair_is_skipped_rather_than_ending_the_run(monkeypatch, capsy
 
 
 @pytest.fixture
-def venue_calls(monkeypatch, instruments):
+def venue_calls(monkeypatch, instruments, universe):
     """Record which venue downloader the command reached for."""
 
     recorded: list[dict] = []
@@ -842,3 +857,212 @@ def test_funding_failure_preserves_downloaded_candles_and_reports_partial(
         == 1
     )
     assert len(calls[0]) == 1
+
+
+# --------------------------------------------------------------------------
+# The product classifications a selector-only strategy resolves offline
+# --------------------------------------------------------------------------
+
+
+def _listing(*pairs: tuple[str, str], server_time: int = 1) -> dict:
+    rows = [
+        {
+            "symbol": f"{base}USDT",
+            "baseAsset": base,
+            "quoteAsset": "USDT",
+            "marginAsset": "USDT",
+            "contractType": contract,
+            "underlyingType": "EQUITY" if contract == "TRADIFI_PERPETUAL" else "COIN",
+        }
+        for base, contract in pairs
+    ]
+    return {"serverTime": server_time, "symbols": rows}
+
+
+@pytest.fixture
+def listings(monkeypatch, calls):
+    """Serve exchangeInfo responses to the real recording path, counting requests."""
+
+    from ohlryn.acquisition.binance import download_binance_universe_metadata
+
+    served: list[dict] = []
+    asked: list[str] = []
+
+    def exchange_info(client, *, market, symbol, policy):
+        asked.append(market.value)
+        if isinstance(served[0], Exception):
+            raise served[0]
+        return served[0] if len(served) == 1 else served.pop(0)
+
+    class Client:
+        def close(self) -> None:
+            pass
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.download_binance_universe_metadata", download_binance_universe_metadata
+    )
+    monkeypatch.setattr("ohlryn.acquisition.binance._exchange_info", exchange_info)
+    monkeypatch.setattr("ohlryn.acquisition.binance.open_client", lambda policy: Client())
+    return served, asked
+
+
+def _perpetual_download(root: Path, *extra: str) -> int:
+    return main(
+        [
+            "download",
+            "--pair",
+            "BTC/USDT:USDT",
+            "--timeframe",
+            "1d",
+            "--start",
+            "2025-03-01",
+            "--data",
+            str(root),
+            "--no-instrument-metadata",
+            *extra,
+        ]
+    )
+
+
+def _stored(root: Path) -> list[Path]:
+    return sorted((root / "binance/futures/universe-metadata").glob("*.json"))
+
+
+def test_a_perpetual_download_preserves_classifications_it_did_not_have(
+    listings, tmp_path, capsys
+) -> None:
+    served, asked = listings
+    served.append(_listing(("BTC", "PERPETUAL"), ("AAPL", "TRADIFI_PERPETUAL")))
+
+    assert _perpetual_download(tmp_path) == 0
+
+    assert asked == ["usd-m-futures"]
+    assert len(_stored(tmp_path)) == 1
+    assert "universe metadata: 2 new classifications ->" in capsys.readouterr().out
+
+
+def test_a_response_that_classifies_nothing_new_is_not_stored_again(
+    listings, tmp_path, capsys
+) -> None:
+    # Consecutive responses differ in serverTime alone; storing each would grow
+    # the history and move every selector receipt that lists the snapshots.
+    served, _ = listings
+    served.append(_listing(("BTC", "PERPETUAL"), server_time=1))
+    assert _perpetual_download(tmp_path) == 0
+    first = _stored(tmp_path)
+    capsys.readouterr()
+
+    served[:] = [_listing(("BTC", "PERPETUAL"), server_time=2)]
+    assert _perpetual_download(tmp_path) == 0
+
+    assert _stored(tmp_path) == first
+    assert "universe metadata: unchanged" in capsys.readouterr().out
+
+
+def test_a_newly_listed_perpetual_adds_one_observation(listings, tmp_path, capsys) -> None:
+    served, _ = listings
+    served.append(_listing(("BTC", "PERPETUAL")))
+    assert _perpetual_download(tmp_path) == 0
+    capsys.readouterr()
+
+    served[:] = [_listing(("BTC", "PERPETUAL"), ("NEW", "PERPETUAL"), server_time=2)]
+    assert _perpetual_download(tmp_path) == 0
+
+    assert len(_stored(tmp_path)) == 2
+    assert "universe metadata: 1 new classifications ->" in capsys.readouterr().out
+
+
+def test_a_conflicting_classification_is_refused_rather_than_stored(
+    listings, tmp_path, capsys
+) -> None:
+    served, _ = listings
+    served.append(_listing(("BTC", "PERPETUAL")))
+    assert _perpetual_download(tmp_path) == 0
+    first = _stored(tmp_path)
+    capsys.readouterr()
+
+    served[:] = [_listing(("BTC", "TRADIFI_PERPETUAL"), server_time=2)]
+    code = _perpetual_download(tmp_path)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "3 candles" in captured.out
+    assert "universe metadata error: conflicting universe classification for BTC" in captured.err
+    assert _stored(tmp_path) == first
+
+
+def test_an_unanswered_listing_keeps_the_candles_and_reports_partial(
+    listings, tmp_path, capsys
+) -> None:
+    served, _ = listings
+    served.append(AcquisitionError("exchangeInfo refused"))
+
+    code = _perpetual_download(tmp_path)
+
+    captured = capsys.readouterr()
+    assert code == 1
+    assert "3 candles" in captured.out
+    assert "universe metadata error: exchangeInfo refused" in captured.err
+    assert _stored(tmp_path) == []
+
+
+def test_the_universe_pass_can_be_declined(listings, tmp_path, capsys) -> None:
+    served, asked = listings
+    served.append(_listing(("BTC", "PERPETUAL")))
+
+    assert _perpetual_download(tmp_path, "--no-universe-metadata") == 0
+
+    assert asked == []
+    assert _stored(tmp_path) == []
+    assert "universe" not in capsys.readouterr().out
+
+
+def test_a_spot_or_non_binance_download_records_no_universe(calls, universe, venue_calls) -> None:
+    assert (
+        main(["download", "--pair", "BTC/USDT", "--timeframe", "1d", "--start", "2025-03-01"]) == 0
+    )
+    for source in ("bybit", "okx"):
+        main(
+            [
+                "download",
+                "--source",
+                source,
+                "--pair",
+                "BTC/USDT:USDT",
+                "--timeframe",
+                "1d",
+                "--start",
+                "2025-03-01",
+                "--no-instrument-metadata",
+            ]
+        )
+    assert universe == []
+
+
+def test_config_and_all_record_one_universe_per_destination(
+    tmp_path, calls, universe, monkeypatch
+) -> None:
+    import json
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.binance._universe.historical_binance_pairs",
+        lambda **kwargs: ("OLD/USDT:USDT", "NEW/USDT:USDT"),
+    )
+    assert main(["download", "--all", "--timeframe", "1d", "--start", "2025-03-01"]) == 0
+    assert len(universe) == 1
+    universe.clear()
+
+    document = {
+        "data": {"exchange": "binance", "start": "2025-03-01", "end": "2025-04-01"},
+        "cost_model": {"funding": False},
+        "strategies": [
+            {"id": "a", "instruments": ["BTC/USDT:USDT"], "timeframe": "1d"},
+            {"id": "b", "instruments": ["ETH/USDT:USDT"], "timeframe": "1h"},
+        ],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(document))
+    assert main(["download", "--config", str(path), "--data", str(tmp_path / "data")]) == 0
+    assert [(call["data_dir"], call["venue"]) for call in universe] == [
+        (tmp_path / "data", "binance")
+    ]

@@ -143,7 +143,13 @@ def test_private_progress_keeps_candidate_data_stdout_as_one_json_result(
     monkeypatch.setenv("OHLRYN_PROGRESS", "jsonl")
     assert (
         run_candidate_data_command(
-            Namespace(config=config, data=data_dir, snapshot=None, no_download=True)
+            Namespace(
+                config=config,
+                data=data_dir,
+                snapshot=None,
+                no_download=True,
+                universe_membership=None,
+            )
         )
         == 0
     )
@@ -1069,3 +1075,168 @@ def test_a_later_build_the_same_day_asks_the_exchange_for_no_funding(
     assert len(funding(first_requests)) == len(pairs)
     assert funding(later_requests) == []
     assert len(result["files"]) == 2 * len(pairs)
+
+
+# --------------------------------------------------------------------------
+# A selector-only strategy: members come from local evidence or the capsule
+# --------------------------------------------------------------------------
+
+
+def _selector_only_config(tmp_path: Path) -> Path:
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps(
+            {
+                "account": {
+                    "settlement_currency": "USDT",
+                    "initial_cash": 1000,
+                    "margin": {"policy": "cross", "short_enabled": False},
+                },
+                "cost_model": {"commission": 0.0006, "slippage": 0.0002, "funding": False},
+                "execution_policy": {"event_order": "candle_event_order_v1"},
+                "mark_policy": "position_worst",
+                "liquidation_policy": 0.005,
+                "data": {"exchange": "binance"},
+                "strategies": [
+                    {
+                        "id": "selector",
+                        "class_name": "Anything",
+                        "timeframe": "1d",
+                        "calendar": "always_open",
+                        "live": {"instrument_universe": _UNIVERSE},
+                    }
+                ],
+            }
+        )
+    )
+    return config
+
+
+def _history(data_dir: Path, *bases: str) -> None:
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    for base in bases:
+        path = resolve_candle_destination(
+            f"{base}/USDT:USDT", "1d", data_dir=data_dir, venue="binance"
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        pd.DataFrame(
+            {
+                "date": pd.date_range("2024-01-01", periods=2, freq="1D", tz="UTC"),
+                **{name: [1.0, 1.0] for name in ("open", "high", "low", "close", "volume")},
+            }
+        ).to_feather(path)
+    store_binance_universe_metadata(
+        {
+            "symbols": [
+                {
+                    "symbol": f"{base}USDT",
+                    "baseAsset": base,
+                    "quoteAsset": "USDT",
+                    "marginAsset": "USDT",
+                    "contractType": "PERPETUAL",
+                    "underlyingType": "COIN",
+                }
+                for base in bases
+            ]
+        },
+        data_dir=data_dir,
+    )
+
+
+def test_a_selector_only_candidate_snapshots_its_members_and_their_classifications(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.application.live.candidate_data import universe_membership
+    from ohlryn.config import parse_jsonc
+
+    config = _selector_only_config(tmp_path)
+    data_dir = tmp_path / "data"
+    _history(data_dir, "BTC", "ETH")
+    frozen = tmp_path / "frozen"
+
+    result = prepare_candidate_data(config, data_dir=data_dir, snapshot_dir=frozen, acquire=False)
+
+    metadata = [name for name in result["files"] if "/universe-metadata/" in name]
+    assert sorted(set(result["files"]) - set(metadata)) == [
+        "binance/futures/BTC_USDT_USDT-1d-futures.feather",
+        "binance/futures/ETH_USDT_USDT-1d-futures.feather",
+    ]
+    assert len(metadata) == 1
+    assert all((frozen / name).is_file() for name in result["files"])
+    # The snapshot alone resolves the same members a backtest of it will run.
+    document = parse_jsonc(config.read_text())
+    assert universe_membership(document, data_dir=frozen) == {
+        "selector": ["BTC/USDT:USDT", "ETH/USDT:USDT"]
+    }
+
+
+def test_a_new_classification_observation_changes_the_candidate_identity(
+    tmp_path: Path,
+) -> None:
+    from ohlryn.instrument_classification import store_binance_universe_metadata
+
+    config = _selector_only_config(tmp_path)
+    data_dir = tmp_path / "data"
+    _history(data_dir, "BTC")
+    before = prepare_candidate_data(config, data_dir=data_dir, acquire=False)["data_digest"]
+    store_binance_universe_metadata(
+        {
+            "serverTime": 2,
+            "symbols": [
+                {
+                    "symbol": "BTCUSDT",
+                    "baseAsset": "BTC",
+                    "quoteAsset": "USDT",
+                    "marginAsset": "USDT",
+                    "contractType": "PERPETUAL",
+                }
+            ],
+        },
+        data_dir=data_dir,
+    )
+
+    after = prepare_candidate_data(config, data_dir=data_dir, acquire=False)["data_digest"]
+
+    assert before != after
+
+
+def test_a_host_without_history_prepares_the_members_it_is_given(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # A fresh server has no candles and no classifications to resolve the
+    # selector from; the capsule's membership is the whole answer.
+    config = _selector_only_config(tmp_path)
+    asked: list[str] = []
+
+    def candle(pair, timeframe, *, data_dir, venue, as_of, start, download=None):
+        asked.append(pair)
+        if pair == _GONE_PAIR:
+            segments, gaps = _unlisted(pair)
+            return SimpleNamespace(
+                frame=pd.DataFrame({"date": []}),
+                complete=False,
+                written=False,
+                unavailable_segments=segments,
+                remaining_gaps=gaps,
+                source_answered_gaps=False,
+            )
+        path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame = pd.DataFrame({"date": [pd.Timestamp("2024-01-01", tz="UTC")], "close": [1.0]})
+        frame.to_feather(path)
+        return SimpleNamespace(frame=frame, complete=True, written=True)
+
+    monkeypatch.setattr("ohlryn.application.live.candidate_data.ensure_candle_coverage", candle)
+
+    result = prepare_candidate_data(
+        config,
+        data_dir=tmp_path / "server-data",
+        as_of=datetime(2024, 1, 2, tzinfo=UTC),
+        universe_membership={"selector": [_LIVE_PAIR, _GONE_PAIR]},
+    )
+
+    assert sorted(asked) == sorted([_LIVE_PAIR, _GONE_PAIR])
+    # Every member is a historical snapshot member, so an unlisted one is
+    # excluded rather than failing the candidate.
+    assert list(result["files"]) == ["binance/futures/BTC_USDT_USDT-1d-futures.feather"]

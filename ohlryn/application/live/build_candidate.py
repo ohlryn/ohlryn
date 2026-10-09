@@ -25,6 +25,10 @@ from pathlib import Path
 from typing import Any
 
 from ohlryn.application.live.bot_document import assemble_bot_document, bot_document_bytes
+from ohlryn.application.live.candidate_data import (
+    UNIVERSE_MEMBERSHIP_DOCUMENT,
+    universe_membership,
+)
 from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
 from ohlryn.application.live.deploy import BotDeployment, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
@@ -146,6 +150,20 @@ def _build_candidate_for_bot(
     workspace = document["workspace"]["path"]
     if not isinstance(workspace, str):
         raise LiveConfigError(f"bots.{bot.name}'s assembled workspace path is invalid")
+    local_data = resolve_ohlryn_root("local", anchor=bot.repository).data
+    # A selector-only strategy's members are resolved here, from this machine's
+    # history, and travel in the capsule: the server prepares the same members
+    # without the evidence they were resolved from.
+    membership = universe_membership(document, data_dir=local_data)
+    membership_documents = (
+        {
+            UNIVERSE_MEMBERSHIP_DOCUMENT: (
+                json.dumps(membership, indent=2, sort_keys=True) + "\n"
+            ).encode("utf-8")
+        }
+        if membership
+        else {}
+    )
 
     # The host materializer requires a canonical managed root. On macOS,
     # tempfile may otherwise return /tmp even though it resolves to /private/tmp.
@@ -195,7 +213,11 @@ def _build_candidate_for_bot(
             target=target,
             source_roots=[workspace],
             documents=[],
-            document_bytes={document_name: bot_document_bytes(document), **extra_documents},
+            document_bytes={
+                document_name: bot_document_bytes(document),
+                **membership_documents,
+                **extra_documents,
+            },
             dependency_project=dependency_project,
         )
         capsule = read_artifact(staged_capsule / "capsule.json")
@@ -211,7 +233,11 @@ def _build_candidate_for_bot(
                 target=runtime_target(),
                 source_roots=[workspace],
                 documents=[],
-                document_bytes={document_name: bot_document_bytes(document), **extra_documents},
+                document_bytes={
+                    document_name: bot_document_bytes(document),
+                    **membership_documents,
+                    **extra_documents,
+                },
                 dependency_project=dependency_project,
             )
             execution = read_artifact(staged_local / "capsule.json")
@@ -236,10 +262,15 @@ def _build_candidate_for_bot(
             "--config",
             str(release / "payload" / document_name),
             "--data",
-            str(resolve_ohlryn_root("local", anchor=bot.repository).data),
+            str(local_data),
             "--snapshot",
             str(frozen_data),
             "--no-download",
+            *(
+                ("--universe-membership", str(release / "payload" / UNIVERSE_MEMBERSHIP_DOCUMENT))
+                if membership
+                else ()
+            ),
         ]
         if progress:
             prepared = run_streamed(
@@ -335,6 +366,8 @@ def _build_candidate_for_bot(
         verification = None
         if server is not None:
             verify_kwargs = {"capsule_digest": capsule["digest"], "config_document": document_name}
+            if membership:
+                verify_kwargs["universe_membership"] = UNIVERSE_MEMBERSHIP_DOCUMENT
             if progress:
                 verify_kwargs["progress"] = progress
             check = verify_capsule_over_ssh(server, capsule_directory, **verify_kwargs)

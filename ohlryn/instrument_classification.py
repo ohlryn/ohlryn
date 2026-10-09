@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -92,7 +93,7 @@ def _digest(payload: object) -> str:
     return hashlib.sha256(body.encode("utf-8")).hexdigest()
 
 
-def _folder(data_dir: Path, venue: str) -> Path:
+def universe_metadata_folder(data_dir: Path, venue: str) -> Path:
     if not venue or Path(venue).name != venue or venue in {".", ".."}:
         raise ValueError("venue must name one local source directory")
     return data_dir / venue / "futures" / "universe-metadata"
@@ -107,7 +108,7 @@ def store_binance_universe_metadata(
 ) -> Path:
     """Preserve a complete raw exchangeInfo response, without replacing history."""
     _payload_classes(payload)
-    path = _folder(data_dir, venue) / f"{_digest(payload)}.json"
+    path = universe_metadata_folder(data_dir, venue) / f"{_digest(payload)}.json"
     if path.exists():
         _read(path)
         return path
@@ -130,6 +131,48 @@ def store_binance_universe_metadata(
     finally:
         partial.unlink(missing_ok=True)
     return path
+
+
+@dataclass(frozen=True)
+class UniverseMetadataRecord:
+    """What one observation added: ``path`` is ``None`` when it added nothing."""
+
+    path: Path | None
+    added: int
+
+
+def record_binance_universe_metadata(
+    payload: Mapping[str, Any],
+    *,
+    data_dir: Path,
+    venue: str = "binance",
+    observed_at: datetime | None = None,
+) -> UniverseMetadataRecord:
+    """Preserve an observation only when it adds classification evidence.
+
+    Two consecutive responses differ in ``serverTime`` and in rows nobody
+    classifies by, so storing each would grow the history by a megabyte per
+    download and move every selector receipt that lists the snapshots. A pair
+    already classified the same way, or one this response leaves unknown, adds
+    nothing. A conflicting class is refused before it can poison later reads.
+    """
+
+    incoming = _payload_classes(payload)
+    known, _ = read_universe_classifications(data_dir=data_dir, venue=venue)
+    added = [
+        pair
+        for pair, classification in incoming.items()
+        if pair not in known or (classification is not None and known[pair] != classification)
+    ]
+    conflicting = sorted(pair for pair in added if known.get(pair) is not None)
+    if conflicting:
+        raise ValueError(f"conflicting universe classification for {', '.join(conflicting)}")
+    if not added:
+        return UniverseMetadataRecord(None, 0)
+    path = store_binance_universe_metadata(
+        payload, data_dir=data_dir, venue=venue, observed_at=observed_at
+    )
+    return UniverseMetadataRecord(path, len(added))
 
 
 def _read(path: Path) -> Mapping[str, Any]:
@@ -164,7 +207,7 @@ def read_universe_classifications(
     classes: dict[str, str | None] = {}
     evidence: dict[str, list[str]] = {}
     snapshots: list[dict[str, str]] = []
-    for path in sorted(_folder(data_dir, venue).glob("*.json")):
+    for path in sorted(universe_metadata_folder(data_dir, venue).glob("*.json")):
         record = _read(path)
         snapshots.append(
             {

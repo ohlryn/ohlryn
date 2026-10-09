@@ -100,7 +100,9 @@ You can leave these fields out when their defaults fit your run:
 | `strategies[].pair_params` | No per-instrument overrides |
 | `strategies[].parameter_schedule` | No scheduled changes |
 
-Every strategy still needs `id`, `class_name`, `instruments`, and `timeframe`.
+Every strategy still needs `id`, `class_name`, `timeframe`, and either
+`instruments` or a `live.instrument_universe` selector (see historical
+instrument discovery in the [field reference](../backtest-config-reference.md)).
 
 To cap leverage, forbid short fills, change capital shares or parameters, or
 schedule changes, see [Advanced settings](advanced.md).

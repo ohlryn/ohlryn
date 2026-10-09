@@ -209,20 +209,36 @@ def resolve_backtest_document(
 
 
 def load_backtest_spec_file(
-    path: Path, *, strategy_ids: Sequence[str] | None = None, data_dir: Path | None = None
+    path: Path,
+    *,
+    strategy_ids: Sequence[str] | None = None,
+    data_dir: Path | None = None,
+    universe_membership: Mapping[str, Sequence[str]] | None = None,
 ) -> BacktestSpec:
     """Resolve schedules and historical selectors using the effective data root.
 
     Pass the same ``data_dir`` to execution when overriding the local root.
     An omitted location uses the config's project/Ohlryn local root.
+    ``universe_membership`` names each selector-only strategy's members as
+    already resolved elsewhere, such as where a candidate was built, and reads
+    no local history.
     """
 
     resolved = resolve_backtest_document(path, strategy_ids=strategy_ids)
-    if data_dir is None and _needs_historical_discovery(resolved.document):
+    if (
+        data_dir is None
+        and universe_membership is None
+        and _needs_historical_discovery(resolved.document)
+    ):
         from ohlryn.application.root import resolve_ohlryn_root
 
         data_dir = resolve_ohlryn_root("local", anchor=path).data
-    return _load_backtest_document(resolved.document, resolved.schedule_sources, data_dir=data_dir)
+    return _load_backtest_document(
+        resolved.document,
+        resolved.schedule_sources,
+        data_dir=data_dir,
+        universe_membership=universe_membership,
+    )
 
 
 def load_backtest_spec_files(
@@ -459,11 +475,57 @@ def parse_jsonc(text: str) -> object:
     return parsed
 
 
-def load_backtest_spec(text: str, *, data_dir: Path | None = None) -> BacktestSpec:
-    """Resolve one JSONC document; selector discovery uses data_dir or the local root."""
+def load_backtest_spec(
+    text: str,
+    *,
+    data_dir: Path | None = None,
+    universe_membership: Mapping[str, Sequence[str]] | None = None,
+) -> BacktestSpec:
+    """Resolve one JSONC document; selector discovery uses data_dir or the local root.
+
+    ``universe_membership`` replaces discovery, as in ``load_backtest_spec_file``.
+    """
 
     config = _require_object(parse_jsonc(text), "complete config")
-    return _load_backtest_document(config, {}, data_dir=data_dir)
+    return _load_backtest_document(
+        config, {}, data_dir=data_dir, universe_membership=universe_membership
+    )
+
+
+#: The one member a selector-only strategy is checked against when a document
+#: is validated without its history. It names no real market.
+_VALIDATION_BASE = "OHLRYNVALIDATION"
+
+
+def validate_backtest_document(text: str) -> None:
+    """Check that the backtest half accepts a document, reading no local data.
+
+    A selector-only strategy's members are resolved from local evidence where
+    a backtest runs; a host that only starts the live half (a server reading
+    its release) has neither that evidence nor a use for it. Each selector is
+    therefore checked against one placeholder member of its own quote, so
+    every other field is still validated as the backtest would read it.
+    """
+
+    config = _require_object(parse_jsonc(text), "complete config")
+    if not _needs_historical_discovery(config):
+        _load_backtest_document(config, {})
+        return
+    from ohlryn.backtest.universe import selector_quote
+
+    membership: dict[str, list[str]] = {}
+    strategies = config.get("strategies")
+    for strategy in strategies if isinstance(strategies, list) else []:
+        if not isinstance(strategy, Mapping) or "instruments" in strategy:
+            continue
+        live = strategy.get("live")
+        if not isinstance(live, Mapping) or "instrument_universe" not in live:
+            continue
+        quote = selector_quote(live["instrument_universe"])
+        membership[_require_text(strategy.get("id"), "strategies item id")] = [
+            f"{_VALIDATION_BASE}/{quote}:{quote}"
+        ]
+    _load_backtest_document(config, {}, universe_membership=membership)
 
 
 def _needs_historical_discovery(config: Mapping[str, Any]) -> bool:
@@ -482,7 +544,7 @@ def _load_backtest_document(
     *,
     data_dir: Path | None = None,
     universe_sources: dict[str, Any] | None = None,
-    universe_membership: dict[str, Any] | None = None,
+    universe_membership: Mapping[str, Sequence[str]] | None = None,
 ) -> BacktestSpec:
     _validate_top_level_fields(config, _COMPLETE_FIELDS)
     if "strategies" not in config:
@@ -492,7 +554,12 @@ def _load_backtest_document(
         raise SpecValidationError("strategies must be an array")
 
     declared = config.get("instruments")
-    if _needs_historical_discovery(config) and universe_sources is None:
+    if _needs_historical_discovery(config) and universe_membership is not None:
+        # Resolved elsewhere (a built candidate); the members are the registry.
+        declared = sorted(
+            {member for members in universe_membership.values() for member in members}
+        )
+    elif _needs_historical_discovery(config) and universe_sources is None:
         from ohlryn.backtest.universe import discover_universes
 
         if data_dir is None:

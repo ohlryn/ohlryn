@@ -258,6 +258,12 @@ klines의 `-1121 Invalid symbol`(상장폐지 계약)이거나 거래소의 현�
 쓰는 종목은 제외하지 않고, 제외하고 남은 종목이 없는 universe
 전략은 실패한다. 제외된 종목은 서버 데이터 지문에 파일을 더하지 않는다.
 
+selector-only 전략은 고정 목록이 없다. build는 로컬 데이터 root의 봉과 보존한 분류 관측으로
+종목을 한 번 해석해 capsule의 `candidate/universe-membership.json`에 담는다. 서버는 그 근거
+이력 없이 정확히 그 종목만 준비하고, 모두 위의 snapshot 종목처럼 다룬다. 로컬 snapshot은
+분류 관측도 고정하므로 새 관측이 생기면 로컬 데이터 지문이 바뀐다. 봇을 시작하는 서버는
+history를 해석하지 않고 문서를 검증한다.
+
 원격 봇은 대상용 capsule도 별도로 만든다. 두 capsule의 엔진 commit·wheel bytes,
 전략 source, bot 문서와 dependency lock은 같아야 한다. 플랫폼에 따라 선택된 의존성과
 capsule digest는 구분해서 보존한다. 서버는 자신의 `<OHLRYN_ROOT>/data`에 부족한

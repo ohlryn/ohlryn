@@ -118,7 +118,14 @@
         "required_history_bars": {"$ref": "../../backtest/v1/common.schema.json#/$defs/requiredHistoryBars"},
         "live": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyLive"}
       },
-      "required": ["id", "class_name", "instruments", "timeframe"],
+      "required": ["id", "class_name", "timeframe"],
+      "anyOf": [
+        {"required": ["instruments"]},
+        {
+          "required": ["live"],
+          "properties": {"live": {"required": ["instrument_universe"]}}
+        }
+      ],
       "additionalProperties": false
     },
     "inlineParameterWindow": {

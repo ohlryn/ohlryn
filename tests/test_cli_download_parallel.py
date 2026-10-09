@@ -9,6 +9,21 @@ from test_cli_download import _result
 
 from ohlryn.acquisition import AcquisitionError
 from ohlryn.cli import main
+from ohlryn.instrument_classification import UniverseMetadataRecord
+
+
+@pytest.fixture(autouse=True)
+def universe(monkeypatch):
+    """A perpetual download plans a universe job; keep it off the network here."""
+
+    recorded = []
+
+    def download(**kwargs):
+        recorded.append(kwargs)
+        return UniverseMetadataRecord(None, 0)
+
+    monkeypatch.setattr("ohlryn.acquisition.download_binance_universe_metadata", download)
+    return recorded
 
 
 def _arguments(*pairs, jobs=2):
@@ -189,7 +204,9 @@ def test_invalid_job_limit_refuses_before_any_acquisition(monkeypatch, workers):
     assert main(_arguments("BTC/USDT", jobs=workers)) == 2
 
 
-def test_metadata_and_funding_are_once_per_pair_across_duplicate_timeframes(monkeypatch, capsys):
+def test_metadata_and_funding_are_once_per_pair_across_duplicate_timeframes(
+    monkeypatch, capsys, universe
+):
     from types import SimpleNamespace
 
     from test_cli_download import _instrument
@@ -236,12 +253,20 @@ def test_metadata_and_funding_are_once_per_pair_across_duplicate_timeframes(monk
     )
     assert fund == ["BTC/USDT:USDT"]
     assert metadata == [["BTC/USDT:USDT"]]
-    assert "4 jobs" in capsys.readouterr().out
+    assert len(universe) == 1
+    # Two candles, one funding, one instrument metadata, one universe.
+    assert "5 jobs" in capsys.readouterr().out
 
 
 def test_actual_binance_jobs_and_metadata_share_single_flight_exchange_info(monkeypatch, tmp_path):
     import httpx
     from _binance_fixtures import FakeBinance
+
+    from ohlryn.acquisition.binance import download_binance_universe_metadata
+
+    monkeypatch.setattr(
+        "ohlryn.acquisition.download_binance_universe_metadata", download_binance_universe_metadata
+    )
 
     fake = FakeBinance(
         archives={},
@@ -295,6 +320,7 @@ def test_actual_binance_jobs_and_metadata_share_single_flight_exchange_info(monk
     )
     assert sum(r.url.path.endswith("exchangeInfo") for r in fake.requests) == 1
     assert len(list(tmp_path.rglob("*-instrument.jsonl"))) == 2
+    assert len(list((tmp_path / "binance/futures/universe-metadata").glob("*.json"))) == 1
 
 
 def test_actual_bybit_jobs_share_the_process_request_budget(monkeypatch, tmp_path):

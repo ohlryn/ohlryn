@@ -1,7 +1,9 @@
 """Compare a proposed live strategy with its published backtest settings.
 
 The order gate requires a manifest with a resolved spec. It compares source
-digest, parameters, the fixed historical instruments, timeframe and calendar.
+digest, parameters, the fixed historical instruments (or, for a selector-only
+strategy, the selector policy that decided its membership), timeframe and
+calendar.
 Nested live settings are recomputed for inspection but are not backtest
 claims, so no stored aggregate or live-only value is attested here.
 
@@ -32,6 +34,7 @@ from __future__ import annotations
 
 import json
 import logging
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -39,7 +42,11 @@ from ohlryn import __version__
 from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.errors import LiveConfigError, LiveVerificationError
 from ohlryn.application.live.fingerprints import resolve_fingerprints
-from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy_settings
+from ohlryn.application.live.shared_config import (
+    InstrumentUniverse,
+    SharedStrategyConfig,
+    strategy_settings,
+)
 from ohlryn.backtest.artifacts import SpecValidationError, current_build_attestation
 
 logger = logging.getLogger("ohlryn.live")
@@ -294,11 +301,33 @@ def _require_resolved_config_match(
     }
     current["instrument_ids"] = list(shared.instrument_ids)
     attested["instrument_ids"] = list(previous.instrument_ids)
+    # A selector-only strategy has no fixed list to compare. The selector policy
+    # that decided its historical membership stands in for it, so a fixed run
+    # cannot verify a selector-only document or the reverse.
+    if not shared.instrument_ids:
+        current["instrument_universe"] = _membership_policy(shared.instrument_universe)
+    if not previous.instrument_ids:
+        attested["instrument_universe"] = _membership_policy(previous.instrument_universe)
     if _canonical(current) != _canonical(attested):
         raise LiveVerificationError(
-            f"strategy {shared.strategy_id!r} resolved parameters or instruments differ "
+            f"strategy {shared.strategy_id!r} resolved parameters, instruments or "
+            "instrument selector differ "
             "from the run that verified it; back-test this bot document again"
         )
+
+
+def _membership_policy(universe: InstrumentUniverse | None) -> dict[str, Any] | None:
+    """The selector fields a backtest resolves membership by.
+
+    How often live re-reads the venue's catalog decides no historical member,
+    so retuning it does not ask for a new backtest.
+    """
+
+    if universe is None:
+        return None
+    policy = asdict(universe)
+    del policy["refresh_interval_seconds"]
+    return policy
 
 
 def _canonical(value: object) -> object:

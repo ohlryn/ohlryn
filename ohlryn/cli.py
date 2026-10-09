@@ -574,6 +574,11 @@ def build_parser() -> argparse.ArgumentParser:
     candidate_data.add_argument("--data", type=Path, required=True)
     candidate_data.add_argument("--snapshot", type=Path)
     candidate_data.add_argument("--no-download", action="store_true")
+    candidate_data.add_argument(
+        "--universe-membership",
+        type=Path,
+        help="JSON of each selector-only strategy's members, as resolved where it was built.",
+    )
     candidate_data.set_defaults(func=run_candidate_data_command)
 
     prune_candidates = subcommands.add_parser(
@@ -792,6 +797,16 @@ def build_parser() -> argparse.ArgumentParser:
             "Acquire only the candles. By default each pair's published price "
             "and quantity increments are recorded beside them, which costs one "
             "further request per pair. Nothing reads them yet."
+        ),
+    )
+    download.add_argument(
+        "--no-universe-metadata",
+        action="store_true",
+        help=(
+            "Do not preserve Binance USDⓈ-M product classifications. By default a "
+            "download with a Binance perpetual records the exchangeInfo it already "
+            "read whenever it classifies a pair the stored history does not, so a "
+            "selector-only strategy can resolve newly listed members offline."
         ),
     )
     download.set_defaults(func=run_download_command)
@@ -2702,11 +2717,17 @@ def run_candidate_data_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.candidate_data import prepare_candidate_data
 
     try:
+        membership = (
+            None
+            if args.universe_membership is None
+            else json.loads(args.universe_membership.read_text(encoding="utf-8"))
+        )
         result = prepare_candidate_data(
             args.config,
             data_dir=args.data,
             snapshot_dir=args.snapshot,
             acquire=not args.no_download,
+            universe_membership=membership,
         )
     except (AcquisitionError, OSError, ValueError, KeyError, TypeError) as exc:
         print(f"candidate-data error: {exc}", file=sys.stderr)

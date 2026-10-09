@@ -303,3 +303,28 @@ def test_malformed_metadata_returns_unavailable_without_crashing_other_strategie
         doc = reference_document()
         doc[field] = value
         assert assess_reference(doc, doc["identity"])[0] == "unavailable"
+
+
+def test_a_selector_only_strategy_is_identified_by_its_selector_and_a_fixed_one_is_not():
+    selector = {
+        "source": "exchange",
+        "quote": "USDT",
+        "contract": "perpetual",
+        "status": "trading",
+        "refresh_interval_seconds": 3600,
+    }
+    fixed = bot_document()
+    fixed["strategies"][0]["live"] = {"instrument_universe": selector}
+    before = build_reference_identity(bot_document(), "bot-a", "strategy-a")
+    # A fixed list is the reference's history; its live selector is not.
+    assert build_reference_identity(fixed, "bot-a", "strategy-a") == before
+
+    selector_only = deepcopy(fixed)
+    del selector_only["strategies"][0]["instruments"]
+    legacy = deepcopy(selector_only)
+    legacy["strategies"][0]["instrument_universe"] = legacy["strategies"][0].pop("live")[
+        "instrument_universe"
+    ]
+    identity = build_reference_identity(selector_only, "bot-a", "strategy-a")
+    assert identity["settings"]["strategy"]["instrument_universe"] == selector
+    assert identity == build_reference_identity(legacy, "bot-a", "strategy-a")

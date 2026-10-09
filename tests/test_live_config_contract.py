@@ -290,6 +290,35 @@ def test_a_run_level_instrument_registry_loads_beside_a_dynamic_strategy(
     assert resolved.strategies[0].instrument_universe is not None
 
 
+@pytest.mark.parametrize("selector", [True, False])
+def test_a_strategy_states_a_fixed_list_a_selector_or_is_refused(
+    tmp_path: Path, selector: bool
+) -> None:
+    """A selector alone is a complete declaration; stating neither is not.
+
+    The selector's historical cohort is resolved from local evidence and its
+    live membership from the venue, so a fixed list beside it is optional.
+    """
+
+    path = _REPOSITORY / "tests" / "fixtures" / "live" / "production-config-contract.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    strategy = document["strategies"][0]
+    del strategy["instruments"]
+    if not selector:
+        del strategy["live"]["instrument_universe"]
+    config_path = tmp_path / "bot.json"
+    config_path.write_text(json.dumps(document), encoding="utf-8")
+
+    assert _validator("live", "v1", "bot-config.schema.json").is_valid(document) is selector
+    if selector:
+        resolved = load_live_run_config(config_path).strategies[0]
+        assert resolved.instrument_ids == ()
+        assert resolved.instrument_universe is not None
+    else:
+        with pytest.raises(LiveConfigError, match="must state instruments or live.instrument"):
+            load_live_run_config(config_path)
+
+
 def test_a_strategy_override_resolves_before_the_bot_default() -> None:
     """The override keeps its own policy while the sibling inherits the bot policy."""
 

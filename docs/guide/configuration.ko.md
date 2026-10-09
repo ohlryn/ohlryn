@@ -96,7 +96,9 @@ runtime 지원 범위는
 | `strategies[].pair_params` | 종목별로 덮어쓸 값 없음 |
 | `strategies[].parameter_schedule` | 날짜에 따른 설정 변경 없음 |
 
-전략마다 `id`, `class_name`, `instruments`, `timeframe`은 반드시 적어야 합니다.
+전략마다 `id`, `class_name`, `timeframe`과 함께 `instruments` 또는
+`live.instrument_universe` selector 중 하나는 반드시 적어야 합니다
+([필드 설명](../backtest-config-reference.md)의 과거 종목 자동 발견 참고).
 
 레버리지 제한, 공매도 체결 금지, 자본 비중·전략 설정값 변경, 날짜별 변경이
 필요하면 [고급 설정](advanced.md)을 보세요. 옵션별 정확한 허용값과 지원 범위는

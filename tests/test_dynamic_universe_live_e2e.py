@@ -304,3 +304,134 @@ def test_a_verified_run_that_states_a_protection_placement_admits_the_live_run(
 
     assert status == 0, output
     assert "orders: enabled" in output
+
+
+def _selector_only(document: dict) -> dict:
+    """The same bot with no fixed list: the selector is the whole declaration."""
+
+    document.pop("instruments", None)
+    del document["strategies"][0]["instruments"]
+    return document
+
+
+def _backtest(tmp_path: Path, document: dict, run_id: str) -> Path:
+    path = tmp_path / f"{run_id}.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    status = main(
+        [
+            "backtest",
+            "--config",
+            str(path),
+            "--output",
+            str(tmp_path / "runs"),
+            "--data",
+            str(tmp_path / "data"),
+            "--run-id",
+            run_id,
+            "--no-report",
+        ]
+    )
+    assert status == 0
+    return tmp_path / "runs" / run_id
+
+
+def test_a_selector_only_bot_backtests_and_opens_orders(tmp_path: Path, capsys) -> None:
+    """No fixed list anywhere: the selector is backtested and verified as such."""
+
+    _candles(tmp_path)
+    _workspace(tmp_path)
+    run = _backtest(tmp_path, _selector_only(_document(tmp_path, orders="disabled")), "verified")
+    manifest = json.loads((run / "manifest.json").read_text(encoding="utf-8"))
+    assert "instrument_ids" not in manifest["spec"]["strategies"][0]
+    assert manifest["spec"]["universe_membership"] == {"dynamic": [_PAIR]}
+    capsys.readouterr()
+
+    enabled = _selector_only(_document(tmp_path, orders="enabled"))
+    enabled["strategies"][0]["live"]["verified_run"] = str(run)
+    path = tmp_path / "bot-enabled.json"
+    path.write_text(json.dumps(enabled), encoding="utf-8")
+
+    status = main(["live", "doctor", "--config", str(path)])
+    output = capsys.readouterr().out
+
+    assert status == 0, output
+    assert "orders: enabled" in output
+
+
+def _verify(tmp_path: Path, document: dict, run: Path, capsys) -> tuple[int, str]:
+    document["strategies"][0]["live"]["verified_run"] = str(run)
+    path = tmp_path / "bot-enabled.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    capsys.readouterr()
+    status = main(["live", "doctor", "--config", str(path)])
+    captured = capsys.readouterr()
+    return status, captured.out + captured.err
+
+
+@pytest.mark.parametrize(
+    ("run_shape", "live_shape"),
+    [("fixed", "selector-only"), ("selector-only", "fixed")],
+)
+def test_a_fixed_run_and_a_selector_only_bot_do_not_verify_each_other(
+    tmp_path: Path, capsys, run_shape: str, live_shape: str
+) -> None:
+    _candles(tmp_path)
+    _workspace(tmp_path)
+
+    def shaped(shape: str, orders: str) -> dict:
+        document = _document(tmp_path, orders=orders)
+        return _selector_only(document) if shape == "selector-only" else document
+
+    run = _backtest(tmp_path, shaped(run_shape, "disabled"), "verified")
+
+    status, output = _verify(tmp_path, shaped(live_shape, "enabled"), run, capsys)
+
+    assert status != 0
+    assert "differ from the run that verified it" in output
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "verifies"),
+    [
+        # How often live re-reads the catalog decides no historical member.
+        ("refresh_interval_seconds", 60, True),
+        # Opting another asset class in changes which members the run had.
+        ("asset_classes", ["crypto", "equity"], False),
+    ],
+)
+def test_only_the_membership_policy_of_a_selector_is_verified(
+    tmp_path: Path, capsys, field: str, value: object, verifies: bool
+) -> None:
+    _candles(tmp_path)
+    _workspace(tmp_path)
+    run = _backtest(tmp_path, _selector_only(_document(tmp_path, orders="disabled")), "verified")
+    enabled = _selector_only(_document(tmp_path, orders="enabled"))
+    enabled["strategies"][0]["live"]["instrument_universe"][field] = value
+
+    status, output = _verify(tmp_path, enabled, run, capsys)
+
+    assert (status == 0) is verifies, output
+    if not verifies:
+        assert "instrument selector differ" in output
+
+
+def test_a_fixed_document_keeps_the_strategy_config_fingerprint_it_had(tmp_path: Path) -> None:
+    """Accepting selector-only documents leaves fixed ones meaning what they did.
+
+    The digest is the one the engine computed for this document before
+    selector-only strategies were accepted (ohlryn ``db12893``).
+    """
+
+    from ohlryn.application.live import load_live_run_config
+    from ohlryn.application.live.fingerprints import resolve_fingerprints
+
+    _workspace(tmp_path)
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(_document(tmp_path, orders="disabled")), encoding="utf-8")
+    strategy = load_live_run_config(path).strategies[0]
+
+    fingerprints = resolve_fingerprints(strategy, tmp_path / "workspace")
+
+    assert fingerprints.strategy_config == (
+        "1de87deea915434b35a1946b892deb83912fa82c342b7c796a641522e51f9609"
+    )

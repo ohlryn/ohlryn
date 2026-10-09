@@ -696,3 +696,58 @@ enabled = false
         )
 
     assert check_deployments(load_deploy_manifest(path)) == []
+
+
+_SELECTOR = {
+    "source": "exchange",
+    "quote": "USDT",
+    "contract": "perpetual",
+    "status": "trading",
+    "refresh_interval_seconds": 300,
+}
+
+
+def _selector_only_deployment(tmp_path: Path) -> Path:
+    path = _deployment(tmp_path)
+    repository = tmp_path / "repository"
+    for name in ("one.json", "two.json"):
+        document = json.loads((repository / name).read_text(encoding="utf-8"))
+        strategy = document["strategies"][0]
+        del strategy["instruments"]
+        strategy["live"]["instrument_universe"] = _SELECTOR
+        (repository / name).write_text(json.dumps(document), encoding="utf-8")
+    return path
+
+
+def test_a_selector_only_bot_assembles_on_a_host_without_its_history(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A server starts the live half from its release, with no history to resolve.
+
+    Its data holds candles but no classification observations, so resolving
+    the selectors there would refuse every selector-only bot at startup.
+    """
+
+    path = _selector_only_deployment(tmp_path)
+    empty = tmp_path / "server-root"
+    empty.mkdir()
+    monkeypatch.setenv("OHLRYN_ROOT", str(empty))
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert all("instruments" not in strategy for strategy in document["strategies"])
+
+
+def test_assembly_still_validates_the_backtest_half_of_a_selector_only_bot(
+    tmp_path: Path,
+) -> None:
+    path = _selector_only_deployment(tmp_path)
+    repository = tmp_path / "repository"
+    document = json.loads((repository / "one.json").read_text(encoding="utf-8"))
+    document["strategies"][0]["required_history_bars"] = -5
+    (repository / "one.json").write_text(json.dumps(document), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    with pytest.raises(LiveConfigError, match="assembled bot 'alpha_bot' is invalid"):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))

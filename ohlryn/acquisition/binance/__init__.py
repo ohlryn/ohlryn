@@ -88,6 +88,10 @@ from ohlryn.acquisition.series import (
 from ohlryn.acquisition.store import empty_candle_frame
 from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
 from ohlryn.data import parse_timeframe
+from ohlryn.instrument_classification import (
+    UniverseMetadataRecord,
+    record_binance_universe_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -337,6 +341,36 @@ def download_binance_instruments(
     finally:
         if owns_client:
             session.close()
+
+
+def download_binance_universe_metadata(
+    *,
+    data_dir: Path,
+    venue: str = BINANCE_VENUE,
+    policy: TransferPolicy | None = None,
+    client: Any | None = None,
+    by_market: dict[BinanceMarket, Mapping[str, Any] | AcquisitionError] | None = None,
+) -> UniverseMetadataRecord:
+    """Preserve USDⓈ-M product classifications a selector reads offline.
+
+    The response is the same ``exchangeInfo`` the candle and instrument jobs
+    already share, so recording it costs no request of its own in a download
+    that asked for a perpetual. It is stored only when it adds evidence.
+    """
+
+    transfer = TransferPolicy() if policy is None else policy
+    session: Any = open_client(transfer) if client is None else client
+    try:
+        payload = _shared_exchange_info(
+            session,
+            market=BinanceMarket.USD_M_FUTURES,
+            policy=transfer,
+            by_market={} if by_market is None else by_market,
+        )
+    finally:
+        if client is None:
+            session.close()
+    return record_binance_universe_metadata(payload, data_dir=data_dir, venue=venue)
 
 
 def trading_binance_pairs(
@@ -1247,6 +1281,7 @@ __all__ = [
     "download_binance_instruments",
     "download_binance_open_interest",
     "download_binance_taker_volume",
+    "download_binance_universe_metadata",
     "market_for_pair",
     "symbol_for_pair",
 ]

@@ -311,6 +311,7 @@ def _refresh_trailing_store(
     downloads: set[str] | None = None,
     quoted_flat: bool = False,
     downloaders: list | None = None,
+    selector_only: bool = False,
 ):
     """Refresh a strategy whose OLD pair stopped 26 days before the others.
 
@@ -319,7 +320,9 @@ def _refresh_trailing_store(
     test says otherwise). Every other pair gets nothing past what is on disk.
     ``quoted_flat`` stores OLD as Binance serves a settled contract: its last
     price, no volume, every hour up to BTC's last candle. ``downloaders``
-    collects the ``download`` each coverage call was handed.
+    collects the ``download`` each coverage call was handed. ``selector_only``
+    states no list: the strategy's live selector and the stored cohort lists
+    (OLD delisted) say what it is referenced on.
     """
 
     extended = trading if downloads is None else downloads
@@ -380,6 +383,17 @@ def _refresh_trailing_store(
     document = bot()
     document["venue"]["exchange"] = document["data"]["exchange"] = "binance"
     document["strategies"][0]["instruments"] = sorted(_ENDS)
+    if selector_only:
+        del document["strategies"][0]["instruments"]
+        document["strategies"][0]["live"]["instrument_universe"] = {
+            "source": "exchange",
+            "quote": "USDT",
+            "contract": "perpetual",
+            "status": "trading",
+            "refresh_interval_seconds": 300,
+        }
+        (data_dir / "binance-pairs.json").write_text(json.dumps(sorted(trading)))
+        (data_dir / "binance-delisted.json").write_text(json.dumps(sorted(set(_ENDS) - trading)))
     strategy_id = document["strategies"][0]["id"]
     reference_dir = tmp_path / "reference"
     outcomes = refresh_bot(
@@ -421,6 +435,25 @@ def test_a_delisted_instrument_is_referenced_through_its_last_candle(tmp_path, m
     assert series["OLD/USDT:USDT"]["historical_end"] == _ENDS["OLD/USDT:USDT"].isoformat()
     assert "historical_end" not in series["ETH/USDT:USDT"]
     assert artifact["data_end"] == datetime(2026, 9, 27, 12, tzinfo=UTC).isoformat()
+
+
+def test_a_selector_only_strategy_is_referenced_on_its_historical_cohort(
+    tmp_path, monkeypatch
+) -> None:
+    """No fixed list: the live selector names the cohort, the stored lists its members."""
+
+    succeeded, stem, asked, listings = _refresh_trailing_store(
+        tmp_path, monkeypatch, trading={"BTC/USDT:USDT", "ETH/USDT:USDT"}, selector_only=True
+    )
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    # The cohort lists say OLD is delisted; the venue's listing is not asked.
+    assert listings == []
+    assert asked["OLD/USDT:USDT"] == _ENDS["OLD/USDT:USDT"]
+    artifact = json.loads(stem.with_suffix(".ref.json").read_text())
+    assert artifact["coverage"]["universe"]["delisted"] == ["OLD/USDT:USDT"]
+    assert artifact["identity"]["settings"]["strategy"]["instrument_universe"]["quote"] == "USDT"
 
 
 def test_a_settled_contract_quoted_flat_is_referenced_through_its_last_trade(
@@ -543,7 +576,9 @@ def test_a_hole_is_not_the_venues_while_a_source_failed_to_answer(tmp_path, monk
     assert not stem.with_suffix(".ref.json").exists()
 
 
-@pytest.mark.parametrize(("venue", "pairs"), [("binance", 677), ("binance", 12), ("bybit", 677)])
+@pytest.mark.parametrize(
+    ("venue", "pairs"), [("binance", 677), ("binance", 12), ("bybit", 677), ("binance", None)]
+)
 def test_a_wide_binance_refresh_shares_one_funding_batch_across_its_pairs(
     tmp_path, monkeypatch, venue, pairs
 ) -> None:
@@ -575,11 +610,16 @@ def test_a_wide_binance_refresh_shares_one_funding_batch_across_its_pairs(
     monkeypatch.setattr(reference_producer, "_refresh_bot", inner)
     document = bot()
     document["venue"]["exchange"] = venue
-    document["strategies"][0]["instruments"] = [f"P{i}/USDT:USDT" for i in range(pairs)]
+    if pairs is None:
+        # Selector-only: the cohort is the venue's perpetuals, not a counted list.
+        del document["strategies"][0]["instruments"]
+        document["strategies"][0]["live"]["instrument_universe"] = {"quote": "USDT"}
+    else:
+        document["strategies"][0]["instruments"] = [f"P{i}/USDT:USDT" for i in range(pairs)]
 
     reference_producer.refresh_bot(document, "bot", tmp_path, config_root=tmp_path)
 
-    if venue == "bybit" or pairs < 100:
+    if venue == "bybit" or (pairs is not None and pairs < 100):
         assert opened == [] and seen["funding"] is None
         return
     (batch,) = opened

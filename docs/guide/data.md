@@ -245,7 +245,18 @@ availability may change the next download's candidates.
 ## Prepare historical product classifications
 
 Selector-only backtests require local classification evidence in addition to
-candles. Capture the unauthenticated Binance USDⓈ-M exchangeInfo explicitly:
+candles. `ohlryn download` records it for you: any Binance download that
+includes a USDⓈ-M perpetual (named pairs, `--config` or `--all`) stores the
+exchangeInfo its candle jobs already read, once per data directory and venue.
+The response is stored only when it classifies a pair the stored observations
+do not, so repeated downloads do not grow the history or change the snapshot
+list a selector receipt records; the line then reads `unchanged`. A failure or
+a class that conflicts with stored evidence exits `1`, keeps the candles, and
+writes nothing. `--no-universe-metadata` skips the pass, independently of
+`--no-instrument-metadata`.
+
+To capture or import an observation without downloading candles, use the
+dedicated command:
 
 ```sh
 ohlryn download-universe-metadata --data /path/to/data

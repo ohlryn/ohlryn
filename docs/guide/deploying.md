@@ -288,6 +288,15 @@ any fixed strategy also uses is never excluded, and a universe strategy left
 with no instrument fails. Excluded instruments contribute no files to the
 server data fingerprint.
 
+A selector-only strategy states no list at all. The build resolves its members
+once, from the local data root's candles and preserved classification
+observations, and carries them in the capsule as
+`candidate/universe-membership.json`. The server prepares exactly those
+members, without the history they were resolved from, and treats every one as
+a snapshot member above. The local snapshot also freezes the classification
+observations, so a new observation changes the local data fingerprint. A
+server starting the bot validates the document without resolving any history.
+
 For a remote bot, a separate capsule is built for the target. Both capsules
 must carry the same engine commit and wheel bytes, strategy source, bot documents
 and dependency lock. Their platform-selected dependencies and capsule digests

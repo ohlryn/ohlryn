@@ -19,7 +19,7 @@ from ohlryn.application.live.deploy import (
 )
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
-from ohlryn.config import load_backtest_spec, resolve_backtest_document
+from ohlryn.config import resolve_backtest_document, validate_backtest_document
 
 _TELEGRAM_ENVS = {
     "type": "telegram",
@@ -185,7 +185,7 @@ def assemble_bot_document(
     if instruments:
         assembled["instruments"] = list(instruments.values())
     try:
-        load_backtest_spec(json.dumps(assembled))
+        validate_backtest_document(json.dumps(assembled))
     except (TypeError, ValueError) as exc:
         raise LiveConfigError(f"assembled bot {bot.name!r} is invalid: {exc}") from exc
     return assembled

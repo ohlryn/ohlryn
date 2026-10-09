@@ -101,7 +101,7 @@ def test_live_backtest_and_candidate_use_the_same_series(tmp_path):
     (resolved,) = load_backtest_spec_file(path).strategies
     assert live.timeframes == ("15m", "1h", "4h")
     assert declared_history_bars(resolved.payload) == dict(live.required_history_bars)
-    candles, *_ = _requirements(bot)
+    candles, *_ = _requirements(bot, {})
     assert set(candles) == {(entry["instruments"][0], tf) for tf in live.timeframes}
 
 

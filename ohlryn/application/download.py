@@ -33,8 +33,9 @@ class DownloadJob:
 
 
 def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
+    from ohlryn import acquisition
     from ohlryn.acquisition import binance_interval
-    from ohlryn.acquisition.binance import SharedExchangeInfo
+    from ohlryn.acquisition.binance import BinanceMarket, SharedExchangeInfo, market_for_pair
     from ohlryn.acquisition.bybit import bybit_interval
     from ohlryn.acquisition.hyperliquid import hyperliquid_interval
     from ohlryn.acquisition.okx import okx_bar
@@ -44,6 +45,7 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
         _resolve_funding_downloader,
         _resolve_instrument_downloader,
     )
+    from ohlryn.instrument_classification import universe_metadata_folder
 
     workers = getattr(args, "jobs", 4)
     if workers < 1:
@@ -71,6 +73,7 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
     unique: dict[tuple[Any, ...], int] = {}
     source_for_path: dict[Path, str] = {}
     groups: dict[tuple[str, str, Path], tuple[list[str], set[int], Any]] = {}
+    universes: dict[tuple[str, Path], Any] = {}
     shared_info = SharedExchangeInfo()
     moment = datetime.now(UTC)
 
@@ -84,6 +87,13 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
         unique[key] = len(jobs)
         jobs.append(job)
         return len(jobs) - 1
+
+    def perpetual(pair: str) -> bool:
+        try:
+            return market_for_pair(pair) is BinanceMarket.USD_M_FUTURES
+        except AcquisitionError:
+            # The candle job reports an unsupported settlement on its own line.
+            return False
 
     # Complete validation and planning before any candle/funding write.
     for batch in batches:
@@ -170,6 +180,21 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
                     metadata_options["by_market"] = shared_info
                 metadata = partial(downloader, pairs, **metadata_options)
         groups[group_key] = (pairs, candle_ids, metadata)
+        if (
+            batch.source == "binance"
+            and not args.no_universe_metadata
+            and any(perpetual(pair) for pair in batch.pairs)
+        ):
+            universes.setdefault(
+                (batch.venue, batch.data_dir.resolve()),
+                partial(
+                    acquisition.download_binance_universe_metadata,
+                    data_dir=batch.data_dir,
+                    venue=batch.venue,
+                    policy=policy,
+                    by_market=shared_info,
+                ),
+            )
     for (source, venue, root), (pairs, dependencies, action) in groups.items():
         if action is not None:
             destinations = frozenset(
@@ -187,6 +212,17 @@ def plan_download(args: argparse.Namespace) -> list[DownloadJob]:
                 ),
                 source,
             )
+    for (venue, root), action in universes.items():
+        add(
+            ("universe", venue, root),
+            DownloadJob(
+                "universe",
+                f"binance universe metadata ({venue})",
+                frozenset({universe_metadata_folder(root, venue).resolve()}),
+                action,
+            ),
+            "binance",
+        )
     return jobs
 
 
@@ -206,6 +242,11 @@ def result_messages(job: DownloadJob, result: Any) -> tuple[str, list[tuple[str,
                     (f"  instrument unavailable: {item.pair}: {item.unavailable_reason}", True)
                 )
         return ("failed" if failed else "success" if written else "skip"), messages
+    if job.kind == "universe":
+        if result.path is None:
+            return "skip", [("universe metadata: unchanged (no new classification)", False)]
+        message = f"universe metadata: {result.added} new classifications -> {result.path}"
+        return "success", [(message, False)]
     label = job.label.split(" ", 1)[1]
     count = result.candle_count if job.kind == "candles" else result.row_count
     units = "candles" if job.kind == "candles" else "events"
@@ -282,8 +323,10 @@ def run_download(args: argparse.Namespace) -> int:
                     "candles": "download",
                     "funding": "funding",
                     "metadata": "instrument metadata",
+                    "universe": "universe metadata",
                 }[job.kind]
-                label = "" if job.kind == "metadata" else f"{job.label.split(' ', 1)[1]}: "
+                pair = job.kind not in {"metadata", "universe"}
+                label = f"{job.label.split(' ', 1)[1]}: " if pair else ""
                 state, messages = "failed", [(f"{name} error: {label}{exc}", True)]
                 if job.kind == "candles":
                     refused.add(identifier)

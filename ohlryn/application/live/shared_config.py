@@ -230,9 +230,11 @@ _LIVE_FIELDS = frozenset(
 #: instead. It also lifts each protection's placement out of ``live`` onto the
 #: entry, because where a stop rests decides which candles the backtest
 #: executes it on; refusing those two here refused every run of a strategy
-#: that states one.
+#: that states one. A selector-only strategy's selector is lifted the same
+#: way: it is what decided the run's historical membership.
 _MANIFEST_ENTRY_FIELDS = (_ENTRY_FIELDS - {"instruments"}) | {
     "instrument_ids",
+    "instrument_universe",
     "stop_loss",
     "take_profit",
 }
@@ -303,9 +305,13 @@ def strategy_settings(
         if manifest
         else _instruments(entry.get("instruments"), label, required=False)
     )
-    instrument_universe = _instrument_universe(live.get("instrument_universe"), label)
-    if not instrument_ids:
-        raise LiveConfigError(f"{label} must state instruments")
+    instrument_universe = _instrument_universe(
+        entry.get("instrument_universe") if manifest else live.get("instrument_universe"), label
+    )
+    # A selector-only strategy states no fixed list: its historical cohort is
+    # resolved from local evidence and its live membership from the venue.
+    if not instrument_ids and instrument_universe is None:
+        raise LiveConfigError(f"{label} must state instruments or live.instrument_universe")
     return SharedStrategyConfig(
         path=config_path,
         strategy_id=strategy_id,

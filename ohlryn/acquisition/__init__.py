@@ -26,6 +26,7 @@ if TYPE_CHECKING:
         download_binance_instruments,
         download_binance_open_interest,
         download_binance_taker_volume,
+        download_binance_universe_metadata,
         market_for_pair,
         symbol_for_pair,
     )
@@ -107,6 +108,7 @@ __all__ = [
     "download_binance_instruments",
     "download_binance_open_interest",
     "download_binance_taker_volume",
+    "download_binance_universe_metadata",
     "download_bybit_candles",
     "download_bybit_funding_rate",
     "download_bybit_instruments",
@@ -160,6 +162,7 @@ _SOURCE_MODULES = {
     "download_binance_instruments": "ohlryn.acquisition.binance",
     "download_binance_open_interest": "ohlryn.acquisition.binance",
     "download_binance_taker_volume": "ohlryn.acquisition.binance",
+    "download_binance_universe_metadata": "ohlryn.acquisition.binance",
     "download_bybit_candles": "ohlryn.acquisition.bybit",
     "download_bybit_funding_rate": "ohlryn.acquisition.bybit",
     "download_bybit_instruments": "ohlryn.acquisition.bybit",

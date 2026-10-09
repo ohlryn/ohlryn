@@ -64,6 +64,7 @@ from ohlryn.reference import (
     REFERENCE_ARTIFACT_SCHEMA_VERSION,
     assess_reference,
     build_reference_identity,
+    historical_selector,
 )
 from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
 from ohlryn.strategy_data import strategy_data_requirements
@@ -589,6 +590,15 @@ def _trailing_pairs(pairs: list[str], timeframe: str, *, data_dir: Path, venue: 
 _BULK_FUNDING_MIN_PAIRS = 100
 
 
+def _wants_bulk_funding(document: dict) -> bool:
+    """A selector draws on the venue's whole perpetual cohort; a list is counted."""
+
+    strategies = document.get("strategies", [])
+    if any(historical_selector(strategy) is not None for strategy in strategies):
+        return True
+    return len(_perpetual_instruments(document)) >= _BULK_FUNDING_MIN_PAIRS
+
+
 def _perpetual_instruments(document: dict) -> set[str]:
     return {
         item if isinstance(item, str) else item["id"]
@@ -665,7 +675,7 @@ def refresh_bot(
         return _refresh_bot(document, runtime_id, reference_dir, funding=funding, **arguments)
     with ExitStack() as stack:
         candles = stack.enter_context(BinanceCandleBatch()).download
-        if funding is None and len(_perpetual_instruments(document)) >= _BULK_FUNDING_MIN_PAIRS:
+        if funding is None and _wants_bulk_funding(document):
             funding = partial(
                 _acquire_funding, download=stack.enter_context(BinanceFundingBatch()).download
             )
@@ -762,10 +772,9 @@ def _refresh_bot(
             if not resolved_data_dir.is_absolute():
                 resolved_data_dir = config_root / resolved_data_dir
             universe = None
-            if "instrument_universe" in strategy:
-                universe = historical_cohort(
-                    resolved_data_dir, venue, strategy["instrument_universe"]
-                )
+            selector = historical_selector(strategy)
+            if selector is not None:
+                universe = historical_cohort(resolved_data_dir, venue, selector)
                 pairs = sorted(set(universe["active"]) | set(universe["delisted"]))
                 registry = {
                     item if isinstance(item, str) else item["id"]: item

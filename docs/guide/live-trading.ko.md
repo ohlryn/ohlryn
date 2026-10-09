@@ -445,7 +445,8 @@ Bot-level order policy는 모든 전략의 기본값이다. 전략 자체의
 venue capability validation, driver, live release identity는 모두 이 effective policy를
 사용한다.
 
-전략은 재현 가능한 historical snapshot으로 고정 `instruments`를 진술한다. 선택적인
+전략은 재현 가능한 historical snapshot인 고정 `instruments`, `live.instrument_universe`만
+(selector-only), 또는 둘 다를 진술한다. 둘 다 없으면 config 오류다.
 `live.instrument_universe`는 초기화된 exchange connector가 발행한 catalog에서 해석되고 선언된
 주기로 갱신되며, 결정론적인 `sha256:` snapshot identity를 남긴다. Selector에서 빠진
 종목은 이 전략이 소유한 포지션이나 pending order가 있을 때만 유지한다. 외부·수동
@@ -455,7 +456,7 @@ venue capability validation, driver, live release identity는 모두 이 effecti
 명시적 instruments가 있으면 backtest는 고정 snapshot을 실행합니다. selector-only
 backtest는 로컬 봉과 보존한 상품 metadata에서 같은 universe 정책을 해석합니다.
 Live는 거래소 catalog의 현재 거래 가능 종목을 해석하며 검증한 historical run을
-다시 쓰지 않습니다.
+다시 쓰지 않습니다. selector-only 전략은 첫 catalog 조회 전까지 콘솔에 종목이 비어 보입니다.
 
 `live.instrument_universe.asset_classes`는 선택 항목이며 기본값은 `["crypto"]`입니다.
 허용값은 `crypto`, `equity`, `commodity`이며 비어 있지 않은 모든 조합을 지원합니다.
@@ -879,10 +880,13 @@ candidate가 아직 활성인지 확인한다. 환경 파일과 unit만 다시 �
 이미 만든 백테스트 실행 디렉터리다. 조립 시 manifest의 엔진 version 문자열과
 전략 source digest를 대조한다. resolved `spec` object가 있으면 strategy params,
 종목별 params, inline schedule, 고정 historical instruments, timeframe, 보조 봉·이력 예산·event timing, calendar도
-비교한다. 이 검사 항목이 다르면 시작을 거부한다.
+비교한다. 이 검사 항목이 다르면 시작을 거부한다. selector-only 전략은 비교할 고정 목록이
+없으므로 selector의 membership 정책(historical 종목을 정하지 않는 `refresh_interval_seconds`를
+뺀 모든 필드)을 대신 비교한다. 따라서 고정 목록 run은 selector-only 문서를 검증하지 못하고,
+그 반대도 마찬가지다.
 
 계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin과
-live universe·order-policy 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
+live 갱신 주기·order-policy 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
 aggregate도 저장 aggregate와 대조하지 않는다. resolved `spec` object가 없는
 manifest는 거부하므로 봇 문서를 다시 backtest해야 한다. 현재 backtest artifact를
 사용하고 나머지 입력은 명시적으로 검토해야 한다. `live doctor`가 fingerprint를
@@ -1094,8 +1098,8 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 - **`verified_run` 대조는 완전한 projection preflight가 아니다.** 엔진 version
   문자열(있으면 build attestation 또는 sealed `candidate.json` evidence 포함)과 전략
   source digest를 확인하고, resolved `spec`을 요구해 params·종목별 params·schedule·
-  고정 historical 종목·data requirements·calendar를 대조한다. margin·live
-  universe·order policy·semantic aggregate는 대조하지 않는다. `spec`이 없는
+  고정 historical 종목(selector-only 전략은 membership 정책)·data requirements·calendar를
+  대조한다. margin·live 갱신 주기·order policy·semantic aggregate는 대조하지 않는다. `spec`이 없는
   manifest는 거부한다.
 - **어떤 필드도 계좌를 이름 붙이지 않는다.** 따라서 이 gate는 실행을 의도한
   계좌에 묶지 않는다. `verified_run`은 기존 backtest 디렉터리를 가리키며 별도로
