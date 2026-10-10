@@ -276,6 +276,7 @@ result = engine.run_checkpointed(
     generation_id=new_generation,
     checkpoint=previous_checkpoint,       # None for the first full run
     expected_generation_id=published_generation,
+    source_gaps=venue_gaps,               # optional; see below
 )
 checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
 ```
@@ -327,9 +328,16 @@ V1 rebuilds analyzed frames from the original full indicator prefix to preserve
 recursive indicators exactly. It hashes the loaded candle/funding and analyzed
 prefix to reject revision or noncausal indicator changes. It reduces **active
 simulation**, not all data loading or indicator computation; it does not yet use
-an acquisition partition-revision catalog. Missing internal candles fail
-completeness checks. An ended series that reappears beyond the cursor forces full
-because the previous `pair_inactive` transition may no longer be valid.
+an acquisition partition-revision catalog. A series missing a candle between its
+first and last still runs, without a checkpoint
+(`checkpoint_declined:internal_candle_gap`; a resume falls back to full), unless
+the caller states the hole in `source_gaps`:
+`{(pair, timeframe): [(first_open, last_open), ...]}`, inclusive open-time spans
+the venue confirmed it never published. Only those may be missing; the reference producer passes the holes it
+records. The spans are not part of the checkpoint or its identity -- they decide
+only whether one may be made, and the evidence hashes pin the data, so a hole
+filled later forces full. An ended series that reappears beyond the cursor forces
+full because the previous `pair_inactive` transition may no longer be valid.
 
 Identity, producer, schema, compatibility, checksum, generation, cursor, data and
 restore mismatches discard the attempted continuation and rebuild a fresh engine

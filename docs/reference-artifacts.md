@@ -50,7 +50,11 @@ remain stale even when the producer rewrites a file.
 
 Already complete closed data requires no candle download. Missing tails/interior
 holes are requested through Ohlryn acquisition; HTTP/API failures and unresolved
-gaps remain failures. Funding uses source observation evidence, never an invented
+gaps remain failures. The exception is a hole the venue answered for: every
+source answered and it lies between two candles the venue published. The series
+row records it as `source_gaps` (inclusive open-time spans), and the backtest --
+its checkpoint included -- steps over it, so a daily refresh continues from the
+checkpoint rather than replaying the whole history. Funding uses source observation evidence, never an invented
 fixed settlement cadence. A hash-bound sidecar records each successfully queried
 funding interval. An unverified legacy file triggers a full interval query into
 an empty temporary store; subsequent runs reuse verified intervals and fetch

@@ -1,10 +1,12 @@
 import json
+from datetime import timedelta
 
 import pandas as pd
-from _engine_backtest import _build, _BuyingStrategy
+from _engine_backtest import _EPOCH, _VENUE, _build, _BuyingStrategy, _frame, _FrameDataSource
 from test_engine_assembly import workspace as workspace
 
 from ohlryn.backtest.engine import BacktestCheckpoint
+from ohlryn.backtest.engine.data import HistoricalDataSource
 
 
 class ResumableBuyer(_BuyingStrategy):
@@ -413,6 +415,231 @@ def test_a_first_run_over_an_exchange_gap_publishes_without_a_checkpoint():
     assert trades, "the fixture must trade for the comparison to mean anything"
     assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in trades]
     pd.testing.assert_frame_equal(result.equity, equity)
+
+
+_HOUR = pd.Timedelta(hours=1)
+
+
+class _SeriesSource(_FrameDataSource):
+    """Serves each (pair, timeframe) its own frame, holes and all."""
+
+    def __init__(self, series, **kwargs):
+        super().__init__(next(iter(series.values())), **kwargs)
+        self._series = series
+
+    def load_ohlcv_data(self, pair, timeframe):
+        key = (pair, timeframe)
+        if key not in self.dataframes:
+            frame = self._series[key]
+            self.dataframes[key] = frame[frame.index >= self.start_date].copy()
+        return HistoricalDataSource.load_ohlcv_data(self, pair, timeframe)
+
+
+class GapCrossingTrader(ResumableBuyer):
+    """Trades on a rolling mean of the 4h primary and the last closed 1h candle.
+
+    Both read across the holes, so a resume that treated a hole differently
+    from the full run would change a signal.
+    """
+
+    async def calculate_indicators(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["mean"] = rows["close"].rolling(3, min_periods=1).mean()
+        fast = self.dp.load_ohlcv_data(pair, "1h")
+        fast = pd.DataFrame(
+            {"known": (fast["date"] + _HOUR).to_numpy(), "fast": fast["close"].to_numpy()}
+        )
+        closed = pd.DataFrame({"closed": (rows["date"] + 4 * _HOUR).to_numpy()})
+        merged = pd.merge_asof(closed, fast, left_on="closed", right_on="known")
+        rows["fast"] = merged["fast"].to_numpy()
+        return rows
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = (rows["fast"] < rows["mean"]).astype(int)
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = (rows["fast"] > rows["mean"]).astype(int)
+        return rows
+
+
+_GAP_PAIRS = ("AAA/USDT", "BBB/USDT")
+
+
+def _at(hour):
+    return pd.Timestamp(_EPOCH) + hour * _HOUR
+
+
+# Open hours the venue never published: in the warmup, across both timeframes
+# of one pair, just before the first run's cursor (hour 60) and after it.
+_HOLES = {
+    ("AAA/USDT", "4h"): (8, 40, 72),
+    ("AAA/USDT", "1h"): (10, 40, 41, 42, 43),
+    ("BBB/USDT", "4h"): (56,),
+    ("BBB/USDT", "1h"): (57, 58, 70),
+}
+_ATTESTED = {
+    ("AAA/USDT", "4h"): [(_at(8), _at(8)), (_at(40), _at(40)), (_at(72), _at(72))],
+    ("AAA/USDT", "1h"): [(_at(10), _at(10)), (_at(40), _at(43))],
+    ("BBB/USDT", "4h"): [(_at(56), _at(56))],
+    ("BBB/USDT", "1h"): [(_at(57), _at(58)), (_at(70), _at(70))],
+}
+
+
+def _gapped(bars, holes=_HOLES):
+    """Two pairs on 4h, ``bars`` of them, reading a 1h informative.
+
+    The informative is the smaller timeframe: a larger one ends before the
+    cursor of every run and reads as a cohort revision once it grows, holes
+    or not.
+    """
+
+    import math
+
+    from ohlryn.backtest.engine import Backtester, StrategyRun
+    from ohlryn.backtest.engine.market import MarketType
+
+    frames = {}
+    for shift, pair in enumerate(_GAP_PAIRS):
+        closes = [100 + 5 * math.sin(0.7 * hour + shift) + 0.1 * hour for hour in range(4 * bars)]
+        for timeframe, frame in (
+            ("4h", _frame(closes[::4], step_hours=4)),
+            ("1h", _frame(closes)),
+        ):
+            missing = [_at(hour) for hour in holes.get((pair, timeframe), ())]
+            frames[(pair, timeframe)] = frame[~frame["date"].isin(missing)]
+    start = _EPOCH + timedelta(hours=24)
+    end = _EPOCH + timedelta(hours=4 * bars)
+    session_map = dict.fromkeys(_GAP_PAIRS, "always_open")
+    provider = _SeriesSource(
+        frames,
+        start_date=start,
+        end_date=end,
+        data_dir="/nonexistent",
+        market_type=MarketType.CRYPTO,
+        exchange=_VENUE,
+        pair_session_map=session_map,
+    )
+    return Backtester(
+        start_date=start,
+        end_date=end,
+        strategy_runs=[
+            StrategyRun(
+                timeframe="4h",
+                pairs=list(_GAP_PAIRS),
+                strategy_cls=GapCrossingTrader,
+                strategy_id="example",
+                informative_timeframes=("1h",),
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange=_VENUE,
+        initial_capital=1_000.0,
+        commission_rate=0.001,
+        slippage_rate=0.0,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=session_map,
+        data_provider=provider,
+    )
+
+
+def test_attested_venue_holes_checkpoint_and_resume_like_the_full_run():
+    first = _gapped(16).run_checkpointed(
+        producer_fingerprint="p", generation_id="a", source_gaps=_ATTESTED
+    )
+    assert first.mode == "full"
+    assert first.reason == "fresh"
+    assert first.checkpoint is not None
+    assert first.checkpoint.processed_event_cursor.timestamp == _at(60).isoformat()
+    # BBB skipped the candle just before the cursor and is back for it.
+    assert first.checkpoint.processed_event_cursor.participants == (
+        ("AAA/USDT", "example", "4h"),
+        ("BBB/USDT", "example", "4h"),
+    )
+
+    resumed_engine = _gapped(22)
+    resumed = resumed_engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=BacktestCheckpoint.from_dict(json.loads(json.dumps(first.checkpoint.to_dict()))),
+        expected_generation_id="a",
+        source_gaps=_ATTESTED,
+    )
+    full_engine = _gapped(22)
+    full = full_engine.run_checkpointed(
+        producer_fingerprint="p", generation_id="b", source_gaps=_ATTESTED
+    )
+    trades, equity = _gapped(22).run()
+
+    assert resumed.mode == "resume", resumed.reason
+    assert resumed.active_events == 6
+    # Trades open on both sides of the holes and of the cursor, in both pairs.
+    opened = [pd.Timestamp(trade.entry_date) for trade in trades]
+    assert min(opened) < _at(40) and max(opened) > _at(60)
+    assert {trade.pair for trade in trades} == set(_GAP_PAIRS)
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in trades]
+    assert [t.to_dict() for t in full.trades] == [t.to_dict() for t in trades]
+    pd.testing.assert_frame_equal(resumed.equity, equity)
+    pd.testing.assert_frame_equal(full.equity, equity)
+    assert resumed_engine.executor._ledger.snapshot() == full_engine.executor._ledger.snapshot()
+    assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
+    assert resumed.checkpoint.to_dict()["evidence"] == full.checkpoint.to_dict()["evidence"]
+
+
+def test_a_hole_nobody_attested_still_declines_the_checkpoint():
+    # AAA's span stops short of the last hour it is missing.
+    partial = {**_ATTESTED, ("AAA/USDT", "1h"): [(_at(10), _at(10)), (_at(40), _at(42))]}
+    # Attesting one timeframe's holes says nothing about another's, even when
+    # the spans would cover them.
+    misfiled = {k: v for k, v in _ATTESTED.items() if k != ("AAA/USDT", "1h")}
+    misfiled["AAA/USDT", "4h"] = [*_ATTESTED["AAA/USDT", "4h"], *_ATTESTED["AAA/USDT", "1h"]]
+    for gaps, key in [
+        (None, '["AAA/USDT","example","4h"]'),
+        ({k: v for k, v in _ATTESTED.items() if k != ("BBB/USDT", "4h")}, "BBB"),
+        (partial, '["AAA/USDT","example","1h"]'),
+        (misfiled, '["AAA/USDT","example","1h"]'),
+    ]:
+        result = _gapped(16).run_checkpointed(
+            producer_fingerprint="p", generation_id="a", source_gaps=gaps
+        )
+        assert result.mode == "full"
+        assert result.checkpoint is None
+        assert result.reason.startswith("checkpoint_declined:internal_candle_gap"), result.reason
+        assert key in result.reason
+
+
+def test_a_resume_falls_back_when_an_attested_hole_changes():
+    first = _gapped(16).run_checkpointed(
+        producer_fingerprint="p", generation_id="a", source_gaps=_ATTESTED
+    )
+    trades, equity = _gapped(22).run()
+
+    filled = {**_HOLES, ("AAA/USDT", "1h"): (40, 41, 42, 43)}
+    unattested = {k: v for k, v in _ATTESTED.items() if k != ("AAA/USDT", "1h")}
+    for engine, gaps, reason in [
+        # The venue later published the warmup candle.
+        (_gapped(22, holes=filled), _ATTESTED, "data_or_indicator_revision"),
+        # The hole is still there but no longer attested.
+        (_gapped(22), unattested, "internal_candle_gap"),
+    ]:
+        result = engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="b",
+            checkpoint=first.checkpoint,
+            expected_generation_id="a",
+            source_gaps=gaps,
+        )
+        assert result.mode == "fallback_full"
+        assert reason in result.reason
+    # The fallback over the same holes is the full run, and leaves nothing to resume.
+    assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in trades]
+    pd.testing.assert_frame_equal(result.equity, equity)
+    assert result.checkpoint is None
 
 
 def test_strategy_without_state_contract_runs_full_without_checkpoint():

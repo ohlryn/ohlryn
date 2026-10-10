@@ -250,6 +250,7 @@ result = engine.run_checkpointed(
     generation_id=new_generation,
     checkpoint=previous_checkpoint,       # None for the first full run
     expected_generation_id=published_generation,
+    source_gaps=venue_gaps,               # optional; see below
 )
 checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
 ```
@@ -291,8 +292,15 @@ checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 
 v1은 재귀 지표의 정확한 복원을 위해 원래 전체 지표 prefix를 다시 계산한다. 로드한
 candle/funding과 analyzed prefix의 hash로 과거 수정과 지표 변화도 검사한다. 줄어드는 것은
 active simulation이며 데이터 로드·지표 계산 전체가 아니다. acquisition partition revision
-catalog 최적화는 아직 없다. 중간 봉 누락은 completeness 실패이며, cursor 전에 종료된
-series가 다시 나타나면 과거 `pair_inactive` 판단이 달라질 수 있어 full로 되돌린다.
+catalog 최적화는 아직 없다. 첫 봉과 마지막 봉 사이에 빠진 봉이 있는 series는 실행은
+되지만 checkpoint를 만들지 않는다(`checkpoint_declined:internal_candle_gap`, 재개는 full로
+fallback). 예외는 caller가 `source_gaps`로 밝힌 공백이다. 형식은
+`{(pair, timeframe): [(first_open, last_open), ...]}`이고, 거래소가 봉을 내지 않았다고
+확인된 시작 시각 구간(양 끝 포함)이다. 이 구간만 비어 있어도 되며, reference 생성기는 자기가 기록한 공백을
+넘긴다. 이 구간은 checkpoint와 그 identity에 들어가지 않는다. checkpoint를 만들어도
+되는지만 정하고, 데이터는 증거 hash가 고정하므로 나중에 공백이 채워지면 full로 돌아간다.
+cursor 전에 종료된 series가 다시 나타나면 과거 `pair_inactive` 판단이 달라질 수 있어
+full로 되돌린다.
 
 identity·producer·schema·compatibility·checksum·generation·cursor·과거 데이터·복원 검증
 실패는 시도한 상태를 버리고 새 엔진에서 full로 fallback한다. full도 completeness나 실행에

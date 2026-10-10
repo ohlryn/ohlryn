@@ -74,6 +74,7 @@ def _fake_run_checkpointed(execution: ReferenceExecution):
         generation,
         checkpoint=None,
         expected_generation=None,
+        source_gaps=None,
     ):
         return ReferenceExecution(
             trades=execution.trades,
@@ -205,6 +206,7 @@ def test_weekly_audit_mismatch_persists_the_latch_before_publishing(tmp_path, mo
         generation,
         checkpoint=None,
         expected_generation=None,
+        source_gaps=None,
     ):
         execution = next(calls)
         execution.generation = generation
@@ -239,6 +241,8 @@ def test_weekly_audit_mismatch_persists_the_latch_before_publishing(tmp_path, mo
 def test_weekly_audit_match_does_not_touch_the_policy_file(tmp_path, monkeypatch) -> None:
     reference_path = tmp_path / "flat.ref.json"
     producer = _producer()
+    gaps = {("BNX/USDT:USDT", "1d"): ((NOW, NOW),)}
+    asked = []
 
     def fake_run(
         spec,
@@ -249,7 +253,9 @@ def test_weekly_audit_match_does_not_touch_the_policy_file(tmp_path, monkeypatch
         generation,
         checkpoint=None,
         expected_generation=None,
+        source_gaps=None,
     ):
+        asked.append(source_gaps)
         execution = ReferenceExecution(
             trades=[{"id": 1}], equity=[], mdd=1.0, state="RESUME_SUCCESS"
         )
@@ -268,11 +274,15 @@ def test_weekly_audit_match_does_not_touch_the_policy_file(tmp_path, monkeypatch
         reason="AUDIT_DUE",
         moment=NOW,
         write=_atomic_write,
+        source_gaps=gaps,
     )
 
     assert result.state == "AUDIT_SUCCESS"
     assert result.audit["matched"] is True
     assert not (tmp_path / "flat.resume-policy.json").exists()
+    # The full run it is compared with steps over the venue's holes as well,
+    # or it would leave no continuation to compare.
+    assert asked == [gaps, gaps]
 
 
 def test_publish_generation_retains_only_the_last_two_checkpoints(tmp_path) -> None:

@@ -797,6 +797,9 @@ def _refresh_bot(
             delisted = _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
             rows, starts, closes, funding_rows = [], {}, [], []
             pair_ends = {}
+            # (pair, timeframe) -> the holes the venue answered for, which the
+            # backtest may checkpoint across.
+            venue_gaps = {}
             for pair in pairs:
                 for timeframe in timeframes:
                     step = parse_timeframe(timeframe)
@@ -849,6 +852,7 @@ def _refresh_bot(
                         row["source_gaps"] = [
                             [start.isoformat(), end.isoformat()] for start, end in source_gaps
                         ]
+                        venue_gaps[(pair, timeframe)] = source_gaps
                     if retired:
                         row["historical_end"] = (last + step).isoformat()
                     rows.append(row)
@@ -986,6 +990,7 @@ def _refresh_bot(
                     write=atomic_json,
                     flat_restart=flat_restart,
                     flat_fallback=flat_fallback,
+                    source_gaps=venue_gaps,
                 )
             else:
                 trades, equity, mdd = run(spec, config_root=config_root, data_dir=resolved_data_dir)

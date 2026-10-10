@@ -102,7 +102,15 @@ def audit_due(artifact: dict | None, moment: datetime) -> bool:
 
 
 def run_checkpointed(
-    spec, *, config_root, data_dir, producer, generation, checkpoint=None, expected_generation=None
+    spec,
+    *,
+    config_root,
+    data_dir,
+    producer,
+    generation,
+    checkpoint=None,
+    expected_generation=None,
+    source_gaps=None,
 ):
     from ohlryn.application.reference.report_projection import (
         calculate_trade_mdd,
@@ -115,6 +123,7 @@ def run_checkpointed(
         generation_id=generation,
         checkpoint=checkpoint,
         expected_generation_id=expected_generation,
+        source_gaps=source_gaps,
     )
     return ReferenceExecution(
         trades=[trade.to_dict() for trade in result.trades],
@@ -154,7 +163,9 @@ def _instant(value: str) -> datetime:
     return datetime.fromisoformat(value).astimezone(UTC)
 
 
-def run_flat_restart(restart: FlatRestart, *, config_root, data_dir, producer, generation):
+def run_flat_restart(
+    restart: FlatRestart, *, config_root, data_dir, producer, generation, source_gaps=None
+):
     """Replay from the flat point and append it to what was published before.
 
     The run loads its warmup before the flat point as any late-starting run
@@ -172,6 +183,7 @@ def run_flat_restart(restart: FlatRestart, *, config_root, data_dir, producer, g
         data_dir=data_dir,
         producer=producer,
         generation=generation,
+        source_gaps=source_gaps,
     )
     result.trades = [
         *restart.trades,
@@ -205,6 +217,7 @@ def execute_reference(
     write,
     flat_restart=None,
     flat_fallback=None,
+    source_gaps=None,
 ):
     generation = uuid4().hex
     checkpoint = None
@@ -242,11 +255,14 @@ def execute_reference(
                     raise ValueError("checkpoint_not_object")
             except (OSError, ValueError, TypeError, AttributeError) as error:
                 fallback = f"checkpoint_unavailable:{type(error).__name__}"
+    # Every run below gets the venue's holes: the weekly audit compares the
+    # resumed continuation with the full run's, which must be allowed one too.
     kwargs = {
         "config_root": config_root,
         "data_dir": data_dir,
         "producer": producer["fingerprint"],
         "generation": generation,
+        "source_gaps": source_gaps,
     }
     if flat_restart is not None and not disabled:
         result = run_flat_restart(flat_restart, **kwargs)

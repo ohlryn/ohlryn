@@ -1395,8 +1395,9 @@ class Backtester:
                 session.prepare_frames()
             except CheckpointDataError as exc:
                 # Resuming needs these frames; a fresh run does not. Data a
-                # checkpoint cannot describe (an exchange's own gap) still
-                # backtests -- it just leaves no checkpoint to resume from.
+                # checkpoint cannot describe (a hole nobody attested to the
+                # venue) still backtests -- it just leaves no checkpoint to
+                # resume from.
                 if session.saved:
                     raise
                 session.decline(str(exc))

@@ -308,9 +308,27 @@ class _WarmupOnly:
         raise CheckpointError(f"warmup_side_effect:{name}")
 
 
+def _attested_gaps(
+    source_gaps,
+) -> dict[tuple[str, str], tuple[tuple[pd.Timestamp, pd.Timestamp], ...]]:
+    def instant(value) -> pd.Timestamp:
+        moment = pd.Timestamp(value)
+        return moment.tz_localize("UTC") if moment.tzinfo is None else moment.tz_convert("UTC")
+
+    return {
+        (pair, timeframe): tuple((instant(start), instant(end)) for start, end in spans)
+        for (pair, timeframe), spans in (source_gaps or {}).items()
+    }
+
+
 class CheckpointSession:
-    def __init__(self, engine, producer, generation, checkpoint, expected_generation):
+    def __init__(
+        self, engine, producer, generation, checkpoint, expected_generation, source_gaps=None
+    ):
         self.engine = engine
+        # (pair, timeframe) -> inclusive open-time spans the venue itself never
+        # published. Only these may be missing from a series a checkpoint covers.
+        self.source_gaps = _attested_gaps(source_gaps)
         self.producer = producer
         self.generation = generation
         self.identity = _identity(engine)
@@ -392,7 +410,16 @@ class CheckpointSession:
                             parse_timeframe(timeframe),
                             open_time_column="date",
                         )
-                    if set(expected["date"]) != set(dates):
+                    # A hole the venue attested is the same hole on every run
+                    # over this data, and the evidence digests pin the data, so
+                    # a resume steps over it as the full run does. Any other
+                    # hole may be ours, and a checkpoint would carry it forward.
+                    attested = self.source_gaps.get((pair, timeframe), ())
+                    grid, present = set(expected["date"]), set(dates)
+                    if present - grid or any(
+                        not any(start <= moment <= end for start, end in attested)
+                        for moment in grid - present
+                    ):
                         raise CheckpointDataError(f"internal_candle_gap:{key}")
                     boundary = through if through is not None else pd.Timestamp(engine.start_date)
                     if boundary.tzinfo is None:
@@ -588,7 +615,13 @@ class CheckpointSession:
 
 
 async def run_checkpointed_async(
-    engine, *, producer_fingerprint, generation_id, checkpoint=None, expected_generation_id=None
+    engine,
+    *,
+    producer_fingerprint,
+    generation_id,
+    checkpoint=None,
+    expected_generation_id=None,
+    source_gaps=None,
 ):
     """Attempt resume, rebuilding a fresh engine on validation/restore failure.
 
@@ -596,6 +629,13 @@ async def run_checkpointed_async(
     was made by this code, so it must name the engine and strategy code that
     ran -- both reference producers put the engine version into it. A
     checkpoint from any other producer falls back to a full run.
+
+    ``source_gaps`` maps ``(pair, timeframe)`` to the inclusive open-time spans
+    a caller has confirmed the venue never published. A series missing any
+    other candle between its first and last still runs, but without a
+    checkpoint. The spans are not part of the checkpoint or its identity: they
+    decide only whether one may be made, and what the run did with the data is
+    pinned by the evidence digests, which a filled or revised hole changes.
 
     Exceptions during active simulation propagate; callers must preserve their
     previous successful publication. No file or external write occurs here.
@@ -611,7 +651,12 @@ async def run_checkpointed_async(
     try:
         try:
             session = CheckpointSession(
-                engine, producer_fingerprint, generation_id, checkpoint, expected_generation_id
+                engine,
+                producer_fingerprint,
+                generation_id,
+                checkpoint,
+                expected_generation_id,
+                source_gaps,
             )
         except Exception as exc:
             if checkpoint is None:
@@ -633,7 +678,9 @@ async def run_checkpointed_async(
         logger.warning("backtest fallback_full reason=%s", fallback_reason)
         if getattr(engine, "_has_run", False):
             engine.__init__(**fresh)
-        session = CheckpointSession(engine, producer_fingerprint, generation_id, None, None)
+        session = CheckpointSession(
+            engine, producer_fingerprint, generation_id, None, None, source_gaps
+        )
         flat_points = FlatPointObserver(engine)
         trades, equity = await engine.run_async(
             _checkpoint_session=session, _flat_points=flat_points
