@@ -197,7 +197,7 @@ class PortfolioTickHandler(TickHandler, Protocol):
 
 
 class ProtectingTickHandler(TickHandler, Protocol):
-    """Internal runner seam for the stop of a position that has just grown."""
+    """Internal runner seam for the stop and target of a position that has just grown."""
 
     async def protect_position(
         self, context: LiveContext, symbol: str

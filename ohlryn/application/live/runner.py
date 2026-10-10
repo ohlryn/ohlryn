@@ -468,8 +468,8 @@ class LiveApplication:
         self._stopping = asyncio.Event()
         self._fill_wake = asyncio.Event()
         self._portfolio_resume_ids: set[str] = set()
-        # (strategy, instrument) pairs whose position grew since its stop was
-        # last reconciled. Filled from the fill projection, drained by the
+        # (strategy, instrument) pairs whose position grew since its stop and
+        # target were last reconciled. Filled from the fill projection, drained by the
         # drive loop alone -- see `_protect_filled`.
         self._protection_due: set[tuple[str, str]] = set()
         # When the drive loop last started a tick, whatever that tick then did.
@@ -2520,7 +2520,7 @@ class LiveApplication:
         *,
         ticked: frozenset[str] | None = None,
     ) -> None:
-        """Reconcile the stop of every position that grew, without waiting for a tick.
+        """Reconcile the stop and target of every position that grew, without waiting for a tick.
 
         A fill reaches the ledger whenever the venue says so -- in the
         acknowledgement, or pushed a few milliseconds later -- and the position
@@ -2530,7 +2530,8 @@ class LiveApplication:
         2026-10-06 had its STOP_MARKET registered 4.8s afterwards.
 
         This asks the strategy for the same reconciliation a tick runs, so the
-        tick that follows finds the stop resting and sends nothing. Only the
+        tick that follows finds the stop -- and a venue target -- resting and
+        sends nothing. Only the
         drive loop calls it -- between ticks, and within one right after each
         strategy's submission, inside the same turn of the submission lock --
         because a handler is not re-entrant: the projection that queued the

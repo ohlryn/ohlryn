@@ -1111,18 +1111,26 @@ class LiveStrategyDriver:
         return await self._portfolio.submission_result(context, command.intent.client_order_id)
 
     async def protect_position(self, context: LiveContext, symbol: str) -> Sequence[OrderCommand]:
-        """The stop of a position that has just grown, asked for between ticks.
+        """The stop and target of a position that has just grown, asked for between ticks.
 
         The same reconciliation a tick runs on a held position -- ``_stop_loss``
-        and the venue order it keeps -- so the tick that follows finds the stop
-        already resting and sends nothing. What a tick does first is left out:
-        no candle is fetched, because the stop is wanted now and not after the
-        venue has answered for every timeframe, and no analysis is published,
-        because without that fetch the newest candle held may be one read while
-        it was still being written. The analysis the entry was decided on is
-        the one the stop callback reads; an instrument this process has not
-        analysed yet -- a fill recovered on restart -- is left to its tick,
-        which publishes one first.
+        and ``_take_profit`` and the venue orders they keep -- so the tick that
+        follows finds both already resting and sends nothing. The target used
+        to wait for that tick after the stop had stopped waiting: on 2026-10-10
+        a paper ETH entry filled at 06:51:44 had its stop resting that second
+        and its TAKE_PROFIT_MARKET three seconds later. The target is asked
+        after the stop, in the tick's own order, and not when the stop has just
+        closed the position. A local stop leaves both to the tick, so the
+        initial-entry callbacks keep that order too.
+
+        What a tick does first is left out: no candle is fetched, because the
+        protection is wanted now and not after the venue has answered for every
+        timeframe, and no analysis is published, because without that fetch
+        the newest candle held may be one read while it was still being
+        written. The analysis the entry was decided on is the one the stop and
+        target callbacks read; an instrument this process has not analysed yet
+        -- a fill recovered on restart -- is left to its tick, which publishes
+        one first.
         """
 
         if (
@@ -1145,7 +1153,14 @@ class LiveStrategyDriver:
         self._executor.observe(symbol, held)
         if not is_order_eligible(self._calendar, self._now):
             return ()
-        return await self._stop_loss(context, symbol, held)
+        stopped = await self._stop_loss(context, symbol, held)
+        if self._take_profit_placement == "local" or any(
+            isinstance(command, SubmitOrder)
+            and command.intent.role is not ExecutionOrderRole.PROTECTIVE
+            for command in stopped
+        ):
+            return stopped
+        return (*stopped, *await self._take_profit(context, symbol, held))
 
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
         from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
@@ -3677,7 +3692,8 @@ class LiveStrategyDriver:
         *,
         stages: tuple[str, ...],
     ) -> tuple[OrderCommand, ...]:
-        if not await self._wants_out(symbol, row, position, price, stages=stages):
+        wanted, tag = await self._wants_out(symbol, row, position, price, stages=stages)
+        if not wanted:
             return ()
         resolved = self._resolved(
             await self._strategy.get_exit_order(
@@ -3686,7 +3702,7 @@ class LiveStrategyDriver:
                 price=price,
                 side=position.side,
                 retry_count=0,
-                tag=None,
+                tag=tag,
             ),
             label=f"{symbol} exit order",
         )
@@ -3700,7 +3716,7 @@ class LiveStrategyDriver:
                 side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
                 amount=position.current_amount,
                 logical_risk=StrategyRisk.DECREASE,
-                tag=None,
+                tag=tag,
                 order=resolved,
                 reference_price=price,
             ),
@@ -3714,13 +3730,15 @@ class LiveStrategyDriver:
         price: float,
         *,
         stages: tuple[str, ...],
-    ) -> bool:
-        """The exit stages this driver runs, in the loop's own order.
+    ) -> tuple[bool, str | None]:
+        """The exit stages this driver runs, in the loop's own order, and the exit's tag.
 
         Which stages are asked depends on when this is being asked. A signal
         belongs to the candle that carried it, so it is read once that candle
         is decided. ``custom_exit`` answers about the position and the price in
-        front of it, so it is asked on every tick that holds one.
+        front of it, so it is asked on every tick that holds one. The reason it
+        gives with ``(True, "reason")`` tags the exit order and is handed to
+        ``get_exit_order``, as a backtest does with it; a signal exit has none.
         """
 
         if "signal" in stages and wants_signal_exit(
@@ -3730,16 +3748,19 @@ class LiveStrategyDriver:
             exit_profit_only=self._strategy.exit_profit_only,
             unrealized_pnl=position.calculate_total_pnl(price),
         ):
-            return True
+            return True, None
         if "custom" not in stages:
-            return False
+            return False, None
         custom = await self._strategy.custom_exit(
             current_time=self._now,
             pair=symbol,
             trade=position,
             current_rate=price,
         )
-        return bool(custom[0] if isinstance(custom, tuple) else custom)
+        if isinstance(custom, tuple):
+            wanted, tag = custom
+            return bool(wanted), tag if wanted else None
+        return bool(custom), None
 
     def _identity(
         self, symbol: str, decision: str, closed_at: datetime, stop_key: str | None = None

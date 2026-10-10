@@ -5509,6 +5509,56 @@ async def test_a_resting_ladder_does_not_stop_its_own_position_from_leaving() ->
     ]
 
 
+class _TaggedExitLadderStrategy(_ExitingLadderStrategy):
+    """Records the tag its exit order is asked with."""
+
+    exit_tags: list[str | None] = []
+
+    async def get_exit_order(self, current_time, trade, price, side, retry_count, tag):
+        type(self).exit_tags.append(tag)
+        return await super().get_exit_order(current_time, trade, price, side, retry_count, tag)
+
+
+async def test_the_reason_custom_exit_gives_tags_the_exit_order() -> None:
+    """``(True, "reason")`` names the exit, as a backtest records it.
+
+    The live driver used to keep only the ``True`` and send the exit untagged,
+    so the reason a strategy gave was in its backtest trades and nowhere in its
+    live ones.
+    """
+
+    strategy_id = "grid-strategy-with-a-long-readable-identity"
+    store = MemoryTradeStore()
+    levels = [_level(1, 90.0), _level(2, 80.0)]
+    submitted, book = await _tick_ladder(levels, strategy_id=strategy_id, store=store)
+    book.rest(submitted)
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=strategy_id,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=90.0,
+        at=EPOCH,
+        order_id="grid-fill",
+        client_order_id=submitted[0].intent.client_order_id,
+    )
+    _TaggedExitLadderStrategy.exit_tags = []
+
+    out, _ = await _tick_ladder(
+        levels,
+        book=book,
+        strategy_id=strategy_id,
+        store=store,
+        strategy_type=_TaggedExitLadderStrategy,
+    )
+
+    (exit_order,) = [command for command in out if isinstance(command, SubmitOrder)]
+    assert exit_order.intent.logical_risk is StrategyRisk.DECREASE
+    assert exit_order.intent.tag == "hold_limit"
+    assert _TaggedExitLadderStrategy.exit_tags == ["hold_limit"]
+
+
 async def test_an_exit_already_working_is_not_asked_for_twice() -> None:
     """Narrowing the gate to resting orders must not open it to working ones.
 

@@ -188,9 +188,11 @@ def _resting(runtime: Path) -> set[str]:
 
 async def _open_and_protected(runtime: Path, count: int, *, timeout: float = 30.0) -> None:
     await _until(
-        lambda: len(_trades(runtime)) == count
-        and _trades(runtime)[-1]["is_open"]
-        and _resting(runtime) == {"STOP_MARKET", "TAKE_PROFIT_MARKET"},
+        lambda: (
+            len(_trades(runtime)) == count
+            and _trades(runtime)[-1]["is_open"]
+            and _resting(runtime) == {"STOP_MARKET", "TAKE_PROFIT_MARKET"}
+        ),
         f"held trade {count} behind a resting stop and target",
         timeout=timeout,
     )
@@ -223,6 +225,28 @@ async def _reentered(runtime: Path, count: int) -> None:
     await _open_and_protected(runtime, count)
 
 
+async def _audited_while_held(runtime: Path) -> None:
+    """Wait for an account audit to have agreed with the held position.
+
+    Funding is attributed to a trade only between two agreeing audits, one on
+    each side of the settlement. A process stopped between a fill and its next
+    audit leaves the settlement unattributed -- conservative, and true of a
+    funded run too -- so the scenario waits for the audit rather than relying
+    on a tick that used to place the target after the stop.
+    """
+
+    entered = _trades(runtime)[-1]["entry_date"]
+
+    def agreed() -> bool:
+        rows = _rows(
+            runtime / "trades.db",
+            "SELECT observed_at, residual FROM position_residual_evidence",
+        )
+        return any(row["observed_at"] >= entered and row["residual"] == 0 for row in rows)
+
+    await _until(agreed, "audited the held position")
+
+
 async def test_a_paper_run_trades_protects_recovers_and_is_charged_like_a_funded_one(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -246,6 +270,7 @@ async def test_a_paper_run_trades_protects_recovers_and_is_charged_like_a_funded
         _paper_replay.STATE.update(price=112.0)  # through the target
         await _closed(runtime, 2)
         await _reentered(runtime, 3)
+        await _audited_while_held(runtime)
     finally:
         application.stop()
         await running

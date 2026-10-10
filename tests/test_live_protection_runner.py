@@ -3,7 +3,8 @@
 A position is unprotected from its fill until its stop rests at the venue. The
 stop used to wait for the next tick, and that tick fetched candles before it
 reached the stop: on 2026-10-06 an AVAX entry filled at 11:45:01.106 and its
-STOP_MARKET was registered 4.8s later. These checks drive the real driver,
+STOP_MARKET was registered 4.8s later. A venue target waited the same way after
+the stop no longer did. These checks drive the real driver,
 coordinator and ledger, and fill the entry the way a venue that acknowledges
 before it fills does.
 """
@@ -44,6 +45,7 @@ from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.live import (
     ExecutionOrderRole,
     LiveExecutionCoordinator,
+    OrderIntent,
     OrderSide,
     OrderStatus,
 )
@@ -70,8 +72,30 @@ class _EnteringWithStop(CrossoverStrategy):
         return STOP
 
 
+TARGET = 150.0
+
+
+class _EnteringWithBracket(_EnteringWithStop):
+    """The same entry and stop, with a fixed target above it."""
+
+    targets: list[StopLossTakeProfitContext] = []
+
+    async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+        type(self).targets.append(context)
+        return TARGET
+
+
 class _Run:
-    def __init__(self, tmp_path, monkeypatch, *, defer_fills: bool, placement: str = "venue"):
+    def __init__(
+        self,
+        tmp_path,
+        monkeypatch,
+        *,
+        defer_fills: bool,
+        placement: str = "venue",
+        target_placement: str = "local",
+        strategy_type: type = _EnteringWithStop,
+    ):
         frame = candles()
         self.venue = ReplayVenue(frame, defer_fills=defer_fills)
         self.now = frame.index[-1].to_pydatetime() + timedelta(seconds=1)
@@ -81,7 +105,7 @@ class _Run:
         self.ledger = LivePositionLedger(self.store)
         self.driver = LiveStrategyDriver(
             strategy_id=STRATEGY_ID,
-            strategy_type=_EnteringWithStop,
+            strategy_type=strategy_type,
             params={},
             instrument_ids=(PAIR,),
             requirements=StrategyDataRequirements(
@@ -89,6 +113,7 @@ class _Run:
             ),
             capital_weight=1_000.0,
             stop_loss_placement=placement,
+            take_profit_placement=target_placement,
         )
         composition = replace(
             compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
@@ -128,6 +153,9 @@ class _Run:
 
     def stops(self):
         return [o for o in self.venue.orders.values() if o.type is OrderType.STOP_MARKET]
+
+    def targets(self):
+        return [o for o in self.venue.orders.values() if o.type is OrderType.TAKE_PROFIT_MARKET]
 
     async def fill(self, order) -> None:
         price = float(self.venue._in_progress()["open"])
@@ -214,6 +242,97 @@ async def test_a_stop_rests_in_the_tick_whose_entry_filled_on_acknowledgement(
     assert stop.orig_qty == pytest.approx(entry.orig_qty)
     assert await _protection_commands_on_the_next_tick(run) == []
     assert len(run.stops()) == 1
+
+
+@pytest.mark.parametrize("target_placement", ["venue", "both"])
+async def test_a_venue_target_rests_beside_the_stop_as_soon_as_the_entry_fills(
+    tmp_path, monkeypatch, demo_credentials, target_placement
+):
+    run = _Run(
+        tmp_path,
+        monkeypatch,
+        defer_fills=True,
+        target_placement=target_placement,
+        strategy_type=_EnteringWithBracket,
+    )
+    await run.driver.start(run.context())
+    await run.tick()
+    (entry,) = run.venue.orders.values()
+    fetched = run.venue.ohlcv_calls
+    _EnteringWithBracket.targets = []
+
+    await run.fill(entry)
+    await run.app._protect_filled(run.coordinator, run.safety)
+
+    (stop,) = run.stops()
+    (target,) = run.targets()
+    assert stop.price == STOP
+    assert target.price == TARGET
+    assert target.side is OrderSide.SELL
+    assert target.orig_qty == pytest.approx(entry.orig_qty)
+    assert _EnteringWithBracket.targets == [StopLossTakeProfitContext.INITIAL_ENTRY]
+    assert run.venue.ohlcv_calls == fetched
+    assert await _protection_commands_on_the_next_tick(run) == []
+    assert len(run.stops()) == 1 and len(run.targets()) == 1
+
+
+async def test_a_local_target_is_left_to_the_tick(tmp_path, monkeypatch, demo_credentials):
+    """Nothing rests at the venue for a local target, so only the stop is hurried."""
+
+    run = _Run(tmp_path, monkeypatch, defer_fills=True, strategy_type=_EnteringWithBracket)
+    await run.driver.start(run.context())
+    await run.tick()
+    (entry,) = run.venue.orders.values()
+    _EnteringWithBracket.targets = []
+
+    await run.fill(entry)
+    await run.app._protect_filled(run.coordinator, run.safety)
+
+    assert len(run.stops()) == 1
+    assert run.targets() == []
+    assert _EnteringWithBracket.targets == []
+
+
+async def test_a_stop_that_closes_the_position_asks_for_no_target(
+    tmp_path, monkeypatch, demo_credentials
+):
+    """A local breach closes at market, and a target for that position would outlive it."""
+
+    run = _Run(
+        tmp_path,
+        monkeypatch,
+        defer_fills=True,
+        placement="both",
+        target_placement="venue",
+        strategy_type=_EnteringWithBracket,
+    )
+    await run.driver.start(run.context())
+    await run.tick()
+    (entry,) = run.venue.orders.values()
+    take_profit = AsyncMock(return_value=())
+    monkeypatch.setattr(run.driver, "_take_profit", take_profit)
+
+    async def breaching_stop(context, symbol, position):
+        return (
+            SubmitOrder(
+                OrderIntent(
+                    client_order_id="breach",
+                    symbol=symbol,
+                    side=OrderSide.SELL,
+                    order_type=OrderType.MARKET,
+                    amount=position.current_amount,
+                    strategy_id=STRATEGY_ID,
+                    tag="stop_loss",
+                )
+            ),
+        )
+
+    monkeypatch.setattr(run.driver, "_stop_loss", breaching_stop)
+    await run.fill(entry)
+    commands = await run.driver.protect_position(run.context(), PAIR)
+
+    assert [c.intent.client_order_id for c in commands] == ["breach"]
+    take_profit.assert_not_awaited()
 
 
 async def test_a_local_stop_is_left_to_the_tick(tmp_path, monkeypatch, demo_credentials):
