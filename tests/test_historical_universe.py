@@ -53,7 +53,7 @@ def dynamic_document():
     document["strategies"] = [copy.deepcopy(document["strategies"][1])]
     strategy = document["strategies"][0]
     del strategy["instruments"]
-    strategy["live"] = {"instrument_universe": SELECTOR}
+    strategy["live"] = {"instrument_universe": copy.deepcopy(SELECTOR)}
     return document
 
 
