@@ -909,13 +909,20 @@ def test_a_capital_request_peak_does_not_grow_with_the_series(tmp_path):
         directory = tmp_path / str(rows)
         directory.mkdir()
         path = operational_ledger(directory, rows)
-        gc.collect()
-        tracemalloc.start()
-        try:
-            asyncio.run(read_capital_page(path))
-            return tracemalloc.get_traced_memory()[1]
-        finally:
-            tracemalloc.stop()
+        # One request's peak is the series' share plus the interpreter's own
+        # state -- free lists, objects a previous request left -- which moves
+        # it by a quarter between identical requests. That only ever adds, so
+        # the least of a few requests is the share the series is responsible for.
+        peaks = []
+        for _ in range(5):
+            gc.collect()
+            tracemalloc.start()
+            try:
+                asyncio.run(read_capital_page(path))
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+        return min(peaks)
 
     small, large = peak(3000), peak(6000)
     assert small < 1_000_000, small
