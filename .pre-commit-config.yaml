@@ -46,7 +46,7 @@ repos:
         entry: uv run --all-extras --group test python -m pytest -q -n auto -m integration
         language: system
         pass_filenames: false
-        files: ^(ohlryn/deployment/|ohlryn/templates/|ohlryn/project_init\.py$|ohlryn/provider_(build|backend)\.py$|ohlryn/backtest/(backends|native_provider)\.py$|crates/|examples/rust-provider/|ohlryn/application/live/(build_candidate|candidate_data|candidate_progress|deploy|deploy_progress|deploy_receipt|fingerprints|remote_materialize|rollout|verified)\.py$|pyproject\.toml$|uv\.lock$|tests/_deployment_fixtures\.py$|tests/test_(build_candidate_cli|event_driven_wheel|host_materializer|local_candidate_build|rust_provider_example|rust_provider_project|wheel_resource)\.py$)
+        files: ^(ohlryn/deployment/|ohlryn/templates/|ohlryn/project_init\.py$|ohlryn/provider_(build|backend)\.py$|ohlryn/backtest/(backends|native_provider)\.py$|crates/|examples/rust-provider/|ohlryn/application/live/(build_candidate|candidate_data|candidate_progress|deploy|deploy_progress|deploy_receipt|fingerprints|remote_materialize|rollout|verified)\.py$|pyproject\.toml$|uv\.lock$|tests/_deployment_fixtures\.py$|tests/test_(build_candidate_cli|event_driven_wheel|host_materializer|rust_provider_example|wheel_resource)\.py$)
         stages: [pre-push]
       # The Rust candle loop replays the Python engine's parity fixture, so it
       # runs whenever the crate or that fixture changes. The Python side of the

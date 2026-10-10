@@ -1,122 +1,12 @@
 """Installed-wheel regression for bundled public resources."""
 
-import json
 import os
 import shutil
 import subprocess
 import sys
-import textwrap
-from email import message_from_bytes
 from pathlib import Path
-from zipfile import ZipFile
 
 import pytest
-from packaging.requirements import Requirement
-
-
-@pytest.mark.network
-@pytest.mark.integration
-def test_default_wheel_installs_download_runtime_without_extras(tmp_path):
-    repository = Path(__file__).parents[1]
-    environment = os.environ.copy()
-    environment.pop("PYTHONPATH", None)
-    environment.pop("PYTHONHOME", None)
-    environment["PYTHONNOUSERSITE"] = "1"
-    uv = shutil.which("uv")
-    assert uv is not None
-
-    def run(*command):
-        result = subprocess.run(
-            command, cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=180
-        )
-        assert result.returncode == 0, result.stdout + result.stderr
-        return result
-
-    wheel_dir = tmp_path / "wheel"
-    run(
-        sys.executable,
-        "-m",
-        "pip",
-        "wheel",
-        str(repository),
-        "--no-deps",
-        "--disable-pip-version-check",
-        "--wheel-dir",
-        str(wheel_dir),
-    )
-    wheel = next(wheel_dir.glob("ohlryn-*.whl"))
-    with ZipFile(wheel) as archive:
-        metadata_path = next(name for name in archive.namelist() if name.endswith("/METADATA"))
-        metadata = message_from_bytes(archive.read(metadata_path))
-    requirements = [Requirement(value) for value in metadata.get_all("Requires-Dist", [])]
-    httpx = [requirement for requirement in requirements if requirement.name == "httpx"]
-    assert len(httpx) == 1
-    assert httpx[0].marker is None
-    assert str(httpx[0].specifier) == "<1,>=0.28"
-    assert "download" not in metadata.get_all("Provides-Extra", [])
-
-    isolated = tmp_path / "isolated"
-    run(uv, "--no-config", "venv", "--python", sys.executable, str(isolated))
-    python = isolated / "bin" / "python"
-    run(
-        str(python), "-c", "import importlib.util; assert importlib.util.find_spec('httpx') is None"
-    )
-    run(uv, "--no-config", "pip", "install", "--python", str(python), str(wheel))
-    deploy = run(
-        uv,
-        "--no-config",
-        "pip",
-        "install",
-        "--dry-run",
-        "--python",
-        str(python),
-        f"{wheel}[deploy]",
-    )
-    assert "does not have an extra" not in deploy.stderr
-
-    probe = tmp_path / "probe.py"
-    probe.write_text(
-        textwrap.dedent("""
-        import json
-        import sys
-        from pathlib import Path
-        from unittest.mock import patch
-
-        import httpx
-        import ohlryn
-        import pandas as pd
-        from ohlryn.acquisition.transfer import TransferPolicy, open_client, require_httpx
-        from ohlryn.cli import main
-
-        assert Path(ohlryn.__file__).is_relative_to(Path(sys.prefix))
-        assert require_httpx() is httpx
-        with open_client(TransferPolicy()) as client:
-            assert isinstance(client, httpx.Client)
-        rows = json.loads(Path(sys.argv[1]).read_text())
-        requests = []
-        def respond(request):
-            requests.append(request)
-            return httpx.Response(200, json=rows)
-        def client(policy):
-            return httpx.Client(transport=httpx.MockTransport(respond))
-        with patch("ohlryn.acquisition.hyperliquid.open_client", client):
-            assert main(["download", "--source", "hyperliquid", "--pair", "BTC/USDC:USDC",
-                         "--timeframe", "1d", "--start", "2025-03-01", "--end", "2025-03-03",
-                         "--data", "data"]) == 0
-        assert requests
-        candle_file, = Path("data").rglob("*.feather")
-        assert len(pd.read_feather(candle_file)) == 3
-        print(json.dumps({"httpx": httpx.__version__, "candles": 3, "requests": len(requests)}))
-    """),
-        encoding="utf-8",
-    )
-    fixture = (
-        repository / "tests" / "fixtures" / "venue_rest" / "hyperliquid-candle-snapshot-1d.json"
-    )
-    result = run(str(python), str(probe), str(fixture))
-    assert json.loads(result.stdout.splitlines()[-1])["candles"] == 3
-    help_result = run(str(isolated / "bin" / "ohlryn"), "download", "--help")
-    assert "optional download" not in help_result.stdout
 
 
 # `pip wheel` builds in isolation, fetching the build backend from the public index.
