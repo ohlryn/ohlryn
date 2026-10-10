@@ -199,8 +199,8 @@ Copy-on-Write 격리 계약을 약화시키지 않습니다.
 | signals | `calculate_exit_trend(pair, dataframe)` | 47 | 추상 |
 | entry | `confirm_trade_entry(current_time, pair, side)` | 6 | `True` |
 | entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | 주입된 자본 |
-| entry | `long_entry_target(context, tag)` | 2 | `EntryTargetContext` 롱 고가 돌파 트리거. gap이면 시가, 캔들 내면 목표가. 랭킹은 `EntryCandidate`를 돌려줄 수 있음 |
-| entry | `short_entry_target(context, tag)` | 2 | `EntryTargetContext` 숏 저가 돌파 트리거. gap이면 시가, 캔들 내면 목표가. 랭킹은 `EntryCandidate`를 돌려줄 수 있음 |
+| entry | `long_entry_target(context, tag)` | 2 | `context.market_price`(지금 진입). 가격을 돌려주면 다음 봉 안에 시장이 그 가격까지 오를 때까지 기다림: 이미 지나 있으면 백테스트는 시가, 라이브는 시장가로, 아니면 그 가격에 체결하며 라이브에서는 봉이 끝나면 회수되는 stop-market 대기 주문. `None`은 진입 거부. 랭킹은 `EntryCandidate`를 돌려줄 수 있음. [가이드](guide/writing-a-strategy.md#가격이-닿는-순간-진입하기) 참고 |
+| entry | `short_entry_target(context, tag)` | 2 | `context.market_price`(지금 진입). 가격을 돌려주면 다음 봉 안에 시장이 그 가격까지 내릴 때까지 기다림: 이미 지나 있으면 백테스트는 시가, 라이브는 시장가로, 아니면 그 가격에 체결하며 라이브에서는 봉이 끝나면 회수되는 stop-market 대기 주문. `None`은 진입 거부. 랭킹은 `EntryCandidate`를 돌려줄 수 있음. [가이드](guide/writing-a-strategy.md#가격이-닿는-순간-진입하기) 참고 |
 | order | `get_entry_order(...)` | 1 | 주어진 가격의 시장가 주문. 지정가 레벨은 두 모드가 함께 존중하고, 유효기간·재시도는 라이브 driver만 읽으며, 시장가 fallback은 캔들 해상도에서 시장가 주문이 된다 |
 | order | `get_exit_order(...)` | 0 | 위와 같으며, 전략이 선택한 청산에서만 묻는다 |
 | order | `get_adjust_order(...)` | 0 | 위와 같으며, 전략이 선택한 증감에서만 묻는다 |

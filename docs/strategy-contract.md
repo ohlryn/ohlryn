@@ -215,8 +215,8 @@ a group it does not execute is refused rather than silently ignored.
 | signals | `calculate_exit_trend(pair, dataframe)` | 47 | abstract |
 | entry | `confirm_trade_entry(current_time, pair, side)` | 6 | `True` |
 | entry | `custom_stake_amount(current_time, pair, current_rate, side)` | 45 | injected capital |
-| entry | `long_entry_target(context, tag)` | 2 | `EntryTargetContext` long high-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
-| entry | `short_entry_target(context, tag)` | 2 | `EntryTargetContext` short low-breakout trigger; gap=open, intrabar=target; ranking may return `EntryCandidate` |
+| entry | `long_entry_target(context, tag)` | 2 | `context.market_price` (enter now); a price waits until the market rises to it within the next candle: a market already past it fills at the open in a backtest and at market live, otherwise at the level, live as a resting stop-market order withdrawn when the candle ends; `None` declines; ranking may return `EntryCandidate`. See [the guide](guide/writing-a-strategy.md#entering-the-moment-a-price-is-reached) |
+| entry | `short_entry_target(context, tag)` | 2 | `context.market_price` (enter now); a price waits until the market falls to it within the next candle: a market already past it fills at the open in a backtest and at market live, otherwise at the level, live as a resting stop-market order withdrawn when the candle ends; `None` declines; ranking may return `EntryCandidate`. See [the guide](guide/writing-a-strategy.md#entering-the-moment-a-price-is-reached) |
 | order | `get_entry_order(...)` | 1 | market order at supplied price; a limit level is honoured by both modes, its time in force and retries by the live driver alone, and a market fallback makes it a market order at candle resolution |
 | order | `get_exit_order(...)` | 0 | as above, asked on a strategy-chosen exit only |
 | order | `get_adjust_order(...)` | 0 | as above, asked on a strategy-chosen adjustment only |

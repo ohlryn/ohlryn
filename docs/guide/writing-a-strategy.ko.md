@@ -131,7 +131,7 @@ async def calculate_indicators(self, pair, dataframe):
 |---|---|---|
 | 포지션을 나눠서 진입·청산 | `adjust_trade_position` | `position_adjustment_enable = True`; `max_position_adjustments`로 횟수 제한 |
 | 시장가 대신 지정가 주문 | `get_entry_order`, `get_exit_order`, `get_adjust_order` | 백테스트는 `order_type`, `price`, `fallback_to_market`(캔들이 그 가격에 못 미쳤을 때)만 읽습니다. `time_in_force_seconds`와 `max_retries`는 실제로 기다렸다가 재주문하는 라이브 driver에서만 의미가 있습니다 |
-| 현재가보다 위/아래 돌파에서 진입 | `long_entry_target`, `short_entry_target` | `EntryTargetContext`(`time`, `pair`, `market_price`, `candle_open`)를 읽습니다. `None`을 반환하면 진입하지 않습니다 |
+| 봉 마감이 아니라 봉 진행 중 가격이 특정 수준에 닿는 순간 진입 | `long_entry_target`, `short_entry_target` | 그 가격을 반환합니다. [가격이 닿는 순간 진입하기](#가격이-닿는-순간-진입하기)를 보세요 |
 | 손절·익절 가격을 기본값에서 바꾸기 | `custom_stop_loss`, `custom_take_profit` | `None`을 반환하면 기본값을 유지합니다. 전달되는 `StopLossTakeProfitContext`가 호출 이유를 알려줍니다: `initial_entry`, `position_adjustment`, `update` |
 | 신호 열이 다루지 않는 이유로 청산 | `custom_exit` | `False`를 반환하면 유지, `(True, "이유")`를 반환하면 그 이유로 청산합니다 |
 | 정해진 가격대에서 거래("그리드") | `grid_entries` | 종목별로 `get_grid_entries_cache`가 캐시합니다. 캐시를 다른 조건에서 무효화해야 할 때만 이것도 바꿔 구현하세요 |
@@ -149,6 +149,60 @@ async def calculate_indicators(self, pair, dataframe):
 각 콜백의 정확한 시그니처·반환 타입·오류 조건은
 [전략 계약](../strategy-contract.md)을 보세요. 그 문서는 이관 호환성을
 명시하고, 이 페이지는 무엇을 바꿔 구현할지 결정하는 곳입니다.
+
+## 가격이 닿는 순간 진입하기
+
+신호 행은 그 봉이 마감될 때 읽히고, 기본 진입은 그 즉시 시장가로 이루어집니다.
+`long_entry_target`과 `short_entry_target`을 쓰면 진입이 가격을 기다리게 할 수
+있습니다. 전략이 가격을 정하면 다음 봉이 진행되는 동안 시장이 그 가격에 닿는
+순간 포지션이 열립니다.
+
+```python
+async def long_entry_target(self, context, tag):
+    return context.market_price * 1.0003  # in once the price is 0.03% higher
+
+async def short_entry_target(self, context, tag):
+    return context.market_price * 0.9997  # in once the price is 0.03% lower
+```
+
+각 콜백은 해당 방향의 신호가 켜져 있고 그 종목에 포지션이 없을 때만 호출됩니다.
+
+**받는 값.** `EntryTargetContext`에는 `time`, `pair`, 그리고 지금 진입하면 받을
+가격인 `market_price`가 들어 있습니다. 백테스트에서는 다음 봉의 시가, 라이브에서는
+현재가입니다. `candle_open`은 백테스트에서는 그 시가이고 라이브에서는 `None`입니다.
+현재 봉의 다른 값은 제공하지 않으므로 봉의 고가나 저가를 미리 보고 가격을 정할 수
+없습니다.
+
+**반환값.**
+
+| 반환 | 의미 |
+|---|---|
+| `context.market_price` (기본값) | 콜백이 없는 것처럼 지금 진입 |
+| 가격 | 그 가격까지 기다림 |
+| `(가격, tag)` | 그 가격까지 기다리고 진입에 태그를 붙임 |
+| `None` | 이번 진입을 하지 않음 |
+| `EntryCandidate` | `rank_candidates`를 재정의한 전략에서만 의미가 있으며, 그 밖에서는 진입하지 않음 |
+
+**가격이 작동하는 방향.** 롱은 가격이 그 수준까지 오르기를, 숏은 내리기를
+기다립니다. 시장이 이미 지나간 수준, 즉 현재가 이하의 롱 가격은 곧바로 시장가로
+진입하므로 시장보다 낮은 롱 가격이 더 싼 체결을 뜻하지 않습니다. 눌림에서 사려면
+`get_entry_order`로 지정가 주문을 내세요.
+
+**체결 방식.**
+
+| | 백테스트 | 라이브 |
+|---|---|---|
+| 시장이 이미 그 가격을 지남 | 봉의 시가에 체결 | 시장가 주문으로 진입 |
+| 아직 닿지 않음 | 봉의 고가(롱)나 저가(숏)가 닿으면 그 가격에 체결 | 거래소에 stop-market 주문이 걸려 있다가 가격이 닿으면 체결 |
+| 봉이 끝날 때까지 닿지 않음 | 진입하지 않음 | 걸린 주문을 회수 |
+
+라이브 체결은 트리거 순간부터의 시장가 체결이므로 그 가격을 넘어 체결될 수 있고,
+백테스트는 그 가격 자체에 체결합니다. 가격을 정했다는 것은 전략이 진입 방식에 이미
+답했다는 뜻이므로 이때는 `get_entry_order`를 묻지 않습니다. 콜백이 시장가를 돌려줄
+때만 묻습니다. 손절과 익절은 다른 진입과 마찬가지로 체결된 가격에서 계산됩니다.
+랭킹 전략에서는 두 모드가 다릅니다. 백테스트는 봉이 닿은 가격을 그 가격의 후보로
+제시하지만, 라이브는 시장이 이미 지난 가격만 후보로 제시합니다. 라이브의 후보는
+지금 일어날 진입이어야 하기 때문입니다.
 
 ## 파라미터
 

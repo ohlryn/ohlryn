@@ -139,7 +139,7 @@ override only the ones your strategy needs.
 |---|---|---|
 | Enter or exit a position in steps | `adjust_trade_position` | `position_adjustment_enable = True`; cap the count with `max_position_adjustments` |
 | Place a limit order instead of a market order | `get_entry_order`, `get_exit_order`, `get_adjust_order` | Backtest reads only `order_type`, `price`, and `fallback_to_market` (for when the candle never reaches your level). `time_in_force_seconds` and `max_retries` matter only to the live driver, which actually waits and re-places |
-| Enter on a breakout above or below the current price, not at it | `long_entry_target`, `short_entry_target` | Read `EntryTargetContext` (`time`, `pair`, `market_price`, `candle_open`); return `None` to decline the entry |
+| Enter during the candle, the moment the price reaches a level, instead of at the close | `long_entry_target`, `short_entry_target` | Return the level; see [Entering the moment a price is reached](#entering-the-moment-a-price-is-reached) |
 | Move a stop-loss or take-profit off its default | `custom_stop_loss`, `custom_take_profit` | Return `None` to keep the default. The passed `StopLossTakeProfitContext` says why the callback is running: `initial_entry`, `position_adjustment`, or `update` |
 | Exit for a reason the signal columns do not cover | `custom_exit` | Return `False` to stay in, or `(True, "reason")` to leave with a tagged reason |
 | Trade fixed price levels ("grid") | `grid_entries` | Cached per instrument through `get_grid_entries_cache`; override that too only if the cache should invalidate on a different condition |
@@ -157,6 +157,64 @@ both run in backtest and live exactly like `get_entry_order`.
 For each callback's exact signature, return type, and error conditions, see
 the [strategy contract](../strategy-contract.md). That document specifies
 migration compatibility; this page is where you decide what to override.
+
+## Entering the moment a price is reached
+
+A signal row is read when its candle closes, and by default the entry follows
+at once at the market. `long_entry_target` and `short_entry_target` let the
+entry wait for a price instead: the strategy names a level, and the position
+opens during the next candle at the moment the market reaches it.
+
+```python
+async def long_entry_target(self, context, tag):
+    return context.market_price * 1.0003  # in once the price is 0.03% higher
+
+async def short_entry_target(self, context, tag):
+    return context.market_price * 0.9997  # in once the price is 0.03% lower
+```
+
+Each is asked only when its side's signal is set and the strategy holds no
+position on that instrument.
+
+**What it receives.** `EntryTargetContext` carries `time`, `pair` and
+`market_price`, the price an entry would get now: the next candle's open in a
+backtest, the current price in a live run. `candle_open` is that open in a
+backtest and `None` live. Nothing else about the current candle is exposed,
+so a level cannot be chosen by peeking at the candle's high or low.
+
+**What it returns.**
+
+| Return | Meaning |
+|---|---|
+| `context.market_price` (the default) | Enter now, as if the callback were not there |
+| a price | Wait for that price |
+| `(price, tag)` | Wait for that price and tag the entry |
+| `None` | Decline this entry |
+| `EntryCandidate` | Only for a strategy that overrides `rank_candidates`; anywhere else it declines the entry |
+
+**Which way the level works.** A long level waits for the price to rise to it
+and a short level for the price to fall to it. A level the market is already
+past — a long level at or below the price — enters at once at the market, so
+a long below the market is not a cheaper fill. To buy a dip, place a limit
+order through `get_entry_order` instead.
+
+**How it fills.**
+
+| | Backtest | Live |
+|---|---|---|
+| Market already past the level | fills at the candle's open | enters with a market order |
+| Level not yet reached | fills at the level if the candle's high (long) or low (short) reaches it | a stop-market order rests at the venue and fills when the price gets there |
+| Not reached by the end of the candle | no entry | the resting order is withdrawn |
+
+A live fill is a market fill from the moment of the trigger, so it can land
+past the level, where a backtest fills at the level itself. A
+level is the strategy's answer to how the entry reaches the market, so
+`get_entry_order` is not asked about it; it is asked only when the callback
+answers the market price. Stop-loss and take-profit follow from the filled
+price as they do for any entry. For a strategy that ranks, the two modes differ:
+a backtest offers a level the candle reaches as a candidate at that level, while
+a live run offers only a level the market is already past, because a live
+candidate has to be an entry that happens now.
 
 ## Parameters
 
