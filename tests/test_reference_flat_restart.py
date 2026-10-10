@@ -9,15 +9,29 @@ from __future__ import annotations
 
 import json
 import math
+import shutil
 from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import pytest
-from _bot_configs import bot
+from _bot_configs import _EXAMPLE, bot
 
 _PAIR = "BTC/USDT:USDT"
 _PRODUCER = {"fingerprint": "f" * 64}
 _START = datetime(2026, 6, 1, tzinfo=UTC)
+
+# The demo strategy, remembering what it last analyzed. Its own state then moves
+# after bot_start(), so the engine makes no checkpoint and a refresh restarts
+# from a flat point instead, the path these checks are about.
+_UNCHECKPOINTED = """
+from momentum import MomentumStrategy
+
+
+class RememberingMomentum(MomentumStrategy):
+    async def calculate_indicators(self, pair, dataframe):
+        self.last_analyzed = pair
+        return await super().calculate_indicators(pair, dataframe)
+"""
 
 
 def _store(data_dir, hours: int) -> None:
@@ -48,6 +62,9 @@ def refresh(tmp_path, monkeypatch):
     from ohlryn.application.reference import producer as reference_producer
 
     data_dir = tmp_path / "data"
+    workspace = tmp_path / "workspace"
+    shutil.copytree(_EXAMPLE / "workspace", workspace)
+    (workspace / "strategies" / "remembering.py").write_text(_UNCHECKPOINTED)
 
     def coverage(pair, timeframe, *, data_dir, venue, as_of, download):
         path = resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
@@ -63,8 +80,9 @@ def refresh(tmp_path, monkeypatch):
 
     def run(hour: int, reference: str = "reference", **strategy):
         document = bot()
+        document["workspace"]["path"] = str(workspace)
         document["venue"]["exchange"] = document["data"]["exchange"] = "binance"
-        document["strategies"][0].update(strategy)
+        document["strategies"][0].update(class_name="RememberingMomentum", **strategy)
         strategy_id = document["strategies"][0]["id"]
         moment = _START + timedelta(hours=hour, minutes=30)
         results = []

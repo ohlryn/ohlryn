@@ -285,10 +285,11 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: config, schedule, data, and execution components remain the same.
 #: warmup_bars retired from IStrategy (and from the pinned strategy above): the
 #: attested source changes, so source/semantic digests change; the rest match.
+#: Checkpoint hooks retired from IStrategy: source/semantic change; the rest match.
 _GOLDEN = {
-    "semantic_fingerprint": "6f550bb509f3216d1603723a69a11c0190b22096715e0ce844b4f5c6fbf3ad94",
+    "semantic_fingerprint": "350b04f3ae7c52fe91968ec948b55b81959a531f42bb8050174de887963b269d",
     "strategy_source_fingerprint": (
-        "78858a196816948759a1159f2a4d4c4ab3d819057cfe73e4be9b1f4807c57549"
+        "1bc7d71f715f7e052fd88ebc1d3874c2a23c71a9d70303aa3b292db58ee68e90"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

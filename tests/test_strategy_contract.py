@@ -76,8 +76,6 @@ def test_public_callback_and_class_attribute_surface_is_complete():
         if not name.startswith("_")
     }
     assert callbacks == {
-        "export_backtest_state",
-        "restore_backtest_state",
         "adjust_trade_position",
         "after_close_position",
         "bot_end",
@@ -135,6 +133,29 @@ def test_public_callback_and_class_attribute_surface_is_complete():
     }
     # Retired: the history a run loads is the required_history_bars setting.
     assert not hasattr(IStrategy, "warmup_bars")
+    # Retired: the engine judges a strategy's state for a checkpoint itself.
+    for name in ("checkpoint_state_version", "export_backtest_state", "restore_backtest_state"):
+        assert not hasattr(IStrategy, name)
+
+
+@pytest.mark.parametrize(
+    "declaration",
+    [
+        {"checkpoint_state_version": 1},
+        {"export_backtest_state": lambda self: {}},
+        {"restore_backtest_state": lambda self, state: None},
+    ],
+)
+def test_a_strategy_still_declaring_checkpoint_hooks_is_refused(declaration):
+    from _engine_backtest import _build, _BuyingStrategy
+
+    from ohlryn.strategy.capabilities import RetiredDeclarationError
+
+    (name,) = declaration
+    strategy = type("OldCheckpointing", (_BuyingStrategy,), declaration)
+    # Nothing would call them, and the class would read as if they decided.
+    with pytest.raises(RetiredDeclarationError, match=f"declares {name} = .*bot_start"):
+        _build(strategy, [100.0, 101.0])
 
 
 def test_parameter_contracts_are_safe_class_level_strategy_declarations():

@@ -71,6 +71,12 @@ timeframe에 대해 `max(1000, required_history_bars[timeframe])`개 봉을 읽�
 `preflight_strategy`가 `RetiredDeclarationError`로 거부하고, primary timeframe의
 `required_history_bars`로 옮길 값을 알려 줍니다.
 
+backtest checkpoint hook인 `checkpoint_state_version`, `export_backtest_state()`,
+`restore_backtest_state()`도 같은 방식으로 퇴역했습니다. 이제 엔진이 전략 상태를 직접
+판정합니다. `bot_start()` 뒤 자기 속성을 하나도 바꾸지 않은 전략의 런은 checkpoint를
+남기고, 바꾼 전략은 full로 실행합니다(backtest engine 문서의 checkpoint 절 참고).
+호출되지 않을 hook을 아직 선언한 전략은 거부합니다.
+
 ### 파라미터 메타데이터 소유권
 
 `Annotated` 클래스 속성 하나로 타입, 기본값, 스케줄 가능 여부와 지표 영향을
@@ -316,7 +322,7 @@ capability ID는 오류입니다. `capabilities_for_strategy_type`은 필수 시
 선택적 콜백 override, adjustment/ranking 속성, 명시적 `required_capabilities`,
 그리고 계약이 **퇴역시킨 이름**을 감지합니다 — `apply_filters`가 그 이유로
 예약돼 있으며, 전략이 그것을 선언했든 상속했든 마찬가지입니다. 퇴역한
-**선언**은 capability가 아니라 이름으로 거부합니다. `warmup_bars`는 값이 이제 어디에
+**선언**은 capability가 아니라 이름으로 거부합니다. `warmup_bars`와 checkpoint hook은 값이 이제 어디에
 있는지 알려 주는 `RetiredDeclarationError`(`UnavailableCapabilityError`의 하위
 타입)를 냅니다. 이어서
 `preflight_strategy`가 클래스 또는 초기화된 인스턴스를 받아 사용 불가능한 그룹을

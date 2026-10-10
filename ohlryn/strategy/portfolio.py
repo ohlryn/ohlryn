@@ -243,6 +243,12 @@ RUN_ATTESTED_DATA = "attested-by-run"
 _RUN_ATTESTS_INPUTS = "_portfolio_run_attests_inputs"
 
 
+def target_document_key(strategy_id: str | None) -> str:
+    """The repository key holding a strategy's admitted target document."""
+
+    return f"portfolio.target.v1:{strategy_id}"
+
+
 def run_attests_portfolio_inputs(strategy: IStrategy) -> None:
     """Mark a strategy whose engine fingerprints the candles it reads."""
 
@@ -422,7 +428,7 @@ async def prepare_portfolio_target(
     if not math.isfinite(capital_weight) or not 0 < capital_weight <= 1:
         raise PortfolioTargetError("portfolio capital weight must be in (0, 1]")
     vars(strategy)["_portfolio_kept"] = False
-    key = f"portfolio.target.v1:{strategy.strategy_id}"
+    key = target_document_key(strategy.strategy_id)
     current = strategy.portfolio_snapshot
     if current is None:
         stored = await strategy.repository.get_kv(key)

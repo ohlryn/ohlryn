@@ -33,15 +33,8 @@ from ohlryn.strategy import IStrategy
 class ResumableMomentum(IStrategy):
     can_short = False
     custom_leverage = 1
-    checkpoint_state_version = 1
     lookback: int = 3
     stake_amount: float = 100.0
-
-    def export_backtest_state(self):
-        return {}
-
-    def restore_backtest_state(self, state):
-        assert state == {}
 
     async def calculate_indicators(self, pair, dataframe):
         dataframe["average"] = dataframe["close"].rolling(self.lookback).mean()
@@ -61,10 +54,63 @@ class ResumableMomentum(IStrategy):
 """
 
 
+_PORTFOLIO = """
+from datetime import UTC, datetime, timedelta
+
+from ohlryn.models.trade import PositionSide
+from ohlryn.strategy.portfolio import PortfolioWeight
+from ohlryn.strategy.target import (
+    IntervalSchedule,
+    PortfolioData,
+    PortfolioStrategy,
+    TargetDecision,
+)
+
+
+class FortnightLeader(PortfolioStrategy):
+    can_short = False
+    data = PortfolioData(history_bars=5, min_history_bars=5, long_count=1)
+    # Rebalancing on day 14 + 15k never opens on one of BNX's missing days,
+    # where the engine has no candle to fill against.
+    schedule = IntervalSchedule(datetime(2022, 1, 15, tzinfo=UTC), timedelta(days=15))
+
+    async def compute_target(self, context):
+        cycle = (context.as_of - datetime(2022, 1, 15, tzinfo=UTC)) // timedelta(days=15)
+        if context.state and cycle % 3 == 1:
+            return TargetDecision.keep()
+        moves = {
+            pair: frame["close"].iloc[-1] / frame["close"].iloc[0]
+            for pair, frame in context.price_data.items()
+            if len(frame)
+        }
+        leader = max(sorted(moves), key=moves.get)
+        return TargetDecision.allocate(
+            (PortfolioWeight(leader, PositionSide.LONG, 0.5),),
+            cash_weight=0.5,
+            state={"cycles": context.state.get("cycles", 0) + 1, "leader": leader},
+        )
+"""
+
+
 @pytest.fixture
 def refresh(tmp_path, monkeypatch):
     """Refresh a selector-only daily strategy ``day`` days past the first candle."""
+    return _refresher(
+        tmp_path,
+        monkeypatch,
+        _STRATEGY,
+        "ResumableMomentum",
+        {"lookback": 3, "stake_amount": 100.0},
+    )
 
+
+@pytest.fixture
+def portfolio_refresh(tmp_path, monkeypatch):
+    """The same, for a cross-sectional strategy that keeps state in its decisions."""
+    return _refresher(tmp_path, monkeypatch, _PORTFOLIO, "FortnightLeader", {})
+
+
+def _refresher(tmp_path, monkeypatch, source, class_name, params):
     from ohlryn.acquisition.result import CandleAcquisitionResult
     from ohlryn.acquisition.store import find_gaps, read_stored_candles, resolve_candle_destination
     from ohlryn.application.reference import producer as reference_producer
@@ -104,17 +150,17 @@ def refresh(tmp_path, monkeypatch):
 
     workspace = tmp_path / "workspace"
     shutil.copytree(_EXAMPLE / "workspace", workspace)
-    (workspace / "strategies" / "resumable.py").write_text(_STRATEGY)
+    (workspace / "strategies" / "resumable.py").write_text(source)
     document = bot()
     document["workspace"]["path"] = str(workspace)
     document["venue"]["exchange"] = document["data"]["exchange"] = "binance"
     strategy = document["strategies"][0]
     del strategy["instruments"]
     strategy.update(
-        class_name="ResumableMomentum",
+        class_name=class_name,
         timeframe="1d",
         required_history_bars=10,
-        strategy_params={"lookback": 3, "stake_amount": 100.0},
+        strategy_params=params,
     )
     strategy["live"]["instrument_universe"] = {
         "source": "exchange",
@@ -180,5 +226,23 @@ def test_a_daily_refresh_resumes_across_the_venues_holes(refresh):
 
     # A week after the full run, the resume is checked against one again.
     weekly, audited = refresh(208)
+    assert (weekly.state, weekly.reason) == ("AUDIT_SUCCESS", "weekly_parity_match")
+    assert audited["refresh"]["checkpoint_available"] is True
+
+
+def test_a_portfolio_strategy_refresh_resumes_and_passes_its_weekly_audit(portfolio_refresh):
+    first, artifact = portfolio_refresh(200)
+    assert first.state == "FULL_SUCCESS", first.reason
+    assert artifact["refresh"]["checkpoint_available"] is True, artifact["refresh"]
+
+    second, resumed = portfolio_refresh(201)
+    full, replayed = portfolio_refresh(201, reference="replayed")
+    assert (second.state, second.reason) == ("RESUME_SUCCESS", "compatible_checkpoint")
+    assert resumed["refresh"]["active_events"] == 1
+    assert full.state == "FULL_SUCCESS"
+    assert len(resumed["trades"]) > 3, "the fixture must rotate for the comparison to mean anything"
+    assert _published(resumed) == _published(replayed)
+
+    weekly, audited = portfolio_refresh(208)
     assert (weekly.state, weekly.reason) == ("AUDIT_SUCCESS", "weekly_parity_match")
     assert audited["refresh"]["checkpoint_available"] is True

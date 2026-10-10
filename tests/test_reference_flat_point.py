@@ -127,21 +127,11 @@ def test_a_trade_opened_and_closed_before_the_next_bar_disqualifies_the_bar_befo
     assert result.flat_point == {"timestamp": _hour(3), "equity": 1_000.0}
 
 
-class _ResumableBuyer(_BuyingStrategy):
-    checkpoint_state_version = 1
-
-    def export_backtest_state(self):
-        return {}
-
-    def restore_backtest_state(self, state):
-        assert state == {}
-
-
 def test_a_resumed_run_sees_only_the_events_it_processed():
-    first = _build(_ResumableBuyer, [100.0] * 4).run_checkpointed(
+    first = _build(_BuyingStrategy, [100.0] * 4).run_checkpointed(
         producer_fingerprint="p", generation_id="g1"
     )
-    resumed = _build(_ResumableBuyer, [100.0] * 8).run_checkpointed(
+    resumed = _build(_BuyingStrategy, [100.0] * 8).run_checkpointed(
         producer_fingerprint="p",
         generation_id="g2",
         checkpoint=first.checkpoint,

@@ -268,15 +268,28 @@ Checkpoint는 **결과용 가상 청산 전 열린 상태**다. 반환 결과는
 simulation을 0회 수행하고, 연장된 target은 cursor 다음 event부터 실행한다. 같은
 `generation_id`로 묶인 checkpoint와 결과는 이 종료 평가 때문에 상태가 의도적으로 다르다.
 
-전략은 양의 정수 `checkpoint_state_version`과 동기식 `export_backtest_state()` /
-`restore_backtest_state(state)`를 구현해 지원을 선언한다. 재시작 후 필요한 전략의
-mutable state를 빠짐없이 export하며 유한 숫자·문자열·bool·null·list·문자열 key object만
-허용한다. indicator/trend 계산은 결정적이며 미래 데이터·외부 부작용에 의존하지 않아야
-한다. resume 준비 중 executor/repository/risk 접근은 막으며, 지표 준비 뒤 state를 복원한다.
-`bot_start()`는 다시 호출하지 않는다. engine 소유 grid, data-view clock, repository,
-position, trade/order sequence, ledger, equity는 별도로 복원한다. 지원 미선언·직렬화
-불가능 상태·custom risk service는 full을 실행하고 재사용 가능한 checkpoint를 만들지
-않는다. 선언 밖 candle 입력이나 OI/taker-volume 같은 보조 series를 읽는 전략도 v1에서는
+checkpoint는 전략 상태를 따로 담지 않으며, 전략은 참여를 위해 아무것도 선언하지 않는다.
+resume은 full과 똑같이 `bot_start()`를 호출하고(전략이 파라미터로 거래 설정을 만드는
+곳이다), 엔진은 그 직후 전략이 소유한 모든 속성의 digest를 남긴다. 대상은 instance
+속성과 클래스의 plain-data 속성이며, 엔진이 직접 넣는 속성(service, grid ladder,
+data-view clock, portfolio target cache)은 제외한다. cursor에서 다시 digest를 계산해
+달라진 것이 있으면 checkpoint를 만들지 않고 어느 속성인지 남긴다
+(`strategy_state_mutated:<strategy_id>.<attribute>,...`). schedule 대상 파라미터는
+`bot_start()` 직후 값이 아니라 schedule이 설치한 값과 비교한다. client나 callable처럼
+데이터 형태가 없는 속성도 checkpoint를 남기지 않는다
+(`checkpoint_declined:strategy_state_undigestible:...`). resume은 자신의 `bot_start()`
+직후 digest를 checkpoint의 것과 비교해 다르면 full로 돌아간다
+(`strategy_start_revision:...`). 따라서 봉에서 봉으로 이어져야 하는 상태는 checkpoint가
+담는 repository(`set_kv`)나 portfolio decision의 `state`에 둔다. module global처럼 전략
+객체 밖의 상태는 보지 못하며, 그것이 바꾼 continuation은 reference의 주간 full audit이
+잡는다. 퇴역한 `checkpoint_state_version`, `export_backtest_state()`,
+`restore_backtest_state()`를 아직 선언한 전략은 preflight에서 거부한다. indicator/trend
+계산은 결정적이며 미래 데이터·외부 부작용에 의존하지 않아야 하고, resume 준비 중
+executor/repository/risk 접근은 막는다. engine 소유 grid, data-view clock, repository,
+position, trade/order sequence, ledger, equity, portfolio cycle(repository 문서로 다시
+만드는 admitted target과 결정되지 않은 cycle)은 별도로 복원한다. custom risk service는
+full을 실행하고 재사용 가능한 checkpoint를 만들지 않는다(`risk_state_unsupported`).
+선언 밖 candle 입력이나 OI/taker-volume 같은 보조 series를 읽는 전략도 v1에서는
 checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 지원하며 cursor에서 선택을 다시 계산한다.
 과거 trading callback을 재실행하지 않고 online WFA와 live state 복원은 지원하지 않는다.
 

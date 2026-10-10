@@ -8,6 +8,7 @@ reference generations belongs to the host adapter.
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import hashlib
 import json
 import logging
@@ -19,12 +20,14 @@ from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
 from ohlryn.backtest import accounting, ledger, spec
 from ohlryn.backtest.engine import numbers
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.models import trade
+from ohlryn.strategy.portfolio import _RUN_ATTESTS_INPUTS, PortfolioTarget, target_document_key
 from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger(__name__)
@@ -80,7 +83,117 @@ def _durable(value: Any) -> Any:
         return [_durable(item) for item in value]
     if type(value) is dict and all(type(key) is str for key in value):
         return {key: _durable(item) for key, item in value.items()}
-    raise CheckpointError("strategy_state_not_json")
+    raise CheckpointError("repository_state_not_json")
+
+
+# Attributes the engine sets on a strategy or reads from it, which are therefore
+# not the strategy's own state. Services are injected into every run, grid
+# ladders and the data view's clock travel in the checkpoint, and the parameter
+# keys are fixed at construction. The portfolio attributes cache what the
+# repository already holds: the admitted target is rebuilt from its document on
+# restore, and the rest is per-call or re-derived by prepare_portfolio_target
+# when absent, as in a restarted live process.
+_FRAMEWORK_ATTRIBUTES = frozenset(
+    {
+        "executor",
+        "dp",
+        "repository",
+        "risk_manager",
+        "_grid_cache_entries",
+        "_configured_parameter_keys",
+        "portfolio_snapshot",
+        "_portfolio_kept",
+        "_portfolio_keep_signal",
+        "_candle_portfolio_cache",
+        _RUN_ATTESTS_INPUTS,
+    }
+)
+
+
+class _Opaque(Exception):
+    """A value with no data form to compare by."""
+
+
+def _canonical(value: Any) -> Any:
+    """A JSON form two values share exactly when they hold the same data.
+
+    Strict on purpose: 1, 1.0 and True differ, as do a list and a tuple and two
+    orders of one dict, since a strategy may act on any of those differences.
+    Anything that is not plain data -- a callable, a client, an arbitrary
+    object -- has no such form and raises ``_Opaque``.
+    """
+    kind = type(value)
+    if value is None or kind in (str, bool, int):
+        return value
+    if kind is float:
+        return ["float", value.hex()]
+    if isinstance(value, Enum):
+        return ["enum", f"{kind.__module__}.{kind.__qualname__}", _canonical(value.value)]
+    if isinstance(value, (dt.date, dt.time)):
+        return ["time", kind.__qualname__, value.isoformat()]
+    if isinstance(value, timedelta):
+        return ["timedelta", value.days, value.seconds, value.microseconds]
+    if isinstance(value, Mapping):
+        return ["mapping", [[_canonical(k), _canonical(v)] for k, v in value.items()]]
+    if isinstance(value, (list, tuple)):
+        return ["list" if isinstance(value, list) else "tuple", [_canonical(v) for v in value]]
+    if isinstance(value, (set, frozenset)):
+        return ["set", sorted(_json(_canonical(v)) for v in value)]
+    if isinstance(value, (np.ndarray, np.generic)):
+        if value.dtype.hasobject:
+            return ["array", list(value.shape), [_canonical(v) for v in np.ravel(value)]]
+        data = np.ascontiguousarray(value).tobytes()
+        return ["array", value.dtype.str, list(np.shape(value)), hashlib.sha256(data).hexdigest()]
+    if isinstance(value, (pd.DataFrame, pd.Series, pd.Index)):
+        try:
+            hashed = pd.util.hash_pandas_object(value, index=not isinstance(value, pd.Index))
+        except TypeError as exc:
+            raise _Opaque from exc
+        return [
+            "pandas",
+            kind.__qualname__,
+            str(value.dtypes if isinstance(value, pd.DataFrame) else value.dtype),
+            _canonical(list(getattr(value, "columns", ()))),
+            hashlib.sha256(hashed.to_numpy().tobytes()).hexdigest(),
+        ]
+    if is_dataclass(value) and not isinstance(value, type):
+        return [
+            "dataclass",
+            f"{kind.__module__}.{kind.__qualname__}",
+            [[f.name, _canonical(getattr(value, f.name))] for f in fields(value)],
+        ]
+    raise _Opaque
+
+
+def _strategy_state(strategy, skip=frozenset()) -> dict[str, str | None]:
+    """Digest each piece of state a strategy owns; ``None`` where none can be made.
+
+    Its own instance attributes, and the plain-data attributes of its classes,
+    since a list declared on the class and appended to through ``self`` is state
+    as well. A class attribute without a data form -- a logger, a client -- is
+    left out rather than refusing the strategy. State held outside the object,
+    in a module global, is not seen here; a reference's weekly full audit is
+    what catches a continuation that it changed.
+    """
+    attributes: dict[str, Any] = {}
+    for cls in reversed(type(strategy).__mro__[:-1]):
+        for name, value in vars(cls).items():
+            if name.startswith("__") or callable(value) or hasattr(type(value), "__get__"):
+                continue
+            attributes[name] = (value, False)
+    for name, value in vars(strategy).items():
+        attributes[name] = (value, True)
+    digests: dict[str, str | None] = {}
+    for name in sorted(attributes):
+        if name in _FRAMEWORK_ATTRIBUTES or name in skip:
+            continue
+        value, own = attributes[name]
+        try:
+            digests[name] = _digest(_canonical(value))
+        except Exception:  # no data form, or one that fails to read: never the run's failure
+            if own:
+                digests[name] = None
+    return digests
 
 
 def _encode(value: Any) -> Any:
@@ -275,7 +388,6 @@ def _identity(engine) -> str:
         {
             **{f.name: getattr(run, f.name) for f in fields(run) if f.name != "strategy_cls"},
             "class": run.strategy_cls.__module__ + "." + run.strategy_cls.__qualname__,
-            "state_version": run.strategy_cls.checkpoint_state_version,
         }
         for run in engine.strategy_runs
     ]
@@ -283,23 +395,29 @@ def _identity(engine) -> str:
     return _digest(_encode(values))
 
 
+def _utc(dates: pd.Series) -> pd.Series:
+    # Without ``cache=False`` pandas first boxes up to 10,000 elements into
+    # Timestamps to decide whether caching pays, even for a column that is
+    # already datetime64. Over every series of a wide universe that check,
+    # not the hashing, was most of a resume. The result is the same either way.
+    return pd.to_datetime(dates, utc=True, cache=False)
+
+
 def _frame_digest(frame: pd.DataFrame, through: pd.Timestamp) -> dict[str, Any]:
-    dates = pd.to_datetime(frame["date"], utc=True)
-    prefix = frame.loc[dates <= through].copy()
+    dates = _utc(frame["date"])
+    within = dates <= through
+    prefix = frame.loc[within].copy()
     # Index labels from source readers have no simulation meaning.
     prefix.index = pd.RangeIndex(len(prefix))
+    stamps = dates[within]
     return {
         "columns": list(prefix.columns),
         "hash": hashlib.sha256(
             pd.util.hash_pandas_object(prefix, index=False).values.tobytes()
         ).hexdigest(),
         "rows": len(prefix),
-        "first": None
-        if prefix.empty
-        else pd.to_datetime(prefix["date"], utc=True).iloc[0].isoformat(),
-        "last": None
-        if prefix.empty
-        else pd.to_datetime(prefix["date"], utc=True).iloc[-1].isoformat(),
+        "first": None if prefix.empty else stamps.iloc[0].isoformat(),
+        "last": None if prefix.empty else stamps.iloc[-1].isoformat(),
     }
 
 
@@ -340,13 +458,12 @@ class CheckpointSession:
         self.raw_frames = {}
         self.analyzed_frames = {}
         self.reason = "fresh"
-        self.supported = engine.risk_manager is None and all(
-            type(s.checkpoint_state_version) is int and s.checkpoint_state_version > 0
-            for s in engine.strategies
-        )
+        # Each strategy's own state as bot_start() left it; see started().
+        self.started_state: list[dict[str, str | None]] = []
+        self.supported = engine.risk_manager is None
         if checkpoint is not None:
             if not self.supported:
-                raise CheckpointError("strategy_or_risk_state_unsupported")
+                raise CheckpointError("risk_state_unsupported")
             saved = (
                 checkpoint.to_dict()
                 if isinstance(checkpoint, BacktestCheckpoint)
@@ -363,6 +480,33 @@ class CheckpointSession:
                 raise CheckpointError("checkpoint_corrupt")
             self.saved = saved
             self.reason = "compatible_checkpoint"
+
+    def started(self):
+        """Record what each strategy owns once bot_start() has run.
+
+        A checkpoint carries no strategy state of its own. A resume calls
+        bot_start() as the full run did and needs the strategies to stand where
+        the full run's stood at the cursor, so one is made only when nothing a
+        strategy owns has changed since this point (see capture), and a resume
+        goes ahead only when bot_start() leaves the same state again.
+        """
+        self.started_state = [_strategy_state(s) for s in self.engine.strategies]
+        opaque = sorted(
+            f"{s.strategy_id}.{name}"
+            for s, state in zip(self.engine.strategies, self.started_state, strict=True)
+            for name, digest in state.items()
+            if digest is None
+        )
+        if opaque:
+            raise CheckpointError(f"strategy_state_undigestible:{','.join(opaque)}")
+        if self.saved:
+            try:
+                saved = [entry["started"] for entry in self.saved["state"]["strategies"]]
+            except (KeyError, TypeError) as exc:
+                raise CheckpointError("strategy_state_fields") from exc
+            changed = _changed(self.engine.strategies, saved, self.started_state)
+            if len(saved) != len(self.started_state) or changed:
+                raise CheckpointError(f"strategy_start_revision:{','.join(changed)}")
 
     def decline(self, reason):
         """This fresh run goes ahead without producing a checkpoint."""
@@ -392,7 +536,7 @@ class CheckpointSession:
                     frame = strategy.dp.load_ohlcv_data(pair, timeframe)
                     key = _json([pair, sid, timeframe])
                     self.raw_frames[key] = frame.copy()
-                    dates = pd.to_datetime(frame["date"], utc=True)
+                    dates = _utc(frame["date"])
                     if dates.empty or not dates.is_monotonic_increasing or dates.duplicated().any():
                         raise CheckpointDataError(f"invalid_candle_series:{key}")
                     expected = pd.DataFrame(
@@ -489,12 +633,9 @@ class CheckpointSession:
         participants = sorted(
             (pair, sid, strategy.timeframe)
             for (pair, sid), strategy in self.engine.strategy_map.items()
-            if timestamp
-            in set(
-                pd.to_datetime(
-                    self.raw_frames[_json([pair, sid, strategy.timeframe])]["date"], utc=True
-                )
-            )
+            if (
+                _utc(self.raw_frames[_json([pair, sid, strategy.timeframe])]["date"]) == timestamp
+            ).any()
         )
         return {
             "timestamp": timestamp.isoformat(),
@@ -519,15 +660,13 @@ class CheckpointSession:
         # A source considered ended before the old cursor may become active in
         # appended data. Its prior pair_inactive liquidation is then invalid.
         for key, old in saved["evidence"]["candles"].items():
-            dates = pd.to_datetime(self.raw_frames[key]["date"], utc=True)
+            dates = _utc(self.raw_frames[key]["date"])
             if (
                 old["last"]
                 and pd.Timestamp(old["last"]) < pd.Timestamp(cursor["timestamp"]) < dates.iloc[-1]
             ):
                 raise CheckpointError("cohort_revision")
         if select_schedule is not None and index > 0:
-            # Select caches first; declared durable state may itself contain a
-            # scheduled parameter mutated by an active strategy callback.
             select_schedule(timestamps[index])
         self._restore_state(saved["state"])
         return index
@@ -552,14 +691,14 @@ class CheckpointSession:
             "costs": _encode(engine.executor._ledger._cost_ledger._events_by_application_id),
             "trades": _encode(engine.repository.trades),
             "repository": _durable(engine.repository._kv_store),
+            "portfolio_undecided_until": _encode(engine.portfolio_undecided_until),
             "strategies": [
                 {
-                    "version": s.checkpoint_state_version,
-                    "durable": _durable(s.export_backtest_state()),
+                    "started": started,
                     "grid": _encode(s._grid_cache_entries),
                     "market_time": _encode(s.dp._market_time),
                 }
-                for s in engine.strategies
+                for s, started in zip(engine.strategies, self.started_state, strict=True)
             ],
         }
 
@@ -584,16 +723,42 @@ class CheckpointSession:
         engine.executor._restore_strategy_totals()
         engine.repository.trades = _decode(state["trades"])
         engine.repository._kv_store = _durable(state["repository"])
+        engine.portfolio_undecided_until = _decode(state["portfolio_undecided_until"])
         for strategy, saved in zip(engine.strategies, state["strategies"], strict=True):
-            if saved["version"] != strategy.checkpoint_state_version:
-                raise CheckpointError("strategy_state_version")
-            strategy.restore_backtest_state(_durable(saved["durable"]))
             strategy._grid_cache_entries = _decode(saved["grid"])
             strategy.dp._market_time = _decode(saved["market_time"])
+            # The full run holds its admitted target from admission on, and a
+            # cycle the strategy decides to keep is followed from that copy.
+            document = engine.repository._kv_store.get(target_document_key(strategy.strategy_id))
+            strategy.portfolio_snapshot = (
+                None if document is None else PortfolioTarget.parse(document)
+            )
 
-    def capture(self, timestamps):
-        if not self.supported or not timestamps:
-            self.reason = "strategy_or_risk_state_unsupported"
+    def capture(self, timestamps, scheduled=None):
+        """Make the checkpoint, unless a strategy's own state moved during the run.
+
+        ``scheduled`` maps ``id(strategy)`` to the parameter values the run's
+        schedule last installed on it. Those keys are the engine's to change,
+        and a resume installs them again, so they are held to what the schedule
+        says rather than to what bot_start() left.
+        """
+        if not self.supported:
+            self.reason = "risk_state_unsupported"
+            return
+        mutated = []
+        for strategy, started in zip(self.engine.strategies, self.started_state, strict=True):
+            installed = (scheduled or {}).get(id(strategy), {})
+            now = _strategy_state(strategy, skip=frozenset(installed))
+            before = {k: v for k, v in started.items() if k not in installed}
+            mutated += _changed([strategy], [before], [now])
+            mutated += [
+                f"{strategy.strategy_id}.{key}"
+                for key, value in installed.items()
+                if not _same(getattr(strategy, key), value)
+            ]
+        if mutated:
+            self.reason = f"strategy_state_mutated:{','.join(sorted(set(mutated)))}"
+            logger.warning("backtest checkpoint declined reason=%s", self.reason)
             return
         try:
             state = self._state()
@@ -612,6 +777,23 @@ class CheckpointSession:
         }
         payload["checksum"] = _digest(payload)
         self.created = BacktestCheckpoint.from_dict(payload)
+
+
+def _same(left: Any, right: Any) -> bool:
+    try:
+        return _digest(_canonical(left)) == _digest(_canonical(right))
+    except Exception:
+        return False
+
+
+def _changed(strategies, before, after) -> list[str]:
+    """``strategy_id.attribute`` for each attribute whose digest differs."""
+    return sorted(
+        f"{strategy.strategy_id}.{name}"
+        for strategy, old, new in zip(strategies, before, after, strict=False)
+        for name in old.keys() | new.keys()
+        if new.get(name) is None or old.get(name) != new.get(name)
+    )
 
 
 async def run_checkpointed_async(

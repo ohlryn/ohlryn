@@ -52,9 +52,6 @@ class IStrategy(ABC):
     max_position_adjustments: int | None = None
     exit_profit_only: bool = False
     max_open_trades: int | None = None
-    # Opt in only when analysis is deterministic and side-effect free and these
-    # hooks cover all mutable strategy state required after a process restart.
-    checkpoint_state_version: int | None = None
     param_schedule: list[dict[str, Any]] = []
     parameter_contracts: ClassVar[Mapping[str, ParameterContract]] = MappingProxyType({})
     indicator_param_keys: list[str] = []
@@ -114,14 +111,6 @@ class IStrategy(ABC):
         if include_unrealized:
             return self.executor.get_equity(self.strategy_id)
         return self.executor.get_capital(self.strategy_id)
-
-    def export_backtest_state(self) -> Any:
-        """Export declared durable state as finite JSON values; no live checkpoints."""
-        raise NotImplementedError("strategy has not declared backtest continuation state")
-
-    def restore_backtest_state(self, state: Any) -> None:
-        """Restore after indicator preparation, without re-running bot_start()."""
-        raise NotImplementedError("strategy has not declared backtest continuation state")
 
     async def bot_start(self) -> None:
         return None

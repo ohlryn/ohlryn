@@ -10,13 +10,7 @@ from ohlryn.backtest.engine.data import HistoricalDataSource
 
 
 class ResumableBuyer(_BuyingStrategy):
-    checkpoint_state_version = 1
-
-    def export_backtest_state(self):
-        return {}
-
-    def restore_backtest_state(self, state):
-        assert state == {}
+    """Owns nothing it changes while running, so the engine checkpoints it."""
 
 
 def test_serialized_resume_keeps_open_position_before_virtual_close_and_matches_full():
@@ -168,11 +162,11 @@ class StatefulBuyer(ResumableBuyer):
         },
     ]
 
+    # What it learns while running goes to the repository, which the checkpoint
+    # carries; its own attributes stay as bot_start() left them.
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
         self.starts = 0
-        self.closes = 0
-        self.active_calls = []
 
     async def bot_start(self):
         self.starts += 1
@@ -184,20 +178,14 @@ class StatefulBuyer(ResumableBuyer):
         return result
 
     async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
-        self.active_calls.append([current_time.isoformat(), self.threshold, str(context)])
+        calls = await self.repository.get_kv(f"{self.strategy_id}.active_calls") or []
+        calls = [*calls, [current_time.isoformat(), self.threshold, str(context)]]
+        await self.repository.set_kv(f"{self.strategy_id}.active_calls", calls)
         return None
 
     async def after_close_position(self, current_time, pair, trade):
-        self.closes += 1
-        await self.repository.set_kv("closes", self.closes)
-
-    def export_backtest_state(self):
-        return {"starts": self.starts, "closes": self.closes, "active_calls": self.active_calls}
-
-    def restore_backtest_state(self, state):
-        self.starts = state["starts"]
-        self.closes = state["closes"]
-        self.active_calls = state["active_calls"]
+        closes = await self.repository.get_kv(f"{self.strategy_id}.closes") or 0
+        await self.repository.set_kv(f"{self.strategy_id}.closes", closes + 1)
 
 
 def _rich_engine(end, *, strategy_cost_models=None):
@@ -276,7 +264,14 @@ def _golden(engine, result):
         ),
         "ledger": _encode(asdict(engine.executor._ledger.snapshot())),
         "mdd": float(((result.equity.equity / result.equity.equity.cummax()) - 1).min()),
-        "strategies": [s.export_backtest_state() for s in engine.strategies],
+        "strategies": [
+            {
+                "starts": s.starts,
+                "closes": engine.repository._kv_store.get(f"{s.strategy_id}.closes", 0),
+                "active_calls": engine.repository._kv_store.get(f"{s.strategy_id}.active_calls"),
+            }
+            for s in engine.strategies
+        ],
         "continuation_digest": __import__("hashlib")
         .sha256(json.dumps(result.checkpoint.to_dict()["state"], sort_keys=True).encode())
         .hexdigest(),
@@ -293,7 +288,7 @@ def test_golden_mixed_timeframes_funding_costs_schedule_and_strategy_state():
     )
     assert _golden(full_engine, full) == expected
     first = _rich_engine(5).run_checkpointed(producer_fingerprint="rich-v1", generation_id="prefix")
-    assert first.checkpoint.to_dict()["state"]["strategies"][0]["durable"]["closes"] == 0
+    assert "hourly.closes" not in first.checkpoint.to_dict()["state"]["repository"]
     next_engine = _rich_engine(13)
     resumed = next_engine.run_checkpointed(
         producer_fingerprint="rich-v1",
@@ -306,6 +301,14 @@ def test_golden_mixed_timeframes_funding_costs_schedule_and_strategy_state():
     assert _golden(next_engine, resumed) == expected
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
     assert all(s.starts == 1 for s in next_engine.strategies)
+
+
+def test_the_cursor_names_only_the_series_with_a_candle_at_it():
+    # Hour 5 is a 1h open but not a 4h one.
+    first = _rich_engine(6).run_checkpointed(producer_fingerprint="rich-v1", generation_id="p")
+    cursor = first.checkpoint.processed_event_cursor
+    assert cursor.timestamp == "2026-01-01T05:00:00+00:00"
+    assert cursor.participants == (("AAA/USDT:USDT", "hourly", "1h"),)
 
 
 def test_resume_rebuilds_open_position_cost_models_from_strategy_configuration():
@@ -343,26 +346,26 @@ def test_resume_rebuilds_open_position_cost_models_from_strategy_configuration()
 
 
 def test_restore_failure_discards_partial_mutation_before_full_fallback():
-    class BrokenRestore(StatefulBuyer):
-        def restore_backtest_state(self, state):
-            self.starts = 99
-            self.executor.current_capital = 1
-            raise ValueError("broken restore")
+    from ohlryn.backtest.engine.checkpoint import _digest
 
-    first = _build(BrokenRestore, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+    first = _build(StatefulBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
         producer_fingerprint="p",
         generation_id="a",
     )
-    engine = _build(BrokenRestore, [100.0, 101.0, 102.0, 103.0, 104.0])
+    # Executor and ledger are restored before the trades, which then fail.
+    payload = first.checkpoint.to_dict()
+    payload["state"]["trades"] = {"type": "not.an.engine.type", "fields": {}}
+    payload["checksum"] = _digest({k: v for k, v in payload.items() if k != "checksum"})
+    engine = _build(StatefulBuyer, [100.0, 101.0, 102.0, 103.0, 104.0])
     result = engine.run_checkpointed(
         producer_fingerprint="p",
         generation_id="b",
-        checkpoint=first.checkpoint,
+        checkpoint=payload,
         expected_generation_id="a",
     )
-    baseline, equity = _build(BrokenRestore, [100.0, 101.0, 102.0, 103.0, 104.0]).run()
+    baseline, equity = _build(StatefulBuyer, [100.0, 101.0, 102.0, 103.0, 104.0]).run()
     assert result.mode == "fallback_full"
-    assert "broken restore" in result.reason
+    assert "engine_state_type" in result.reason
     assert engine.strategies[0].starts == 1
     assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in baseline]
     pd.testing.assert_frame_equal(result.equity, equity)
@@ -642,14 +645,126 @@ def test_a_resume_falls_back_when_an_attested_hole_changes():
     assert result.checkpoint is None
 
 
-def test_strategy_without_state_contract_runs_full_without_checkpoint():
-    result = _build(_BuyingStrategy, [100.0, 101.0, 102.0]).run_checkpointed(
+def test_a_strategy_changing_its_own_attributes_runs_full_without_checkpoint():
+    class Counting(_BuyingStrategy):
+        history: list = []  # appended to through self: the class's list is state too
+
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            self.entries = 0
+
+        async def custom_stake_amount(self, current_time, pair, current_rate, side):
+            self.entries += 1
+            self.history.append(current_time.isoformat())
+            return self.stake
+
+    result = _build(Counting, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    trades, equity = _build(Counting, [100.0, 101.0, 102.0]).run()
+    assert result.mode == "full"
+    assert result.checkpoint is None
+    assert result.reason == "strategy_state_mutated:example.entries,example.history"
+    assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in trades]
+    pd.testing.assert_frame_equal(result.equity, equity)
+
+
+def test_a_strategy_with_an_attribute_that_has_no_data_form_runs_full():
+    from dataclasses import dataclass, field
+
+    @dataclass
+    class Unfinished:
+        value: int = field(init=False)  # reading it raises
+
+    class Connected(_BuyingStrategy):
+        async def bot_start(self):
+            self.client = object()
+            self.pending = Unfinished()
+
+    result = _build(Connected, [100.0, 101.0, 102.0]).run_checkpointed(
         producer_fingerprint="p",
         generation_id="a",
     )
     assert result.mode == "full"
     assert result.checkpoint is None
-    assert result.reason == "strategy_or_risk_state_unsupported"
+    assert result.reason == (
+        "checkpoint_declined:strategy_state_undigestible:example.client,example.pending"
+    )
+    assert result.trades
+
+
+def test_settings_bot_start_derives_from_parameters_hold_on_resume():
+    class Derived(_BuyingStrategy):
+        windows = "2,3"
+
+        async def bot_start(self):
+            self._windows = [int(part) for part in self.windows.split(",")]
+            self.can_short = False
+
+        async def calculate_indicators(self, pair, dataframe):
+            rows = dataframe.copy()
+            for window in self._windows:
+                rows[f"mean_{window}"] = rows["close"].rolling(window, min_periods=1).mean()
+            return rows
+
+        async def custom_stake_amount(self, current_time, pair, current_rate, side):
+            return 10.0 * sum(self._windows)
+
+    from dataclasses import replace
+
+    from _engine_backtest import _kwargs
+
+    from ohlryn.backtest.engine.loop import Backtester
+
+    values = [100.0, 101.0, 102.0, 103.0, 104.0, 105.0]
+
+    def build(end):
+        args = _kwargs(Derived, values[:end])
+        args["strategy_runs"] = [
+            replace(run, strategy_params={"windows": "3,5"}) for run in args["strategy_runs"]
+        ]
+        return Backtester(**args)
+
+    first = build(3).run_checkpointed(producer_fingerprint="p", generation_id="a")
+    assert first.checkpoint is not None
+    resumed_engine = build(6)
+    resumed = resumed_engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    full = build(6).run_checkpointed(producer_fingerprint="p", generation_id="b")
+    assert resumed.mode == "resume"
+    assert resumed_engine.strategies[0]._windows == [3, 5]
+    assert [t.stake_amount for t in resumed.trades] == [80.0]
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
+
+
+def test_a_resume_whose_bot_start_leaves_other_state_falls_back_to_full():
+    starts = []
+
+    class Restarted(_BuyingStrategy):
+        async def bot_start(self):
+            starts.append(None)
+            self.started_as = len(starts)
+
+    first = _build(Restarted, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+    )
+    assert first.checkpoint is not None
+    result = _build(Restarted, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert result.mode == "fallback_full"
+    assert result.reason == "strategy_start_revision:example.started_as"
 
 
 def test_warmup_execution_services_are_blocked_and_cause_full_fallback():
@@ -743,16 +858,7 @@ def test_pending_grid_levels_and_partial_adjustment_survive_checkpoint():
         async def custom_take_profit(self, current_time, trade, current_rate, side, context):
             return 108.0
 
-    for base in (SampleLadder, Partial, Protective):
-        strategy = type(
-            "Checkpoint" + base.__name__,
-            (base,),
-            {
-                "checkpoint_state_version": 1,
-                "export_backtest_state": lambda self: {},
-                "restore_backtest_state": lambda self, state: None,
-            },
-        )
+    for strategy in (Grid, Partial, Protective):
         values = [100.0, 100.0, 95.0, 96.0, 89.0, 105.0, 110.0]
         first = _build(strategy, values[:3], commission_rate=0.001).run_checkpointed(
             producer_fingerprint="p",
@@ -782,22 +888,9 @@ def test_actual_spec_assembly_supports_serialized_checkpoint(request):
     from test_engine_assembly import _spec_document
 
     path = workspace_root / "workspace" / "strategies" / "example.py"
-    path.write_text(
-        path.read_text()
-        + """
-
-class CheckpointStrategy(ShortingStrategy):
-    checkpoint_state_version = 1
-
-    def export_backtest_state(self):
-        return {}
-
-    def restore_backtest_state(self, state):
-        pass
-"""
-    )
+    assert "class ShortingStrategy" in path.read_text()
     document = _spec_document()
-    document["strategies"][0]["class_name"] = "CheckpointStrategy"
+    document["strategies"][0]["class_name"] = "ShortingStrategy"
     document["account"]["margin"]["short_enabled"] = True
     document["data"]["end"] = "2026-01-01T03:00:00Z"
     first = assemble(workspace_root, document).run_checkpointed(
@@ -852,7 +945,7 @@ def test_funding_revision_and_schedule_change_force_full():
     assert "identity_mismatch" in result.reason
 
 
-def test_schedule_selection_does_not_overwrite_strategy_owned_runtime_state():
+def test_a_strategy_changing_a_scheduled_parameter_itself_is_not_resumed():
     class MutatingSchedule(ResumableBuyer):
         threshold = 1
         parameter_contracts = {
@@ -867,29 +960,35 @@ def test_schedule_selection_does_not_overwrite_strategy_owned_runtime_state():
             },
         ]
 
+        written = 9
+
         async def custom_stake_amount(self, **kwargs):
-            self.threshold = 9
+            self.threshold = self.written
             return 100.0
 
-        def export_backtest_state(self):
-            return {"threshold": self.threshold}
+    # One candle runs no callback, so nothing but the schedule touched it.
+    first_engine = _build(MutatingSchedule, [100.0])
+    first = first_engine.run_checkpointed(producer_fingerprint="p", generation_id="a")
+    next_engine = _build(MutatingSchedule, [100.0])
+    same = next_engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert same.mode == "resume"
+    assert next_engine.strategies[0].threshold == first_engine.strategies[0].threshold
+    assert same.checkpoint.to_dict()["state"] == first.checkpoint.to_dict()["state"]
 
-        def restore_backtest_state(self, state):
-            self.threshold = state["threshold"]
-
-    for size in (1, 4):
-        first_engine = _build(MutatingSchedule, [100.0] * size)
-        first = first_engine.run_checkpointed(producer_fingerprint="p", generation_id="a")
-        next_engine = _build(MutatingSchedule, [100.0] * size)
-        same = next_engine.run_checkpointed(
-            producer_fingerprint="p",
-            generation_id="b",
-            checkpoint=first.checkpoint,
-            expected_generation_id="a",
+    # The schedule says 2; the strategy wrote 9, which a resume would not, or
+    # something that has no value to compare at all.
+    for written in (9, object()):
+        MutatingSchedule.written = written
+        mutated = _build(MutatingSchedule, [100.0] * 4).run_checkpointed(
+            producer_fingerprint="p", generation_id="a"
         )
-        assert same.mode == "resume"
-        assert next_engine.strategies[0].threshold == first_engine.strategies[0].threshold
-        assert same.checkpoint.to_dict()["state"] == first.checkpoint.to_dict()["state"]
+        assert mutated.checkpoint is None
+        assert mutated.reason == "strategy_state_mutated:example.threshold"
 
 
 def test_unsupported_risk_service_does_not_require_copying_it_for_full():
@@ -934,3 +1033,120 @@ def test_instrument_quantity_constraints_survive_serialized_checkpoint():
     assert result.checkpoint is not None
     serialized = BacktestCheckpoint.from_dict(json.loads(json.dumps(result.checkpoint.to_dict())))
     assert serialized.to_dict() == result.checkpoint.to_dict()
+
+
+_PORTFOLIO_PAIRS = ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT")
+
+
+def _portfolio_strategy():
+    import math
+
+    from ohlryn.models.trade import PositionSide
+    from ohlryn.strategy.portfolio import PortfolioWeight
+    from ohlryn.strategy.target import (
+        IntervalSchedule,
+        PortfolioData,
+        PortfolioStrategy,
+        TargetDecision,
+    )
+
+    class Rotation(PortfolioStrategy):
+        """Long the strongest, short the weakest; every third cycle keeps the last."""
+
+        can_short = True
+        data = PortfolioData(history_bars=3, min_history_bars=3, long_count=1, short_count=1)
+        schedule = IntervalSchedule(_EPOCH, timedelta(hours=3))
+
+        async def compute_target(self, context):
+            if context.state and (context.as_of - _EPOCH) // timedelta(hours=3) % 3 == 1:
+                return TargetDecision.keep()
+            cycles = context.state.get("cycles", 0) + 1
+            moves = {
+                pair: frame["close"].iloc[-1] / frame["close"].iloc[0]
+                for pair, frame in context.price_data.items()
+            }
+            ranked = sorted(moves, key=lambda pair: (moves[pair], pair))
+            assert all(math.isfinite(move) for move in moves.values())
+            return TargetDecision.allocate(
+                (
+                    PortfolioWeight(ranked[-1], PositionSide.LONG, 0.4),
+                    PortfolioWeight(ranked[0], PositionSide.SHORT, 0.4),
+                ),
+                cash_weight=0.2,
+                state={"cycles": cycles, "leader": ranked[-1]},
+            )
+
+    return Rotation
+
+
+def _portfolio_engine(hours):
+    import math
+
+    from ohlryn.backtest.engine.loop import Backtester, StrategyRun
+
+    frames = {
+        pair: _frame(
+            [100.0 + 8.0 * math.sin(hour / (2.0 + shift) + shift) for hour in range(hours)]
+        )
+        for shift, pair in enumerate(_PORTFOLIO_PAIRS)
+    }
+    sessions = dict.fromkeys(_PORTFOLIO_PAIRS, "always_open")
+    source = _FrameDataSource(
+        frames[_PORTFOLIO_PAIRS[0]],
+        pair_frames=frames,
+        start_date=_EPOCH,
+        end_date=_EPOCH + timedelta(hours=hours),
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange=_VENUE,
+        pair_session_map=sessions,
+    )
+    return Backtester(
+        _EPOCH,
+        _EPOCH + timedelta(hours=hours),
+        [StrategyRun("1h", list(_PORTFOLIO_PAIRS), _portfolio_strategy(), strategy_id="rotation")],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange=_VENUE,
+        initial_capital=1_000.0,
+        commission_rate=0.001,
+        slippage_rate=0.0,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=sessions,
+        data_provider=source,
+    )
+
+
+def test_a_portfolio_strategy_resumes_like_the_full_run():
+    full_engine = _portfolio_engine(30)
+    full = full_engine.run_checkpointed(producer_fingerprint="p", generation_id="full")
+    assert full.checkpoint is not None, full.reason
+    documents = full_engine.repository._kv_store
+    assert "portfolio.keep.v1:rotation" in documents, "the fixture must keep a cycle"
+    assert documents["portfolio.target.v1:rotation"]["strategy_state"]["cycles"] > 3
+    assert len(full.trades) > 4
+    # Every cut: before the first decision, inside an allocated cycle with
+    # positions open, inside a kept one, and on a rebalance bar itself.
+    for cut in range(2, 29):
+        first = _portfolio_engine(cut).run_checkpointed(
+            producer_fingerprint="p", generation_id=f"cut-{cut}"
+        )
+        assert first.checkpoint is not None, (cut, first.reason)
+        resumed_engine = _portfolio_engine(30)
+        resumed = resumed_engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="full",
+            checkpoint=BacktestCheckpoint.from_dict(
+                json.loads(json.dumps(first.checkpoint.to_dict()))
+            ),
+            expected_generation_id=f"cut-{cut}",
+        )
+        assert resumed.mode == "resume", (cut, resumed.reason)
+        assert resumed.active_events == 30 - cut
+        assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades], cut
+        pd.testing.assert_frame_equal(resumed.equity, full.equity)
+        assert resumed_engine.executor._ledger.snapshot() == full_engine.executor._ledger.snapshot()
+        assert resumed_engine.repository._kv_store == documents, cut
+        assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"], cut

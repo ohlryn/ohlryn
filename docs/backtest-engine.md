@@ -299,18 +299,34 @@ starts strictly after the stored cursor. A generation links the checkpoint to it
 published result; their account/trade states intentionally differ at terminal
 valuation.
 
-Strategies opt in with a positive integer `checkpoint_state_version` and synchronous
-`export_backtest_state()` / `restore_backtest_state(state)` methods. Export all
-mutable strategy-owned state needed after a process restart, using only finite
-JSON numbers, strings, booleans, null, lists and objects with string keys. Indicator
-and trend computation must be deterministic, causal and free of external side
-effects; execution/repository/risk services are blocked during resume preparation.
-Restore runs after analyzed frames have been prepared. `bot_start()` is not called
-on resume. Framework-owned grid state, data-view clock, repository state, open
-positions, trade/order sequences, ledger and equity history are restored separately.
-Strategies without this contract, unsupported state values, and custom risk services
-continue to run full and return no reusable checkpoint. This is not live-state
-recovery. V1 also declines checkpoints for undeclared candle inputs or auxiliary
+A checkpoint carries no strategy state of its own, and a strategy declares
+nothing to take part. A resume calls `bot_start()` as the full run does -- that
+is where a strategy turns its parameters into the settings it trades by -- and
+right after it the engine digests every attribute the strategy owns: its
+instance attributes and the plain-data attributes of its classes, apart from
+those the engine sets itself (services, grid ladders, the data-view clock, the
+portfolio target cache). At the cursor it digests them again. If any changed,
+the run makes no checkpoint and says which
+(`strategy_state_mutated:<strategy_id>.<attribute>,...`); a scheduled parameter
+is held to the value the schedule installed rather than to `bot_start()`'s. An
+attribute with no data form, such as a client or a callable, leaves no
+checkpoint either (`checkpoint_declined:strategy_state_undigestible:...`). A
+resume compares its own post-`bot_start()` digests with the checkpoint's and
+falls back to full when they differ (`strategy_start_revision:...`). State that
+must carry from bar to bar therefore belongs in the repository (`set_kv`),
+which the checkpoint carries, or in a portfolio decision's `state`. State kept
+outside the strategy object, such as a module global, is not seen; the
+reference's weekly full audit is what catches a continuation it changed. A
+strategy still declaring the retired `checkpoint_state_version`,
+`export_backtest_state()` or `restore_backtest_state()` is refused at preflight.
+Indicator and trend computation must be deterministic, causal and free of
+external side effects; execution/repository/risk services are blocked during
+resume preparation. Framework-owned grid state, data-view clock, repository
+state, open positions, trade/order sequences, ledger, equity history and the
+portfolio cycle (the admitted target, rebuilt from its repository document, and
+the cycles left undecided) are restored separately. Custom risk services
+continue to run full and return no reusable checkpoint
+(`risk_state_unsupported`). This is not live-state recovery. V1 also declines checkpoints for undeclared candle inputs or auxiliary
 series such as open interest and taker volume. WFA supports only the existing precomputed `parameter_schedule`; its
 selection is recomputed at the cursor without replaying trading callbacks.
 

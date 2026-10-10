@@ -76,6 +76,13 @@ still declares it -- on the class, a base, or the instance -- is refused by
 `preflight_strategy` with a `RetiredDeclarationError` naming the value to move
 into `required_history_bars` for the primary timeframe.
 
+The backtest checkpoint hooks `checkpoint_state_version`,
+`export_backtest_state()` and `restore_backtest_state()` are retired the same
+way. The engine now judges a strategy's state itself: a run whose strategy
+changed none of its own attributes after `bot_start()` leaves a checkpoint, one
+that changed any runs in full (see the backtest engine's checkpoint section).
+A strategy still declaring a hook is refused, since nothing would call it.
+
 ### Parameter metadata ownership
 
 An `Annotated` class attribute states its type, default, schedule permission,
@@ -340,8 +347,9 @@ the mandatory signal group, optional callback overrides, adjustment/ranking
 attributes, explicit `required_capabilities`, and any name the contract has
 retired -- `apply_filters` is reserved for that reason, whether the strategy
 declares it or inherits it. A retired *declaration* is refused by name rather
-than by capability: `warmup_bars` raises `RetiredDeclarationError` (an
-`UnavailableCapabilityError`) saying where the value now lives. `preflight_strategy` then
+than by capability: `warmup_bars` and the checkpoint hooks raise
+`RetiredDeclarationError` (an `UnavailableCapabilityError`) saying where the
+value now lives. `preflight_strategy` then
 accepts either a class or an initialized instance and rejects any unavailable
 group before execution. Engines must run instance preflight after constructor
 injection and before the first callback, because only the instance exposes

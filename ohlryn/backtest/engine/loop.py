@@ -1382,22 +1382,24 @@ class Backtester:
     ) -> tuple[list[Trade], pd.DataFrame]:
         self._has_run = True
         session = _checkpoint_session
-        if session is None or not session.saved:
-            for strategy in self.strategies:
-                await strategy.bot_start()
+        # A resume starts the strategies as the full run did: bot_start() is
+        # where a strategy turns its parameters into the settings it trades by.
+        for strategy in self.strategies:
+            await strategy.bot_start()
 
         self.data_provider.start_date = self.history_start()
 
         if session:
-            from ohlryn.backtest.engine.checkpoint import CheckpointDataError
+            from ohlryn.backtest.engine.checkpoint import CheckpointDataError, CheckpointError
 
             try:
+                session.started()
                 session.prepare_frames()
-            except CheckpointDataError as exc:
-                # Resuming needs these frames; a fresh run does not. Data a
-                # checkpoint cannot describe (a hole nobody attested to the
-                # venue) still backtests -- it just leaves no checkpoint to
-                # resume from.
+            except (CheckpointError, CheckpointDataError) as exc:
+                # Resuming needs these frames and state; a fresh run does not.
+                # Data or a strategy a checkpoint cannot describe (a hole
+                # nobody attested to the venue, an attribute with no data form)
+                # still backtests -- it just leaves no checkpoint to resume from.
                 if session.saved:
                     raise
                 session.decline(str(exc))
@@ -1640,6 +1642,8 @@ class Backtester:
         # until the first schedule state is selected, so that selection always
         # installs its variant.
         _installed_variants: dict[tuple[str, str], tuple] = {}
+        # id(strategy) -> the scheduled parameter values last set on it.
+        _installed_params: dict[int, dict] = {}
 
         for (pair, sid), strat in self.strategy_map.items():
             _sid_instances.setdefault(sid, []).append((pair, strat))
@@ -1662,6 +1666,7 @@ class Backtester:
                 _schedule_original_params[(sid, instance_pair)] = {
                     key: getattr(instance, key) for key in all_param_keys
                 }
+                _installed_params[id(instance)] = _schedule_original_params[(sid, instance_pair)]
 
         def _apply_param_schedule(current_time: datetime) -> None:
             """Swap in the parameters the schedule puts in effect at this instant.
@@ -1687,6 +1692,7 @@ class Backtester:
                     )
                     for key, value in params.items():
                         setattr(strat, key, value)
+                    _installed_params[id(strat)] = params
                     # Parameters, the callback frame and the signal cache switch
                     # to the same variant atomically.
                     schedule_key = (sid, pair)
@@ -2460,7 +2466,7 @@ class Backtester:
                 _flat_points.observe(self, current_time, ci, cache.valid)
 
         if session:
-            session.capture(common_timestamps)
+            session.capture(common_timestamps, _installed_params)
 
         # Terminal valuation belongs to the returned result, never continuation
         # state. Capturing above detaches all strategy/account/trade state first.

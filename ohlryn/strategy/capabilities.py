@@ -104,6 +104,13 @@ _RETIRED_DECLARATIONS = {
         "remove warmup_bars and state that value as required_history_bars for "
         "the primary timeframe"
     ),
+    **dict.fromkeys(
+        ("checkpoint_state_version", "export_backtest_state", "restore_backtest_state"),
+        "a backtest checkpoint carries no strategy state; the engine makes one only "
+        "when nothing the strategy owns changed after bot_start(), so remove it and "
+        "keep what must last across runs in the repository or the portfolio "
+        "decision's state",
+    ),
 }
 
 

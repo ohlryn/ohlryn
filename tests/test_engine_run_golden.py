@@ -128,12 +128,16 @@ _CASES: dict[str, dict[str, object]] = {
 # required_history_bars setting). Base cb0ff72 comparison: every data/*.parquet
 # byte is unchanged in all five cases; only manifest.json moves, and in it only
 # strategy_fingerprints.example and the artifact_content_fingerprint over it.
+# 2026-10-10: the checkpoint hooks retired from IStrategy (the engine judges
+# strategy state itself). Base e417300 comparison: every data/*.parquet byte is
+# unchanged in all five cases; only manifest.json moves, and in it only
+# strategy_fingerprints.example and the artifact_content_fingerprint over it.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "9781d0bd7aa53ff92603b5ca81e8de83fb6719a3cf2efcf20faa865d41ae55f4",
-    "levered_liquidation": "8558c8b6c330e200d98963b9aaab0476eadf3c57277d8ebcba04ac61991bfe4a",
-    "scale_in": "68baa8e121d78d52e65df1f273553593066a8b9b88019084093e6d624a6e91a7",
-    "short_round_trip": "f68b52a563b2ac37dcb5740fac6b6301ea5ecc05b8c02b0347f9a5e7a2aa7e5f",
-    "signal_entry_and_exit": "5631bd71e8ba347a64a0ad09ae60cbba3b56b53bcb1da63617fbcbea84b159f2",
+    "contract_multiplier": "f90cc0a2d40d2541f0c64f114c74d73eefcc5796b38e56b82174f8e7f5cf40ae",
+    "levered_liquidation": "66e9c75648ec457a0cf8e3442ef1c7b00c34bac98653001cc645038eaf22a2fd",
+    "scale_in": "f8411f25a93e4e5ae99b04c9dd68dfd1f8ae60ea696bf2a7d5f5cf1fd779cebb",
+    "short_round_trip": "9f6a59985f65a16a3d279ee087735ead97b016f15f9abde5e4fdcce24641ee39",
+    "signal_entry_and_exit": "59336be2a0127c89e77241a3a3c0a59d834fe67e393288e9214d1ec453a21929",
 }
 
 
