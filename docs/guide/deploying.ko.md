@@ -369,7 +369,13 @@ unit으로 되돌리는 명령을 출력한다. 이전 버전에서는 활성 �
 
 원격 흐름은 불변 byte를 전송·검증하고, release를 materialize하고, `live doctor`를
 실행하고, candidate를 활성화하고, 안정적인 `.before` unit 백업 하나를 설치하고,
-needrestart 제외를 검증한 뒤에만 봇을 재시작한다. apply는 재시작한 run이 시작 복구를 통과하고
+needrestart 제외를 검증한 뒤에만 봇을 재시작한다. 봇을 시작하는 apply는 그 재시작 직전에,
+runtime 디렉터리에 안전 잠금이 한 번도 없었다면 그것을 켠다. 새 봇의 디렉터리는
+`uninitialized` incident로 진입이 잠긴 채 시작하고
+([Runtime safety-control](live-trading.md#runtime-safety-control)), 봇을 시작하는
+plan을 보고 apply하는 것이 그 봇에게 거래를 허락하는 결정이기 때문이다. 그 밖에는
+켜지 않는다. 사고로 걸린 잠금은 여전히 그 incident id로 `live safety re-arm`해야 하고,
+읽을 수 없는 잠금은 운영자에게 남긴다. `enabled = false`인 봇은 켜지 않는다. apply는 재시작한 run이 시작 복구를 통과하고
 모든 전략을 시작한 뒤 출력하는 `live run ready: recovered and started every strategy`를 그 unit
 실행의 journal에서 120초 안에 확인하고, 같은 main 프로세스가 최소 10초 active를 유지해야
 `deployed`로 보고한다. 그 전에 종료·재시작하거나 끝내 출력이 없으면 apply 단계가 실패하고,

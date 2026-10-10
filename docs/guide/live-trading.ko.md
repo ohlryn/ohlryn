@@ -1069,6 +1069,9 @@ ohlryn live safety status --config bot.jsonc
 ohlryn live safety re-arm --config bot.jsonc --incident-id uninitialized
 ```
 
+`ohlryn deploy apply`로 배포한 봇은 둘 다 필요 없다. 봇을 시작하는 apply가 한 번도 켜진
+적 없는 runtime 디렉터리를 켜고, 그것만 켠다([배포](deploying.md#candidate-빌드와-배포)).
+
 관측 화면에 공개해도 되는 reason으로 로컬 halt를 건다.
 
 ```bash

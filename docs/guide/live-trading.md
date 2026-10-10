@@ -1156,6 +1156,10 @@ ohlryn live safety status --config bot.jsonc
 ohlryn live safety re-arm --config bot.jsonc --incident-id uninitialized
 ```
 
+A bot deployed with `ohlryn deploy apply` needs neither: the apply that starts
+it arms a runtime directory that has never been armed, and only that
+([Deploying](deploying.md#build-and-deploy-a-candidate)).
+
 Halt locally with a reason suitable for the public observation surface:
 
 ```bash

@@ -428,6 +428,14 @@ with `server = "local"` can be planned and have a candidate built locally, but
 The remote flow ships and verifies immutable bytes, materializes the release,
 runs `live doctor`, activates the candidate, installs one stable `.before` unit
 backup, verifies the needrestart exclusion, and only then restarts the bot.
+Just before that restart, an apply that starts the bot arms its safety latch
+if the runtime directory has never had one: a new bot's directory starts
+entry-halted under the `uninitialized` incident (see
+[Runtime safety-control](live-trading.md#runtime-safety-control)), and
+applying a plan that starts the bot is the decision to let it trade, made with
+the plan in view. Nothing else is armed: a halt an incident latched still waits
+for `live safety re-arm` with that incident's id, and a latch that cannot be
+read is left for an operator. A bot declared `enabled = false` is not armed.
 Apply reports `deployed` only after the restarted run prints
 `live run ready: recovered and started every strategy` -- once startup recovery
 has passed and every strategy has started -- in that unit invocation's journal,

@@ -151,6 +151,111 @@ def test_candidate_plan_waits_for_the_bot_to_finish_starting(tmp_path: Path) -> 
     assert plan.steps[-1].label == VERIFY_STARTED_LABEL
 
 
+def test_a_plan_that_starts_the_bot_arms_a_runtime_never_armed(tmp_path: Path) -> None:
+    """새 봇을 시작하는 plan은 재시작 직전에, 한 번도 켜지 않은 안전 잠금을 켠다."""
+
+    from ohlryn.application.live.rollout import ARM_NEW_RUNTIME_LABEL
+
+    plan, candidate = _plan(tmp_path)
+    labels = [step.label for step in plan.steps]
+
+    assert labels.index(ARM_NEW_RUNTIME_LABEL) + 1 == labels.index(
+        "restart the bot on the new release"
+    )
+    argv = plan.steps[labels.index(ARM_NEW_RUNTIME_LABEL)].argv
+    release = candidate["capsule"]["digest"]
+    assert f"/srv/ohlryn/runtime/releases/{release}/bin/python" in argv[-1]
+    # The runtime directory the assembled document names for this bot.
+    assert argv[-1].endswith("/srv/ohlryn/bot-a")
+
+
+def test_a_bot_declared_off_is_not_armed(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from ohlryn.application.live.rollout import ARM_NEW_RUNTIME_LABEL
+
+    store, candidate = _candidate(tmp_path)
+    manifest = _manifest(tmp_path, store)
+    manifest.bots["bot_a"] = replace(manifest.bot("bot_a"), enabled=False)
+
+    plan = build_deploy_plan(
+        manifest,
+        "bot_a",
+        environment_files=(manifest.bot("bot_a").environment_file,),
+        candidate_digest=candidate["digest"],
+    )
+
+    assert ARM_NEW_RUNTIME_LABEL not in [step.label for step in plan.steps]
+
+
+def _arm(runtime: Path) -> str:
+    """Run the arm step's script, as the release runs it, against ``runtime``."""
+
+    import sys
+
+    from ohlryn.application.live.rollout import _ARM_NEW_RUNTIME_SCRIPT
+
+    finished = subprocess.run(
+        [sys.executable, "-c", _ARM_NEW_RUNTIME_SCRIPT, str(runtime)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return finished.stdout
+
+
+def test_the_arm_step_arms_only_a_runtime_that_has_no_latch(tmp_path: Path) -> None:
+    """새 디렉터리만 켜고, 켜진 것·사고로 잠긴 것은 그대로 둔다."""
+
+    import asyncio
+
+    from ohlryn.application.live.safety import LedgerSafetyRepository
+
+    fresh = tmp_path / "fresh"
+    fresh.mkdir()
+    assert "armed a runtime that was never armed" in _arm(fresh)
+    armed = asyncio.run(LedgerSafetyRepository(fresh).status())
+    assert armed.exposure_allowed and armed.revision == 1
+
+    # Running already: a second apply changes nothing.
+    assert "never armed" not in _arm(fresh)
+    assert asyncio.run(LedgerSafetyRepository(fresh).status()) == armed
+
+    # An incident's halt waits for its own re-arm.
+    halted = asyncio.run(
+        LedgerSafetyRepository(fresh).halt(
+            trigger="operator", source="test", reason="account observation degraded"
+        )
+    )
+    output = _arm(fresh)
+    assert "never armed" not in output and "entry-halted" in output
+    assert asyncio.run(LedgerSafetyRepository(fresh).status()) == halted
+
+
+def test_the_arm_step_leaves_a_latch_it_cannot_read(tmp_path: Path) -> None:
+    """읽을 수 없는 잠금은 새 것으로 보지 않고 그대로 둔다."""
+
+    import asyncio
+    import sqlite3
+
+    from ohlryn.application.live.safety import SAFETY_STATE_KEY, LedgerSafetyRepository
+
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    _arm(runtime)
+    connection = sqlite3.connect(runtime / "trades.db")
+    connection.execute(
+        "UPDATE control_state SET value = ? WHERE key = ?", ("{not json", SAFETY_STATE_KEY)
+    )
+    connection.commit()
+    connection.close()
+
+    output = _arm(runtime)
+
+    assert "never armed" not in output and "corrupt" in output
+    assert not asyncio.run(LedgerSafetyRepository(runtime).status()).exposure_allowed
+
+
 #: The signal timeout in these tests, shorter than the real one so a silent bot
 #: does not cost two minutes of scripted seconds; still past every ``ready_at``.
 _TEST_TIMEOUT = 45

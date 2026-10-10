@@ -497,6 +497,14 @@ def _build_candidate_deploy_plan(
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
         ),
         *_start_reference_timer(server, bot),
+        # The operator approved this plan, and a bot the plan starts is meant
+        # to trade: a runtime nobody has armed yet is armed with it. Only that
+        # one. A halt an incident latched still waits for its exact re-arm.
+        *(
+            (_arm_new_runtime_step(server, bot, release_python(server.managed_root, digest)),)
+            if bot.enabled
+            else ()
+        ),
         Step(
             "restart the bot on its active release"
             if reapply
@@ -1435,6 +1443,51 @@ STARTUP_SIGNAL_TIMEOUT_SECONDS = 120
 STARTUP_SETTLE_SECONDS = 10
 
 VERIFY_STARTED_LABEL = "verify the bot finishes starting"
+ARM_NEW_RUNTIME_LABEL = "arm safety-control if this runtime was never armed"
+
+#: Run by the release about to start, against the latch in the bot's runtime
+#: directory, with only what every release since safety-control has: ``status``
+#: and ``rearm``. A runtime with no latch at all -- a new directory -- is armed
+#: as ``live safety re-arm --incident-id uninitialized`` arms it. Every other
+#: state is left exactly as it is: running, an incident's halt (which only its
+#: own re-arm clears), and a latch it cannot read.
+_ARM_NEW_RUNTIME_SCRIPT = (
+    "import asyncio,sys\n"
+    "from pathlib import Path\n"
+    "from ohlryn.application.live.errors import SafetyTransitionError\n"
+    "from ohlryn.application.live.safety import (\n"
+    "    UNINITIALIZED_INCIDENT_ID, LedgerSafetyRepository, SafetyArtifactStatus)\n"
+    "latch = LedgerSafetyRepository(Path(sys.argv[1]))\n"
+    "status = asyncio.run(latch.status())\n"
+    "if status.artifact_status is SafetyArtifactStatus.MISSING:\n"
+    "    try:\n"
+    "        status = asyncio.run(latch.rearm(UNINITIALIZED_INCIDENT_ID))\n"
+    "        print('safety-control: armed a runtime that was never armed')\n"
+    "    except SafetyTransitionError:\n"
+    "        status = asyncio.run(latch.status())\n"
+    "print(f'safety-control: {status.state.value} ({status.artifact_status.value}, '\n"
+    "      f'incident {status.incident_id or \"none\"})')\n"
+)
+
+
+def _arm_new_runtime_step(
+    server: ServerSettings, bot: BotDeployment, python: PurePosixPath
+) -> Step:
+    """Arm the bot's safety latch if its runtime directory has never had one.
+
+    A new directory starts entry-halted under the synthetic ``uninitialized``
+    incident, so that nobody trades from one before deciding to. Applying a
+    plan that starts the bot is that decision, made with the plan in view; a
+    deploy that left the latch alone started a bot that withheld every entry
+    and still reported a clean start.
+    """
+
+    runtime = server.root / runtime_id(bot.name)
+    return Step(
+        ARM_NEW_RUNTIME_LABEL,
+        _remote(server, str(python), "-c", _ARM_NEW_RUNTIME_SCRIPT, runtime.as_posix()),
+    )
+
 
 #: The most startup warning lines a deploy brings back. A run that warns more
 #: than this in its first seconds has one problem said many times, and the
@@ -1741,6 +1794,7 @@ __all__ = [
     "STARTUP_WARNING_KINDS",
     "STARTUP_WARNING_LIMIT",
     "VERIFY_STARTED_LABEL",
+    "ARM_NEW_RUNTIME_LABEL",
     "StartupWarning",
     "Step",
     "build_bundle",
