@@ -1126,10 +1126,10 @@ each with its backtest exactly.
 
 ## Runtime safety-control
 
-Safety-control is the operational permission to increase exposure. It is
-separate from the strategy `RiskManager`: `RiskManager` answers economic
-questions such as entry scale and whether positions should close in a normally
-functioning market. Safety-control responds to operational incidents and can
+Safety-control is the operational permission to increase exposure. It is not
+economic risk policy, which decides entry size or whether positions should
+close in a normally functioning market and is not the engine's to run.
+Safety-control responds to operational incidents and can
 only narrow the structural `runtime.orders` plus verified-run capability. It
 never opens a capability those gates closed.
 

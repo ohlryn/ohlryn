@@ -287,9 +287,9 @@ def test_the_documents_schedule_is_attested_instead_of_a_class_default(tmp_path:
 #: attested source changes, so source/semantic digests change; the rest match.
 #: Checkpoint hooks retired from IStrategy: source/semantic change; the rest match.
 _GOLDEN = {
-    "semantic_fingerprint": "350b04f3ae7c52fe91968ec948b55b81959a531f42bb8050174de887963b269d",
+    "semantic_fingerprint": "b9b27f26f9d93f9fddf47d17f7bbc4fa62a373b1163088344bccc6d4c0b8b345",
     "strategy_source_fingerprint": (
-        "1bc7d71f715f7e052fd88ebc1d3874c2a23c71a9d70303aa3b292db58ee68e90"
+        "cc510e362f254398e04f6b84290cef6910fa39492e2cdf146b4e340dacce451a"
     ),
     "strategy_config_fingerprint": (
         "f9ada28c9792822c0d2066338deff0f4dfa8ec7f5d9e107e5a6242a2e6eed5ff"

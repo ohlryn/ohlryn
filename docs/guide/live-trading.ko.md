@@ -1041,9 +1041,9 @@ paper 계좌 하나는 실행의 모든 전략에 같은 수수료와 슬리피�
 
 ## Runtime safety-control
 
-Safety-control은 노출을 늘릴 수 있는 운영 권한이다. 전략 `RiskManager`와는
-별개다. `RiskManager`는 정상 시장에서 entry scale이나 position close 같은 경제적
-질문에 답한다. Safety-control은 운영 incident에 반응하며 `runtime.orders`와
+Safety-control은 노출을 늘릴 수 있는 운영 권한이다. 경제적 리스크 정책과는
+별개다. 정상 시장에서 진입 크기나 포지션 청산을 정하는 그 정책은 엔진이 실행하지
+않는다. Safety-control은 운영 incident에 반응하며 `runtime.orders`와
 verified-run이 만든 구조적 capability를 좁힐 수만 있다. 닫힌 capability를 열지는
 못한다.
 

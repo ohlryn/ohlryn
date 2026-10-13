@@ -88,7 +88,7 @@ vi.mock('../components/TradingChart', () => ({
     }) => (
         <>
             <div data-testid="chart-trades">{trades.map(t => t.pair).join(',')}</div>
-            <div data-testid="chart-reference-trades">{referenceTrades.map(t => t.flags.join(':')).join(',')}</div>
+            <div data-testid="chart-reference-trades">{referenceTrades.map(t => t.pair).join(',')}</div>
             <button type="button" onClick={() => onNearHistoryStart?.()}>Scroll near history start</button>
         </>
     ),
@@ -133,10 +133,11 @@ const makeTrade = (pair: string, id: number): TradeHistory => ({
 const btcTrade = makeTrade('BTC/USDT:USDT', 1);
 const ethTrade = makeTrade('ETH/USDT:USDT', 2);
 
-const makeReferenceTrade = (flag: string): RiskReferenceTrade => ({
+// The label rides in `pair`: the chart stub below prints it, and nothing here filters by it.
+const makeReferenceTrade = (label: string): RiskReferenceTrade => ({
     entry_date: '2026-06-20T00:00:00Z',
     exit_date: '2026-06-20T01:00:00Z',
-    pair: 'BTC/USDT:USDT',
+    pair: label,
     side: 'LONG',
     entry_price: 100,
     exit_price: 110,
@@ -148,29 +149,15 @@ const makeReferenceTrade = (flag: string): RiskReferenceTrade => ({
     fees: 0,
     slippage: 0,
     duration: 3_600,
-    flags: [flag],
 });
 
 const makeRiskStatus = (strategyId: string): RiskStatus => ({
-    availability: { runtime: 'available', reference: 'available' },
+    availability: { reference: 'available' },
     strategy_id: strategyId,
-    enabled: true,
-    state: 'normal',
-    scale: 1,
-    drawdown_pct: 0,
-    equity: 1_000,
-    peak: 1_000,
     has_reference: true,
-    has_simulated: false,
     reference_trade_count: 1,
-    missed_trade_count: 0,
-    missed_trades: [],
-    defensive_trade_count: 0,
     ref_data_end: null,
     ref_generated_at: null,
-    defensive_trigger_pct: null,
-    cb_trigger_pct: null,
-    cb_resume_pct: null,
 });
 
 const deferred = <T,>() => {

@@ -80,13 +80,12 @@ describe('TradeDetailModal', () => {
         expect(screen.getByText(JSON.stringify(nested))).toBeInTheDocument();
     });
 
-    it('risk_pct/risk_scale은 Risk Management 섹션에 포맷팅 표시되고 Custom Data에는 안 보인다', () => {
+    it('risk_pct는 Risk Management 섹션에 포맷팅 표시되고 Custom Data에는 안 보인다', () => {
         // 시스템 키는 별도 섹션에서 의미 있는 라벨로 표시
         const trade: TradeHistory = {
             ...baseTrade,
             custom_data: {
                 risk_pct: 0.015,
-                risk_scale: 0.5,
                 adjust_cnt: 3,
             },
         };
@@ -94,8 +93,6 @@ describe('TradeDetailModal', () => {
         expect(screen.getByText('Risk Management')).toBeInTheDocument();
         expect(screen.getByText('Initial Risk')).toBeInTheDocument();
         expect(screen.getByText('1.50%')).toBeInTheDocument();
-        expect(screen.getByText('Risk Scale')).toBeInTheDocument();
-        expect(screen.getByText('50% Defensive')).toBeInTheDocument();
         // Custom Data에는 전략 데이터만
         expect(screen.getByText('adjust_cnt')).toBeInTheDocument();
         expect(screen.queryByText('risk_pct')).not.toBeInTheDocument();

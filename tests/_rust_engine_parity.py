@@ -217,20 +217,6 @@ class Run:
 
 
 @dataclass(frozen=True)
-class RiskRules:
-    """A risk service answering the loop's two questions from the clock alone.
-
-    Every position of a strategy is flattened on a candle opening at one of
-    ``close_at_hours`` past the epoch; entries considered inside a
-    ``(start hour, end hour, scale)`` window are scaled, and a zero scale
-    refuses them.
-    """
-
-    close_at_hours: tuple[int, ...] = ()
-    scale_windows: tuple[tuple[int, int, float], ...] = ()
-
-
-@dataclass(frozen=True)
 class Scenario:
     name: str
     description: str
@@ -266,7 +252,6 @@ class Scenario:
     # (pair, base candle index) left out of the base-timeframe candles a
     # strategy trades, while the coarser candles built from them keep it.
     gaps: tuple[tuple[str, int], ...] = ()
-    risk: RiskRules | None = None
     # (pair, base candle index, factor): the candle opens at the previous close
     # times ``factor`` -- a gap through whatever rests between the two.
     gap_opens: tuple[tuple[str, int, float], ...] = ()
@@ -818,39 +803,6 @@ SCENARIOS: tuple[Scenario, ...] = (
             ),
         ),
     ),
-    Scenario(
-        name="risk_service_closes_and_scales",
-        description=(
-            "A risk service flattens every position at two scripted instants, halves "
-            "signalled and ranked entries in one window and refuses them in another."
-        ),
-        rules=StrategyRules(2, 0.2, 0.05, 0.05, 0.06, max_open_trades=2),
-        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT"),
-        candles=360,
-        seed=2236,
-        margin_mode="cross",
-        commission_rate=0.0005,
-        slippage_rate=0.0001,
-        apply_funding_fee=False,
-        signal_probability=0.08,
-        risk=RiskRules(close_at_hours=(100, 250), scale_windows=((50, 120, 0.5), (180, 200, 0.0))),
-        runs=(
-            Run(
-                "ranked",
-                "1h",
-                ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT"),
-                StrategyRules(2, 0.2, 0.05, 0.05, 0.06, max_open_trades=2),
-                capital_weight=0.6,
-            ),
-            Run(
-                "signalled",
-                "1h",
-                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
-                StrategyRules(3, 0.15, 0.04, None, 0.05),
-                capital_weight=0.4,
-            ),
-        ),
-    ),
 )
 
 
@@ -1249,29 +1201,6 @@ def _parity_strategy(
     return RankingParityStrategy
 
 
-class _ScriptedRisk:
-    """The Python half of ``RiskRules``: answers from the clock alone."""
-
-    def __init__(self, rules: RiskRules) -> None:
-        self.rules = rules
-
-    def _hours(self, current_time: datetime) -> float:
-        return (current_time - _EPOCH) / timedelta(hours=1)
-
-    def is_defensive(self, strategy_id, current_time) -> bool:
-        return False
-
-    def should_close_positions(self, strategy_id: str, current_time: datetime) -> bool:
-        return self._hours(current_time) in self.rules.close_at_hours
-
-    def get_entry_scale(self, strategy_id: str, current_time: datetime) -> float:
-        hours = self._hours(current_time)
-        for start, end, scale in self.rules.scale_windows:
-            if start <= hours < end:
-                return scale
-        return 1.0
-
-
 def _portfolio_strategy(rules: PortfolioRules) -> type[IStrategy]:
     anchor = _EPOCH + timedelta(hours=rules.anchor_hours)
     interval = timedelta(hours=rules.interval_hours)
@@ -1426,7 +1355,6 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
         pair_session_map=session_map,
         data_provider=source,
         instruments=_instruments(scenario),
-        risk_manager=None if scenario.risk is None else _ScriptedRisk(scenario.risk),
     )
     trades, equity = backtester.run()
     return backtester, trades, equity
@@ -1455,12 +1383,6 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
             "margin_mode": scenario.margin_mode,
             "maintenance_margin_rate": scenario.maintenance_margin_rate,
             "apply_funding_fee": scenario.apply_funding_fee,
-            "risk": None
-            if scenario.risk is None
-            else {
-                "close_at_hours": list(scenario.risk.close_at_hours),
-                "scale_windows": [list(window) for window in scenario.risk.scale_windows],
-            },
             "instruments": {
                 pair: {"quantity_step": step, "min_quantity": minimum, "min_notional": notional}
                 for pair, step, minimum, notional in scenario.instruments

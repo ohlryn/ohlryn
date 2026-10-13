@@ -153,8 +153,6 @@ provider build`는 로컬 환경에 설치합니다. Private 전략은
 - Rust 전략과 그 Python 대응은 별개의 코드입니다. Crate가 보장하는 것은 둘을
   감싸는 루프가 같다는 것뿐입니다.
 - 루프는 없는 펀딩 시리즈를 0 요율로 읽지 않고 run을 실패시킵니다.
-- `RiskManager`는 루프가 risk service에 묻는 두 질문입니다. 답을 내는 service는
-  provider의 것입니다.
 - Rust 전략은 `IntervalSchedule`을 쓰는 Python `PortfolioStrategy`와 같은 방식으로
   포트폴리오 목표를 듭니다. `portfolio_rebalance_enable`을 켜고,
   `portfolio_schedule`과 `portfolio_data`를 선언하고, 주기마다 한 번
@@ -180,8 +178,7 @@ candle로 판정), 부분 익절, 자기 candle이 없는 종목을 candle이 �
 청산으로 잃은 주기, 거래를 멈추게 하는 손절, 신호 전략과 계좌를 나눠 쓰는
 포트폴리오입니다. 런타임 전용 파라미터와 지표 파라미터를 공백·마지막 구간 이후까지
 여러 창에 걸쳐 바꾸는 parameter schedule, 기준 봉이 빠진 곳의 informative timeframe
-결합, 체결하고 증액하는 grid 레벨, 포지션을 닫고 진입을 줄이거나 거부하는 risk
-service도 다룹니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
+결합, 체결하고 증액하는 grid 레벨도 다룹니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
 루프가 따라올 때까지 `cargo test`가 실패합니다. 그런 변경 전에 컴파일된 provider는
 다른 빌드이므로, 변경을 담은 Ohlryn이 로드를 거부합니다:
 

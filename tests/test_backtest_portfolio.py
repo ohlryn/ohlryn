@@ -1,5 +1,4 @@
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 from _live_driver_fixtures import EPOCH, CrossoverStrategy, candles
@@ -44,9 +43,8 @@ class Frames(HistoricalDataSource):
         return frame
 
 
-@pytest.mark.parametrize("risk_scale", [1.0, 0.5])
 @pytest.mark.parametrize("retain", [False, True])
-async def test_second_cycle_closes_exclusions_and_flips_before_reusing_profit(risk_scale, retain):
+async def test_second_cycle_closes_exclusions_and_flips_before_reusing_profit(retain):
     sessions = dict.fromkeys(PAIRS, "always_open")
     source = Frames(
         start_date=EPOCH,
@@ -80,9 +78,6 @@ async def test_second_cycle_closes_exclusions_and_flips_before_reusing_profit(ri
         apply_funding_fee=False,
         pair_session_map=sessions,
         data_provider=source,
-        risk_manager=SimpleNamespace(
-            get_entry_scale=lambda *args: risk_scale, should_close_positions=lambda *args: False
-        ),
     )
     trades, _ = await engine.run_async()
     if retain:
@@ -102,8 +97,8 @@ async def test_second_cycle_closes_exclusions_and_flips_before_reusing_profit(ri
     }
     state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
     assert state["status"] == "COMPLETE"
-    assert state["budget"] == pytest.approx((1000 + 90 * risk_scale) * 0.9)
-    assert state["scale"] == risk_scale
+    assert state["budget"] == pytest.approx((1000 + 90) * 0.9)
+    assert state["scale"] == 1.0
 
 
 async def test_off_schedule_backtest_prepares_selection_without_opening(monkeypatch):

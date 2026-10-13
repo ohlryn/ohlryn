@@ -162,8 +162,6 @@ its own `IStrategy` implementations and projects the result into a canonical
 - A Rust strategy and its Python counterpart are separate code. The crate
   guarantees only that the loop around them matches.
 - The loop never reads a missing funding series as a zero rate; the run fails.
-- `RiskManager` carries the two questions the loop asks of a risk service. The
-  service behind the answers is the provider's.
 - A Rust strategy holds a portfolio target the way a Python `PortfolioStrategy`
   with an `IntervalSchedule` does: it enables `portfolio_rebalance_enable`,
   declares `portfolio_schedule` and `portfolio_data`, and answers
@@ -194,8 +192,8 @@ their fixed budget, a cycle lost to a liquidation, stops that halt a
 transaction, and a portfolio sharing the account with a signal strategy.
 They also cover a parameter schedule moving a runtime-only and an
 indicator parameter across windows with a gap and a tail, an informative
-timeframe joined over missing base candles, grid levels filling and adding,
-and a risk service closing positions and scaling or refusing entries. An intended
+timeframe joined over missing base candles, and grid levels filling and
+adding. An intended
 change to Python results rewrites the fixture, and `cargo test` then fails until
 the Rust loop agrees. A provider compiled before such a change is refused by
 the Ohlryn that makes it, since it is another build:

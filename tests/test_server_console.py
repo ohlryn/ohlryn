@@ -1159,9 +1159,9 @@ def reference_metadata(path, now, strategy_id="fixture"):
 
 
 @pytest.mark.asyncio
-async def test_risk_references_preserve_metadata_and_trade_filters_without_claiming_runtime_state(
-    runtime,
-):
+async def test_risk_references_preserve_metadata_and_trade_filters(runtime):
+    """A reference answers with its own figures and trades, and no live risk state."""
+
     from ohlryn.models.trade import PositionSide, Trade
 
     path, root, now = runtime
@@ -1181,12 +1181,9 @@ async def test_risk_references_preserve_metadata_and_trade_filters_without_claim
         exit_price=110,
         pnl=10,
     )
-    managed = Trade.from_dict(trade.to_dict())
-    managed.set_custom_data("risk_scale", 0.5)
     document = {
         **reference_metadata(path, now),
         "trades": [trade.to_dict()],
-        "risk_managed_trades": [managed.to_dict()],
         "trade_mdd": -3.25,
         "equity_curve": [{"equity": 1000}, {"equity": 1100}, {"equity": 1080}],
     }
@@ -1195,43 +1192,32 @@ async def test_risk_references_preserve_metadata_and_trade_filters_without_claim
     before = reference.read_bytes()
     async with client_for(path, reference_directory=references) as client:
         response = await client.get(
-            "/api/v1/console/risk_status?config=fixture&pair=BTCUSDT&include_trades=both"
+            "/api/v1/console/risk_status?config=fixture&pair=BTCUSDT&include_trades=step1"
         )
         assert response.status_code == 200, response.text
         status = response.json()
         assert status["strategy_id"] == "fixture" and status["has_reference"] is True
-        assert status["enabled"] is None and status["state"] == "unavailable"
-        assert status["scale"] is None and status["drawdown_pct"] is None
-        assert status["equity"] is None and status["peak"] is None
-        assert status["availability"]["runtime"] == "unavailable"
+        assert status["availability"] == {"reference": "available"}
+        for runtime_field in ("enabled", "state", "scale", "drawdown_pct", "simulated_trades"):
+            assert runtime_field not in status
         assert status["ref_generated_at"] == document["generated_at"]
         assert status["ref_data_end"] == document["data_end"]
         assert status["reference_drawdown_pct"] == -3.25
         assert status["reference_drawdown_basis"] == "trade_mdd"
         assert status["reference_equity"] == 1080 and status["reference_peak"] == 1100
         assert status["reference_trade_count"] == 1
-        assert status["vanilla_trades"][0]["pnl"] == 10
-        assert status["simulated_trades"][0]["flags"] == ["simulated", "defensive"]
-        for step, present, absent in (
-            ("step1", "vanilla_trades", "simulated_trades"),
-            ("step2", "simulated_trades", "vanilla_trades"),
-        ):
-            single = (
-                await client.get(
-                    f"/api/v1/console/risk_status?config=fixture&include_trades={step}"
-                )
-            ).json()
-            assert len(single[present]) == 1 and single[absent] is None
+        assert [trade["pnl"] for trade in status["vanilla_trades"]] == [10]
         all_statuses = (await client.get("/api/v1/console/risk_status")).json()
         assert len(all_statuses) == 1 and all_statuses[0]["vanilla_trades"] is None
         other_pair = (
-            await client.get("/api/v1/console/risk_status?pair=ETHUSDT&include_trades=both")
+            await client.get("/api/v1/console/risk_status?pair=ETHUSDT&include_trades=step1")
         ).json()
-        assert other_pair[0]["vanilla_trades"] == [] and other_pair[0]["simulated_trades"] == []
+        assert other_pair[0]["vanilla_trades"] == []
         assert (await client.get("/api/v1/console/risk_status?config=other")).status_code == 404
-        assert (
-            await client.get("/api/v1/console/risk_status?include_trades=invalid")
-        ).status_code == 422
+        for retired in ("step2", "both", "invalid"):
+            assert (
+                await client.get(f"/api/v1/console/risk_status?include_trades={retired}")
+            ).status_code == 422
     assert reference.read_bytes() == before
 
 
@@ -1242,7 +1228,7 @@ async def test_risk_reference_absence_corruption_and_escape_are_explicit(runtime
     async with client_for(path) as client:
         status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
         assert status["has_reference"] is None
-        assert status["state"] == "unavailable"
+        assert status["availability"] == {"reference": "unavailable"}
         assert status["reference_reason"] == "reference-directory-not-configured"
     async with client_for(path, reference_directory=references) as client:
         status = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
@@ -1258,7 +1244,7 @@ async def test_risk_reference_absence_corruption_and_escape_are_explicit(runtime
         ):
             reference.write_text(document)
             response = await client.get(
-                "/api/v1/console/risk_status?config=fixture&include_trades=both"
+                "/api/v1/console/risk_status?config=fixture&include_trades=step1"
             )
             assert response.status_code == 200, response.text
             assert response.json()["availability"]["reference"] != "available"
@@ -1273,10 +1259,10 @@ async def test_risk_reference_absence_corruption_and_escape_are_explicit(runtime
             json.dumps({**reference_metadata(path, datetime.now(UTC)), "trades": []})
         )
         empty = (
-            await client.get("/api/v1/console/risk_status?config=fixture&include_trades=both")
+            await client.get("/api/v1/console/risk_status?config=fixture&include_trades=step1")
         ).json()
         assert empty["has_reference"] is True and empty["reference_trade_count"] == 0
-        assert empty["vanilla_trades"] == [] and empty["simulated_trades"] == []
+        assert empty["vanilla_trades"] == []
         assert empty["reference_equity"] is None and empty["reference_peak"] is None
         assert empty["reference_drawdown_pct"] is None
 
@@ -1332,7 +1318,6 @@ def operator_reader(runtime, operator_history):
             }
         ],
         "streams": {},
-        "risk": {"enabled": False, "strategies": []},
     }
     # 이 문서가 곧 run의 현재 상태다. 저장본을 흉내 내던 가짜 모듈은 그 저장본이
     # 없어지면서 함께 갔다 — 이제 조회는 도는 루프가 들고 있는 참조를 읽는다.
@@ -1388,9 +1373,7 @@ async def test_native_analyzed_history_and_dynamic_charts_are_served_without_ree
 
 
 @pytest.mark.asyncio
-async def test_native_stream_subscription_facts_and_disabled_risk_are_visible(
-    runtime, operator_reader
-):
+async def test_native_stream_subscription_facts_are_visible(runtime, operator_reader):
     path, _, _ = runtime
     operator_reader["streams"] = {
         "market": {
@@ -1425,10 +1408,10 @@ async def test_native_stream_subscription_facts_and_disabled_risk_are_visible(
         ]
         dashboard = (await client.get("/api/v1/console/bots")).json()
         assert dashboard["streams"] == streams
-        risk = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
-        assert risk["enabled"] is False and risk["state"] == "disabled"
-        assert risk["availability"]["runtime"] == "available"
-        assert risk["drawdown_pct"] is None and risk["scale"] is None
+        # The run's document has no risk state to merge; the reference answers alone.
+        reference = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
+        assert reference["availability"] == {"reference": "unavailable"}
+        assert "state" not in reference and "enabled" not in reference
 
 
 @pytest.mark.asyncio
@@ -1545,49 +1528,6 @@ async def test_universe_defaults_to_sorted_strategy_and_lists_empty_cross_sectio
 
 
 @pytest.mark.asyncio
-async def test_risk_projection_uses_each_strategy_enabled_state_and_actual_policy_thresholds(
-    runtime, operator_reader
-):
-    path, _, now = runtime
-    row = {
-        "strategy_id": "fixture",
-        "enabled": False,
-        "state": None,
-        "entry_scale": 1,
-        "should_close": False,
-        "as_of": now.isoformat(),
-        "current_value": None,
-        "peak_value": None,
-        "drawdown_pct": None,
-        "reason": "policy-not-configured",
-    }
-    operator_reader["risk"] = {"enabled": True, "strategies": [row]}
-    async with client_for(path) as client:
-        disabled = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
-        assert disabled["enabled"] is False and disabled["state"] == "disabled"
-        assert disabled["risk_reason"] == "policy-not-configured"
-        row.update(
-            enabled=True,
-            state="blocked",
-            entry_scale=0,
-            current_value=700,
-            peak_value=1000,
-            drawdown_pct=-30,
-            reason=None,
-            defensive_trigger_pct=10,
-            cb_trigger_pct=20,
-            cb_resume_pct=10,
-            ref_data_end="2026-01-01T00:00:00+00:00",
-            ref_generated_at="2026-01-02T00:00:00+00:00",
-        )
-        enabled = (await client.get("/api/v1/console/risk_status?config=fixture")).json()
-        assert enabled["state"] == "blocked" and enabled["scale"] == 0
-        assert enabled["drawdown_pct"] == -30 and enabled["drawdown_unit"] == "percentage_points"
-        assert enabled["cb_trigger_pct"] == 20 and enabled["defensive_trigger_pct"] == 10
-        assert enabled["runtime_ref_generated_at"] == row["ref_generated_at"]
-
-
-@pytest.mark.asyncio
 async def test_funding_without_reconciliation_provenance_is_unknown_not_zero(runtime):
     path, root, now = runtime
     await publish_market(root, now)
@@ -1630,44 +1570,6 @@ async def test_funding_without_reconciliation_provenance_is_unknown_not_zero(run
         assert report["provisional_total_funding_fee"] == pytest.approx(9)
         assert report["provisional_net_pnl"] == pytest.approx(11)
         assert report["total_pnl"] == 20
-
-
-@pytest.mark.asyncio
-async def test_active_native_risk_remains_visible_when_reference_reload_is_rejected(
-    runtime, operator_reader
-):
-    path, root, now = runtime
-    references = root.parent / "references"
-    references.mkdir()
-    (references / "fixture.ref.json").write_text("invalid replacement")
-    operator_reader["risk"] = {
-        "enabled": True,
-        "strategies": [
-            {
-                "strategy_id": "fixture",
-                "enabled": True,
-                "state": "blocked",
-                "entry_scale": 0,
-                "current_value": 700,
-                "peak_value": 1000,
-                "drawdown_pct": -30,
-                "as_of": now.isoformat(),
-                "cb_trigger_pct": 20,
-                "ref_generated_at": "last-good",
-            }
-        ],
-    }
-    async with client_for(path, reference_directory=references) as client:
-        response = await client.get(
-            "/api/v1/console/risk_status?config=fixture&include_trades=both"
-        )
-    assert response.status_code == 200, response.text
-    row = response.json()
-    assert row["state"] == "blocked" and row["scale"] == 0
-    assert row["cb_trigger_pct"] == 20 and row["runtime_ref_generated_at"] == "last-good"
-    assert row["availability"] == {"runtime": "available", "reference": "unavailable"}
-    assert row["reference_reason"] == "reference-artifact-unreadable-or-invalid"
-    assert row["vanilla_trades"] is None and row["simulated_trades"] is None
 
 
 @pytest.mark.asyncio
@@ -1727,41 +1629,6 @@ async def test_a_universe_instrument_that_is_not_selected_or_held_is_unavailable
         response = await client.get("/api/v1/console/ETH/USDT:USDT/detail")
         assert response.status_code == 503, response.text
         assert response.json()["detail"]["reason"] == "instrument-not-selected"
-
-
-@pytest.mark.asyncio
-async def test_a_runtime_risk_entry_missing_a_declared_field_does_not_kill_the_whole_report(
-    runtime, operator_reader
-):
-    """ohlryn pin이 올라가며 risk DTO의 키 하나가 빠져도 /risk_status 전체가 죽지 않는다.
-
-    merge_risk는 엔드포인트의 try 밖에서 돌아 참조 자료가 멀쩡해도 같이 500이 된다.
-    """
-    path, _, now = runtime
-    operator_reader["risk"] = {
-        "enabled": True,
-        "strategies": [
-            {
-                "strategy_id": "fixture",
-                "enabled": True,
-                "state": "normal",
-                "should_close": False,
-                "as_of": now.isoformat(),
-                "current_value": 100,
-                "peak_value": 100,
-                "drawdown_pct": 0,
-                "reason": None,
-                # entry_scale이 빠졌다 — 계약이 어긋난 쪽이다.
-            }
-        ],
-    }
-    async with client_for(path) as client:
-        response = await client.get("/api/v1/console/risk_status?config=fixture")
-        assert response.status_code == 200, response.text
-        row = response.json()
-        assert row["state"] == "unavailable"
-        assert row["scale"] is None
-        assert row["availability"]["runtime"] == "unavailable"
 
 
 @pytest.mark.asyncio
@@ -2346,7 +2213,7 @@ async def test_reference_legacy_file_is_unverified_and_keeps_last_data_time(runt
     )
     async with client_for(path, reference_directory=refs) as client:
         response = await client.get(
-            "/api/v1/console/risk_status?config=fixture&include_trades=both"
+            "/api/v1/console/risk_status?config=fixture&include_trades=step1"
         )
     assert response.status_code == 200
     status = response.json()
@@ -2625,7 +2492,7 @@ def test_risk_status_keeps_a_summary_not_the_reference_it_read(runtime):
             exit_price=110,
             pnl=10,
         ).to_dict()
-        for index in range(2000)
+        for index in range(4000)
     ]
     reference = references / "fixture.ref.json"
     reference.write_text(
@@ -2633,7 +2500,6 @@ def test_risk_status_keeps_a_summary_not_the_reference_it_read(runtime):
             {
                 **reference_metadata(path, now),
                 "trades": rows,
-                "risk_managed_trades": rows,
                 "equity_curve": [{"equity": 1000 + index} for index in range(2000)],
             }
         )
@@ -2675,8 +2541,8 @@ def test_risk_trades_answer_is_the_one_whose_key_matched(runtime, monkeypatch):
     identity = build_reference_identity(json.loads(path.read_text()), "fixture-runtime", "fixture")
     slot: list = [None]
     monkeypatch.setattr(risk, "_LAST_TRADES", slot)
-    matched = (["matched"], ["matched"])
-    other = (["another request's"], ["another request's"])
+    matched = ["matched"]
+    other = ["another request's"]
 
     class Matches:
         def __eq__(self, _other):
@@ -2684,20 +2550,20 @@ def test_risk_trades_answer_is_the_one_whose_key_matched(runtime, monkeypatch):
 
     class SwapsWhileComparing(Matches):
         def __eq__(self, _other):
-            slot[0] = ((Matches(),) * 6, other)
+            slot[0] = ((Matches(),) * 5, other)
             return True
 
-    slot[0] = ((SwapsWhileComparing(), *((Matches(),) * 5)), matched)
+    slot[0] = ((SwapsWhileComparing(), *((Matches(),) * 4)), matched)
     status = read_reference_status_for(references, identity, pair="BTCUSDT")
 
-    assert (status["vanilla_trades"], status["simulated_trades"]) == (["matched"], ["matched"])
+    assert status["vanilla_trades"] == ["matched"]
 
 
 def read_reference_status_for(references, identity, **kwargs):
     from ohlryn.server.console.risk import read_reference_status
 
     status = read_reference_status(
-        "fixture", references, expected_identity=identity, include_trades="both", **kwargs
+        "fixture", references, expected_identity=identity, include_trades="step1", **kwargs
     )
     assert status["availability"]["reference"] == "available", status["reference_reason"]
     return status
@@ -2732,7 +2598,6 @@ def _analyzed_fixture_btc(rows):
             }
         ],
         "streams": {},
-        "risk": {"enabled": False, "strategies": []},
     }
     _CURRENT["document"] = data
     _SOURCES["analyzed_rows"] = rows_accessor({("fixture", "BTC/USDT:USDT"): rows})

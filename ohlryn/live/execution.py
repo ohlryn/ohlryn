@@ -39,7 +39,6 @@ from ohlryn.live.models import (
     TimeInForce,
 )
 from ohlryn.models.trade import OrderType
-from ohlryn.strategy.services import RiskManager
 
 logger = logging.getLogger(__name__)
 
@@ -235,8 +234,6 @@ class OrderIntent:
     tag: str | None = None
     time_in_force: TimeInForce | None = None
     sizing_leverage: int | None = None
-    risk_scale: float | None = None
-    risk_scale_eligible: bool = False
     #: The price the decision to send this order was made at -- the quote or
     #: closed candle the strategy was looking at -- for an order that names no
     #: price of its own. Never sent; it is what fill slippage is measured
@@ -249,16 +246,10 @@ class OrderIntent:
     def __post_init__(self) -> None:
         if self.entry_capital is not None and not isinstance(self.entry_capital, EntryCapital):
             raise TypeError("order intent entry_capital must be EntryCapital when provided")
-        if type(self.risk_scale_eligible) is not bool:
-            raise ValueError("risk scale eligibility must be a boolean")
         if self.sizing_leverage is not None and (
             type(self.sizing_leverage) is not int or self.sizing_leverage < 1
         ):
             raise ValueError("order sizing leverage must be a positive integer")
-        if self.risk_scale is not None and (
-            type(self.risk_scale) not in (int, float) or not 0 < self.risk_scale <= 1
-        ):
-            raise ValueError("order risk scale must be finite and in (0, 1]")
         if type(self.client_order_id) is not str or not self.client_order_id.strip():
             raise ValueError("order intent client_order_id must be a non-empty string")
         if type(self.symbol) is not str or not self.symbol.strip():
@@ -334,8 +325,6 @@ class ExecutionOrderSnapshot:
     tag: str | None = None
     time_in_force: TimeInForce | None = None
     sizing_leverage: int | None = None
-    risk_scale: float | None = None
-    risk_scale_eligible: bool = False
     #: Independent REST/stream observation, excluding the create-order ACK.
     last_venue_observed_at: datetime | None = None
     conditional_triggered: bool = False
@@ -374,8 +363,6 @@ class ExecutionEvent:
     observed_position_quantity: float | None = None
 
     sizing_leverage: int | None = None
-    risk_scale: float | None = None
-    risk_scale_eligible: bool = False
     #: On a fill only, and stored only when set (see the order snapshot).
     entry_capital: EntryCapital | None = field(default=None, metadata={"omit_when_none": True})
     #: Resolved order price or market decision price, carried in the durable outbox.
@@ -498,8 +485,6 @@ class _ManagedOrder:
             logical_risk=self.intent.logical_risk,
             tag=self.intent.tag,
             sizing_leverage=self.intent.sizing_leverage,
-            risk_scale=self.intent.risk_scale,
-            risk_scale_eligible=self.intent.risk_scale_eligible,
             time_in_force=self.intent.time_in_force,
             last_venue_observed_at=self.last_venue_observed_at,
             conditional_triggered=self.conditional_triggered,
@@ -540,7 +525,6 @@ class LiveExecutionCoordinator:
         *,
         policy: ExecutionPolicy | None = None,
         clock: Clock | None = None,
-        risk_manager: RiskManager | None = None,
         instrument_symbols: InstrumentSymbols | None = None,
         declarations: VenueDeclarations | None = None,
     ) -> None:
@@ -593,7 +577,6 @@ class LiveExecutionCoordinator:
         self._event_sink = event_sink
         self._policy = policy or ExecutionPolicy()
         self._clock = clock or SystemClock()
-        self._risk_manager = risk_manager
         self._instrument_symbols = instrument_symbols or InstrumentSymbols.passthrough()
         self._orders: dict[str, _ManagedOrder] = {}
         self._client_id_by_order_id: dict[str, str] = {}
@@ -750,22 +733,6 @@ class LiveExecutionCoordinator:
                 include_protective=include_protective,
             )
         )
-
-    def get_entry_scale(self, strategy_id: str, current_time: datetime) -> float:
-        """Delegate the existing engine risk question without owning risk policy."""
-
-        query_time = require_utc_datetime(current_time, "risk entry-scale query time")
-        if self._risk_manager is None:
-            return 1.0
-        return float(self._risk_manager.get_entry_scale(strategy_id, query_time))
-
-    def should_close_positions(self, strategy_id: str, current_time: datetime) -> bool:
-        """Delegate the existing engine risk question without owning positions."""
-
-        query_time = require_utc_datetime(current_time, "risk close query time")
-        if self._risk_manager is None:
-            return False
-        return bool(self._risk_manager.should_close_positions(strategy_id, query_time))
 
     async def submit(self, intent: OrderIntent) -> ExecutionOrderSnapshot:
         """Register intent before transport use, then apply the venue acknowledgement."""
@@ -1138,8 +1105,6 @@ class LiveExecutionCoordinator:
                 logical_risk=snapshot.logical_risk,
                 tag=snapshot.tag,
                 sizing_leverage=snapshot.sizing_leverage,
-                risk_scale=snapshot.risk_scale,
-                risk_scale_eligible=snapshot.risk_scale_eligible,
                 time_in_force=snapshot.time_in_force,
                 reference_price=snapshot.reference_price,
                 entry_capital=snapshot.entry_capital,
@@ -1848,8 +1813,6 @@ class LiveExecutionCoordinator:
                 logical_risk=order.intent.logical_risk,
                 tag=order.intent.tag,
                 sizing_leverage=order.intent.sizing_leverage,
-                risk_scale=order.intent.risk_scale,
-                risk_scale_eligible=order.intent.risk_scale_eligible,
                 fill_quantity=fill_quantity,
                 fill_quote=fill_quote,
                 fill_price=fill_quote / fill_quantity if fill_quantity > 0 else 0.0,

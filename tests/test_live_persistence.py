@@ -37,6 +37,7 @@ from ohlryn.live import (
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
     ExecutionStatus,
+    LiveExecutionCoordinator,
     OrderSide,
     OrderStatus,
     StrategyRisk,
@@ -175,6 +176,82 @@ async def test_a_checkpoint_with_an_unknown_field_is_still_refused(tmp_path: Pat
     path.write_text(json.dumps({**document, "future": 1}), encoding="utf-8")
 
     with pytest.raises(ValueError, match="unknown field: future"):
+        await repository.load_checkpoint()
+
+
+def _with_retired_risk_scale(path: Path) -> dict:
+    """The checkpoint at ``path`` as an engine with a live risk service wrote it.
+
+    That engine stored both fields on every order and outbox event, set or not.
+    """
+
+    document = json.loads(path.read_text(encoding="utf-8"))
+    for row in (*document["orders"], *document["pending_events"]):
+        row.update(risk_scale=0.5, risk_scale_eligible=True)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    return document
+
+
+async def test_a_checkpoint_carrying_retired_risk_scale_fields_still_recovers(
+    tmp_path: Path,
+) -> None:
+    """배포 서버의 checkpoint.json에는 주문·outbox 이벤트마다 두 필드가 남아 있다.
+
+    엔진이 라이브 리스크 서비스를 지우면서 주문의 risk_scale·risk_scale_eligible도
+    지웠다. 못 읽으면 업그레이드 직후 봇이 기동을 거부하므로 두 필드만 버리고
+    나머지를 복구한다. 다시 저장한 문서에는 두 필드가 없다.
+    """
+
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    _with_retired_risk_scale(path)
+
+    restored = await repository.load_checkpoint()
+    assert restored == _checkpoint()
+
+    await repository.save_checkpoint(restored)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    for row in (*saved["orders"], *saved["pending_events"]):
+        assert "risk_scale" not in row and "risk_scale_eligible" not in row
+
+
+async def test_a_coordinator_recovers_orders_and_outbox_from_a_retired_field_checkpoint(
+    tmp_path: Path,
+) -> None:
+    """재시작 경로 그대로: coordinator가 그 checkpoint에서 주문과 outbox를 되살린다."""
+
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    _with_retired_risk_scale(path)
+    coordinator = LiveExecutionCoordinator(
+        exchange=object(),  # type: ignore[arg-type]
+        repository=repository,
+        event_sink=JsonlEventSink(tmp_path / "events.jsonl"),
+    )
+
+    (order,) = await coordinator.recover([])
+
+    assert order.client_order_id == "demo-1"
+    assert order.status is ExecutionStatus.PARTIALLY_FILLED
+    (delivered,) = [
+        json.loads(line)
+        for line in (tmp_path / "events.jsonl").read_text(encoding="utf-8").splitlines()
+    ]
+    assert delivered["event_id"] == "demo-1:2"
+    assert "risk_scale" not in delivered
+
+
+async def test_a_retired_field_is_read_past_only_where_it_was_stored(tmp_path: Path) -> None:
+    path = tmp_path / "checkpoint.json"
+    repository = FileExecutionRepository(path)
+    await repository.save_checkpoint(_checkpoint())
+    document = json.loads(path.read_text(encoding="utf-8"))
+    document["unmatched_updates"][0]["risk_scale"] = 0.5
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="unknown field: risk_scale"):
         await repository.load_checkpoint()
 
 

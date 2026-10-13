@@ -320,13 +320,11 @@ reference's weekly full audit is what catches a continuation it changed. A
 strategy still declaring the retired `checkpoint_state_version`,
 `export_backtest_state()` or `restore_backtest_state()` is refused at preflight.
 Indicator and trend computation must be deterministic, causal and free of
-external side effects; execution/repository/risk services are blocked during
+external side effects; execution and repository services are blocked during
 resume preparation. Framework-owned grid state, data-view clock, repository
 state, open positions, trade/order sequences, ledger, equity history and the
 portfolio cycle (the admitted target, rebuilt from its repository document, and
-the cycles left undecided) are restored separately. Custom risk services
-continue to run full and return no reusable checkpoint
-(`risk_state_unsupported`). This is not live-state recovery. V1 also declines checkpoints for undeclared candle inputs or auxiliary
+the cycles left undecided) are restored separately. This is not live-state recovery. V1 also declines checkpoints for undeclared candle inputs or auxiliary
 series such as open interest and taker volume. WFA supports only the existing precomputed `parameter_schedule`; its
 selection is recomputed at the cursor without replaying trading callbacks.
 

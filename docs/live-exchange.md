@@ -441,24 +441,13 @@ account-observation failure streak alone, and stands the reading down for a
 minute — the window the venue counts in, so the next attempt is asked of a
 fresh budget instead of the exhausted one.
 
-A throttled tick then submits no risk closure. An operator's command is carried
-out by the request that sends it, not by a tick: one that adds exposure is
-refused (`account_not_reconciled`) until the account has been read again, while
-one that takes risk off still goes out. The held closure is worth stating because the opposite is
-tempting: a local stop matters most during congestion, so letting convergence
-run through it reads as the protective choice. It was not, when a submission
-the venue refused for request rate came back as an *ambiguous* outcome: an
-ambiguous submission is never retried — it may have landed, and resubmitting
-would close the position twice — so the closure target read `submitted` from
-the next tick onward while nothing was ever placed. Binance and Bybit now
-report a rate refusal, and every other refusal their error pages name as a
-check on the request or the order, as `DefinitiveOrderRejection`, so a refused
-closure reads as refused rather than submitted. It is still not sent again under
-the same risk event: its target keeps a fixed order id and stays refused, and a
-new close goes out only when the risk policy reports a breach at a new reference
-time. That is why the wait stays: submitting into a venue that is refusing reads
-spends only the budget it is out of and would spend the closure's one attempt,
-while waiting out the minute keeps it for when it can close the position.
+An operator's command is carried out by the request that sends it, not by a
+tick: one that adds exposure is refused (`account_not_reconciled`) until the
+account has been read again, while one that takes risk off still goes out.
+Binance and Bybit report a rate refusal, and every other refusal their error
+pages name as a check on the request or the order, as
+`DefinitiveOrderRejection`, so a refused order reads as refused rather than as
+an ambiguous submission that may have landed.
 
 That excuse is spent after one window. A venue reports an hours-long IP ban
 with the code it reports a busy minute with — Binance puts `banned until` in a

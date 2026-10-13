@@ -475,6 +475,5 @@ Console의 Reference 요약은 봇 monitor의 `GET /api/v1/console/risk_status`(
 `reference-refresh-failed`는 갱신 실패를 가리킨다. `unverified`와
 `mismatch`는 현재 identity에 신뢰할 수 없는 artifact다. 상태와 함께
 `ref_data_end`, `ref_generated_at`, `reference_reason`, `reference_failure`를
-확인한다. 별도의 `state: disabled` 배지는 live risk 정책 상태이며 reference
-artifact의 유무를 뜻하지 않는다. Runtime snapshot이 없으면 과거 reference가
-있더라도 live risk 필드는 unavailable로 남는다.
+확인한다. 이 응답은 과거 reference만 서술한다. 엔진에는 그 옆에 보고할 live risk
+상태가 없다.

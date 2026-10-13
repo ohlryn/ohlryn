@@ -12,7 +12,6 @@ use crate::data::{self, DataFrame, FundingRateData};
 use crate::portfolio::{PortfolioBook, PortfolioCandle};
 use crate::position_manager::{AdjustResult, PositionManager};
 use crate::quantity::QuantityRule;
-use crate::risk_manager::RiskManager;
 use crate::strategy::{AdjustPositionContext, EntryCandidate, ExitContext, IStrategy, ParamScheduleEntry, StopLossContext, TakeProfitContext, TradeContext};
 use crate::trade::{EquityPoint, FundingEvent, GridEntry, PositionSide, StopLossTakeProfitContext, TakeProfitResult, Trade};
 
@@ -669,9 +668,8 @@ impl Backtester {
         &self,
         strategies: &[(&dyn IStrategy, &StrategyConfig)],
         all_dataframes: &[HashMap<String, DataFrame>],
-        risk_manager: Option<&dyn RiskManager>,
     ) -> Result<BacktestResult, Box<dyn std::error::Error>> {
-        self.run_analyzed(strategies, all_dataframes, HashMap::new(), risk_manager)
+        self.run_analyzed(strategies, all_dataframes, HashMap::new())
     }
 
     /// Runs a backtest using pre-analyzed DataFrames plus schedule variants.
@@ -686,7 +684,7 @@ impl Backtester {
         all_dataframes: &[HashMap<String, DataFrame>],
         variants: HashMap<(usize, String, String), DataFrame>,
     ) -> Result<BacktestResult, Box<dyn std::error::Error>> {
-        self.run_analyzed(strategies, all_dataframes, variants, None)
+        self.run_analyzed(strategies, all_dataframes, variants)
     }
 
     /// Runs a backtest — the caller prepares all inputs.
@@ -694,18 +692,15 @@ impl Backtester {
     /// `all_dataframes[si]`: strategy `si`'s pair → analyzed DataFrame (the
     /// result of `analyze_data`).
     /// `variants`: schedule variants (see `run_with_analyzed_variants`).
-    /// `risk_manager`: if absent, never asked for CB liquidation or entry scale.
     pub fn run_analyzed(
         &self,
         strategies: &[(&dyn IStrategy, &StrategyConfig)],
         all_dataframes: &[HashMap<String, DataFrame>],
         variants: HashMap<(usize, String, String), DataFrame>,
-        risk_manager: Option<&dyn RiskManager>,
     ) -> Result<BacktestResult, Box<dyn std::error::Error>> {
         let n_strategies = strategies.len();
 
-        // Even when the same strategy object is reused across a RiskManager
-        // 2-pass or repeated runs, make sure the previous run's FinalHold
+        // Even when the same strategy object is reused across repeated runs, make sure the previous run's FinalHold
         // runtime doesn't leak into the next run's Original computation.
         for (strategy, _) in strategies {
             strategy.restore_schedule_params();
@@ -1121,39 +1116,9 @@ impl Backtester {
                 .collect();
             let mut account_liquidated = is_cross && (!liquidated.is_empty() || cross_pending);
 
-            // Whole-candle stages — follow the canonical loop's order of CB liquidation →
-            // SL pre-pass → (sorted pairs × that pair's strategies). Pair order changes
+            // Whole-candle stages — follow the canonical loop's order of SL pre-pass → (sorted pairs × that pair's strategies). Pair order changes
             // the outcome because it determines who enters first, and what capital
             // sizing reads, when capital is scarce.
-
-            // CB on_trigger=Close: close all open positions of the triggered strategy.
-            if let Some(rm) = risk_manager {
-                for global_pi in 0..n_all_pairs {
-                    for &(si, _) in &global_pair_strategies[global_pi] {
-                        pm.set_current_strategy(si);
-                        if rm.should_close_positions(&strategies[si].1.strategy_id, current_time)
-                            && pm.has_position(global_pi)
-                            && market_cache[global_pi].is_some()
-                        {
-                            let price = prices[global_pi];
-                            if price > 0.0
-                                && pm.close_position(global_pi, price, current_time, Some("cb_close"))
-                            {
-                                // The canonical engine's `close_position` notifies the
-                                // strategy on every close.
-                                if let Some(closed) = pm.trades.last() {
-                                    let (strategy, entry) = &strategies[si];
-                                    let pair = all_pairs_ordered[global_pi].as_str();
-                                    if entry.pairs.iter().any(|p| p == pair) {
-                                        let cap = pm.current_capital;
-                                        strategy.after_close_position(current_time, pair, closed, cap, &pm.trades);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
 
             // --- SL pre-pass — resolve existing positions' stop losses before entries ---
             // This is the order the canonical Python loop specifies:
@@ -1217,7 +1182,6 @@ impl Backtester {
                     highs: &high_prices,
                     market: &market_cache,
                     current_time,
-                    risk_manager,
                     frames: &strategy_dfs,
                     cache: &cache,
                     cache_indices: &strategy_cache_indices,
@@ -1241,11 +1205,6 @@ impl Backtester {
                     let pair = &entry.pairs[local_pi];
                     pm.set_current_strategy(si);
                     let leverage = strategy_leverages[si];
-                    let risk_scale = if let Some(rm) = risk_manager {
-                        rm.get_entry_scale(&entry.strategy_id, current_time)
-                    } else {
-                        1.0
-                    };
                     let cache_idx = strategy_cache_indices[si][local_pi];
                     if cache_idx == MISSING_CACHE_IDX {
                         continue; // Skip pairs with no data
@@ -1328,7 +1287,7 @@ impl Backtester {
 
                     let df = strategy_dfs[si][local_pi];
 
-                    // --- Entry logic (risk_scale=0.0 blocks all new entries) ---
+                    // --- Entry logic ---
                     // The canonical Python engine only re-checks the stop loss right
                     // after an entry and right after a DCA (existing positions were
                     // already resolved in the pre-pass above). Unconditionally
@@ -1340,7 +1299,7 @@ impl Backtester {
 
                     // Ranking strategy: collect Phase 1 candidates regardless of existing position
                     // (Same as Python — exits processed after this, position checked in Phase 3)
-                    if strategy_has_ranking[si] && risk_scale > 0.0 {
+                    if strategy_has_ranking[si] {
                         {
                             // Phase 1: Ranking strategy — collect candidates directly from signals
                             // No long_entry_target call. Validation done in calculate_entry_trend.
@@ -1370,7 +1329,7 @@ impl Backtester {
                                 });
                             }
                         }
-                    } else if !current_position && risk_scale > 0.0 {
+                    } else if !current_position {
                         {
                             // Non-ranking strategy — the original inline execution.
                             if prev_enter_long == 1 {
@@ -1401,8 +1360,7 @@ impl Backtester {
                                         // The canonical engine's `open_position` passes the fill
                                         // price as current_rate for sizing.
                                         let stake_ctx = TradeContext { current_rate: signal_price, ..ctx };
-                                        let stake = strategy.custom_stake_amount(&stake_ctx, PositionSide::Long)
-                                            .map(|s| s * risk_scale);
+                                        let stake = strategy.custom_stake_amount(&stake_ctx, PositionSide::Long);
                                         let tag = entry_target.tag.or_else(|| {
                                             if !prev_enter_tag.is_empty() {
                                                 Some(prev_enter_tag.clone())
@@ -1491,8 +1449,7 @@ impl Backtester {
                                         // The canonical engine's `open_position` passes the fill
                                         // price as current_rate for sizing.
                                         let stake_ctx = TradeContext { current_rate: signal_price, ..ctx };
-                                        let stake = strategy.custom_stake_amount(&stake_ctx, PositionSide::Short)
-                                            .map(|s| s * risk_scale);
+                                        let stake = strategy.custom_stake_amount(&stake_ctx, PositionSide::Short);
                                         let tag = entry_target.tag.or_else(|| {
                                             if !prev_enter_tag.is_empty() {
                                                 Some(prev_enter_tag.clone())
@@ -1786,7 +1743,7 @@ impl Backtester {
                             if !pm.has_position(global_pi) {
                                 // New position — canonical goes through the engine's
                                 // `open_position`: stake comes from the strategy's
-                                // custom_stake_amount (entry scale 1.0), no tag, and
+                                // custom_stake_amount, no tag, and
                                 // INITIAL stop-loss/take-profit right after entry.
                                 let entry_capital = pm.get_weighted_capital();
                                 let ctx = TradeContext {
@@ -1934,11 +1891,6 @@ impl Backtester {
                 for (si, candidates) in std::mem::take(&mut ranking_candidates) {
                     let (strategy, entry) = &strategies[si];
                     let leverage = strategy_leverages[si];
-                    let risk_scale = if let Some(rm) = risk_manager {
-                        rm.get_entry_scale(&entry.strategy_id, current_time)
-                    } else {
-                        1.0
-                    };
 
                     // Phase 2: rank_candidates with pair DataFrame access
                     let ranked = strategy.rank_candidates(current_time, candidates, &strategy_pair_maps[si]);
@@ -1959,10 +1911,6 @@ impl Backtester {
                         }
                         // Skip if a position was already opened.
                         if pm.has_position(global_pi) {
-                            continue;
-                        }
-                        // canonical: skip the candidate if the entry scale is 0 (RiskManager CB).
-                        if risk_scale == 0.0 {
                             continue;
                         }
                         let signal_price = candidate.entry_price;
@@ -1996,8 +1944,7 @@ impl Backtester {
                         if !strategy.confirm_trade_entry(&ctx, candidate.side) {
                             continue;
                         }
-                        let stake = strategy.custom_stake_amount(&ctx, candidate.side)
-                            .map(|s| s * risk_scale);
+                        let stake = strategy.custom_stake_amount(&ctx, candidate.side);
                         let entry_capital = pm.get_weighted_capital();
                         if let Some(trade) = pm.open_position(
                             global_pi,
@@ -2647,8 +2594,7 @@ mod tests {
         assert_eq!(s.applied.load(Ordering::Relaxed), 1);
     }
 
-    /// The first callback of a repeated run or RiskManager 2-pass always starts from
-    /// the Original runtime.
+    /// The first callback of a repeated run always starts from the Original runtime.
     #[test]
     fn test_reused_strategy_restores_original_schedule_params_between_runs() {
         use crate::data::DataFrame;
@@ -2736,7 +2682,7 @@ mod tests {
             strategy.value.store(99, Ordering::Relaxed);
             strategy.callback_values.lock().unwrap().clear();
             backtester
-                .run_with_analyzed_data(&[(&strategy, &entry)], &preloaded, None)
+                .run_with_analyzed_data(&[(&strategy, &entry)], &preloaded)
                 .unwrap();
             assert_eq!(
                 strategy.callback_values.lock().unwrap().as_slice(),
@@ -2798,7 +2744,7 @@ mod tests {
             })
             .collect();
         let result = backtester
-            .run_with_analyzed_data(&[(&CapitalShare, &entry)], &[frames], None)
+            .run_with_analyzed_data(&[(&CapitalShare, &entry)], &[frames])
             .unwrap();
         let stake = |pair: &str| {
             result.trades.iter().find(|t| t.pair == pair).map(|t| t.stake_amount).unwrap()
@@ -2872,7 +2818,6 @@ mod tests {
             .run_with_analyzed_data(
                 &[(&StoppedLong, &coarse), (&Idle, &fine)],
                 &[HashMap::from([(pair.clone(), hourly)]), HashMap::from([(pair, quarterly)])],
-                None,
             )
             .unwrap();
 
@@ -2903,7 +2848,7 @@ mod tests {
         let backtester = Backtester::new(config).with_funding_series(series);
         let mut df = make_test_dataframe(5);
         df.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
-        backtester.run_with_analyzed_data(&[(&HoldLong, &entry)], &[HashMap::from([(pair, df)])], None)
+        backtester.run_with_analyzed_data(&[(&HoldLong, &entry)], &[HashMap::from([(pair, df)])])
     }
 
     /// The supplied funding series is used instead of a file, and a missing futures
@@ -2960,7 +2905,7 @@ mod tests {
             0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false,
         ));
         backtester
-            .run_with_analyzed_data(&[(strategy, &entry)], &[HashMap::from([(pair, df)])], None)
+            .run_with_analyzed_data(&[(strategy, &entry)], &[HashMap::from([(pair, df)])])
             .unwrap()
     }
 
@@ -3078,69 +3023,6 @@ mod tests {
         df.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
         let result = one_pair_run(&HoldLong, df);
         assert_eq!(result.trades.first().map(|trade| trade.entry_date), Some(2 * 3_600_000));
-    }
-
-    struct FixedRisk {
-        scale: f64,
-        close_from: Option<i64>,
-        asked: std::sync::Mutex<Vec<(String, i64)>>,
-    }
-    impl crate::risk_manager::RiskManager for FixedRisk {
-        fn should_close_positions(&self, _strategy_id: &str, current_time: i64) -> bool {
-            self.close_from.is_some_and(|from| current_time >= from)
-        }
-        fn get_entry_scale(&self, strategy_id: &str, current_time: i64) -> f64 {
-            self.asked.lock().unwrap().push((strategy_id.to_string(), current_time));
-            self.scale
-        }
-    }
-
-    fn risk_run(risk: &FixedRisk) -> BacktestResult {
-        struct FixedStake;
-        impl crate::strategy::IStrategy for FixedStake {
-            fn name(&self) -> &str { "fixed_stake" }
-            fn calculate_indicators(&self, _: &str, _: &mut crate::data::DataFrame) {}
-            fn calculate_entry_trend(&self, _: &str, _: &mut crate::data::DataFrame) {}
-            fn calculate_exit_trend(&self, _: &str, _: &mut crate::data::DataFrame) {}
-            fn custom_stake_amount(&self, _: &TradeContext, _: PositionSide) -> Option<f64> {
-                Some(200.0)
-            }
-        }
-        let pair = "BTC/USDT:USDT".to_string();
-        let entry = StrategyConfig::new(
-            "fixed_stake".to_string(), serde_json::json!({}), vec![pair.clone()], 1.0, "risked".to_string(),
-        );
-        let backtester = Backtester::new(BacktestConfig::single(
-            "fixed_stake".to_string(), serde_json::json!({}), vec![pair.clone()], "1h".to_string(),
-            0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false,
-        ));
-        let mut df = make_test_dataframe(5);
-        df.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
-        backtester
-            .run_analyzed(&[(&FixedStake, &entry)], &[HashMap::from([(pair, df)])], HashMap::new(), Some(risk))
-            .unwrap()
-    }
-
-    /// The entry scale multiplies a signalled entry's stake, and zero refuses it.
-    #[test]
-    fn risk_manager_entry_scale_sizes_and_refuses_signalled_entries() {
-        let half = FixedRisk { scale: 0.5, close_from: None, asked: Default::default() };
-        let result = risk_run(&half);
-        assert_eq!(result.trades.first().map(|trade| trade.stake_amount), Some(100.0));
-        assert!(half.asked.lock().unwrap().contains(&("risked".to_string(), 2 * 3_600_000)));
-
-        let refused = FixedRisk { scale: 0.0, close_from: None, asked: Default::default() };
-        assert!(risk_run(&refused).trades.is_empty());
-    }
-
-    /// A strategy the service flattens is closed at the candle open with `cb_close`.
-    #[test]
-    fn risk_manager_close_flattens_at_the_open() {
-        let risk = FixedRisk { scale: 1.0, close_from: Some(3 * 3_600_000), asked: Default::default() };
-        let trade = risk_run(&risk).trades.into_iter().next().expect("the entry happens");
-        assert_eq!(trade.exit_date, Some(3 * 3_600_000));
-        assert_eq!(trade.exit_price, Some(100.0));
-        assert_eq!(trade.exit_tag.as_deref(), Some("cb_close"));
     }
 
     /// A strategy with max_open_trades set returns true from has_ranking().

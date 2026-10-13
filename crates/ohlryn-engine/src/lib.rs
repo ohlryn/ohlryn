@@ -5,6 +5,5 @@ pub mod candle_cache;
 pub mod position_manager;
 pub mod backtester;
 pub mod data;
-pub mod risk_manager;
 pub mod quantity;
 pub mod portfolio;

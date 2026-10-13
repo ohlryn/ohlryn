@@ -1,4 +1,4 @@
-"""Read Vector reference artifacts without constructing a runtime RiskManager."""
+"""Read the reference artifacts a strategy's historical run published."""
 
 import json
 import math
@@ -18,13 +18,7 @@ def _number(value):
     return value
 
 
-def _trade(trade, *, simulated):
-    flags = []
-    if simulated:
-        flags.append("simulated")
-        scale = trade.get_custom_data("risk_scale")
-        if scale is not None and _number(scale) < 1:
-            flags.append("defensive")
+def _trade(trade):
     return {
         "entry_date": trade.entry_date,
         "exit_date": trade.exit_date,
@@ -40,7 +34,6 @@ def _trade(trade, *, simulated):
         "fees": trade.fees,
         "slippage": trade.slippage,
         "duration": trade.duration.total_seconds() if trade.duration else 0,
-        "flags": flags,
     }
 
 
@@ -87,7 +80,6 @@ class _Figures:
     """The numbers a status answer carries, worked out once per document."""
 
     trade_count: int
-    has_simulated: bool
     drawdown: float | None
     basis: str
     equity: float | None
@@ -129,7 +121,7 @@ _SUMMARIES: dict[Path, tuple[tuple[int, int, int, int], _Summary]] = {}
 #: One slot, read once and replaced whole. Requests run on worker threads, and
 #: a check that read the slot again to return it could hand back what another
 #: request had just put there: another pair's trades, or another strategy's.
-_LAST_TRADES: list[tuple[tuple[Any, ...], tuple[list | None, list | None]] | None] = [None]
+_LAST_TRADES: list[tuple[tuple[Any, ...], list] | None] = [None]
 
 
 def _clean(symbol):
@@ -140,7 +132,6 @@ def _figures(document: dict[str, Any]) -> _Figures:
     """The status numbers, validated the way the answer always validated them."""
 
     trades = _read_trades(document["trades"])
-    managed = _read_trades(document.get("risk_managed_trades", []))
     curve = document.get("equity_curve") or []
     equity = peak = drawdown = None
     basis = "unavailable"
@@ -151,7 +142,7 @@ def _figures(document: dict[str, Any]) -> _Figures:
         drawdown, basis = _number(document["trade_mdd"]), "trade_mdd"
     elif equity is not None and peak is not None and peak > 0:
         drawdown, basis = (equity - peak) / peak * 100, "mtm_current"
-    return _Figures(len(trades), bool(managed), drawdown, basis, equity, peak)
+    return _Figures(len(trades), drawdown, basis, equity, peak)
 
 
 class _Opened:
@@ -201,17 +192,8 @@ class _Opened:
         # before there was a summary to keep.
         return summary.figures or _figures(self.document())
 
-    def trades(
-        self, pair, include_trades, *, start=None, end=None
-    ) -> tuple[list | None, list | None]:
-        key = (
-            self.path,
-            self.stamp,
-            None if pair is None else _clean(pair),
-            include_trades,
-            start,
-            end,
-        )
+    def trades(self, pair, *, start=None, end=None) -> list:
+        key = (self.path, self.stamp, None if pair is None else _clean(pair), start, end)
         last = _LAST_TRADES[0]
         if pair is not None and last is not None and last[0] == key:
             return last[1]
@@ -226,18 +208,7 @@ class _Opened:
                 return False
             return True
 
-        answer = (
-            [_trade(t, simulated=False) for t in _read_trades(document["trades"]) if selected(t)]
-            if include_trades in ("step1", "both")
-            else None,
-            [
-                _trade(t, simulated=True)
-                for t in _read_trades(document.get("risk_managed_trades", []))
-                if selected(t)
-            ]
-            if include_trades in ("step2", "both")
-            else None,
-        )
+        answer = [_trade(t) for t in _read_trades(document["trades"]) if selected(t)]
         if pair is not None:
             _LAST_TRADES[0] = (key, answer)
         return answer
@@ -253,33 +224,19 @@ def read_reference_status(
     end=None,
     expected_identity=None,
 ):
-    """Keep historical reference facts separate from unpublished decision state."""
+    """A strategy's historical reference: whether it is usable, its figures, its trades."""
     result: dict[str, Any] = {
         "strategy_id": strategy_id,
-        "enabled": None,
-        "state": "unavailable",
-        "scale": None,
-        "drawdown_pct": None,
-        "equity": None,
-        "peak": None,
         "has_reference": None,
-        "has_simulated": None,
         "reference_trade_count": None,
-        "missed_trade_count": None,
-        "missed_trades": None,
-        "defensive_trade_count": None,
         "vanilla_trades": None,
-        "simulated_trades": None,
         "ref_data_end": None,
         "ref_generated_at": None,
-        "defensive_trigger_pct": None,
-        "cb_trigger_pct": None,
-        "cb_resume_pct": None,
         "reference_drawdown_pct": None,
         "reference_drawdown_basis": "unavailable",
         "reference_equity": None,
         "reference_peak": None,
-        "availability": {"runtime": "unavailable", "reference": "unavailable"},
+        "availability": {"reference": "unavailable"},
         "reference_reason": "reference-directory-not-configured",
     }
     if directory is None:
@@ -337,24 +294,18 @@ def read_reference_status(
         if state != "available":
             return result
         figures = opened.figures(summary)
-        vanilla, simulated = (
-            opened.trades(pair, include_trades, start=start, end=end)
-            if include_trades
-            else (None, None)
-        )
+        vanilla = opened.trades(pair, start=start, end=end) if include_trades else None
     result.update(
         has_reference=True,
-        has_simulated=figures.has_simulated,
         reference_trade_count=figures.trade_count,
         ref_data_end=metadata.get("data_end"),
         ref_generated_at=metadata.get("generated_at"),
         vanilla_trades=vanilla,
-        simulated_trades=simulated,
         reference_drawdown_pct=figures.drawdown,
         reference_drawdown_basis=figures.basis,
         reference_equity=figures.equity,
         reference_peak=figures.peak,
         reference_reason=None,
-        availability={"runtime": "unavailable", "reference": "available"},
+        availability={"reference": "available"},
     )
     return result

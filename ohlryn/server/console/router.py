@@ -51,7 +51,6 @@ from ohlryn.server.console.operator import (
 )
 from ohlryn.server.console.operator import (
     charts_for,
-    merge_risk,
     selected_instruments,
 )
 from ohlryn.server.console.operator import (
@@ -797,7 +796,7 @@ def create_router(
     async def risk(
         config: str | None = None,
         pair: str | None = None,
-        include_trades: Literal["step1", "step2", "both"] | None = None,
+        include_trades: Literal["step1"] | None = None,
         start: int | None = Query(None, ge=0),
         end: int | None = Query(None, ge=0),
     ):
@@ -816,7 +815,6 @@ def create_router(
         ]
         if config is not None and not selected:
             raise HTTPException(404, "No configured strategy matches config")
-        snapshot = await runtime.operator()
         statuses = []
         for strategy in selected:
             try:
@@ -833,10 +831,10 @@ def create_router(
                     ),
                 )
             except (OSError, ValueError, TypeError, KeyError, OverflowError):
-                # The live policy may still use its last valid reference after rejecting an update.
+                # An unreadable reference answers for its own strategy alone.
                 status = read_reference_status(strategy.strategy_id, None)
                 status["reference_reason"] = "reference-artifact-unreadable-or-invalid"
-            statuses.append(merge_risk(status, snapshot))
+            statuses.append(status)
         return statuses[0] if config is not None else statuses
 
     @router.get("/universe")

@@ -31,7 +31,6 @@ const formatTradePct = (value: number | null, trade: TradeHistory): string => {
 export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
     const riskPct = riskPctOf(trade);
     const riskPctEquity = trade.risk_pct_equity ?? undefined;
-    const riskScale = trade.custom_data?.risk_scale as number | undefined;
     const customEntries = getStrategyEntries(trade.custom_data);
     const { funding: fundingFee, totalCosts, netPnl } = deriveCostSummary({
         pnl: trade.pnl,
@@ -61,11 +60,6 @@ export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
                             <span className="text-xs px-2 py-0.5 rounded-lg border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
                                 {trade.leverage}x
                             </span>
-                            {trade.custom_data?.risk_scale != null && (trade.custom_data.risk_scale as number) < 1.0 && (
-                                <span className="text-xs px-2 py-0.5 rounded-lg border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
-                                    Def {trade.custom_data.risk_scale as number}x
-                                </span>
-                            )}
                         </h2>
                         <span className="text-gray-500 text-sm">ID: {trade.trade_id}</span>
                     </div>
@@ -163,8 +157,8 @@ export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
                     </div>
 
                     {/* Risk Management — 시스템 데이터 */}
-                    {(riskPct != null || riskPctEquity != null || (riskScale != null && riskScale < 1.0)) && (
-                        <RiskManagementSection riskPct={riskPct} riskPctEquity={riskPctEquity} riskScale={riskScale} />
+                    {(riskPct != null || riskPctEquity != null) && (
+                        <RiskManagementSection riskPct={riskPct} riskPctEquity={riskPctEquity} />
                     )}
 
                     {/* Custom Data — 전략 고유 데이터만 */}

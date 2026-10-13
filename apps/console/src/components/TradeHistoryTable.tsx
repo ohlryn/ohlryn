@@ -111,9 +111,6 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                                     </td>
                                     <td className={`px-4 py-2.5 font-semibold ${trade.side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
                                         {trade.side}
-                                        {trade.custom_data?.risk_scale != null && (trade.custom_data.risk_scale as number) < 1.0 && (
-                                            <span className="ml-1 text-[9px] font-semibold text-yellow-400 bg-yellow-500/10 rounded px-1 py-px">Def</span>
-                                        )}
                                     </td>
                                     <td className="px-4 py-2.5 font-mono text-gray-500">{trade.leverage}x</td>
                                     <td className="px-4 py-2.5 font-mono">{trade.entry_price.toFixed(4)}</td>

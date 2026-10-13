@@ -303,7 +303,7 @@ export const getRiskStatusByConfig = async (
     connection: BotConnection,
     config: string,
     pair?: string,
-    includeTrades?: 'step1' | 'step2' | 'both',
+    includeTrades?: 'step1',
     signal?: AbortSignal,
     start?: number,
     end?: number,

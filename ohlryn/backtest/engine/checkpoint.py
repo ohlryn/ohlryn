@@ -98,7 +98,6 @@ _FRAMEWORK_ATTRIBUTES = frozenset(
         "executor",
         "dp",
         "repository",
-        "risk_manager",
         "_grid_cache_entries",
         "_configured_parameter_keys",
         "portfolio_snapshot",
@@ -378,7 +377,7 @@ def _identity(engine) -> str:
     values = {
         key: value
         for key, value in arguments.items()
-        if key not in {"end_date", "data_dir", "data_provider", "risk_manager", "strategy_runs"}
+        if key not in {"end_date", "data_dir", "data_provider", "strategy_runs"}
         # ``None`` and an empty mapping both mean "use the run-level cost
         # model".  Keep that existing execution identity stable while still
         # fingerprinting real per-strategy overrides.
@@ -460,10 +459,7 @@ class CheckpointSession:
         self.reason = "fresh"
         # Each strategy's own state as bot_start() left it; see started().
         self.started_state: list[dict[str, str | None]] = []
-        self.supported = engine.risk_manager is None
         if checkpoint is not None:
-            if not self.supported:
-                raise CheckpointError("risk_state_unsupported")
             saved = (
                 checkpoint.to_dict()
                 if isinstance(checkpoint, BacktestCheckpoint)
@@ -591,18 +587,14 @@ class CheckpointSession:
 
         if not self.saved:
             return await analyze_signals(strategy, pair, frame)
-        executor, repository, risk = strategy.executor, strategy.repository, strategy.risk_manager
-        strategy.executor = strategy.repository = strategy.risk_manager = _WarmupOnly()
+        executor, repository = strategy.executor, strategy.repository
+        strategy.executor = strategy.repository = _WarmupOnly()
         try:
             return await analyze_signals(strategy, pair, frame)
         except Exception as exc:
             raise CheckpointError(f"warmup_restore_failed:{exc}") from exc
         finally:
-            strategy.executor, strategy.repository, strategy.risk_manager = (
-                executor,
-                repository,
-                risk,
-            )
+            strategy.executor, strategy.repository = executor, repository
 
     def evidence(self, through):
         through = pd.Timestamp(through)
@@ -742,9 +734,6 @@ class CheckpointSession:
         and a resume installs them again, so they are held to what the schedule
         says rather than to what bot_start() left.
         """
-        if not self.supported:
-            self.reason = "risk_state_unsupported"
-            return
         mutated = []
         for strategy, started in zip(self.engine.strategies, self.started_state, strict=True):
             installed = (scheduled or {}).get(id(strategy), {})

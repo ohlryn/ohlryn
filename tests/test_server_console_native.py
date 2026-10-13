@@ -52,7 +52,6 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
             }
         ],
         "streams": {},
-        "risk": {"enabled": False, "strategies": []},
     }
 
     # run이 들고 있는 그 문서다. 발행해서 다시 읽는 단계가 없어졌다. driver가
@@ -85,8 +84,8 @@ async def test_native_publication_reaches_http_without_mutating_runtime(runtime)
         # INFO 줄은 걸러진다 -- 요청한 레벨이 서빙되는 것을 고정한다.
         assert logs.json()["lines"] == ["[t] [CRITICAL] callback failed token=[REDACTED]"]
         assert (await client.get("/api/v1/console/risk_status?config=fixture")).json()[
-            "enabled"
-        ] is False
+            "availability"
+        ] == {"reference": "unavailable"}
     assert before == {name: (root / name).read_bytes() for name in paths}
 
     # 다음 tick은 같은 봉을 고쳐 쓴다 — 같은 봉이 두 번 생기지 않는다.

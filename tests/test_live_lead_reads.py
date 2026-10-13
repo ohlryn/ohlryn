@@ -216,8 +216,7 @@ async def test_the_tick_holds_both_reads_in_the_window_and_runs_them_after_the_c
     driver = _driver()
     monkeypatch.setattr(driver, "on_tick", AsyncMock(return_value=()))
     app = _app(tmp_path, driver)
-    for name in ("_converge_safety", "_refresh_risk", "_converge_risk"):
-        monkeypatch.setattr(app, name, AsyncMock())
+    monkeypatch.setattr(app, "_converge_safety", AsyncMock())
     manager = _healthy(app)
     observe = _observed(monkeypatch, app)
     coordinator = _Coordinator()

@@ -991,32 +991,6 @@ def test_a_strategy_changing_a_scheduled_parameter_itself_is_not_resumed():
         assert mutated.reason == "strategy_state_mutated:example.threshold"
 
 
-def test_unsupported_risk_service_does_not_require_copying_it_for_full():
-    from _engine_backtest import _StubRiskService
-
-    class NonCopyableRisk(_StubRiskService):
-        def __deepcopy__(self, memo):
-            raise TypeError("external resource")
-
-    first = _build(ResumableBuyer, [100.0, 101.0, 102.0]).run_checkpointed(
-        producer_fingerprint="p",
-        generation_id="a",
-    )
-    for checkpoint in (None, first.checkpoint):
-        engine = _build(
-            ResumableBuyer, [100.0, 101.0, 102.0, 103.0], risk_manager=NonCopyableRisk()
-        )
-        result = engine.run_checkpointed(
-            producer_fingerprint="p",
-            generation_id="b",
-            checkpoint=checkpoint,
-            expected_generation_id="a",
-        )
-        assert result.mode == ("full" if checkpoint is None else "fallback_full")
-        assert result.checkpoint is None
-        assert result.trades
-
-
 def test_instrument_quantity_constraints_survive_serialized_checkpoint():
     from dataclasses import replace
 

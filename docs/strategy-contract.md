@@ -29,7 +29,6 @@ facade and the canonical callback-visible domain values from
 | `vector_backtester.simulator.data.DataProvider` | `ohlryn.strategy.DataProvider` |
 | `vector_backtester.interfaces.IRepository` | `ohlryn.strategy.Repository` |
 | `vector_backtester.simulator.position_manager.PositionManager` | `ohlryn.strategy.TradeExecutor` |
-| `vector_backtester.simulator.risk_manager.RiskManager` | `ohlryn.strategy.RiskManager` |
 
 `ohlryn.strategy.interface` is an Ohlryn compatibility module. It re-exports the
 contract objects and never creates wrapper subclasses. Therefore
@@ -274,8 +273,8 @@ capabilities.
 ## Injected services and actual use surface
 
 `IStrategy(timeframe, trade_executor, data_provider, repository, filters=None)`
-preserves the positional constructor shape. The engine sets `risk_manager` and
-`strategy_id` after construction.
+preserves the positional constructor shape. The engine sets `strategy_id`
+after construction.
 
 The surfaces below are described rather than counted, for the reason given at the
 top of this page.
@@ -309,27 +308,14 @@ top of this page.
 - `Repository` exposes key/value state and trade history. It is the executable
   trade-history dependency; it is not interchangeable with the concrete
   executor.
-- `RiskManager` is optional and injected. An engine driving a run asks
-  `should_close_positions` on every candle and `get_entry_scale` whenever a
-  signalled or ranked entry is being considered, and stops on the candle that
-  first needs one the service does not answer. `is_defensive` is asked by
-  strategy source on the service it was handed, never by an engine. The entry
-  scale reaches signalled and ranked entries only: a grid level filling against
-  a resting ladder and an addition to an open position are unscaled.
-  Thresholds and production decisions behind every answer are private inputs.
-  `ohlryn.backtest.CircuitBreakerRiskManager` is one concrete implementation:
-  it derives normal, defensive, and blocked states from explicit reference
-  observations and closed trades. It supplies no policy defaults. A disabled
-  subsystem has its own explicit spec, while an enabled subsystem requires
-  every threshold, resume condition, scale, and trigger action to be stated.
 
 These protocols describe what strategy source can ask for. The engine
 injects market reads, an in-memory repository and an account-backed executor
 for multi-strategy, multi-instrument cross/isolated runs. These backtest services
 are simulation-scoped, not live transports or durable deployment stores.
-It does not construct or choose a general risk policy: a caller that
-wants the concrete risk-state service constructs it with an explicit spec and
-injects it through the same protocol as any other implementation.
+Risk policy is not among them. The engine neither scales nor closes a
+strategy's exposure on an account-level risk state; a process that manages that
+risk runs outside the engine and acts through the operator command API.
 
 ## Capability preflight
 

@@ -3833,8 +3833,6 @@ async def test_a_tick_between_audits_still_admits_operator_action(
     application._operator_control = Control()  # type: ignore[assignment]
     monkeypatch.setattr(application, "_observe_account_if_due", not_due)
     monkeypatch.setattr(application, "_converge_safety", no_op)
-    monkeypatch.setattr(application, "_refresh_risk", no_op)
-    monkeypatch.setattr(application, "_converge_risk", no_op)
     context = SimpleNamespace(
         market=object(),
         order_book=object(),
@@ -3852,21 +3850,10 @@ async def test_a_tick_between_audits_still_admits_operator_action(
     )
 
 
-async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
+async def test_a_congested_tick_parks_the_operator_queue(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A throttled tick submits nothing, and that is the safe half of the trade.
-
-    Letting risk convergence run here looks protective and is not. The venue
-    just refused the cheapest read this run makes; a reduce-only order fares no
-    better, and a submission refused for request rate comes back as
-    `AmbiguousOrderSubmission` after the coordinator has already registered the
-    order. From the next tick the closure target reads `submitted` and is never
-    retried -- deliberately, because an ambiguous submission may have landed.
-    A stop that would have been one tick late becomes a stop that never fires.
-    Waiting out the minute closes the position; submitting into the refusal
-    does not.
-    """
+    """A throttled tick did not look at the account, so it admits no new operator action."""
 
     from dataclasses import replace
     from types import SimpleNamespace
@@ -3875,8 +3862,6 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import AccountObservation, LiveApplication
     from ohlryn.live import SystemClock
-
-    converged: list[bool] = []
 
     class Coordinator:
         def poll_resting_every(self, interval) -> None:
@@ -3897,9 +3882,6 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
     async def deferred(*args, **kwargs) -> AccountObservation:
         return AccountObservation.DEFERRED
 
-    async def converge(*args, **kwargs) -> None:
-        converged.append(True)
-
     config = _enabled_config(tmp_path)
     composition = replace(
         compose_live_run(load_live_run_config(config)),
@@ -3909,8 +3891,6 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
     application._operator_control = Control()  # type: ignore[assignment]
     monkeypatch.setattr(application, "_observe_account_if_due", deferred)
     monkeypatch.setattr(application, "_converge_safety", no_op)
-    monkeypatch.setattr(application, "_refresh_risk", no_op)
-    monkeypatch.setattr(application, "_converge_risk", converge)
     context = SimpleNamespace(
         market=object(),
         order_book=object(),
@@ -3923,7 +3903,6 @@ async def test_a_congested_tick_submits_nothing_and_parks_the_operator_queue(
         Coordinator(), object(), context, datetime.now(UTC)
     )
 
-    assert converged == [], "a refused venue is not the moment to submit a close"
     assert not application._exposure_reconciliation_ready, (
         "a tick that did not look must not admit new operator action"
     )
@@ -3987,8 +3966,6 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
     application = LiveApplication(composition, clock=SystemClock())
     monkeypatch.setattr(application, "_observe_account_if_due", deferred)
     monkeypatch.setattr(application, "_converge_safety", no_op)
-    monkeypatch.setattr(application, "_refresh_risk", no_op)
-    monkeypatch.setattr(application, "_converge_risk", no_op)
     monkeypatch.setattr(application, "_breaches_limits", no_op)
     monkeypatch.setattr(application, "_route", route)
     context = SimpleNamespace(
@@ -5727,8 +5704,7 @@ async def test_the_tick_polls_resting_orders_on_the_stream_s_cadence(
         compose_live_run(load_live_run_config(_enabled_config(tmp_path))), strategies=()
     )
     application = LiveApplication(composition, clock=SystemClock())
-    for name in ("_converge_safety", "_refresh_risk", "_converge_risk"):
-        monkeypatch.setattr(application, name, no_op)
+    monkeypatch.setattr(application, "_converge_safety", no_op)
     monkeypatch.setattr(application, "_observe_account_if_due", fresh)
     manager = SimpleNamespace(connection_epoch=1, connected=True)
     application._order_binding = SimpleNamespace(manager=manager)

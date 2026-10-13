@@ -170,7 +170,6 @@ class LivePositionLedger:
         multiplier: float = 1.0,
         fees: float = 0.0,
         tag: str | None = None,
-        risk_scale: float | None = None,
         event_id: str | None = None,
         cumulative_filled_quantity: float | None = None,
         terminal: bool = False,
@@ -264,9 +263,6 @@ class LivePositionLedger:
                 )
             )
             trade.slippage = trade.orders[0].slippage
-            if risk_scale is not None:
-                trade.custom_data["risk_scale"] = risk_scale
-                trade.custom_data["order_risk_scales"] = {client_order_id: risk_scale}
             if entry_capital is not None:
                 trade.entry_account_capital = entry_capital.account_capital
                 trade.entry_account_unrealized_pnl = entry_capital.account_unrealized_pnl
@@ -329,8 +325,6 @@ class LivePositionLedger:
                 multiplier=held.multiplier,
             )
         )
-        if risk_scale is not None:
-            held.custom_data.setdefault("order_risk_scales", {})[client_order_id] = risk_scale
         if effect is PositionEffect.CLOSE:
             self._open.pop(key, None)
             self._closed.setdefault(key, []).append(held)
@@ -617,7 +611,6 @@ class LedgerFedSink:
                 self._leverage.get(event.strategy_id, 1),
             ),
             tag=event.tag,
-            risk_scale=event.risk_scale,
             entry_capital=event.entry_capital,
             reference_price=event.reference_price,
             event_id=event.event_id,

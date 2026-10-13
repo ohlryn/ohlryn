@@ -21,18 +21,15 @@ from ohlryn.live import (
 `LiveExecutionCoordinator`는 `submit()`, `cancel()`, `on_exchange_update()`,
 `tick()`, `recover()`, `reconcile_position()` 명령을 제공합니다. 소비자는
 `get_order()`, `orders()`, `pending_orders()`, `pending_pairs()`,
-`has_pending_order()`로 불변 snapshot을 질의합니다. 기존
-`ohlryn.strategy.RiskManager` protocol은 `get_entry_scale()`과
-`should_close_positions()`를 통해 소비합니다.
+`has_pending_order()`로 불변 snapshot을 질의합니다.
 
 stateless query/command adapter는 소비자 API를 이 메서드로 번역할 수 있습니다.
 하지만 state를 mirror하거나 두 번째 lifecycle owner가 되어서는 안 됩니다. Ohlryn은
 소비자의 account ID, bot 이름, credential resolver, database, notification vendor,
 deployment environment를 알지 않습니다.
 
-concrete risk service와 threshold는 composition 경계에 남습니다. coordinator는 두
-engine 질문을 위임하며, 두 번째 risk 구현을 정의하거나 승인된 `OrderIntent`의 크기를
-조용히 바꾸지 않습니다.
+coordinator는 리스크 정책을 갖지 않습니다. 승인된 `OrderIntent`의 크기를 바꾸거나
+스스로 판단해 포지션을 닫지 않습니다.
 
 ## 종목 정체성 경계
 
@@ -425,9 +422,9 @@ tick이 도는 중에 일시정지가 들어오면, 아직 판단을 시작하�
 그 밖에 전략이 판단 중에 읽고 쓰는 것은 자기 것입니다. ledger의 포지션과 왕복
 거래, 주문 장부의 주문, trade store의 기록(store는 한 번에 한 호출씩 씁니다)이 모두
 전략 기준으로 나뉘어 있고, 전략들이 판단하는 동안 전략의 주문은 제출 차례를 통해서만
-거래소에 갑니다. 그 단계 밖에서 나가는 주문은 차례를 거치지 않습니다. tick이 전략에 묻기 전에 보내는 위험
-청산, tick 사이 체결에 거는 손절, 주문이 정리된 뒤 재개되는 청산, 요청 안에서 바로
-처리되는 운영자 주문 명령이 그렇습니다. 이 중 판단 도중에 들어올 수 있는 것은 뒤의
+거래소에 갑니다. 그 단계 밖에서 나가는 주문은 차례를 거치지 않습니다. tick 사이
+체결에 거는 손절, 주문이 정리된 뒤 재개되는 청산, 요청 안에서 바로 처리되는 운영자
+주문 명령이 그렇습니다. 이 중 판단 도중에 들어올 수 있는 것은 뒤의
 둘뿐이므로, 포트폴리오 목표 전략의 판단은 함께 판단하기 전과 마찬가지로 이런 주문과
 겹칠 수 있습니다.
 

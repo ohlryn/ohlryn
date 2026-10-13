@@ -19,7 +19,6 @@ parser and no file reader.
 | `candle_cache` | Per-(pair, strategy) arrays aligned to the run timeline |
 | `data` | `DataFrame`, `merge_informative_pair`, `resample_ohlcv`, funding series lookup |
 | `indicators` | The indicator functions strategies compute their columns with |
-| `risk_manager` | `RiskManager`, the engine-facing questions of the Python risk-service protocol |
 
 ## What the caller supplies
 
@@ -37,7 +36,7 @@ The loop reads nothing from disk. A caller:
    series its `PortfolioData::additional_data` declares with
    `with_auxiliary_frames` -- a declared series missing is an error;
 6. runs with `run_with_analyzed_data`, `run_with_analyzed_variants` or
-   `run_analyzed` (the last also takes an optional `RiskManager`).
+   `run_analyzed`.
 
 History before `start_date` is the caller's to load: `Backtester::history_start`
 gives the earliest bar the canonical warm-up budget asks for. The budget is the
@@ -63,8 +62,7 @@ and minimums leaving dust, cycles skipped for history, undecidable, kept or in
 cash, transactions retried within their budget, a cycle lost to a liquidation
 and a portfolio beside a signal strategy, a parameter schedule across windows
 with a gap and a tail, an informative timeframe joined over missing base
-candles, grid levels filling and adding, and a `RiskManager` closing positions
-and scaling or refusing entries. The repository's Python suite
+candles, and grid levels filling and adding. The repository's Python suite
 (`tests/test_rust_engine_parity.py`) reruns the same scenarios and requires the
 file to still match the Python engine, so a change to either loop fails one side
 until the other agrees.

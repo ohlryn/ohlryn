@@ -21,19 +21,15 @@ from ohlryn.live import (
 `LiveExecutionCoordinator` exposes commands through `submit()`, `cancel()`,
 `on_exchange_update()`, `tick()`, `recover()`, and `reconcile_position()`.
 Consumers query immutable snapshots with `get_order()`, `orders()`,
-`pending_orders()`, `pending_pairs()`, and `has_pending_order()`. The existing
-`ohlryn.strategy.RiskManager` protocol is consumed through
-`get_entry_scale()` and `should_close_positions()`.
+`pending_orders()`, `pending_pairs()`, and `has_pending_order()`.
 
 A stateless query or command adapter may translate a consumer API onto these
 methods. It must not mirror state or become a second lifecycle owner. Ohlryn
 does not know a consumer account ID, bot name, credential resolver, database,
 notification vendor, or deployment environment.
 
-The concrete risk service and its thresholds remain at the composition
-boundary. The coordinator delegates the two engine questions; it does not
-define a second risk implementation or silently resize an accepted
-`OrderIntent`.
+The coordinator owns no risk policy. It never resizes an accepted
+`OrderIntent` or closes a position on a judgement of its own.
 
 ## Instrument identity boundary
 
@@ -486,10 +482,9 @@ positions and round trips in the ledger, its orders in the order book, and its
 trade-store records (the store writes one call at a time) are keyed by
 strategy, and while strategies are deciding, a strategy's orders reach the
 venue only through a submission turn. Orders sent outside that step do not take
-a turn: risk closures sent before the tick asks its strategies, a stop placed
-for a fill between ticks, a decrease resumed once an order settles, and an
-operator's order command, which is carried out inside its request. Only the
-last two can land while a tick is deciding, so a portfolio target's decision
+a turn: a stop placed for a fill between ticks, a decrease resumed once an
+order settles, and an operator's order command, which is carried out inside its
+request. Only the last two can land while a tick is deciding, so a portfolio target's decision
 can still meet those, as it could before strategies decided side by side.
 
 ## Reading stored files and memory

@@ -163,25 +163,13 @@ runtime 디렉터리의 `bot.log`(자정마다 교체, 30일 보관, 없으면 `
 (`/api/v1/snapshot`·`/api/v1/performance`)로 읽고, 번들 UI는 위의 console 라우트로
 읽는다(`/api/v1/console/logs`는 `limit` 1–5,000, `cursor`, 최소 `level`을 받는다).
 
-## 실제 RiskManager 정책 주입
+## 리스크 관리는 엔진 밖에서
 
-`LiveApplication(..., risk_service=service)`는 공개
-`ohlryn.application.live.risk.LiveRiskService`를 받습니다. 정책 입력에는 detached
-canonical trades, 전략 자본 기준과 계좌 관측 시각이 포함됩니다. 소비자가 소유한
-참조 정책을 그대로 실행하며 live 거래를 참조 백테스트 자료로 바꾸지 않습니다.
+엔진은 계좌 단위 리스크 정책을 실행하지 않습니다. drawdown이 임계값을 넘었다고
+run이 진입을 줄이거나 포지션을 닫는 일은 없습니다. 배포에 그런 관리가 필요하면
+별도 프로세스가 관측 API를 읽고 위의 명령으로 조치합니다.
 
-`entry_scale`은 거래소 수량 정규화 전에 일반 자동 진입에만 적용합니다. 수동
-진입·추가, 자동 증액과 grid의 기존 정책 범위는 유지합니다. 정책 실패·누락·비정상
-응답은 일반 자동 진입을 거부하지만 감소는 허용합니다. 기본 정책은 없으며,
-새 진입 차단만으로 기존 resting 주문을 취소하지 않습니다.
-
-`should_close`는 이후 정책 조회 실패와 독립적인 durable `cb_close` 의도를 남깁니다.
-소유 증액 주문의 취소·terminal fill 반영을 기다린 후 실제 잔량을 보호 주문 감소
-admission으로 청산합니다. 진행 중 청산의 추가 증액 차단은 재시작해도 유지합니다.
-주문별 목표 ID는 전송 전에 저장하며 전송 후 coordinator 근거를 잃으면 uncertain으로
-표시하고 자동 재전송하지 않습니다. terminal 주문 뒤 잔량은
-`terminal_with_residual`로 명시하며 별도의 운영자 명령으로 해소할 수 있습니다.
-
-주문별 sizing_leverage/risk_scale/risk_scale_eligible는 checkpoint와 event에 보존되어
-늦은 fill에도 과거 주문의 sizing 근거를 사용합니다. trade의 risk_scale과 주문별
-order_risk_scales를 기록하며, 과거 checkpoint의 누락 필드는 기존 기본값을 유지합니다.
+주문별 `sizing_leverage`는 coordinator checkpoint와 event에 보존되어, 설정 기본값이
+바뀌어도 늦은 fill이 과거 주문의 sizing 근거를 씁니다. 라이브 리스크 서비스가 있던
+엔진이 쓴 checkpoint는 주문과 대기 event마다 `risk_scale`·`risk_scale_eligible`을
+갖고 있습니다. 이 두 필드는 읽을 때 버리므로 run은 그대로 다시 시작합니다.

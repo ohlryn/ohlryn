@@ -76,20 +76,7 @@ export const TradePopover = ({ data, x, y, onClose, onViewDetail }: TradePopover
         durationSec = (t as RiskReferenceTrade).duration;
     }
 
-    // Type/flag labels
-    let typeLabel = '';
-    let flagLabel: string | null = null;
-    if (isLive) {
-        const riskScale = (t as TradeHistory).custom_data?.risk_scale as number | undefined;
-        if (riskScale != null && riskScale < 1.0) flagLabel = `Def ${riskScale}x`;
-    } else {
-        const bt = t as RiskReferenceTrade;
-        const isBlocked = bt.flags.includes('blocked');
-        const isDefensive = bt.flags.includes('defensive');
-        const isSimulated = bt.flags.includes('simulated');
-        typeLabel = isSimulated ? 'Sim' : 'BT';
-        flagLabel = isBlocked ? 'Blk' : isDefensive ? 'Def' : null;
-    }
+    const typeLabel = isLive ? '' : 'BT';
 
     const style: React.CSSProperties = {
         left: x + 240 > window.innerWidth ? x - 240 : x,
@@ -111,13 +98,6 @@ export const TradePopover = ({ data, x, y, onClose, onViewDetail }: TradePopover
                 <span className="px-1.5 py-0.5 rounded border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
                     {leverage}x
                 </span>
-                {flagLabel && (
-                    <span className={`ml-auto text-[9px] font-semibold rounded px-1 py-px ${
-                        flagLabel === 'Blk' ? 'text-gray-400 bg-gray-500/10' : 'text-yellow-400 bg-yellow-500/10'
-                    }`}>
-                        {flagLabel}
-                    </span>
-                )}
             </div>
 
             {/* Stats */}

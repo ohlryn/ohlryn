@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import math
 import os
 import signal
 import time
@@ -71,7 +70,6 @@ from ohlryn.application.live.notify import (
     drain,
 )
 from ohlryn.application.live.observation import (
-    Availability,
     ObservationValue,
     RunCounters,
     RuntimeObservationReader,
@@ -85,13 +83,6 @@ from ohlryn.application.live.persistence import (
 )
 from ohlryn.application.live.plugins import call_plugin, plugin_path
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
-from ohlryn.application.live.risk import (
-    LiveRiskDecision,
-    LiveRiskObservation,
-    LiveRiskService,
-    LiveStrategyRiskInput,
-)
-from ohlryn.application.live.risk_execution import RiskClosures
 from ohlryn.application.live.runtime_logs import configure_runtime_logging
 from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.application.live.streams import (
@@ -348,10 +339,9 @@ class _RunMarketSource:
     A transport is attached before the run acquires anything, so this has to be
     able to say "nothing observed yet" rather than assume the recorder exists.
 
-    The run reads through this too. It used to parse back the document it had
-    just written, once for the operator projection and once for risk, on every
-    tick. Both now see the object the capture produced -- the same value they
-    were getting, and none of the work.
+    The run reads through this too. Its operator projection used to parse back
+    the document it had just written, on every tick. It now sees the object the
+    capture produced -- the same value it was getting, and none of the work.
     """
 
     __slots__ = ("_recorder",)
@@ -414,14 +404,9 @@ class LiveApplication:
         composition: LiveComposition,
         *,
         clock: Clock,
-        risk_service: LiveRiskService | None = None,
     ) -> None:
         self._leverage_admission: LeverageAdmission | None = None
         self._live_context: LiveContext | None = None
-        self._risk_closures = RiskClosures()
-        self._risk_service = risk_service
-        self._risk_decisions: dict[str, LiveRiskDecision] = {}
-        self._risk_failure: str | None = None
         self._composition = composition
         self._clock = clock
         self._services: list[AttachedService] = []
@@ -2076,14 +2061,13 @@ class LiveApplication:
     async def _observation_document(self, context: LiveContext) -> Mapping[str, Any]:
         # Everything that reads trading state is read here, before the first
         # await: a tick can run between two awaits, and a document whose
-        # strategies and risk were read either side of one would describe no
-        # moment at all. What is awaited below is read on its own cadence.
+        # strategies were read either side of one would describe no moment at
+        # all. What is awaited below is read on its own cadence.
         strategies = []
         for strategy in self._composition.strategies:
             observe = getattr(strategy, "operator_observation", None)
             if callable(observe):
                 strategies.append(observe(context))
-        risk = self._risk_snapshot()
         capital = [{"strategy_id": item["strategy_id"], **item["capital"]} for item in strategies]
         market_expected = (
             [] if self._streamed_prices is None else list(self._streamed_prices.expected_streams)
@@ -2098,7 +2082,6 @@ class LiveApplication:
                 "market": await self._stream_observation(self._market_binding, market_expected),
                 "orders": await self._stream_observation(self._order_binding, order_expected),
             },
-            "risk": risk,
             "capital": _capital_section(monitoring, capital),
         }
 
@@ -2659,30 +2642,6 @@ class LiveApplication:
             AccountObservation.FRESH,
             AccountObservation.NOT_DUE,
         )
-        # Risk convergence runs on the same answer, and for a reason that is
-        # not the one above. An earlier version of this let convergence run on
-        # a throttled tick, reasoning that a local stop matters most during
-        # congestion and that at worst the venue would refuse a reduce-only
-        # order harmlessly. It did not, then: a submission refused for request
-        # rate raised `AmbiguousOrderSubmission`, and the coordinator had
-        # registered the order before the call, so the closure target read
-        # `submitted` from the next tick onward and was never retried -- by
-        # design, because an ambiguous submission may have landed and
-        # resubmitting it would close the position twice. A stop that was
-        # going to be a tick late became a stop that never fires. Binance and
-        # Bybit now report a rate refusal as `DefinitiveOrderRejection`, so the
-        # target reads refused rather than submitted -- but a refused closure is
-        # not sent again under the same risk event either (see
-        # `RiskClosures.advance`). The wait stays, because sending into a venue
-        # that is refusing reads only spends the budget it is out of, and the
-        # closure's one attempt with it.
-        #
-        # So the signal that matters here is not "is our picture fresh" but
-        # "is the venue refusing us right now". It just refused the cheapest
-        # read this run makes; an order is not going to fare better, and a
-        # closure that waits out the minute still closes.
-        risk_convergence_ready = reconciliation_ready
-
         try:
             if self._composition.gate.orders_enabled:
                 coordinator.poll_resting_every(
@@ -2705,9 +2664,6 @@ class LiveApplication:
                 await self._observe(coordinator)
         except Exception:
             reconciliation_ready = False
-            # Unlike congestion, this one *is* something going wrong, and it is
-            # wrong in the aggregate the closures read.
-            risk_convergence_ready = False
             logger.exception("live order reconciliation failed for this tick")
 
         self._exposure_reconciliation_ready = reconciliation_ready
@@ -2723,22 +2679,6 @@ class LiveApplication:
             ledger=context.ledger,
         )
         self._live_context = tick_context
-        await self._refresh_risk(tick_context)
-        if risk_convergence_ready:
-            await self._converge_risk(coordinator, safety, tick_context)
-        if self._risk_service is not None:
-            tick_context = replace(
-                tick_context,
-                entry_scales={
-                    sid: (
-                        0.0
-                        if row.should_close or self._risk_closures.blocks_increase(sid)
-                        else row.entry_scale
-                    )
-                    for sid, row in self._risk_decisions.items()
-                },
-            )
-            self._live_context = tick_context
         if self._operator_control is not None and self._operator_control.store.status()["paused"]:
             return
         # Every strategy decides at once: reading candles and deciding does not
@@ -2990,134 +2930,6 @@ class LiveApplication:
         except KeyError:
             raise ControlRejection("manual_cash_flow_window_not_found") from None
         return "completed", {"outcomes": []}
-
-    async def _refresh_risk(self, context: LiveContext) -> None:
-        service = self._risk_service
-        if service is None:
-            return
-        self._risk_decisions = {}
-        try:
-            await self._risk_closures.restore(context)
-            monitor = await self._market.read()
-            account = (
-                monitor.value.account
-                if monitor.value is not None
-                else ObservationValue(Availability.UNKNOWN, None, monitor.reason)
-            )
-            inputs = []
-            for strategy in self._composition.strategies:
-                observe_capital = getattr(strategy, "capital_observation", None)
-                capital = observe_capital() if callable(observe_capital) else {}
-                basis_at = capital.get("basis_at")
-                inputs.append(
-                    LiveStrategyRiskInput(
-                        strategy_id=strategy.strategy_id,
-                        trades=tuple(
-                            await context.store.get_trades(strategy_id=strategy.strategy_id)
-                        ),
-                        capital=capital.get("current_capital"),
-                        basis_at=None if basis_at is None else datetime.fromisoformat(basis_at),
-                    )
-                )
-            decisions = list(
-                await service.observe(
-                    LiveRiskObservation(
-                        context.now,
-                        account,
-                        tuple(inputs),
-                        None if monitor.value is None else monitor.value.captured_at,
-                    )
-                )
-            )
-            expected = {strategy.strategy_id for strategy in self._composition.strategies}
-            if (
-                len(decisions) != len(expected)
-                or {row.strategy_id for row in decisions} != expected
-            ):
-                raise ValueError("risk service omitted or repeated a strategy")
-            for row in decisions:
-                if (
-                    not isinstance(row, LiveRiskDecision)
-                    or type(row.enabled) is not bool
-                    or type(row.should_close) is not bool
-                ):
-                    raise ValueError("invalid risk decision")
-                if (
-                    type(row.entry_scale) not in (int, float)
-                    or not math.isfinite(row.entry_scale)
-                    or not 0 <= row.entry_scale <= 1
-                ):
-                    raise ValueError("invalid risk scale")
-                if (
-                    row.state not in (None, "normal", "defensive", "blocked")
-                    or row.as_of != context.now
-                ):
-                    raise ValueError("invalid risk state or observation time")
-                if not row.enabled and (row.entry_scale != 1 or row.should_close):
-                    raise ValueError("disabled risk must not alter orders")
-                for value in (row.current_value, row.peak_value, row.drawdown_pct):
-                    if value is not None and (
-                        type(value) not in (int, float) or not math.isfinite(value)
-                    ):
-                        raise ValueError("invalid risk metric")
-            await self._risk_closures.observe(decisions, context)
-            self._risk_decisions = {row.strategy_id: row for row in decisions}
-            self._risk_failure = None
-        except Exception:
-            # Provider failures must not turn a configured gate into an implicit pass.
-            self._risk_failure = "risk_service_unavailable"
-
-    async def _converge_risk(
-        self,
-        coordinator: LiveExecutionCoordinator,
-        safety: LedgerSafetyRepository,
-        context: LiveContext,
-    ) -> None:
-        if self._risk_service is None or not context.orders_enabled:
-            return
-        try:
-            await self._risk_closures.advance(
-                context, coordinator, safety, self._decrease_admission, self._route
-            )
-        except Exception:
-            self._risk_failure = "risk_close_unavailable"
-            self._risk_decisions = {}
-
-    def _risk_snapshot(self) -> dict[str, Any]:
-        if self._risk_service is None:
-            return {"enabled": False, "strategies": []}
-        enabled = bool(self._risk_failure) or any(
-            row.enabled for row in self._risk_decisions.values()
-        )
-        return {
-            "enabled": enabled,
-            "strategies": [
-                {**json_value(row), "is_defensive": row.state == "defensive"}
-                for row in self._risk_decisions.values()
-            ],
-        }
-
-    def _risk_adjusted(self, command: OrderCommand) -> OrderCommand | None:
-        if (
-            self._risk_service is None
-            or not isinstance(command, SubmitOrder)
-            or command.intent.logical_risk is not StrategyRisk.INCREASE
-        ):
-            return command
-        if self._risk_closures.blocks_increase(command.intent.strategy_id or ""):
-            return None
-        if not command.intent.risk_scale_eligible:
-            return command
-        row = self._risk_decisions.get(command.intent.strategy_id or "")
-        if row is None or row.should_close or row.entry_scale <= 0:
-            return None
-        return SubmitOrder(
-            replace(
-                command.intent,
-                amount=command.intent.amount * row.entry_scale,
-                risk_scale=row.entry_scale,
-            )
-        )
 
     async def operator_command(self, request_id: str) -> None:
         """Carry out one accepted operator command now, or refuse it now.
@@ -3565,10 +3377,6 @@ class LiveApplication:
         this question on a shared one-way symbol.
         """
 
-        adjusted = self._risk_adjusted(command)
-        if adjusted is None:
-            return "risk service refused an exposure increase"
-        command = adjusted
         if not isinstance(command, SubmitOrder):
             return None
         intent = command.intent
@@ -3622,11 +3430,6 @@ class LiveApplication:
         command: OrderCommand,
         now: datetime,
     ) -> bool:
-        adjusted = self._risk_adjusted(command)
-        if adjusted is None:
-            self._suppressed += 1
-            return False
-        command = adjusted
         if isinstance(command, CancelOrder) and (
             is_compact_grid_order_id(command.client_order_id) or ":g:" in command.client_order_id
         ):

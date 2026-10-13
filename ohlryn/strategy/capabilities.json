@@ -30,7 +30,7 @@
     },
     "strategy.callback.entry_control": {
       "state": "supported",
-      "notes": "The event-driven engine asks confirm_trade_entry, custom_stake_amount, and the long and short entry targets on every entry it considers. Entry scale from an injected risk service reaches signal and ranking entries only; a grid level filling on the ladder and an increase to an open position are not scaled."
+      "notes": "The event-driven engine asks confirm_trade_entry, custom_stake_amount, and the long and short entry targets on every entry it considers."
     },
     "strategy.callback.orders": {
       "state": "supported",

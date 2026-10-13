@@ -1,6 +1,6 @@
 /** 엔진/모델이 자동으로 설정하는 custom_data 키. UI에서 별도 포맷팅으로 표시하며 Custom Data 섹션에서 제외. */
 export const SYSTEM_KEYS = new Set([
-    'risk_pct', 'risk_scale',           // 엔진: 리스크 관리
+    'risk_pct',                         // 엔진: 거래당 리스크
     'enter_tag', 'exit_tag',            // Trade 모델 + LivePM: 진입/청산 태그
     'grid_entries',                     // 엔진: 그리드 주문 (Grid 탭에서 표시)
 ]);

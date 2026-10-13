@@ -282,17 +282,6 @@ class AliasConcurrencyExchange(RecordingExchange):
         )
 
 
-class FixedRiskManager:
-    def is_defensive(self, strategy_id, current_time) -> bool:
-        return False
-
-    def should_close_positions(self, strategy_id, current_time) -> bool:
-        return strategy_id == "close"
-
-    def get_entry_scale(self, strategy_id, current_time) -> float:
-        return 0.5 if strategy_id == "scaled" else 1.0
-
-
 @pytest.mark.asyncio
 async def test_definitive_submit_rejection_is_durable_terminal_before_refusal_returns() -> None:
     exchange = RejectingCreateExchange()
@@ -1661,18 +1650,6 @@ async def test_symbol_aliases_share_one_pair_lock() -> None:
     await asyncio.gather(*submissions)
 
     assert exchange.max_active == 1
-
-
-def test_live_execution_consumes_the_existing_risk_manager_protocol() -> None:
-    coordinator = LiveExecutionCoordinator(
-        exchange=RecordingExchange(),  # type: ignore[arg-type]
-        repository=MemoryRepository(),
-        event_sink=MemoryEventSink(),
-        risk_manager=FixedRiskManager(),
-    )
-
-    assert coordinator.get_entry_scale("scaled", NOW) == pytest.approx(0.5)
-    assert coordinator.should_close_positions("close", NOW) is True
 
 
 @pytest.mark.asyncio

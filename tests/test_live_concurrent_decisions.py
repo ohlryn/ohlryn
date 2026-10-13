@@ -83,8 +83,7 @@ class _Tick:
         )
         self.now = candles().index[-1].to_pydatetime()
         self.app = LiveApplication(composition, clock=FixedClock(self.now))
-        for name in ("_converge_safety", "_refresh_risk", "_converge_risk"):
-            monkeypatch.setattr(self.app, name, AsyncMock())
+        monkeypatch.setattr(self.app, "_converge_safety", AsyncMock())
         monkeypatch.setattr(
             self.app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
         )
@@ -379,8 +378,7 @@ async def _refused_in_turn(tmp_path, monkeypatch, *, halt_fails: bool):
         replace(compose_live_run(load_live_run_config(config)), strategies=tuple(strategies)),
         clock=FixedClock(candles().index[-1].to_pydatetime()),
     )
-    for name in ("_converge_safety", "_refresh_risk", "_converge_risk"):
-        monkeypatch.setattr(app, name, AsyncMock())
+    monkeypatch.setattr(app, "_converge_safety", AsyncMock())
     monkeypatch.setattr(
         app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
     )

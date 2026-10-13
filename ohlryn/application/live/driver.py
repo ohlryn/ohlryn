@@ -59,7 +59,6 @@ from ohlryn.application.live.driven_services import (
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.grid_state import grid_attempt_record
 from ohlryn.application.live.monitoring import StrategyMarketState
-from ohlryn.application.live.risk import CAPITAL_SOURCE
 from ohlryn.application.live.selection_state import load_selection, save_selection
 from ohlryn.application.live.shared_config import (
     PROTECTIVE_PLACEMENTS,
@@ -183,6 +182,11 @@ class _Working:
     #: The price this decision was made at, for slippage on a market attempt.
     reference_price: float | None = None
 
+
+#: Where a live strategy's sizing capital comes from: its weighted share of the
+#: account's wallet balance (unrealized profit excluded), re-read with the
+#: account. ``basis_at`` is when that balance was last applied.
+CAPITAL_SOURCE = "account_wallet_times_weight"
 
 #: What ``_schedule_index`` holds before the first interval has been chosen.
 #: Below every sentinel the cursor answers with, so the first resolution always
@@ -4006,7 +4010,6 @@ class LiveStrategyDriver:
                     tag=tag,
                     time_in_force=time_in_force,
                     sizing_leverage=int(self._sizing_leverage()),
-                    risk_scale_eligible=decision in {_ENTRY_LONG, _ENTRY_SHORT},
                     entry_capital=(
                         EntryCapital(
                             account_capital=self._executor.current_capital,

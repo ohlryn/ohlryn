@@ -32,7 +32,7 @@ instrument_ids, ...)`를 반환할 수 있다. `signal_at`, `data_through`,
 다음 cycle에서는 새 목표를 만들 수 있다.
 `portfolio_snapshot`이 전략에 바인딩된다. 이 모드에서는 개별 signal entry/exit,
 `rank_candidates`, `custom_exit`, `adjust_trade_position` 대신 portfolio가 diff를
-실행한다. 손절, 익절, 강제 청산, 계좌 risk 정책은 계속 적용한다. target 검증이나
+실행한다. 손절, 익절, 강제 청산, safety-control은 계속 적용한다. target 검증이나
 유니버스 분석 실패도 기존 포지션의 손절·익절을 중단하지 않는다.
 
 `portfolio_rebalance_due(current_time)`를 구현해 새 transaction 시작일을 제한한다.
@@ -42,8 +42,8 @@ transaction은 복구할 수 있고, 완료·보호 중단 target은 자동 보�
 수동 진입은 이 일정 판정과 별개로 기존 명시적 운영 제어를 사용한다.
 
 라이브 예산은 `account.total_equity * capital_weight`를 한 번 계산한다. 이미 포함된
-미실현손익을 다시 더하지 않는다. 가용 증거금과 risk entry scale에 맞춰 모든 슬롯을
-동일 비율로 축소한다. 목표 수량과 알려진 close/reduce delta의 최소주문·수량 정밀도를
+미실현손익을 다시 더하지 않는다. 가용 증거금에 맞춰 모든 슬롯을 동일 비율로
+축소한다. 목표 수량과 알려진 close/reduce delta의 최소주문·수량 정밀도를
 첫 리밸런싱 주문 전에 검사한다. 보호 청산은 이 사전 검사와 무관하게 우선할 수 있다.
 백테스트는 기존 계좌의 현금 기준 주문 허용 규칙을 유지한다. 유지 포지션의 미실현
 이익을 현금으로 간주하지 않고 close/reduce로 실현할 손익과 반환 증거금을 반영한다.

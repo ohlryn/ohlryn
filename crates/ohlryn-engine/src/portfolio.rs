@@ -23,7 +23,6 @@ use crate::candle_cache::CandleCache;
 use crate::data::{self, DataFrame};
 use crate::position_manager::{AdjustResult, PositionManager};
 use crate::quantity::{quantity_delta, slot_quantity, QuantityError, QuantityRule};
-use crate::risk_manager::RiskManager;
 use crate::strategy::{IStrategy, StopLossContext, TakeProfitContext};
 use crate::trade::{PositionSide, StopLossTakeProfitContext};
 
@@ -221,7 +220,6 @@ pub(crate) struct PortfolioCandle<'a> {
     pub highs: &'a [f64],
     pub market: &'a [Option<usize>],
     pub current_time: i64,
-    pub risk_manager: Option<&'a dyn RiskManager>,
     /// Each strategy's analyzed frame per local pair, as the loop now reads them.
     pub frames: &'a [Vec<&'a DataFrame>],
     pub cache: &'a CandleCache,
@@ -403,10 +401,7 @@ impl<'a> PortfolioBook<'a> {
         if fresh && (kept || !run.rebalance_due(now)) {
             return Ok(());
         }
-        let scale = candle.risk_manager.map_or(1.0, |rm| rm.get_entry_scale(&entry.strategy_id, now));
-        let risk_scale = if target.slots.is_empty() { 1.0 } else { scale };
-        if risk_scale <= 0.0
-            || (is_cross && !liquidated.is_empty())
+        if (is_cross && !liquidated.is_empty())
             || target.slots.iter().any(|slot| liquidated.contains(&(slot.pair, si)))
         {
             return Ok(());
@@ -420,7 +415,7 @@ impl<'a> PortfolioBook<'a> {
 
         if fresh {
             let budget = pm.get_total_equity(prices) * run.capital_weight;
-            let spendable = affordable_spend(pm, si, budget * risk_scale, &target.slots, &positions, prices, leverage);
+            let spendable = affordable_spend(pm, si, budget, &target.slots, &positions, prices, leverage);
             if spendable <= 0.0 {
                 return Ok(());
             }
@@ -1122,7 +1117,6 @@ mod tests {
         Backtester::new(config).with_auxiliary_frames(auxiliary).run_with_analyzed_data(
             &[(strategy as &dyn IStrategy, &entry)],
             &[frames],
-            None,
         )
     }
 

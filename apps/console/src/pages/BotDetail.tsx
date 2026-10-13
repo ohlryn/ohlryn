@@ -24,7 +24,6 @@ import { commandKey, failureOf, isPending } from '../utils/commands';
 import { usePolling } from '../hooks/usePolling';
 import { getBalance, getRiskStatus, getRiskStatusByConfig, getTrades, INITIAL_CANDLE_LIMIT } from '../services/api';
 import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade } from '../types';
-import { RiskBadge } from '../components/RiskBadge';
 import { ChartLegend } from '../components/charts/ChartLegend';
 import { TradePopover } from '../components/TradePopover';
 
@@ -96,7 +95,7 @@ export const BotDetail = () => {
     // Lazy-loaded reference trade cache, scoped to the selected connection/pair/config.
     const refTradeCache = useRef<{
         key: string;
-        trades: Partial<Record<'step1' | 'step2', RiskReferenceTrade[]>>;
+        trades: Partial<Record<'step1', RiskReferenceTrade[]>>;
     }>({ key: selectionKey, trades: {} });
     const referenceRequestId = useRef(0);
 
@@ -307,13 +306,6 @@ export const BotDetail = () => {
     const referenceMode = referenceAvailable && referenceState.key === referenceKey ? referenceState.mode : 'none';
     const referenceTrades = referenceAvailable && referenceState.key === referenceKey ? referenceState.trades : [];
 
-    // config_name → risk state 매핑 (사이드바 dot용)
-    const riskStateByConfig = useMemo(() => {
-        const map = new Map<string, RiskStatus>();
-        for (const rs of allRiskStatuses) map.set(rs.strategy_id, rs);
-        return map;
-    }, [allRiskStatuses]);
-
     // Scope cached overlays to the accepted artifact, including its generation time.
     const handleReferenceModeChange = useCallback(async (mode: ReferenceMode) => {
         const requestId = ++referenceRequestId.current;
@@ -321,7 +313,7 @@ export const BotDetail = () => {
             setReferenceState({ key: referenceKey, mode, trades: [] });
             return;
         }
-        const step = mode === 'fullbt' ? 'step1' : 'step2';
+        const step = 'step1';
         if (refTradeCache.current.key !== referenceKey) {
             refTradeCache.current = { key: referenceKey, trades: {} };
         }
@@ -346,7 +338,7 @@ export const BotDetail = () => {
                 setReferenceState({ key, mode: 'none', trades: [] });
                 return;
             }
-            const trades = step === 'step1' ? (rs.vanilla_trades ?? []) : (rs.simulated_trades ?? []);
+            const trades = rs.vanilla_trades ?? [];
             refTradeCache.current = { key, trades: { ...(refTradeCache.current.key === key ? refTradeCache.current.trades : {}), [step]: trades } };
             setReferenceState({ key, mode, trades });
         } catch { /* non-critical: leave referenceTrades empty */ }
@@ -384,11 +376,11 @@ export const BotDetail = () => {
 
     const fetchOlderReferenceTrades = useCallback(async (start: number, end: number, signal: AbortSignal) => {
         if (!connection || !configName || referenceMode === 'none') return;
-        const step = referenceMode === 'fullbt' ? 'step1' : 'step2';
+        const step = 'step1';
         try {
             const rs = await getRiskStatusByConfig(connection, configName, pair, step, signal, start, end);
             if (signal.aborted || refTradeCache.current.key !== referenceKey) return;
-            const older = step === 'step1' ? (rs.vanilla_trades ?? []) : (rs.simulated_trades ?? []);
+            const older = rs.vanilla_trades ?? [];
             const existing = refTradeCache.current.trades[step] ?? [];
             const identity = (t: RiskReferenceTrade) => `${t.entry_date}|${t.pair}|${t.side}`;
             const seen = new Set(existing.map(identity));
@@ -657,11 +649,6 @@ export const BotDetail = () => {
                                                 isSelected={isSelected}
                                                 isRunning={bot.is_running}
                                                 position={pos ?? undefined}
-                                                riskState={(() => {
-                                                    const rs = riskStateByConfig.get(bot.config_name);
-                                                    if (!rs) return 'no-ref';
-                                                    return rs.has_reference ? rs.state : 'no-ref';
-                                                })()}
                                                 onClick={() => navigate(`/bot/${bot.connectionId}/${encodeURIComponent(bot.pair)}?config=${encodeURIComponent(bot.config_name)}`)}
                                             />
                                         );
@@ -765,25 +752,11 @@ export const BotDetail = () => {
                                     <span className="text-xs text-gray-500">{selectedBotDetail.status.timeframe} &middot; {selectedBotDetail.status.strategy_name}</span>
                                 </div>
                                 <div className="flex items-center gap-4">
-                                    {/* Risk badge + MDD% */}
-                                    {riskStatus?.enabled === true && (
-                                        <div className="flex items-center gap-1.5">
-                                            <span className="text-xs text-gray-400">Live risk</span>
-                                            {riskStatus.state !== 'normal' && <RiskBadge status={riskStatus} size="sm" />}
-                                            <span className={`font-mono text-xs font-medium ${
-                                                riskStatus.state === 'blocked' ? 'text-red-400' :
-                                                riskStatus.state === 'defensive' ? 'text-yellow-400' : 'text-green-400'
-                                            }`}>
-                                                {riskStatus.drawdown_pct === null ? 'Unavailable' : `${riskStatus.drawdown_pct.toFixed(1)}%`}
-                                            </span>
-                                        </div>
-                                    )}
                                     {referenceAvailable && riskStatus && (
                                         <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
                                             {([
                                                 { mode: 'none' as ReferenceMode, label: 'Trades', show: true },
                                                 { mode: 'fullbt' as ReferenceMode, label: 'vs Original', show: riskStatus.has_reference },
-                                                { mode: 'simulated' as ReferenceMode, label: 'vs Protected', show: riskStatus.has_simulated },
                                             ] as const).filter(item => item.show).map(({ mode, label }) => (
                                                 <button
                                                     key={mode}

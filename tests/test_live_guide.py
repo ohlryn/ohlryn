@@ -147,7 +147,6 @@ def test_both_live_guides_publish_the_safety_control_and_recovery_contract() -> 
         "ohlryn live safety re-arm --config",
         "account_observation_failure_threshold",
         "order_command_refusal_threshold",
-        "RiskManager",
         "uninitialized",
         "reduce-only",
         "external",

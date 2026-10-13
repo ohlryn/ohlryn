@@ -118,7 +118,6 @@ class Run:
             clock=self.clock,
         )
         self.commands = []
-        self.entry_scales = None
 
     def context(self):
         return LiveContext(
@@ -128,7 +127,6 @@ class Run:
             True,
             self.store,
             self.ledger,
-            self.entry_scales,
         )
 
     async def start(self):
@@ -1002,28 +1000,6 @@ async def test_temporary_error_cannot_reactivate_completed_target():
     assert len(run.commands) == before
 
 
-async def test_defensive_scale_applies_once_to_every_slot_and_later_risk_halts():
-    run = Run()
-    run.entry_scales = {"portfolio": 0.5}
-    await run.start()
-    for _ in range(20):
-        await run.tick()
-    assert len(run.ledger.positions_of("portfolio")) == 10
-    assert all(
-        p.current_amount == pytest.approx(0.95) for p in run.ledger.positions_of("portfolio")
-    )
-    assert run.driver._portfolio.state["status"] == "COMPLETE"
-    before = len(run.commands)
-    run.entry_scales = {"portfolio": 0}
-    await run.tick()
-    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
-    run.entry_scales = {"portfolio": 1}
-    await run.start()
-    for _ in range(20):
-        await run.tick()
-    assert len(run.commands) == before
-
-
 async def test_corrupt_execution_checkpoint_refuses_start():
     from ohlryn.strategy.portfolio import PortfolioTargetError
 
@@ -1188,14 +1164,13 @@ async def test_partial_investment_scales_requested_investment_not_cash(available
     )
 
 
-async def test_cash_only_closes_when_entry_risk_and_free_margin_are_zero():
+async def test_cash_only_closes_when_free_margin_is_zero():
     from ohlryn.application.live.portfolio import PortfolioRebalancer
     from ohlryn.strategy.portfolio import PortfolioTarget
 
     run = Run()
     await run.seed(PAIRS[0], 2)
     run.venue.margin_ceiling = 0
-    run.entry_scales = {"portfolio": 0}
     target = PortfolioTarget(
         "portfolio",
         PortfolioRequest(run.now - timedelta(hours=1), "cash", "data", run.now, 0, 0, 0),
@@ -1357,18 +1332,19 @@ async def test_other_strategy_ack_reservations_are_never_portfolio_capital(refle
     assert sum(o.amount * 100 for o in run.commands) <= 1000
 
 
-async def test_risk_halt_cancels_accepted_entries_and_never_resumes():
+async def test_halt_cancels_accepted_entries_and_never_resumes():
     from ohlryn.live import OrderStatus
+    from ohlryn.strategy.portfolio import PortfolioTarget
 
     run = Run(PortfolioVenue(defer_fills=True))
     await run.start()
     await run.tick()
     await run.tick()
     assert len(run.venue.orders) == 10
-    run.entry_scales = {"portfolio": 0.0}
+    target = PortfolioTarget.parse(run.driver._portfolio.state["target"])
+    await run.driver._portfolio.halt(run.context(), target, "protective stop interrupted target")
     await run.tick()
     assert all(o.status is OrderStatus.CANCELED for o in run.venue.orders.values())
-    run.entry_scales = None
     await run.start()
     for _ in range(15):
         await run.tick()
@@ -1617,13 +1593,12 @@ async def test_halted_target_does_not_block_the_next_cycle(restart, ack_only):
     for _ in range(3):
         await run.tick()
     previous = PortfolioTarget.parse(run.driver._portfolio.state["target"])
-    run.entry_scales = {"portfolio": 0.0}
+    await run.driver._portfolio.halt(run.context(), previous, "protective stop interrupted target")
     await run.tick()
     assert run.driver._portfolio.state["halted"]
     rebalancer = (
         PortfolioRebalancer("portfolio", 0.95, lambda pair: 1) if restart else run.driver._portfolio
     )
-    run.entry_scales = None
     run.now += timedelta(days=14)
     run.clock.set(run.now)
     run.venue.now = run.now

@@ -29,7 +29,6 @@ from .services import (
     FundingRateProvider,
     OpenInterestProvider,
     Repository,
-    RiskManager,
     TakerVolumeProvider,
     TradeExecutor,
 )
@@ -59,7 +58,6 @@ __all__ = [
     "PortfolioTargetError",
     "PortfolioWeight",
     "Repository",
-    "RiskManager",
     "SIGNAL_COLUMNS",
     "StrategyCatalog",
     "StrategyDiagnostic",

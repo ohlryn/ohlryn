@@ -1,14 +1,9 @@
 """Reference-artifact report projections, native to Ohlryn's own engine output.
 
-Vector's reference producer used to import ``calculate_trade_mdd``/
-``equity_curve_points`` from ``vector_backtester.simulator`` -- but those two
-functions never actually touched Vector's own Trade/RiskManager classes. They
-operated on the equity frame ``ohlryn.backtest.engine.checkpoint``'s own
-``run_checkpointed`` already returns, and ``calculate_trade_mdd`` in
-particular was already nothing but a call into Ohlryn's own canonical report
-machinery (``build_report_model`` + ``REPORT_DEFINITIONS``). Q4 moves that
-one call here instead of through Vector's adapter, so the reference path
-never imports ``vector_backtester`` at all.
+The trade MDD and the equity-curve points a reference artifact carries are
+worked out from the equity frame ``run_checkpointed`` returns, through the
+engine's canonical report machinery (``build_report_model`` +
+``REPORT_DEFINITIONS``), so the reference path imports nothing outside Ohlryn.
 """
 
 from __future__ import annotations

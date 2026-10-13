@@ -242,7 +242,6 @@ def test_public_docs_include_the_live_execution_contract():
         "Absence from an open-order snapshot is not terminal evidence",
         "must not mirror state",
         "DEFERRED_RECENT_FILL",
-        "get_entry_scale()",
         "only for partial or filled observations",
         "reissues cancellation",
         "A sink failure does not block a durable order command",

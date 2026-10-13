@@ -187,34 +187,15 @@ the run through the observation API -- `/api/v1/snapshot` and
 `/api/v1/performance` -- and, for the bundled UI, the console routes above
 (`/api/v1/console/logs` takes `limit` 1–5,000, a `cursor` and a minimum `level`).
 
-## Injecting a live risk policy
+## Risk management lives outside the engine
 
-`LiveApplication(..., risk_service=service)` accepts the public
-`ohlryn.application.live.risk.LiveRiskService` port. The policy receives detached
-canonical trades, strategy sizing-capital provenance, account observations and
-their observation time. It returns one `LiveRiskDecision` per configured strategy.
-Consumer reference policy remains consumer-owned; the runner does not reinterpret
-live trades as reference backtest data.
+The engine runs no account-level risk policy: nothing in a run scales an entry
+down or closes a position because a drawdown crossed a threshold. When a
+deployment needs that, a separate process reads the observation API and acts
+through the commands above.
 
-The runner applies `entry_scale` only to ordinary automatic strategy entries,
-before exchange quantity precision. Manual entries/adds, automatic adjustments and
-grid entries preserve their existing policy scope. Invalid, missing or failed
-policy decisions refuse those ordinary entries while reductions remain possible.
-No risk policy is installed by default. Existing resting orders are not cancelled
-merely because a policy blocks future ordinary entries.
-
-A `should_close` event creates a durable `cb_close` request independently of later
-policy availability. The runner cancels pending owned increases, waits for their
-terminal fill projection, and closes the resulting owned quantity through the
-same protective-order decrease admission. A pending close fences further increases
-until resolved, including across restart. Every target identity is written before
-transport; lost coordinator ownership after submission becomes `uncertain`, never
-an automatic resubmission. A terminal close with residual exposure remains explicit
-as `terminal_with_residual`. An operator can inspect canonical state and resolve
-that residual with a separate command.
-
-Optional per-order `sizing_leverage`, `risk_scale` and `risk_scale_eligible` travel
-through the coordinator checkpoint and events. Late fills retain the order's
-original sizing evidence even if configured defaults change. Opening trades retain
-`risk_scale`, and `order_risk_scales` preserves each order's scale. Legacy
-checkpoints without these fields continue to use their original defaults.
+Each order's `sizing_leverage` travels through the coordinator checkpoint and
+events, so a late fill keeps the order's original sizing evidence even if the
+configured default changes. A checkpoint written by an engine that still had a
+live risk service carries `risk_scale` and `risk_scale_eligible` on its orders
+and pending events; those two fields are read past, so the run starts again.

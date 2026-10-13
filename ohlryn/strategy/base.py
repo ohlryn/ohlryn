@@ -25,7 +25,7 @@ from ohlryn.models.trade import (
 )
 
 from .portfolio import PortfolioRequest, PortfolioTarget, PortfolioWeight
-from .services import DataProvider, Repository, RiskManager, TradeExecutor
+from .services import DataProvider, Repository, TradeExecutor
 
 
 class ParameterContract(TypedDict):
@@ -92,7 +92,6 @@ class IStrategy(ABC):
         self.dp = data_provider
         self.filters = filters
         self.repository = repository
-        self.risk_manager: RiskManager | None = None
         self.strategy_id: str | None = None
         self._grid_cache_entries: dict[str, list[GridEntry]] = {}
 

@@ -4,16 +4,12 @@ import { useConnectionStore } from '../store/connectionStore';
 import { useBotPreferencesStore } from '../store/botPreferencesStore';
 import { RefreshCw, Bot, AlertTriangle, Radio, Plus, Trash2, Loader2, AlertCircle, X, GripVertical } from 'lucide-react';
 import { ExchangeLogo } from '../components/ExchangeLogo';
-import { getBots, invalidateApiCache, getRiskStatus } from '../services/api';
+import { getBots, invalidateApiCache } from '../services/api';
 import type { BotConnection } from '../store/connectionStore';
-import type { RiskStatus } from '../types';
 import { useNavigate } from 'react-router-dom';
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, verticalListSortingStrategy, arrayMove, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { RiskBadge } from '../components/RiskBadge';
-import { usePolling } from '../hooks/usePolling';
-import { formatRefAge, mddColorClass } from '../utils/riskFormat';
 import { getErrorCode, getErrorMessage, getHttpStatus } from '../utils/errors';
 import { getExchangeBgClass } from '../utils/exchangeBrand';
 
@@ -144,25 +140,6 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
 
     const [isEditing, setIsEditing] = useState(false);
     const [editValue, setEditValue] = useState('');
-    const [riskStatuses, setRiskStatuses] = useState<RiskStatus[]>([]);
-    const shownRiskStatuses = riskStatuses.filter(rs => rs.state !== 'disabled');
-    const [riskExpanded, setRiskExpanded] = useState(false);
-    const riskAbortRef = useRef<AbortController | null>(null);
-
-    // 60초 폴링으로 risk status 갱신 (AbortController로 언마운트 시 취소)
-    const fetchRisk = useCallback(async () => {
-        if (isError) return;
-        riskAbortRef.current?.abort();
-        const controller = new AbortController();
-        riskAbortRef.current = controller;
-        try {
-            const statuses = await getRiskStatus(conn, controller.signal);
-            if (!controller.signal.aborted) setRiskStatuses(statuses);
-        } catch { /* non-critical — aborted or network error */ }
-    }, [conn, isError]);
-    usePolling(fetchRisk, 60_000, !isError, true);
-    useEffect(() => () => { riskAbortRef.current?.abort(); }, []);
-
     const inputRef = useRef<HTMLInputElement>(null);
 
     const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({ id: conn.id, disabled: isEditing });
@@ -182,8 +159,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
         <div
             ref={setNodeRef}
             style={style}
-            className={`group bg-surface border rounded-xl px-5 py-3.5 transition-all shadow-card hover:shadow-card-hover cursor-pointer ${isDragging ? 'opacity-50 z-50' : ''} ${isError ? 'border-red-500/30 hover:border-red-500/50' : 'border-border-subtle hover:border-blue-500/40 hover:shadow-glow'}`}
-            onClick={() => !isEditing && setRiskExpanded(prev => !prev)}
+            className={`group bg-surface border rounded-xl px-5 py-3.5 transition-all shadow-card hover:shadow-card-hover ${isDragging ? 'opacity-50 z-50' : ''} ${isError ? 'border-red-500/30 hover:border-red-500/50' : 'border-border-subtle hover:border-blue-500/40 hover:shadow-glow'}`}
         >
             {/* Row 1 */}
             <div className="flex items-center gap-3">
@@ -204,7 +180,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                     )}
                 </div>
 
-                {/* Name (double-click to rename) + inline badges (collapsed) */}
+                {/* Name (double-click to rename) */}
                 <div className="flex items-center gap-2 min-w-0 shrink-0">
                     {isEditing ? (
                         <input
@@ -225,10 +201,6 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                             {conn.name}
                         </span>
                     )}
-                    {/* Inline badges (항상 표시) */}
-                    {!isError && shownRiskStatuses.map(rs => (
-                        <RiskBadge key={rs.strategy_id} status={rs} size="sm" />
-                    ))}
                 </div>
 
                 {/* Balance stats */}
@@ -329,47 +301,6 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                     </div>
                 )}
             </div>
-
-            {/* Expanded: Strategy Risk Detail List (카드 클릭으로 토글) */}
-            {riskExpanded && !isError && shownRiskStatuses.length > 0 && (
-                <div className="mt-2 ml-[3.25rem] space-y-1">
-                    {shownRiskStatuses.map(rs => {
-                        const refAge = formatRefAge(rs.ref_generated_at);
-                        return (
-                            <div key={rs.strategy_id} className="flex items-center gap-2 text-xs">
-                                <span className="font-mono text-gray-400 truncate min-w-0 max-w-[140px]">{rs.strategy_id}</span>
-                                <RiskBadge status={rs} size="sm" />
-                                {rs.has_reference && (
-                                    <span className={`font-mono font-medium ${mddColorClass(rs.state)}`}>
-                                        {rs.drawdown_pct === null ? 'Unavailable' : `${rs.drawdown_pct.toFixed(1)}%`}
-                                    </span>
-                                )}
-                                {refAge && (
-                                    <span className={`text-[10px] ml-auto ${refAge.colorClass}`}>
-                                        ref: {refAge.text}
-                                    </span>
-                                )}
-                            </div>
-                        );
-                    })}
-
-                    {/* Warning messages */}
-                    {riskStatuses.filter(rs => rs.state === 'defensive' && rs.has_reference).map(rs => (
-                        <div key={`warn-${rs.strategy_id}`} className="bg-yellow-500/5 border border-yellow-500/20 rounded px-3 py-1.5 mt-1">
-                            <span className="text-yellow-400 text-[11px]">
-                                ⚠ {rs.strategy_id} is in defensive mode{rs.scale == null ? '' : ` (${rs.scale}x)`}{(rs.defensive_trade_count ?? 0) > 0 ? ` — ${rs.defensive_trade_count} trades scaled` : ''}
-                            </span>
-                        </div>
-                    ))}
-                    {riskStatuses.filter(rs => rs.state === 'blocked' && rs.has_reference).map(rs => (
-                        <div key={`warn-${rs.strategy_id}`} className="bg-red-500/5 border border-red-500/20 rounded px-3 py-1.5 mt-1">
-                            <span className="text-red-400 text-[11px]">
-                                🛑 {rs.strategy_id} is blocked{(rs.missed_trade_count ?? 0) > 0 ? ` — ${rs.missed_trade_count} trades missed` : ''}
-                            </span>
-                        </div>
-                    ))}
-                </div>
-            )}
         </div>
     );
 };

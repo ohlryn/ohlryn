@@ -1,7 +1,7 @@
 """Durable operational permission to increase live account exposure.
 
-This is intentionally not ``RiskManager``.  Economic risk policy decides what
-is worth entering in an otherwise healthy market.  Safety-control is a
+This is not economic risk policy, which decides what is worth entering in an
+otherwise healthy market and is not the engine's.  Safety-control is a
 persisted operational latch that can only narrow the order capability already
 granted by the live order gate.
 

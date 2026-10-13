@@ -452,24 +452,6 @@ class _CappedStrategy(_EnterThenExitStrategy):
         return sorted(candidates, key=lambda candidate: candidate.pair, reverse=True)
 
 
-class _StubRiskService:
-    """The smallest service the published risk contract describes."""
-
-    def __init__(self, *, close_from=None, entry_scale=1.0):
-        self._close_from = close_from
-        self._entry_scale = entry_scale
-
-    def is_defensive(self, strategy_id, current_time):
-        # Strategy source asks this one; nothing in a run consults it.
-        return False
-
-    def should_close_positions(self, strategy_id, current_time):
-        return self._close_from is not None and current_time >= self._close_from
-
-    def get_entry_scale(self, strategy_id, current_time):
-        return self._entry_scale
-
-
 class _WeightedRunStrategy(_EnterThenExitStrategy):
     async def custom_stake_amount(self, current_time, pair, current_rate, side):
         # Size from the share of the account this strategy may draw on, which

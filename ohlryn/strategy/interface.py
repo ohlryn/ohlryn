@@ -9,7 +9,6 @@ from . import (
     IStrategy,
     ParameterContract,
     Repository,
-    RiskManager,
     TradeExecutor,
 )
 
@@ -18,6 +17,5 @@ __all__ = [
     "IStrategy",
     "ParameterContract",
     "Repository",
-    "RiskManager",
     "TradeExecutor",
 ]

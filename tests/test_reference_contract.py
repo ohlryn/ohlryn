@@ -46,13 +46,13 @@ def test_a_fixed_list_identity_is_unchanged_by_the_released_cohort():
     )
 
 
-def test_settings_change_invalidates_but_paths_and_risk_policy_do_not():
+def test_settings_change_invalidates_but_paths_do_not():
     doc = bot_document()
     expected = build_reference_identity(doc, "bot-a", "strategy-a")
     relocated = deepcopy(doc)
     relocated.update(runtime={"orders": "disabled"}, workspace={"path": "/new/release"})
     relocated["venue"]["credentials"] = {"api_key_env": "DIFFERENT_ENV"}
-    relocated["strategies"][0].update(verified_run="/new/receipt", risk_manager={"enabled": True})
+    relocated["strategies"][0].update(verified_run="/new/receipt")
     assert build_reference_identity(relocated, "bot-a", "strategy-a") == expected
     for changed in ("strategy_params", "pair_params", "parameter_schedule", "capital_weight"):
         other = deepcopy(doc)

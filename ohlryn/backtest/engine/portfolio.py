@@ -154,15 +154,10 @@ async def rebalance_portfolios(
             kept or not strategy.portfolio_rebalance_due(now)
         ):
             continue
-        risk_scale = engine.risk_manager.get_entry_scale(sid, now) if engine.risk_manager else 1.0
-        if not target.weights:
-            risk_scale = 1.0
-        if (
-            risk_scale <= 0
-            or (engine.margin_mode == MarginPolicy.CROSS and liquidated)
-            or any((w.instrument_id, sid) in liquidated for w in target.weights)
+        if (engine.margin_mode == MarginPolicy.CROSS and liquidated) or any(
+            (w.instrument_id, sid) in liquidated for w in target.weights
         ):
-            logger.warning("portfolio %s INCOMPLETE: risk gate blocks the full target", sid)
+            logger.warning("portfolio %s INCOMPLETE: liquidation blocks the full target", sid)
             continue
         executor = engine.executor
         positions = {p: t for p, owner, t in executor.get_all_positions() if owner == sid}
@@ -175,7 +170,7 @@ async def rebalance_portfolios(
             spendable = _affordable_spend(
                 engine,
                 sid,
-                budget * risk_scale,
+                budget,
                 weights,
                 positions,
                 prices,

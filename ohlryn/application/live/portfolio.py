@@ -411,23 +411,6 @@ class PortfolioRebalancer:
         state = self.state
         if not allow_start and (state is None or state.get("target_id") != target.identity):
             return ()
-        risk_scale = (
-            1.0 if context.entry_scales is None else context.entry_scales.get(self.strategy_id, 0.0)
-        )
-        if not target.weights:
-            risk_scale = 1.0  # Cash-only decisions only remove exposure.
-        if (
-            state
-            and state.get("target_id") == target.identity
-            and risk_scale < state.get("risk_scale", 1.0)
-        ):
-            await self.halt(context, target, "risk scale changed during target")
-            return ()
-        if not math.isfinite(risk_scale) or not 0 < risk_scale <= 1:
-            if state and state.get("target_id") == target.identity:
-                await self.halt(context, target, "risk gate interrupted target")
-                return ()
-            return await self.incomplete(context, "risk gate blocks full target")
         same_target = state is not None and state.get("target_id") == target.identity
         if (
             state
@@ -473,7 +456,7 @@ class PortfolioRebalancer:
                     )
                 investment = sum(w.weight for w in target.weights)
                 spendable = min(
-                    budget * risk_scale,
+                    budget,
                     max(0.0, balance.free + released) / investment if investment else budget,
                 )
                 if not math.isfinite(budget) or budget <= 0 or (target.weights and spendable <= 0):
@@ -511,7 +494,6 @@ class PortfolioRebalancer:
                     "equity": balance.total_equity,
                     "dust": {},
                     "scale": spendable / budget,
-                    "risk_scale": risk_scale,
                     "amounts": amounts,
                     "phase": "CLOSE",
                     "status": "RUNNING",

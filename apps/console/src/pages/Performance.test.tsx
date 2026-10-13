@@ -58,23 +58,10 @@ vi.mock('../services/api', () => ({
 
 const makeRiskStatus = (overrides: Partial<RiskStatus>): RiskStatus => ({
     strategy_id: 'test_strategy',
-    enabled: true,
-    state: 'normal',
-    scale: 1.0,
-    drawdown_pct: 0,
-    equity: 0,
-    peak: 0,
     has_reference: true,
-    has_simulated: false,
     reference_trade_count: 0,
-    missed_trade_count: 0,
-    defensive_trade_count: 0,
-    missed_trades: [],
     ref_data_end: null,
     ref_generated_at: null,
-    defensive_trigger_pct: null,
-    cb_trigger_pct: null,
-    cb_resume_pct: null,
     ...overrides,
 });
 
@@ -323,119 +310,6 @@ describe('Performance — Lightweight Charts v5', () => {
     });
 });
 
-describe('Performance — Risk Status (Circuit Breaker)', () => {
-    beforeEach(() => {
-        vi.clearAllMocks();
-        mockGetPerformance.mockResolvedValue(basePerformanceData);
-    });
-
-    it('has_reference인 전략의 Circuit Breaker 섹션이 표시된다', async () => {
-        // has_reference=true인 RiskStatus 배열 반환 시 섹션이 렌더링되어야 한다
-        mockGetRiskStatus.mockResolvedValue([makeRiskStatus({
-            strategy_id: 'redacted_24b2dafb1dd03ed4',
-            enabled: true,
-            state: 'normal',
-            scale: 1.0,
-            drawdown_pct: -3.45,
-            equity: 10000,
-            peak: 10360,
-            has_reference: true,
-            has_simulated: false,
-            reference_trade_count: 42,
-            missed_trade_count: 0,
-            defensive_trade_count: 0,
-            missed_trades: [],
-        })]);
-        renderPerformance();
-        await screen.findByText('Circuit Breaker');
-        expect(screen.getAllByText('redacted_24b2dafb1dd03ed4')[0]).toBeInTheDocument();
-    });
-
-    it('drawdown_pct가 이미 % 단위로 오므로 추가 곱셈 없이 표시된다', async () => {
-        // API가 -3.4를 반환하면 화면에 -3.4%로 표시되어야 한다 (이중 곱셈 버그 방지)
-        mockGetRiskStatus.mockResolvedValue([makeRiskStatus({
-            strategy_id: 'test_strategy',
-            enabled: true,
-            state: 'normal',
-            scale: 1.0,
-            drawdown_pct: -3.4,
-            equity: 9000,
-            peak: 10000,
-            has_reference: true,
-            has_simulated: false,
-            reference_trade_count: 10,
-            missed_trade_count: 0,
-            defensive_trade_count: 0,
-            missed_trades: [],
-        })]);
-        renderPerformance();
-        await screen.findByText('Circuit Breaker');
-        expect(screen.getByText('-3.4%')).toBeInTheDocument();
-    });
-
-    it('has_reference=false인 항목은 Circuit Breaker 섹션을 표시하지 않는다', async () => {
-        // has_reference가 없으면 섹션 자체가 렌더링되지 않아야 한다
-        mockGetRiskStatus.mockResolvedValue([makeRiskStatus({
-            strategy_id: 'no_ref_strategy',
-            enabled: false,
-            state: 'normal',
-            scale: 1.0,
-            drawdown_pct: 0,
-            equity: 0,
-            peak: 0,
-            has_reference: false,
-            has_simulated: false,
-            reference_trade_count: 0,
-            missed_trade_count: 0,
-            defensive_trade_count: 0,
-            missed_trades: [],
-        })]);
-        renderPerformance();
-        await screen.findByText('Total Equity');
-        expect(screen.queryByText('Circuit Breaker')).not.toBeInTheDocument();
-    });
-
-    it('전략이 여러 개인 경우 하나의 Circuit Breaker 섹션에 모두 렌더링된다', async () => {
-        // 전략 2개 모두 has_reference=true이면 하나의 섹션에 전략명이 2개 표시되어야 한다
-        mockGetRiskStatus.mockResolvedValue([
-            makeRiskStatus({
-                strategy_id: 'strategy_a',
-                enabled: true,
-                state: 'normal',
-                scale: 1.0,
-                drawdown_pct: -1.0,
-                equity: 10000,
-                peak: 10100,
-                has_reference: true,
-                has_simulated: false,
-                reference_trade_count: 20,
-                missed_trade_count: 0,
-                defensive_trade_count: 0,
-                missed_trades: [],
-            }),
-            makeRiskStatus({
-                strategy_id: 'strategy_b',
-                enabled: true,
-                state: 'defensive',
-                scale: 0.5,
-                drawdown_pct: -12.0,
-                equity: 8800,
-                peak: 10000,
-                has_reference: true,
-                has_simulated: false,
-                reference_trade_count: 15,
-                missed_trade_count: 2,
-                defensive_trade_count: 3,
-                missed_trades: [],
-            }),
-        ]);
-        renderPerformance();
-        await screen.findByText('Circuit Breaker');
-        expect(screen.getAllByText('strategy_a')[0]).toBeInTheDocument();
-        expect(screen.getAllByText('strategy_b')[0]).toBeInTheDocument();
-    });
-});
-
 it('keeps gross PnL visible when historical costs and capital are unavailable', async () => {
     mockGetPerformance.mockResolvedValue({
         ...basePerformanceData, total_fees: null, total_costs: null, net_pnl: null,
@@ -562,19 +436,14 @@ it('marks partial cost coverage in pair and period rows', async () => {
 });
 
 
-it('renders reference data without inventing unavailable runtime risk state', async () => {
+it('renders an unavailable reference without inventing its figures', async () => {
     mockGetPerformance.mockResolvedValue(basePerformanceData);
-    mockGetRiskStatus.mockResolvedValue([makeRiskStatus({
-        enabled: null, state: 'unavailable', scale: null, drawdown_pct: null,
-        equity: null, peak: null, missed_trades: null, missed_trade_count: null,
-        defensive_trade_count: null,
-    })]);
+    mockGetRiskStatus.mockResolvedValue([makeRiskStatus({})]);
     render(<MemoryRouter initialEntries={['/performance/conn-1']}>
         <Routes><Route path="/performance/:connectionId" element={<Performance />} /></Routes>
     </MemoryRouter>);
     expect(await screen.findByText('Reference Backtests')).toBeInTheDocument();
     expect(screen.getByText(/Reference unavailable:/)).toBeInTheDocument();
-    expect(screen.queryByText('Normal')).not.toBeInTheDocument();
 });
 
 
@@ -596,11 +465,11 @@ it('links to the Capital page instead of repeating the account return breakdown'
     expect(screen.queryByText('Account max drawdown')).not.toBeInTheDocument();
 });
 
-it('separates historical backtest drawdown from disabled runtime risk', async () => {
+it('shows the historical backtest drawdown of an available reference', async () => {
     mockGetPerformance.mockResolvedValue(basePerformanceData);
-    mockGetRiskStatus.mockResolvedValue([makeRiskStatus({ enabled: false, state: 'disabled',
-        drawdown_pct: null, reference_drawdown_pct: -3.25, reference_trade_count: 12,
-        availability: { runtime: 'available', reference: 'available' },
+    mockGetRiskStatus.mockResolvedValue([makeRiskStatus({
+        reference_drawdown_pct: -3.25, reference_trade_count: 12,
+        availability: { reference: 'available' },
     })]);
     render(<MemoryRouter initialEntries={['/performance/conn-1']}><Routes><Route path="/performance/:connectionId" element={<Performance />} /></Routes></MemoryRouter>);
     expect(await screen.findByText('Backtest MDD: -3.25%')).toBeInTheDocument();
@@ -610,11 +479,11 @@ it('separates historical backtest drawdown from disabled runtime risk', async ()
 
 it('refreshes reference freshness while open and hides metrics when refresh fails', async () => {
     vi.useFakeTimers();
-    const accepted = makeRiskStatus({ enabled: false, reference_drawdown_pct: -3.25,
-        availability: { runtime: 'available', reference: 'available' } });
+    const accepted = makeRiskStatus({ reference_drawdown_pct: -3.25,
+        availability: { reference: 'available' } });
     mockGetPerformance.mockResolvedValue(basePerformanceData);
     mockGetRiskStatus.mockResolvedValueOnce([accepted])
-        .mockResolvedValueOnce([{ ...accepted, availability: { runtime: 'available', reference: 'stale' }, reference_reason: 'coverage-behind' }])
+        .mockResolvedValueOnce([{ ...accepted, availability: { reference: 'stale' }, reference_reason: 'coverage-behind' }])
         .mockRejectedValueOnce(new Error('offline'));
     let view: ReturnType<typeof render> | undefined;
     try {

@@ -28,7 +28,6 @@ canonical 도메인 값을 `ohlryn.models.trade`에서 import합니다. 기존 �
 | `vector_backtester.simulator.data.DataProvider` | `ohlryn.strategy.DataProvider` |
 | `vector_backtester.interfaces.IRepository` | `ohlryn.strategy.Repository` |
 | `vector_backtester.simulator.position_manager.PositionManager` | `ohlryn.strategy.TradeExecutor` |
-| `vector_backtester.simulator.risk_manager.RiskManager` | `ohlryn.strategy.RiskManager` |
 
 `ohlryn.strategy.interface`는 Ohlryn의 호환 모듈입니다. 계약 객체를 재수출할 뿐
 래퍼 서브클래스를 결코 만들지 않습니다. 따라서
@@ -255,8 +254,8 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
 ## 주입되는 서비스와 실제 사용 표면
 
 `IStrategy(timeframe, trade_executor, data_provider, repository, filters=None)`가
-위치 인자 생성자 모양을 보존합니다. 엔진은 생성 이후에 `risk_manager`와
-`strategy_id`를 설정합니다.
+위치 인자 생성자 모양을 보존합니다. 엔진은 생성 이후에 `strategy_id`를
+설정합니다.
 
 아래 표면들은 세는 대신 서술합니다. 이유는 이 문서 첫머리에 적은 것과 같습니다.
 
@@ -286,26 +285,14 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
   전진합니다.
 - `Repository`는 키/값 상태와 거래 이력을 노출합니다. 실행 가능한 거래 이력
   의존성이며, 구체 executor와 교체 가능하지 않습니다.
-- `RiskManager`는 선택적이며 주입됩니다. 런을 모는 엔진은 캔들마다
-  `should_close_positions`를, 시그널이나 랭킹 진입을 고려할 때마다
-  `get_entry_scale`을 묻고, 서비스가 답하지 않는 것이 처음 필요해지는 캔들에서
-  멈춥니다. `is_defensive`는 전략 소스가 자기가 건네받은 서비스에 묻는 것이지
-  엔진이 묻는 것이 결코 아닙니다. entry scale은 시그널·랭킹 진입에만
-  도달합니다 — 대기 사다리에 체결되는 그리드 레벨과 열린 포지션에 대한 증량은
-  scale이 적용되지 않습니다. 모든 답 뒤의 임계값과 프로덕션 결정은 private
-  입력입니다.
-  `ohlryn.backtest.CircuitBreakerRiskManager`는 구체 구현 하나입니다. 명시적인
-  참조 관측값과 종료 거래에서 normal·defensive·blocked 상태를 계산하며 정책
-  기본값을 제공하지 않습니다. 비활성 subsystem은 별도의 명시적 spec으로
-  표현하고, 활성 subsystem은 모든 임계값·복귀 조건·scale·trigger action을
-  반드시 진술해야 합니다.
 
 이 프로토콜들은 전략 소스가 **무엇을 요청할 수 있는지**를 서술합니다. 엔진은
 다중 전략·종목 cross/isolated 실행에 market read, 인메모리 repository,
 계좌 기반 executor를 주입합니다. 이 backtest service는 시뮬레이션 scope이며
-live transport나 durable deployment store가 아닙니다. 범용 리스크 정책도
-만들거나 선택하지 않습니다. 구체 리스크 상태 서비스를 쓰는 호출자는 명시적
-spec으로 직접 생성하고 다른 구현과 같은 프로토콜을 통해 주입합니다.
+live transport나 durable deployment store가 아닙니다. 리스크 정책은 여기에
+없습니다. 엔진은 계좌 단위 리스크 상태에 따라 전략의 노출을 줄이거나 닫지
+않습니다. 그 리스크를 관리하는 프로세스는 엔진 밖에서 돌며 운영자 명령 API로
+조치합니다.
 
 ## capability preflight
 

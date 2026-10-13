@@ -549,7 +549,5 @@ backtest figures; `stale` means coverage is behind the required completed bar;
 `reference-refresh-failed` reports a failed attempt. `unverified` and
 `mismatch` mean the artifact cannot be trusted for this identity. Read
 `ref_data_end`, `ref_generated_at`, `reference_reason`, and any
-`reference_failure` beside the status. The separate `state: disabled` badge
-comes from live risk policy; it does not say whether the reference artifact is
-available. The API leaves live risk fields unavailable when no runtime snapshot
-exists, even if a historical reference is available.
+`reference_failure` beside the status. The answer describes the historical
+reference only; the engine has no live risk state to report beside it.

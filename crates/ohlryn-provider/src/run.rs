@@ -1108,7 +1108,7 @@ pub fn run_resolved_variants(
             .with_timeframe(timeframe.clone());
             let shared = &analyzed[&analyzed_key(params, &analyzed_keys)];
             let result = backtester
-                .run_with_analyzed_data(&[(strategy.as_ref(), &config)], shared, None)
+                .run_with_analyzed_data(&[(strategy.as_ref(), &config)], shared)
                 .map_err(|error| error.to_string())?;
             let trades =
                 serde_json::to_string(&result.trades).map_err(|error| error.to_string())?;

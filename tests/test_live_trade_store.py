@@ -177,7 +177,7 @@ async def test_a_note_a_strategy_leaves_never_stops_the_fill_from_being_recorded
         custom_data={
             "grid_entry_time": pd.Timestamp(entered_at),
             "adjust_count": np.int64(3),
-            "risk_scale": np.float64(0.5),
+            "stake_ratio": np.float64(0.5),
             "enter_tag": "grid",
         }
     )
@@ -188,7 +188,7 @@ async def test_a_note_a_strategy_leaves_never_stops_the_fill_from_being_recorded
     (restored,) = await store.get_trades()
     assert restored.custom_data["grid_entry_time"] == entered_at.isoformat(timespec="microseconds")
     assert restored.custom_data["adjust_count"] == 3
-    assert restored.custom_data["risk_scale"] == 0.5
+    assert restored.custom_data["stake_ratio"] == 0.5
     assert restored.custom_data["enter_tag"] == "grid"
     store.close()
 

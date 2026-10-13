@@ -1,7 +1,6 @@
 # Hourly reference backtests
 
-A reference is a historical simulation for one configured strategy, not live
-RiskManager state. The producer is Vector; Ohlryn owns identity, market-data
+A reference is a historical simulation for one configured strategy. The producer is Vector; Ohlryn owns identity, market-data
 coverage and the Console reader. Deployment never starts a simulation in the
 Console process.
 
@@ -18,16 +17,15 @@ strategy IDs must be safe single path components. The document contains:
   instruments or dynamic universe selector, and a SHA-256 fingerprint of the
   simulation-relevant bot/strategy settings. Account, costs, capital allocation,
   execution, mark and liquidation settings participate. Credentials, physical
-  paths, live order enablement, verification receipt paths and RiskManager policy
-  do not. Dynamic registry membership is evidence, not the live selector identity.
+  paths, live order enablement and verification receipt paths do not. Dynamic registry membership is evidence, not the live selector identity.
 - `data_start` and `data_end` describe the actual candle coverage used by the run.
   `data_end` is the UTC **close boundary** of the last fully covered primary bar,
   never the time of the last trade. Per-series coverage records include venue,
   pair, timeframe, last open/close and completeness, including informative bars.
 - `generated_at` is publication time. `coverage` records acquisition/validation
   evidence and the requested as-of boundary; it cannot be inferred from trades.
-- `trades`, `equity_curve`, `trade_mdd` and optional `risk_managed_trades` retain
-  their existing shapes. A flat, complete run with no trades is valid.
+- `trades`, `equity_curve` and `trade_mdd` retain their existing shapes. A flat,
+  complete run with no trades is valid.
 - A failed refresh records its failure separately and exits nonzero. It does not
   replace a valid result with an apparently successful stale simulation.
   Publication uses an atomic file replacement.
@@ -125,11 +123,9 @@ live but not referenced until the next candidate.
 ## Console
 
 Performance shows reference trade count, realized maximum drawdown (`trade_mdd`),
-reference equity/peak, data coverage and generation times separately from live
-risk state/drawdown. Bot Detail keeps the existing reference trade overlay and
+reference equity/peak, data coverage and generation times. Bot Detail keeps the existing reference trade overlay and
 provides reference trades through the existing authenticated `/risk_status`
-query. No removed backtest execution routes return. A disabled RiskManager does
-not hide reference results. Rejected references show reasons and timestamps and
+query. No removed backtest execution routes return. Rejected references show reasons and timestamps and
 never contribute normal-looking performance or trade overlays.
 
 ## Synthetic migration regression

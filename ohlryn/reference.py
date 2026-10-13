@@ -1,7 +1,7 @@
 """Identity shared by reference producers and the Console consumer.
 
-References are historical simulations. Live risk policy and physical deployment
-paths are deliberately outside their identity; simulation settings are not.
+References are historical simulations. Physical deployment paths are
+deliberately outside their identity; simulation settings are not.
 """
 
 from __future__ import annotations
@@ -68,8 +68,7 @@ def build_reference_identity(
         event_timing=requirements.event_timing,
     )
     strategy.pop("live", None)
-    for key in ("verified_run", "risk_manager"):
-        strategy.pop(key, None)
+    strategy.pop("verified_run", None)
     if "instruments" in strategy:
         strategy["instruments"] = sorted(
             strategy["instruments"], key=lambda value: json.dumps(value, sort_keys=True)

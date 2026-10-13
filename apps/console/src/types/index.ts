@@ -343,16 +343,6 @@ export interface ManualReduceRequest {
     amount: number;
 }
 
-export interface RiskMissedTrade {
-    entry_date: string;
-    exit_date: string | null;
-    pair: string;
-    side: string;
-    entry_price: number;
-    exit_price: number | null;
-    pnl: number;
-}
-
 export interface RiskReferenceTrade {
     entry_date: string;
     exit_date: string | null;
@@ -368,11 +358,10 @@ export interface RiskReferenceTrade {
     fees: number;
     slippage: number;
     duration: number;  // seconds
-    flags: string[];  // 'blocked' | 'normal' | 'defensive' | 'simulated'
 }
 
 export interface RiskStatus {
-    availability?: { runtime: string; reference: 'available' | 'unavailable' | 'unverified' | 'mismatch' | 'stale' };
+    availability?: { reference: 'available' | 'unavailable' | 'unverified' | 'mismatch' | 'stale' };
     reference_reason?: string | null;
     reference_drawdown_pct?: number | null;
     reference_drawdown_basis?: string;
@@ -381,23 +370,9 @@ export interface RiskStatus {
     reference_identity?: { runtime_id: string; strategy_id: string; exchange: string; fingerprint: string } | null;
     reference_failure?: { attempted_at: string; reason: string } | null;
     strategy_id: string;
-    enabled: boolean | null;
-    state: 'normal' | 'defensive' | 'blocked' | 'disabled' | 'unavailable';
-    scale: number | null;
-    drawdown_pct: number | null;
-    equity: number | null;
-    peak: number | null;
     has_reference: boolean | null;
-    has_simulated: boolean | null;
     reference_trade_count: number | null;
-    missed_trade_count: number | null;
-    missed_trades: RiskMissedTrade[] | null;
-    defensive_trade_count: number | null;
     vanilla_trades?: RiskReferenceTrade[] | null;
-    simulated_trades?: RiskReferenceTrade[] | null;
     ref_data_end: string | null;
     ref_generated_at: string | null;
-    defensive_trigger_pct: number | null;
-    cb_trigger_pct: number | null;
-    cb_resume_pct: number | null;
 }

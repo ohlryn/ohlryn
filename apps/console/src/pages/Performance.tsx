@@ -4,12 +4,9 @@ import { useParams, Link } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
 import { getPerformance, getRiskStatus, getCostReconcileStatus } from '../services/api';
 import type { PerformanceData, PairPerformance, PeriodReturn, CumulativePnlPoint, RiskStatus, CostReconcileStatus } from '../types';
-import { RefreshCw, TrendingUp, TrendingDown, BarChart3, Trophy, AlertTriangle, Clock, Wallet, ShieldAlert, ChevronDown, Filter, X } from 'lucide-react';
+import { RefreshCw, TrendingUp, TrendingDown, BarChart3, Trophy, AlertTriangle, Clock, Wallet, ChevronDown, Filter, X } from 'lucide-react';
 import { AreaSeries, createChart, ColorType, CrosshairMode, LineSeries } from 'lightweight-charts';
 import type { IChartApi, ISeriesApi, SeriesType, UTCTimestamp } from 'lightweight-charts';
-import { RiskBadge } from '../components/RiskBadge';
-import { MddGauge } from '../components/MddGauge';
-import { mddColorClass } from '../utils/riskFormat';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { periodReturnPcts } from '../utils/periodReturns';
 import { getErrorMessage, isAbortError } from '../utils/errors';
@@ -165,7 +162,7 @@ export const Performance = () => {
                 if (!controller.signal.aborted) {
                     setRiskStatuses(previous => previous.map(status => ({
                         ...status, has_reference: false,
-                        availability: { runtime: 'unavailable', reference: 'unavailable' },
+                        availability: { reference: 'unavailable' },
                         reference_reason: 'reference-status-fetch-failed',
                     })));
                 }
@@ -724,51 +721,12 @@ export const Performance = () => {
                             </div>
                         )}
 
-                        {/* Risk Status — 하나의 섹션에 전략별 컴팩트 나열 */}
+                        {/* Reference backtests — 전략별 컴팩트 나열 */}
                         {riskStatuses.length > 0 && (
                             <section className="bg-surface border border-border-subtle rounded-xl p-4 space-y-3">
                                 <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Reference Backtests</h2>
                                 {riskStatuses.map(status => <ReferenceSummary key={status.strategy_id} status={status} />)}
                             </section>
-                        )}
-                        {riskStatuses.some(rs => rs.enabled === true) && (
-                            <div className="bg-surface border border-border-subtle rounded-xl p-4 shadow-card">
-                                <div className="flex items-center gap-2 mb-3">
-                                    <ShieldAlert className="w-4 h-4 text-blue-400" />
-                                    <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider">Circuit Breaker</h2>
-                                    <span className="text-[10px] text-blue-400/80 ml-auto">Account-wide · unaffected by filters</span>
-                                </div>
-                                <div className="space-y-3">
-                                    {riskStatuses.filter(rs => rs.enabled === true).map(rs => {
-                                        const missedPnl = rs.missed_trades?.reduce((sum, t) => sum + t.pnl, 0) ?? null;
-                                        return (
-                                            <div key={rs.strategy_id}>
-                                                {/* Strategy header: name + badge + MDD + ref */}
-                                                <div className="flex items-center gap-2 mb-1">
-                                                    <span className="text-[11px] text-gray-400 font-mono">{rs.strategy_id}</span>
-                                                    {rs.enabled && <RiskBadge status={rs} size="sm" />}
-                                                    <span className={`text-sm font-bold font-mono ${mddColorClass(rs.state)}`}>
-                                                        {rs.drawdown_pct === null ? 'Unavailable' : `${rs.drawdown_pct.toFixed(1)}%`}
-                                                    </span>
-
-                                                </div>
-                                                {/* Compact gauge */}
-                                                <MddGauge
-                                                    currentMdd={rs.drawdown_pct}
-                                                    defensiveTrigger={rs.defensive_trigger_pct ?? null}
-                                                    cbTrigger={rs.cb_trigger_pct ?? null}
-                                                />
-                                                {/* Missed PnL (blocked only) */}
-                                                {rs.state === 'blocked' && (rs.missed_trade_count ?? 0) > 0 && (
-                                                    <div className="mt-1.5 text-red-400 text-[10px]">
-                                                        🛑 {rs.missed_trade_count} missed{missedPnl !== null && missedPnl !== 0 && ` — ${missedPnl < 0 ? 'saved' : 'missed'} ${Math.abs(missedPnl).toFixed(2)}`}
-                                                    </div>
-                                                )}
-                                            </div>
-                                        );
-                                    })}
-                                </div>
-                            </div>
                         )}
 
                         {data.account_capital && (

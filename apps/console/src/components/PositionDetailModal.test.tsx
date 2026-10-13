@@ -34,21 +34,18 @@ describe('PositionDetailModal', () => {
         expect(screen.queryByText('Custom Data')).not.toBeInTheDocument();
     });
 
-    it('risk_pct/risk_scale은 Risk Management 섹션에 포맷팅되어 표시된다', () => {
+    it('risk_pct는 Risk Management 섹션에 포맷팅되어 표시된다', () => {
         // 시스템 키는 Custom Data가 아닌 Risk Management에서 의미 있는 라벨로 표시
         const pos: Position = {
             ...basePosition,
             custom_data: {
                 risk_pct: 0.015,
-                risk_scale: 0.5,
             },
         };
         render(<PositionDetailModal position={pos} onClose={() => {}} />);
         expect(screen.getByText('Risk Management')).toBeInTheDocument();
         expect(screen.getByText('Initial Risk')).toBeInTheDocument();
         expect(screen.getByText('1.50%')).toBeInTheDocument();
-        expect(screen.getByText('Risk Scale')).toBeInTheDocument();
-        expect(screen.getByText('50% Defensive')).toBeInTheDocument();
         // Custom Data 섹션에는 표시되지 않음 (시스템 키만 있으므로 섹션 자체가 없음)
         expect(screen.queryByText('Custom Data')).not.toBeInTheDocument();
     });

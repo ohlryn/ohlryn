@@ -207,7 +207,6 @@ def test_callback_domain_compatibility_imports_preserve_identity():
         "IStrategy",
         "ParameterContract",
         "Repository",
-        "RiskManager",
         "TradeExecutor",
     ):
         assert getattr(compatibility, name) is getattr(canonical, name)

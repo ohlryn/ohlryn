@@ -69,7 +69,6 @@ from ohlryn.strategy.schedule_metadata import (
     resolve_parameter_contracts,
     runtime_only_schedule_keys,
 )
-from ohlryn.strategy.services import RiskManager
 from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger(__name__)
@@ -264,7 +263,6 @@ class Backtester:
         fx_conversion: FxConversionSpec | None = None,
         portfolio_margin: bool = False,
         data_provider: HistoricalDataSource | None = None,
-        risk_manager: RiskManager | None = None,
         pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
         strategy_cost_models: Mapping[str, CostModelSpec] | None = None,
     ):
@@ -274,7 +272,6 @@ class Backtester:
         self.strategy_runs = strategy_runs
         self.end_date = end_date
         self.start_date = start_date
-        self.risk_manager = risk_manager
         margin_mode = MarginPolicy(margin_mode)
         if account_margin is not None and account_margin.policy is not margin_mode:
             raise ValueError("account_margin policy must match margin_mode")
@@ -497,7 +494,6 @@ class Backtester:
         self.account_margin = self.executor.account_margin
         for strategy in self.strategies:
             strategy.executor = self.executor
-            strategy.risk_manager = self.risk_manager
 
         for i, strategy_run in enumerate(strategy_runs):
             sid = strategy_run.strategy_id or f"strategy_{i}"
@@ -771,7 +767,6 @@ class Backtester:
         price: float,
         strategy_id: str | None = None,
         tag: str | None = None,
-        risk_scale: float = 1.0,
         stake_amount: float | None = None,
         quantity: float | None = None,
     ) -> Trade | None:
@@ -787,8 +782,6 @@ class Backtester:
         if stake_amount is None or pd.isna(stake_amount) or np.isinf(stake_amount):
             logger.info("%s: %s stake_amount is None or nan: %s", current_time, pair, stake_amount)
             return None
-        if risk_scale != 1.0:
-            stake_amount *= risk_scale
 
         # The account as this entry was sized against it, read before the
         # entry's own fee moves the cash.
@@ -816,8 +809,6 @@ class Backtester:
             trade.entry_account_capital = account_capital
             trade.entry_account_unrealized_pnl = account_unrealized
             trade.entry_capital_weight = capital_weight
-            if risk_scale != 1.0:
-                trade.set_custom_data("risk_scale", risk_scale)
             custom_stop_loss = await strategy.custom_stop_loss(
                 current_time=current_time,
                 trade=trade,
@@ -1849,27 +1840,6 @@ class Backtester:
                 bool(liquidated_this_candle) or self._cross_liquidation_pending
             )
 
-            # A risk manager in close-on-trigger mode flattens immediately.
-            if self.risk_manager:
-                for pair in self.pairs:
-                    for strategy_id in self.pair_strategies.get(pair, []):
-                        if self.risk_manager.should_close_positions(strategy_id, current_time):
-                            position = self.executor.get_position(pair, strategy_id=strategy_id)
-                            if (
-                                position
-                                and pair in active_market_keys
-                                and order_eligible(
-                                    self.strategy_session_map[(pair, strategy_id)], current_utc
-                                )
-                            ):
-                                await self.close_position(
-                                    pair=pair,
-                                    price=prices[pair],
-                                    current_time=current_time,
-                                    strategy_id=strategy_id,
-                                    tag="cb_close",
-                                )
-
             # Stop losses for all existing positions resolve before any pair can
             # create or increase exposure. This keeps the stage order candle-wide,
             # which matters when a later cross-margin recheck affects other pairs.
@@ -2019,19 +1989,10 @@ class Backtester:
                                     low_price,
                                     high_price,
                                 )
-                                _risk_scale = (
-                                    self.risk_manager.get_entry_scale(strategy_id, current_time)
-                                    if self.risk_manager
-                                    else 1.0
-                                )
-                                if (
-                                    signal_price is not None
-                                    and _risk_scale > 0.0
-                                    and await strategy.confirm_trade_entry(
-                                        current_time=current_time,
-                                        pair=pair,
-                                        side=PositionSide.LONG,
-                                    )
+                                if signal_price is not None and await strategy.confirm_trade_entry(
+                                    current_time=current_time,
+                                    pair=pair,
+                                    side=PositionSide.LONG,
                                 ):
                                     entry_tag = long_signal.tag if long_signal.tag else enter_tag
                                     if signal_price == target_price:
@@ -2062,7 +2023,6 @@ class Backtester:
                                             price=signal_price,
                                             strategy_id=strategy_id,
                                             tag=entry_tag,
-                                            risk_scale=_risk_scale,
                                         )
                                     )
                                     if trade:
@@ -2092,19 +2052,10 @@ class Backtester:
                                     low_price,
                                     high_price,
                                 )
-                                _risk_scale = (
-                                    self.risk_manager.get_entry_scale(strategy_id, current_time)
-                                    if self.risk_manager
-                                    else 1.0
-                                )
-                                if (
-                                    signal_price is not None
-                                    and _risk_scale > 0.0
-                                    and await strategy.confirm_trade_entry(
-                                        current_time=current_time,
-                                        pair=pair,
-                                        side=PositionSide.SHORT,
-                                    )
+                                if signal_price is not None and await strategy.confirm_trade_entry(
+                                    current_time=current_time,
+                                    pair=pair,
+                                    side=PositionSide.SHORT,
                                 ):
                                     entry_tag = short_signal.tag if short_signal.tag else enter_tag
                                     if signal_price == target_price:
@@ -2135,7 +2086,6 @@ class Backtester:
                                             price=signal_price,
                                             strategy_id=strategy_id,
                                             tag=entry_tag,
-                                            risk_scale=_risk_scale,
                                         )
                                     )
                                     if trade:
@@ -2349,14 +2299,6 @@ class Backtester:
                     ):
                         continue
 
-                    _risk_scale = (
-                        self.risk_manager.get_entry_scale(strategy_id, current_time)
-                        if self.risk_manager
-                        else 1.0
-                    )
-                    if _risk_scale == 0.0:
-                        continue
-
                     if not await strategy.confirm_trade_entry(
                         current_time=current_time,
                         pair=candidate.pair,
@@ -2371,7 +2313,6 @@ class Backtester:
                         price=candidate.entry_price,
                         strategy_id=strategy_id,
                         tag=candidate.tag,
-                        risk_scale=_risk_scale,
                     )
                     if trade:
                         open_count += 1

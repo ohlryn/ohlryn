@@ -17,7 +17,7 @@ process lifecycle be tested without a strategy at all.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Protocol
@@ -126,9 +126,6 @@ class LiveContext:
     #: symbol. A handler asks this rather than the venue, because the venue
     #: nets and cannot say whose a position is.
     ledger: LivePositionLedger
-    #: None means no risk service. A missing strategy in an enabled service
-    #: has no admission. Portfolio sizing consumes this once for every slot.
-    entry_scales: Mapping[str, float] | None = None
 
 
 class TickHandler(Protocol):

@@ -38,7 +38,7 @@ and closed signal data again on restart. A later cycle can admit a new target.
 The strategy's `portfolio_snapshot` exposes the bound target to its callbacks. Independent signal
 entries/exits, `rank_candidates`, `custom_exit`, and `adjust_trade_position` do not
 drive execution in this mode; the portfolio owns their diff. Stop loss, take
-profit, liquidation, and account risk controls still apply, including when target
+profit, liquidation, and safety-control still apply, including when target
 validation or universe analysis fails.
 
 Override `portfolio_rebalance_due(current_time)` to restrict when a new transaction
@@ -49,7 +49,7 @@ halted targets remain protected from automatic refills. The schedule gate does
 not authorize an operator order; manual entry uses the existing explicit controls.
 
 Live snapshots `account.total_equity * capital_weight` once, then uniformly
-scales all slots to available margin and the risk entry scale. Unrealized PnL is
+scales all slots to available margin. Unrealized PnL is
 already in total equity. Exchange quantity rounding and minimums are checked for
 all targets and all known close/reduce deltas before the first rebalance order.
 A protective exit can still interrupt an inadmissible rebalance. The backtest

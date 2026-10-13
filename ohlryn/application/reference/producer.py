@@ -657,8 +657,7 @@ def refresh_bot(
     """Refresh each strategy independently; preserve last success on any failure.
 
     A single as-of instant bounds every source. Native account/cost/parameter
-    settings are retained; removing RiskManager produces the vanilla reference.
-    The native engine applies capital_weight to account cash itself.
+    settings are retained. The native engine applies capital_weight to account cash itself.
 
     On Binance, a wide universe's funding in one refresh shares a single bulk
     read of the current month (``BinanceFundingBatch``): asking pair by pair
@@ -758,7 +757,6 @@ def _refresh_bot(
                 continue
             native = deepcopy(document)
             native["strategies"] = [deepcopy(strategy)]
-            native["strategies"][0].pop("risk_manager", None)
             venue = document["venue"]["exchange"]
             if native["data"]["exchange"] != venue:
                 raise ValueError("bot-data-venue-mismatch")
@@ -1037,7 +1035,6 @@ def _refresh_bot(
                 "equity_curve": equity,
                 "trade_mdd": mdd,
                 "vanilla_trade_count": len(trades),
-                "risk_managed_trades": [],
             }
             status, reason = assess_reference(artifact, identity, now=published_at)
             if status != "available":

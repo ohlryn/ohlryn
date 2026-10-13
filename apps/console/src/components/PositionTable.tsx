@@ -101,11 +101,6 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                                                     External
                                                 </span>
                                             )}
-                                            {pos.custom_data?.risk_scale != null && (pos.custom_data.risk_scale as number) < 1.0 && (
-                                                <span className="text-[10px] font-normal px-1 py-0.5 rounded bg-yellow-500/15 text-yellow-400 border border-yellow-500/20">
-                                                    {(pos.custom_data.risk_scale as number) * 100 | 0}% Def
-                                                </span>
-                                            )}
                                         </div>
                                     </td>
                                     <td className="px-3 py-1.5">

@@ -11,7 +11,6 @@ interface SortableBotItemProps {
     isSelected: boolean;
     isRunning: boolean;
     position?: Position;
-    riskState?: 'normal' | 'defensive' | 'blocked' | 'no-ref' | 'disabled' | 'unavailable';
     onClick: () => void;
 }
 
@@ -22,7 +21,6 @@ export const SortableBotItem = ({
     isSelected,
     isRunning,
     position,
-    riskState,
     onClick,
 }: SortableBotItemProps) => {
     const {
@@ -47,15 +45,7 @@ export const SortableBotItem = ({
                 "group w-full text-left pl-8 pr-3.5 py-3 rounded-lg flex justify-between items-center transition-all relative cursor-pointer",
                 isDragging && "opacity-50 z-50",
                 isSelected
-                    ? riskState === 'blocked'
-                        ? "bg-red-500/10 text-red-400 border border-red-500/25"
-                        : riskState === 'defensive'
-                        ? "bg-yellow-500/10 text-yellow-400 border border-yellow-500/25"
-                        : riskState === 'normal'
-                        ? "bg-green-500/10 text-green-400 border border-green-500/25"
-                        : riskState === 'no-ref'
-                        ? "bg-gray-500/10 text-gray-400 border border-gray-500/25"
-                        : "bg-blue-500/15 text-blue-400 border border-blue-500/25 shadow-glow-sm"
+                    ? "bg-blue-500/15 text-blue-400 border border-blue-500/25 shadow-glow-sm"
                     : "hover:bg-surface-elevated text-gray-400 hover:text-gray-200 border border-transparent"
             )}
             onClick={onClick}
@@ -72,12 +62,6 @@ export const SortableBotItem = ({
             >
                 <GripVertical className="w-3.5 h-3.5 text-gray-500" />
             </span>
-
-            {/* Risk dot: normal=green, defensive=yellow, blocked=red, no-ref=gray */}
-            {riskState === 'normal' && <span className="absolute left-[15px] top-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-green-400" />}
-            {riskState === 'defensive' && <span className="absolute left-[15px] top-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-yellow-400" />}
-            {riskState === 'blocked' && <span className="absolute left-[15px] top-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-red-400" />}
-            {(riskState === 'no-ref' || riskState === 'unavailable') && <span className="absolute left-[15px] top-1/2 -translate-y-1/2 w-1.5 h-1.5 rounded-full bg-gray-500" />}
 
             {/* Side + Name */}
             <span className={clsx(

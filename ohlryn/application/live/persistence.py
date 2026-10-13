@@ -35,7 +35,7 @@ from typing import Any, get_args, get_origin
 from uuid import uuid4
 
 from ohlryn.application.live.errors import LiveRuntimeLockError
-from ohlryn.live import ExecutionCheckpoint, ExecutionEvent
+from ohlryn.live import ExecutionCheckpoint, ExecutionEvent, ExecutionOrderSnapshot
 
 CHECKPOINT_FILE = "checkpoint.json"
 EVENT_LOG_FILE = "events.jsonl"
@@ -45,6 +45,17 @@ LOCK_FILE = "live.lock"
 #: never changed, so it is read past: refusing it would stop the bot from
 #: starting on the first run after an upgrade.
 _IGNORED_CHECKPOINT_FIELDS = ("version",)
+
+#: Fields the contract has dropped that a checkpoint written by an earlier
+#: engine still carries. Read and discarded, so a run stopped on that engine
+#: starts again on this one; any other unknown field is still refused. They
+#: held an entry scale from a live risk service, which the engine no longer
+#: has. Nothing is written in their place, and an earlier engine reads their
+#: absence as the defaults it had for them.
+_RETIRED_FIELDS: dict[type, frozenset[str]] = {
+    ExecutionOrderSnapshot: frozenset({"risk_scale", "risk_scale_eligible"}),
+    ExecutionEvent: frozenset({"risk_scale", "risk_scale_eligible"}),
+}
 
 
 class FileExecutionRepository:
@@ -278,7 +289,7 @@ def _decode(target: Any, value: Any) -> Any:
         hints = typing.get_type_hints(target)
         declared = {field.name: field for field in fields(target)}
         names = set(declared)
-        unknown = sorted(set(value) - names)
+        unknown = sorted(set(value) - names - _RETIRED_FIELDS.get(target, frozenset()))
         if unknown:
             raise ValueError(f"stored {target.__name__} has an unknown field: {unknown[0]}")
         missing = sorted(

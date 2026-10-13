@@ -20,7 +20,6 @@ use ohlryn_engine::backtester::{
     RequiredHistoryBars, StrategyConfig,
 };
 use ohlryn_engine::data::{merge_informative_pair, DataFrame, FundingRateData};
-use ohlryn_engine::risk_manager::RiskManager;
 use ohlryn_engine::portfolio::{PortfolioContext, PortfolioData, PortfolioWeight, RebalanceSchedule, TargetDecision};
 use ohlryn_engine::quantity::QuantityRule;
 use ohlryn_engine::strategy::{
@@ -447,34 +446,6 @@ fn dataframe(columns: &Value, signals: &Value, raw: bool) -> DataFrame {
     frame
 }
 
-/// The Rust half of the Python `_ScriptedRisk`: answers from the clock alone.
-struct ScriptedRisk {
-    epoch_ms: i64,
-    close_at_hours: Vec<i64>,
-    scale_windows: Vec<(i64, i64, f64)>,
-}
-
-impl ScriptedRisk {
-    fn hours(&self, current_time: i64) -> f64 {
-        (current_time - self.epoch_ms) as f64 / HOUR_MS as f64
-    }
-}
-
-impl RiskManager for ScriptedRisk {
-    fn should_close_positions(&self, _strategy_id: &str, current_time: i64) -> bool {
-        let hours = self.hours(current_time);
-        self.close_at_hours.iter().any(|&at| at as f64 == hours)
-    }
-
-    fn get_entry_scale(&self, _strategy_id: &str, current_time: i64) -> f64 {
-        let hours = self.hours(current_time);
-        self.scale_windows
-            .iter()
-            .find(|&&(start, end, _)| start as f64 <= hours && hours < end as f64)
-            .map_or(1.0, |&(_, _, scale)| scale)
-    }
-}
-
 fn run(scenario: &Value) -> BacktestResult {
     let config = &scenario["config"];
     let margin_mode = match config["margin_mode"].as_str().unwrap() {
@@ -607,25 +578,10 @@ fn run(scenario: &Value) -> BacktestResult {
         }
         strategy.restore_schedule_params();
     }
-    let risk = match &config["risk"] {
-        Value::Null => None,
-        rules => Some(ScriptedRisk {
-            epoch_ms,
-            close_at_hours: integers(&rules["close_at_hours"]),
-            scale_windows: rules["scale_windows"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|window| {
-                    (window[0].as_i64().unwrap(), window[1].as_i64().unwrap(), window[2].as_f64().unwrap())
-                })
-                .collect(),
-        }),
-    };
     Backtester::new(backtest_config)
         .with_funding_series(funding)
         .with_quantity_rules(quantity_rules)
-        .run_analyzed(&pairing, &analyzed, variants, risk.as_ref().map(|risk| risk as &dyn RiskManager))
+        .run_analyzed(&pairing, &analyzed, variants)
         .expect("the scenario runs")
 }
 

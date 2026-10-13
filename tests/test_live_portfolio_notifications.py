@@ -12,6 +12,16 @@ from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import LiveExecutionCoordinator, OrderSide
 
 
+async def interrupt(run):
+    """Halt the running target as a protective stop does, then tick once."""
+
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    target = PortfolioTarget.parse(run.driver._portfolio.state["target"])
+    await run.driver._portfolio.halt(run.context(), target, "protective stop interrupted target")
+    await run.tick()
+
+
 async def test_twenty_rebalance_fills_emit_one_summary_and_one_late_fee_followup(tmp_path):
     messages = []
     store = SqliteTradeStore(tmp_path / "trades.db")
@@ -116,8 +126,7 @@ async def test_split_fills_count_only_current_realized_increments_and_one_order_
         )
         close_job = next(job for job in jobs if job.venue_order_id == order.order_id)
         assert await store.commission_expected_quantity(close_job) == 2.0
-        run.entry_scales = {"portfolio": 0.0}  # report the realized close even on interruption
-        await run.tick()
+        await interrupt(run)  # report the realized close even on interruption
         await adapter.process_pending()
         assert len(messages) == 1
         assert "리밸런싱 미완료" in messages[0] and "실현손익 30 USDT" in messages[0]
@@ -334,7 +343,7 @@ async def test_partial_entry_history_survives_disk_restart_without_duplicate_dis
         restored.store.close()
 
 
-async def test_unequal_weights_use_allocated_capital_and_common_risk_scale(tmp_path, monkeypatch):
+async def test_unequal_weights_use_allocated_capital(tmp_path, monkeypatch):
     from test_live_portfolio import PAIRS, PortfolioStrategy
 
     from ohlryn.models.trade import PositionSide
@@ -352,7 +361,6 @@ async def test_unequal_weights_use_allocated_capital_and_common_risk_scale(tmp_p
     messages = []
     store = SqliteTradeStore(tmp_path / "trades.db")
     run = Run(store=store)
-    run.entry_scales = {"portfolio": 0.5}
     adapter = notifier(tmp_path, run.clock, messages)
     run.coordinator = LiveExecutionCoordinator(
         run.venue,
@@ -369,7 +377,7 @@ async def test_unequal_weights_use_allocated_capital_and_common_risk_scale(tmp_p
         run.clock.set(run.now + timedelta(seconds=10))
         await adapter.process_pending()
         assert len(messages) == 1
-        assert "목표 2.5%" in messages[0] and "목표 7.5%" in messages[0]
+        assert "목표 5%" in messages[0] and "목표 15%" in messages[0]
         assert "전략 배정 자본 · 목표 증거금" in messages[0]
     finally:
         adapter._journal.close()
@@ -442,8 +450,7 @@ async def test_permanent_halt_receives_one_late_aggregate_fee_confirmation(tmp_p
         await run.seed("OLD/USDT:USDT", 2)
         await run.start()
         await run.tick()
-        run.entry_scales = {"portfolio": 0.0}
-        await run.tick()
+        await interrupt(run)
         await adapter.process_pending()
         assert len(messages) == 1 and "실현손익 2 USDT" in messages[0]
         await confirm_fee(store, run.clock, amount=0.5)
@@ -533,8 +540,7 @@ async def test_halted_ack_close_reports_late_realized_pnl_and_fee_after_journal_
         await run.start()
         await run.tick()
         close = next(iter(run.venue.orders.values()))
-        run.entry_scales = {"portfolio": 0.0}
-        await run.tick()
+        await interrupt(run)
         await adapter.process_pending()
         assert len(messages) == 1
         assert "수수료 미확인" in messages[0] and "차감 후" not in messages[0]
@@ -609,8 +615,7 @@ async def test_late_terminal_fill_changes_confirmed_primary_financials_once(tmp_
         await run.start()
         await run.tick()
         close = next(iter(run.venue.orders.values()))
-        run.entry_scales = {"portfolio": 0.0}
-        await run.tick()
+        await interrupt(run)
         for quantity, fee in ((1.0, 0.5), (1.5, 0.75)):
             delta = 1 if quantity == 1 else 0.5
             run.venue._apply_fill(close.symbol, close.side, delta, 110)

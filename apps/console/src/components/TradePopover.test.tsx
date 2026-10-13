@@ -30,7 +30,7 @@ describe('live popover slippage', () => {
             pair: trade.pair, side: trade.side, entry_price: 99, exit_price: 100,
             entry_date: trade.entry_time, exit_date: trade.exit_time,
             pnl: 1, pnl_pct: 1, amount: 1, stake_amount: 99, leverage: 1,
-            fees: 0, slippage: 2, duration: 3600, flags: [],
+            fees: 0, slippage: 2, duration: 3600,
         };
         render(<TradePopover data={{ type: 'bt', trade: backtest }} x={0} y={0} onClose={() => {}} />);
         expect(screen.getByText('Fees / Slip').parentElement).toHaveTextContent('0.00 / 2.00');

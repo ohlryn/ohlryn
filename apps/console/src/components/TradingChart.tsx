@@ -5,7 +5,7 @@ import type { Candle, ChartsConfig, TradeHistory, GridOrder, Position, Order, Ri
 import { shouldApplyLiveKline, type LiveKline } from '../utils/liveKline';
 import { toLineWidth, dedupeByTime } from '../utils/chart';
 
-export type ReferenceMode = 'none' | 'fullbt' | 'simulated';
+export type ReferenceMode = 'none' | 'fullbt';
 
 interface TradingChartProps {
     data: Candle[];
@@ -672,17 +672,15 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                 const entryTimeSeconds = new Date(trade.entry_time).getTime() / 1000;
                 let exitTimeSeconds: number | null = null;
                 const color = sideColor(trade.side);
-                const riskScale = trade.custom_data?.risk_scale as number | undefined;
-                const isDefTrade = riskScale != null && riskScale < 1.0;
 
                 const snappedEntryTime = findCandleTime(entryTimeSeconds);
                 if (snappedEntryTime) {
                     result.push({
                         time: snappedEntryTime,
                         position: trade.side === 'LONG' ? 'belowBar' : 'aboveBar',
-                        color: isDefTrade ? '#fbbf24' : color,
+                        color,
                         shape: trade.side === 'LONG' ? 'arrowUp' : 'arrowDown',
-                        text: `${isDefTrade ? '◆ Def ' : ''}${trade.side === 'LONG' ? 'L' : 'S'} @${fmtP(trade.entry_price)}`,
+                        text: `${trade.side === 'LONG' ? 'L' : 'S'} @${fmtP(trade.entry_price)}`,
                         size: 1,
                     });
                 }
@@ -799,11 +797,10 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             }
         });
 
-        // 4. Reference Trade Markers (vanilla BT or simulated BT overlay)
-        // Pastel colors for BT (lighter than live), gray for blocked
+        // 4. Reference Trade Markers (the reference backtest overlay)
+        // Pastel colors for BT (lighter than live)
         const BT_LONG_COLOR = '#81c8be';
         const BT_SHORT_COLOR = '#f5a0a0';
-        const BT_BLOCKED_COLOR = '#9ca3af';
 
         if (referenceMode !== 'none' && referenceTrades && referenceTrades.length > 0) {
             // diffOnly: build live trade entry times for matching detection
@@ -818,7 +815,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             const recentRef = referenceTrades.slice(-REFERENCE_TRADE_LIMIT);
             recentRef.forEach(trade => {
                 // diffOnly: skip ref trades that match a live trade (±1 candle, same side)
-                if (diffOnly && !trade.flags.includes('blocked')) {
+                if (diffOnly) {
                     const refEntryTime = new Date(trade.entry_date).getTime() / 1000;
                     const refSide = trade.side === 'LONG' ? 'LONG' : 'SHORT';
                     const hasMatch = liveEntryTimes.some(lt =>
@@ -826,21 +823,16 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                     );
                     if (hasMatch) return;
                 }
-                const isBlocked = trade.flags.includes('blocked');
-                const isDefensive = trade.flags.includes('defensive');
                 const isLong = trade.side === 'LONG';
                 const sideAbbr = isLong ? 'L' : 'S';
 
-                // Color: blocked=gray, defensive entry=pastel yellow, else pastel side color
-                // Exit: PnL-based pastel (profit=light green, loss=light red)
-                const sideColorBt = isLong ? BT_LONG_COLOR : BT_SHORT_COLOR;
-                const entryColor = isBlocked ? BT_BLOCKED_COLOR : isDefensive ? '#fde68a' : sideColorBt;
-                const exitColor = isBlocked ? BT_BLOCKED_COLOR : (trade.pnl >= 0 ? '#81c8be' : '#f5a0a0');
-                const entryShape = isBlocked ? 'circle' : (isLong ? 'arrowUp' : 'arrowDown');
-                const exitShape = isBlocked ? 'circle' : (isLong ? 'arrowDown' : 'arrowUp');
-                // Text prefix (◆ for defensive)
-                const tag = isBlocked ? 'BT·Blk' : isDefensive ? '◆ BT·Def' : 'BT';
-                const size = isBlocked ? 0.5 : 0.7;
+                // Entry: pastel side color. Exit: PnL-based pastel (profit=light green, loss=light red)
+                const entryColor = isLong ? BT_LONG_COLOR : BT_SHORT_COLOR;
+                const exitColor = trade.pnl >= 0 ? '#81c8be' : '#f5a0a0';
+                const entryShape = isLong ? 'arrowUp' : 'arrowDown';
+                const exitShape = isLong ? 'arrowDown' : 'arrowUp';
+                const tag = 'BT';
+                const size = 0.7;
                 // Position: opposite of live markers to avoid overlap
                 const entryPos = isLong ? 'aboveBar' : 'belowBar';
                 const exitPos = isLong ? 'belowBar' : 'aboveBar';
