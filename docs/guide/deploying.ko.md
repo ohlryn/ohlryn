@@ -68,6 +68,20 @@ live bot을 시작하거나 거래소에 접속하거나 배포하지 않는다.
 이후 후보에 쓸 엔진을 업데이트하려면 설치된 CLI를 업그레이드하고 새 후보를
 빌드한다. 기존 후보에는 봉인된 엔진과 의존성이 그대로 남는다. Apply는 재빌드하지 않는다.
 
+호스트는 기록된 target의 동일성과 실행 호환성을 별도로 검사한다.
+`platform_release` 또는 `platform_version`(커널 관측값)만 바뀌면 이전·현재 값을
+담은 `WARNING kernel observations changed`를 출력하고 launch·inspect·materialize를
+계속한다. Python 버전·구현·ABI·CPU·OS·플랫폼 태그 변경은 계속 거절한다.
+누락·알 수 없는·유효하지 않은 target 필드도 거절한다. Capsule·dependency·receipt의
+digest에는 원래 target을 유지하며 커널 변경 때문에 문서를 다시 봉인하지 않는다.
+Materialize/inspect는 payload·설치 의존성·wheel·launcher bytes를 계속 검증하고,
+restart는 기존 integrity-warning 정책을 유지한다.
+
+이 동작은 capsule 안에 포함된 bootstrap에 속한다. 운영자 CLI를 업그레이드해도
+기존 release의 불변 bootstrap은 교체되지 않는다. 커널 변경을 거절하는 이전
+bootstrap의 release에는 새 후보를 빌드해 명시적으로 배포해야 한다.
+저장된 capsule·receipt·launcher를 직접 수정하지 않는다.
+
 `local`은 **실행 위치**이며 paper 거래나 testnet이 아니다. 조립된 봇은 기본적으로
 주문이 enabled이고 실거래 endpoint를 사용한다. environment 파일이 `ACCOUNT=paper`라고
 적을 때만 paper 계좌에서 거래한다([전략 문서와 environment 파일](#전략-문서와-environment-파일)).

@@ -60,6 +60,62 @@ only their missing suffix. Failed queries never extend observation coverage,
 and changed file contents invalidate the evidence. No paid data acquisition is
 part of this change.
 
+## Checkpoint fallback memory
+
+When restore fails, the failure reason is retained as a string. The failed
+exception handler and session end before a fresh full run begins, and cycles
+are collected at that boundary. The old raw/analyzed frames, candle cache and
+timeline must not remain reachable through the exception traceback. A reference
+holds its previous checkpoint in the existing compact `BacktestCheckpoint`
+representation; its decoded continuation belongs to the engine session. After
+planning and flat-point selection, the producer keeps only previous refresh
+metadata, plus any performance prefix a flat restart actually needs. Publication
+still writes the checkpoint before the reference marker and retains the previous
+successful generation when calculation fails. Stored JSON and result precision
+are unchanged.
+
+Local measurements on 2026-10-14 used CPython 3.12.6 on macOS, three synthetic
+instruments with 2400 hourly candles and 24 indicator columns each, and a 2300-bar
+checkpoint. One historical close was revised. Each row has two sequential runs
+in fresh processes. RSS/USS were sampled every 10 ms; tracemalloc measures Python
+allocations separately. Peaks include adapter execution and atomic checkpoint
+and performance JSON serialization. All values below are MiB.
+
+| Source and mode | RSS peak | USS peak | Python traced peak |
+| --- | --- | --- | --- |
+| Baseline full | 175.22–175.94 | 134.34–138.34 | 19.01 |
+| Baseline fallback | 189.33–190.97 | 150.88–152.58 | 33.40 |
+| Traceback/session fix only, fallback | 157.61–190.34 | 120.19–145.42 | 29.79 |
+| All fixes, full | 173.42–175.22 | 137.62–139.42 | 19.00 |
+| All fixes, fallback | 176.42–182.33 | 126.83–134.39 | 21.51 |
+| All fixes, resume | 181.38–182.45 | 137.44–144.55 | 30.38 |
+
+At the fallback boundary, baseline retained one session, three raw frames,
+three analyzed frames, three source frames and one candle cache; all were gone
+with the fix. Frame footprints were 345996 / 2016000 / 403200 bytes respectively;
+these are logical sizes and may share allocations. Dropping previous performance
+released about 1.64 MiB of traced allocations. The saved checkpoint was 2610099
+bytes and reference was 800327 bytes on disk. New decoded continuation/history,
+serialization and native allocators remain costs; a successful resume also needs
+its previous continuation while restoring. RSS varied substantially even when
+traced allocations matched. This reduced local fixture does not establish that
+the production OOM is resolved or predict an AWS memory limit.
+The weekly audit's simultaneous resumed/full results and production-sized
+checkpoint peaks were not measured here.
+
+The [measurement record](measurements/reference-memory-2026-10-14.json) pins the
+baseline and records every trial. The final profile models the producer's
+metadata-only handoff with `--drop-previous-performance`; a real `refresh_bot`
+regression separately verifies that lifetime. Reproduce with a fresh fixture
+directory and pass a frozen source directory as `--source-root` for a baseline:
+
+```bash
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --prepare
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode full --output /tmp/ohlryn-memory-full.json
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode fallback --drop-previous-performance --output /tmp/ohlryn-memory-fallback.json
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode resume --drop-previous-performance --output /tmp/ohlryn-memory-resume.json
+```
+
 ## Flat point
 
 `refresh.flat_point` records where a later refresh could restart rather than

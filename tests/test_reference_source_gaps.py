@@ -230,6 +230,43 @@ def test_a_daily_refresh_resumes_across_the_venues_holes(refresh):
     assert audited["refresh"]["checkpoint_available"] is True
 
 
+def test_refresh_releases_previous_performance_before_running_engine(refresh, monkeypatch):
+    import gc
+    import weakref
+
+    import ohlryn.application.reference.producer as producer
+
+    refresh(200)
+    previous = []
+    original_read = producer._read_reference
+    original_execute = producer.execute_reference
+
+    class ObservedArtifact(dict):
+        pass
+
+    def read(path):
+        original = original_read(path)
+        if original is None:
+            return None
+        artifact = ObservedArtifact(original)
+        previous.append(weakref.ref(artifact))
+        return artifact
+
+    def execute(*args, **kwargs):
+        gc.collect()
+        assert previous and all(ref() is None for ref in previous)
+        return original_execute(*args, **kwargs)
+
+    monkeypatch.setattr(producer, "_read_reference", read)
+    monkeypatch.setattr(producer, "execute_reference", execute)
+    resumed, artifact = refresh(201)
+    monkeypatch.setattr(producer, "_read_reference", original_read)
+    monkeypatch.setattr(producer, "execute_reference", original_execute)
+    _, full = refresh(201, reference="replayed")
+    assert resumed.state == "RESUME_SUCCESS"
+    assert _published(artifact) == _published(full)
+
+
 def test_a_portfolio_strategy_refresh_resumes_and_passes_its_weekly_audit(portfolio_refresh):
     first, artifact = portfolio_refresh(200)
     assert first.state == "FULL_SUCCESS", first.reason

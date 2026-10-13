@@ -13,6 +13,113 @@ pytestmark = [pytest.mark.network, pytest.mark.integration]
 wheel = partial(_wheel, dependencies=(INDEX_DEPENDENCY,))
 
 
+def _host_with_target(result, changes, *arguments):
+    """Run the shipped, byte-checked bootstrap with a different OS probe."""
+    import shlex
+    from pathlib import Path
+
+    command = shlex.split(Path(result["python"]).read_text().split("\n", 1)[1])[1:-1]
+    code = command.index("-c") + 1
+    command[code] = (
+        "import sys;sys.path.insert(0,sys.argv[1]);import bootstrap.target as target;"
+        "original=target.runtime_target;"
+        f"target.runtime_target=lambda:original() | {changes!r};\n" + command[code]
+    )
+    command = command[: command.index("launch")] + list(arguments)
+    return subprocess.run(command, capture_output=True, text=True)
+
+
+def test_kernel_drift_restarts_and_inspects_existing_release_without_rewriting_it(tmp_path):
+    from pathlib import Path
+
+    from ohlryn.deployment import materialize_capsule
+
+    source, manifest = capsule(tmp_path)
+    root = tmp_path / "runtime"
+    result = materialize_capsule(source, root, expected_digest=manifest["digest"])
+    release = Path(result["release"])
+    before = {name: (release / name).read_bytes() for name in ("capsule.json", "receipt.json")}
+    changes = {"platform_release": "new-kernel", "platform_version": "new-build"}
+    for arguments in (
+        (
+            "launch",
+            "--release",
+            str(release),
+            "--digest",
+            manifest["digest"],
+            "--kind",
+            "python",
+            "--",
+            "-c",
+            "import ohlryn;print(ohlryn.LABEL)",
+        ),
+        ("inspect", "--release", str(release), "--digest", manifest["digest"]),
+        (
+            "materialize",
+            "--capsule",
+            str(source),
+            "--root",
+            str(root),
+            "--digest",
+            manifest["digest"],
+            "--uv",
+            "uv",
+        ),
+    ):
+        restarted = _host_with_target(result, changes, *arguments)
+        assert restarted.returncode == 0, restarted.stderr
+        assert "kernel" in restarted.stderr
+        for field, value in changes.items():
+            assert field in restarted.stderr
+            assert manifest["dependencies"]["target"][field] in restarted.stderr
+            assert value in restarted.stderr
+        assert "release integrity check failed" not in restarted.stderr
+    assert {name: (release / name).read_bytes() for name in before} == before
+    cold = _host_with_target(
+        result,
+        changes,
+        "materialize",
+        "--capsule",
+        str(source),
+        "--root",
+        str(tmp_path / "cold"),
+        "--digest",
+        manifest["digest"],
+        "--uv",
+        "uv",
+    )
+    assert cold.returncode == 0, cold.stderr
+    assert json.loads(cold.stdout)["receipt"]["target"] == manifest["dependencies"]["target"]
+    clean = subprocess.run([result["python"], "-c", "pass"], capture_output=True, text=True)
+    assert clean.returncode == 0 and clean.stderr == ""
+
+
+def test_restart_rejects_every_non_kernel_target_change_and_unknown_fields(tmp_path):
+    from ohlryn.deployment import materialize_capsule
+
+    source, manifest = capsule(tmp_path)
+    result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
+    target = manifest["dependencies"]["target"]
+    for field in [*(target.keys() - {"platform_release", "platform_version"}), "unknown"]:
+        failed = _host_with_target(
+            result,
+            {field: "incompatible"},
+            "launch",
+            "--release",
+            result["release"],
+            "--digest",
+            manifest["digest"],
+            "--kind",
+            "python",
+            "--",
+            "-c",
+            "print('executed')",
+        )
+        assert failed.returncode != 0, field
+        assert "target interpreter/ABI/platform differs" in failed.stderr
+        assert "executed" not in failed.stdout
+
+
 def capsule(tmp_path, label="first"):
     from ohlryn.deployment import EngineWheel, build_capsule, read_artifact, runtime_target
 

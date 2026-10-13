@@ -101,6 +101,17 @@ def audit_due(artifact: dict | None, moment: datetime) -> bool:
         return True
 
 
+def _read_checkpoint(path: Path):
+    from ohlryn.backtest.engine import BacktestCheckpoint
+
+    contents = path.read_text()
+    if not isinstance(json.loads(contents), dict):
+        raise ValueError("checkpoint_not_object")
+    # The engine decodes the continuation when it needs it. Keeping a second
+    # decoded trade/equity history here would retain it throughout a fallback.
+    return BacktestCheckpoint(contents)
+
+
 def run_checkpointed(
     spec,
     *,
@@ -250,9 +261,7 @@ def execute_reference(
         expected = refresh_metadata(current).get("generation_id")
         if refresh_metadata(current).get("checkpoint_available") is not False:
             try:
-                checkpoint = json.loads(checkpoint_path(reference_path, expected).read_text())
-                if not isinstance(checkpoint, dict):
-                    raise ValueError("checkpoint_not_object")
+                checkpoint = _read_checkpoint(checkpoint_path(reference_path, expected))
             except (OSError, ValueError, TypeError, AttributeError) as error:
                 fallback = f"checkpoint_unavailable:{type(error).__name__}"
     # Every run below gets the venue's holes: the weekly audit compares the

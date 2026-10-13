@@ -54,6 +54,7 @@ from ohlryn.application.reference.checkpoint import (
     audit_due,
     execute_reference,
     publish_generation,
+    refresh_metadata,
 )
 from ohlryn.backtest.artifacts import current_build_attestation
 from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
@@ -976,6 +977,14 @@ def _refresh_bot(
                     history=history,
                 )
             if run is None:
+                # Planning and flat-restart selection have finished reading
+                # the old performance history. Only publication/audit metadata
+                # is needed now; flat_restart owns any prefix it must preserve.
+                current_artifact = (
+                    {"refresh": refresh_metadata(current_artifact)}
+                    if current_artifact is not None
+                    else None
+                )
                 execution = execute_reference(
                     spec,
                     config_root=config_root,

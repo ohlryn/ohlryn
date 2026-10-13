@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import datetime as dt
+import gc
 import hashlib
 import json
 import logging
@@ -873,6 +874,7 @@ async def run_checkpointed_async(
         raise ValueError("checkpoint execution requires a fresh engine")
     started = time.monotonic()
     fresh = None
+    session = None
     fallback_reason = None
     try:
         try:
@@ -902,8 +904,16 @@ async def run_checkpointed_async(
             raise
         fallback_reason = str(exc)
         logger.warning("backtest fallback_full reason=%s", fallback_reason)
+    if fallback_reason is not None:
+        # Leave the exception handler first: its traceback owns run_async's
+        # frames, indicators, candle cache and timeline. Drop the failed
+        # session too, then reclaim cycles before allocating the new run.
+        session = None
+        flat_points = None
         if getattr(engine, "_has_run", False):
             engine.__init__(**fresh)
+        fresh = None
+        gc.collect()
         session = CheckpointSession(
             engine, producer_fingerprint, generation_id, None, None, source_gaps
         )

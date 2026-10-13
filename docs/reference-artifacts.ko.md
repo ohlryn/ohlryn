@@ -54,6 +54,56 @@ Vector가 생성기를 소유하고, Ohlryn은 식별 정보·시장 데이터 �
 이후에는 검증된 구간을 재사용하고 뒤의 누락 구간만 조회한다. 실패한 조회는 관측 범위를
 늘리지 않으며 파일 내용이 바뀌면 근거가 무효가 된다. 유료 데이터 획득은 이 변경의 범위가 아니다.
 
+## Checkpoint fallback 메모리
+
+복원이 실패하면 이유만 문자열로 보존한다. 실패한 예외 처리 블록과 session의
+수명을 끝낸 뒤 새 전체 계산을 시작하고, 그 경계에서 순환 참조를 수거한다.
+이전 raw/analyzed frame·candle cache·timeline이 예외 traceback을 통해 붙잡혀
+있어서는 안 된다. Reference는 이전 checkpoint를 기존의 압축된
+`BacktestCheckpoint` 표현으로 보관하고, 디코딩한 continuation은 엔진 session이
+소유한다. 계획과 무포지션 시점 선택 뒤 producer는 이전 refresh metadata와
+무포지션 재시작에 실제로 필요한 성능 prefix만 유지한다. Publication은 계속
+checkpoint를 reference marker보다 먼저 쓰며, 계산 실패 시 이전 성공 generation을
+보존한다. 저장 JSON과 결과 정밀도는 바뀌지 않는다.
+
+2026-10-14 로컬 측정은 macOS의 CPython 3.12.6에서 합성 종목 3개 각각 2400개
+시간봉·지표 컬럼 24개와 2300봉 checkpoint를 사용했다. 과거 close 하나를 수정했다.
+각 행은 새 프로세스에서 순차 실행한 두 회차다. RSS/USS는 10 ms마다 표본을 수집하고,
+tracemalloc은 Python 할당을 별도로 측정한다. Peak에는 adapter 실행과 checkpoint·성능
+JSON의 원자적 직렬화가 포함된다. 아래 값의 단위는 모두 MiB다.
+
+| 소스와 실행 방식 | RSS peak | USS peak | Python 추적 peak |
+| --- | --- | --- | --- |
+| Baseline full | 175.22–175.94 | 134.34–138.34 | 19.01 |
+| Baseline fallback | 189.33–190.97 | 150.88–152.58 | 33.40 |
+| Traceback/session 수정만, fallback | 157.61–190.34 | 120.19–145.42 | 29.79 |
+| 전체 수정, full | 173.42–175.22 | 137.62–139.42 | 19.00 |
+| 전체 수정, fallback | 176.42–182.33 | 126.83–134.39 | 21.51 |
+| 전체 수정, resume | 181.38–182.45 | 137.44–144.55 | 30.38 |
+
+Fallback 경계에서 baseline은 session 1개·raw frame 3개·analyzed frame 3개·source
+frame 3개·candle cache 1개를 보관했고, 수정 후에는 모두 해제됐다. Frame 크기는
+각각 345996 / 2016000 / 403200 bytes였다. 논리적 크기이며 할당을 공유할 수 있다.
+이전 성능 보관을 끝내면 Python 추적 할당 약 1.64 MiB가 해제됐다. 저장된 checkpoint는
+2610099 bytes, reference는 800327 bytes였다. 새로 디코딩한 continuation/이력·직렬화·
+네이티브 할당기 부담은 남고, 정상 resume도 복원 중에는 이전 continuation이 필요하다.
+Python 추적량이 같아도 RSS 변동은 컸다. 축소된 로컬 fixture만으로 운영 OOM 해결을
+확정하거나 AWS의 메모리 상한을 예측하지 않는다.
+Weekly audit에서 resumed/full 결과를 동시에 보관하는 부담과 운영 규모 checkpoint의
+peak는 이번 측정에 포함하지 않았다.
+
+[측정 기록](measurements/reference-memory-2026-10-14.json)에 baseline과 모든 회차를
+고정했다. 최종 profile은 `--drop-previous-performance`로 producer의 metadata-only
+전달을 모델링하고, 실제 `refresh_bot` 회귀가 그 수명을 별도로 검증한다. 새로운 fixture
+디렉터리로 재현하며, baseline은 고정한 소스 디렉터리를 `--source-root`에 전달한다.
+
+```bash
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --prepare
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode full --output /tmp/ohlryn-memory-full.json
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode fallback --drop-previous-performance --output /tmp/ohlryn-memory-fallback.json
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode resume --drop-previous-performance --output /tmp/ohlryn-memory-resume.json
+```
+
 ## 무포지션 시점
 
 `refresh.flat_point`는 이후 갱신이 전체 이력을 다시 돌리는 대신 재시작할 수 있는

@@ -123,6 +123,79 @@ def test_execute_reference_resumes_when_no_policy_latch_is_present(tmp_path, mon
     assert result.reason == "fresh"
 
 
+def test_previous_checkpoint_decoded_history_is_released_before_execution(tmp_path, monkeypatch):
+    import gc
+    import weakref
+
+    reference_path = tmp_path / "flat.ref.json"
+    current = _write_previous_checkpoint(reference_path)
+    decoded = []
+    original_loads = json.loads
+
+    class ObservedCheckpoint(dict):
+        pass
+
+    def loads(value, *args, **kwargs):
+        document = original_loads(value, *args, **kwargs)
+        if isinstance(document, dict) and document.get("generation_id") == _PREV_GENERATION:
+            document = ObservedCheckpoint(document)
+            decoded.append(weakref.ref(document))
+        return document
+
+    def run(spec, **kwargs):
+        gc.collect()
+        assert decoded and all(ref() is None for ref in decoded)
+        checkpoint = kwargs["checkpoint"]
+        saved = checkpoint.to_dict() if hasattr(checkpoint, "to_dict") else checkpoint
+        assert saved == {"generation_id": _PREV_GENERATION}
+        return ReferenceExecution(
+            [], [], 0.0, generation=kwargs["generation"], state="RESUME_SUCCESS"
+        )
+
+    monkeypatch.setattr(json, "loads", loads)
+    monkeypatch.setattr(checkpoint_module, "run_checkpointed", run)
+    result = execute_reference(
+        object(),
+        config_root=tmp_path,
+        data_dir=tmp_path,
+        producer=_producer(),
+        current=current,
+        reference_path=reference_path,
+        reason="RESUME_DUE",
+        moment=NOW,
+        write=_atomic_write,
+    )
+    assert result.state == "RESUME_SUCCESS"
+
+
+@pytest.mark.parametrize("contents, error", [("[1, 2]", "ValueError"), ("{bad", "JSONDecodeError")])
+def test_invalid_checkpoint_file_keeps_its_unavailable_reason(
+    tmp_path, monkeypatch, contents, error
+):
+    reference_path = tmp_path / "flat.ref.json"
+    current = _write_previous_checkpoint(reference_path)
+    checkpoint_path(reference_path, _PREV_GENERATION).write_text(contents)
+
+    def run(spec, **kwargs):
+        assert kwargs["checkpoint"] is None
+        return ReferenceExecution([], [], 0.0, generation=kwargs["generation"])
+
+    monkeypatch.setattr(checkpoint_module, "run_checkpointed", run)
+    result = execute_reference(
+        object(),
+        config_root=tmp_path,
+        data_dir=tmp_path,
+        producer=_producer(),
+        current=current,
+        reference_path=reference_path,
+        reason="RESUME_DUE",
+        moment=NOW,
+        write=_atomic_write,
+    )
+    assert result.state == "FALLBACK_FULL_SUCCESS"
+    assert result.reason == f"checkpoint_unavailable:{error}"
+
+
 def test_a_saved_resume_disable_policy_forces_the_disabled_reason(tmp_path, monkeypatch) -> None:
     reference_path = tmp_path / "flat.ref.json"
     policy_path = tmp_path / "flat.resume-policy.json"

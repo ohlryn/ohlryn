@@ -3,6 +3,7 @@ from datetime import timedelta
 
 import numpy as np
 import pandas as pd
+import pytest
 from _engine_backtest import _EPOCH, _VENUE, _build, _BuyingStrategy, _frame, _FrameDataSource
 from test_engine_assembly import workspace as workspace
 
@@ -113,6 +114,78 @@ def test_prior_candle_revision_falls_back_but_leading_shortfall_resumes():
     assert result.mode == "fallback_full"
     assert "data_or_indicator_revision" in result.reason
     assert result.warmup[0]["shortfall_reason"] == "leading_shortfall"
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+def test_revised_input_releases_failed_run_before_full_fallback(monkeypatch, asynchronous):
+    import asyncio
+    import gc
+    import sys
+    import weakref
+
+    from ohlryn.backtest.engine import Backtester
+
+    first = _build(ResumableBuyer, [100, 101, 102, 103]).run_checkpointed(
+        producer_fingerprint="p", generation_id="g1"
+    )
+    failed_run = []
+    timeline_ids = []
+    original = Backtester.run_async
+
+    async def observed_run(self, **kwargs):
+        session = kwargs["_checkpoint_session"]
+        if failed_run:
+            gc.collect()
+            assert all(ref() is None for ref in failed_run), "failed resume is still retained"
+            assert not any(id(value) in timeline_ids for value in gc.get_objects())
+        try:
+            return await original(self, **kwargs)
+        finally:
+            if session.saved:
+                failed_run.extend(
+                    weakref.ref(value)
+                    for value in [
+                        session,
+                        *session.raw_frames.values(),
+                        *session.analyzed_frames.values(),
+                        *self.data_provider.dataframes.values(),
+                    ]
+                )
+                error = sys.exception()
+                traceback = error.__traceback__
+                while traceback:
+                    if traceback.tb_frame.f_code.co_name == "run_async":
+                        locals_ = traceback.tb_frame.f_locals
+                        failed_run.append(weakref.ref(locals_["cache"]))
+                        timeline_ids.append(id(locals_["common_timestamps"]))
+                        for name in ("dataframes", "_indicator_dfs", "market_dataframes"):
+                            failed_run.extend(weakref.ref(v) for v in locals_[name].values())
+                    traceback = traceback.tb_next
+
+    monkeypatch.setattr(Backtester, "run_async", observed_run)
+    values = [100, 101, 102.5, 103, 104]
+    engine = _build(ResumableBuyer, values)
+    kwargs = {
+        "producer_fingerprint": "p",
+        "generation_id": "g2",
+        "checkpoint": first.checkpoint,
+        "expected_generation_id": "g1",
+    }
+    result = (
+        asyncio.run(engine.run_checkpointed_async(**kwargs))
+        if asynchronous
+        else engine.run_checkpointed(**kwargs)
+    )
+    assert failed_run
+    assert result.mode == "fallback_full"
+    assert result.reason == "restore_failed:data_or_indicator_revision"
+    monkeypatch.setattr(Backtester, "run_async", original)
+    full = _build(ResumableBuyer, values).run_checkpointed(
+        producer_fingerprint="p", generation_id="g2"
+    )
+    assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(result.equity, full.equity)
+    assert result.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
 
 
 def test_repeated_resume_and_unchanged_target_do_not_repeat_terminal_costs():

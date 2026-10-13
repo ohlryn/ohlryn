@@ -82,6 +82,21 @@ To update the engine for future candidates, upgrade the installed CLI and
 build a new candidate. An existing candidate keeps its sealed engine and
 dependencies. Applying a candidate never rebuilds it.
 
+The host checks execution compatibility separately from the recorded target
+identity. A change in only `platform_release` or `platform_version` (kernel
+observations) prints `WARNING kernel observations changed` with the old and
+current values; launch, inspect and materialize can continue. Python version,
+implementation, ABI, CPU, OS and platform-tag changes still fail. Missing,
+unknown or invalid target fields also fail. Capsule, dependency and receipt
+digests retain their original target; these documents are never resealed for a
+kernel update. Materialize/inspect still verify payload, installed dependency,
+wheel and launcher bytes; restart keeps its existing integrity-warning policy.
+
+This behavior belongs to the bootstrap shipped inside a capsule. Upgrading the
+operator's CLI does not replace an older release's immutable bootstrap. A release
+whose bootstrap still rejects kernel drift needs a newly built and explicitly
+deployed candidate; do not edit its stored capsule, receipt or launcher.
+
 `local` means **where the process executes**, not paper trading or a testnet.
 The assembled bot has orders enabled and a live endpoint by default; a bot
 trades a paper account instead only when its environment file says

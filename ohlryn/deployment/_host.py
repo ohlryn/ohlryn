@@ -104,7 +104,9 @@ def _publish(path: Path, contents: bytes, *, mode: int = 0o644) -> None:
         temporary.unlink()
 
 
-def _load_capsule(directory: Path, expected_digest: str, *, verify_payload: bool = True) -> dict:
+def _load_capsule(
+    directory: Path, expected_digest: str, *, verify_payload: bool = True, warn_kernel: bool = True
+) -> dict:
     _canonical(directory)
     if not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
         raise ValueError("expected capsule digest is required")
@@ -121,8 +123,22 @@ def _load_capsule(directory: Path, expected_digest: str, *, verify_payload: bool
     dependencies = capsule["dependencies"]
     if digest(dependency_graph(dependencies)) != dependencies["dependency_digest"]:
         raise ValueError("dependency graph digest differs")
-    if dependencies["target"] != runtime_target():
+    recorded, current = dependencies["target"], runtime_target()
+    kernel_fields = {"platform_release", "platform_version"}
+    if (
+        not isinstance(recorded, dict)
+        or recorded.keys() != current.keys()
+        or any(not isinstance(value, str) or not value for value in recorded.values())
+        or any(recorded[key] != current[key] for key in current.keys() - kernel_fields)
+    ):
         raise ValueError("target interpreter/ABI/platform differs from capsule")
+    drift = {
+        key: (recorded[key], current[key])
+        for key in sorted(kernel_fields)
+        if recorded[key] != current[key]
+    }
+    if drift and warn_kernel:
+        print(f"ohlryn runtime: WARNING kernel observations changed: {drift}", file=sys.stderr)
     if dependencies["uv_version"] != UV_VERSION:
         raise ValueError("unsupported uv toolchain")
     if any(p["source"] != "https://pypi.org/simple" for p in dependencies["packages"]):
@@ -450,7 +466,9 @@ def _receipt(
         "capsule_digest": capsule["digest"],
         "dependency_digest": capsule["dependencies"]["dependency_digest"],
         "engine": capsule["engine"],
-        "target": runtime_target(),
+        # The receipt attests the immutable capsule, including its original
+        # kernel observations. Execution compatibility is checked separately.
+        "target": capsule["dependencies"]["target"],
         "installed": installed,
         "launcher_sha256": _sha(_launcher(release, venv, capsule, "python")),
     }
@@ -586,7 +604,7 @@ def _launch(release: Path, expected_digest: str, kind: str, arguments: list[str]
     # a bot that will not come back up is the larger risk, so the difference is
     # reported loudly and carried to the process, and the run goes ahead. Which
     # release it is stays strict -- that is not drift, it is the wrong program.
-    capsule = _load_capsule(release, expected_digest, verify_payload=False)
+    capsule = _load_capsule(release, expected_digest, verify_payload=False, warn_kernel=False)
     root = _managed_release(release, capsule)
     warning = None
     try:
