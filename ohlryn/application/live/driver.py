@@ -157,6 +157,18 @@ class _Attempt:
 
 
 @dataclass(frozen=True, slots=True)
+class _Placement:
+    """Where one attempt stands once the retries owed for its refusals are followed."""
+
+    #: The last order placed for it, or ``None`` when none has been.
+    latest: ExecutionOrderSnapshot | None
+    #: What the next order is called, when the last one was refused.
+    retry: str | None = None
+    #: When that order may be placed.
+    due: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Working:
     """A decision whose order has been placed and has not been answered yet.
 
@@ -207,6 +219,19 @@ _TAKE_PROFIT = "tp"
 _ADJUST = "adj"
 _GRID = "g"
 _VENUE_TAKE_PROFIT = "vtp"
+_ENTRIES = frozenset({_ENTRY_LONG, _ENTRY_SHORT})
+
+#: How long an entry the venue refused waits before it is placed again: the
+#: first wait, doubled after every refusal up to the longest. A refusal took
+#: nothing -- no order, no position -- so the candle's signal still stands and
+#: is owed an order; what the wait buys is not asking a venue that has just
+#: said no every five seconds. A refusal that clears on its own (a throttle,
+#: margin freed by another fill) or once an operator acts (an agreement signed)
+#: is placed again within a minute of the first wait. One that never clears
+#: costs at most two requests an hour, well inside every venue's order budget,
+#: until the candle it belongs to is replaced.
+_REFUSAL_RETRY_FIRST = timedelta(minutes=1)
+_REFUSAL_RETRY_LONGEST = timedelta(minutes=30)
 
 
 class LiveStrategyDriver:
@@ -318,6 +343,11 @@ class LiveStrategyDriver:
         # strategy that asked for retries or a market fallback puts anything
         # here; without one, a decision is placed once and this stays empty.
         self._working: dict[str, _Working] = {}
+        # The refused entry orders each instrument's candle has been decided
+        # again for, so a decision that declined on a try is not re-asked
+        # every tick. Emptied when a candle is decided afresh, and in memory
+        # only: a restart decides the candle afresh too.
+        self._reasked: dict[str, set[str]] = {}
         # How long before a candle closes this run is willing to treat it as
         # closed. Zero, and nothing below it happens: the run waits for the
         # close as it always did.
@@ -2770,8 +2800,16 @@ class LiveStrategyDriver:
             if symbol not in self._working:
                 self._decided_through[symbol] = closed_at
             return commands
+        refused = None
         if self._decided_through.get(symbol) == closed_at:
-            return ()
+            # Decided -- unless the entry it decided on was refused and its
+            # wait is over. That entry took nothing, so the candle is decided
+            # again, as a restarted process would decide it, and the order is
+            # placed under the retry's name. Asked once per refusal: a decision
+            # that declines this time is not asked again until another one.
+            refused = self._refused_entry(context, symbol, closed_at)
+            if refused is None:
+                return ()
 
         await self._publish_analysis(symbol, view, raw, closed_at)
 
@@ -2794,6 +2832,10 @@ class LiveStrategyDriver:
 
         position = await self._observed_position(context, symbol)
         self._executor.observe(symbol, position)
+        if refused is None:
+            self._reasked.pop(symbol, None)
+        else:
+            self._reasked.setdefault(symbol, set()).add(refused)
         commands = await self._decide(context, symbol, row, position, closed_at)
         if symbol not in self._working and not self._in_lead_window(self._candle):
             # A candle decided early was decided on a bar still being written.
@@ -3843,26 +3885,26 @@ class LiveStrategyDriver:
         legacy_base = self._legacy_identity(
             symbol, working.decision, working.closed_at, working.stop_key
         )
+        retries = self._retries_refusals(working.decision)
         if order.limit_price is None:
-            placed = context.order_book.get(base) or context.order_book.get(legacy_base)
-            if placed is None:
+            placement = self._placement(context, base, legacy_base, retries=retries)
+            if placement.latest is None:
                 return _Attempt(identity=base, at_market=True, final=True), False
-            return None, placed.status.is_terminal
+            if placement.retry is not None:
+                return self._retried(placement, at_market=True, final=True)
+            return None, placement.latest.status.is_terminal
         for index in range(order.attempts):
             identity = (
                 base if index == 0 else compact_client_order_id("attempt", base, "limit", index)
             )
             legacy_identity = legacy_base if index == 0 else f"{legacy_base}:try{index}"
-            snapshot = context.order_book.get(identity) or context.order_book.get(legacy_identity)
+            final = index + 1 >= order.attempts and not order.then_market
+            placement = self._placement(context, identity, legacy_identity, retries=retries)
+            snapshot = placement.latest
             if snapshot is None:
-                return (
-                    _Attempt(
-                        identity=identity,
-                        at_market=False,
-                        final=index + 1 >= order.attempts and not order.then_market,
-                    ),
-                    False,
-                )
+                return _Attempt(identity=identity, at_market=False, final=final), False
+            if placement.retry is not None:
+                return self._retried(placement, at_market=False, final=final)
             if not snapshot.status.is_terminal:
                 return None, False
             if snapshot.cumulative_filled_quantity:
@@ -3870,12 +3912,113 @@ class LiveStrategyDriver:
         if not order.then_market:
             return None, True
         identity = compact_client_order_id("attempt", base, "market")
-        snapshot = context.order_book.get(identity) or context.order_book.get(
-            f"{legacy_base}:market"
-        )
-        if snapshot is None:
+        placement = self._placement(context, identity, f"{legacy_base}:market", retries=retries)
+        if placement.latest is None:
             return _Attempt(identity=identity, at_market=True, final=True), False
-        return None, snapshot.status.is_terminal
+        if placement.retry is not None:
+            return self._retried(placement, at_market=True, final=True)
+        return None, placement.latest.status.is_terminal
+
+    def _retries_refusals(self, decision: str) -> bool:
+        """Whether a refusal of this decision's order is placed again rather than final.
+
+        An entry's, because a refused entry took nothing and its signal still
+        stands. Not an exit's or a stop's: those have their own paths for an
+        order that did not go, and the position they protect is still there to
+        ask again about. Not a ranking strategy's entries either: those are a
+        choice made between instruments once a candle, and placing one again
+        on its own would be a choice the ranking never made.
+        """
+
+        return decision in _ENTRIES and not self._ranks
+
+    def _placement(
+        self,
+        context: LiveContext,
+        identity: str,
+        legacy_identity: str | None,
+        *,
+        retries: bool,
+    ) -> _Placement:
+        """Where the attempt named ``identity`` stands, following its refusals.
+
+        A refused order is not this attempt's answer when ``retries``: the
+        attempt is placed again, under a name derived from its own and the
+        number of refusals so far. Derived rather than remembered, like every
+        attempt's, so a restarted process walks the same chain off the order
+        book and reaches the same next name -- and a venue that keeps the label
+        of a refused order is never sent the same label twice.
+        """
+
+        book = context.order_book
+        latest = book.get(identity) or (
+            None if legacy_identity is None else book.get(legacy_identity)
+        )
+        refusals = 0
+        while retries and latest is not None and latest.refused_on_submission:
+            refusals += 1
+            retry = compact_client_order_id("attempt", identity, "retry", refusals)
+            following = book.get(retry)
+            if following is None:
+                wait = min(_REFUSAL_RETRY_FIRST * 2 ** (refusals - 1), _REFUSAL_RETRY_LONGEST)
+                return _Placement(latest, retry=retry, due=latest.updated_at + wait)
+            latest = following
+        return _Placement(latest)
+
+    def _retried(
+        self, placement: _Placement, *, at_market: bool, final: bool
+    ) -> tuple[_Attempt | None, bool]:
+        """The retry a refused attempt is owed, once its wait is over.
+
+        Before then the decision is finished *for now*, and is let go rather
+        than held: the candle cursor brings it back when the wait is over
+        (``_refused_entry``), asking the strategy again as a restarted process
+        would. One path for both, so the in-process retry is the restart's.
+        """
+
+        assert placement.retry is not None and placement.due is not None
+        if self._now < placement.due:
+            return None, True
+        return _Attempt(identity=placement.retry, at_market=at_market, final=final), False
+
+    def _refused_entry(self, context: LiveContext, symbol: str, closed_at: datetime) -> str | None:
+        """The refused entry order this candle is owed another try at now, if any.
+
+        Every attempt an entry of this candle could have been placed under is
+        looked at, in the order they are placed, and each one's refusals are
+        followed to the last. Only the candle being decided is ever asked
+        about: once the next one closes, a refusal belongs to a signal that has
+        been replaced, and nothing asks about it again. A refusal the candle
+        was already decided again for is passed over rather than answered, so
+        it cannot stand in front of one on the other side that has not been.
+        """
+
+        book = context.order_book
+        for decision in sorted(_ENTRIES):
+            if not self._retries_refusals(decision):
+                continue
+            base = self._identity(symbol, decision, closed_at)
+            attempts: list[tuple[str, str | None]] = [
+                (base, self._legacy_identity(symbol, decision, closed_at))
+            ]
+            index = 1
+            while (
+                book.get(limit := compact_client_order_id("attempt", base, "limit", index))
+                is not None
+            ):
+                attempts.append((limit, None))
+                index += 1
+            attempts.append((compact_client_order_id("attempt", base, "market"), None))
+            for identity, legacy_identity in attempts:
+                placement = self._placement(context, identity, legacy_identity, retries=True)
+                if (
+                    placement.latest is not None
+                    and placement.due is not None
+                    and placement.due <= self._now
+                    and placement.latest.client_order_id not in self._reasked.get(symbol, ())
+                ):
+                    return placement.latest.client_order_id
+        return None
 
     def _place(
         self,
@@ -3966,15 +4109,32 @@ class LiveStrategyDriver:
                 closed_at,
                 stop_key if compact_key is None else compact_key,
             )
-            legacy_client_order_id = self._legacy_identity(symbol, decision, closed_at, stop_key)
+            placement = self._placement(
+                context,
+                client_order_id,
+                self._legacy_identity(symbol, decision, closed_at, stop_key),
+                retries=self._retries_refusals(decision),
+            )
+            if placement.retry is not None:
+                assert placement.latest is not None and placement.due is not None
+                if self._now < placement.due:
+                    return ()
+                if timeout is not None:
+                    # A retry is the order it replaces, placed late, and ends
+                    # when that one would have. A breakout's patience is its
+                    # candle: given a whole one again, it would rest into the
+                    # next candle on a signal that candle has replaced.
+                    timeout = placement.latest.deadline - self._now
+                    if timeout <= timedelta(0):
+                        return ()
+                client_order_id = placement.retry
+            elif placement.latest is not None:
+                return ()
         else:
+            # Named by `_next_attempt`, which has already followed its refusals.
             client_order_id = identity
-            legacy_client_order_id = None
-        if context.order_book.get(client_order_id) is not None or (
-            legacy_client_order_id is not None
-            and context.order_book.get(legacy_client_order_id) is not None
-        ):
-            return ()
+            if context.order_book.get(client_order_id) is not None:
+                return ()
         if logical_risk is StrategyRisk.DECREASE:
             position = context.ledger.position(symbol, self.strategy_id)
             if position is None:

@@ -447,7 +447,11 @@ account has been read again, while one that takes risk off still goes out.
 Binance and Bybit report a rate refusal, and every other refusal their error
 pages name as a check on the request or the order, as
 `DefinitiveOrderRejection`, so a refused order reads as refused rather than as
-an ambiguous submission that may have landed.
+an ambiguous submission that may have landed. That includes the account
+restrictions they name, and two codes their pages do not: Binance `-4411`
+(the TradFi-Perps agreement is not signed) and Bybit `110126` (a required
+agreement is not signed), both seen refusing an entry on 2026-10-13. A refused
+entry is placed again while its candle is still the one being decided.
 
 That excuse is spent after one window. A venue reports an hours-long IP ban
 with the code it reports a busy minute with — Binance puts `banned until` in a

@@ -119,6 +119,25 @@ process를 떠나기 전입니다: 거래소 수량 단위에서 0으로 내림�
 보고합니다. `OrderNotSent`는 `ValueError`이기도 합니다. 이름이 생기기 전 이
 거절들이 그 타입이었습니다.
 
+거절된 진입은 그것을 요청한 캔들을 소진하지 않습니다. 아무것도 들어가지
+않았으므로 신호는 여전히 유효하고, strategy driver는 진입을 다시 냅니다. 거절
+1분 뒤, 그다음 2분, 4분처럼 두 배씩 늘려 최대 30분 간격으로, 그 캔들이 결정
+대상인 동안 계속합니다. 다음 캔들이 닫히면 거절된 신호는 대체된 것이므로 다시
+묻지 않습니다. 재시도마다 대체하는 attempt와 지금까지의 거절 횟수에서 파생한
+자기 id를 쓰므로 같은 label을 두 번 보내지 않습니다. 재시작한 process는 복원한
+order book에서 같은 사슬을 따라가, 다음 재시도를 즉시가 아니라 같은 일정에
+냅니다. 재시도마다 재시작처럼 전략에 다시 물으므로 수량과 가격 수준은 그 시점의
+값입니다. 재시도는 대체하는 주문이 끝났을 시각에 끝납니다. 캔들이 끝날 때까지
+걸려 있는 breakout 주문은 캔들 안 어느 시점에 다시 내든 여전히 캔들과 함께
+끝납니다. 무엇이 거절인지는 주문의 lifecycle에서 읽습니다.
+`ExecutionOrderSnapshot.refused_on_submission`, 즉 제출한 호출 자체가 거절한
+주문이며, 거래소 거절·`OrderNotSent`·`UnsupportedOperation`이 모두 여기에
+해당합니다. 유실된 요청(`AmbiguousOrderSubmission`)은 들어갔을 수 있으므로,
+coordinator가 나중에 never placed로 닫더라도 다시 내지 않습니다. 청산, 손절,
+조정, grid 레벨, ranking 전략의 진입은 각자의 처리를 그대로 따릅니다. 거래소가
+다시 거절한 재시도는 하나하나가 `runtime.safety.order_command_refusal_threshold`로
+가는 routed 거절 한 건입니다.
+
 선택적 strategy `tag`는 snapshot, checkpoint,
 event, projection된 trade order까지 보존되며 public order observation도 세 필드를
 모두 노출합니다.

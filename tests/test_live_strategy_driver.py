@@ -39,6 +39,8 @@ from ohlryn.backtest.engine import Backtester, StrategyRun
 from ohlryn.backtest.engine.data import HistoricalDataSource
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.live import (
+    AmbiguousOrderSubmission,
+    DefinitiveOrderRejection,
     ExchangeOrder,
     ExchangePosition,
     ExchangePositionSide,
@@ -49,6 +51,7 @@ from ohlryn.live import (
     OrderIntent,
     OrderSide,
     OrderStatus,
+    OrderSubmissionError,
     StrategyRisk,
     TimeInForce,
 )
@@ -202,6 +205,7 @@ async def _drive(
     entry_lead_seconds: float = 0.0,
     tick_offsets: tuple[float, ...] | None = None,
     order_policy=None,
+    timeframe: str = TIMEFRAME,
 ) -> tuple[tuple[tuple[str, str], ...], _Run]:
     """Drive one IStrategy through the live driver over the same candles.
 
@@ -260,7 +264,7 @@ async def _drive(
             params=params or {},
             instrument_ids=(PAIR,),
             requirements=StrategyDataRequirements(
-                primary_timeframe=TIMEFRAME,
+                primary_timeframe=timeframe,
                 informative_timeframes=informative,
                 required_history_bars=(len(frame) if history_bars is None else history_bars),
                 event_timing="closed-candle-only",
@@ -302,7 +306,12 @@ async def _drive(
                 decisions.append((_kind(command), (opened.to_pydatetime() - STEP).isoformat()))
                 placed.append(command.intent)
                 placed_at.append(now)
-                await coordinator.submit(command.intent)
+                try:
+                    await coordinator.submit(command.intent)
+                except OrderSubmissionError:
+                    # What a runner does with a refusal: logs it and goes on.
+                    # The coordinator has already recorded what became of it.
+                    pass
             if restart_within == index and repeat == 0:
                 await driver.stop()
                 if legacy_checkpoint_on_restart:
@@ -490,6 +499,304 @@ async def test_retry_recovery_continues_from_a_legacy_base_with_compact_attempt_
     assert orders[0].client_order_id.startswith(f"{STRATEGY_ID}:")
     assert all(order.client_order_id.startswith("oh1_") for order in orders[1:])
     assert len({order.client_order_id for order in orders}) == 3
+
+
+class _RefusingVenue(ReplayVenue):
+    """A venue that refuses every order until ``accepts_from``, as an unsigned agreement does.
+
+    ``accepts_from=None`` never accepts. ``lost`` answers with a lost request
+    instead of a refusal, so the order may or may not exist.
+    """
+
+    def __init__(
+        self, frame, *, accepts_from: datetime | None = None, lost: bool = False, **kwargs
+    ) -> None:
+        super().__init__(frame, **kwargs)
+        self.accepts_from = accepts_from
+        self.lost = lost
+        #: Every order this venue turned away: when, and under which label.
+        self.turned_away: list[tuple[datetime, str | None]] = []
+
+    async def create_order(self, symbol, side, order_type, amount, client_order_id=None, **kwargs):
+        if self.accepts_from is None or self.now < self.accepts_from:
+            self.turned_away.append((self.now, client_order_id))
+            if self.lost:
+                raise AmbiguousOrderSubmission("replay", "TimeoutError", "connection lost")
+            raise DefinitiveOrderRejection(
+                "replay", -4411, "Please sign TradFi-Perps agreement contract fapi."
+            )
+        return await super().create_order(
+            symbol, side, order_type, amount, client_order_id=client_order_id, **kwargs
+        )
+
+
+#: The candle whose tick decides the one entry `OneShotBreakoutStrategy` signals.
+_SIGNAL_DECIDED = OneShotBreakoutStrategy.signal_index + 1
+
+
+def _every_half_minute(step: timedelta = STEP):
+    """Tick the deciding candle every thirty seconds, and every other candle once."""
+
+    every = tuple(range(1, int(step.total_seconds()), 30))
+    return lambda index: every if index == _SIGNAL_DECIDED else (1,)
+
+
+def _seconds_into(moment: datetime, frame, index: int) -> int:
+    return int((moment - frame.index[index].to_pydatetime()).total_seconds())
+
+
+async def test_a_refused_entry_is_placed_again_until_the_venue_takes_it() -> None:
+    """The 2026-10-13 entry, refused for an unsigned agreement that was then signed.
+
+    A refusal took nothing, so the candle's signal still stands and is owed
+    an order. It is placed again after one minute, then two, then four -- each
+    under a name of its own -- and the one placed after the agreement is
+    signed fills.
+    """
+
+    frame = candles()
+    opened = frame.index[_SIGNAL_DECIDED].to_pydatetime()
+    venue = _RefusingVenue(frame, accepts_from=opened + timedelta(minutes=10))
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=OneShotBreakoutStrategy,
+        venue=venue,
+        tick_offsets=_every_half_minute(),
+    )
+
+    refused_at = [_seconds_into(at, frame, _SIGNAL_DECIDED) for at, _ in venue.turned_away]
+    assert refused_at == [1, 61, 181, 421]
+    placed_at = [_seconds_into(at, frame, _SIGNAL_DECIDED) for at in run.placed_at]
+    assert placed_at == [1, 61, 181, 421, 901]
+    labels = [intent.client_order_id for intent in run.placed]
+    assert labels[0] == decision_id(STRATEGY_ID, PAIR, "el", opened - STEP)
+    assert len(set(labels)) == len(labels)
+    assert all(intent.logical_risk is StrategyRisk.INCREASE for intent in run.placed)
+    assert run.coordinator.get_order(labels[-1]).status is ExecutionStatus.FILLED
+    assert run.ledger.position(PAIR, STRATEGY_ID) is not None
+
+
+async def test_a_refused_entry_waits_longer_each_time_and_stops_with_its_candle() -> None:
+    """A refusal that never clears: waits doubling to thirty minutes, then the candle ends.
+
+    Four-hour candles, so the longest wait is reached and held. Once the next
+    candle closes the signal that was refused has been replaced, and nothing
+    asks the venue about it again.
+    """
+
+    step = timedelta(hours=4)
+    frame = candles(step=step)
+    venue = _RefusingVenue(frame, step=step)
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=OneShotBreakoutStrategy,
+        venue=venue,
+        tick_offsets=_every_half_minute(step),
+        timeframe="4h",
+    )
+
+    refused_at = [_seconds_into(at, frame, _SIGNAL_DECIDED) for at, _ in venue.turned_away]
+    waits = [later - earlier for earlier, later in zip(refused_at, refused_at[1:], strict=False)]
+    assert waits == [60, 120, 240, 480, 960] + [1800] * 6
+    assert refused_at[-1] < step.total_seconds()
+    assert len({label for _, label in venue.turned_away}) == len(venue.turned_away)
+    assert run.ledger.position(PAIR, STRATEGY_ID) is None
+
+
+class _UnreachedBreakout(OneShotBreakoutStrategy):
+    """The one-shot signal, entering on a breakout the market has not reached."""
+
+    async def long_entry_target(self, context, tag):
+        return context.market_price * 1.5
+
+
+@pytest.mark.parametrize(
+    "strategy_type",
+    [OneShotBreakoutStrategy, _UnreachedBreakout],
+    ids=["at-market", "at-a-breakout-level"],
+)
+async def test_a_restart_places_the_refused_entry_again_on_the_same_waits(strategy_type) -> None:
+    """The process comes back right after the refusal -- as it did once the agreement was signed.
+
+    Nothing in memory says the candle was refused. The order book restored
+    from the checkpoint does, and the retry is named and timed off it exactly
+    as the process that saw the refusal would have -- not placed the moment the
+    restarted process first decides the candle.
+    """
+
+    frame = candles()
+    opened = frame.index[_SIGNAL_DECIDED].to_pydatetime()
+    venue = _RefusingVenue(frame, accepts_from=opened + timedelta(minutes=2))
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=strategy_type,
+        venue=venue,
+        tick_offsets=_every_half_minute(),
+        restart_within=_SIGNAL_DECIDED,
+    )
+
+    refused_at = [_seconds_into(at, frame, _SIGNAL_DECIDED) for at, _ in venue.turned_away]
+    assert refused_at == [1, 61]
+    placed_at = [_seconds_into(at, frame, _SIGNAL_DECIDED) for at in run.placed_at]
+    assert placed_at == [1, 61, 181]
+    assert len({intent.client_order_id for intent in run.placed}) == 3
+    assert run.ledger.position(PAIR, STRATEGY_ID) is not None
+
+
+async def test_a_refused_breakout_entry_is_placed_again_at_its_level() -> None:
+    """A breakout rests at its level rather than entering now; a refusal of it is retried too."""
+
+    frame = candles()
+    opened = frame.index[_SIGNAL_DECIDED].to_pydatetime()
+    venue = _RefusingVenue(frame, accepts_from=opened + timedelta(minutes=5))
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=_UnreachedBreakout,
+        venue=venue,
+        tick_offsets=_every_half_minute(),
+    )
+
+    placed_at = [_seconds_into(at, frame, _SIGNAL_DECIDED) for at in run.placed_at]
+    assert placed_at == [1, 61, 181, 421]
+    assert {intent.order_type for intent in run.placed} == {OrderType.STOP_MARKET}
+    # Each retry ends when the first would have -- with its candle -- rather
+    # than resting a whole candle from when it was placed, into the next one.
+    assert {at + intent.timeout for at, intent in zip(run.placed_at, run.placed, strict=True)} == {
+        run.placed_at[0] + STEP
+    }
+    assert len({intent.client_order_id for intent in run.placed}) == 4
+    assert run.placed[0].client_order_id == decision_id(STRATEGY_ID, PAIR, "el", opened - STEP)
+
+
+class _HesitantBreakout(OneShotBreakoutStrategy):
+    """The one-shot signal, confirming its entry only the first time it is asked."""
+
+    asked = 0
+
+    async def confirm_trade_entry(self, current_time, pair, side):
+        type(self).asked += 1
+        return type(self).asked == 1
+
+
+async def test_a_retry_the_strategy_declines_is_not_asked_again_every_tick() -> None:
+    """Deciding again after a refusal is one question per refusal, not one per tick."""
+
+    frame = candles()
+    venue = _RefusingVenue(frame)
+    _HesitantBreakout.asked = 0
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=_HesitantBreakout,
+        venue=venue,
+        tick_offsets=_every_half_minute(),
+    )
+
+    assert len(run.placed) == 1
+    assert _HesitantBreakout.asked == 2
+
+
+class _EitherWay(OneShotBreakoutStrategy):
+    """The one-shot signal both ways, taking the long only the first time it is offered."""
+
+    can_short = True
+    offered_long = 0
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = await super().calculate_entry_trend(pair, dataframe)
+        frame["enter_short"] = frame["enter_long"]
+        return frame
+
+    async def confirm_trade_entry(self, current_time, pair, side):
+        if side is PositionSide.LONG:
+            type(self).offered_long += 1
+            return type(self).offered_long == 1
+        return True
+
+
+async def test_a_refusal_already_decided_again_does_not_hold_back_the_other_side() -> None:
+    """The long was refused and, decided again, became a short that was refused too.
+
+    The long's refusal is still owed a retry on paper, and it has had its one
+    question. It must not stand in front of the short's, which has not.
+    """
+
+    frame = candles()
+    venue = _RefusingVenue(frame)
+    _EitherWay.offered_long = 0
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=_EitherWay,
+        venue=venue,
+        tick_offsets=_every_half_minute(),
+    )
+
+    sides = [
+        (intent.side, _seconds_into(at, frame, _SIGNAL_DECIDED))
+        for at, intent in zip(run.placed_at, run.placed, strict=True)
+    ]
+    assert sides[:3] == [(OrderSide.BUY, 1), (OrderSide.SELL, 61), (OrderSide.SELL, 121)]
+    assert {side for side, _ in sides[1:]} == {OrderSide.SELL}
+
+
+class _NeitherWayAgain(_EitherWay):
+    """Both sides confirmed once each, and neither ever again."""
+
+    offered_short = 0
+
+    async def confirm_trade_entry(self, current_time, pair, side):
+        if side is PositionSide.LONG:
+            type(self).offered_long += 1
+            return type(self).offered_long == 1
+        type(self).offered_short += 1
+        return type(self).offered_short == 1
+
+
+async def test_refusals_on_both_sides_are_each_asked_again_once() -> None:
+    """Two refusals owed a retry, both declined: two questions, not one every tick."""
+
+    frame = candles()
+    venue = _RefusingVenue(frame)
+    _NeitherWayAgain.offered_long = _NeitherWayAgain.offered_short = 0
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=_NeitherWayAgain,
+        venue=venue,
+        tick_offsets=_every_half_minute(),
+    )
+
+    assert [intent.side for intent in run.placed] == [OrderSide.BUY, OrderSide.SELL]
+    assert (_NeitherWayAgain.offered_long, _NeitherWayAgain.offered_short) == (3, 2)
+
+
+async def test_a_lost_entry_request_is_not_placed_again() -> None:
+    """A timeout may have placed the order, so a second one may be a second position.
+
+    It stays with the coordinator, which asks the venue about it under the
+    label it was sent with. The driver does not place another.
+    """
+
+    frame = candles()
+    venue = _RefusingVenue(frame, lost=True)
+
+    _decisions, run = await _drive(
+        frame,
+        strategy_type=OneShotBreakoutStrategy,
+        venue=venue,
+        tick_offsets=_every_half_minute(),
+    )
+
+    assert len(venue.turned_away) == 1
+    assert len(run.placed) == 1
+    assert run.coordinator.get_order(run.placed[0].client_order_id).status is (
+        ExecutionStatus.SUBMITTING
+    )
 
 
 def test_decision_ids_fit_the_common_venue_contract_without_losing_identity() -> None:

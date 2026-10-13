@@ -150,6 +150,15 @@ _DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
         -4003, -4005, -4013, -4014, -4023, -4024, -4061, -4131, -4164,
         # reduce-only-only and regional restrictions
         -4400, -4401, -4402,
+        # account restrictions: reduce-only permission, no order permission,
+        # reduce-only account
+        -4087, -4088, -4189,
+        # TradFi-Perps agreement not signed. Not on the error-code page (re-read
+        # 2026-10-13); the code and its text -- "Please sign TradFi-Perps
+        # agreement contract fapi." -- are from a refused entry on 2026-10-13,
+        # and the agreement is what `POST /fapi/v1/stock/contract` signs
+        # (changelog 2025-12-11). Until it is signed no order is taken.
+        -4411,
     }
 )  # fmt: skip
 # A WAF refusal arrives as a bare 403 with no code of Binance's own.

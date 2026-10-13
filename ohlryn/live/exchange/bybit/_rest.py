@@ -110,6 +110,14 @@ _DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
         10018, 10024, 10027, 10029,
         110003, 110004, 110006, 110007, 110009, 110012, 110017, 110020,
         110023, 110040, 110057, 110092, 110093, 110094, 110095, 110096,
+        # Account and product restrictions, re-read 2026-10-13: trading terms
+        # not agreed (110123, 110125), a cooling-off period (110124), and a
+        # product not offered in the account's region (110132).
+        110123, 110124, 110125, 110132,
+        # An agreement not signed. Not on the error-code page (re-read
+        # 2026-10-13); seen refusing an entry on 2026-10-13 with "You must sign
+        # the required agreement", which `POST /v5/user/agreement` signs.
+        110126,
     }
 )  # fmt: skip
 _CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[A-Za-z0-9_-]{1,36}$")

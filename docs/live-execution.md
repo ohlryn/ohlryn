@@ -125,6 +125,27 @@ free to try again; an operator command reports it `rejected` with the reason
 `order_not_sent`. `OrderNotSent` is a `ValueError` as well, which is what these
 refusals were before they had a name.
 
+A refused entry does not use up the candle that asked for it. Nothing was
+taken, so the signal still stands, and the strategy driver places the entry
+again: one minute after the refusal, then two, four and so on, doubling to at
+most thirty minutes, for as long as that candle is the one being decided. Once
+the next candle closes, the refused signal has been replaced and is not asked
+about again. Each retry has an id of its own, derived from the attempt it
+replaces and the number of refusals so far, so no label is sent twice; a
+restarted process walks the same chain off the restored order book and places
+the next retry on the same schedule rather than at once. The strategy is asked
+again at each retry, as a restart would ask it, so the size and the level are
+the current ones. A retry ends when the order it replaces would have: a
+breakout that rests until its candle ends still does, however late in the
+candle it is placed again. What counts as refused is read off the order's lifecycle,
+`ExecutionOrderSnapshot.refused_on_submission`: refused by the call that
+submitted it, which a venue refusal, `OrderNotSent` and `UnsupportedOperation`
+all are. A lost request (`AmbiguousOrderSubmission`) is never placed again,
+not even after the coordinator closes it as never placed, because it may have
+been taken. Exits, stops, adjustments, grid levels and a ranking strategy's
+entries keep their own handling. Every retry the venue refuses again is one
+more routed refusal toward `runtime.safety.order_command_refusal_threshold`.
+
 The optional strategy
 `tag` is preserved through snapshots, checkpoints, events, and projected
 trade orders; the public order observation exposes all three fields.

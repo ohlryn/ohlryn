@@ -2328,6 +2328,51 @@ async def test_an_ambiguous_market_submission_is_kept_through_the_grace() -> Non
     assert first.get_order("client-1").status is ExecutionStatus.SUBMITTING
 
 
+@pytest.mark.asyncio
+async def test_only_a_refusal_in_the_submitting_call_reads_as_refused_on_submission() -> None:
+    """Both end `REJECTED` with no venue id; only one certainly never reached the venue.
+
+    The other was a lost request the venue later kept denying. It was closed as
+    never placed on evidence, after a grace, and a caller that would place an
+    order again on a refusal must not read it as one.
+    """
+
+    intent = OrderIntent(
+        client_order_id="client-1",
+        symbol="BTC/USDT:USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        amount=0.001,
+        logical_risk=StrategyRisk.INCREASE,
+    )
+    refused = LiveExecutionCoordinator(
+        exchange=RejectingCreateExchange(),  # type: ignore[arg-type]
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
+    )
+    with pytest.raises(DefinitiveOrderRejection):
+        await refused.submit(intent)
+
+    clock = MutableClock()
+    lost = LiveExecutionCoordinator(
+        exchange=AmbiguousCreateExchange(),  # type: ignore[arg-type]
+        repository=MemoryRepository(),
+        event_sink=MemoryEventSink(),
+        clock=clock,
+    )
+    with pytest.raises(AmbiguousOrderSubmission):
+        await lost.submit(intent)
+    await tick_until(lost, clock, NOW + timedelta(seconds=11))
+    await account_agrees(lost, NOW + GRACE + timedelta(seconds=11))
+    await tick_until(lost, clock, NOW + GRACE + timedelta(seconds=30))
+
+    assert refused.get_order("client-1").refused_on_submission
+    closed = lost.get_order("client-1")
+    assert closed.status is ExecutionStatus.REJECTED
+    assert closed.order_id is None
+    assert not closed.refused_on_submission
+
+
 class UnlabelledExchange(RecordingExchange):
     CLIENT_ORDER_ID_SUPPORTED = False
 

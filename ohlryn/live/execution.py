@@ -333,6 +333,29 @@ class ExecutionOrderSnapshot:
     reference_price: float | None = field(default=None, metadata={"omit_when_none": True})
     entry_capital: EntryCapital | None = field(default=None, metadata={"omit_when_none": True})
 
+    @property
+    def refused_on_submission(self) -> bool:
+        """Whether this order was refused by the call that submitted it, so it never existed.
+
+        `submit` registers an order as its first event and, when the venue or
+        the connector refuses it outright, records that refusal as its second.
+        Nothing else ends an order that way. A lost request
+        (`AmbiguousOrderSubmission`) opens recovery as that second event, so
+        one later closed as never placed has a longer history; an order the
+        venue took carries the venue's id. Either may have reached the venue,
+        and only this one certainly did not.
+
+        Read off the lifecycle rather than stored, because a stored flag is a
+        checkpoint field an engine rolled back to would refuse to read.
+        """
+
+        return (
+            self.status is ExecutionStatus.REJECTED
+            and self.order_id is None
+            and self.cumulative_filled_quantity == 0
+            and self.event_sequence == 2
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class ExecutionEvent:

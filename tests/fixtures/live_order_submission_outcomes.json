@@ -7,7 +7,10 @@
     "binance_general_info": "https://developers.binance.com/docs/derivatives/usds-margined-futures/general-info",
     "bybit_place_order": "https://bybit-exchange.github.io/docs/v5/order/create-order",
     "bybit_guide": "https://bybit-exchange.github.io/docs/v5/guide",
-    "bybit_errors": "https://bybit-exchange.github.io/docs/v5/error"
+    "bybit_errors": "https://bybit-exchange.github.io/docs/v5/error",
+    "binance_tradfi_agreement": "https://developers.binance.com/docs/derivatives/change-log",
+    "bybit_sign_agreement": "https://bybit-exchange.github.io/docs/v5/user/sign-agreement",
+    "observed_2026_10_13": "-4411 and 110126 are not on either error page; both came back refusing an entry on 2026-10-13"
   },
   "binance": {
     "definitive": [
@@ -29,7 +32,10 @@
       {"status": 400, "body": {"code": -4005, "msg": "Quantity greater than max quantity."}},
       {"status": 400, "body": {"code": -4131, "msg": "The counterparty's best price does not meet the PERCENT_PRICE filter limit."}},
       {"status": 400, "body": {"code": -4164, "msg": "Order's notional must be no smaller than 5 (unless you choose reduce only)."}},
-      {"status": 400, "body": {"code": -4401, "msg": "Only reduceOnly order is allowed, please reduce the position."}}
+      {"status": 400, "body": {"code": -4401, "msg": "Only reduceOnly order is allowed, please reduce the position."}},
+      {"status": 400, "body": {"code": -4088, "msg": "User can not place order currently"}},
+      {"status": 400, "body": {"code": -4189, "msg": "Restricted account permission: can only place reduceOnly order on the symbol."}},
+      {"status": 400, "body": {"code": -4411, "msg": "Please sign TradFi-Perps agreement contract fapi."}}
     ],
     "ambiguous": [
       {"status": 503, "body": {"code": -1006, "msg": "Execution status unknown."}},
@@ -54,7 +60,9 @@
       {"status": 200, "body": {"retCode": 110009, "retMsg": "The number of stop orders exceeds the maximum allowable limit"}},
       {"status": 200, "body": {"retCode": 110092, "retMsg": "expect Rising, but trigger_price <= current"}},
       {"status": 200, "body": {"retCode": 110093, "retMsg": "expect Falling, but trigger_price >= current"}},
-      {"status": 200, "body": {"retCode": 110094, "retMsg": "Order notional value below the lower limit"}}
+      {"status": 200, "body": {"retCode": 110094, "retMsg": "Order notional value below the lower limit"}},
+      {"status": 200, "body": {"retCode": 110125, "retMsg": "You must agree to the Trading Terms before trading this contract"}},
+      {"status": 200, "body": {"retCode": 110126, "retMsg": "You must sign the required agreement"}}
     ],
     "ambiguous": [
       {"status": 504, "body": {"retCode": 10000, "retMsg": "Server Timeout"}},

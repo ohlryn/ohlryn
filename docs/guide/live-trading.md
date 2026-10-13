@@ -575,7 +575,10 @@ What the driver does with it, once per tick, per instrument:
 The order carries a client order id derived from the strategy, the instrument,
 which decision it is and the candle that produced it. Nothing about it is
 counted or clock-read, so a restarted process computes the same id and finds
-its own order rather than placing a second one.
+its own order rather than placing a second one. An entry the venue refused is
+the exception: it took nothing, so the same candle places it again under a new
+id, after waits that double from one minute up to thirty, until the venue
+takes it or the next candle closes. A restart keeps the same waits.
 
 ### Shared accounts and authoritative venue state
 
