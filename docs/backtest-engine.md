@@ -324,7 +324,14 @@ external side effects; execution and repository services are blocked during
 resume preparation. Framework-owned grid state, data-view clock, repository
 state, open positions, trade/order sequences, ledger, equity history and the
 portfolio cycle (the admitted target, rebuilt from its repository document, and
-the cycles left undecided) are restored separately. This is not live-state recovery. V1 also declines checkpoints for undeclared candle inputs or auxiliary
+the cycles left undecided) are restored separately. Numpy scalars a pandas-fed
+strategy leaves in that state -- a computed stake or stop, a value in a trade's
+`custom_data` or the repository -- are saved as their value and restored as the
+same numpy type, since `1.0 / np.float64(0)` is `inf` where `1.0 / 0.0` raises;
+as with a Python float, a non-finite one leaves no checkpoint. When the state
+cannot be saved the reason says why, as in
+`checkpoint_unavailable:CheckpointError:unsupported_engine_state:numpy.datetime64`.
+This is not live-state recovery. V1 also declines checkpoints for undeclared candle inputs or auxiliary
 series such as open interest and taker volume. WFA supports only the existing precomputed `parameter_schedule`; its
 selection is recomputed at the cursor without replaying trading callbacks.
 

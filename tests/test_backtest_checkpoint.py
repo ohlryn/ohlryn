@@ -1,6 +1,7 @@
 import json
 from datetime import timedelta
 
+import numpy as np
 import pandas as pd
 from _engine_backtest import _EPOCH, _VENUE, _build, _BuyingStrategy, _frame, _FrameDataSource
 from test_engine_assembly import workspace as workspace
@@ -1124,3 +1125,129 @@ def test_a_portfolio_strategy_resumes_like_the_full_run():
         assert resumed_engine.executor._ledger.snapshot() == full_engine.executor._ledger.snapshot()
         assert resumed_engine.repository._kv_store == documents, cut
         assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"], cut
+
+
+class NumpySizer(ResumableBuyer):
+    """Sizes, stops and remembers in numpy values, as a pandas-fed strategy does."""
+
+    async def custom_stake_amount(self, current_time, pair, current_rate, side):
+        return np.float64(self.stake)
+
+    async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+        if trade.get_custom_data("width") is None:
+            trade.set_custom_data("width", np.float64(0.0))
+            trade.set_custom_data("risk", np.float32(0.5))
+        # Python float division by the numpy zero defers to numpy and gives
+        # inf; a Python 0.0 restored in its place would raise instead.
+        with np.errstate(divide="ignore"):
+            unbounded = bool(np.isinf(1.0 / trade.get_custom_data("width")))
+        seen = await self.repository.get_kv("numbers") or {"calls": np.int64(0)}
+        await self.repository.set_kv(
+            "numbers",
+            {
+                "calls": seen["calls"] + 1,
+                "unbounded": np.bool_(unbounded),
+                "last": [np.float32(current_rate), np.uint8(7)],
+            },
+        )
+        return np.float64(trade.entry_price) * trade.get_custom_data("risk")
+
+
+def _numpy_engine(end):
+    return _build(NumpySizer, [100.0, 101.0, 102.0, 103.0, 104.0, 105.0][:end])
+
+
+def _types(value):
+    if isinstance(value, dict):
+        return {key: _types(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_types(item) for item in value]
+    return type(value)
+
+
+def test_numpy_engine_state_checkpoints_and_resumes_like_the_full_run():
+    full_engine = _numpy_engine(6)
+    full = full_engine.run_checkpointed(producer_fingerprint="np-v1", generation_id="g2")
+    assert full.checkpoint is not None, full.reason
+    first = _numpy_engine(4).run_checkpointed(producer_fingerprint="np-v1", generation_id="g1")
+    assert first.checkpoint is not None, first.reason
+    state = first.checkpoint.to_dict()["state"]
+    # The fixture has to put numpy values where the engine and strategy keep them.
+    assert '"numpy"' in json.dumps(state["executor"]), "no numpy value in the open position"
+    assert '"numpy"' in json.dumps(state["repository"]), "no numpy value in the repository"
+    resumed_engine = _numpy_engine(6)
+    resumed = resumed_engine.run_checkpointed(
+        producer_fingerprint="np-v1",
+        generation_id="g2",
+        checkpoint=BacktestCheckpoint.from_dict(json.loads(json.dumps(first.checkpoint.to_dict()))),
+        expected_generation_id="g1",
+    )
+    assert resumed.mode == "resume", resumed.reason
+    assert resumed.active_events == 2
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed_engine.executor._ledger.snapshot() == full_engine.executor._ledger.snapshot()
+    assert resumed.checkpoint.to_dict()["state"] == full.checkpoint.to_dict()["state"]
+    kv = resumed_engine.repository._kv_store
+    assert kv == full_engine.repository._kv_store
+    assert _types(kv) == _types(full_engine.repository._kv_store)
+    assert kv["numbers"]["calls"] == full_engine.repository._kv_store["numbers"]["calls"] > 2
+    custom = [_types(t.custom_data) for t in resumed.trades]
+    assert custom == [_types(t.custom_data) for t in full.trades]
+    assert custom[0]["width"] is np.float64 and custom[0]["risk"] is np.float32
+
+
+def test_numpy_scalars_round_trip_with_their_type():
+    from ohlryn.backtest.engine.checkpoint import _decode, _durable, _encode
+
+    values = [
+        np.bool_(True),
+        np.int8(-3),
+        np.int64(2**62),
+        np.uint64(2**64 - 1),
+        np.float16(0.1),
+        np.float32(0.1),
+        np.float64(0.1),
+        np.float64(-0.0),
+    ]
+    restored = _decode(json.loads(json.dumps(_encode(values))))
+    assert [type(v) for v in restored] == [type(v) for v in values]
+    assert [v.tobytes() for v in restored] == [v.tobytes() for v in values]
+    kv = {"a": values, "b": {"c": np.float64(2.5)}}
+    loaded = _durable(json.loads(json.dumps(_durable(kv))), restore=True)
+    assert _types(loaded) == _types(kv)
+    assert loaded == kv
+
+
+def test_numpy_scalars_follow_the_float_rule_and_keep_their_tag_unambiguous():
+    import pytest
+
+    from ohlryn.backtest.engine.checkpoint import CheckpointError, _durable, _encode
+
+    for value in (np.float64("nan"), np.float32("inf"), float("nan")):
+        with pytest.raises(CheckpointError, match="repository_state_not_json"):
+            _encode([value])
+        with pytest.raises(CheckpointError, match="repository_state_not_json"):
+            _durable({"a": value})
+    # A long double may share float64's layout, yet it is not a float64.
+    for value in (np.datetime64("2026-01-01"), np.complex128(1j), np.longdouble(1) / 3):
+        with pytest.raises(CheckpointError, match="unsupported_engine_state"):
+            _encode(value)
+    # A repository document shaped like the tag would read back as a number.
+    with pytest.raises(CheckpointError, match="repository_state_not_json"):
+        _durable({"doc": {"numpy": "float64", "value": 1.0}})
+
+
+def test_a_checkpoint_that_cannot_be_made_says_why(monkeypatch):
+    from ohlryn.backtest.engine.checkpoint import CheckpointError, CheckpointSession
+
+    def unsupported(self):
+        raise CheckpointError("unsupported_engine_state:example.Thing")
+
+    monkeypatch.setattr(CheckpointSession, "_state", unsupported)
+    engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0])
+    result = engine.run_checkpointed(producer_fingerprint="p", generation_id="g")
+    assert result.checkpoint is None
+    assert result.reason == (
+        "checkpoint_unavailable:CheckpointError:unsupported_engine_state:example.Thing"
+    )

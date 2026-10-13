@@ -287,7 +287,12 @@ data-view clock, portfolio target cache)은 제외한다. cursor에서 다시 di
 계산은 결정적이며 미래 데이터·외부 부작용에 의존하지 않아야 하고, resume 준비 중
 executor/repository 접근은 막는다. engine 소유 grid, data-view clock, repository,
 position, trade/order sequence, ledger, equity, portfolio cycle(repository 문서로 다시
-만드는 admitted target과 결정되지 않은 cycle)은 별도로 복원한다.
+만드는 admitted target과 결정되지 않은 cycle)은 별도로 복원한다. pandas 값으로 계산하는
+전략이 이 상태에 남기는 numpy 스칼라(계산한 stake·손절, trade `custom_data`나 repository
+값)는 값으로 저장하고 같은 numpy 타입으로 복원한다. `1.0 / np.float64(0)`은 `inf`지만
+`1.0 / 0.0`은 예외를 던지기 때문이다. Python float와 마찬가지로 유한하지 않은 값이 있으면
+checkpoint를 만들지 않는다. 상태를 저장하지 못하면 사유에 이유가 남는다(예:
+`checkpoint_unavailable:CheckpointError:unsupported_engine_state:numpy.datetime64`).
 선언 밖 candle 입력이나 OI/taker-volume 같은 보조 series를 읽는 전략도 v1에서는
 checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 지원하며 cursor에서 선택을 다시 계산한다.
 과거 trading callback을 재실행하지 않고 online WFA와 live state 복원은 지원하지 않는다.

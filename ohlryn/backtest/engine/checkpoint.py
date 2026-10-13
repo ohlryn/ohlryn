@@ -74,15 +74,63 @@ _EXECUTOR_NOT_STATE = frozenset(
 )
 
 
-def _durable(value: Any) -> Any:
+# Numpy scalars a strategy computing with pandas leaves in engine state, trades
+# and the repository. Each is saved as its Python value, which holds it exactly,
+# and restored as the same numpy type rather than as that Python value: the two
+# can differ in what follows, as 1.0 / np.float64(0) is inf where 1.0 / 0.0
+# raises. A non-finite float is refused as a Python float is. Matched by type,
+# not layout: a long double may share float64's layout, yet it is not a float64.
+_NUMPY_SCALARS = {
+    cls.__name__: cls
+    for cls in (
+        np.bool_,
+        np.int8,
+        np.int16,
+        np.int32,
+        np.int64,
+        np.uint8,
+        np.uint16,
+        np.uint32,
+        np.uint64,
+        np.float16,
+        np.float32,
+        np.float64,
+    )
+}
+_NUMPY_TAG = frozenset({"numpy", "value"})
+
+
+def _numpy(value: np.generic) -> dict[str, Any]:
+    name = type(value).__name__
+    if _NUMPY_SCALARS.get(name) is not type(value):
+        raise CheckpointError(f"unsupported_engine_state:numpy.{name}")
+    return {"numpy": name, "value": _durable(value.item())}
+
+
+def _from_numpy(value: dict[str, Any]) -> np.generic:
+    cls = _NUMPY_SCALARS.get(value["numpy"])
+    if cls is None:
+        raise CheckpointError("engine_state_type")
+    return cls(value["value"])
+
+
+def _durable(value: Any, *, restore: bool = False) -> Any:
+    """The repository's JSON values, with numpy scalars tagged; ``restore`` reads them back."""
     if value is None or type(value) in (str, bool, int):
         return value
     if type(value) is float and math.isfinite(value):
         return value
+    if isinstance(value, np.generic) and not restore:
+        return _numpy(value)
     if type(value) is list:
-        return [_durable(item) for item in value]
+        return [_durable(item, restore=restore) for item in value]
     if type(value) is dict and all(type(key) is str for key in value):
-        return {key: _durable(item) for key, item in value.items()}
+        if set(value) == _NUMPY_TAG:
+            if restore:
+                return _from_numpy(value)
+            # A document of this shape would read back as a number.
+            raise CheckpointError("repository_state_not_json")
+        return {key: _durable(item, restore=restore) for key, item in value.items()}
     raise CheckpointError("repository_state_not_json")
 
 
@@ -208,6 +256,8 @@ def _encode(value: Any) -> Any:
         return {"mapping": [[_encode(k), _encode(v)] for k, v in value.items()]}
     if isinstance(value, (tuple, list)):
         return {"tuple" if isinstance(value, tuple) else "list": [_encode(v) for v in value]}
+    if isinstance(value, np.generic):
+        return _numpy(value)
     name = type(value).__module__ + "." + type(value).__name__
     if name in _TYPES and is_dataclass(value):
         return {
@@ -231,7 +281,9 @@ def _encode(value: Any) -> Any:
 
 def _decode(value: Any) -> Any:
     if not isinstance(value, dict):
-        return _durable(value)
+        return _durable(value, restore=True)
+    if set(value) == _NUMPY_TAG:
+        return _from_numpy(value)
     if set(value) == {"datetime"}:
         return datetime.fromisoformat(value["datetime"])
     if set(value) == {"timedelta"}:
@@ -714,7 +766,7 @@ class CheckpointSession:
         engine.executor._ledger._cost_ledger._events_by_application_id = _decode(state["costs"])
         engine.executor._restore_strategy_totals()
         engine.repository.trades = _decode(state["trades"])
-        engine.repository._kv_store = _durable(state["repository"])
+        engine.repository._kv_store = _durable(state["repository"], restore=True)
         engine.portfolio_undecided_until = _decode(state["portfolio_undecided_until"])
         for strategy, saved in zip(engine.strategies, state["strategies"], strict=True):
             strategy._grid_cache_entries = _decode(saved["grid"])
@@ -752,7 +804,10 @@ class CheckpointSession:
         try:
             state = self._state()
         except Exception as exc:
-            self.reason = f"checkpoint_unavailable:{type(exc).__name__}"
+            self.reason = ":".join(
+                filter(None, ("checkpoint_unavailable", type(exc).__name__, str(exc)))
+            )
+            logger.warning("backtest checkpoint declined reason=%s", self.reason)
             return
         cursor = self.cursor(timestamps, len(timestamps) - 1)
         payload = {
