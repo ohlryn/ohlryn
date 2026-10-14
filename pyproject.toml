@@ -30,6 +30,7 @@ dependencies = [
   # the shipped example unrunnable on a default install.
   "pyarrow>=21,<22",
   "rich>=14.2.0,<15.0.0",
+  "msgpack>=1.2.3,<2",
 ]
 
 [project.optional-dependencies]

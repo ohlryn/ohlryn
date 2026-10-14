@@ -766,3 +766,123 @@ def test_every_candle_acquisition_of_a_refresh_goes_through_the_batch_downloader
     assert succeeded, failure.exists() and failure.read_text()
     assert len(downloaders) == len(asked) > 1
     assert all(download == batch.download for download in downloaders)
+
+
+@pytest.mark.parametrize(
+    "first_outcome", ["success", "skip", "early_skip", "failure", "funding_failure"]
+)
+def test_refresh_releases_previous_strategy_objects(tmp_path, monkeypatch, first_outcome):
+    import gc
+    import weakref
+    from copy import deepcopy
+
+    import pandas as pd
+
+    from ohlryn.acquisition.result import CandleAcquisitionResult, SeriesAcquisitionResult
+    from ohlryn.application.reference import producer as module
+    from ohlryn.application.reference.checkpoint import ReferenceExecution
+
+    class History(list):
+        pass
+
+    document = bot()
+    document["venue"]["exchange"] = document["data"]["exchange"] = "bybit"
+    document["cost_model"]["funding"] = {"enabled": True}
+    first = document["strategies"][0]
+    second = deepcopy(first)
+    second["id"] = "second"
+    document["strategies"].append(second)
+    alive = []
+    calls = 0
+    funding_calls = 0
+    moment = datetime(2026, 9, 27, 12, tzinfo=UTC)
+
+    def coverage(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        frame = pd.DataFrame({"date": pd.date_range(end=moment, periods=3, freq="1h")[:-1]})
+        alive.append(weakref.ref(frame))
+        return CandleAcquisitionResult(tmp_path / "candles", frame, False)
+
+    def funding(*args, **kwargs):
+        nonlocal funding_calls
+        funding_calls += 1
+        frame = pd.DataFrame({"date": [moment]})
+        alive.append(weakref.ref(frame))
+        return SeriesAcquisitionResult(
+            tmp_path / "funding",
+            frame,
+            False,
+            remaining_gaps=((moment, moment),) if first_outcome == "funding_failure" else (),
+        )
+
+    def execution(spec, **kwargs):
+        trades, equity = History(), History()
+        alive.extend([weakref.ref(trades), weakref.ref(equity)])
+        return ReferenceExecution(trades, equity, 0.0, generation="a" * 32)
+
+    def read_reference(path):
+        if path.name == "second.ref.json":
+            gc.collect()
+            assert alive and all(ref() is None for ref in alive)
+        if first_outcome == "early_skip" and path.name == f"{first['id']}.ref.json":
+            trades, equity = History(), History()
+            alive.extend([weakref.ref(trades), weakref.ref(equity)])
+            return {
+                "identity": module.build_reference_identity(document, "lifetime", first["id"]),
+                "producer": _producer(),
+                "refresh": {
+                    "cadence_slot": module.reference_cadence_slot(moment, "1h").isoformat()
+                },
+                "trades": trades,
+                "equity_curve": equity,
+            }
+        return None
+
+    original_plan = module.plan_reference_refresh
+
+    def plan(context):
+        result = original_plan(context)
+        if (
+            first_outcome == "skip"
+            and context.strategy_id == first["id"]
+            and context.target_data_end
+        ):
+            return module.ReferenceRefreshPlan(
+                "skip",
+                "SKIP_UNCHANGED",
+                context.runtime_id,
+                context.strategy_id,
+                context.target_data_end,
+                result.cadence_slot,
+            )
+        return result
+
+    original_publish = module.publish_generation
+
+    def publish(path, *args, **kwargs):
+        if first_outcome == "failure" and path.stem.startswith(first["id"]):
+            raise ValueError("publication interrupted")
+        return original_publish(path, *args, **kwargs)
+
+    monkeypatch.setattr(module, "_read_reference", read_reference)
+    monkeypatch.setattr(module, "ensure_candle_coverage", coverage)
+    monkeypatch.setattr(module, "_delisted", lambda *a, **k: set())
+    monkeypatch.setattr(module, "execute_reference", execution)
+    monkeypatch.setattr(module, "plan_reference_refresh", plan)
+    monkeypatch.setattr(module, "publish_generation", publish)
+    outcomes = refresh_bot(
+        document,
+        "lifetime",
+        tmp_path / "reference",
+        config_root=tmp_path,
+        as_of=moment,
+        clock=lambda: moment,
+        funding=funding,
+        producers={s["id"]: _producer() for s in document["strategies"]},
+    )
+    assert outcomes == {
+        first["id"]: first_outcome not in {"failure", "funding_failure"},
+        second["id"]: first_outcome != "funding_failure",
+    }
+    assert funding_calls == 1  # Same coverage is reused without retaining its frame.

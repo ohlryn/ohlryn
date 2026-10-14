@@ -100,8 +100,8 @@ serialization and native allocators remain costs; a successful resume also needs
 its previous continuation while restoring. RSS varied substantially even when
 traced allocations matched. This reduced local fixture does not establish that
 the production OOM is resolved or predict an AWS memory limit.
-The weekly audit's simultaneous resumed/full results and production-sized
-checkpoint peaks were not measured here.
+That #394 fixture did not measure weekly audit or production-sized checkpoints.
+The separate follow-up below measures strategy boundaries and larger audits.
 
 The [measurement record](measurements/reference-memory-2026-10-14.json) pins the
 baseline and records every trial. The final profile models the producer's
@@ -115,6 +115,166 @@ uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_ref
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode fallback --drop-previous-performance --output /tmp/ohlryn-memory-fallback.json
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode resume --drop-previous-performance --output /tmp/ohlryn-memory-resume.json
 ```
+
+## Strategy lifetime and binary checkpoints
+
+Each strategy's planning, acquisition, execution and publication has a function
+lifetime. Engine/provider cycles are collected before the next strategy starts,
+including success, skip and failure. Funding caches keep observation or failure
+metadata, preserving one acquisition per equal coverage without keeping frames.
+Candle acquisition frames are released before engine execution.
+
+The engine captures continuation once after the simulation loop, **before the
+result-only terminal valuation closes open positions**. New snapshots stream the
+existing tagged state into a privately owned temporary MessagePack file, using a
+1 MiB write buffer plus the largest individual value record. The original engine
+state is not expanded into a second complete dict/list tree or a full binary
+memory buffer. SHA-256 is updated as bytes are written; native `msgpack_v2`
+needs no additional JSON checksum pass. Big integers and float bits are preserved.
+`BacktestCheckpoint(payload_json)`, `payload_json`, `to_dict()` and `from_dict()`
+retain their JSON behavior, including the legacy logical checksum; the reference
+execution's public checkpoint dict remains mutable. These compatibility
+projections are computed only on request. Copies share the immutable temporary
+file until the last owner is released. Capture/read failures close partial files.
+Temporary storage must accommodate the snapshot; RSS measurements do not measure
+filesystem cache charged to a production cgroup.
+No history is deleted. After restore, the engine drops the old decoded state
+while retaining funding evidence needed for its next checkpoint.
+
+Reference results remain `.ref.json`. New checkpoints are generation-named
+`.bin` files with a versioned header, generation metadata and SHA-256 integrity.
+`refresh.checkpoint_format` selects `msgpack_v2`, `msgpack_v1` or `json_v1`;
+older binary and JSON files remain readable. Native v2 reads validate SHA-256
+while copying into a private file, so replacing the source cannot alter the
+accepted snapshot. Producer, generation, cursor and data evidence checks remain. A damaged, missing or mismatched checkpoint falls back to full.
+Publication remains checkpoint-first, and retention covers both extensions.
+Changing a generation's format removes its counterpart only after the reference
+marker commits; the marker still selects the right file if cleanup is deferred.
+The default JSON writer callback and optional binary writer remain compatible.
+
+`capture_checkpoint=True` preserves the engine's default. A disabled producer
+and a flat suffix that cannot publish its continuation use `False`, avoiding
+capture as well as saving. A flat audit's **full** run keeps capture enabled:
+its checkpoint may allow the next refresh to use supported resume.
+
+A weekly/first-flat audit writes the resumed result's complete canonical JSON
+into a temporary file, releases its objects, then calculates full. Comparison
+checks every character of performance and continuation (or flat point), with no
+tolerance. The derived legacy checksum is omitted from this comparison because
+all source values are compared and file integrity was already validated. The
+fast C JSON encoder is retained; audit projection can still allocate a full JSON
+string. Native capture and publication do not use that projection. The mismatch latch still commits before publication,
+and a newly latched result does not save an unusable continuation.
+
+Resume indicator preparation uses each timeframe's declared history budget,
+`max(1000, required_history_bars)`, plus new candles. Old raw-input validation
+scans series separately and retains only each required runtime window. A saved
+`warmup_boundary_v1` digest checks the last indicator/signal row at the cursor;
+a mismatch falls back to full. Older analyzed evidence keeps its original full
+prefix check once before upgrading. The boundary check is not a proof about all
+future trades: the weekly exact full audit remains required. See the
+[engine contract](backtest-engine.md#checkpoint-continuation-python-engine).
+
+The [bounded warmup measurement](measurements/reference-checkpoint-warmup-2026-10-15.json)
+compares file-capture baseline `0ba32bc` with bounded resume, using the same
+16-pair × 12,000-bar input. Three fresh subprocesses per revision/path measured
+time including publication and sampled RSS/USS. Both input checkpoints use v2
+binary and identical state/raw evidence; analyzed evidence uses the respective
+validation contract. The 11,901-bar prefix leaves 99 new bars, so indicator
+input per pair falls from 12,000 to 1,099 rows.
+
+| Path | Seconds, before → after | RSS MiB, before → after | USS MiB, before → after |
+| --- | ---: | ---: | ---: |
+| Full | 5.35 → 5.32 | 275.44 → 273.34 | 239.95 → 237.81 |
+| Resume | 5.06 → 4.67 | 498.95 → 416.67 | 463.42 → 381.22 |
+| Weekly audit | 11.76 → 11.66 | 629.41 → 621.97 | 462.39 → 426.50 |
+
+These are medians, with substantial wall-time variance retained in the record.
+All measured trade/equity/MDD and continuation-state hashes matched. Regression
+tests also compare complete new-format full/resume checkpoints. Full raw-prefix
+scans, tagged-history restore and complete funding validation remain; bounded
+indicator input does not eliminate their cost. The earlier diagnostic runs,
+including an audit timing outlier, are recorded separately because prefix-copy
+optimization followed them. Process peaks do not establish a KS cgroup cap.
+
+The [2026-10-15 follow-up](measurements/reference-checkpoint-streaming-2026-10-15.json)
+compares buffered baseline `35a9dd3` with file capture. Each row summarizes three
+fresh subprocesses on the same original 16-pair × 12,000-bar input, without
+tracemalloc. Resume starts from equivalent native binary prefixes (v1 before,
+v2 after), prepared outside measurement. Values are medians of wall time and
+sampled process RSS/USS peaks; publication is included and parity checks follow.
+
+| Path | Seconds, before → after | RSS MiB, before → after | USS MiB, before → after |
+| --- | ---: | ---: | ---: |
+| Full | 6.01 → 5.26 | 502.09 → 275.53 | 466.72 → 240.05 |
+| Resume | 6.35 → 5.12 | 680.81 → 495.00 | 587.98 → 459.58 |
+| Weekly audit | 13.74 → 11.95 | 854.02 → 626.56 | 587.75 → 462.45 |
+
+All performance/continuation hashes matched. Full with no checkpoint measured
+4.21 seconds and 274.50 MiB RSS: capture now has nearly the same memory peak,
+while about 1.05 seconds of capture/validation/publication overhead remains.
+Native resume still decodes tagged history before restoring objects, and audit
+still projects canonical JSON, so their peaks remain above a fresh full run.
+These process measurements do not establish the operational KS cgroup limit.
+Use `--data-version original` for the above full/resume/audit comparison;
+`--mode full --no-checkpoint` measures the omission case.
+
+The earlier [measurement record](measurements/reference-strategy-memory-2026-10-14.json)
+pins baseline `9d7b431` (#394), source/input SHA-256 and fresh subprocess results.
+Both revisions use the same frozen candles and initial legacy JSON checkpoint,
+including migration-read costs. Refresh replaces only local acquisition, wraps
+histories for weak references, and verifies parity after measurement.
+
+For 6 pairs × 4,000 hourly bars and a 7,782,753-byte input checkpoint (one
+sequential trial per revision/configuration):
+
+| Path | RSS MiB, before → after | USS MiB, before → after | Python peak MiB, before → after |
+| --- | ---: | ---: | ---: |
+| Full | 245.53 → 190.12 | 185.11 → 146.20 | 52.84 → 46.64 |
+| Resume | 310.52 → 237.42 | 273.02 → 182.06 | 87.62 → 61.51 |
+| Revised-input fallback | 315.41 → 213.67 | 255.27 → 150.70 | 64.62 → 58.42 |
+| Weekly audit | 341.08 → 250.62 | 276.00 → 178.30 | 99.65 → 61.50 |
+| Public refresh, 1 strategy | 209.41 → 187.75 | 162.03 → 145.17 | 52.90 → 46.67 |
+| Public refresh, 3 strategies | 238.95 → 199.84 | 165.06 → 148.25 | 56.64 → 46.71 |
+
+All six performance/continuation hashes matched. At the second/third refresh
+boundary surviving previous histories went from two to zero. The larger
+16-pair × 12,000-bar weekly audit, with a 58,057,286-byte legacy input, measured
+RSS **1256.34 → 855.23 MiB**, USS
+**1164.02 → 653.89 MiB**, and Python peak
+**687.57 → 431.94 MiB**, with equal hashes.
+Its newly published binary checkpoint was 43,650,642 bytes.
+
+With tracemalloc disabled, three sequential large-audit trials measured
+**19.05–21.67 → 13.73–17.04 seconds** (median
+**19.36 → 14.37 seconds**).
+Sampled RSS ranges were **1017.12–1029.67 → 622.23–668.75 MiB**.
+No runtime increase was observed in these trials. The earlier Python token
+encoder was rejected after it made this workload slower; final results use the
+C encoder and direct binary publication.
+
+Phase RSS/USS values are boundary snapshots; tracked peaks include interval
+maxima. Tracemalloc and sampling add overhead, so timing trials disable tracing.
+Raw data, indicators, timelines, complete continuation state, and canonical
+checksum/audit JSON remain costs. Both large traced trials stayed below 2 GiB
+locally, but macOS synthetic results do not certify the production KS Linux
+cgroup. #394's rollout acceptance remains open; no production data or service
+was used or changed.
+
+[MessagePack](https://msgpack-python.readthedocs.io/en/latest/api.html) fits the
+checkpoint's heterogeneous nested state. Feather/Parquet suit tabular histories;
+using them for the whole checkpoint would require table schemas and reconstruction,
+beyond this serialization change.
+
+```bash
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --prepare --bars 4000 --pairs 6
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode refresh --strategies 3 --output /tmp/ohlryn-memory-refresh3.json
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode audit --no-tracemalloc --output /tmp/ohlryn-memory-audit-time.json
+```
+
+Use a new output stem for each refresh run: its publication directory must be
+new to avoid cadence skips. Use the same harness and frozen fixture with
+`--source-root` pointing at an extracted baseline for comparison.
 
 ## Flat point
 

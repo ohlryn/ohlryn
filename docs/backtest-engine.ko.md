@@ -255,6 +255,16 @@ result = engine.run_checkpointed(
 checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
 ```
 
+Native snapshot은 immutable private 임시 MessagePack 파일이다. 엔진 상태에서
+chunk 단위로 직접 기록하며 SHA-256을 계산해 전체 encoded tree·JSON checksum 문자열·
+메모리 바이너리 buffer를 만들지 않는다. 공개 JSON constructor,
+`payload_json`, `to_dict()`·`from_dict()`는 호환하며 요청할 때만 projection한다.
+`capture_checkpoint=False`는 새 snapshot을 생략하고 거래·equity·실행 metrics는
+유지한다. 기본은 `True`다. Reference 발행은 versioned binary `msgpack_v2`를
+사용하며 기존 binary/JSON checkpoint도 읽는다. 복사본은 마지막
+owner가 해제될 때까지 임시 파일을 공유한다. 공개 JSON projection을 요청하면
+기존 logical checksum을 계산한다.
+
 `BacktestCheckpoint.to_dict()` / `from_dict()`로 JSON을 저장·복원한다. runner에 raw
 mapping을 전달할 수도 있다. `producer_fingerprint`는 checkpoint를 만든 엔진과
 전략 코드를 가리켜야 하며, 다른 producer가 만든 checkpoint는 전체 실행으로 돌아간다. cursor는
@@ -306,10 +316,26 @@ checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 
 정상적인 series 시작점의 부족은 허용하고 target/available·첫/마지막 봉·`leading_shortfall`을
 증거로 남긴다.
 
-v1은 재귀 지표의 정확한 복원을 위해 원래 전체 지표 prefix를 다시 계산한다. 로드한
-candle/funding과 analyzed prefix의 hash로 과거 수정과 지표 변화도 검사한다. 줄어드는 것은
-active simulation이며 데이터 로드·지표 계산 전체가 아니다. acquisition partition revision
-catalog 최적화는 아직 없다. 첫 봉과 마지막 봉 사이에 빠진 봉이 있는 series는 실행은
+새 checkpoint는 analyzed 근거를 `warmup_boundary_v1`로 명시한다. Resume은
+checkpoint까지의 timeframe별 `max(1000, required_history_bars)` 실제 관측 봉과
+이후 새 데이터만 전략 calendar에 맞춰 준비한다. Source를 공유해도 전략별로 자신의
+budget을 받는다. 기존 row label과 전역 event ordinal을 유지하며 warmup은 지표에만
+쓰고 매매 callback은 checkpoint 이후 event만 실행한다.
+
+Raw prefix 검증은 별도다. Series를 하나씩 읽어 calendar·공백·기존 raw 전체 digest를
+검증한 뒤 runtime에 필요한 window만 남긴다. 검증 때 읽은 window를 재사용해
+source 재로드를 피한다. Funding은 기존 검증 범위를 유지한다. Native source loader는
+검증 scan 중 Feather/Parquet 파일 전체를 읽을 수 있으며 storage partition catalog는
+아니다. 검증한 raw hash state에 새 행만 더해 capture하므로 과거 raw frame을 보관하지
+않아도 full과 같은 전체 raw digest를 유지한다.
+
+저장한 cursor의 마지막 analyzed 행(지표·신호 포함)을 warmup으로 다시 계산해 경계
+digest와 정확히 비교한다. 다르면 full로 돌아가며 별도 재귀 지표 상태 API는 요구하지
+않는다. 경계 일치가 이후 모든 거래의 full 일치를 증명하지는 않는다. 선언한 budget이
+충분해야 하며 Reference의 주간 exact full audit를 독립 검증으로 유지한다. 경계 marker가
+없는 기존 checkpoint는 원래 전체 지표 prefix 검증으로 한 번 호환 재개하고 성공하면
+새 근거를 캡처한다.
+첫 봉과 마지막 봉 사이에 빠진 봉이 있는 series는 실행은
 되지만 checkpoint를 만들지 않는다(`checkpoint_declined:internal_candle_gap`, 재개는 full로
 fallback). 예외는 caller가 `source_gaps`로 밝힌 공백이다. 형식은
 `{(pair, timeframe): [(first_open, last_open), ...]}`이고, 거래소가 봉을 내지 않았다고
@@ -323,5 +349,5 @@ identity·producer·schema·compatibility·checksum·generation·cursor·과거 
 실패는 시도한 상태를 버리고 새 엔진에서 full로 fallback한다. full도 completeness나 실행에
 실패하면 예외를 전달한다. checksum은 우발적 손상 검사이며 서명이 아니다. caller가 producer와
 발행 generation을 제공하고, 실패 시 이전 성공 reference 보존·원자적 발행을 책임진다.
-스케줄·composite fingerprint·reference 발행·알림은 이 API 밖의 책임이다. 엔진은 파일을
-발행하거나 외부 메시지를 보내지 않는다.
+스케줄·composite fingerprint·reference 발행·알림은 이 API 밖의 책임이다. 엔진은 private
+임시 snapshot을 기록하지만 artifact를 발행하거나 외부 메시지를 보내지 않는다.

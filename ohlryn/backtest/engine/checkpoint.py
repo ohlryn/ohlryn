@@ -1,8 +1,9 @@
 """Versioned Python backtest continuation, separate from end-of-data valuation.
 
-Checkpoints are JSON data, never pickled executable objects. Producer identity is
-supplied by the caller; constructing the composite build fingerprint and publishing
-reference generations belongs to the host adapter.
+Checkpoints contain closed value data, never pickled executable objects. JSON
+interoperability remains available while native snapshots use private binary
+files. Producer identity is supplied by the caller; constructing the composite
+build fingerprint and publishing reference generations belongs to the host adapter.
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import logging
 import math
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import FrozenInstanceError, dataclass, fields, is_dataclass
 from datetime import datetime, timedelta
 from enum import Enum
 from typing import Any
@@ -55,6 +56,16 @@ class CheckpointDataError(ValueError):
 
 def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _payload_digest(value: Any) -> str:
+    """The existing checksum, without a second complete UTF-8 copy."""
+    digest = hashlib.sha256()
+    # Keep the C encoder's throughput; only the UTF-8 copy is bounded.
+    contents = _json(value)
+    for offset in range(0, len(contents), 65536):
+        digest.update(contents[offset : offset + 65536].encode())
+    return digest.hexdigest()
 
 
 def _digest(value: Any) -> str:
@@ -317,6 +328,44 @@ def _decode(value: Any) -> Any:
     raise CheckpointError("engine_state_type")
 
 
+def _write_encoded(writer, value):
+    """Keep the existing tagged value schema without materializing its whole tree."""
+    if isinstance(value, Mapping):
+        writer.map_header(1)
+        writer.pack("mapping")
+        writer.array_header(len(value))
+        for key, item in value.items():
+            writer.array_header(2)
+            _write_encoded(writer, key)
+            _write_encoded(writer, item)
+    elif isinstance(value, (list, tuple)):
+        writer.map_header(1)
+        writer.pack("tuple" if isinstance(value, tuple) else "list")
+        writer.array_header(len(value))
+        for item in value:
+            _write_encoded(writer, item)
+    else:
+        # A single trade/order/value record is small. Let the C packer handle
+        # it as a unit rather than emitting every scalar through Python.
+        writer.pack(_encode(value))
+
+
+def _write_durable(writer, value):
+    if type(value) is dict:
+        if not all(type(key) is str for key in value) or set(value) == _NUMPY_TAG:
+            raise CheckpointError("repository_state_not_json")
+        writer.map_header(len(value))
+        for key, item in value.items():
+            writer.pack(key)
+            _write_durable(writer, item)
+    elif type(value) is list:
+        writer.array_header(len(value))
+        for item in value:
+            _write_durable(writer, item)
+    else:
+        writer.pack(_durable(value))
+
+
 @dataclass(frozen=True)
 class ProcessedEventCursor:
     """All stages/pairs of one union-timeline candle have completed.
@@ -355,6 +404,95 @@ class BacktestCheckpoint:
             tuple(tuple(v) for v in cursor["participants"]),
             cursor["phase"],
         )
+
+
+class _PackedBacktestCheckpoint(BacktestCheckpoint):
+    """Internal immutable snapshot; legacy JSON projection is requested lazily."""
+
+    def __init__(self, payload_json: str):
+        object.__setattr__(self, "_legacy_json", payload_json)
+        object.__setattr__(self, "_packed", None)
+        object.__setattr__(self, "_generation", None)
+        object.__setattr__(self, "_snapshot", None)
+
+    def __setattr__(self, name, value):
+        raise FrozenInstanceError(f"cannot assign to field {name!r}")
+
+    def __delattr__(self, name):
+        raise FrozenInstanceError(f"cannot delete field {name!r}")
+
+    @property
+    def payload_json(self) -> str:
+        return self._legacy_json if self._legacy_json is not None else _json(self.to_dict())
+
+    def to_dict(self) -> dict[str, Any]:
+        document = self._document()
+        if self._snapshot is not None:
+            document["checksum"] = _payload_digest(document)
+        return document
+
+    def _document(self) -> dict[str, Any]:
+        from ohlryn.backtest.engine.checkpoint_storage import unpack_document
+
+        if self._snapshot is not None:
+            return self._snapshot.document()
+        return (
+            unpack_document(self._packed)
+            if self._packed is not None
+            else json.loads(self._legacy_json)
+        )
+
+    def __eq__(self, other):
+        if type(other) not in {BacktestCheckpoint, _PackedBacktestCheckpoint}:
+            return NotImplemented
+        return self.payload_json == other.payload_json
+
+    __hash__ = BacktestCheckpoint.__hash__
+
+    def __deepcopy__(self, memo):
+        checkpoint = type(self)(self._legacy_json)
+        object.__setattr__(checkpoint, "_packed", self._packed)
+        object.__setattr__(checkpoint, "_generation", self._generation)
+        object.__setattr__(checkpoint, "_snapshot", self._snapshot)
+        memo[id(self)] = checkpoint
+        return checkpoint
+
+    @classmethod
+    def _from_snapshot(cls, snapshot):
+        checkpoint = cls("")
+        object.__setattr__(checkpoint, "_legacy_json", None)
+        object.__setattr__(checkpoint, "_snapshot", snapshot)
+        object.__setattr__(checkpoint, "_generation", snapshot.generation)
+        return checkpoint
+
+    @classmethod
+    def _from_bytes(cls, contents):
+        import io
+
+        return cls._from_stream(io.BytesIO(contents))
+
+    @classmethod
+    def _from_stream(cls, stream):
+        from ohlryn.backtest.engine.checkpoint_storage import FileSnapshot, read_document
+
+        magic = stream.read(9)
+        stream.seek(0)
+        if magic == b"OHLRYNCP\x02":
+            return cls._from_snapshot(FileSnapshot.read(stream))
+        payload, generation = read_document(stream.read())
+        checkpoint = cls("")
+        object.__setattr__(checkpoint, "_legacy_json", None)
+        object.__setattr__(checkpoint, "_packed", payload)
+        object.__setattr__(checkpoint, "_generation", generation)
+        return checkpoint
+
+    def _write(self, stream):
+        from ohlryn.backtest.engine.checkpoint_storage import write_document
+
+        if self._snapshot is not None:
+            self._snapshot.write(stream)
+        else:
+            write_document(stream, self._packed, self._generation)
 
 
 @dataclass(frozen=True)
@@ -456,21 +594,35 @@ def _utc(dates: pd.Series) -> pd.Series:
 
 
 def _frame_digest(frame: pd.DataFrame, through: pd.Timestamp) -> dict[str, Any]:
+    return _frame_digest_with_hasher(frame, through)[0]
+
+
+def _frame_digest_with_hasher(frame, through):
     dates = _utc(frame["date"])
-    within = dates <= through
-    prefix = frame.loc[within].copy()
+    if dates.is_monotonic_increasing:
+        stop = dates.searchsorted(through, side="right")
+        prefix = frame.iloc[:stop].copy(deep=False)
+        stamps = dates.iloc[:stop]
+    else:
+        within = dates <= through
+        prefix = frame.loc[within].copy(deep=False)
+        stamps = dates[within]
     # Index labels from source readers have no simulation meaning.
     prefix.index = pd.RangeIndex(len(prefix))
-    stamps = dates[within]
+    digest = hashlib.sha256(pd.util.hash_pandas_object(prefix, index=False).values.tobytes())
     return {
         "columns": list(prefix.columns),
-        "hash": hashlib.sha256(
-            pd.util.hash_pandas_object(prefix, index=False).values.tobytes()
-        ).hexdigest(),
+        "hash": digest.hexdigest(),
         "rows": len(prefix),
         "first": None if prefix.empty else stamps.iloc[0].isoformat(),
         "last": None if prefix.empty else stamps.iloc[-1].isoformat(),
-    }
+    }, digest
+
+
+def _boundary_digest(frame, through):
+    stop = frame["date"].searchsorted(through, side="right")
+    prefix = frame.iloc[max(0, stop - 1) : stop]
+    return {**_frame_digest(prefix, through), "validation": "warmup_boundary_v1"}
 
 
 class _WarmupOnly:
@@ -493,9 +645,17 @@ def _attested_gaps(
 
 class CheckpointSession:
     def __init__(
-        self, engine, producer, generation, checkpoint, expected_generation, source_gaps=None
+        self,
+        engine,
+        producer,
+        generation,
+        checkpoint,
+        expected_generation,
+        source_gaps=None,
+        capture_checkpoint=True,
     ):
         self.engine = engine
+        self.capture_checkpoint = capture_checkpoint
         # (pair, timeframe) -> inclusive open-time spans the venue itself never
         # published. Only these may be missing from a series a checkpoint covers.
         self.source_gaps = _attested_gaps(source_gaps)
@@ -510,11 +670,23 @@ class CheckpointSession:
         self.raw_frames = {}
         self.analyzed_frames = {}
         self.reason = "fresh"
+        self.windowed = False
+        self.window_start = None
+        self.timeline_offset = 0
+        self._resume_through = None
+        self._prefix_evidence = {}
+        self._prefix_hashers = {}
         # Each strategy's own state as bot_start() left it; see started().
         self.started_state: list[dict[str, str | None]] = []
         if checkpoint is not None:
+            native = (
+                isinstance(checkpoint, _PackedBacktestCheckpoint)
+                and checkpoint._snapshot is not None
+            )
             saved = (
-                checkpoint.to_dict()
+                checkpoint._document()
+                if native
+                else checkpoint.to_dict()
                 if isinstance(checkpoint, BacktestCheckpoint)
                 else dict(checkpoint)
             )
@@ -524,11 +696,74 @@ class CheckpointSession:
                 raise CheckpointError("identity_mismatch")
             if not expected_generation or saved.get("generation_id") != expected_generation:
                 raise CheckpointError("generation_mismatch")
-            unsigned = {k: v for k, v in saved.items() if k != "checksum"}
-            if saved.get("checksum") != _digest(unsigned):
-                raise CheckpointError("checkpoint_corrupt")
+            if not native:
+                unsigned = {k: v for k, v in saved.items() if k != "checksum"}
+                if saved.get("checksum") != _payload_digest(unsigned):
+                    raise CheckpointError("checkpoint_corrupt")
             self.saved = saved
             self.reason = "compatible_checkpoint"
+            self.windowed = all(
+                value.get("validation") == "warmup_boundary_v1"
+                for value in saved["evidence"]["analyzed"].values()
+            )
+
+    def _prepare_resume_window(self):
+        """Validate old raw inputs one series at a time, then retain only warmup."""
+        from ohlryn.backtest.engine.data import StrategyDataProxy
+
+        engine = self.engine
+        through = pd.Timestamp(self.saved["processed_event_cursor"]["timestamp"])
+        self._resume_through = through
+        starts = {}
+        runtime_frames = {}
+        for i, run in enumerate(engine.strategy_runs):
+            sid = run.strategy_id or f"strategy_{i}"
+            budget = resolve_warmup_budget(
+                run.timeframe, run.informative_timeframes, run.required_history_bars
+            )
+            for pair in run.pairs:
+                strategy = engine.strategy_map[(pair, sid)]
+                # This short-lived view never publishes full history into a
+                # strategy's runtime view. Release each source cache entry too.
+                reader = StrategyDataProxy(
+                    engine.data_provider,
+                    engine.strategy_session_map[(pair, sid)],
+                    strategy.dp._source,
+                    timeframes=(run.timeframe, *run.informative_timeframes),
+                )
+                for timeframe, target in budget.items():
+                    frame = reader.load_ohlcv_data(pair, timeframe)
+                    key = _json([pair, sid, timeframe])
+                    self._validate_frame(
+                        frame, key, pair, timeframe, engine.strategy_session_map[(pair, sid)]
+                    )
+                    evidence, hasher = _frame_digest_with_hasher(frame, through)
+                    if evidence != self.saved["evidence"]["candles"].get(key):
+                        raise CheckpointError("restore_failed:data_or_indicator_revision")
+                    self._prefix_evidence[key] = evidence
+                    self._prefix_hashers[key] = hasher
+                    dates = _utc(frame["date"])
+                    history = dates[dates <= through]
+                    offset = max(0, len(history) - target)
+                    start = history.iloc[offset] if len(history) else through
+                    strategy.dp._resume_windows[(pair, timeframe)] = (start, offset)
+                    source_key = (pair, timeframe)
+                    starts[source_key] = min(starts.get(source_key, start), start)
+                    shared = engine.data_provider.dataframes.get(source_key)
+                    if shared is not None:
+                        previous = runtime_frames.get(source_key)
+                        if previous is None or starts[source_key] < previous["date"].iloc[0]:
+                            runtime_frames[source_key] = shared.loc[
+                                shared["date"] >= starts[source_key]
+                            ].copy()
+                    shared = None
+                    reader._view._pending_raw.clear()
+                    engine.data_provider.dataframes.pop(source_key, None)
+                    del frame
+        if starts:
+            engine.data_provider._resume_starts = starts
+            engine.data_provider.dataframes.update(runtime_frames)
+            self.window_start = min(starts.values())
 
     def started(self):
         """Record what each strategy owns once bot_start() has run.
@@ -565,12 +800,40 @@ class CheckpointSession:
         self.warmup = []
         self.raw_frames = {}
 
-    def prepare_frames(self):
+    def _validate_frame(self, frame, key, pair, timeframe, calendar):
         from ohlryn.backtest.engine.data import filter_calendar_overlaps
         from ohlryn.calendar import get_calendar
         from ohlryn.data import parse_timeframe
 
+        dates = _utc(frame["date"])
+        if dates.empty or not dates.is_monotonic_increasing or dates.duplicated().any():
+            raise CheckpointDataError(f"invalid_candle_series:{key}")
+        expected = pd.DataFrame(
+            {"date": pd.date_range(dates.iloc[0], dates.iloc[-1], freq=parse_timeframe(timeframe))}
+        )
+        if calendar != "always_open":
+            expected = filter_calendar_overlaps(
+                expected,
+                get_calendar(calendar),
+                parse_timeframe(timeframe),
+                open_time_column="date",
+            )
+        # A hole the venue attested is the same hole on every run
+        # over this data, and the evidence digests pin the data, so
+        # a resume steps over it as the full run does. Any other
+        # hole may be ours, and a checkpoint would carry it forward.
+        attested = self.source_gaps.get((pair, timeframe), ())
+        grid, present = set(expected["date"]), set(dates)
+        if present - grid or any(
+            not any(start <= moment <= end for start, end in attested) for moment in grid - present
+        ):
+            raise CheckpointDataError(f"internal_candle_gap:{key}")
+        return dates
+
+    def prepare_frames(self):
         engine = self.engine
+        if self.windowed:
+            self._prepare_resume_window()
         through = (
             pd.Timestamp(self.saved["processed_event_cursor"]["timestamp"]) if self.saved else None
         )
@@ -585,35 +848,9 @@ class CheckpointSession:
                     frame = strategy.dp.load_ohlcv_data(pair, timeframe)
                     key = _json([pair, sid, timeframe])
                     self.raw_frames[key] = frame.copy()
-                    dates = _utc(frame["date"])
-                    if dates.empty or not dates.is_monotonic_increasing or dates.duplicated().any():
-                        raise CheckpointDataError(f"invalid_candle_series:{key}")
-                    expected = pd.DataFrame(
-                        {
-                            "date": pd.date_range(
-                                dates.iloc[0], dates.iloc[-1], freq=parse_timeframe(timeframe)
-                            )
-                        }
+                    dates = self._validate_frame(
+                        frame, key, pair, timeframe, engine.strategy_session_map[(pair, sid)]
                     )
-                    calendar = engine.strategy_session_map[(pair, sid)]
-                    if calendar != "always_open":
-                        expected = filter_calendar_overlaps(
-                            expected,
-                            get_calendar(calendar),
-                            parse_timeframe(timeframe),
-                            open_time_column="date",
-                        )
-                    # A hole the venue attested is the same hole on every run
-                    # over this data, and the evidence digests pin the data, so
-                    # a resume steps over it as the full run does. Any other
-                    # hole may be ours, and a checkpoint would carry it forward.
-                    attested = self.source_gaps.get((pair, timeframe), ())
-                    grid, present = set(expected["date"]), set(dates)
-                    if present - grid or any(
-                        not any(start <= moment <= end for start, end in attested)
-                        for moment in grid - present
-                    ):
-                        raise CheckpointDataError(f"internal_candle_gap:{key}")
                     boundary = through if through is not None else pd.Timestamp(engine.start_date)
                     if boundary.tzinfo is None:
                         boundary = boundary.tz_localize("UTC")
@@ -649,12 +886,35 @@ class CheckpointSession:
         finally:
             strategy.executor, strategy.repository = executor, repository
 
-    def evidence(self, through):
+    def evidence(self, through, *, legacy=False):
         through = pd.Timestamp(through)
         if through.tzinfo is None:
             through = through.tz_localize("UTC")
-        raw = {k: _frame_digest(v, through) for k, v in self.raw_frames.items()}
-        analyzed = {k: _frame_digest(v, through) for k, v in self.analyzed_frames.items()}
+        raw = {}
+        for key, frame in self.raw_frames.items():
+            if not self.windowed:
+                raw[key] = _frame_digest(frame, through)
+                continue
+            previous = self._prefix_evidence[key]
+            appended = frame.loc[
+                (_utc(frame["date"]) > self._resume_through) & (_utc(frame["date"]) <= through)
+            ]
+            digest = self._prefix_hashers[key].copy()
+            digest.update(pd.util.hash_pandas_object(appended, index=False).values.tobytes())
+            raw[key] = {
+                **previous,
+                "hash": digest.hexdigest(),
+                "rows": previous["rows"] + len(appended),
+                "first": previous["first"]
+                or (appended["date"].iloc[0].isoformat() if len(appended) else None),
+                "last": appended["date"].iloc[-1].isoformat()
+                if len(appended)
+                else previous["last"],
+            }
+        analyzed = {
+            k: _frame_digest(v, through) if legacy else _boundary_digest(v, through)
+            for k, v in self.analyzed_frames.items()
+        }
         funding = {}
         funded_pairs = {
             pair for pair in self.engine.pairs if self.engine.applies_funding_fee and ":" in pair
@@ -684,7 +944,7 @@ class CheckpointSession:
         )
         return {
             "timestamp": timestamp.isoformat(),
-            "ordinal": index,
+            "ordinal": index + self.timeline_offset,
             "participants": participants,
             "phase": "after_equity_before_terminal_valuation",
         }
@@ -695,11 +955,25 @@ class CheckpointSession:
         saved = self.saved
         cursor = saved["processed_event_cursor"]
         index = cursor["ordinal"]
+        if self.windowed:
+            local = next(
+                (
+                    i
+                    for i, moment in enumerate(timestamps)
+                    if pd.Timestamp(moment)
+                    == pd.Timestamp(cursor["timestamp"]).tz_convert(pd.Timestamp(moment).tz)
+                ),
+                None,
+            )
+            if local is None or type(index) is not int or index < local:
+                raise CheckpointError("cursor_mismatch")
+            self.timeline_offset = index - local
+            index = local
         if type(index) is not int or not 0 <= index < len(timestamps):
             raise CheckpointError("cursor_mismatch")
         if _json(self.cursor(timestamps, index)) != _json(cursor):
             raise CheckpointError("cursor_mismatch")
-        evidence = self.evidence(cursor["timestamp"])
+        evidence = self.evidence(cursor["timestamp"], legacy=not self.windowed)
         if evidence != saved["evidence"]:
             raise CheckpointError("data_or_indicator_revision")
         # A source considered ended before the old cursor may become active in
@@ -711,9 +985,13 @@ class CheckpointSession:
                 and pd.Timestamp(old["last"]) < pd.Timestamp(cursor["timestamp"]) < dates.iloc[-1]
             ):
                 raise CheckpointError("cohort_revision")
-        if select_schedule is not None and index > 0:
+        if select_schedule is not None and cursor["ordinal"] > 0:
             select_schedule(timestamps[index])
         self._restore_state(saved["state"])
+        # Active simulation owns the restored state now. Keep only funding
+        # evidence for the next capture and a truthy resume marker; the old
+        # decoded ledger/trade history is no longer a consumer of that state.
+        self.saved = {"evidence": {"funding": saved["evidence"]["funding"]}}
         return index
 
     def _state(self):
@@ -731,12 +1009,12 @@ class CheckpointSession:
             k: v for k, v in vars(engine.executor._ledger).items() if k not in _LEDGER_NOT_STATE
         }
         return {
-            "executor": _encode(executor),
-            "ledger": _encode(book),
-            "costs": _encode(engine.executor._ledger._cost_ledger._events_by_application_id),
-            "trades": _encode(engine.repository.trades),
-            "repository": _durable(engine.repository._kv_store),
-            "portfolio_undecided_until": _encode(engine.portfolio_undecided_until),
+            "executor": executor,
+            "ledger": book,
+            "costs": engine.executor._ledger._cost_ledger._events_by_application_id,
+            "trades": engine.repository.trades,
+            "repository": engine.repository._kv_store,
+            "portfolio_undecided_until": engine.portfolio_undecided_until,
             "strategies": [
                 {
                     "started": started,
@@ -787,6 +1065,8 @@ class CheckpointSession:
         and a resume installs them again, so they are held to what the schedule
         says rather than to what bot_start() left.
         """
+        if not self.capture_checkpoint:
+            return
         mutated = []
         for strategy, started in zip(self.engine.strategies, self.started_state, strict=True):
             installed = (scheduled or {}).get(id(strategy), {})
@@ -820,8 +1100,36 @@ class CheckpointSession:
             "evidence": self.evidence(cursor["timestamp"]),
             "state": state,
         }
-        payload["checksum"] = _digest(payload)
-        self.created = BacktestCheckpoint.from_dict(payload)
+        from ohlryn.backtest.engine.checkpoint_storage import FileSnapshot
+
+        def write_payload(writer):
+            writer.map_header(len(payload))
+            for key, value in payload.items():
+                writer.pack(key)
+                if key != "state":
+                    writer.pack(value)
+                    continue
+                writer.map_header(len(state))
+                for name, values in state.items():
+                    writer.pack(name)
+                    if name == "repository":
+                        _write_durable(writer, values)
+                    elif name == "strategies":
+                        writer.pack(values)
+                    else:
+                        _write_encoded(writer, values)
+
+        try:
+            snapshot = FileSnapshot.capture(self.generation, write_payload)
+        except OSError:
+            # Storage failures must preserve the caller's prior publication.
+            raise
+        except Exception as exc:
+            # Unsupported state still permits a full result without continuation.
+            self.reason = f"checkpoint_unavailable:{type(exc).__name__}:{exc}"
+            logger.warning("backtest checkpoint declined reason=%s", self.reason)
+            return
+        self.created = _PackedBacktestCheckpoint._from_snapshot(snapshot)
 
 
 def _same(left: Any, right: Any) -> bool:
@@ -849,6 +1157,7 @@ async def run_checkpointed_async(
     checkpoint=None,
     expected_generation_id=None,
     source_gaps=None,
+    capture_checkpoint=True,
 ):
     """Attempt resume, rebuilding a fresh engine on validation/restore failure.
 
@@ -885,6 +1194,7 @@ async def run_checkpointed_async(
                 checkpoint,
                 expected_generation_id,
                 source_gaps,
+                capture_checkpoint,
             )
         except Exception as exc:
             if checkpoint is None:
@@ -915,7 +1225,7 @@ async def run_checkpointed_async(
         fresh = None
         gc.collect()
         session = CheckpointSession(
-            engine, producer_fingerprint, generation_id, None, None, source_gaps
+            engine, producer_fingerprint, generation_id, None, None, source_gaps, capture_checkpoint
         )
         flat_points = FlatPointObserver(engine)
         trades, equity = await engine.run_async(

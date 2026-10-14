@@ -728,6 +728,7 @@ class HistoricalDataSource:
             weakref.ReferenceType[pd.DataFrame],
         ] = {}
         self._funding_index: dict[str, tuple[np.ndarray, np.ndarray]] = {}
+        self._resume_starts: dict[tuple[str, str], datetime] = {}
         # pair -> (market_type, exchange); a run may span venues.
         self.pair_market_map: dict[str, tuple[MarketType, str]] = pair_market_map or {}
         # Auxiliary series register their source on first read; that registration
@@ -745,6 +746,10 @@ class HistoricalDataSource:
         key = (pair, timeframe)
         if key in self.dataframes:
             dataframe = self.dataframes[key]
+            start = self._resume_starts.get(key)
+            if start is not None and not dataframe.empty and dataframe["date"].iloc[0] < start:
+                dataframe = dataframe.loc[dataframe["date"] >= start].copy()
+                self.dataframes[key] = dataframe
             canonical_ref = self._canonical_ohlcv_frames.get(key)
             if canonical_ref is None or canonical_ref() is not dataframe:
                 dataframe = _canonical_raw_frame(dataframe)
@@ -753,12 +758,13 @@ class HistoricalDataSource:
             return dataframe
 
         pair_mt, pair_ex = self.pair_market_map.get(pair, (self.market_type, self.exchange))
+        start = self._resume_starts.get(key, self.start_date)
 
         if pair_mt == MarketType.CRYPTO:
             dataframe = load_ohlcv_data(
                 pair,
                 timeframe,
-                self.start_date,
+                start,
                 self.end_date,
                 data_dir=self._data_dir,
                 exchange=pair_ex,
@@ -767,7 +773,7 @@ class HistoricalDataSource:
             dataframe = load_stock_data(
                 pair,
                 timeframe,
-                self.start_date,
+                start,
                 self.end_date,
                 data_dir=self._data_dir,
                 exchange=pair_ex,
@@ -947,6 +953,7 @@ class StrategyDataProxy:
             timeframes=timeframes,
         )
         self._raw_keys: set[tuple[str, str]] = set()
+        self._resume_windows: dict[tuple[str, str], tuple[datetime, int]] = {}
         self.dataframes: MutableMapping[tuple[str, str], pd.DataFrame] = _AnalyzedFrameStore(self)
 
     def _require_source(self, pair: str) -> None:
@@ -1019,9 +1026,13 @@ class StrategyDataProxy:
                 )
             )
             trusted = True
+        window = self._resume_windows.get((pair, timeframe))
+        if window is not None:
+            dataframe = dataframe.loc[dataframe["date"] >= window[0]].copy()
         result = self._view.publish_raw(pair, timeframe, dataframe, trusted=trusted)
         self._raw_keys.add((pair, timeframe))
-        result.index = pd.RangeIndex(len(result))
+        offset = window[1] if window is not None else 0
+        result.index = pd.RangeIndex(offset, offset + len(result))
         return result
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:

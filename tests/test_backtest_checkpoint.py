@@ -15,6 +15,270 @@ class ResumableBuyer(_BuyingStrategy):
     """Owns nothing it changes while running, so the engine checkpoints it."""
 
 
+@pytest.mark.parametrize("required", [0, 1500])
+def test_resume_only_analyzes_required_history_and_new_bars(required):
+    observed = []
+
+    class WindowBuyer(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            observed.append((len(dataframe), dataframe.index[0]))
+            result = dataframe.copy()
+            result["ema"] = result.close.ewm(span=25, adjust=False).mean()
+            return result
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            result["enter_long"] = (result.index % 25 == 1).astype(int)
+            return result
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            result["exit_long"] = (result.index % 25 == 6).astype(int)
+            return result
+
+    values = (100 + 5 * np.sin(np.arange(2500) / 13)).tolist()
+
+    def build(prices):
+        from dataclasses import replace
+
+        from _engine_backtest import _kwargs
+
+        from ohlryn.backtest.engine import Backtester
+
+        arguments = _kwargs(WindowBuyer, prices)
+        arguments["strategy_runs"] = [
+            replace(run, required_history_bars=required) for run in arguments["strategy_runs"]
+        ]
+        return Backtester(**arguments)
+
+    first = build(values[:2400]).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    observed.clear()
+    engine = build(values)
+    resumed = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    budget = max(1000, required)
+    assert observed == [(budget + 100, 2400 - budget)]
+    assert resumed.mode == "resume"
+    assert resumed.active_events == 100
+    assert len(engine.data_provider.dataframes[("EXAMPLE/USDT", "1h")]) == budget + 100
+    full = build(values).run_checkpointed(producer_fingerprint="p", generation_id="final")
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def test_revision_before_the_warmup_window_still_forces_full():
+    values = [100.0] * 2500
+    first = _build(ResumableBuyer, values[:2400]).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix"
+    )
+    values[10] = 101.0
+    resumed = _build(ResumableBuyer, values).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    assert resumed.mode == "fallback_full"
+    assert "data_or_indicator_revision" in resumed.reason
+
+
+def test_shared_source_retains_the_largest_budget_but_each_strategy_gets_its_own():
+    from dataclasses import replace
+
+    from _engine_backtest import _kwargs
+
+    from ohlryn.backtest.engine import Backtester
+
+    observed = []
+
+    class SharedBuyer(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            observed.append((self.strategy_id, len(dataframe), dataframe.index[0]))
+            return dataframe.copy()
+
+    def build(size):
+        arguments = _kwargs(SharedBuyer, [100.0] * size)
+        base = arguments["strategy_runs"][0]
+        arguments["strategy_runs"] = [
+            replace(base, strategy_id="small", required_history_bars=0, capital_weight=0.5),
+            replace(base, strategy_id="large", required_history_bars=1500, capital_weight=0.5),
+        ]
+        return Backtester(**arguments)
+
+    first = build(2400).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    observed.clear()
+    engine = build(2500)
+    resumed = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    assert observed == [("small", 1100, 1400), ("large", 1600, 900)]
+    assert len(engine.data_provider.dataframes[("EXAMPLE/USDT", "1h")]) == 1600
+    assert resumed.mode == "resume", resumed.reason
+    full = build(2500).run_checkpointed(producer_fingerprint="p", generation_id="final")
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+
+
+def test_insufficient_history_is_detected_at_the_checkpoint_boundary():
+    lengths = []
+
+    class SlowEMA(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            lengths.append(len(dataframe))
+            result = dataframe.copy()
+            result["slow"] = result.close.ewm(span=5000, adjust=False).mean()
+            return result
+
+    values = np.linspace(100, 200, 2500).tolist()
+    first = _build(SlowEMA, values[:2400]).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix"
+    )
+    lengths.clear()
+    result = _build(SlowEMA, values).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    assert result.mode == "fallback_full"
+    assert "data_or_indicator_revision" in result.reason
+    assert lengths == [1100, 2500]
+
+
+def test_indicator_funding_reads_keep_full_validation_bounds():
+    from _engine_backtest import _kwargs
+
+    from ohlryn.backtest.engine import Backtester
+
+    class FundingReader(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            self.dp.load_funding_rate(pair)
+            return dataframe.copy()
+
+    def build(size):
+        arguments = _kwargs(FundingReader, [100.0] * size)
+        source = arguments["data_provider"]
+
+        def funding(pair):
+            key = (pair, "8h", "funding_rate")
+            if key not in source.dataframes:
+                frame = pd.DataFrame(
+                    {
+                        "date": pd.date_range(_EPOCH, periods=313, freq="8h"),
+                        "funding_rate": np.full(313, 0.001),
+                    }
+                )
+                source.dataframes[key] = frame.loc[
+                    (frame.date >= source.start_date) & (frame.date <= source.end_date)
+                ]
+            return source.dataframes[key]
+
+        source.load_funding_rate = funding
+        return Backtester(**arguments)
+
+    first = build(2400).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    resumed = build(2500).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full = build(2500).run_checkpointed(producer_fingerprint="p", generation_id="final")
+    assert resumed.mode == "resume"
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+
+
+def test_legacy_analyzed_evidence_resumes_then_upgrades_to_windowed_validation(monkeypatch):
+    from ohlryn.backtest.engine import checkpoint as module
+
+    values = [100.0] * 2600
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_boundary_digest", module._frame_digest)
+        first = _build(ResumableBuyer, values[:2400]).run_checkpointed(
+            producer_fingerprint="p", generation_id="legacy"
+        )
+    legacy = BacktestCheckpoint.from_dict(first.checkpoint.to_dict())
+    upgraded = _build(ResumableBuyer, values[:2500]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="upgraded",
+        checkpoint=legacy,
+        expected_generation_id="legacy",
+    )
+    assert upgraded.mode == "resume"
+    assert all(
+        item["validation"] == "warmup_boundary_v1"
+        for item in upgraded.checkpoint.to_dict()["evidence"]["analyzed"].values()
+    )
+    resumed_engine = _build(ResumableBuyer, values)
+    resumed = resumed_engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=upgraded.checkpoint,
+        expected_generation_id="upgraded",
+    )
+    full = _build(ResumableBuyer, values).run_checkpointed(
+        producer_fingerprint="p", generation_id="final"
+    )
+    assert resumed.mode == "resume"
+    assert len(resumed_engine.data_provider.dataframes[("EXAMPLE/USDT", "1h")]) == 1100
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+
+
+def test_resume_warmup_counts_calendar_bars_instead_of_elapsed_hours():
+    from _engine_backtest import _kwargs
+
+    from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
+    from ohlryn.backtest.engine import Backtester
+    from ohlryn.calendar import get_calendar
+
+    def build(size):
+        frame = filter_calendar_overlaps(
+            _frame([100.0] * size),
+            get_calendar("nyse_rth"),
+            timedelta(hours=1),
+            open_time_column="date",
+        )
+        frame.index = pd.DatetimeIndex(frame["date"])
+        arguments = _kwargs(
+            ResumableBuyer,
+            [100.0] * size,
+            session="nyse_rth",
+            pair_frames={"EXAMPLE/USDT": frame},
+            market_type="stock",
+        )
+        return Backtester(**arguments), len(frame)
+
+    first_engine, prefix_rows = build(8600)
+    first = first_engine.run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    engine, total_rows = build(9000)
+    resumed = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full_engine, _ = build(9000)
+    full = full_engine.run_checkpointed(producer_fingerprint="p", generation_id="final")
+    assert prefix_rows > 1000
+    assert resumed.mode == "resume", resumed.reason
+    assert (
+        len(engine.data_provider.dataframes[("EXAMPLE/USDT", "1h")])
+        == 1000 + total_rows - prefix_rows
+    )
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+
+
 def test_serialized_resume_keeps_open_position_before_virtual_close_and_matches_full():
     prefix = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0], commission_rate=0.001)
     first = prefix.run_checkpointed(producer_fingerprint="engine-strategy-v1", generation_id="g1")
@@ -117,7 +381,10 @@ def test_prior_candle_revision_falls_back_but_leading_shortfall_resumes():
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-def test_revised_input_releases_failed_run_before_full_fallback(monkeypatch, asynchronous):
+@pytest.mark.parametrize("failure_phase", ["raw", "indicators"])
+def test_revised_input_releases_failed_run_before_full_fallback(
+    monkeypatch, asynchronous, failure_phase
+):
     import asyncio
     import gc
     import sys
@@ -125,7 +392,15 @@ def test_revised_input_releases_failed_run_before_full_fallback(monkeypatch, asy
 
     from ohlryn.backtest.engine import Backtester
 
-    first = _build(ResumableBuyer, [100, 101, 102, 103]).run_checkpointed(
+    revision = 0
+
+    class RevisedBuyer(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            result = dataframe.copy()
+            result["revision"] = revision
+            return result
+
+    first = _build(RevisedBuyer, [100, 101, 102, 103]).run_checkpointed(
         producer_fingerprint="p", generation_id="g1"
     )
     failed_run = []
@@ -156,15 +431,22 @@ def test_revised_input_releases_failed_run_before_full_fallback(monkeypatch, asy
                 while traceback:
                     if traceback.tb_frame.f_code.co_name == "run_async":
                         locals_ = traceback.tb_frame.f_locals
-                        failed_run.append(weakref.ref(locals_["cache"]))
-                        timeline_ids.append(id(locals_["common_timestamps"]))
+                        if "cache" in locals_:
+                            failed_run.append(weakref.ref(locals_["cache"]))
+                            timeline_ids.append(id(locals_["common_timestamps"]))
                         for name in ("dataframes", "_indicator_dfs", "market_dataframes"):
-                            failed_run.extend(weakref.ref(v) for v in locals_[name].values())
+                            failed_run.extend(
+                                weakref.ref(v) for v in locals_.get(name, {}).values()
+                            )
                     traceback = traceback.tb_next
 
     monkeypatch.setattr(Backtester, "run_async", observed_run)
-    values = [100, 101, 102.5, 103, 104]
-    engine = _build(ResumableBuyer, values)
+    values = [100, 101, 102, 103, 104]
+    if failure_phase == "raw":
+        values[2] = 102.5
+    else:
+        revision = 1
+    engine = _build(RevisedBuyer, values)
     kwargs = {
         "producer_fingerprint": "p",
         "generation_id": "g2",
@@ -180,7 +462,7 @@ def test_revised_input_releases_failed_run_before_full_fallback(monkeypatch, asy
     assert result.mode == "fallback_full"
     assert result.reason == "restore_failed:data_or_indicator_revision"
     monkeypatch.setattr(Backtester, "run_async", original)
-    full = _build(ResumableBuyer, values).run_checkpointed(
+    full = _build(RevisedBuyer, values).run_checkpointed(
         producer_fingerprint="p", generation_id="g2"
     )
     assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in full.trades]
@@ -623,6 +905,29 @@ def _gapped(bars, holes=_HOLES):
         pair_session_map=session_map,
         data_provider=provider,
     )
+
+
+def test_long_multi_timeframe_resume_respects_each_window_and_global_cursor():
+    prefix = _gapped(1300).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix", source_gaps=_ATTESTED
+    )
+    engine = _gapped(1310)
+    resumed = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=prefix.checkpoint,
+        expected_generation_id="prefix",
+        source_gaps=_ATTESTED,
+    )
+    full = _gapped(1310).run_checkpointed(
+        producer_fingerprint="p", generation_id="final", source_gaps=_ATTESTED
+    )
+    assert resumed.mode == "resume", resumed.reason
+    assert resumed.active_events == 10
+    for (_pair, timeframe), frame in engine.data_provider.dataframes.items():
+        assert len(frame) <= 1000 + (10 if timeframe == "4h" else 43)
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
 
 
 def test_attested_venue_holes_checkpoint_and_resume_like_the_full_run():
@@ -1324,3 +1629,226 @@ def test_a_checkpoint_that_cannot_be_made_says_why(monkeypatch):
     assert result.reason == (
         "checkpoint_unavailable:CheckpointError:unsupported_engine_state:example.Thing"
     )
+
+
+@pytest.mark.parametrize("encoding", ["legacy", "packed"])
+def test_resume_releases_decoded_checkpoint_state_before_active_events(monkeypatch, encoding):
+    import gc
+    import weakref
+
+    class SavedState(dict):
+        pass
+
+    saved_states = []
+    original_decode = None
+
+    def decode(checkpoint):
+        document = original_decode(checkpoint)
+        document["state"] = SavedState(document["state"])
+        saved_states.append(weakref.ref(document["state"]))
+        return document
+
+    class ObserveBuyer(ResumableBuyer):
+        async def custom_stake_amount(self, *args, **kwargs):
+            if saved_states:
+                gc.collect()
+                assert all(ref() is None for ref in saved_states)
+            return await super().custom_stake_amount(*args, **kwargs)
+
+    first = _build(ObserveBuyer, [100.0, 101.0]).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix"
+    )
+    checkpoint = first.checkpoint
+    if encoding == "legacy":
+        checkpoint = BacktestCheckpoint.from_dict(checkpoint.to_dict())
+    method = "to_dict" if encoding == "legacy" else "_document"
+    original_decode = getattr(type(checkpoint), method)
+    monkeypatch.setattr(type(checkpoint), method, decode)
+    result = _build(ObserveBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="complete",
+        checkpoint=checkpoint,
+        expected_generation_id="prefix",
+    )
+    assert result.mode == "resume"
+    assert saved_states
+
+
+def test_checkpoint_capture_avoids_a_json_snapshot_and_keeps_public_projection(monkeypatch):
+    def json_snapshot(*args, **kwargs):
+        pytest.fail("capture made a JSON checkpoint snapshot")
+
+    monkeypatch.setattr(BacktestCheckpoint, "from_dict", json_snapshot)
+    engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0])
+    engine.repository._kv_store["exact_values"] = [2**100, -(2**100), -0.0, "한글\ud800"]
+    result = engine.run_checkpointed(producer_fingerprint="p", generation_id="g")
+    assert isinstance(result.checkpoint, BacktestCheckpoint)
+    document = result.checkpoint.to_dict()
+    assert json.loads(result.checkpoint.payload_json) == document
+    legacy = BacktestCheckpoint(result.checkpoint.payload_json)
+    assert legacy.to_dict() == document
+    document["state"].clear()
+    assert result.checkpoint.to_dict()["state"]
+
+
+def test_checkpoint_capture_can_be_omitted_without_changing_performance():
+    full = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="g",
+    )
+    omitted = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="g",
+        capture_checkpoint=False,
+    )
+    assert omitted.checkpoint is None
+    assert [t.to_dict() for t in omitted.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(omitted.equity, full.equity)
+    assert omitted.active_events == full.active_events
+    assert omitted.warmup == full.warmup
+
+
+def test_native_capture_and_resume_need_no_full_json_checksum(monkeypatch):
+    from ohlryn.backtest.engine import checkpoint as module
+
+    def legacy_checksum(*args, **kwargs):
+        pytest.fail("native checkpoint constructed a full JSON checksum")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "_payload_digest", legacy_checksum)
+        first = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+            producer_fingerprint="p", generation_id="g1"
+        )
+        resumed = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0]).run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="g2",
+            checkpoint=first.checkpoint,
+            expected_generation_id="g1",
+        )
+    assert resumed.mode == "resume"
+    document = resumed.checkpoint.to_dict()
+    assert document["checksum"] == module._payload_digest(
+        {key: value for key, value in document.items() if key != "checksum"}
+    )
+    full = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0, 104.0]).run_checkpointed(
+        producer_fingerprint="p", generation_id="g2"
+    )
+    assert document == full.checkpoint.to_dict()
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+
+
+def test_native_snapshot_lifetime_is_shared_by_copies_and_released(monkeypatch):
+    import copy
+    import gc
+    import tempfile
+    import weakref
+
+    files = []
+    original = tempfile.TemporaryFile
+
+    def observe(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        files.append(weakref.ref(stream))
+        return stream
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", observe)
+    result = _build(ResumableBuyer, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p", generation_id="g"
+    )
+    clone = copy.deepcopy(result.checkpoint)
+    del result
+    gc.collect()
+    assert len(files) == 1
+    assert files[0]() is not None and not files[0]().closed
+    assert clone.to_dict()["generation_id"] == "g"
+    del clone
+    gc.collect()
+    assert files[0]() is None
+
+
+def test_capture_disk_failure_closes_its_private_file(monkeypatch):
+    import gc
+    import tempfile
+    import weakref
+
+    from ohlryn.backtest.engine.checkpoint_storage import SnapshotWriter
+
+    files = []
+    original = tempfile.TemporaryFile
+
+    def observe(*args, **kwargs):
+        stream = original(*args, **kwargs)
+        files.append(weakref.ref(stream))
+        return stream
+
+    def interrupted(*args):
+        raise OSError("temporary disk full")
+
+    monkeypatch.setattr(tempfile, "TemporaryFile", observe)
+    monkeypatch.setattr(SnapshotWriter, "pack", interrupted)
+    with pytest.raises(OSError, match="temporary disk full"):
+        _build(ResumableBuyer, [100.0, 101.0, 102.0]).run_checkpointed(
+            producer_fingerprint="p", generation_id="g"
+        )
+    gc.collect()
+    assert files and all(ref() is None or ref().closed for ref in files)
+
+
+def test_unserializable_repository_omits_checkpoint_without_failing_backtest():
+    engine = _build(ResumableBuyer, [100.0, 101.0, 102.0])
+    cyclic = []
+    cyclic.append(cyclic)
+    engine.repository._kv_store["cyclic"] = cyclic
+    result = engine.run_checkpointed(producer_fingerprint="p", generation_id="g")
+    assert result.mode == "full"
+    assert result.checkpoint is None
+    assert result.reason.startswith("checkpoint_unavailable:RecursionError")
+    assert result.trades
+
+
+def test_binary_resume_owns_a_snapshot_independent_of_the_published_file(tmp_path):
+    from ohlryn.backtest.engine.checkpoint import _PackedBacktestCheckpoint
+
+    first = _build(ResumableBuyer, [100.0, 101.0, 102.0]).run_checkpointed(
+        producer_fingerprint="p", generation_id="g1"
+    )
+    path = tmp_path / "checkpoint.bin"
+    with path.open("wb") as stream:
+        first.checkpoint._write(stream)
+    with path.open("rb") as stream:
+        saved = _PackedBacktestCheckpoint._from_stream(stream)
+    path.write_bytes(b"replaced after acceptance")
+    resumed = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="g2",
+        checkpoint=saved,
+        expected_generation_id="g1",
+    )
+    full = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
+        producer_fingerprint="p", generation_id="g2"
+    )
+    assert resumed.mode == "resume"
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+
+
+def test_packed_checkpoint_preserves_frozen_dataclass_json_compatibility():
+    import struct
+    from dataclasses import FrozenInstanceError, asdict, replace
+
+    engine = _build(ResumableBuyer, [100.0, 101.0, 102.0, 103.0])
+    engine.repository._kv_store["exact_values"] = [2**100, -(2**100), -0.0, "한글\ud800"]
+    checkpoint = engine.run_checkpointed(producer_fingerprint="p", generation_id="g").checkpoint
+    legacy = BacktestCheckpoint.from_dict(checkpoint.to_dict())
+    assert checkpoint == legacy
+    assert hash(checkpoint) == hash(legacy)
+    assert replace(checkpoint, payload_json=legacy.payload_json).to_dict() == legacy.to_dict()
+    assert asdict(checkpoint) == {"payload_json": legacy.payload_json}
+    with pytest.raises(FrozenInstanceError):
+        checkpoint.payload_json = "{}"
+    with pytest.raises(FrozenInstanceError):
+        checkpoint.extra = 1
+    values = checkpoint.to_dict()["state"]["repository"]["exact_values"]
+    assert values[:2] == [2**100, -(2**100)]
+    assert struct.pack(">d", values[2]) == struct.pack(">d", -0.0)
+    assert values[3] == "한글\ud800"

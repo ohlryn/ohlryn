@@ -89,8 +89,8 @@ frame 3개·candle cache 1개를 보관했고, 수정 후에는 모두 해제됐
 네이티브 할당기 부담은 남고, 정상 resume도 복원 중에는 이전 continuation이 필요하다.
 Python 추적량이 같아도 RSS 변동은 컸다. 축소된 로컬 fixture만으로 운영 OOM 해결을
 확정하거나 AWS의 메모리 상한을 예측하지 않는다.
-Weekly audit에서 resumed/full 결과를 동시에 보관하는 부담과 운영 규모 checkpoint의
-peak는 이번 측정에 포함하지 않았다.
+위 #394 측정에는 weekly audit와 운영 규모 checkpoint peak를 포함하지 않았다.
+아래 별도 후속 측정이 전략 경계와 더 큰 audit를 다룬다.
 
 [측정 기록](measurements/reference-memory-2026-10-14.json)에 baseline과 모든 회차를
 고정했다. 최종 profile은 `--drop-previous-performance`로 producer의 metadata-only
@@ -103,6 +103,148 @@ uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_ref
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode fallback --drop-previous-performance --output /tmp/ohlryn-memory-fallback.json
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-example --mode resume --drop-previous-performance --output /tmp/ohlryn-memory-resume.json
 ```
+
+## 전략 수명과 바이너리 checkpoint
+
+전략마다 계획·취득·계산·발행을 별도 함수에서 소유한다. 성공·skip·실패 모두 함수가
+끝난 뒤 엔진/provider 순환 참조를 수거하고 다음 전략을 시작한다. Funding 캐시는
+관측 또는 실패 metadata만 남겨 같은 범위는 한 번만 취득하며 frame을 붙잡지 않는다.
+캔들 취득 frame도 엔진 실행 전에 해제한다.
+
+Continuation은 계산 loop가 끝난 뒤 **결과 표시용 가상 청산 직전**에 한 번 캡처한다.
+새 snapshot은 기존 tagged 상태를 private 임시 MessagePack 파일에 순차 기록한다.
+쓰기 buffer는 1 MiB와 가장 큰 개별 값 record 크기이며, 엔진 상태를 두 번째 전체
+딕셔너리·리스트 tree나 전체 메모리 바이너리 buffer로 만들지 않는다. 기록 중 SHA-256을
+계산하므로 native `msgpack_v2`는 별도의 전체 JSON checksum 계산이 없다. 큰 정수와
+float bit를 보존한다. 공개 `BacktestCheckpoint(payload_json)`, `payload_json`,
+`to_dict()`·`from_dict()`는 기존 logical checksum을 포함한 JSON 동작을 유지하며
+reference execution checkpoint dict의 변경 가능성도 유지한다. 호환 projection은
+요청할 때만 계산한다. 복사본은 immutable 임시 파일의 수명을 공유하며 마지막 owner가
+해제되면 파일도 정리된다. Capture/read 실패 시 미완성 파일을 닫는다. 임시 저장 공간은
+snapshot 크기를 수용해야 하며 RSS 측정은 운영 cgroup의 filesystem cache를 포함하지 않는다.
+이력은 삭제하지 않는다. 복원 후에는 다음 checkpoint에 필요한
+funding 근거만 남기고 이전 decoded state를 해제한다.
+
+Reference 결과는 `.ref.json`이다. 새 checkpoint는 generation별 `.bin` 파일이며
+version header·generation metadata·SHA-256 integrity를 갖는다.
+`refresh.checkpoint_format`으로 `msgpack_v2`/`msgpack_v1`/`json_v1`을 선택하며 기존
+binary와 JSON도 읽는다. Native v2는 private 파일로 복사하며 SHA-256을 검증하므로
+원본 파일 교체가 수락한 snapshot을 바꾸지 않는다. Producer·generation·cursor·입력
+근거 검증도 유지한다.
+손상·누락·generation 불일치는 full로 돌아간다. Checkpoint-first 발행을 유지하며
+retention은 두 확장자를 모두 처리한다. 같은 generation의 형식을 바꾸면 reference
+marker 발행 후 이전 형식을 정리한다. 정리 실패 시에도 marker가 올바른 파일을 선택한다.
+기존 JSON writer callback과 선택적 binary writer를 호환한다.
+
+`capture_checkpoint=True`가 엔진의 기존 기본 동작이다. Resume 금지 producer와
+continuation을 발행할 수 없는 flat suffix는 `False`로 캡처와 저장을 생략한다.
+Flat audit의 **full** 실행은 다음 refresh가 지원되는 resume으로 전환할 수 있으므로
+checkpoint를 캡처한다.
+
+Weekly/최초 flat audit는 resume의 전체 canonical JSON을 임시 파일에 기록하고 객체를
+해제한 뒤 full을 실행한다. 거래·equity·MDD·continuation(flat은 flat point)의 모든
+문자를 허용 오차 없이 비교한다. 원본 값 전체를 비교하고 파일 integrity도 검증하므로
+파생값인 legacy checksum은 비교에서 제외한다. 빠른 C JSON encoder를 유지하므로
+audit projection에는 전체 JSON 문자열 할당이 남아 있다. Native capture·발행은
+이 projection을 사용하지 않는다. 불일치 latch는 발행 전에 기록하고, 새로 latch된 결과도
+쓸 수 없는 continuation을 저장하지 않는다.
+
+Resume의 지표 준비는 timeframe별 선언 budget `max(1000, required_history_bars)`와
+새 봉만 사용한다. 기존 raw 입력 검증은 series별로 따로 scan하고 runtime에 필요한
+window만 보관한다. 저장한 `warmup_boundary_v1` digest로 cursor의 마지막 지표·신호
+행을 검증하고 불일치는 full로 돌아간다. 기존 analyzed 근거는 원래 전체 prefix 검증으로
+한 번 호환 재개한 뒤 업그레이드한다. 경계 검증은 미래 모든 거래의 일치를 증명하지
+않으므로 주간 exact full audit를 유지한다. 상세는
+[엔진 계약](backtest-engine.md#checkpoint-재개-python-엔진)을 따른다.
+
+[Warmup 범위 제한 측정](measurements/reference-checkpoint-warmup-2026-10-15.json)은
+파일 capture baseline `0ba32bc`과 범위 제한 resume을 같은 16종목×12,000봉으로
+비교한다. 구성별 fresh subprocess 3회씩 발행 포함 시간과 RSS/USS를 측정했다.
+두 입력 checkpoint는 v2 binary이며 상태·raw 근거는 같고 analyzed 근거만 각 버전의
+검증 계약을 따른다. Prefix 11,901봉 뒤 새 봉은 99개이므로 종목별 지표 입력은
+12,000행에서 1,099행으로 줄었다.
+
+| 경로 | 초, 전 → 후 | RSS MiB, 전 → 후 | USS MiB, 전 → 후 |
+| --- | ---: | ---: | ---: |
+| Full | 5.35 → 5.32 | 275.44 → 273.34 | 239.95 → 237.81 |
+| Resume | 5.06 → 4.67 | 498.95 → 416.67 | 463.42 → 381.22 |
+| Weekly audit | 11.76 → 11.66 | 629.41 → 621.97 | 462.39 → 426.50 |
+
+표는 중앙값이며 큰 wall time 편차도 기록에 남겼다. 측정된 거래·equity·MDD와
+continuation state hash는 모두 같았다. 회귀 테스트는 신규 형식의 full/resume
+checkpoint 전체도 비교한다. 과거 raw 전체 prefix scan, tagged 이력 복원, 전체
+funding 검증 비용은 남는다. 지표 입력 제한으로 이 비용까지 없어지는 것은 아니다.
+먼저 실행한 진단 측정은 audit 시간 이상치를 포함해 별도 보존했다. 이후 prefix 복사를
+최적화했으므로 최종 중앙값에 섞지 않는다. 프로세스 peak로 KS cgroup 상한을 확정하지 않는다.
+
+[2026-10-15 후속 측정](measurements/reference-checkpoint-streaming-2026-10-15.json)은
+buffer 방식 baseline `35a9dd3`과 파일 capture를 비교한다. 같은 원본 16종목×12,000봉을
+구성별 fresh subprocess 3회씩 tracemalloc 없이 실행했다. Resume은 같은 logical
+prefix를 측정 전에 준비한 native binary(v1 전/v2 후)에서 시작한다. 표는 wall time과
+샘플링한 프로세스 RSS/USS peak의 중앙값이며 발행을 포함하고 parity는 측정 후 확인한다.
+
+| 경로 | 초, 전 → 후 | RSS MiB, 전 → 후 | USS MiB, 전 → 후 |
+| --- | ---: | ---: | ---: |
+| Full | 6.01 → 5.26 | 502.09 → 275.53 | 466.72 → 240.05 |
+| Resume | 6.35 → 5.12 | 680.81 → 495.00 | 587.98 → 459.58 |
+| Weekly audit | 13.74 → 11.95 | 854.02 → 626.56 | 587.75 → 462.45 |
+
+성능·continuation hash는 모두 일치했다. Checkpoint 없는 full은 4.21초·RSS274.50 MiB로,
+capture의 메모리 peak는 이 경우에 가까워졌지만 capture·검증·발행 비용 약1.05초는 남는다.
+Native resume에는 tagged 이력 decode와 객체 복원이, audit에는 canonical JSON
+projection이 남아 있으므로 fresh full보다 peak가 높다. 이 프로세스 측정으로 운영 KS의
+cgroup 상한 통과를 확정하지 않는다. 위 비교는 `--data-version original`을 사용하며,
+`--mode full --no-checkpoint`로 생략한 경우를 측정한다.
+
+이전 [측정 기록](measurements/reference-strategy-memory-2026-10-14.json)에 baseline
+`9d7b431`(#394), source/input SHA-256과 fresh subprocess 결과를 고정했다. 동일
+frozen 캔들과 초기 legacy JSON checkpoint를 사용해 migration 읽기 비용도 포함한다.
+Refresh는 로컬 취득만 대체하고 약한 참조용으로 이력 list를 감싼다. Parity 검증은
+측정 종료 후 수행한다.
+
+6종목×4,000 시간봉, 입력 checkpoint 7,782,753 bytes에서 구성별 순차 실행 1회씩의
+결과다.
+
+| 경로 | RSS MiB, 전 → 후 | USS MiB, 전 → 후 | Python peak MiB, 전 → 후 |
+| --- | ---: | ---: | ---: |
+| Full | 245.53 → 190.12 | 185.11 → 146.20 | 52.84 → 46.64 |
+| Resume | 310.52 → 237.42 | 273.02 → 182.06 | 87.62 → 61.51 |
+| 입력 수정 fallback | 315.41 → 213.67 | 255.27 → 150.70 | 64.62 → 58.42 |
+| Weekly audit | 341.08 → 250.62 | 276.00 → 178.30 | 99.65 → 61.50 |
+| Public refresh, 1전략 | 209.41 → 187.75 | 162.03 → 145.17 | 52.90 → 46.67 |
+| Public refresh, 3전략 | 238.95 → 199.84 | 165.06 → 148.25 | 56.64 → 46.71 |
+
+여섯 구성 모두 성능·continuation hash가 일치했다. 둘째·셋째 전략 경계의 이전 이력
+생존은 2개에서 0개가 됐다. 큰 16종목×12,000봉 weekly audit(legacy 입력
+58,057,286 bytes)는 RSS **1256.34 → 855.23 MiB**, USS
+**1164.02 → 653.89 MiB**, Python peak
+**687.57 → 431.94 MiB**였고 hash가 일치했다.
+새로 발행한 binary checkpoint는 43,650,642 bytes였다.
+
+Tracemalloc을 끈 큰 audit의 순차 3회 반복은 **19.05–21.67 → 13.73–17.04초**,
+중앙값 **19.36 → 14.37초**였다.
+Sampled RSS 범위는 **1017.12–1029.67 → 622.23–668.75 MiB**였다.
+이 회차들에서는 실행 시간 증가가 관측되지 않았다. 최초 Python token encoder는
+시간이 늘어 최종안에서 제외했으며, 최종 수치는 C encoder와 직접 binary 발행을 쓴다.
+
+단계별 RSS/USS는 경계 snapshot, Python peak는 구간 최대다. 추적·sampling 비용이
+있어 시간 비교에서는 추적을 끈다. 원본 데이터·지표·timeline·전체 continuation 상태와
+canonical checksum/audit JSON 비용은 남는다. 큰 traced 두 회차 모두 로컬 2 GiB
+미만이었지만 macOS synthetic만으로 운영 KS Linux cgroup 통과를 보장하지 않는다.
+#394 rollout acceptance는 열려 있으며 운영 데이터·서비스는 사용하거나 변경하지 않았다.
+
+[MessagePack](https://msgpack-python.readthedocs.io/en/latest/api.html)은 중첩 형태가
+다른 checkpoint 상태를 담는다. Feather/Parquet는 열 구조가 일정한 이력에 적합하며,
+전체 checkpoint에 적용하려면 테이블 schema·재조립 설계가 필요해 이번 범위와 구별한다.
+
+```bash
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --prepare --bars 4000 --pairs 6
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode refresh --strategies 3 --output /tmp/ohlryn-memory-refresh3.json
+uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode audit --no-tracemalloc --output /tmp/ohlryn-memory-audit-time.json
+```
+
+Refresh마다 다른 output stem으로 새 발행 디렉터리를 사용해 cadence skip을 막는다.
+같은 harness·frozen fixture의 `--source-root`를 추출한 baseline으로 바꿔 비교한다.
 
 ## 무포지션 시점
 

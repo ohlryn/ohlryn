@@ -1566,6 +1566,8 @@ class Backtester:
 
         # Warm-up candles feed indicators only; simulation starts at start_date.
         simulation_start = _as_utc(self.start_date)
+        if session and session.window_start is not None:
+            simulation_start = max(simulation_start, _as_utc(session.window_start))
         frame_timestamps: list[datetime] = sorted(
             t for t in all_timestamps if t >= simulation_start
         )

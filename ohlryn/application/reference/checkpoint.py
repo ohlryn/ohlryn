@@ -16,8 +16,11 @@ govern it, and its first use is audited too.
 
 from __future__ import annotations
 
+import copy
+import gc
 import json
-from dataclasses import dataclass, field
+import tempfile
+from dataclasses import dataclass, field, fields
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -54,6 +57,50 @@ class ReferenceExecution:
     flat_point: dict | None = None
     # The producer whose flat-point restarts have matched a full run once.
     flat_verified: str | None = None
+
+
+class _PackedReferenceExecution(ReferenceExecution):
+    """Preserve the dict checkpoint API as an on-demand mutable projection."""
+
+    def __eq__(self, other):
+        if type(other) not in {ReferenceExecution, _PackedReferenceExecution}:
+            return NotImplemented
+        return tuple(getattr(self, f.name) for f in fields(ReferenceExecution)) == tuple(
+            getattr(other, f.name) for f in fields(ReferenceExecution)
+        )
+
+    def __copy__(self):
+        return ReferenceExecution(
+            **{f.name: getattr(self, f.name) for f in fields(ReferenceExecution)}
+        )
+
+    def __deepcopy__(self, memo):
+        result = self.__copy__()
+        memo[id(self)] = result
+        for f in fields(ReferenceExecution):
+            setattr(result, f.name, copy.deepcopy(getattr(result, f.name), memo))
+        return result
+
+    @property
+    def checkpoint(self):
+        if self._packed_checkpoint is not None:
+            self._checkpoint_document = self._packed_checkpoint.to_dict()
+            self._packed_checkpoint = None
+        return self._checkpoint_document
+
+    @checkpoint.setter
+    def checkpoint(self, document):
+        self._checkpoint_document = document
+        self._packed_checkpoint = None
+
+
+def _checkpoint_payload(result):
+    packed = getattr(result, "_packed_checkpoint", None)
+    return packed if packed is not None else result.checkpoint
+
+
+def checkpoint_available(result):
+    return _checkpoint_payload(result) is not None
 
 
 @dataclass(frozen=True)
@@ -101,9 +148,21 @@ def audit_due(artifact: dict | None, moment: datetime) -> bool:
         return True
 
 
-def _read_checkpoint(path: Path):
+def _read_checkpoint(path: Path, checkpoint_format=None):
     from ohlryn.backtest.engine import BacktestCheckpoint
+    from ohlryn.backtest.engine.checkpoint import _PackedBacktestCheckpoint
 
+    if checkpoint_format not in {None, "json_v1", "msgpack_v1", "msgpack_v2"}:
+        raise ValueError("checkpoint_format")
+    binary = path.with_suffix(".bin")
+    if checkpoint_format in {"msgpack_v1", "msgpack_v2"} or (
+        checkpoint_format is None and binary.exists()
+    ):
+        with binary.open("rb") as stream:
+            checkpoint = _PackedBacktestCheckpoint._from_stream(stream)
+        if checkpoint._generation != path.stem:
+            raise ValueError("checkpoint_binary_generation")
+        return checkpoint
     contents = path.read_text()
     if not isinstance(json.loads(contents), dict):
         raise ValueError("checkpoint_not_object")
@@ -122,6 +181,7 @@ def run_checkpointed(
     checkpoint=None,
     expected_generation=None,
     source_gaps=None,
+    capture_checkpoint=True,
 ):
     from ohlryn.application.reference.report_projection import (
         calculate_trade_mdd,
@@ -135,14 +195,15 @@ def run_checkpointed(
         checkpoint=checkpoint,
         expected_generation_id=expected_generation,
         source_gaps=source_gaps,
+        capture_checkpoint=capture_checkpoint,
     )
-    return ReferenceExecution(
+    execution = _PackedReferenceExecution(
         trades=[trade.to_dict() for trade in result.trades],
         equity=equity_curve_points(result.equity),
         mdd=calculate_trade_mdd(result.equity)
         if result.equity is not None and len(result.equity)
         else None,
-        checkpoint=result.checkpoint.to_dict() if result.checkpoint else None,
+        checkpoint=None,
         generation=generation,
         state={
             "full": "FULL_SUCCESS",
@@ -156,6 +217,10 @@ def run_checkpointed(
         engine_seconds=result.elapsed_seconds,
         flat_point=result.flat_point,
     )
+    execution._packed_checkpoint = result.checkpoint
+    result = None
+    gc.collect()
+    return execution
 
 
 def _renumbered(trade: dict, offset: int) -> dict:
@@ -195,6 +260,7 @@ def run_flat_restart(
         producer=producer,
         generation=generation,
         source_gaps=source_gaps,
+        capture_checkpoint=False,
     )
     result.trades = [
         *restart.trades,
@@ -257,11 +323,14 @@ def execute_reference(
         "RESUME_INPUT_CHANGED",
         "AUDIT_DUE",
     }
-    if compatible and not disabled:
+    if compatible and not disabled and flat_restart is None:
         expected = refresh_metadata(current).get("generation_id")
         if refresh_metadata(current).get("checkpoint_available") is not False:
             try:
-                checkpoint = _read_checkpoint(checkpoint_path(reference_path, expected))
+                checkpoint = _read_checkpoint(
+                    checkpoint_path(reference_path, expected),
+                    refresh_metadata(current).get("checkpoint_format"),
+                )
             except (OSError, ValueError, TypeError, AttributeError) as error:
                 fallback = f"checkpoint_unavailable:{type(error).__name__}"
     # Every run below gets the venue's holes: the weekly audit compares the
@@ -273,12 +342,15 @@ def execute_reference(
         "generation": generation,
         "source_gaps": source_gaps,
     }
+    if disabled:
+        kwargs["capture_checkpoint"] = False
     if flat_restart is not None and not disabled:
         result = run_flat_restart(flat_restart, **kwargs)
     else:
         result = run_checkpointed(
             spec, **kwargs, checkpoint=checkpoint, expected_generation=expected
         )
+    checkpoint = None
     if reason == "FALLBACK_COHORT_REVISION":
         fallback = "cohort_revision"
     if fallback:
@@ -289,6 +361,10 @@ def execute_reference(
         result.reason = flat_fallback
     elif result.state == "FULL_SUCCESS" and result.reason == "fresh":
         result.reason = reason
+    if disabled:
+        # Reason/state precedence is independent of whether this producer may
+        # consume a continuation, including a cohort revision under its latch.
+        result.checkpoint = None
     verified = refresh_metadata(current).get("flat_restart_verified") == producer["fingerprint"]
     result.flat_verified = producer["fingerprint"] if verified else None
     flat = result.state == "FLAT_RESUME_SUCCESS"
@@ -296,39 +372,35 @@ def execute_reference(
     if result.state not in {"RESUME_SUCCESS", "FLAT_RESUME_SUCCESS"}:
         result.last_audit_at = moment.isoformat()
     elif audit_due(current, moment) or (flat and not verified):
-        full = run_checkpointed(spec, **kwargs)
-
-        # Compare complete published performance AND the opaque continuation JSON.
-        # No tolerance is added: both runs use the same Python engine and inputs.
-        # A flat restart keeps no engine continuation; its own is the flat point.
-        def parity(value):
-            return json.dumps(
-                [
-                    value.trades,
-                    value.equity,
-                    value.mdd,
-                    value.flat_point if flat else value.checkpoint,
-                ],
-                sort_keys=True,
-                default=str,
-                allow_nan=False,
-            )
-
-        matched = parity(result) == parity(full)
+        # Preserve the exact canonical JSON on disk before allocating the full
+        # run. Only small audit metrics survive from the resumed result.
+        metrics = {
+            "resume_active_events": result.active_events,
+            "resume_warmup_events": result.warmup_events,
+            "resume_seconds": result.engine_seconds,
+        }
+        flat_verified = result.flat_verified
+        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as parity_file:
+            for chunk in _parity_chunks(result, flat):
+                parity_file.write(chunk)
+            result = None
+            flat_restart = None
+            gc.collect()
+            full = run_checkpointed(spec, **kwargs)
+            parity_file.seek(0)
+            matched = _matches_parity(parity_file, full, flat)
         full.audit = {
             "matched": matched,
-            "resume_active_events": result.active_events,
+            **metrics,
             "full_active_events": full.active_events,
-            "resume_warmup_events": result.warmup_events,
             "full_warmup_events": full.warmup_events,
-            "resume_seconds": result.engine_seconds,
             "full_seconds": full.engine_seconds,
         }
-        full.engine_seconds += result.engine_seconds
+        full.engine_seconds += metrics["resume_seconds"]
         full.last_audit_at = moment.isoformat()
         full.state = "AUDIT_SUCCESS" if matched else "AUDIT_MISMATCH_FULL"
         full.reason = "weekly_parity_match" if matched else "weekly_parity_mismatch"
-        full.flat_verified = result.flat_verified
+        full.flat_verified = flat_verified
         if flat:
             full.flat_verified = producer["fingerprint"] if matched else None
             if not verified:
@@ -347,11 +419,12 @@ def execute_reference(
                     "reason": "parity_mismatch",
                 },
             )
+            full.checkpoint = None
         result = full
     return result
 
 
-def publish_generation(reference_path, artifact, result, current, *, write):
+def publish_generation(reference_path, artifact, result, current, *, write, write_checkpoint=None):
     """Checkpoint first; the reference is the sole successful-generation marker."""
     previous = refresh_metadata(current).get("checkpoint_generations", [])
     if not isinstance(previous, list):
@@ -363,22 +436,79 @@ def publish_generation(reference_path, artifact, result, current, *, write):
         except (ValueError, TypeError, AttributeError):
             continue
         retained.append(generation)
-    if result.checkpoint is not None:
-        if result.checkpoint.get("generation_id") != result.generation:
-            raise ValueError("publication_generation_mismatch")
-        write(checkpoint_path(reference_path, result.generation), result.checkpoint)
+    payload = _checkpoint_payload(result)
+    published_suffix = None
+    if payload is not None:
+        from ohlryn.backtest.engine.checkpoint import _PackedBacktestCheckpoint
+
+        if isinstance(payload, _PackedBacktestCheckpoint) and write_checkpoint is not None:
+            if payload._generation != result.generation:
+                raise ValueError("publication_generation_mismatch")
+            write_checkpoint(
+                checkpoint_path(reference_path, result.generation).with_suffix(".bin"), payload
+            )
+            artifact["refresh"]["checkpoint_format"] = (
+                "msgpack_v2" if payload._snapshot is not None else "msgpack_v1"
+            )
+            published_suffix = ".bin"
+        else:
+            document = result.checkpoint
+            if document.get("generation_id") != result.generation:
+                raise ValueError("publication_generation_mismatch")
+            write(checkpoint_path(reference_path, result.generation), document)
+            artifact["refresh"]["checkpoint_format"] = "json_v1"
+            published_suffix = ".json"
         retained = [result.generation, *retained][:2]
     artifact["refresh"]["checkpoint_generations"] = retained
     write(reference_path, artifact)
     directory = checkpoint_path(reference_path, result.generation).parent
-    for path in directory.glob("*.json"):
+    for path in (*directory.glob("*.json"), *directory.glob("*.bin")):
         try:
             checkpoint_path(reference_path, path.stem)
         except (ValueError, TypeError, AttributeError):
             continue
-        if path.stem not in retained:
+        if path.stem not in retained or (
+            path.stem == result.generation
+            and published_suffix is not None
+            and path.suffix != published_suffix
+        ):
             try:
                 path.unlink(missing_ok=True)
             except OSError as error:
                 # The reference already committed; retention can be retried next success.
                 print(f"checkpoint retention deferred: {path.name}: {error}", flush=True)
+
+
+def _parity_document(value, flat):
+    from ohlryn.backtest.engine import BacktestCheckpoint
+    from ohlryn.backtest.engine.checkpoint import _PackedBacktestCheckpoint
+
+    checkpoint = _checkpoint_payload(value) if not flat else None
+    if isinstance(checkpoint, _PackedBacktestCheckpoint):
+        checkpoint = checkpoint._document()
+        # Derived integrity bytes are validated when read. The audit compares
+        # all source values exactly, without rebuilding a legacy JSON checksum.
+        checkpoint.pop("checksum", None)
+    elif isinstance(checkpoint, BacktestCheckpoint):
+        checkpoint = checkpoint.to_dict()
+        checkpoint.pop("checksum", None)
+    return [value.trades, value.equity, value.mdd, value.flat_point if flat else checkpoint]
+
+
+def _matches_parity(stream, value, flat) -> bool:
+    # Compare all characters, including continuation state, without hashes or
+    # tolerances. Reading each encoded chunk also handles chunk boundaries.
+    for chunk in _parity_chunks(value, flat):
+        if stream.read(len(chunk)) != chunk:
+            return False
+    return stream.read(1) == ""
+
+
+def _parity_chunks(value, flat):
+    # json.dumps uses the C encoder. Python token generation makes large
+    # audits slower; only the file writes/reads need bounded chunks here.
+    contents = json.dumps(
+        _parity_document(value, flat), sort_keys=True, default=str, allow_nan=False
+    )
+    for offset in range(0, len(contents), 65536):
+        yield contents[offset : offset + 65536]

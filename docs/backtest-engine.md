@@ -281,6 +281,16 @@ result = engine.run_checkpointed(
 checkpoint_document = result.checkpoint.to_dict() if result.checkpoint else None
 ```
 
+The native snapshot is an immutable private temporary MessagePack file. Capture
+writes bounded chunks directly from engine state and computes SHA-256 while
+writing, without a complete encoded tree, JSON checksum string or binary buffer. Public JSON constructors,
+`payload_json`, `to_dict()` and `from_dict()` remain compatible and project only
+when requested. `capture_checkpoint=False` omits a new snapshot while retaining
+trades, equity and execution metrics; the default is `True`. Reference publication
+uses `msgpack_v2` binary files and can read older binary/JSON checkpoints.
+Copies share the temporary file until its last owner is released. Public JSON
+projection still computes the original logical checksum on request.
+
 Persist checkpoint JSON with `BacktestCheckpoint.to_dict()` and read it with
 `BacktestCheckpoint.from_dict()`. A raw checkpoint mapping can also be passed to
 the runner. `producer_fingerprint` must name the engine and strategy code that
@@ -345,11 +355,29 @@ backtests request trading bars across closures. A young series with fewer bars i
 valid; evidence reports target/available counts, first/last timestamps and
 `leading_shortfall` rather than refusing the run.
 
-V1 rebuilds analyzed frames from the original full indicator prefix to preserve
-recursive indicators exactly. It hashes the loaded candle/funding and analyzed
-prefix to reject revision or noncausal indicator changes. It reduces **active
-simulation**, not all data loading or indicator computation; it does not yet use
-an acquisition partition-revision catalog. A series missing a candle between its
+New checkpoints mark analyzed evidence as `warmup_boundary_v1`. Resume prepares
+only the last `max(1000, required_history_bars[timeframe])` observed candles at or
+before the checkpoint, plus appended data, for each declared timeframe and
+strategy calendar. Each strategy gets its own budget even when a source is
+shared. Original row labels and the global event ordinal are retained; warmup
+feeds indicators but only events after the checkpoint execute trading callbacks.
+
+Raw prefix validation is separate: scan one series at a time, validate its
+calendar/holes and the entire old raw digest, then retain only the needed window
+for runtime reads. Reuse that window instead of loading the source again. Funding
+keeps its original validation range. Native source loaders may still read a whole
+Feather/Parquet file while scanning; this is not a storage partition catalog.
+The verified raw hash state is extended with new rows during capture, preserving
+the same complete raw digest as full execution without retaining old raw frames.
+
+The last analyzed row at the stored cursor, including indicators and signals, is
+recalculated and compared exactly with its saved boundary digest. A mismatch
+falls back to full; no recursive indicator state API is required. A match does
+not prove every later trade will match a full run: the declared budget must be
+sufficient, and Reference's weekly exact full audit remains the independent
+check. Older checkpoints without the boundary marker use the original full
+indicator-prefix validation once, then capture the new evidence on success.
+A series missing a candle between its
 first and last still runs, without a checkpoint
 (`checkpoint_declined:internal_candle_gap`; a resume falls back to full), unless
 the caller states the hole in `source_gaps`:
@@ -367,5 +395,6 @@ exception propagates and no result is published. The checksum detects accidental
 corruption; it is not a signature. Callers supply the producer fingerprint and
 published generation and remain responsible for atomic publication and preserving
 the previous successful reference on failure. Scheduling, composite fingerprints,
-reference publishing and notifications are outside this engine API. No files or
-external messages are written by checkpoint execution.
+reference publishing and notifications are outside this engine API. Checkpoint
+execution writes private temporary snapshots, but publishes no artifacts or
+external messages.

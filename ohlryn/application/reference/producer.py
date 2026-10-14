@@ -22,6 +22,7 @@ almost no Vector-specific dependency -- it already consumed
 
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -52,6 +53,7 @@ from ohlryn.application.reference.checkpoint import (
     FlatRestart,
     ReferenceExecution,
     audit_due,
+    checkpoint_available,
     execute_reference,
     publish_generation,
     refresh_metadata,
@@ -470,12 +472,22 @@ def _flat_restart(
 
 def atomic_json(path: Path, document: dict) -> None:
     """Readers see either the previous complete document or the new one."""
+    _atomic_write(path, lambda stream: json.dump(document, stream, default=str, allow_nan=False))
+
+
+def _atomic_checkpoint(path: Path, checkpoint) -> None:
+    _atomic_write(path, checkpoint._write, binary=True)
+
+
+def _atomic_write(path: Path, emit, *, binary=False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        with tempfile.NamedTemporaryFile(
+            mode="wb" if binary else "w", dir=path.parent, delete=False
+        ) as stream:
             temporary = Path(stream.name)
-            json.dump(document, stream, default=str, allow_nan=False)
+            emit(stream)
             stream.flush()
             os.fsync(stream.fileno())
         temporary.replace(path)
@@ -711,391 +723,255 @@ def _refresh_bot(
     moment = current_time() if as_of is None else as_of.astimezone(UTC)
     funding_download = _acquire_funding if funding is None else funding
     outcomes = {}
-    funding_cache = {}
+    funding_cache: dict[tuple, dict] = {}
     producer_error = None
     if producers is None:
         try:
             producers = build_reference_producers(document, config_root=config_root)
         except Exception as error:  # per-strategy failure artifacts preserve the previous success
             producers = {}
-            producer_error = error
+            producer_error = str(error)
     for strategy in document["strategies"]:
-        sid = strategy["id"]
-        identity = build_reference_identity(document, runtime_id, sid)  # validates safe paths
-        started = time.perf_counter()
-        failure_path = reference_dir / f"{sid}.failure.json"
-        reference_path = reference_dir / f"{sid}.ref.json"
-        plan = None
-        execution = None
         try:
-            if producer_error is not None:
-                raise producer_error
-            producer = producers[sid]
-            requirements = strategy_data_requirements(strategy)
-            primary = requirements.primary_timeframe
-            current_artifact = _read_reference(reference_path)
-            plan = plan_reference_refresh(
-                ReferenceRefreshContext(
-                    runtime_id=runtime_id,
-                    strategy_id=sid,
-                    primary_timeframe=primary,
-                    as_of=moment,
-                    expected_identity=identity,
-                    expected_producer=producer,
-                    current_artifact=current_artifact,
-                )
+            outcomes[strategy["id"]] = _refresh_strategy(
+                document,
+                strategy,
+                runtime_id,
+                reference_dir,
+                config_root=config_root,
+                data_directory=data_directory,
+                moment=moment,
+                current_time=current_time,
+                run=run,
+                funding_download=funding_download,
+                candles=candles,
+                producers=producers,
+                producer_error=producer_error,
+                funding_cache=funding_cache,
+                result_sink=result_sink,
             )
-            if plan.mode == "skip":
-                duration = time.perf_counter() - started
-                print(f"{runtime_id}/{sid}: {plan.reason} duration={duration:.3f}s", flush=True)
-                if result_sink is not None:
-                    result_sink(
-                        ReferenceRefreshResult(
-                            runtime_id, sid, plan.reason, plan.reason, True, duration
-                        )
-                    )
-                outcomes[sid] = True
-                continue
-            native = deepcopy(document)
-            native["strategies"] = [deepcopy(strategy)]
-            venue = document["venue"]["exchange"]
-            if native["data"]["exchange"] != venue:
-                raise ValueError("bot-data-venue-mismatch")
-            candle_download = (
-                candles
-                if venue in _AUTOMATIC_ACQUISITION_SOURCES
-                else _refuse_automatic_acquisition(venue)
+        finally:
+            # The per-strategy frame has returned; collect engine/provider cycles
+            # before the next strategy starts allocating its working set.
+            gc.collect()
+    return outcomes
+
+
+def _refresh_strategy(
+    document,
+    strategy,
+    runtime_id,
+    reference_dir,
+    *,
+    config_root,
+    data_directory,
+    moment,
+    current_time,
+    run,
+    funding_download,
+    candles,
+    producers,
+    producer_error,
+    funding_cache,
+    result_sink,
+) -> bool:
+    """Own the complete planning, execution and publication of one strategy."""
+    sid = strategy["id"]
+    identity = build_reference_identity(document, runtime_id, sid)  # validates safe paths
+    started = time.perf_counter()
+    failure_path = reference_dir / f"{sid}.failure.json"
+    reference_path = reference_dir / f"{sid}.ref.json"
+    plan = None
+    execution = None
+    try:
+        if producer_error is not None:
+            raise ValueError(producer_error)
+        producer = producers[sid]
+        requirements = strategy_data_requirements(strategy)
+        primary = requirements.primary_timeframe
+        current_artifact = _read_reference(reference_path)
+        plan = plan_reference_refresh(
+            ReferenceRefreshContext(
+                runtime_id=runtime_id,
+                strategy_id=sid,
+                primary_timeframe=primary,
+                as_of=moment,
+                expected_identity=identity,
+                expected_producer=producer,
+                current_artifact=current_artifact,
             )
-            strategy_funding_download = (
-                funding_download
-                if venue in _AUTOMATIC_ACQUISITION_SOURCES
-                else _refuse_automatic_acquisition(venue)
-            )
-            resolved_data_dir = (
-                Path(data_directory)
-                if data_directory is not None
-                else Path(native["data"].get("dir", "data"))
-            )
-            if not resolved_data_dir.is_absolute():
-                resolved_data_dir = config_root / resolved_data_dir
-            universe = None
-            if historical_selector(strategy) is not None:
-                universe = candidate_cohort(config_root, sid)
-                pairs = universe["members"]
-                registry = {
-                    item if isinstance(item, str) else item["id"]: item
-                    for item in native.get("instruments", [])
-                }
-                native["instruments"] = [registry.get(pair, pair) for pair in pairs]
-            else:
-                pairs = sorted(
-                    item if isinstance(item, str) else item["id"]
-                    for item in strategy["instruments"]
-                )
-            timeframes = sorted(requirements.timeframes)
-            delisted = _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
-            rows, starts, closes, funding_rows = [], {}, [], []
-            pair_ends = {}
-            # (pair, timeframe) -> the holes the venue answered for, which the
-            # backtest may checkpoint across.
-            venue_gaps = {}
-            for pair in pairs:
-                for timeframe in timeframes:
-                    step = parse_timeframe(timeframe)
-                    retired = pair in delisted
-                    end = moment
-                    if retired:
-                        path = resolve_candle_destination(
-                            pair, timeframe, data_dir=resolved_data_dir, venue=venue
-                        )
-                        stored = trim_settled_tail(read_stored_candles(path))
-                        if stored.empty:
-                            raise ValueError(
-                                f"historical candle evidence missing: {pair} {timeframe}"
-                            )
-                        end = stored["date"].max().to_pydatetime() + step
-                        if end > moment:
-                            raise ValueError("historical candle boundary is in future")
-                    result = ensure_candle_coverage(
-                        pair,
-                        timeframe,
-                        data_dir=resolved_data_dir,
-                        venue=venue,
-                        as_of=end,
-                        download=candle_download,
-                    )
-                    source_gaps = _source_gaps(result)
-                    if not result.complete and source_gaps is None:
-                        raise ValueError(
-                            f"candle acquisition incomplete: {pair} {timeframe}: "
-                            f"{result.unavailable_segments} {result.remaining_gaps}"
-                        )
-                    first = result.frame["date"].min().to_pydatetime()
-                    last = result.frame["date"].max().to_pydatetime()
-                    row = {
-                        "pair": pair,
-                        "venue": venue,
-                        "timeframe": timeframe,
-                        "complete": True,
-                        "first_open": first.isoformat(),
-                        "last_open": last.isoformat(),
-                        "last_close": (last + step).isoformat(),
-                    }
-                    if result.availability is not None:
-                        row["availability"] = asdict(result.availability)
-                    if result.leading_shortfall is not None:
-                        row["leading_shortfall"] = [
-                            value.isoformat() for value in result.leading_shortfall
-                        ]
-                    if source_gaps:
-                        row["source_gaps"] = [
-                            [start.isoformat(), end.isoformat()] for start, end in source_gaps
-                        ]
-                        venue_gaps[(pair, timeframe)] = source_gaps
-                    if retired:
-                        row["historical_end"] = (last + step).isoformat()
-                    rows.append(row)
-                    if timeframe == primary:
-                        starts[pair] = first
-                        pair_ends[pair] = last + step
-                        if not retired:
-                            closes.append(last + step)
-            start, end = min(starts.values()), min(closes)
-            native["data"].update(
-                start=start.isoformat().replace("+00:00", "Z"),
-                end=(end - timedelta(microseconds=1)).isoformat().replace("+00:00", "Z"),
-            )
-            spec = load_backtest_spec(json.dumps(native))
-            # load_backtest_spec always resolves cost_model to CostModelSpec; the
-            # Mapping half of the field's declared type belongs to a different,
-            # partially-resolved construction path this function never takes.
-            assert isinstance(spec.cost_model, CostModelSpec)  # noqa: S101
-            if spec.cost_model.funding.enabled:
-                for pair in pairs:
-                    if ":" not in pair:
-                        continue
-                    observed_through = min(moment, pair_ends[pair])
-                    key = (venue, pair, starts[pair], observed_through, resolved_data_dir)
-                    if key not in funding_cache:
-                        funding_cache[key] = strategy_funding_download(
-                            pair,
-                            venue=venue,
-                            start=starts[pair],
-                            end=observed_through,
-                            data_dir=resolved_data_dir,
-                            as_of=moment,
-                        )
-                    result = funding_cache[key]
-                    if not result.complete:
-                        raise ValueError(
-                            f"funding acquisition incomplete: {pair}: {result.unavailable_segments}"
-                        )
-                    funding_rows.append(
-                        {
-                            "pair": pair,
-                            "complete": True,
-                            "first_observed": starts[pair].isoformat(),
-                            "observed_through": observed_through.isoformat(),
-                            "last_settlement": None
-                            if result.frame.empty
-                            else result.frame["date"].max().isoformat(),
-                        }
-                    )
-            coverage = {
-                "complete": True,
-                "as_of": moment.isoformat(),
-                "series": rows,
-                "funding": funding_rows,
-            }
-            if universe:
-                coverage["universe"] = universe
-            input_fingerprint = _reference_input_fingerprint(coverage, end)
-            plan = plan_reference_refresh(
-                ReferenceRefreshContext(
-                    runtime_id=runtime_id,
-                    strategy_id=sid,
-                    primary_timeframe=primary,
-                    as_of=moment,
-                    expected_identity=identity,
-                    expected_producer=producer,
-                    current_artifact=current_artifact,
-                    target_data_end=end,
-                    input_fingerprint=input_fingerprint,
-                    audit_required=run is None and audit_due(current_artifact, moment),
-                )
-            )
-            if plan.mode == "skip":
-                failure_path.unlink(missing_ok=True)
-                duration = time.perf_counter() - started
-                print(
-                    f"{runtime_id}/{sid}: {plan.reason} data_end={end.isoformat()} "
-                    f"duration={duration:.3f}s",
-                    flush=True,
-                )
-                if result_sink is not None:
-                    result_sink(
-                        ReferenceRefreshResult(
-                            runtime_id,
-                            sid,
-                            plan.reason,
-                            plan.reason,
-                            True,
-                            duration,
-                            end.isoformat(),
-                        )
-                    )
-                outcomes[sid] = True
-                continue
-            cohort_changed = current_artifact is not None and current_artifact.get(
-                "coverage", {}
-            ).get("universe") != coverage.get("universe")
-            funded = (
-                [pair for pair in pairs if ":" in pair] if spec.cost_model.funding.enabled else []
-            )
-            history = partial(
-                _history_fingerprint,
-                pairs,
-                timeframes,
-                funded,
-                data_dir=resolved_data_dir,
-                venue=venue,
-            )
-            flat_restart = flat_fallback = None
-            if (
-                run is None
-                and current_artifact is not None
-                and not cohort_changed
-                and plan.reason in _FLAT_RESTART_REASONS
-                and current_artifact.get("refresh", {}).get("checkpoint_available") is not True
-            ):
-                flat_restart, flat_fallback = _flat_restart(
-                    current_artifact,
-                    native,
-                    producer=producer,
-                    identity=identity,
-                    moment=moment,
-                    history=history,
-                )
-            if run is None:
-                # Planning and flat-restart selection have finished reading
-                # the old performance history. Only publication/audit metadata
-                # is needed now; flat_restart owns any prefix it must preserve.
-                current_artifact = (
-                    {"refresh": refresh_metadata(current_artifact)}
-                    if current_artifact is not None
-                    else None
-                )
-                execution = execute_reference(
-                    spec,
-                    config_root=config_root,
-                    data_dir=resolved_data_dir,
-                    producer=producer,
-                    current=current_artifact,
-                    reference_path=reference_path,
-                    reason="FALLBACK_COHORT_REVISION" if cohort_changed else plan.reason,
-                    moment=moment,
-                    write=atomic_json,
-                    flat_restart=flat_restart,
-                    flat_fallback=flat_fallback,
-                    source_gaps=venue_gaps,
-                )
-            else:
-                trades, equity, mdd = run(spec, config_root=config_root, data_dir=resolved_data_dir)
-                execution = ReferenceExecution(trades, equity, mdd, reason=plan.reason)
-            trades, equity, mdd = execution.trades, execution.equity, execution.mdd
-            # Where a later refresh could restart instead of replaying everything;
-            # None when the run had no such bar (see FlatPointObserver).
-            flat_point = None
-            if execution.flat_point is not None:
-                flat_point = {
-                    **execution.flat_point,
-                    "producer_fingerprint": producer["fingerprint"],
-                    "identity_fingerprint": identity["fingerprint"],
-                    "history_fingerprint": history(
-                        through=_timestamp(execution.flat_point["timestamp"])
-                    ),
-                }
-            published_at = current_time()
-            artifact = {
-                "schema_version": REFERENCE_ARTIFACT_SCHEMA_VERSION,
-                "identity": identity,
-                "producer": producer,
-                "generated_at": published_at.isoformat(),
-                "data_start": start.isoformat(),
-                "data_end": end.isoformat(),
-                "refresh": {
-                    "cadence_slot": plan.cadence_slot.isoformat(),
-                    "input_fingerprint": input_fingerprint,
-                    "mode": execution.state,
-                    "reason": execution.reason,
-                    "generation_id": execution.generation,
-                    "checkpoint_available": execution.checkpoint is not None,
-                    "last_full_audit_at": execution.last_audit_at,
-                    "active_events": execution.active_events,
-                    "warmup_events": execution.warmup_events,
-                    "warmup": execution.warmup,
-                    "engine_seconds": execution.engine_seconds,
-                    "audit": execution.audit,
-                    "flat_point": flat_point,
-                    "flat_restart_verified": execution.flat_verified,
-                },
-                "coverage": coverage,
-                "trades": trades,
-                "equity_curve": equity,
-                "trade_mdd": mdd,
-                "vanilla_trade_count": len(trades),
-            }
-            status, reason = assess_reference(artifact, identity, now=published_at)
-            if status != "available":
-                raise ValueError(f"{status}: {reason}")
-            producer_status, producer_reason = assess_reference_producer(artifact, producer)
-            if producer_status != "available":
-                raise ValueError(f"{producer_status}: {producer_reason}")
-            publish_generation(
-                reference_path, artifact, execution, current_artifact, write=atomic_json
-            )
-            failure_path.unlink(missing_ok=True)
+        )
+        if plan.mode == "skip":
             duration = time.perf_counter() - started
-            print(
-                f"{runtime_id}/{sid}: {execution.state} reason={execution.reason} "
-                f"data_end={end.isoformat()} "
-                f"active_events={execution.active_events} warmup_events={execution.warmup_events} "
-                f"duration={duration:.3f}s engine={execution.engine_seconds:.3f}s "
-                f"warmup={json.dumps(execution.warmup)} audit={json.dumps(execution.audit)}",
-                flush=True,
-            )
+            print(f"{runtime_id}/{sid}: {plan.reason} duration={duration:.3f}s", flush=True)
             if result_sink is not None:
                 result_sink(
                     ReferenceRefreshResult(
-                        runtime_id,
-                        sid,
-                        execution.state,
-                        execution.reason,
-                        True,
-                        duration,
-                        end.isoformat(),
-                        execution.active_events,
-                        execution.warmup_events,
-                        execution.engine_seconds,
-                        execution.warmup,
-                        execution.audit,
+                        runtime_id, sid, plan.reason, plan.reason, True, duration
                     )
                 )
-            outcomes[sid] = True
-        except Exception as error:
-            atomic_json(
-                failure_path,
-                {
-                    "attempted_at": moment.isoformat(),
-                    "identity": identity,
-                    "reason": str(error),
-                    "complete": False,
-                },
+            return True
+        native = deepcopy(document)
+        native["strategies"] = [deepcopy(strategy)]
+        venue = document["venue"]["exchange"]
+        if native["data"]["exchange"] != venue:
+            raise ValueError("bot-data-venue-mismatch")
+        candle_download = (
+            candles
+            if venue in _AUTOMATIC_ACQUISITION_SOURCES
+            else _refuse_automatic_acquisition(venue)
+        )
+        strategy_funding_download = (
+            funding_download
+            if venue in _AUTOMATIC_ACQUISITION_SOURCES
+            else _refuse_automatic_acquisition(venue)
+        )
+        resolved_data_dir = (
+            Path(data_directory)
+            if data_directory is not None
+            else Path(native["data"].get("dir", "data"))
+        )
+        if not resolved_data_dir.is_absolute():
+            resolved_data_dir = config_root / resolved_data_dir
+        universe = None
+        if historical_selector(strategy) is not None:
+            universe = candidate_cohort(config_root, sid)
+            pairs = universe["members"]
+            registry = {
+                item if isinstance(item, str) else item["id"]: item
+                for item in native.get("instruments", [])
+            }
+            native["instruments"] = [registry.get(pair, pair) for pair in pairs]
+        else:
+            pairs = sorted(
+                item if isinstance(item, str) else item["id"] for item in strategy["instruments"]
             )
-            attempted = plan.reason if plan is not None else "FULL_PRODUCER_UNAVAILABLE"
+        timeframes = sorted(requirements.timeframes)
+        delisted = _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
+        rows, starts, closes, funding_rows = [], {}, [], []
+        pair_ends = {}
+        # (pair, timeframe) -> the holes the venue answered for, which the
+        # backtest may checkpoint across.
+        venue_gaps = {}
+        for pair in pairs:
+            for timeframe in timeframes:
+                step = parse_timeframe(timeframe)
+                retired = pair in delisted
+                end = moment
+                if retired:
+                    path = resolve_candle_destination(
+                        pair, timeframe, data_dir=resolved_data_dir, venue=venue
+                    )
+                    stored = trim_settled_tail(read_stored_candles(path))
+                    if stored.empty:
+                        raise ValueError(f"historical candle evidence missing: {pair} {timeframe}")
+                    end = stored["date"].max().to_pydatetime() + step
+                    if end > moment:
+                        raise ValueError("historical candle boundary is in future")
+                    del stored
+                result = ensure_candle_coverage(
+                    pair,
+                    timeframe,
+                    data_dir=resolved_data_dir,
+                    venue=venue,
+                    as_of=end,
+                    download=candle_download,
+                )
+                source_gaps = _source_gaps(result)
+                if not result.complete and source_gaps is None:
+                    raise ValueError(
+                        f"candle acquisition incomplete: {pair} {timeframe}: "
+                        f"{result.unavailable_segments} {result.remaining_gaps}"
+                    )
+                first = result.frame["date"].min().to_pydatetime()
+                last = result.frame["date"].max().to_pydatetime()
+                row = {
+                    "pair": pair,
+                    "venue": venue,
+                    "timeframe": timeframe,
+                    "complete": True,
+                    "first_open": first.isoformat(),
+                    "last_open": last.isoformat(),
+                    "last_close": (last + step).isoformat(),
+                }
+                if result.availability is not None:
+                    row["availability"] = asdict(result.availability)
+                if result.leading_shortfall is not None:
+                    row["leading_shortfall"] = [
+                        value.isoformat() for value in result.leading_shortfall
+                    ]
+                if source_gaps:
+                    row["source_gaps"] = [
+                        [start.isoformat(), end.isoformat()] for start, end in source_gaps
+                    ]
+                    venue_gaps[(pair, timeframe)] = source_gaps
+                if retired:
+                    row["historical_end"] = (last + step).isoformat()
+                rows.append(row)
+                if timeframe == primary:
+                    starts[pair] = first
+                    pair_ends[pair] = last + step
+                    if not retired:
+                        closes.append(last + step)
+                del result
+        start, end = min(starts.values()), min(closes)
+        native["data"].update(
+            start=start.isoformat().replace("+00:00", "Z"),
+            end=(end - timedelta(microseconds=1)).isoformat().replace("+00:00", "Z"),
+        )
+        spec = load_backtest_spec(json.dumps(native))
+        # load_backtest_spec always resolves cost_model to CostModelSpec; the
+        # Mapping half of the field's declared type belongs to a different,
+        # partially-resolved construction path this function never takes.
+        assert isinstance(spec.cost_model, CostModelSpec)  # noqa: S101
+        if spec.cost_model.funding.enabled:
+            for pair in pairs:
+                if ":" not in pair:
+                    continue
+                observed_through = min(moment, pair_ends[pair])
+                key = (venue, pair, starts[pair], observed_through, resolved_data_dir)
+                if key not in funding_cache:
+                    funding_cache[key] = _funding_coverage(
+                        strategy_funding_download,
+                        pair,
+                        venue=venue,
+                        start=starts[pair],
+                        end=observed_through,
+                        data_dir=resolved_data_dir,
+                        as_of=moment,
+                    )
+                observation = funding_cache[key]
+                if "error" in observation:
+                    raise ValueError(observation["error"])
+                funding_rows.append(observation)
+        coverage = {
+            "complete": True,
+            "as_of": moment.isoformat(),
+            "series": rows,
+            "funding": funding_rows,
+        }
+        if universe:
+            coverage["universe"] = universe
+        input_fingerprint = _reference_input_fingerprint(coverage, end)
+        plan = plan_reference_refresh(
+            ReferenceRefreshContext(
+                runtime_id=runtime_id,
+                strategy_id=sid,
+                primary_timeframe=primary,
+                as_of=moment,
+                expected_identity=identity,
+                expected_producer=producer,
+                current_artifact=current_artifact,
+                target_data_end=end,
+                input_fingerprint=input_fingerprint,
+                audit_required=run is None and audit_due(current_artifact, moment),
+            )
+        )
+        if plan.mode == "skip":
+            failure_path.unlink(missing_ok=True)
             duration = time.perf_counter() - started
             print(
-                f"{runtime_id}/{sid}: FAILURE reason={attempted} error={error} "
+                f"{runtime_id}/{sid}: {plan.reason} data_end={end.isoformat()} "
                 f"duration={duration:.3f}s",
                 flush=True,
             )
@@ -1104,16 +980,198 @@ def _refresh_bot(
                     ReferenceRefreshResult(
                         runtime_id,
                         sid,
-                        "FAILURE",
-                        f"{attempted}:{error}",
-                        False,
+                        plan.reason,
+                        plan.reason,
+                        True,
                         duration,
-                        active_events=execution.active_events if execution else 0,
-                        warmup_events=execution.warmup_events if execution else 0,
-                        engine_seconds=execution.engine_seconds if execution else 0.0,
-                        warmup=execution.warmup if execution else (),
-                        audit=execution.audit if execution else None,
+                        end.isoformat(),
                     )
                 )
-            outcomes[sid] = False
-    return outcomes
+            return True
+        cohort_changed = current_artifact is not None and current_artifact.get("coverage", {}).get(
+            "universe"
+        ) != coverage.get("universe")
+        funded = [pair for pair in pairs if ":" in pair] if spec.cost_model.funding.enabled else []
+        history = partial(
+            _history_fingerprint,
+            pairs,
+            timeframes,
+            funded,
+            data_dir=resolved_data_dir,
+            venue=venue,
+        )
+        flat_options: dict = {"flat_restart": None, "flat_fallback": None}
+        if (
+            run is None
+            and current_artifact is not None
+            and not cohort_changed
+            and plan.reason in _FLAT_RESTART_REASONS
+            and current_artifact.get("refresh", {}).get("checkpoint_available") is not True
+        ):
+            flat_options["flat_restart"], flat_options["flat_fallback"] = _flat_restart(
+                current_artifact,
+                native,
+                producer=producer,
+                identity=identity,
+                moment=moment,
+                history=history,
+            )
+        if run is None:
+            # Planning and flat-restart selection have finished reading
+            # the old performance history. Only publication/audit metadata
+            # is needed now; execution consumes any flat prefix it must preserve.
+            current_artifact = (
+                {"refresh": refresh_metadata(current_artifact)}
+                if current_artifact is not None
+                else None
+            )
+            execution = execute_reference(
+                spec,
+                config_root=config_root,
+                data_dir=resolved_data_dir,
+                producer=producer,
+                current=current_artifact,
+                reference_path=reference_path,
+                reason="FALLBACK_COHORT_REVISION" if cohort_changed else plan.reason,
+                moment=moment,
+                write=atomic_json,
+                flat_restart=flat_options.pop("flat_restart"),
+                flat_fallback=flat_options.pop("flat_fallback"),
+                source_gaps=venue_gaps,
+            )
+        else:
+            trades, equity, mdd = run(spec, config_root=config_root, data_dir=resolved_data_dir)
+            execution = ReferenceExecution(trades, equity, mdd, reason=plan.reason)
+        trades, equity, mdd = execution.trades, execution.equity, execution.mdd
+        # Where a later refresh could restart instead of replaying everything;
+        # None when the run had no such bar (see FlatPointObserver).
+        flat_point = None
+        if execution.flat_point is not None:
+            flat_point = {
+                **execution.flat_point,
+                "producer_fingerprint": producer["fingerprint"],
+                "identity_fingerprint": identity["fingerprint"],
+                "history_fingerprint": history(
+                    through=_timestamp(execution.flat_point["timestamp"])
+                ),
+            }
+        published_at = current_time()
+        artifact = {
+            "schema_version": REFERENCE_ARTIFACT_SCHEMA_VERSION,
+            "identity": identity,
+            "producer": producer,
+            "generated_at": published_at.isoformat(),
+            "data_start": start.isoformat(),
+            "data_end": end.isoformat(),
+            "refresh": {
+                "cadence_slot": plan.cadence_slot.isoformat(),
+                "input_fingerprint": input_fingerprint,
+                "mode": execution.state,
+                "reason": execution.reason,
+                "generation_id": execution.generation,
+                "checkpoint_available": checkpoint_available(execution),
+                "last_full_audit_at": execution.last_audit_at,
+                "active_events": execution.active_events,
+                "warmup_events": execution.warmup_events,
+                "warmup": execution.warmup,
+                "engine_seconds": execution.engine_seconds,
+                "audit": execution.audit,
+                "flat_point": flat_point,
+                "flat_restart_verified": execution.flat_verified,
+            },
+            "coverage": coverage,
+            "trades": trades,
+            "equity_curve": equity,
+            "trade_mdd": mdd,
+            "vanilla_trade_count": len(trades),
+        }
+        status, reason = assess_reference(artifact, identity, now=published_at)
+        if status != "available":
+            raise ValueError(f"{status}: {reason}")
+        producer_status, producer_reason = assess_reference_producer(artifact, producer)
+        if producer_status != "available":
+            raise ValueError(f"{producer_status}: {producer_reason}")
+        publish_generation(
+            reference_path,
+            artifact,
+            execution,
+            current_artifact,
+            write=atomic_json,
+            write_checkpoint=_atomic_checkpoint,
+        )
+        failure_path.unlink(missing_ok=True)
+        duration = time.perf_counter() - started
+        print(
+            f"{runtime_id}/{sid}: {execution.state} reason={execution.reason} "
+            f"data_end={end.isoformat()} "
+            f"active_events={execution.active_events} warmup_events={execution.warmup_events} "
+            f"duration={duration:.3f}s engine={execution.engine_seconds:.3f}s "
+            f"warmup={json.dumps(execution.warmup)} audit={json.dumps(execution.audit)}",
+            flush=True,
+        )
+        if result_sink is not None:
+            result_sink(
+                ReferenceRefreshResult(
+                    runtime_id,
+                    sid,
+                    execution.state,
+                    execution.reason,
+                    True,
+                    duration,
+                    end.isoformat(),
+                    execution.active_events,
+                    execution.warmup_events,
+                    execution.engine_seconds,
+                    execution.warmup,
+                    execution.audit,
+                )
+            )
+        return True
+    except Exception as error:
+        atomic_json(
+            failure_path,
+            {
+                "attempted_at": moment.isoformat(),
+                "identity": identity,
+                "reason": str(error),
+                "complete": False,
+            },
+        )
+        attempted = plan.reason if plan is not None else "FULL_PRODUCER_UNAVAILABLE"
+        duration = time.perf_counter() - started
+        print(
+            f"{runtime_id}/{sid}: FAILURE reason={attempted} error={error} "
+            f"duration={duration:.3f}s",
+            flush=True,
+        )
+        if result_sink is not None:
+            result_sink(
+                ReferenceRefreshResult(
+                    runtime_id,
+                    sid,
+                    "FAILURE",
+                    f"{attempted}:{error}",
+                    False,
+                    duration,
+                    active_events=execution.active_events if execution else 0,
+                    warmup_events=execution.warmup_events if execution else 0,
+                    engine_seconds=execution.engine_seconds if execution else 0.0,
+                    warmup=execution.warmup if execution else (),
+                    audit=execution.audit if execution else None,
+                )
+            )
+        return False
+
+
+def _funding_coverage(download, pair, *, venue, start, end, data_dir, as_of) -> dict:
+    """Cache observation/failure evidence, while the stored series remains on disk."""
+    result = download(pair, venue=venue, start=start, end=end, data_dir=data_dir, as_of=as_of)
+    if not result.complete:
+        return {"error": f"funding acquisition incomplete: {pair}: {result.unavailable_segments}"}
+    return {
+        "pair": pair,
+        "complete": True,
+        "first_observed": start.isoformat(),
+        "observed_through": end.isoformat(),
+        "last_settlement": None if result.frame.empty else result.frame["date"].max().isoformat(),
+    }
