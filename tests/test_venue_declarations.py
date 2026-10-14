@@ -33,6 +33,7 @@ _DECLARATIONS = {
     "short_selling_supported": "SHORT_SELLING_SUPPORTED",
     "client_order_id_supported": "CLIENT_ORDER_ID_SUPPORTED",
     "conditional_orders_supported": "CONDITIONAL_ORDERS_SUPPORTED",
+    "market_orders_supported": "MARKET_ORDERS_SUPPORTED",
 }
 
 
@@ -114,6 +115,7 @@ def test_the_shipped_venues_answer_what_they_always_answered(venue_name: str) ->
     assert declarations.margin_supported == type(venue).MARGIN_SUPPORTED
     assert declarations.short_selling_supported == type(venue).SHORT_SELLING_SUPPORTED
     assert declarations.client_order_id_supported == type(venue).CLIENT_ORDER_ID_SUPPORTED
+    assert declarations.market_orders_supported is (venue_name != "kis")
 
 
 @pytest.mark.parametrize("shape", ["class", "instance", "dataclass", "slots", "property"])
@@ -316,6 +318,7 @@ def test_the_readers_defaults_are_the_contracts_own_values() -> None:
         ("REQUIRED_CREDENTIALS", "app_key"),
         ("MAX_ACCOUNT_LEVERAGE", "1"),
         ("MARGIN_SUPPORTED", "yes"),
+        ("MARKET_ORDERS_SUPPORTED", 0),
     ],
 )
 def test_any_malformed_declaration_is_refused_the_same_way(constant: str, value: object) -> None:

@@ -1,6 +1,6 @@
 """What a venue declares about itself, read the same way every time.
 
-Six declarations, and they are not all the same kind of thing -- which is why
+Seven declarations, and they are not all the same kind of thing -- which is why
 what happens downstream of each one differs:
 
 - **A constraint**, which produces a refusal. `MAX_ACCOUNT_LEVERAGE` is the
@@ -10,7 +10,9 @@ what happens downstream of each one differs:
   turned away.
 - **A facility**, which changes what this framework does rather than forbidding
   anything. `CLIENT_ORDER_ID_SUPPORTED` decides whether an identifier is sent;
-  `INSTRUMENT_CATALOG_SUPPORTED` whether a dynamic universe has a source.
+  `INSTRUMENT_CATALOG_SUPPORTED` whether a dynamic universe has a source;
+  `MARKET_ORDERS_SUPPORTED` whether a portfolio rebalance is sent at market
+  or as a limit priced to cross the book.
 - **A construction requirement**: `REQUIRED_CREDENTIALS` names the keywords a
   resolver must supply, before there is a venue to constrain.
 
@@ -138,6 +140,9 @@ class VenueDeclarations:
     #: take-profit-market -- on its own book. Where it cannot, a ``venue``
     #: placement is carried out by the engine watching the price instead.
     conditional_orders_supported: bool
+    #: Whether the venue takes a market order. Where it does not, a portfolio
+    #: rebalance is sent as limits priced through the book.
+    market_orders_supported: bool
 
     #: Constraints -- each one is some run, order or binding being turned away.
     max_account_leverage: int | float | None
@@ -175,6 +180,7 @@ class VenueDeclarations:
             short_selling_supported=_boolean(venue, "SHORT_SELLING_SUPPORTED", True),
             client_order_id_supported=_boolean(venue, "CLIENT_ORDER_ID_SUPPORTED", True),
             conditional_orders_supported=_boolean(venue, "CONDITIONAL_ORDERS_SUPPORTED", True),
+            market_orders_supported=_boolean(venue, "MARKET_ORDERS_SUPPORTED", True),
         )
 
 

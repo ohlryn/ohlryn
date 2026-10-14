@@ -737,6 +737,22 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
             "an empty history map",
             strategy(required_history_bars={}),
         ),
+        *(
+            (
+                f"portfolio limit orders stating {stated}",
+                mutate(
+                    runtime={**_example_document()["runtime"], "portfolio_limit_orders": stated}
+                ),
+            )
+            for stated in (
+                {"offset_bps": 0},
+                {"offset_bps": 10_000},
+                {"requote_seconds": 0},
+                {"requote_seconds": 1.5},
+                {"max_quotes": 0},
+                {"retry": True},
+            )
+        ),
     ]
 
 
@@ -955,3 +971,20 @@ def test_the_stream_safety_net_defaults_to_five_minutes_and_must_be_positive(
         path.write_text(json.dumps(document), encoding="utf-8")
         with pytest.raises(LiveConfigError, match="stream_safety_net_seconds"):
             load_live_run_config(path)
+
+
+def test_portfolio_limit_orders_take_their_defaults_field_by_field(tmp_path: Path) -> None:
+    from ohlryn.application.live.bot_config import PortfolioLimitOrders
+
+    document = _example_document()
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    # Not stated is not the default: whether a venue needs quoting is the venue's to say.
+    assert load_live_run_config(path).runtime.portfolio_limit_orders is None
+
+    document["runtime"] = {**document["runtime"], "portfolio_limit_orders": {"max_quotes": 3}}
+    assert _validator("live", "v1", "bot-config.schema.json").is_valid(document)
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert load_live_run_config(path).runtime.portfolio_limit_orders == PortfolioLimitOrders(
+        offset_bps=30.0, requote_seconds=60, max_quotes=3
+    )

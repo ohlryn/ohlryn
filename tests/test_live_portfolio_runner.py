@@ -253,3 +253,47 @@ async def test_terminal_signals_during_checkpoint_save_are_consumed_without_idle
     assert not app._portfolio_resume_ids and not app._scheduler.has_events
     assert len(run.venue.orders) == 10
     assert ordinary.on_candle_close.call_count == 0
+
+
+async def test_a_quote_withdrawn_unfilled_wakes_the_portfolio_to_quote_again(
+    tmp_path, demo_credentials
+):
+    """No fill arrives for a quote the book never reached; its withdrawal is the event."""
+
+    from datetime import timedelta
+
+    from test_live_portfolio import LimitOnlyVenue, limit_run
+
+    run = limit_run(LimitOnlyVenue(0, 0))
+    await run.start()
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver,),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    app._audit_ok = True
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(
+            run.ledger, MemoryEventSink(), {"portfolio": 1}, on_projected=app._fill_projected
+        ),
+        clock=run.clock,
+    )
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    for _ in range(3):
+        await _tick(app, run.coordinator, safety, run.context(), run.now)
+    assert [o.price for o in run.venue.orders.values()] == [100.3, 100.3]
+
+    run.venue.price_override = 101
+    for _ in range(3):
+        run.now += timedelta(seconds=61)
+        run.clock.set(run.now)
+        run.venue.now = run.now
+        await run.coordinator.tick(run.now)
+    assert app._portfolio_resume_ids == {"portfolio"}
+
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    assert [o.price for o in run.venue.orders.values()] == [100.3, 100.3, 101.3, 101.3]

@@ -51,7 +51,7 @@ from typing import Any
 
 import pandas as pd
 
-from ohlryn.application.live.bot_config import LiveOrderPolicy
+from ohlryn.application.live.bot_config import LiveOrderPolicy, PortfolioLimitOrders
 from ohlryn.application.live.candle_cache import LiveCandleCache, StrategyCandles
 from ohlryn.application.live.decrease_sizing import Shortfall, shortfall, swept_amount
 from ohlryn.application.live.driven_capabilities import (
@@ -324,6 +324,7 @@ class LiveStrategyDriver:
         take_profit_placement: str = "local",
         entry_target_placement: str = "venue",
         conditional_orders_supported: bool = True,
+        portfolio_limit_orders: PortfolioLimitOrders | None = None,
         entry_lead_seconds: float = 0.0,
         parameter_schedule: Sequence[Mapping[str, Any]] | None = None,
         order_policy: LiveOrderPolicy | None = None,
@@ -590,8 +591,12 @@ class LiveStrategyDriver:
         self._bind_schedule()
         from ohlryn.application.live.portfolio import PortfolioRebalancer
 
+        # Quoted as limits only where the venue takes no market order.
         self._portfolio = PortfolioRebalancer(
-            self.strategy_id, self._capital_weight, self.sizing_leverage_for
+            self.strategy_id,
+            self._capital_weight,
+            self.sizing_leverage_for,
+            limit_orders=portfolio_limit_orders,
         )
 
     @property

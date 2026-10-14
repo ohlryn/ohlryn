@@ -20,6 +20,7 @@ reads them.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -120,8 +121,10 @@ _RUNTIME_FIELDS = frozenset(
         "plugins",
         "safety",
         "notifier",
+        "portfolio_limit_orders",
     }
 )
+_PORTFOLIO_LIMIT_FIELDS = frozenset({"offset_bps", "requote_seconds", "max_quotes"})
 _PAPER_FIELDS = frozenset({"starting_balance", "maker_fee", "taker_fee", "slippage_bps"})
 _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
 _SAFETY_FIELDS = frozenset(
@@ -212,6 +215,24 @@ class TelegramSettings:
 
 
 @dataclass(frozen=True, slots=True)
+class PortfolioLimitOrders:
+    """How a portfolio rebalance is quoted on a venue that takes no market order.
+
+    Each order is a limit priced ``offset_bps`` through the current price --
+    above it to buy, below it to sell -- so it takes the book the way a market
+    order would while never filling worse than that. One left unfilled is
+    withdrawn after ``requote_seconds`` and what it did not fill is quoted
+    again from the price then. An instrument still unfilled after
+    ``max_quotes`` quotes stops the rebalance and says so, rather than chasing
+    a price that keeps leaving.
+    """
+
+    offset_bps: float = 30.0
+    requote_seconds: int = 60
+    max_quotes: int = 5
+
+
+@dataclass(frozen=True, slots=True)
 class RuntimeSettings:
     """The process: where its durable state lives and how often it audits.
 
@@ -238,6 +259,9 @@ class RuntimeSettings:
     account_observation_failure_threshold: int | None
     order_command_refusal_threshold: int | None
     telegram: TelegramSettings | None = None
+    #: ``None`` where the document states none. Whether a venue needs one is
+    #: the venue's to say, so the default is applied where the venue is known.
+    portfolio_limit_orders: PortfolioLimitOrders | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -467,6 +491,7 @@ def read_runtime(
     telegram = _read_notifier(runtime, plugins)
     return RuntimeSettings(
         telegram=telegram,
+        portfolio_limit_orders=_portfolio_limit_orders(runtime),
         directory=directory,
         account_audit_interval_seconds=float(audit),
         stream_safety_net_seconds=float(safety_net),
@@ -480,6 +505,33 @@ def read_runtime(
         order_command_refusal_threshold=_optional_positive_integer(
             safety, "order_command_refusal_threshold"
         ),
+    )
+
+
+def _portfolio_limit_orders(runtime: Mapping[str, Any]) -> PortfolioLimitOrders | None:
+    if "portfolio_limit_orders" not in runtime:
+        return None
+    label = "bot config runtime portfolio_limit_orders"
+    stated = _object(runtime["portfolio_limit_orders"], label)
+    _closed(stated, _PORTFOLIO_LIMIT_FIELDS, label)
+    default = PortfolioLimitOrders()
+    offset = stated.get("offset_bps", default.offset_bps)
+    # Under 100%: a sell priced at or below zero is not an order.
+    if (
+        type(offset) is bool
+        or not isinstance(offset, (int, float))
+        or not math.isfinite(offset)
+        or not 0 < offset < 10_000
+    ):
+        raise LiveConfigError(f"{label} offset_bps must be a number above 0 and below 10000")
+    seconds = stated.get("requote_seconds", default.requote_seconds)
+    if type(seconds) is not int or seconds < 1:
+        raise LiveConfigError(f"{label} requote_seconds must be a positive integer")
+    quotes = stated.get("max_quotes", default.max_quotes)
+    if type(quotes) is not int or quotes < 1:
+        raise LiveConfigError(f"{label} max_quotes must be a positive integer")
+    return PortfolioLimitOrders(
+        offset_bps=float(offset), requote_seconds=seconds, max_quotes=quotes
     )
 
 
@@ -759,6 +811,7 @@ __all__ = [
     "ORDER_MODES",
     "AccountSettings",
     "PaperSettings",
+    "PortfolioLimitOrders",
     "RuntimeSettings",
     "LiveOrderPolicy",
     "VenueSettings",

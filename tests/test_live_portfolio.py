@@ -104,7 +104,17 @@ class CrossMarginVenue(PortfolioVenue):
 
 
 class Run:
-    def __init__(self, venue=None, *, store=None, repository=None):
+    def __init__(
+        self,
+        venue=None,
+        *,
+        store=None,
+        repository=None,
+        strategy_type=None,
+        limit_orders=None,
+    ):
+        self.strategy_type = strategy_type
+        self.limit_orders = limit_orders
         self.venue = venue or PortfolioVenue()
         self.now = candles().index[-1].to_pydatetime()
         self.venue.now = self.now
@@ -132,7 +142,10 @@ class Run:
     async def start(self):
         self.driver = LiveStrategyDriver(
             strategy_id="portfolio",
-            strategy_type=PortfolioStrategy,
+            # Looked up here rather than bound as a default: other suites swap
+            # the module's PortfolioStrategy for their own.
+            strategy_type=self.strategy_type or PortfolioStrategy,
+            portfolio_limit_orders=self.limit_orders,
             params={},
             instrument_ids=tuple(
                 dict.fromkeys(
@@ -1596,3 +1609,527 @@ async def test_halted_target_does_not_block_the_next_cycle(restart, ack_only):
         commands = await rebalancer.tick(run.context(), future, allow_start=True)
     assert len(commands) == 10
     assert not rebalancer.state.get("halted")
+
+
+class LongPortfolio(PortfolioStrategy):
+    """Two long slots, the shape a cash account can hold."""
+
+    can_short = False
+
+    def portfolio_request(self, current_time, instrument_ids):
+        return replace(
+            super().portfolio_request(current_time, instrument_ids), long_count=2, short_count=0
+        )
+
+    async def portfolio_weights(self, request, instrument_ids):
+        return tuple(PortfolioWeight(p, PositionSide.LONG, 0.5) for p in PAIRS[:2])
+
+
+class LimitOnlyVenue(PortfolioVenue):
+    """A venue that takes priced orders only, in whole shares, filling each as its script says."""
+
+    MARKET_ORDERS_SUPPORTED = False
+
+    def __init__(self, *fills):
+        super().__init__(defer_fills=True)
+        # The share of each order, in the order they are sent, that fills on
+        # arrival. Every order past the script fills whole.
+        self.fills = list(fills)
+
+    def get_price_precision(self, symbol):
+        return 2
+
+    def get_min_order_quantity(self, symbol):
+        return 1.0
+
+    def round_amount_down(self, symbol, amount):
+        return str(math.floor(amount))
+
+    async def create_order(self, symbol, side, order_type, amount, client_order_id=None, **kw):
+        from ohlryn.live import OrderStatus, UnsupportedOperation
+
+        if order_type.upper() != "LIMIT":
+            raise UnsupportedOperation("this venue takes limit orders only")
+        order = await super().create_order(symbol, side, order_type, amount, client_order_id, **kw)
+        share = self.fills.pop(0) if self.fills else 1.0
+        if share:
+            filled = math.floor(amount * share)
+            order = replace(
+                order,
+                status=OrderStatus.FILLED if share == 1 else OrderStatus.PARTIALLY_FILLED,
+                avg_price=order.price,
+                exec_qty=filled,
+                exec_quote=filled * order.price,
+            )
+            self.orders[order.client_order_id] = order
+            self._apply_fill(symbol, OrderSide(side), filled, order.price)
+        return order
+
+    async def cancel_order(self, symbol, order_id=None, client_order_id=None):
+        from ohlryn.live import OrderStatus
+
+        for key, order in list(self.orders.items()):
+            names = (order.order_id, order.client_order_id)
+            if (order_id in names or client_order_id in names) and order.status in (
+                OrderStatus.PENDING,
+                OrderStatus.PARTIALLY_FILLED,
+            ):
+                self.orders[key] = replace(order, status=OrderStatus.CANCELED, updated_at=self.now)
+        return {}
+
+
+def limit_run(venue):
+    from ohlryn.application.live.bot_config import PortfolioLimitOrders
+
+    return Run(venue, strategy_type=LongPortfolio, limit_orders=PortfolioLimitOrders())
+
+
+async def withdraw_at_deadline(run, *, price=None):
+    """Let every resting quote reach its deadline and the venue confirm it withdrawn."""
+
+    if price is not None:
+        run.venue.price_override = price
+    for _ in range(3):
+        run.now += timedelta(seconds=61)
+        run.clock.set(run.now)
+        run.venue.now = run.now
+        await run.coordinator.tick(run.now)
+    assert not run.coordinator.pending_orders()
+
+
+async def ticks_until_orders(run, count, *, limit=10):
+    """Tick until ``count`` more orders have gone out, and return them."""
+
+    before = len(run.commands)
+    for _ in range(limit):
+        await run.tick()
+        if len(run.commands) - before >= count:
+            break
+    return run.commands[before:]
+
+
+async def test_a_limit_only_venue_is_quoted_through_the_price_and_sized_at_the_limit():
+    from ohlryn.models.trade import OrderType
+    from ohlryn.strategy.quantity import slot_quantity
+
+    run = limit_run(LimitOnlyVenue())
+    # A slot of 1000.5: ten shares at the price, nine at the limit.
+    run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
+    await run.seed("OLD/USDT:USDT", 2)
+    await run.start()
+    for _ in range(10):
+        await run.tick()
+
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    # The close is sold first, below the price; the opens are bought above it.
+    assert [(c.symbol, c.side, c.order_type, c.price) for c in run.commands] == [
+        ("OLD/USDT:USDT", OrderSide.SELL, OrderType.LIMIT, 99.7),
+        (PAIRS[0], OrderSide.BUY, OrderType.LIMIT, 100.3),
+        (PAIRS[1], OrderSide.BUY, OrderType.LIMIT, 100.3),
+    ]
+    assert {c.timeout for c in run.commands} == {timedelta(seconds=60)}
+    # Sized at the limit a cash account is asked for, not at the price.
+    assert slot_quantity(2001, 0.5, 1, 100.3) < 10 <= slot_quantity(2001, 0.5, 1, 100)
+    assert [c.amount for c in run.commands] == [2, 9, 9]
+
+
+async def test_a_venue_taking_market_orders_is_still_sent_them():
+    from ohlryn.models.trade import OrderType
+
+    run = Run(strategy_type=LongPortfolio)
+    await run.start()
+    for _ in range(10):
+        await run.tick()
+
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert {(c.order_type, c.price, c.timeout) for c in run.commands} == {
+        (OrderType.MARKET, None, None)
+    }
+
+
+async def test_an_unfilled_quote_is_withdrawn_and_quoted_again_from_the_new_price():
+    run = limit_run(LimitOnlyVenue(0, 0))
+    await run.start()
+    first = await ticks_until_orders(run, 2)
+    assert [c.price for c in first] == [100.3, 100.3]
+
+    await withdraw_at_deadline(run, price=101)
+    second = await ticks_until_orders(run, 2)
+
+    assert [(c.symbol, c.price, c.amount) for c in second] == [
+        (c.symbol, 101.3, c.amount) for c in first
+    ]
+    assert {c.client_order_id for c in second}.isdisjoint(c.client_order_id for c in first)
+    for _ in range(5):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert [e["quote"] for e in state["orders"]] == [1, 1, 2, 2]
+    # A withdrawn quote is not a failure of the rebalance.
+    assert state["progress"]["failed"] == 0
+
+
+async def test_a_part_filled_quote_is_quoted_again_for_what_it_did_not_fill():
+    run = limit_run(LimitOnlyVenue(0.5))
+    await run.start()
+    first = await ticks_until_orders(run, 2)
+    target = first[0].amount
+
+    await withdraw_at_deadline(run, price=101)
+    second = await ticks_until_orders(run, 1)
+
+    assert [(c.symbol, c.side, c.price) for c in second] == [(PAIRS[0], OrderSide.BUY, 101.3)]
+    assert second[0].amount == target - math.floor(target / 2)
+    for _ in range(5):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.ledger.position(PAIRS[0], "portfolio").current_amount == pytest.approx(target)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_quotes_that_never_fill_stop_the_rebalance_and_say_so(restart):
+    run = limit_run(LimitOnlyVenue(*[0] * 20))
+    await run.start()
+    for round_ in range(5):
+        assert len(await ticks_until_orders(run, 2)) == 2
+        await withdraw_at_deadline(run, price=100 + round_)
+        if restart and round_ == 1:
+            await run.start()
+    for _ in range(5):
+        await run.tick()
+    await withdraw_at_deadline(run)
+    for _ in range(5):
+        await run.tick()
+
+    state = run.driver._portfolio.state
+    assert len(run.commands) == 10
+    assert state["halted"]
+    assert state["status"] == "INCOMPLETE"
+    assert state["reason"] == f"limit orders unfilled after 5 quotes: {PAIRS[0]}, {PAIRS[1]}"
+    assert not run.ledger.positions_of("portfolio")
+
+
+async def test_a_refused_quote_is_not_quoted_again():
+    from ohlryn.live.errors import DefinitiveOrderRejection
+
+    class Refusing(LimitOnlyVenue):
+        async def create_order(self, *args, **kwargs):
+            raise DefinitiveOrderRejection("kis", "APBK0952", "insufficient cash")
+
+    run = limit_run(Refusing())
+    await run.start()
+    refusals = 0
+    # Inside the minute an incomplete rebalance waits before it is tried again.
+    for _ in range(10):
+        try:
+            await run.tick()
+        except DefinitiveOrderRejection:
+            refusals += 1
+
+    assert refusals == 1
+
+    state = run.driver._portfolio.state
+    assert state["status"] == "INCOMPLETE"
+    assert state["reason"] == "order rejected"
+    assert len(run.commands) == 1
+    # The phase stops at the refusal: its other order is held, never sent.
+    assert [(e["status"], e.get("requoted"), e["quote"]) for e in state["orders"]] == [
+        ("rejected", None, 1),
+        ("planned", None, 1),
+    ]
+
+    # Once the minute is up the phase is planned again, the refused instrument
+    # last. It is let go as a failure, not quoted again: a refusal spends no quote.
+    for _ in range(15):
+        try:
+            await run.tick()
+        except DefinitiveOrderRejection:
+            refusals += 1
+    assert refusals == 2
+    assert [
+        (e["symbol"], e["status"], e.get("requoted"), e["quote"])
+        for e in run.driver._portfolio.state["orders"]
+    ] == [
+        (PAIRS[0], "rejected", None, 1),
+        (PAIRS[1], "planned", None, 1),
+        (PAIRS[1], "rejected", None, 1),
+        (PAIRS[0], "planned", None, 1),
+    ]
+
+
+_LIMIT_ONLY_CONNECTOR = """
+from demo_venue import DemoVenue
+
+
+class LimitOnlyVenue(DemoVenue):
+    MARKET_ORDERS_SUPPORTED = False
+
+
+def make_connector(**credentials):
+    return LimitOnlyVenue(**credentials)
+"""
+
+
+@pytest.mark.parametrize(
+    ("connector", "stated", "quoted"),
+    [
+        ("limit_venue:make_connector", None, {}),
+        ("limit_venue:make_connector", {"max_quotes": 3}, {"max_quotes": 3}),
+        ("demo_venue:make_connector", None, None),
+    ],
+)
+def test_the_venue_decides_whether_a_portfolio_is_quoted(
+    tmp_path, demo_credentials, connector, stated, quoted
+):
+    from test_live_runner import _enabled_config
+
+    from ohlryn.application.live.bot_config import PortfolioLimitOrders
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+
+    config = _enabled_config(tmp_path, connector=connector)
+    (tmp_path / "enabled-workspace" / "limit_venue.py").write_text(
+        _LIMIT_ONLY_CONNECTOR, encoding="utf-8"
+    )
+    if stated is not None:
+        _state_runtime(config, portfolio_limit_orders=stated)
+
+    (driver,) = compose_live_run(load_live_run_config(config)).strategies
+
+    expected = None if quoted is None else PortfolioLimitOrders(**quoted)
+    assert driver._portfolio.limit_orders == expected
+
+
+def test_quoting_stated_for_a_venue_that_takes_market_orders_is_refused(tmp_path, demo_credentials):
+    from test_live_runner import _enabled_config
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveConfigError
+
+    config = _enabled_config(tmp_path)
+    _state_runtime(config, portfolio_limit_orders={})
+
+    with pytest.raises(LiveConfigError, match="portfolio_limit_orders .* venue 'demo' takes"):
+        compose_live_run(load_live_run_config(config))
+
+
+def _state_runtime(config, **fields):
+    import json
+
+    from ohlryn.config import parse_jsonc
+
+    document = parse_jsonc(config.read_text(encoding="utf-8"))
+    document["runtime"] = {**document["runtime"], **fields}
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("side", "price", "limit"),
+    [
+        # 101.37 * 1.003 = 101.674..., 101.37 * 0.997 = 101.065...: the tick
+        # is never allowed to carry the price past the offset.
+        (OrderSide.BUY, 101.37, 101.67),
+        (OrderSide.SELL, 101.37, 101.07),
+        # 2.50 * 1.003 = 2.5075: rounded inward the offset would vanish and
+        # the order rest at the price, so it goes one tick through instead.
+        (OrderSide.BUY, 2.5, 2.51),
+        (OrderSide.SELL, 2.5, 2.49),
+    ],
+)
+def test_a_quote_is_rounded_to_the_tick_on_the_side_of_the_offset(side, price, limit):
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.bot_config import PortfolioLimitOrders
+    from ohlryn.application.live.portfolio import PortfolioRebalancer
+
+    rebalancer = PortfolioRebalancer(
+        "portfolio", 1, lambda pair: 1, limit_orders=PortfolioLimitOrders()
+    )
+    context = SimpleNamespace(market=LimitOnlyVenue())
+
+    assert rebalancer._limit_price(context, PAIRS[0], side, price) == limit
+
+
+async def test_remaining_target_is_funded_at_the_limit_before_any_open_is_sent():
+    run = limit_run(LimitOnlyVenue())
+    run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
+    await run.start()
+    await run.tick()
+    # Nine and nine shares: 1800 at the price, 1805.40 at the limit.
+    run.venue.margin_ceiling = 1803
+    await run.tick()
+
+    state = run.driver._portfolio.state
+    assert state["status"] == "INCOMPLETE"
+    assert state["reason"] == "fresh margin cannot fund remaining target"
+    assert run.commands == []
+
+
+async def test_a_quote_whose_acknowledgement_was_lost_is_never_placed_twice():
+    """The venue holds the order and the answer never arrived: wait, then quote again."""
+
+    from ohlryn.live.errors import AmbiguousOrderSubmission
+
+    class LosesTheFirstAnswer(LimitOnlyVenue):
+        lost = False
+
+        async def create_order(self, *args, **kwargs):
+            order = await super().create_order(*args, **kwargs)
+            if not self.lost:
+                self.lost = True
+                raise AmbiguousOrderSubmission("kis", "timeout", "no answer")
+            return order
+
+    run = limit_run(LosesTheFirstAnswer(0))
+    await run.start()
+    unanswered = 0
+    for _ in range(10):
+        try:
+            await run.tick()
+        except AmbiguousOrderSubmission:
+            unanswered += 1
+    assert unanswered == 1
+    # Nothing goes out after the unanswered one, and nothing replaces it.
+    assert [c.symbol for c in run.commands] == [PAIRS[0]]
+    assert len(run.venue.orders) == 1
+
+    await withdraw_at_deadline(run, price=101)
+    for _ in range(10):
+        await run.tick()
+
+    # The order held behind it is planned again with the remainder, at the price then.
+    assert [(c.symbol, c.price) for c in run.commands] == [
+        (PAIRS[0], 100.3),
+        (PAIRS[0], 101.3),
+        (PAIRS[1], 101.3),
+    ]
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
+async def test_a_requote_is_held_to_the_budget_at_its_limit_not_at_the_price():
+    run = limit_run(LimitOnlyVenue(0, 0))
+    run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
+    await run.start()
+    assert [c.amount for c in await ticks_until_orders(run, 2)] == [9, 9]
+
+    # 9 at 111.23 leaves 999.93 of the 2001 budget: 8.99 shares at the limit,
+    # where the price alone (110.90) would have left room for a ninth.
+    await withdraw_at_deadline(run, price=110.9)
+    second = await ticks_until_orders(run, 2)
+
+    assert [(c.symbol, c.price, c.amount) for c in second] == [
+        (PAIRS[0], 111.23, 9),
+        (PAIRS[1], 111.23, 8),
+    ]
+
+
+async def test_a_held_quote_is_planned_again_at_the_size_its_price_then_funds():
+    """Repricing a held order alone would keep a size the budget no longer covers."""
+
+    from ohlryn.live.errors import AmbiguousOrderSubmission
+
+    class LosesTheFirstAnswer(LimitOnlyVenue):
+        lost = False
+
+        async def create_order(self, *args, **kwargs):
+            order = await super().create_order(*args, **kwargs)
+            if not self.lost:
+                self.lost = True
+                raise AmbiguousOrderSubmission("kis", "timeout", "no answer")
+            return order
+
+    run = limit_run(LosesTheFirstAnswer(0))
+    run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
+    await run.start()
+    for _ in range(10):
+        try:
+            await run.tick()
+        except AmbiguousOrderSubmission:
+            pass
+    await withdraw_at_deadline(run, price=110.9)
+    await ticks_until_orders(run, 2)
+
+    # Planned at 100.30 for nine; at 111.23 the budget funds nine and then eight.
+    assert [(c.symbol, c.price, c.amount) for c in run.commands] == [
+        (PAIRS[0], 100.3, 9),
+        (PAIRS[0], 111.23, 9),
+        (PAIRS[1], 111.23, 8),
+    ]
+
+
+class AdmissionRefused(Exception):
+    """Refused before transport, as a runner admission gate refuses."""
+
+
+@pytest.mark.parametrize("where", ["venue", "admission"])
+async def test_an_instrument_that_keeps_being_refused_does_not_hold_the_rest_of_its_phase(where):
+    """A held order is planned again; it must not be planned behind the same refusal."""
+
+    from ohlryn.live.errors import DefinitiveOrderRejection
+
+    class RefusesOld(LimitOnlyVenue):
+        async def create_order(self, symbol, *args, **kwargs):
+            if symbol == "OLD/USDT:USDT":
+                raise DefinitiveOrderRejection("kis", "APBK1234", "trading halted")
+            return await super().create_order(symbol, *args, **kwargs)
+
+    run = limit_run(RefusesOld() if where == "venue" else LimitOnlyVenue())
+    if where == "admission":
+        submit = run.coordinator.submit
+
+        async def admit(intent):
+            if intent.symbol == "OLD/USDT:USDT":
+                raise AdmissionRefused(intent.symbol)
+            return await submit(intent)
+
+        run.coordinator.submit = admit
+    await run.seed("OLD/USDT:USDT", 2)
+    await run.seed("OLE/USDT:USDT", 2)
+    await run.start()
+    for _ in range(4):
+        run.now += timedelta(seconds=61)
+        run.clock.set(run.now)
+        run.venue.now = run.now
+        for _ in range(3):
+            try:
+                await run.tick()
+            except (DefinitiveOrderRejection, AdmissionRefused):
+                pass
+
+    assert [c.symbol for c in run.commands][:3] == [
+        "OLD/USDT:USDT",
+        "OLE/USDT:USDT",
+        "OLD/USDT:USDT",
+    ]
+    assert [p.pair for p in run.ledger.positions_of("portfolio")] == ["OLD/USDT:USDT"]
+    assert run.driver._portfolio.state["phase"] == "CLOSE"
+
+
+async def test_an_instrument_refused_once_is_not_held_behind_one_refused_for_good():
+    from ohlryn.live.errors import DefinitiveOrderRejection
+
+    class Refuses(LimitOnlyVenue):
+        refused_ole = False
+
+        async def create_order(self, symbol, *args, **kwargs):
+            if symbol == "OLD/USDT:USDT" or (symbol == "OLE/USDT:USDT" and not self.refused_ole):
+                self.refused_ole |= symbol == "OLE/USDT:USDT"
+                raise DefinitiveOrderRejection("kis", "APBK1234", "refused")
+            return await super().create_order(symbol, *args, **kwargs)
+
+    run = limit_run(Refuses())
+    await run.seed("OLD/USDT:USDT", 2)
+    await run.seed("OLE/USDT:USDT", 2)
+    await run.start()
+    for _ in range(6):
+        run.now += timedelta(seconds=61)
+        run.clock.set(run.now)
+        run.venue.now = run.now
+        for _ in range(3):
+            try:
+                await run.tick()
+            except DefinitiveOrderRejection:
+                pass
+
+    assert [p.pair for p in run.ledger.positions_of("portfolio")] == ["OLD/USDT:USDT"]

@@ -149,6 +149,13 @@ class IExchange(ABC):
     #: here" for every strategy that never intended to.
     SHORT_SELLING_SUPPORTED: ClassVar[bool] = True
 
+    #: Whether this venue takes a market order at all. A venue that declares
+    #: ``False`` takes priced orders only. A portfolio rebalance then sends a
+    #: limit priced to cross the book, from a price the framework states rather
+    #: than one a connector quietly chose. Nothing else reads it yet: a
+    #: candle strategy's market order still goes out and the venue refuses it.
+    MARKET_ORDERS_SUPPORTED: ClassVar[bool] = True
+
     CLIENT_ORDER_ID_SUPPORTED: ClassVar[bool] = True
     #: Whether the venue keeps a conditional order (``STOP_MARKET``,
     #: ``TAKE_PROFIT_MARKET``) on its own book until it triggers. A venue that

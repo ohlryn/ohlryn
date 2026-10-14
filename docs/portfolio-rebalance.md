@@ -146,6 +146,30 @@ reservations. Confirmed failures release only their remaining reservation; the
 next diff uses actual holdings. Final completion compares instruments, direction,
 normalized quantity and permitted dust, not ACK/submission counts.
 
+On a venue that takes no market order (`MARKET_ORDERS_SUPPORTED = False`, for
+example KIS) every phase order is a limit priced through the current price: a buy
+`runtime.portfolio_limit_orders.offset_bps` (30 bps by default) above it, a sell
+the same below it, with the price tick rounded on the side that never carries a
+fill past that offset (down to buy, up to sell) — except on a low price where the
+offset is less than a tick and would round away, which is quoted one tick through
+the price instead. A cash account checks buying
+power at the order's price, so target, SYNC and increase quantities are sized at
+that limit rather than at the current price. An order held while an earlier one
+was answered has a stale price and a size funded at that price, so it is never
+sent: it is let go, and once the rest has settled the phase is planned again from
+the account and the price then, with whatever was refused or blocked most recently
+last, so an instrument the venue keeps refusing (a halted ticker) cannot hold the
+rest of its phase, a close included. An order's deadline is
+`requote_seconds` (60 by default); one cancelled or expired unfilled at it is
+retired rather than INCOMPLETE, and once the phase's other orders have finished
+what the ledger still lacks is planned again from the price then. A partial fill
+stays in the ledger and only the remainder is quoted again. An instrument and side
+still unfilled after `max_quotes` quotes (5 by default) halts the rebalance and
+sends the reason as an INCOMPLETE alert. The count is read off the checkpoint, so
+it carries across a restart. A rejection is never quoted again and follows the
+confirmed-failure rule above. There is no fallback to a market order. An order an
+operator cancels before its deadline also counts as one quote.
+
 A matching completed target issues no orders on restart. Protective exits,
 risk interruptions and completed-target drift halt the target. Pending owned
 rebalance entries are canceled on a halt; protection/cleanup continues without
@@ -157,7 +181,8 @@ itself requires explicit operator investigation; changing checkpoint data by han
 unfinished symbols. No fixed slot count or investment fraction is engine-wide.
 
 This initial contract requires one strategy configuration (no pair overrides).
-Live requires market execution and local stop/take-profit placement; resting
+Live requires market execution (or, on a venue that takes no market order, the
+limit quoting above) and local stop/take-profit placement; resting
 protective orders are refused. Orders still pass through the runner's admission
 and coordinator. A dry run prepares/validates the target but cannot prove fill
 completion. Validate the exact production universe, configuration and closed

@@ -521,8 +521,8 @@ framework does rather than turning anything away; one is what a connector needs
 before it can be built at all. **The enforcement point differs on purpose** — a
 ceiling that sizes every order cannot wait until the first order, and a refusal
 that depends on what an intent actually is cannot happen at assembly. What does not
-differ is how a declaration is *read*: `VenueDeclarations.of(venue)` reads all
-seven, from wherever the connector declares them, and refuses a malformed one
+differ is how a declaration is *read*: `VenueDeclarations.of(venue)` reads them
+all, from wherever the connector declares them, and refuses a malformed one
 rather than letting it become the permissive default.
 
 | Declaration | Kind | Enforced at | Why there |
@@ -534,6 +534,7 @@ rather than letting it become the permissive default.
 | `SHORT_SELLING_SUPPORTED` | constraint | order submission | `can_short` defaults true on a strategy, so refusing on the declaration would reject every strategy that never shorts |
 | `CLIENT_ORDER_ID_SUPPORTED` | facility | order submission and cancellation | Both, or the coordinator can open a position it cannot close |
 | `CONDITIONAL_ORDERS_SUPPORTED` | facility | when a strategy's `venue` placement is resolved | A venue with no stop or target order type keeps the level local: the engine watches the price and closes at market, and a `venue` placement is honoured as `local` with the reason in the placement summary |
+| `MARKET_ORDERS_SUPPORTED` | facility | composition | `False` sends a portfolio rebalance as limits priced through the market instead of market orders ([Portfolio rebalancing](portfolio-rebalance.md)). The engine chooses that price; a connector never quietly turns one order type into another |
 
 A connector declares these as `ClassVar`s, and an instance-level declaration is
 honoured too — the reader does not care where they are, which is the point.
@@ -547,6 +548,10 @@ limit at a price nobody chose. An order rests for the session: the order
 what is unfilled at the close and reporting that as `GTC` would say "until
 cancelled" about something that disappears at the bell. Orders read back from
 the open-order and history reads still report `GTC`.
+The connector declares `MARKET_ORDERS_SUPPORTED = False` and the engine is the
+one that picks a price: a portfolio rebalance goes out as a limit priced the
+`runtime.portfolio_limit_orders` offset through the current price, and is quoted
+again when its deadline passes unfilled.
 
 **There is no client order id.** The order body names the account, the venue,
 the ticker, a quantity and a price, and nothing else comes back out. A

@@ -14,9 +14,10 @@ import math
 from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
-from decimal import Decimal
+from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from typing import Any
 
+from ohlryn.application.live.bot_config import PortfolioLimitOrders
 from ohlryn.application.live.handler import LiveContext, SubmitOrder
 from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, StrategyRisk
 from ohlryn.live.errors import LiveError
@@ -29,11 +30,19 @@ logger = logging.getLogger("ohlryn.live")
 
 class PortfolioRebalancer:
     def __init__(
-        self, strategy_id: str, capital_weight: float, leverage_for: Callable[[str], float]
+        self,
+        strategy_id: str,
+        capital_weight: float,
+        leverage_for: Callable[[str], float],
+        *,
+        limit_orders: PortfolioLimitOrders | None = None,
     ) -> None:
         self.strategy_id = strategy_id
         self.capital_weight = capital_weight
         self.leverage_for = leverage_for
+        #: How orders are quoted on a venue that takes no market order, or
+        #: ``None`` where they go at market.
+        self.limit_orders = limit_orders
         self.state: dict[str, Any] | None = None
         self._loaded = False
         self._verified_at: datetime | None = None
@@ -153,6 +162,7 @@ class PortfolioRebalancer:
                 "filled": sum(e["status"] == "filled" for e in entries),
                 "failed": sum(
                     e["status"] in ("rejected", "canceled", "expired", "ambiguous", "blocked")
+                    and not e.get("requoted")
                     for e in entries
                 ),
                 "unfinished_symbols": sorted(
@@ -468,6 +478,7 @@ class PortfolioRebalancer:
                     leverage = self.leverage_for(w.instrument_id)
                     if not math.isfinite(price) or price <= 0 or leverage < 1:
                         raise PortfolioTargetError("invalid portfolio price/leverage")
+                    price = self._cost_price(context, w.instrument_id, w.side, price)
                     slot_budget = Decimal(str(spendable)) * Decimal(str(w.weight))
                     amount = slot_quantity(spendable, w.weight, leverage, price)
                     quantity = self._quantity(context, w.instrument_id, amount, price)
@@ -563,7 +574,12 @@ class PortfolioRebalancer:
                         amounts[pair], self._held_amount(held[pair]) if pair in held else 0.0
                     )
                     if missing > 0:
-                        price = float(await context.market.get_current_price(pair))
+                        price = self._cost_price(
+                            context,
+                            pair,
+                            weights[pair].side,
+                            float(await context.market.get_current_price(pair)),
+                        )
                         quantity = self._quantity(
                             context, pair, missing, price, allow_dust=pair in held
                         )
@@ -705,10 +721,27 @@ class PortfolioRebalancer:
         marked = await self._marked_margin(context)
         headroom = max(Decimal(0), Decimal(str(self.state["budget"])) - marked)
         phase_id = f"{self.state['phase']}:{self.state['attempt'] + 1}"
+        if self.limit_orders is not None:
+            # A held order is let go and planned again (`_settle`), and what
+            # holds it is the refusal in front of it. Planned in the same order,
+            # an instrument the venue keeps refusing -- a halted ticker -- would
+            # hold the rest of its phase for ever, a close included. So what
+            # was refused or blocked most recently goes last: two that are both
+            # refused take turns in front, rather than the one refused for good
+            # holding back one that was refused only once.
+            stuck = {
+                e["symbol"]: index
+                for index, e in enumerate(self.state.get("orders", []))
+                if e["status"] in ("rejected", "blocked")
+            }
+            specs = sorted(specs, key=lambda spec: stuck.get(spec[0], -1))
         for pair, side, amount, adding in specs:
             price = float(await context.market.get_current_price(pair))
             leverage = self.leverage_for(pair)
+            order_side = OrderSide.BUY if (side is PositionSide.LONG) == adding else OrderSide.SELL
+            limit = self._limit_price(context, pair, order_side, price)
             if adding:
+                price = self._cost_price(context, pair, side, price)
                 amount = min(
                     amount,
                     slot_quantity(float(max(Decimal(0), headroom - reserve)), 1, leverage, price),
@@ -724,13 +757,29 @@ class PortfolioRebalancer:
             identity = hashlib.sha256(
                 f"{self.strategy_id}:{self.state['target_id']}:{self.state['attempt']}".encode()
             ).hexdigest()[:28]
+            quoting: dict[str, Any] = {}
+            if limit is not None:
+                assert self.limit_orders is not None
+                quoting = {
+                    "order_type": OrderType.LIMIT.value,
+                    "price": limit,
+                    "timeout_seconds": self.limit_orders.requote_seconds,
+                    # Which quote of this instrument's side this is. Counted off
+                    # the checkpoint, so a restart resumes the count.
+                    "quote": 1
+                    + sum(
+                        1
+                        for e in self.state.get("orders", [])
+                        if e["symbol"] == pair
+                        and e["side"] == order_side.value
+                        and e.get("requoted")
+                    ),
+                }
             entries.append(
                 {
                     "client_order_id": f"ohp_{identity}",
                     "symbol": pair,
-                    "side": (
-                        OrderSide.BUY if (side is PositionSide.LONG) == adding else OrderSide.SELL
-                    ).value,
+                    "side": order_side.value,
                     "amount": amount,
                     "strategy_id": self.strategy_id,
                     "logical_risk": (
@@ -742,6 +791,7 @@ class PortfolioRebalancer:
                     "status": "planned",
                     "reserved_margin": float(margin),
                     "filled_quantity": 0.0,
+                    **quoting,
                 }
             )
         marked = await self._marked_margin(context)
@@ -776,6 +826,7 @@ class PortfolioRebalancer:
         assert self.state is not None
         waiting = False
         failed = None
+        exhausted: list[dict[str, Any]] = []
         for entry in self._active_orders():
             order = context.order_book.get(entry["client_order_id"])
             if order is not None:
@@ -790,7 +841,16 @@ class PortfolioRebalancer:
                     waiting = True
                     continue
                 entry["status"] = order.status.value
-                if order.status is not ExecutionStatus.FILLED:
+                if self._unfilled_quote(entry, order.status):
+                    # Withdrawn at its deadline with the book not reached: what
+                    # it did not fill is planned again, from the price then, once
+                    # this phase's other orders have settled.
+                    assert self.limit_orders is not None
+                    if entry["quote"] >= self.limit_orders.max_quotes:
+                        exhausted.append(entry)
+                    else:
+                        entry.update(retired=True, requoted=True, reserved_margin=0.0)
+                elif order.status is not ExecutionStatus.FILLED:
                     failed = f"order {order.status.value}"
                 continue
             if entry["status"] in ("planned", "blocked"):
@@ -818,6 +878,16 @@ class PortfolioRebalancer:
                 # Never replace or resend an ambiguous identity from the plan.
                 failed = "missing order identity requires reconciliation"
         await self._save(context)
+        if exhausted:
+            # A price that keeps leaving is not chased further. Stopped rather
+            # than retried at the next candle: what is held is now part-way to
+            # the target, and an operator decides what comes next.
+            self.state["halted"] = True
+            return await self.incomplete(
+                context,
+                f"limit orders unfilled after {exhausted[0]['quote']} quotes: "
+                + ", ".join(sorted(e["symbol"] for e in exhausted)),
+            )
         if failed:
             failures = [
                 e
@@ -839,6 +909,15 @@ class PortfolioRebalancer:
         if any(e["status"] in ("ambiguous", "submitting") for e in self._active_orders()):
             return ()
         unsent = [e for e in self._active_orders() if e["status"] in ("planned", "blocked")]
+        if unsent and self.limit_orders is not None:
+            # Held while an earlier order of the phase was answered, which can
+            # be minutes: its price and the size funded at that price are both
+            # stale. Never sent, so it is let go and the phase planned again
+            # from the account and the price then, once the rest has settled.
+            for entry in unsent:
+                entry["retired"] = True
+            await self._save(context)
+            unsent = []
         if unsent:
             return tuple(SubmitOrder(self._intent(e)) for e in unsent)
         if waiting:
@@ -982,8 +1061,64 @@ class PortfolioRebalancer:
             await self._save(context)
         return True
 
+    def _limit_price(
+        self, context: LiveContext, symbol: str, side: OrderSide, price: float
+    ) -> float | None:
+        """The limit that takes the book at this price, or ``None`` where it goes at market.
+
+        Rounded to the venue's tick inward -- down to buy, up to sell -- so the
+        tick never carries a fill past the offset it was quoted at. Except where
+        the offset is less than a tick, as on a low price: rounded inward it
+        would vanish and the order would rest at the price instead of taking
+        the book, so it is one tick through the price instead.
+        """
+
+        if self.limit_orders is None:
+            return None
+        offset = Decimal(str(self.limit_orders.offset_bps)) / Decimal(10_000)
+        buying = side is OrderSide.BUY
+        current = Decimal(str(price))
+        quoted = current * (1 + offset if buying else 1 - offset)
+        decimals = context.market.get_price_precision(symbol)
+        if decimals is not None:
+            tick = Decimal(1).scaleb(-decimals)
+            quoted = quoted.quantize(tick, rounding=ROUND_DOWN if buying else ROUND_UP)
+            if buying and quoted <= current:
+                quoted = current.quantize(tick, rounding=ROUND_DOWN) + tick
+            elif not buying and quoted >= current:
+                quoted = current.quantize(tick, rounding=ROUND_UP) - tick
+        limit = float(quoted)
+        if not math.isfinite(limit) or limit <= 0:
+            raise PortfolioTargetError(f"no valid limit price for {symbol} at {price}")
+        return limit
+
+    def _cost_price(
+        self, context: LiveContext, symbol: str, side: PositionSide, price: float
+    ) -> float:
+        """What one unit of an increase on this side can cost: its limit where it has one.
+
+        Sized at the limit rather than the price, because a cash account is
+        asked for the limit: sized at the price, a full allocation would be
+        refused for the offset it is short.
+        """
+
+        limit = self._limit_price(
+            context, symbol, OrderSide.BUY if side is PositionSide.LONG else OrderSide.SELL, price
+        )
+        return price if limit is None else max(price, limit)
+
+    def _unfilled_quote(self, entry: dict[str, Any], status: ExecutionStatus) -> bool:
+        """Whether this order is a quote that ended without filling all it asked for."""
+
+        return (
+            self.limit_orders is not None
+            and "quote" in entry
+            and status in (ExecutionStatus.CANCELED, ExecutionStatus.EXPIRED)
+        )
+
     @staticmethod
     def _intent(pending: dict[str, Any]) -> OrderIntent:
+        limit = pending.get("order_type") == OrderType.LIMIT.value
         return OrderIntent(
             **{
                 **{
@@ -999,6 +1134,8 @@ class PortfolioRebalancer:
                 "side": OrderSide(pending["side"]),
                 "logical_risk": StrategyRisk(pending["logical_risk"]),
             },
-            order_type=OrderType.MARKET,
+            order_type=OrderType.LIMIT if limit else OrderType.MARKET,
+            price=pending["price"] if limit else None,
+            timeout=timedelta(seconds=pending["timeout_seconds"]) if limit else None,
             tag="portfolio_rebalance",
         )

@@ -22,6 +22,7 @@ from typing import Final
 from ohlryn.application.live.account import (
     resolve_credentials,
 )
+from ohlryn.application.live.bot_config import PortfolioLimitOrders
 from ohlryn.application.live.candle_cache import LiveCandleCache
 from ohlryn.application.live.config import LiveRunConfig
 from ohlryn.application.live.driver import LiveStrategyDriver
@@ -122,6 +123,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         except (VenueDeclarationError, AttributeError) as exc:
             raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
         _validate_dynamic_universe(declarations, delegate, config)
+        portfolio_limit_orders = _portfolio_limit_orders(declarations, delegate, config)
         # One copy of each candle series for the whole run: strategies reading
         # the same coin at the same timeframe read it from the venue once.
         candles = LiveCandleCache()
@@ -131,6 +133,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
                 config,
                 candles,
                 conditional_orders_supported=declarations.conditional_orders_supported,
+                portfolio_limit_orders=portfolio_limit_orders,
             )
             for declaration in config.strategies
         )
@@ -258,6 +261,27 @@ def _validate_dynamic_universe(
             f"venue {venue.name!r} does not publish the authoritative instrument catalog "
             f"required by dynamic universe strategy {declared[0]!r}"
         )
+
+
+def _portfolio_limit_orders(
+    declarations: VenueDeclarations, venue: IExchange, config: LiveRunConfig
+) -> PortfolioLimitOrders | None:
+    """How a portfolio rebalance is quoted here, or ``None`` where it goes at market.
+
+    The venue decides whether there is anything to quote. A document that
+    states quoting for a venue taking market orders is refused rather than
+    ignored: it says the operator expects limits this run would never send.
+    """
+
+    stated = config.runtime.portfolio_limit_orders
+    if declarations.market_orders_supported:
+        if stated is not None:
+            raise LiveConfigError(
+                f"bot config runtime portfolio_limit_orders applies to a venue that takes no "
+                f"market order, and venue {venue.name!r} takes them; drop the block"
+            )
+        return None
+    return stated or PortfolioLimitOrders()
 
 
 def _account_leverage_ceiling(
@@ -570,6 +594,7 @@ def _strategy(
     candles: LiveCandleCache,
     *,
     conditional_orders_supported: bool = True,
+    portfolio_limit_orders: PortfolioLimitOrders | None = None,
 ) -> LiveStrategyDriver:
     """Wrap one canonical ``IStrategy`` in the driver that runs it live.
 
@@ -614,6 +639,7 @@ def _strategy(
         take_profit_placement=shared.take_profit_placement,
         entry_target_placement=shared.entry_target_placement,
         conditional_orders_supported=conditional_orders_supported,
+        portfolio_limit_orders=portfolio_limit_orders,
         entry_lead_seconds=shared.entry_lead_seconds,
         parameter_schedule=shared.parameter_schedule,
         order_policy=shared.execution_policy,
