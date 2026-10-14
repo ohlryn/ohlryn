@@ -1240,6 +1240,7 @@ async def test_the_notifier_reads_orders_from_the_recovered_coordinator_book(
     class Recorder:
         def __init__(self) -> None:
             self.at_bind: list[list[str]] = []
+            self.venue: list[tuple[str, bool]] = []
 
         async def start(self) -> None:
             return None
@@ -1259,6 +1260,9 @@ async def test_the_notifier_reads_orders_from_the_recovered_coordinator_book(
         def observe_orders(self, source) -> None:
             self.at_bind.append([order.client_order_id for order in source()])
 
+        def observe_venue(self, currency, *, cash_account) -> None:
+            self.venue.append((currency, cash_account))
+
     recorder = Recorder()
     monkeypatch.setattr(LiveApplication, "_notifier", lambda self, runtime: recorder)
 
@@ -1267,6 +1271,8 @@ async def test_the_notifier_reads_orders_from_the_recovered_coordinator_book(
     assert summary.tasks >= 1
     # Bound once, and only after recovery restored what the last run left.
     assert recorder.at_bind == [["resting"]]
+    # What amounts are counted in, and that a margin venue is no cash account.
+    assert recorder.venue == [("USDT", False)]
 
 
 def test_a_read_only_venue_refuses_an_order_write_rather_than_ignoring_it(
@@ -5012,10 +5018,16 @@ async def test_a_venue_without_margin_binds_neither_mode_nor_leverage(
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.config import parse_jsonc
     from ohlryn.live import SystemClock
 
     monkeypatch.setattr(demo_venue_class(monkeypatch), "MARGIN_SUPPORTED", False)
-    composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path)))
+    config = _enabled_config(tmp_path)
+    # A venue without margin is a cash account, and the document has to say so.
+    document = parse_jsonc(config.read_text(encoding="utf-8"))
+    document["account"]["margin"] = {"policy": "cash", "max_leverage": 1, "short_enabled": False}
+    config.write_text(json.dumps(document), encoding="utf-8")
+    composition = compose_live_run(load_live_run_config(config))
     venue = composition.venue
 
     async def refuse_margin(symbols, mode):
@@ -5026,12 +5038,85 @@ async def test_a_venue_without_margin_binds_neither_mode_nor_leverage(
 
     monkeypatch.setattr(venue, "ensure_margin_mode", refuse_margin)
     monkeypatch.setattr(venue, "set_leverage", refuse_leverage)
+    funding = _record_cost_ledger_funding(monkeypatch)
+
+    class Notifier:
+        """Only what the run tells a notifier about the account it reports on."""
+
+        def __init__(self) -> None:
+            self.venue: list[tuple[str, bool]] = []
+            self.bound_at_start: list[tuple[str, bool]] | None = None
+
+        async def start(self) -> None:
+            # Fills a previous run left pending are rendered as soon as it starts.
+            self.bound_at_start = list(self.venue)
+
+        async def notify(self, level: str, message: str) -> None:
+            return None
+
+        async def drain(self, timeout: float) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+        def connect_events(self, repository, events):
+            return events
+
+        def observe_venue(self, currency, *, cash_account) -> None:
+            self.venue.append((currency, cash_account))
+
+    notifier = Notifier()
+    monkeypatch.setattr(LiveApplication, "_notifier", lambda self, runtime: notifier)
 
     summary = await LiveApplication(composition, clock=SystemClock()).run(rounds=1)
 
     # 주문은 여전히 돈다 -- 건너뛴 것은 이 계좌에 없는 단계뿐이다.
     assert summary.tasks >= 1
     assert summary.submitted == 1
+    # 펀딩도 이 계좌에 없는 비용이라, 거래소에 묻지 않고 빈 원장으로 확정한다.
+    assert funding == [False]
+    # 알림도 증거금·배율·펀딩이 없는 계좌로 쓴다 -- 지난 실행이 남긴 체결을
+    # 처음 렌더하기 전부터.
+    assert notifier.venue == [("USDT", True)]
+    assert notifier.bound_at_start == [("USDT", True)]
+
+
+@pytest.mark.parametrize(("margin", "policy"), [(False, "cross"), (True, "cash")])
+def test_a_cash_account_is_both_the_venues_fact_and_the_documents_word(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, margin: bool, policy: str
+) -> None:
+    """콘솔은 문서의 정책을, 알림·비용 장부는 venue 선언을 읽으니 둘이 어긋나면 거부한다."""
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.config import parse_jsonc
+
+    monkeypatch.setattr(demo_venue_class(monkeypatch), "MARGIN_SUPPORTED", margin)
+    config = _enabled_config(tmp_path)
+    document = parse_jsonc(config.read_text(encoding="utf-8"))
+    document["account"]["margin"] = {"policy": policy, "max_leverage": 1, "short_enabled": False}
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveConfigError, match="cash"):
+        compose_live_run(load_live_run_config(config))
+
+
+def _record_cost_ledger_funding(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """Whether each cost ledger the run builds collects funding from the venue."""
+
+    from ohlryn.application.live import runner as runner_module
+
+    built: list[object] = []
+    original = runner_module.LiveCostLedger
+
+    def record(*args, **kwargs):
+        built.append(kwargs.get("funding", True))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(runner_module, "LiveCostLedger", record)
+    return built
 
 
 async def test_a_venue_with_margin_is_still_bound_as_before(
@@ -5053,10 +5138,12 @@ async def test_a_venue_with_margin_is_still_bound_as_before(
         assured.append((tuple(symbols), mode))
 
     monkeypatch.setattr(venue, "ensure_margin_mode", record)
+    funding = _record_cost_ledger_funding(monkeypatch)
 
     await LiveApplication(composition, clock=SystemClock()).run(rounds=1)
 
     assert len(assured) == 1
+    assert funding == [True]
 
 
 @pytest.mark.parametrize("failure", ["mismatch", "portfolio", "missing", "api", "transport"])

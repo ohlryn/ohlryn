@@ -66,11 +66,16 @@ async def _dispatch(journal, target_key, receipt_key, message, record, send):
         send(message)
 
 
-def _money(value):
-    return "미확인" if value is None else number(round(value, 8)) + " USDT"
+def _money(value, currency="USDT"):
+    return "미확인" if value is None else number(round(value, 8)) + " " + escape(currency)
 
 
-def _render(state, name, realized, fee, sl_ready, *, followup=False):
+def _render(
+    state, name, realized, fee, sl_ready, *, followup=False, currency="USDT", cash_account=False
+):
+    def money(value):
+        return _money(value, currency)
+
     complete = state["status"] == "COMPLETE"
     title = (
         "리밸런싱 수수료 확인" if followup else ("리밸런싱 완료" if complete else "리밸런싱 미완료")
@@ -82,21 +87,22 @@ def _render(state, name, realized, fee, sl_ready, *, followup=False):
     lines = [f"{icon} {escape(name)} {title}"]
     if followup:
         lines.append(
-            f"실현손익 {_money(realized)} · 수수료 {_money(fee)} · "
-            f"차감 후 {_money(None if realized is None else realized - fee)}"
+            f"실현손익 {money(realized)} · 수수료 {money(fee)} · "
+            f"차감 후 {money(None if realized is None else realized - fee)}"
         )
         return "\n".join(lines)
-    costs = "수수료 미확인" if fee is None else "수수료 " + _money(fee)
-    line = f"실현손익 {_money(realized)} · {costs}"
+    costs = "수수료 미확인" if fee is None else "수수료 " + money(fee)
+    line = f"실현손익 {money(realized)} · {costs}"
     if fee is not None and realized is not None:
-        line += " · 차감 후 " + _money(realized - fee)
+        line += " · 차감 후 " + money(realized - fee)
     lines.append(line)
     snapshot = state.get("result_snapshot", {})
-    lines.append("보유 미실현손익 " + _money(snapshot.get("unrealized_pnl")))
+    lines.append("보유 미실현손익 " + money(snapshot.get("unrealized_pnl")))
     held = snapshot.get("held", [])
     weights = {w["instrument_id"]: w for w in state.get("target", {}).get("weights", [])}
     varying = len({w["weight"] for w in weights.values()}) > 1
-    for side, label in ((1, "롱"), (-1, "숏")):
+    # A cash account holds nothing short, so there is no short book to name.
+    for side, label in ((1, "롱"),) if cash_account else ((1, "롱"), (-1, "숏")):
         slots = [p for p in held if p["side"] == side]
         names = []
         for slot in slots[:16]:
@@ -115,7 +121,9 @@ def _render(state, name, realized, fee, sl_ready, *, followup=False):
             names.append(f"외 {len(slots) - 16}")
         lines.append(f"{label} {len(slots)}: " + (", ".join(names) or "없음"))
     if varying and complete:
-        lines.append("비중 기준: 전략 배정 자본 · 목표 증거금")
+        lines.append(
+            "비중 기준: 전략 배정 자본 · " + ("목표 금액" if cash_account else "목표 증거금")
+        )
     planned = state.get("orders", [])
     counts = {
         phase: sum(e["phase"] == phase and e["filled_quantity"] > 0 for e in planned)
@@ -144,7 +152,18 @@ def _render(state, name, realized, fee, sl_ready, *, followup=False):
     return "\n".join(lines)
 
 
-async def process_results(store, journal, orders, now: datetime, names, send, prices=None):
+async def process_results(
+    store,
+    journal,
+    orders,
+    now: datetime,
+    names,
+    send,
+    prices=None,
+    *,
+    currency="USDT",
+    cash_account=False,
+):
     results = await store.get_kv_by_prefix("portfolio.result:")
     for key, state in results.items():
         if not state.get("notifications_enabled") or state.get("status") not in (
@@ -286,7 +305,9 @@ async def process_results(store, journal, orders, now: datetime, names, send, pr
             elapsed = (now - datetime.fromisoformat(captured)).total_seconds() if captured else 10
             if state["status"] == "COMPLETE" and elapsed < 10 and (fee is None or not ready):
                 continue
-            message = _render(state, name, realized, fee, sl_ready)
+            message = _render(
+                state, name, realized, fee, sl_ready, currency=currency, cash_account=cash_account
+            )
             record.setdefault("sent", []).append(result_id)
             record["fee_pending"] = fee is None
             record["financial_pending"] = not financial_ready
@@ -325,7 +346,16 @@ async def process_results(store, journal, orders, now: datetime, names, send, pr
                 journal,
                 key,
                 key + ":fee",
-                _render(state, name, realized, fee, sl_ready, followup=True),
+                _render(
+                    state,
+                    name,
+                    realized,
+                    fee,
+                    sl_ready,
+                    followup=True,
+                    currency=currency,
+                    cash_account=cash_account,
+                ),
                 record,
                 send,
             )

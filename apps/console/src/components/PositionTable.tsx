@@ -7,6 +7,7 @@ import { costColorClass } from '../utils/cost';
 import { commandKey, failureOf, isPending, type CommandStates } from '../utils/commands';
 import { CommandFailure } from './CommandFailure';
 import { OriginChip } from './OriginChip';
+import { useVenue } from '../hooks/useVenue';
 
 interface PositionTableProps {
     positions: Position[];
@@ -17,6 +18,8 @@ interface PositionTableProps {
 
 export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands }: PositionTableProps) => {
     const closingAll = isPending(commands, commandKey.closeAll);
+    // A cash account has no leverage to show and no funding to charge.
+    const { cashAccount } = useVenue();
     const [selectedPosition, setSelectedPosition] = useState<Position | null>(null);
     const [confirmCloseAll, setConfirmCloseAll] = useState(false);
     const [confirmCloseKey, setConfirmCloseKey] = useState<string | null>(null);
@@ -43,14 +46,14 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                             <th className="px-3 py-1.5 font-semibold">Strategy</th>
                             <th className="px-3 py-1.5 font-semibold">Origin</th>
                             <th className="px-3 py-1.5 font-semibold">Side</th>
-                            <th className="px-3 py-1.5 font-semibold">Lev</th>
+                            {!cashAccount && <th className="px-3 py-1.5 font-semibold">Lev</th>}
                             <th className="px-3 py-1.5 font-semibold">Avg Price</th>
                             <th className="px-3 py-1.5 font-semibold">Current Price</th>
                             <th className="px-3 py-1.5 font-semibold">Amount</th>
                             <th className="px-3 py-1.5 font-semibold">Stake</th>
                             <th className="px-3 py-1.5 font-semibold">Risk</th>
                             <th className="px-3 py-1.5 font-semibold">Unrealized PnL</th>
-                            <th className="px-3 py-1.5 font-semibold">Funding</th>
+                            {!cashAccount && <th className="px-3 py-1.5 font-semibold">Funding</th>}
                             <th className="px-3 py-1.5 font-semibold">Entry Time</th>
                             <th className="px-3 py-1.5 font-semibold">
                                 <div className="flex items-center gap-2">
@@ -83,7 +86,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                     <tbody>
                         {positions.length === 0 ? (
                             <tr>
-                                <td colSpan={13} className="px-4 py-10 text-center">
+                                <td colSpan={cashAccount ? 11 : 13} className="px-4 py-10 text-center">
                                     <Inbox className="w-8 h-8 text-gray-700 mx-auto mb-2" />
                                     <span className="text-gray-600 text-sm">No open positions</span>
                                 </td>
@@ -118,7 +121,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                                     <td className={`px-3 py-1.5 font-semibold ${pos.side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
                                         {pos.side}
                                     </td>
-                                    <td className="px-3 py-1.5 font-mono text-gray-500">{pos.leverage}x</td>
+                                    {!cashAccount && <td className="px-3 py-1.5 font-mono text-gray-500">{pos.leverage}x</td>}
                                     <td className="px-3 py-1.5 font-mono">{pos.entry_price.toFixed(4)}</td>
                                     <td className="px-3 py-1.5 font-mono">{pos.current_price.toFixed(4)}</td>
                                     <td className="px-3 py-1.5 font-mono">{pos.amount}</td>
@@ -135,9 +138,11 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                                     <td className={`px-3 py-1.5 font-mono ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
                                         {pos.unrealized_pnl.toFixed(2)} ({pos.unrealized_pnl_pct.toFixed(2)}%)
                                     </td>
-                                    <td className={`px-3 py-1.5 font-mono ${costColorClass(pos.funding_fee ?? null)}`}>
-                                        {pos.funding_fee?.toFixed(4) ?? 'Unavailable'}
-                                    </td>
+                                    {!cashAccount && (
+                                        <td className={`px-3 py-1.5 font-mono ${costColorClass(pos.funding_fee ?? null)}`}>
+                                            {pos.funding_fee?.toFixed(4) ?? 'Unavailable'}
+                                        </td>
+                                    )}
                                     <td className="px-3 py-1.5 whitespace-nowrap">
                                         {new Date(pos.entry_time).toLocaleString('sv-SE', { hour12: false }).replaceAll('-', '/')}
                                     </td>

@@ -57,6 +57,7 @@ class LiveCostLedger:
         funding_startup_lookback: timedelta = timedelta(days=14),
         funding_overlap: timedelta = timedelta(days=2),
         jitter: Callable[[float], float] | None = None,
+        funding: bool = True,
     ) -> None:
         if concurrency <= 0 or max_attempts <= 0:
             raise ValueError("cost reconcile concurrency and max_attempts must be positive")
@@ -79,6 +80,12 @@ class LiveCostLedger:
         self._stopping = asyncio.Event()
         self._worker: asyncio.Task[None] | None = None
         self._funding_single_flight = asyncio.Lock()
+        #: Whether the account pays funding at all. A cash account holds no
+        #: perpetual and borrows nothing, so its funding ledger is empty by
+        #: construction: it is recorded as read, rather than asked of a venue
+        #: that has no such ledger and failing for ever -- which left every
+        #: trade's net result unknown for want of a cost that cannot exist.
+        self._funding = funding
 
     async def start(self) -> None:
         """Start the low-priority worker after venue recovery has completed."""
@@ -223,10 +230,14 @@ class LiveCostLedger:
             requests = 1
             try:
                 try:
-                    events = await asyncio.wait_for(
-                        self._exchange.get_account_funding_fee_events(start, now),
-                        timeout=self._timeout.total_seconds(),
-                    )
+                    if not self._funding:
+                        requests = 0
+                        events = []
+                    else:
+                        events = await asyncio.wait_for(
+                            self._exchange.get_account_funding_fee_events(start, now),
+                            timeout=self._timeout.total_seconds(),
+                        )
                 except NotImplementedError:
                     events = []
                     requests += len(self._symbols)

@@ -4,6 +4,7 @@ import type { BotConnection } from '../store/connectionStore';
 import type { ManualClosedPosition, ManualHolding, ManualOrder, ManualQuote, ManualRiskEvent, ManualSection } from '../types';
 import { getManualHistory, getManualQuote, getManualRisk } from '../services/api';
 import { SOURCE_LABEL, base, fmt, netPnl, qty, reduceCloses, sizeLabel, wouldFireNow, type EditedLevel, type Side } from './model';
+import { useVenue } from '../hooks/useVenue';
 
 export type ManualTab = 'positions' | 'orders' | 'closed' | 'review';
 
@@ -73,6 +74,8 @@ type Modal =
 
 export const ManualTabs = (props: Props) => {
     const { connection, section, tab, onTab, precision, onSelect } = props;
+    // A cash account has no leverage and pays no funding; a holding ties up its cost.
+    const { cashAccount } = useVenue(connection.id);
     const [closed, setClosed] = useState<ManualClosedPosition[]>([]);
     const [modal, setModal] = useState<Modal | null>(null);
     const orders = section.orders ?? [];
@@ -96,7 +99,7 @@ export const ManualTabs = (props: Props) => {
         body = (
             <table className="w-full text-left text-xs text-gray-400">
                 <thead className="text-[11px] uppercase text-gray-500 sticky top-0 z-10 bg-surface-elevated border-b border-border-subtle">
-                    <tr>{['Pair', 'Side', 'Lev', 'Avg Price', 'Mark', 'Amount', 'Margin', 'PnL (net)', 'TP / SL', 'SL Risk (now)', 'Source', 'Entry Time', ''].map(h => <th key={h} className={th}>{h}</th>)}</tr>
+                    <tr>{['Pair', 'Side', ...(cashAccount ? [] : ['Lev']), 'Avg Price', 'Mark', 'Amount', cashAccount ? 'Cost' : 'Margin', 'PnL (net)', 'TP / SL', 'SL Risk (now)', 'Source', 'Entry Time', ''].map(h => <th key={h} className={th}>{h}</th>)}</tr>
                 </thead>
                 <tbody>
                     {section.holdings.length ? section.holdings.map(h => {
@@ -113,12 +116,12 @@ export const ManualTabs = (props: Props) => {
                                     <div className="font-mono text-[10px] text-gray-600 font-normal">#{h.position_id}</div>
                                 </td>
                                 <td className={`px-3 py-1.5 font-semibold ${sideCls(h.side)}`}>{h.side.toUpperCase()}</td>
-                                <td className="px-3 py-1.5 font-mono text-gray-500">{h.leverage}x</td>
+                                {!cashAccount && <td className="px-3 py-1.5 font-mono text-gray-500">{h.leverage}x</td>}
                                 <td className="px-3 py-1.5 font-mono">{fmt(h.average_price, digits)}</td>
                                 <td className="px-3 py-1.5 font-mono">{fmt(h.mark_price, digits)}</td>
                                 <td className="px-3 py-1.5 font-mono">{qty(h.amount)}</td>
                                 <td className="px-3 py-1.5 font-mono">{fmt(margin)}</td>
-                                <td className={`px-3 py-1.5 font-mono ${(net ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}`} title="Unrealized PnL less fees and funding paid">
+                                <td className={`px-3 py-1.5 font-mono ${(net ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}`} title={cashAccount ? 'Unrealized PnL less fees paid' : 'Unrealized PnL less fees and funding paid'}>
                                     {net == null ? '—' : `${net >= 0 ? '+' : ''}${fmt(net)}`}
                                     {net != null && margin > 0 && <span className="opacity-60"> ({((net / margin) * 100).toFixed(2)}%)</span>}
                                 </td>
@@ -284,6 +287,7 @@ const RiskEvents = ({ events, digits }: { events: ManualRiskEvent[]; digits: num
 );
 
 const ManualModal = ({ modal, setModal, connection, section, precision, onReduce, onClose, onRelease, onSaveLevels }: Props & { modal: Modal; setModal: (modal: Modal | null) => void }) => {
+    const { unit, cashAccount } = useVenue(connection.id);
     const [events, setEvents] = useState<ManualRiskEvent[]>([]);
     const [amount, setAmount] = useState('');
     const [draft, setDraft] = useState<EditedLevel[]>(modal.kind === 'levels' ? modal.draft : []);
@@ -334,11 +338,11 @@ const ManualModal = ({ modal, setModal, connection, section, precision, onReduce
                     {h ? <>
                         {cell('Amount', qty(h.amount))}
                         {cell('Avg price', fmt(h.average_price, digits))}
-                        {cell('Leverage', `${h.leverage}x`)}
+                        {!cashAccount && cell('Leverage', `${h.leverage}x`)}
                         {cell('Mark', fmt(h.mark_price, digits))}
                         {cell('Take profit', levelsSummary(h, 'tp', digits))}
                         {cell('Stop loss', levelsSummary(h, 'sl', digits))}
-                        {cell('PnL (net of fees, funding)', fmt(netPnl(h)))}
+                        {cell(cashAccount ? 'PnL (net of fees)' : 'PnL (net of fees, funding)', fmt(netPnl(h)))}
                         {cell('SL risk now', <RiskCell holding={h} />)}
                     </> : row ? <>
                         {cell('Opened', new Date(row.opened_at).toLocaleString())}
@@ -455,7 +459,7 @@ const ManualModal = ({ modal, setModal, connection, section, precision, onReduce
                     {closesAll && reduceAmount < h.amount && (
                         <span role="note" className="block mt-1.5 text-[11px] text-amber-300">
                             {qty(h.amount - reduceAmount)} {base(h.instrument_id)} would be left, too small to close on its own
-                            {minimums?.min_notional != null ? ` (venue minimum ${minimums.min_notional} USDT, kept with 10% room)` : ''}, so this closes the whole {qty(h.amount)}.
+                            {minimums?.min_notional != null ? ` (venue minimum ${minimums.min_notional}${unit ? ` ${unit}` : ''}, kept with 10% room)` : ''}, so this closes the whole {qty(h.amount)}.
                         </span>
                     )}
                 </label>

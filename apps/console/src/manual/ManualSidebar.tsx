@@ -4,6 +4,7 @@ import type { BotConnection } from '../store/connectionStore';
 import type { ManualInstrumentRow, ManualSection } from '../types';
 import { searchManualInstruments } from '../services/api';
 import { fmt, qty } from './model';
+import { useVenue } from '../hooks/useVenue';
 
 interface Props {
     connection: BotConnection;
@@ -19,6 +20,8 @@ interface Props {
 export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch, onCancelOrder, onReview }: Props) => {
     const [query, setQuery] = useState('');
     const [found, setFound] = useState<ManualInstrumentRow[]>([]);
+    // A cash account has no leverage, and what a holding ties up is its cost.
+    const { cashAccount } = useVenue(connection.id);
     const account = section.account;
     const wallet = account?.wallet ?? null;
     const margin = section.holdings.reduce((sum, h) => sum + (h.average_price * h.amount) / Math.max(h.leverage, 1), 0);
@@ -73,7 +76,7 @@ export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch
                 <div className="grid grid-cols-2 gap-2 mt-3 text-[11px]">
                     <div className="bg-surface-elevated rounded-lg px-2.5 py-2"><div className="text-gray-500">Wallet</div><div className="font-mono text-white">{fmt(wallet)}</div></div>
                     <div className="bg-surface-elevated rounded-lg px-2.5 py-2"><div className="text-gray-500">Available</div><div className="font-mono text-white">{fmt(account?.available)}</div></div>
-                    <div className="bg-surface-elevated rounded-lg px-2.5 py-2"><div className="text-gray-500">Manual margin</div><div className="font-mono text-white">{fmt(margin)}</div></div>
+                    <div className="bg-surface-elevated rounded-lg px-2.5 py-2"><div className="text-gray-500">{cashAccount ? 'Manual cost' : 'Manual margin'}</div><div className="font-mono text-white">{fmt(margin)}</div></div>
                     <div className="bg-surface-elevated rounded-lg px-2.5 py-2">
                         <div className="text-gray-500">Manual SL risk</div>
                         <div className={`font-mono ${wallet && risk / wallet >= 0.02 ? 'text-red-400' : 'text-amber-300'}`}>
@@ -109,7 +112,7 @@ export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch
                                     <span className={`text-[10px] font-bold ${h.side === 'long' ? 'text-emerald-400' : 'text-red-400'}`}>{h.side === 'long' ? 'L' : 'S'}</span>
                                     <span className="min-w-0 flex flex-col">
                                         <span className="truncate">{h.instrument_id}</span>
-                                        <span className="truncate font-mono text-[10px] leading-3 text-gray-500">#{h.position_id} · {qty(h.amount)} · {h.leverage}x</span>
+                                        <span className="truncate font-mono text-[10px] leading-3 text-gray-500">#{h.position_id} · {qty(h.amount)}{cashAccount ? '' : ` · ${h.leverage}x`}</span>
                                     </span>
                                 </span>
                                 <span className={`text-xs font-mono font-medium px-2 py-0.5 rounded ${pnl >= 0 ? 'text-green-400 bg-green-500/10' : 'text-red-400 bg-red-500/10'}`}>
@@ -129,7 +132,7 @@ export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch
                 {query.trim() ? (
                     <div className="space-y-1">
                         {found.length
-                            ? found.map(item => row(item.instrument_id, item.strategy_id ? `strategy ${item.strategy_leverage ?? '?'}x` : undefined))
+                            ? found.map(item => row(item.instrument_id, item.strategy_id ? (cashAccount ? 'strategy' : `strategy ${item.strategy_leverage ?? '?'}x`) : undefined))
                             : <div className="px-3 py-2 text-xs text-gray-600">No tradable symbol on this venue matches</div>}
                     </div>
                 ) : (

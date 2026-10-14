@@ -74,6 +74,20 @@ class TelegramNotifier:
         self._stopping = asyncio.Event()
         self._order_source: Callable[[], tuple[ExecutionOrderSnapshot, ...]] | None = None
         self._portfolio_prices: Callable[[str], Awaitable[float]] | None = None
+        # What amounts are counted in and whether the account has margin.
+        # Unbound, a message reads the currency off the pair and speaks of
+        # margin, which is what every crypto venue this was written for wants.
+        self._currency: str | None = None
+        self._cash_account = False
+
+    def observe_venue(self, currency: str, *, cash_account: bool) -> None:
+        """Bind the account's settlement currency and whether it is a cash account.
+
+        A cash account has no margin, leverage or funding, and its instruments
+        (``AAPL``) carry no quote currency to read an amount's unit from.
+        """
+        self._currency = currency
+        self._cash_account = cash_account
 
     def observe_orders(self, source: Callable[[], tuple[ExecutionOrderSnapshot, ...]]) -> None:
         """Read protection facts from the coordinator's own book.
@@ -458,7 +472,15 @@ class TelegramNotifier:
                             "total_fee": total_fee,
                         },
                     )
-                    self.transport._log_and_notify(render_fill(payload, protection, fee))
+                    self.transport._log_and_notify(
+                        render_fill(
+                            payload,
+                            protection,
+                            fee,
+                            currency=self._currency,
+                            cash_account=self._cash_account,
+                        )
+                    )
                 else:
                     sections = []
                     prior = state.get("protection", {})
@@ -546,6 +568,8 @@ class TelegramNotifier:
                 self._strategy_names,
                 self.transport._log_and_notify,
                 self._portfolio_prices,
+                currency=self._currency or "USDT",
+                cash_account=self._cash_account,
             )
         finally:
             portfolio_store.close()

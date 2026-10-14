@@ -2,6 +2,7 @@ import { useState, type ReactNode } from 'react';
 import { Ban, Lock } from 'lucide-react';
 import type { Position } from '../types';
 import { CommandFailure } from './CommandFailure';
+import { useVenue } from '../hooks/useVenue';
 
 interface StrategyOrderPanelProps {
     strategyId: string;
@@ -47,6 +48,8 @@ export const StrategyOrderPanel = ({
     onBlock,
     failure = null,
 }: StrategyOrderPanelProps) => {
+    // A cash account has no leverage to name and cannot sell what it does not hold.
+    const { unit, cashAccount } = useVenue();
     const [stakeAmount, setStakeAmount] = useState('');
     const [dcaAmount, setDcaAmount] = useState('');
     const [reduceAmount, setReduceAmount] = useState('');
@@ -70,7 +73,7 @@ export const StrategyOrderPanel = ({
     };
 
     const strategy = <span className="font-mono text-blue-300">{strategyId}</span>;
-    const lev = leverage == null ? null : `${leverage}x`;
+    const lev = leverage == null || cashAccount ? null : `${leverage}x`;
 
     const entry = (side: 'long' | 'short') => {
         const stake = stakeAmount ? Number(stakeAmount) : undefined;
@@ -88,7 +91,7 @@ export const StrategyOrderPanel = ({
     const add = () => {
         const amt = Number(dcaAmount);
         if (!amt || amt <= 0 || !currentPosition) return;
-        ask(<>Add {amt} USDT to {strategy} {currentPosition.side} {pair}</>, 'Add', () => onManualAdd(amt), () => setDcaAmount(''));
+        ask(<>Add {amt}{unit ? ` ${unit}` : ''} to {strategy} {currentPosition.side} {pair}</>, 'Add', () => onManualAdd(amt), () => setDcaAmount(''));
     };
 
     const reduce = () => {
@@ -142,9 +145,11 @@ export const StrategyOrderPanel = ({
                         className="w-44 px-2 py-1 bg-surface-overlay border border-border-subtle rounded text-xs text-white placeholder-gray-600 focus:outline-none focus:border-blue-500/50"
                         disabled={loading}
                     />
-                    <span className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-amber-500/10 border border-amber-500/25 text-amber-400 font-mono" title="The strategy's leverage on this symbol; an operator order cannot choose another">
-                        <Lock className="w-3 h-3" aria-hidden />{lev ?? 'strategy'}
-                    </span>
+                    {!cashAccount && (
+                        <span className="flex items-center gap-1 px-2 py-1 rounded text-xs bg-amber-500/10 border border-amber-500/25 text-amber-400 font-mono" title="The strategy's leverage on this symbol; an operator order cannot choose another">
+                            <Lock className="w-3 h-3" aria-hidden />{lev ?? 'strategy'}
+                        </span>
+                    )}
                     <button
                         type="button"
                         onClick={() => entry('long')}
@@ -153,14 +158,16 @@ export const StrategyOrderPanel = ({
                     >
                         {loading ? '...' : 'LONG'}
                     </button>
-                    <button
-                        type="button"
-                        onClick={() => entry('short')}
-                        disabled={loading || operatorBlocked}
-                        className="px-4 py-1 bg-red-600 hover:bg-red-500 disabled:bg-red-900/30 disabled:text-red-800 text-white text-xs font-semibold rounded transition-all"
-                    >
-                        {loading ? '...' : 'SHORT'}
-                    </button>
+                    {!cashAccount && (
+                        <button
+                            type="button"
+                            onClick={() => entry('short')}
+                            disabled={loading || operatorBlocked}
+                            className="px-4 py-1 bg-red-600 hover:bg-red-500 disabled:bg-red-900/30 disabled:text-red-800 text-white text-xs font-semibold rounded transition-all"
+                        >
+                            {loading ? '...' : 'SHORT'}
+                        </button>
+                    )}
                     <span className="text-[10.5px] text-gray-500">Owned by {strategy}; its signals manage the exit.</span>
                     {blockButton}
                 </div>
@@ -181,7 +188,9 @@ export const StrategyOrderPanel = ({
             <div className="flex items-center gap-2">
                 {header}
                 <span className={`text-xs font-semibold ${sideColor}`}>{currentPosition.side}</span>
-                <span className="text-[10px] text-gray-500 font-mono">{posStake.toFixed(2)} USDT · {currentPosition.leverage}x</span>
+                <span className="text-[10px] text-gray-500 font-mono">
+                    {posStake.toFixed(2)}{unit ? ` ${unit}` : ''}{cashAccount ? '' : ` · ${currentPosition.leverage}x`}
+                </span>
                 <span className="text-[10px] text-gray-600">&middot;</span>
                 <span className="text-[10px] text-gray-500 font-mono">{currentPosition.amount} qty</span>
                 <span className="text-[10px] text-gray-600">&middot;</span>
@@ -196,7 +205,7 @@ export const StrategyOrderPanel = ({
                     <input
                         type="number"
                         step="any"
-                        placeholder="USDT"
+                        placeholder={unit || 'Amount'}
                         value={dcaAmount}
                         onChange={e => setDcaAmount(e.target.value)}
                         className="w-24 px-2 py-1 bg-surface-overlay border border-border-subtle rounded text-xs text-white placeholder-gray-600 focus:outline-none focus:border-blue-500/50 disabled:opacity-40"

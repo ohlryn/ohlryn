@@ -639,7 +639,9 @@ Commission is confirmed only after execution history covers the owned fill quant
 Empty/incomplete history is retried by the existing cost worker. Confirmed zero differs
 from unknown; split notifications label an order's cumulative commission explicitly.
 Full exits report whole-trade commission and observed funding, leaving absent funding
-unknown. Existing `trade.pnl`, `pnl_pct`, and exit-icon calculations remain unchanged.
+unknown. A cash account (`MARGIN_SUPPORTED = False`) pays no funding, so the cost
+worker settles its funding ledger as empty without asking the venue, and its
+messages carry no funding line. Existing `trade.pnl`, `pnl_pct`, and exit-icon calculations remain unchanged.
 Slippage compares average execution to the retained order reference price, with adverse
 execution positive for both buys and sells; no reference means unmeasured.
 
@@ -681,6 +683,14 @@ dust or changed composition is not labeled as an exact target weight match.
 The built-in runner binds current prices automatically. Standalone notifier callers
 can bind `observe_portfolio_prices(market.get_current_price)`; absent binding leaves
 current unrealized valuation unknown.
+
+The built-in runner also binds the venue's settlement currency and whether it is
+a cash account, `observe_venue(market.balance_currency, cash_account=...)`.
+Amounts are counted in that currency, which is right even where a symbol carries
+no quote currency (a KIS `AAPL`). On a cash account an entry reports its cost
+rather than a margin and a leverage, an exit names no funding, and a portfolio
+summary has no short line and weighs by target cost. Unbound, the currency is
+read off the symbol and margin wording is kept.
 
 Once every fee in a completed or permanently halted rebalance is confirmed,
 at most one aggregate follow-up reports the latest realized PnL, commission and

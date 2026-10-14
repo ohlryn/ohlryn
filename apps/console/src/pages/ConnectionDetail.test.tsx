@@ -5,6 +5,12 @@ import { ConnectionDetail } from './ConnectionDetail';
 import { useBotStore, type BotStatusWithConnection } from '../store/botStore';
 import { useConnectionStore } from '../store/connectionStore';
 
+// The venue facts the screen asks for once; the rest of the API stays real.
+vi.mock('../services/api', async importOriginal => ({
+    ...(await importOriginal<typeof import('../services/api')>()),
+    getVenue: vi.fn().mockResolvedValue({ currency: 'USDT', cash_account: false }),
+}));
+
 const originalBots = useBotStore.getState();
 const originalConnections = useConnectionStore.getState();
 

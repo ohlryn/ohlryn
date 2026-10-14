@@ -912,3 +912,28 @@ async def test_a_venue_that_spells_the_symbol_its_own_way_still_confirms_the_fee
         assert await store.notification_total_fee(1) == 0.5
     finally:
         store.close()
+
+
+async def test_a_cash_account_records_its_empty_funding_ledger_without_asking_the_venue(
+    tmp_path,
+) -> None:
+    """No funding exists to collect, so the ledger is complete rather than unknown."""
+
+    from ohlryn.application.live.observation import Availability
+    from ohlryn.application.live.performance import read_funding_availability
+
+    at = datetime(2026, 8, 29, 8, 0, tzinfo=UTC)
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    await _one_terminal_fill(store, at=at)
+    exchange = UnsupportedFundingLedger(at)
+    costs = LiveCostLedger(store, exchange, symbols=("BTC/USDT:USDT",), funding=False)
+
+    assert await costs.reconcile_funding(now=at) == 0
+    assert exchange.funding_requests == [] and exchange.pair_requests == []
+    (trade,) = await store.get_trades()
+    assert trade.funding_fee == 0.0
+    status = await store.cost_reconcile_snapshot()
+    assert status.unavailable == 0 and status.last_success_at == at
+    availability = read_funding_availability(tmp_path / "trades.db").availability
+    assert availability is Availability.AVAILABLE
+    store.close()

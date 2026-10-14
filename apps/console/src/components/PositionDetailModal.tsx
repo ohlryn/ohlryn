@@ -5,6 +5,7 @@ import { getStrategyEntries, riskPctOf } from '../utils/customData';
 import { costColorClass } from '../utils/cost';
 import { OrderSlippage } from './OrderSlippage';
 import { RiskManagementSection } from './RiskManagementSection';
+import { useVenue } from '../hooks/useVenue';
 
 interface PositionDetailModalProps {
     position: Position;
@@ -22,6 +23,8 @@ export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailMo
     const isLong = pos.side === 'LONG';
     const isPnlPositive = pos.unrealized_pnl >= 0;
     const riskPct = riskPctOf(pos);
+    // A cash account has no leverage to show and no funding to charge.
+    const { cashAccount } = useVenue();
     const riskPctEquity = pos.risk_pct_equity ?? undefined;
     const customEntries = getStrategyEntries(pos.custom_data);
 
@@ -41,9 +44,11 @@ export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailMo
                             <span className={`text-xs px-2 py-0.5 rounded-lg border ${isLong ? 'bg-green-500/10 text-green-400 border-green-500/20' : 'bg-red-500/10 text-red-400 border-red-500/20'}`}>
                                 {pos.side}
                             </span>
-                            <span className="text-xs px-2 py-0.5 rounded-lg border bg-blue-500/10 text-blue-400 border-blue-500/20">
-                                {pos.leverage}x
-                            </span>
+                            {!cashAccount && (
+                                <span className="text-xs px-2 py-0.5 rounded-lg border bg-blue-500/10 text-blue-400 border-blue-500/20">
+                                    {pos.leverage}x
+                                </span>
+                            )}
                             {pos.strategy_id && (
                                 <span className="text-xs px-2 py-0.5 rounded-lg border bg-surface-elevated text-gray-300 border-border-subtle font-mono">
                                     {pos.strategy_id}
@@ -86,14 +91,18 @@ export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailMo
                             <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Amount</label>
                             <span className="font-mono text-white text-sm">{pos.amount}</span>
                         </div>
-                        <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
-                            <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Leverage</label>
-                            <span className="font-mono text-white text-sm">{pos.leverage}x</span>
-                        </div>
-                        <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
-                            <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Funding</label>
-                            <span className={`font-mono text-sm ${costColorClass(pos.funding_fee ?? null)}`}>{pos.funding_fee?.toFixed(4) ?? 'Unavailable'}</span>
-                        </div>
+                        {!cashAccount && (
+                            <>
+                                <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
+                                    <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Leverage</label>
+                                    <span className="font-mono text-white text-sm">{pos.leverage}x</span>
+                                </div>
+                                <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
+                                    <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Funding</label>
+                                    <span className={`font-mono text-sm ${costColorClass(pos.funding_fee ?? null)}`}>{pos.funding_fee?.toFixed(4) ?? 'Unavailable'}</span>
+                                </div>
+                            </>
+                        )}
                     </div>
 
                     {/* Risk Management */}

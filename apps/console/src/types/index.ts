@@ -217,11 +217,21 @@ export interface LogResponse {
 }
 
 export interface AccountBalance {
+    /** The settlement currency every amount is counted in; absent from older servers. */
+    currency?: string;
     total_equity: number;
     wallet_balance: number;
     free: number;
     used: number;
     unrealized_pnl: number;
+}
+
+/** What the account behind a connection counts amounts in, and whether it has margin. */
+export interface VenueFacts {
+    /** `null` until the run has read a balance. */
+    currency: string | null;
+    /** No margin: so no leverage, no funding and nothing sold short. */
+    cash_account: boolean;
 }
 
 export interface StrategyInfo {

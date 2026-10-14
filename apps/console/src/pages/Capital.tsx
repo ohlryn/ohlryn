@@ -10,6 +10,7 @@ import {
 import type { CapitalPageData, ManualCashFlowWindow, CashFlowEntry } from '../types';
 import { Wallet, BarChart3, TrendingDown, RefreshCw, Plus, Trash2, Pencil, X, ArrowLeft } from 'lucide-react';
 import { getErrorMessage, isAbortError } from '../utils/errors';
+import { useVenue } from '../hooks/useVenue';
 
 const safeFixed = (value: number | null | undefined, digits = 2) => (value == null ? 'N/A' : value.toFixed(digits));
 // Matches how the Account Balance card on Performance formats equity, so the
@@ -61,6 +62,7 @@ export const Capital = () => {
     const { connectionId } = useParams<{ connectionId: string }>();
     const { connections } = useConnectionStore();
     const connection = connections.find(c => c.id === connectionId);
+    const venue = useVenue(connectionId);
 
     const [data, setData] = useState<CapitalPageData | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -87,7 +89,7 @@ export const Capital = () => {
         return () => controller.abort();
     }, [fetchData]);
 
-    const currency = data?.account_capital?.basis?.currency ?? 'USDT';
+    const currency = data?.account_capital?.basis?.currency ?? venue.unit;
     const account = data?.account_capital ?? null;
     const windows = data?.manual_cash_flow_windows ?? [];
 

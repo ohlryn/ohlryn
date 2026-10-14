@@ -2,6 +2,7 @@ import { useEffect, useRef } from 'react';
 import type { TradeHistory, RiskReferenceTrade } from '../types';
 import { format } from 'date-fns';
 import { formatSlippage } from '../utils/slippage';
+import { useVenue } from '../hooks/useVenue';
 
 type TradePopoverData =
     | { type: 'live'; trade: TradeHistory }
@@ -33,6 +34,8 @@ const Stat = ({ label, children }: { label: string; children: React.ReactNode })
 
 export const TradePopover = ({ data, x, y, onClose, onViewDetail }: TradePopoverProps) => {
     const ref = useRef<HTMLDivElement>(null);
+    // A cash account has no leverage to show.
+    const { cashAccount } = useVenue();
 
     useEffect(() => {
         const handleClick = (e: MouseEvent) => {
@@ -95,9 +98,11 @@ export const TradePopover = ({ data, x, y, onClose, onViewDetail }: TradePopover
                 <span className={`font-semibold ${side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
                     {side === 'LONG' ? 'Long' : 'Short'}
                 </span>
-                <span className="px-1.5 py-0.5 rounded border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
-                    {leverage}x
-                </span>
+                {!cashAccount && (
+                    <span className="px-1.5 py-0.5 rounded border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
+                        {leverage}x
+                    </span>
+                )}
             </div>
 
             {/* Stats */}

@@ -6,6 +6,7 @@ import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { OrderSlippage } from './OrderSlippage';
 import { formatSlippage } from '../utils/slippage';
 import { RiskManagementSection } from './RiskManagementSection';
+import { useVenue } from '../hooks/useVenue';
 
 interface TradeDetailModalProps {
     trade: TradeHistory;
@@ -31,6 +32,8 @@ const formatTradePct = (value: number | null, trade: TradeHistory): string => {
 export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
     const riskPct = riskPctOf(trade);
     const riskPctEquity = trade.risk_pct_equity ?? undefined;
+    // A cash account has no leverage to show and no funding to charge.
+    const { cashAccount } = useVenue();
     const customEntries = getStrategyEntries(trade.custom_data);
     const { funding: fundingFee, totalCosts, netPnl } = deriveCostSummary({
         pnl: trade.pnl,
@@ -57,9 +60,11 @@ export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
                                 }`}>
                                 {trade.side}
                             </span>
-                            <span className="text-xs px-2 py-0.5 rounded-lg border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
-                                {trade.leverage}x
-                            </span>
+                            {!cashAccount && (
+                                <span className="text-xs px-2 py-0.5 rounded-lg border bg-yellow-500/10 text-yellow-400 border-yellow-500/20">
+                                    {trade.leverage}x
+                                </span>
+                            )}
                         </h2>
                         <span className="text-gray-500 text-sm">ID: {trade.trade_id}</span>
                     </div>
@@ -106,12 +111,14 @@ export const TradeDetailModal = ({ trade, onClose }: TradeDetailModalProps) => {
                                 </span>
                             </span>
                         </div>
-                        <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
-                            <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Funding</label>
-                            <span className={`${costColorClass(fundingFee)} font-mono text-sm`}>
-                                {fundingFee?.toFixed(4) ?? 'Unavailable'}
-                            </span>
-                        </div>
+                        {!cashAccount && (
+                            <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
+                                <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Funding</label>
+                                <span className={`${costColorClass(fundingFee)} font-mono text-sm`}>
+                                    {fundingFee?.toFixed(4) ?? 'Unavailable'}
+                                </span>
+                            </div>
+                        )}
                         <div className="bg-surface-elevated p-3.5 rounded-xl border border-border-subtle">
                             <label className="text-[10px] text-gray-500 block mb-1.5 uppercase tracking-wider font-medium">Total Cost</label>
                             <span className={`${costColorClass(totalCosts)} font-mono text-sm`}>

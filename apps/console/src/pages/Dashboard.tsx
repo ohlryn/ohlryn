@@ -228,7 +228,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                 {balance && !isError && (
                     <div className="flex items-center gap-4 ml-auto text-xs font-mono shrink-0">
                         <span className="text-white font-medium">
-                            {balance.wallet_balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span className="text-gray-500">USDT</span>
+                            {balance.wallet_balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })} <span className="text-gray-500">{balance.currency ?? 'USDT'}</span>
                         </span>
                         <span className={`font-medium ${balance.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
                             {balance.unrealized_pnl >= 0 ? '+' : ''}{balance.unrealized_pnl.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}

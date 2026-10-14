@@ -503,7 +503,10 @@ sizes every order and discovering it per candle would walk the whole run and
 report a strategy that never traded. Margin binding is omitted: the runner
 reads `MARGIN_SUPPORTED` and sets neither a margin mode nor leverage on the
 venue, because that call does not exist on a venue with no margin; the connector
-refuses the call if anything does make it.
+refuses the call if anything does make it. For the same reason assembly refuses a
+bot document whose `account.margin.policy` is not `cash`: the console reads the
+document's policy and notifications and the cost ledger read the venue's
+declaration, so a disagreement would show one bot as two different accounts.
 
 **Short selling is refused when an intent is actually a short**, in
 `LiveExecutionCoordinator.submit`, and not at assembly: a strategy's `can_short`

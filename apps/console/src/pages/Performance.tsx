@@ -10,6 +10,7 @@ import type { IChartApi, ISeriesApi, SeriesType, UTCTimestamp } from 'lightweigh
 import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { periodReturnPcts } from '../utils/periodReturns';
 import { getErrorMessage, isAbortError } from '../utils/errors';
+import { useVenue } from '../hooks/useVenue';
 
 type PeriodTab = 'daily' | 'weekly' | 'monthly' | 'yearly';
 type PnlMode = 'net' | 'gross';
@@ -67,6 +68,7 @@ export const Performance = () => {
     const { connectionId } = useParams<{ connectionId: string }>();
     const { connections } = useConnectionStore();
     const connection = connections.find(c => c.id === connectionId);
+    const venue = useVenue(connectionId);
 
     const [data, setData] = useState<PerformanceData | null>(null);
     const [isLoading, setIsLoading] = useState(true);
@@ -553,10 +555,12 @@ export const Performance = () => {
                                 <div className="text-gray-500 mb-1">Unmatched events</div>
                                 <div className="text-gray-400 font-mono">{reconcileStatus?.unmatched_events ?? '…'}</div>
                             </div>
-                            <div>
-                                <div className="text-gray-500 mb-1">Orphan funding</div>
-                                <div className="text-gray-400 font-mono">{reconcileStatus?.orphan_funding_events ?? '…'}</div>
-                            </div>
+                            {!venue.cashAccount && (
+                                <div>
+                                    <div className="text-gray-500 mb-1">Orphan funding</div>
+                                    <div className="text-gray-400 font-mono">{reconcileStatus?.orphan_funding_events ?? '…'}</div>
+                                </div>
+                            )}
                         </div>
                         {data.per_pair.some(p => (p.unconfirmed_cost_trade_count ?? 0) > 0) && (
                             <div>
@@ -667,7 +671,7 @@ export const Performance = () => {
                                     <Wallet className="w-5 h-5 text-blue-400" />
                                     <h2 className="text-sm font-semibold text-gray-300">Account Balance</h2>
                                     <span className="text-[10px] text-blue-400/80 ml-auto">Account-wide · unaffected by filters</span>
-                                    <span className="text-[10px] text-gray-600">USDT</span>
+                                    <span className="text-[10px] text-gray-600">{data.account_balance.currency ?? venue.unit}</span>
                                 </div>
                                 <div className="grid grid-cols-2 md:grid-cols-6 gap-4">
                                     <div>
@@ -689,7 +693,7 @@ export const Performance = () => {
                                         </div>
                                     </div>
                                     <div>
-                                        <div className="text-[11px] text-gray-500 mb-1">In Use (Margin)</div>
+                                        <div className="text-[11px] text-gray-500 mb-1">{venue.cashAccount ? 'In Use' : 'In Use (Margin)'}</div>
                                         <div className="text-xl font-bold font-mono text-yellow-400">
                                             {data.account_balance.used.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
                                         </div>
@@ -777,9 +781,9 @@ export const Performance = () => {
                                             icon={<Wallet className="w-4 h-4" />}
                                             sub={data.provisional_cost_source === 'stored_trade_and_confirmed_ledger' || partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)
                                                 ? data.provisional_total_costs !== undefined
-                                                    ? `Comm ${safeFixed(data.provisional_total_fees)} / Fund ${safeFixed(data.provisional_total_funding_fee)} · Confirmed ${safeFixed(totalCosts)}${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count) ? ` · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}` : ''}`
-                                                    : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)} · Confirmed · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}`
-                                                : `Comm ${safeFixed(data.total_fees)} / Fund ${safeFixed(totalFundingFee)}`}
+                                                    ? `Comm ${safeFixed(data.provisional_total_fees)}${venue.cashAccount ? '' : ` / Fund ${safeFixed(data.provisional_total_funding_fee)}`} · Confirmed ${safeFixed(totalCosts)}${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count) ? ` · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}` : ''}`
+                                                    : `Comm ${safeFixed(data.total_fees)}${venue.cashAccount ? '' : ` / Fund ${safeFixed(totalFundingFee)}`} · Confirmed · ${partialCostScope(data.unconfirmed_cost_trade_count, data.trade_count)}`
+                                                : `Comm ${safeFixed(data.total_fees)}${venue.cashAccount ? '' : ` / Fund ${safeFixed(totalFundingFee)}`}`}
                                         />
                                     </>
                                 );
@@ -918,7 +922,7 @@ export const Performance = () => {
                                                         <td className={`px-4 py-2.5 text-right font-mono ${pnlColor(pnl)}`}>{formatPnl(pnl)}</td>
                                                         <td className="px-4 py-2.5 text-right font-mono text-gray-500">
                                                             {safeFixed(shownCosts)}
-                                                            <span className="block text-[10px] text-gray-600">F {safeFixed(p.provisional_total_funding_fee ?? totalFundingFee)}</span>
+                                                            {!venue.cashAccount && <span className="block text-[10px] text-gray-600">F {safeFixed(p.provisional_total_funding_fee ?? totalFundingFee)}</span>}
                                                             {(p.provisional_cost_source === 'stored_trade_and_confirmed_ledger' || partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)) &&
                                                                 <span className="block text-[10px] text-amber-400">{p.provisional_total_costs !== undefined ? `Confirmed ${safeFixed(totalCosts)}` : 'Confirmed'}{partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count) ? ` · ${partialCostScope(p.unconfirmed_cost_trade_count, p.trade_count)}` : ''}</span>}
                                                         </td>
@@ -973,7 +977,7 @@ export const Performance = () => {
                                             <th className="px-4 py-2 text-right font-medium">PnL</th>
                                             <th className="px-4 py-2 text-right font-medium">Return</th>
                                             <th className="px-4 py-2 text-right font-medium">Fees</th>
-                                            <th className="px-4 py-2 text-right font-medium">Funding</th>
+                                            {!venue.cashAccount && <th className="px-4 py-2 text-right font-medium">Funding</th>}
                                             <th className="px-4 py-2 text-right font-medium">Trades</th>
                                             <th className="px-4 py-2 text-right font-medium">Win Rate</th>
                                         </tr>
@@ -996,13 +1000,13 @@ export const Performance = () => {
                                                     </>);
                                                 })()}
                                                 <td className="px-4 py-2 text-right font-mono text-gray-500">{safeFixed(p.provisional_total_fees ?? p.fees)}</td>
-                                                <td className="px-4 py-2 text-right font-mono text-gray-500">{safeFixed(p.provisional_total_funding_fee ?? p.funding_fee)}</td>
+                                                {!venue.cashAccount && <td className="px-4 py-2 text-right font-mono text-gray-500">{safeFixed(p.provisional_total_funding_fee ?? p.funding_fee)}</td>}
                                                 <td className="px-4 py-2 text-right text-gray-400">{p.trade_count}</td>
                                                 <td className={`px-4 py-2 text-right ${(p.win_rate ?? 0) >= 50 ? 'text-green-400' : 'text-yellow-400'}`}>{safeFixed(p.win_rate, 1)}%</td>
                                             </tr>
                                         ))}
                                         {displayPeriodData.length === 0 && (
-                                            <tr><td colSpan={7} className="px-4 py-8 text-center text-gray-600">No data for this period</td></tr>
+                                            <tr><td colSpan={venue.cashAccount ? 6 : 7} className="px-4 py-8 text-center text-gray-600">No data for this period</td></tr>
                                         )}
                                     </tbody>
                                 </table>

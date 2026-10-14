@@ -5,6 +5,7 @@ import { Inbox, ChevronDown } from 'lucide-react';
 import { riskPctColorClass, formatRiskPct, riskPctOf } from '../utils/customData';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
 import { OriginChip } from './OriginChip';
+import { useVenue } from '../hooks/useVenue';
 
 interface TradeHistoryTableProps {
     trades: TradeHistory[];
@@ -14,6 +15,8 @@ interface TradeHistoryTableProps {
 
 export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTableProps) => {
     const [selectedTrade, setSelectedTrade] = useState<TradeHistory | null>(null);
+    // A cash account has no leverage to show and no funding to charge.
+    const { cashAccount } = useVenue();
     const [selectedPair, setSelectedPair] = useState<string>('all');
 
     const pairs = useMemo(() => {
@@ -65,14 +68,14 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                             <th className="px-4 py-2.5 font-semibold">Pair</th>
                             <th className="px-4 py-2.5 font-semibold">Strategy</th>
                             <th className="px-4 py-2.5 font-semibold">Side</th>
-                            <th className="px-4 py-2.5 font-semibold">Lev</th>
+                            {!cashAccount && <th className="px-4 py-2.5 font-semibold">Lev</th>}
                             <th className="px-4 py-2.5 font-semibold">Entry Price</th>
                             <th className="px-4 py-2.5 font-semibold">Exit Price</th>
                             <th className="px-4 py-2.5 font-semibold">Amount</th>
                             <th className="px-4 py-2.5 font-semibold">PnL</th>
                             <th className="px-4 py-2.5 font-semibold">Risk</th>
                             <th className="px-4 py-2.5 font-semibold">Fees</th>
-                            <th className="px-4 py-2.5 font-semibold">Funding</th>
+                            {!cashAccount && <th className="px-4 py-2.5 font-semibold">Funding</th>}
                             <th className="px-4 py-2.5 font-semibold">Net</th>
                             <th className="px-4 py-2.5 font-semibold">Exit Reason</th>
                             <th className="px-4 py-2.5 font-semibold">Entry Origin</th>
@@ -82,7 +85,7 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                     <tbody>
                         {filteredTrades.length === 0 ? (
                             <tr>
-                                <td colSpan={16} className="px-4 py-10 text-center">
+                                <td colSpan={cashAccount ? 14 : 16} className="px-4 py-10 text-center">
                                     <Inbox className="w-8 h-8 text-gray-700 mx-auto mb-2" />
                                     <span className="text-gray-600 text-sm">No trades found</span>
                                 </td>
@@ -115,7 +118,7 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                                     <td className={`px-4 py-2.5 font-semibold ${trade.side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
                                         {trade.side}
                                     </td>
-                                    <td className="px-4 py-2.5 font-mono text-gray-500">{trade.leverage}x</td>
+                                    {!cashAccount && <td className="px-4 py-2.5 font-mono text-gray-500">{trade.leverage}x</td>}
                                     <td className="px-4 py-2.5 font-mono">{trade.entry_price.toFixed(4)}</td>
                                     <td className="px-4 py-2.5 font-mono">{trade.exit_price?.toFixed(4) || '-'}</td>
                                     <td className="px-4 py-2.5 font-mono">{trade.amount}</td>
@@ -133,7 +136,7 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                                         )}
                                     </td>
                                     <td className="px-4 py-2.5 font-mono text-yellow-400">{trade.fees?.toFixed(4) ?? 'Unavailable'}</td>
-                                    <td className={`px-4 py-2.5 font-mono ${costColorClass(fundingFee)}`}>{fundingFee?.toFixed(4) ?? 'Unavailable'}</td>
+                                    {!cashAccount && <td className={`px-4 py-2.5 font-mono ${costColorClass(fundingFee)}`}>{fundingFee?.toFixed(4) ?? 'Unavailable'}</td>}
                                     <td className={`px-4 py-2.5 font-mono ${netPnl === null ? 'text-gray-500' : netPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
                                         {netPnl?.toFixed(2) ?? 'Unavailable'}
                                     </td>

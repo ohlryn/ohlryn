@@ -19,6 +19,7 @@ import { ManualSidebar } from './ManualSidebar';
 import { OrderTicket } from './OrderTicket';
 import { ManualChart, type ClickMode, type OrderMove } from './ManualChart';
 import { ManualTabs, type ManualTab } from './ManualTabs';
+import { useVenue } from '../hooks/useVenue';
 import { figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, type EditedLevel, type Side, type TicketState } from './model';
 
 const TIMEFRAMES = ['15m', '1h', '4h', '1d'];
@@ -37,6 +38,8 @@ export const ManualTrading = () => {
 };
 
 const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefined; symbol: string | null }) => {
+    // A cash account pays no funding and counts its minimums in its own currency.
+    const venue = useVenue(connectionId);
     const connection = useConnectionStore(state => state.connections.find(c => c.id === connectionId));
     const [chosen, setChosen] = useState<string | null>(symbol);
     const [timeframe, setTimeframe] = useState('1h');
@@ -140,7 +143,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
             return { ok: false, cancelled: false, reason: `below the venue minimum of ${quote.min_quantity}` };
         }
         if (quote?.min_notional != null && price != null && amount * price + 1e-9 < quote.min_notional) {
-            return { ok: false, cancelled: false, reason: `below the venue minimum order value of ${quote.min_notional} USDT` };
+            return { ok: false, cancelled: false, reason: `below the venue minimum order value of ${quote.min_notional}${venue.unit ? ` ${venue.unit}` : ''}` };
         }
         const resend = async (at: number | null, size: number): Promise<OrderMove> => {
             let id: string | null = null;
@@ -207,8 +210,10 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                                 </div>
                                 <span className="text-[11px] text-gray-500 flex gap-3 font-mono">
                                     <span>Mark <span className="text-gray-300">{fmt(quote?.mark_price ?? holding?.mark_price, quote?.price_precision ?? 2)}</span></span>
-                                    <span>Funding <span className="text-gray-300">{quote?.funding_rate == null ? '—' : `${(quote.funding_rate * 100).toFixed(4)}%`}</span>
-                                        {fundingLeft != null && ` · ${new Date(fundingLeft).toISOString().slice(11, 19)}`}</span>
+                                    {!venue.cashAccount && (
+                                        <span>Funding <span className="text-gray-300">{quote?.funding_rate == null ? '—' : `${(quote.funding_rate * 100).toFixed(4)}%`}</span>
+                                            {fundingLeft != null && ` · ${new Date(fundingLeft).toISOString().slice(11, 19)}`}</span>
+                                    )}
                                 </span>
                                 {quote && quote.strategy_positions.length > 0 && (
                                     <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">

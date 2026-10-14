@@ -1,5 +1,6 @@
 import { AlertTriangle, ArrowRight, HandCoins } from 'lucide-react';
 import type { ManualSummary } from '../types';
+import { useVenue } from '../hooks/useVenue';
 
 const money = (value: number) => value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -9,6 +10,7 @@ const money = (value: number) => value.toLocaleString(undefined, { minimumFracti
  */
 export const ManualStrip = ({ summary, onOpen }: { summary: ManualSummary | null | undefined; onOpen: () => void }) => {
     const review = summary?.review ?? 0;
+    const { unit } = useVenue();
     return (
         <button
             type="button"
@@ -21,7 +23,7 @@ export const ManualStrip = ({ summary, onOpen }: { summary: ManualSummary | null
             <span className="text-sm font-semibold text-violet-200">Manual</span>
             <span className="text-xs text-gray-400 font-mono">
                 {summary
-                    ? `${summary.positions} positions · ${summary.orders} open orders · SL risk ${money(summary.sl_risk)} USDT`
+                    ? `${summary.positions} positions · ${summary.orders} open orders · SL risk ${money(summary.sl_risk)}${unit ? ` ${unit}` : ''}`
                     : 'Your own positions on this account, outside every strategy'}
             </span>
             {review > 0 && (

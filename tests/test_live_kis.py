@@ -1684,8 +1684,9 @@ def test_a_bot_config_can_name_this_venue_and_assemble(
         # schema allowing a field the reader rejects would only show up here.
         "hts_id_env": "KIS_HTS_ID",
     }
-    # 현금 계좌라 레버리지 1 을 넘는 선언은 조립에서 거부된다.
+    # 현금 계좌라 레버리지 1 을 넘는 선언은 조립에서 거부되고, 정책도 cash 여야 한다.
     document["account"]["margin"]["max_leverage"] = 1
+    document["account"]["margin"]["policy"] = "cash"
 
     composition = compose_live_run(load_live_run_config(write_bot(tmp_path, document)))
 
@@ -2197,6 +2198,7 @@ async def test_a_bot_config_run_gets_a_token_cache_without_asking(
         "account_no_env": "KIS_ACCOUNT_NO",
     }
     document["account"]["margin"]["max_leverage"] = 1
+    document["account"]["margin"]["policy"] = "cash"
     config = load_live_run_config(write_bot(tmp_path, document))
 
     built: dict[str, object] = {}

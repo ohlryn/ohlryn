@@ -123,6 +123,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         except (VenueDeclarationError, AttributeError) as exc:
             raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
         _validate_dynamic_universe(declarations, delegate, config)
+        _validate_cash_account(declarations, delegate, config)
         portfolio_limit_orders = _portfolio_limit_orders(declarations, delegate, config)
         # One copy of each candle series for the whole run: strategies reading
         # the same coin at the same timeframe read it from the venue once.
@@ -282,6 +283,32 @@ def _portfolio_limit_orders(
             )
         return None
     return stated or PortfolioLimitOrders()
+
+
+def _validate_cash_account(
+    declarations: VenueDeclarations, venue: IExchange, config: LiveRunConfig
+) -> None:
+    """A cash account is the venue's fact and the document's word, and they must agree.
+
+    Both are read downstream, by different readers: the screen takes the
+    document's ``account.margin.policy``, notifications and the cost ledger the
+    venue's ``MARGIN_SUPPORTED``. Left free to differ, one bot is reported as a
+    cash account in one place and with leverage and funding in another -- and a
+    margin venue cannot be bound to ``cash`` at all.
+    """
+
+    cash = config.account.margin_policy == "cash"
+    if cash == (not declarations.margin_supported):
+        return
+    if cash:
+        raise LiveConfigError(
+            f"bot config account.margin.policy is cash and venue {venue.name!r} has a margin "
+            "account; state cross or isolated"
+        )
+    raise LiveConfigError(
+        f"venue {venue.name!r} has no margin account, so bot config account.margin.policy "
+        f"must be cash, not {config.account.margin_policy!r}"
+    )
 
 
 def _account_leverage_ceiling(

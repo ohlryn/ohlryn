@@ -830,6 +830,18 @@ class LiveApplication:
                 # is draining, and the outage is silent until somebody notices by
                 # other means.
                 notifier = self._notifier(runtime)
+                # Bound before it starts: its worker renders fills a previous run
+                # left pending straight away, and both answers are the venue's
+                # declarations, known before the venue is even opened.
+                observe_venue = getattr(notifier, "observe_venue", None)
+                currency = getattr(self._composition.venue, "balance_currency", None)
+                # Nothing here may fail before the notifier is up, so a venue
+                # that names no currency leaves the notifier unbound.
+                if callable(observe_venue) and isinstance(currency, str):
+                    observe_venue(
+                        currency,
+                        cash_account=not self._composition.declarations.margin_supported,
+                    )
                 # This callback is registered before startup and outlives venue,
                 # strategy and ledger teardown, keeping ERROR forwarding alive.
                 if isinstance(notifier, EventNotifier):
@@ -1117,7 +1129,12 @@ class LiveApplication:
             self._orders_audited_at = self._account_audited_at
             self._audit_ok = True
             await self._converge_manual_exits()
-            costs = LiveCostLedger(store, venue, symbols=instruments)
+            costs = LiveCostLedger(
+                store,
+                venue,
+                symbols=instruments,
+                funding=self._composition.declarations.margin_supported,
+            )
             self._cost_ledger = costs
             stack.push_async_callback(_bounded, costs.close, "the live cost ledger")
             await costs.start()

@@ -413,6 +413,30 @@ async def test_candles_come_only_from_the_runs_analysis_and_say_so_when_there_is
 
 
 @pytest.mark.asyncio
+async def test_the_venue_says_what_amounts_are_counted_in_and_whether_there_is_margin(runtime):
+    """금액 단위는 잔고를 한 번 읽은 뒤부터 알고, 현금 계좌는 문서가 말한다."""
+
+    path, root, now = runtime
+    async with client_for(path) as client:
+        before = await client.get("/api/v1/console/venue")
+        await publish_market(root, now)
+        after = await client.get("/api/v1/console/venue")
+        balance = await client.get("/api/v1/console/balance")
+
+    assert before.json() == {"currency": None, "cash_account": False}
+    assert after.json() == {"currency": "USDT", "cash_account": False}
+    assert balance.json()["currency"] == "USDT"
+
+    document = json.loads(path.read_text())
+    document["account"]["margin"] = {"policy": "cash", "max_leverage": 1.0, "short_enabled": False}
+    path.write_text(json.dumps(document))
+    async with client_for(path) as client:
+        cash = await client.get("/api/v1/console/venue")
+
+    assert cash.json() == {"currency": "USDT", "cash_account": True}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "client_order_id", ["fixture:BTC_USDT_USDT:g:2:L:95", "ohg_0123456789abcdef0123456789abcdef"]
 )

@@ -169,7 +169,7 @@ def _value(section: str, value: ObservationValue):
 def _balance(account):
     return {
         name: getattr(account, name)
-        for name in ("total_equity", "wallet_balance", "free", "used", "unrealized_pnl")
+        for name in ("currency", "total_equity", "wallet_balance", "free", "used", "unrealized_pnl")
     }
 
 
@@ -566,6 +566,34 @@ class _Runtime:
             raise _unavailable("market", "runtime-stale")
         return value
 
+    async def venue(self):
+        """What every amount on the screen is counted in, and what the account can hold.
+
+        Asked before any amount is drawn, so it answers even while the market
+        reading is stale: the currency an account settles in does not change
+        with the age of the last balance, and a cash account is the document's
+        to say. ``currency`` is ``None`` only until a balance has been read.
+        """
+
+        snapshot = await self.monitor.read()
+        account = (
+            snapshot.value.account
+            if snapshot.availability is Availability.AVAILABLE and snapshot.value is not None
+            else None
+        )
+        currency = (
+            account.value.currency
+            if account is not None
+            and account.availability is Availability.AVAILABLE
+            and account.value is not None
+            else None
+        )
+        return {
+            "currency": currency,
+            # No margin, so no leverage, no funding and nothing sold short.
+            "cash_account": self.config.account.margin_policy == "cash",
+        }
+
     async def active_orders(self, pair=None, strategy_id=None):
         _value("process", self.observation.process())
         terminal = {"filled", "canceled", "cancelled", "rejected", "expired"}
@@ -850,6 +878,10 @@ def create_router(
     @router.get("/entry_blocks")
     async def entry_blocks():
         return await runtime.entry_blocks()
+
+    @router.get("/venue")
+    async def venue():
+        return await runtime.venue()
 
     @router.get("/balance")
     async def balance():

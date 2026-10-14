@@ -1126,3 +1126,61 @@ def test_a_venue_target_capped_to_nothing_reads_as_covered_not_missing():
     assert states["TP"]["ready"] is True
     trade.set_custom_data("live_venue_protection_shortfall:vtp", "120:0")
     assert protection_state(trade, [])[2]["TP"]["ready"] is False
+
+
+async def test_a_cash_account_names_its_currency_and_no_margin_leverage_or_funding(tmp_path):
+    """A US stock carries no quote currency in its symbol, and its account no margin."""
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    adapter.observe_venue("USD", cash_account=True)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 1})
+    try:
+        await sink.emit(fill(clock, symbol="AAPL"))
+        await confirm_fee(store, clock, 0.2)
+        await apply_local_protection(store, clock.now())
+        await adapter.process_pending()
+        clock.advance(1)
+        await sink.emit(
+            fill(
+                clock,
+                symbol="AAPL",
+                event_id="exit:1",
+                client_order_id="exit",
+                order_id="venue-exit",
+                side=OrderSide.SELL,
+                fill_price=110,
+                fill_quote=110,
+                tag="stop_loss",
+            )
+        )
+        await confirm_fee(store, clock, 0.3)
+        clock.advance(10)
+        await adapter.process_pending()
+
+        entry, close = messages
+        assert "체결 100 × 1 AAPL · 금액 100 USD" in entry
+        assert "증거금" not in entry and "배" not in entry
+        assert "손익 10 USD (10%)" in close
+        # Where a margin account reads "· 펀딩 미확인", a cash account has none to confirm.
+        assert "펀딩" not in close
+    finally:
+        store.close()
+
+
+async def test_a_pair_that_names_its_quote_keeps_it_on_a_bound_account(tmp_path):
+    """A USDC pair on a USDT-settled account is counted in USDC, as it always was."""
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    adapter.observe_venue("USDT", cash_account=False)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 10})
+    try:
+        await sink.emit(fill(clock, symbol="ETH/USDC:USDC"))
+        clock.advance(10)
+        await adapter.process_pending()
+        assert "증거금 10 USDC · 10배" in messages[0]
+    finally:
+        store.close()

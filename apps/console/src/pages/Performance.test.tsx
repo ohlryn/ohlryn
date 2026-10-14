@@ -1,7 +1,8 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, describe, it, expect, vi, beforeEach } from 'vitest';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { useVenueStore } from '../hooks/useVenue';
 import { Performance } from './Performance';
 import type { PerformanceData, RiskStatus, CostReconcileStatus } from '../types';
 
@@ -278,6 +279,28 @@ describe('Performance — 비용 표시', () => {
         expect(screen.getByText('38.00')).toBeInTheDocument();
         expect(screen.getByText('Comm 50.00 / Fund -12.00')).toBeInTheDocument();
         expect(screen.getByText('Costs: 38.00')).toBeInTheDocument();
+    });
+});
+
+describe('Performance — a cash account', () => {
+    afterEach(() => {
+        useVenueStore.setState({ facts: {} });
+    });
+
+    it('counts in the venue currency and shows no funding or margin', async () => {
+        useVenueStore.setState({ facts: { 'conn-1': { currency: 'USD', cash_account: true } } });
+        mockGetRiskStatus.mockResolvedValue([]);
+        mockGetPerformance.mockResolvedValue({
+            ...basePerformanceData,
+            total_funding_fee: 0,
+            account_balance: { ...basePerformanceData.account_balance!, currency: 'USD' },
+        });
+        renderPerformance();
+
+        expect(await screen.findByText('Comm 50.00')).toBeInTheDocument();
+        expect(screen.queryByText(/Fund /)).toBeNull();
+        expect(screen.getByText('In Use')).toBeInTheDocument();
+        expect(screen.getByText('USD')).toBeInTheDocument();
     });
 });
 

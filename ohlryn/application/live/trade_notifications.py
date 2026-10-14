@@ -61,7 +61,20 @@ def header(trade: Trade, title: str) -> str:
     return f"{title} · {escape(trade.pair)} {trade.side.name}\n{escape(label)} · #{trade.id}"
 
 
-def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | None = None) -> str:
+def render_fill(
+    payload: dict,
+    protection: str = "SL 확인 중",
+    fee: float | None = None,
+    *,
+    currency: str | None = None,
+    cash_account: bool = False,
+) -> str:
+    """One fill's message. ``currency`` names the unit where the pair cannot.
+
+    A cash account states what an entry cost rather than a margin and a
+    leverage it does not have, and a close names no funding.
+    """
+
     trade = Trade.from_dict(payload["trade"])
     trade.id = payload["trade_id"]
     events = payload["fills"]
@@ -81,12 +94,20 @@ def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | N
     quote = sum(e["quote"] for e in events)
     price = quote / quantity
     base = trade.pair.split("/")[0]
-    asset = trade.pair.split(":")[-1] if ":" in trade.pair else trade.pair.split("/")[-1]
+    # A pair names its own quote (a USDC pair on a USDT-settled account), and
+    # that is what its amounts are in. Only a symbol with none -- a stock's
+    # ``AAPL`` -- takes the account's currency.
+    if "/" in trade.pair:
+        asset = trade.pair.split(":")[-1] if ":" in trade.pair else trade.pair.split("/")[-1]
+    else:
+        asset = currency or trade.pair
     if trade.multiplier != 1:
         base = "계약"
     price_text = number(price, trade.get_custom_data("live_notification_price_precision"))
     execution = f"체결 {price_text} × {number(quantity)} {escape(base)}"
-    if effect == "open":
+    if effect == "open" and cash_account:
+        execution += f" · 금액 {number(quote * trade.multiplier)} {escape(asset)}"
+    elif effect == "open":
         margin = number(quote * trade.multiplier / trade.leverage)
         execution += f" · 증거금 {margin} {escape(asset)} · {trade.leverage}배"
     elif effect in {"add", "reduce"}:
@@ -110,11 +131,12 @@ def render_fill(payload: dict, protection: str = "SL 확인 중", fee: float | N
             "총 수수료 미확인" if total is None else f"총 수수료 {number(total)} {escape(asset)}"
         )
         funding = payload.get("funding")
-        fee_text += (
-            " · 펀딩 미확인"
-            if funding is None
-            else f" · 확인된 펀딩 {number(funding)} {escape(asset)}"
-        )
+        if not cash_account:
+            fee_text += (
+                " · 펀딩 미확인"
+                if funding is None
+                else f" · 확인된 펀딩 {number(funding)} {escape(asset)}"
+            )
     reference = payload.get("reference")
     if reference is not None:
         slip = (price / reference - 1) * 100 * payload["direction"]

@@ -15,6 +15,7 @@ import {
     type TicketState,
 } from './model';
 import { CommandFailure } from '../components/CommandFailure';
+import { useVenue } from '../hooks/useVenue';
 
 const LEVERAGES = [1, 2, 3, 5, 10, 20];
 const inputCls = 'flex-1 min-w-0 bg-transparent py-2 text-xs text-white text-right font-mono focus:outline-none';
@@ -37,6 +38,9 @@ interface Props {
 
 /** The operator's own order: not owned by any strategy, confirmed before it goes. */
 export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wallet, equity, marginPolicy, blocks, onPlace, sending, failure }: Props) => {
+    // A cash account has no margin mode, leverage or short side, and buys at cost.
+    const venue = useVenue();
+    const { unit, cashAccount } = venue;
     const last = quote?.price ?? null;
     const now = figures(ticket, last, available);
     const set = (patch: Partial<TicketState>) => onChange({ ...ticket, ...patch, side: patch.side ?? null });
@@ -44,8 +48,8 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
         onChange({ ...ticket, side: null, levels: ticket.levels.map((level, i) => (i === index ? { ...level, ...patch } : level)) });
     const fixed = quote?.leverage_fixed_by ?? null;
     const fixedLeverage = fixed ? quote?.leverage ?? null : null;
-    const refusedLong = refusal('long', ticket, now, quote, available, blocks, instrument);
-    const refusedShort = refusal('short', ticket, now, quote, available, blocks, instrument);
+    const refusedLong = refusal('long', ticket, now, quote, available, blocks, instrument, venue);
+    const refusedShort = refusal('short', ticket, now, quote, available, blocks, instrument, venue);
     const strategyNet = quote?.strategy_net ?? 0;
     const strategySide: Side | null = Math.abs(strategyNet) > 1e-12 ? (strategyNet > 0 ? 'long' : 'short') : null;
     const guessSide = (): Side | null => {
@@ -61,7 +65,7 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
             .filter(level => level.role === 'sl' && Number(level.price) > 0)
             .map(level => ({ price: Number(level.price), full: level.full, quantity: (now.quantity * (Number(level.pct) || 0)) / 100 })))
         : null;
-    const liquidation = previewSide ? estimatedLiquidation(previewSide, now.price, now.quantity, now.margin, available) : null;
+    const liquidation = previewSide && !cashAccount ? estimatedLiquidation(previewSide, now.price, now.quantity, now.margin, available) : null;
     const afterMargin = available != null ? available - now.margin : null;
 
     const levelRows = (role: 'tp' | 'sl') => {
@@ -141,6 +145,7 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
                 <span className="text-[10px] text-gray-600">not owned by any strategy</span>
             </div>
             <div className="p-4 space-y-3">
+                {!cashAccount && <>
                 <div className="grid grid-cols-2 gap-2">
                     <div className="text-center text-xs py-1.5 rounded-lg bg-surface-elevated border border-border-subtle text-gray-300 capitalize" title="The account's margin policy">
                         {marginPolicy ?? 'cross'}
@@ -162,6 +167,7 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
                             ? `Your manual position or order is open on this symbol. Leverage stays at ${fixedLeverage}x.`
                             : 'No strategy uses this symbol and nothing of yours is open on it, so leverage is yours to choose. The account must be flat on it to change.'}
                 </div>
+                </>}
                 <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
                     {(['limit', 'market'] as const).map(type => (
                         <button key={type} type="button" onClick={() => set({ orderType: type })} className={`flex-1 px-3 py-1 rounded-md text-xs font-medium transition-all ${ticket.orderType === type ? 'bg-surface-overlay text-white shadow' : 'text-gray-500 hover:text-gray-300'}`}>
@@ -169,13 +175,13 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
                         </button>
                     ))}
                 </div>
-                <div className="flex justify-between text-[11px]"><span className="text-gray-500">Available</span><span className="font-mono text-white">{fmt(available)} USDT</span></div>
+                <div className="flex justify-between text-[11px]"><span className="text-gray-500">Available</span><span className="font-mono text-white">{fmt(available)}{unit ? ` ${unit}` : ''}</span></div>
                 {ticket.orderType === 'limit' ? (
                     <label className="flex items-center gap-2 bg-surface-overlay border border-border-subtle rounded-lg px-2.5 focus-within:border-blue-500/50">
                         <span className="text-[11px] text-gray-500 shrink-0">Price</span>
                         <input aria-label="Limit price" value={ticket.price} onChange={event => set({ price: event.target.value })} inputMode="decimal" className={inputCls} />
                         <button type="button" onClick={() => last != null && set({ price: String(last) })} className="text-[10px] text-blue-400 shrink-0">Last</button>
-                        <span className="text-[10px] text-gray-600">USDT</span>
+                        <span className="text-[10px] text-gray-600">{unit}</span>
                     </label>
                 ) : (
                     <div className="flex items-center gap-2 bg-surface-overlay border border-border-subtle rounded-lg px-2.5 py-2 opacity-50 text-xs">
@@ -187,12 +193,12 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
                     <input aria-label="Size" value={ticket.size} onChange={event => set({ size: event.target.value })} inputMode="decimal" className={inputCls} />
                     <select aria-label="Size unit" value={ticket.unit} onChange={event => set({ unit: event.target.value as 'base' | 'usdt', size: '' })} className="bg-transparent text-[10px] text-gray-400 shrink-0">
                         <option value="base">{base(instrument)}</option>
-                        <option value="usdt">USDT</option>
+                        <option value="usdt">{unit || 'Amount'}</option>
                     </select>
                 </label>
                 <div>
                     <input
-                        type="range" min="0" max="100" step="25" defaultValue="0" aria-label="Share of available margin"
+                        type="range" min="0" max="100" step="25" defaultValue="0" aria-label={cashAccount ? 'Share of available cash' : 'Share of available margin'}
                         onChange={event => {
                             const share = Number(event.target.value);
                             set({ unit: 'base', size: now.max ? String(Number(((now.max * share) / 100).toPrecision(6))) : '' });
@@ -225,12 +231,12 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
                 <div className="space-y-1 text-[11px] border-t border-border-subtle pt-3">
                     <div className="flex justify-between"><span className="text-gray-500">Size</span><span className="font-mono text-gray-200">{now.quantity ? qty(now.quantity) : '—'} <span className="text-gray-600">/ max {now.max ? qty(now.max) : '—'}</span></span></div>
                     <div className="flex justify-between"><span className="text-gray-500">Notional</span><span className="font-mono text-gray-200">{now.notional ? fmt(now.notional) : '—'}</span></div>
-                    <div className="flex justify-between"><span className="text-gray-500">Margin</span><span className={`font-mono ${available != null && now.margin > available ? 'text-red-400' : 'text-gray-200'}`}>{now.margin ? fmt(now.margin) : '—'}</span></div>
+                    <div className="flex justify-between"><span className="text-gray-500">{cashAccount ? 'Cost' : 'Margin'}</span><span className={`font-mono ${available != null && now.margin > available ? 'text-red-400' : 'text-gray-200'}`}>{now.margin ? fmt(now.margin) : '—'}</span></div>
                     {now.margin > 0 && afterMargin != null && (
                         <div className="flex justify-between"><span className="text-gray-500">Available after</span><span className={`font-mono ${afterMargin < (available ?? 0) * 0.5 ? 'text-amber-300' : 'text-gray-200'}`}>{fmt(afterMargin)}</span></div>
                     )}
                     {now.margin > 0 && available != null && now.margin > available * 0.5 && (
-                        <div className="text-[10.5px] text-amber-300/90">Uses over half the margin this account's strategies can also draw on.</div>
+                        <div className="text-[10.5px] text-amber-300/90">Uses over half the {cashAccount ? 'cash' : 'margin'} this account's strategies can also draw on.</div>
                     )}
                     {liquidation != null && (
                         <div className="flex justify-between"><span className="text-gray-500">Est. liquidation <span className="text-gray-600">(cross, rough)</span></span><span className="font-mono text-gray-300">{fmt(liquidation, quote?.price_precision ?? 2)}</span></div>
@@ -252,7 +258,7 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
                             <span className={`font-semibold ${sideCls(ticket.side)}`}>{ticket.side.toUpperCase()}</span>{' '}
                             <span className="text-white">{instrument} {qty(now.quantity)}</span>
                             <div className="text-gray-400 mt-0.5">
-                                {ticket.orderType === 'limit' ? `Limit ${fmt(now.price, quote?.price_precision ?? 2)}` : 'Market'} · {fixedLeverage ?? ticket.leverage}x
+                                {ticket.orderType === 'limit' ? `Limit ${fmt(now.price, quote?.price_precision ?? 2)}` : 'Market'}{cashAccount ? '' : ` · ${fixedLeverage ?? ticket.leverage}x`}
                                 {ticket.tpsl && levelsForOrder(ticket.levels).length > 0 && ` · ${levelsForOrder(ticket.levels).map(level => `${level.role.toUpperCase()} ${level.price}${level.size ? ` ${Math.round(level.size * 100)}%` : ''}`).join(' / ')}`}
                             </div>
                             <div className="text-[10.5px] text-violet-300/80 mt-1">Recorded as a manual position. No strategy signal touches it.</div>
@@ -269,9 +275,9 @@ export const OrderTicket = ({ instrument, ticket, onChange, quote, available, wa
                         {refusedLong && refusedLong === refusedShort && (ticket.size || ticket.price) && (
                             <div className="text-[11px] text-red-400 bg-red-500/10 border border-red-500/20 rounded-lg px-2.5 py-2">{refusedLong}</div>
                         )}
-                        <div className="grid grid-cols-2 gap-2">
-                            <button type="button" disabled={!!refusedLong} title={refusedLong ?? undefined} onClick={() => onChange({ ...ticket, side: 'long' })} className="py-2 bg-green-600 hover:bg-green-500 disabled:bg-green-900/30 disabled:text-green-800 text-white text-xs font-semibold rounded-lg transition-all">Buy / Long</button>
-                            <button type="button" disabled={!!refusedShort} title={refusedShort ?? undefined} onClick={() => onChange({ ...ticket, side: 'short' })} className="py-2 bg-red-600 hover:bg-red-500 disabled:bg-red-900/30 disabled:text-red-800 text-white text-xs font-semibold rounded-lg transition-all">Sell / Short</button>
+                        <div className={`grid ${cashAccount ? 'grid-cols-1' : 'grid-cols-2'} gap-2`}>
+                            <button type="button" disabled={!!refusedLong} title={refusedLong ?? undefined} onClick={() => onChange({ ...ticket, side: 'long' })} className="py-2 bg-green-600 hover:bg-green-500 disabled:bg-green-900/30 disabled:text-green-800 text-white text-xs font-semibold rounded-lg transition-all">{cashAccount ? 'Buy' : 'Buy / Long'}</button>
+                            {!cashAccount && <button type="button" disabled={!!refusedShort} title={refusedShort ?? undefined} onClick={() => onChange({ ...ticket, side: 'short' })} className="py-2 bg-red-600 hover:bg-red-500 disabled:bg-red-900/30 disabled:text-red-800 text-white text-xs font-semibold rounded-lg transition-all">Sell / Short</button>}
                         </div>
                     </>
                 )}

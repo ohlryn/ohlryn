@@ -282,6 +282,12 @@ export const getStreamStatus = async (connection: BotConnection, signal?: AbortS
     return normalizeStreamStatuses(response.data);
 };
 
+export const getVenue = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').VenueFacts> => {
+    const api = getApi(connection);
+    const response = await api.get('/venue', { signal });
+    return response.data;
+};
+
 export const getBalance = async (connection: BotConnection, signal?: AbortSignal): Promise<import('../types').AccountBalance | null> => {
     const api = getApi(connection);
     const response = await api.get('/balance', { signal });

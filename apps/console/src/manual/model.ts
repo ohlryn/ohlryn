@@ -127,6 +127,7 @@ export function refusal(
     available: number | null,
     blocks: EntryBlock[] | undefined,
     instrument: string,
+    venue: { unit: string; cashAccount: boolean } = { unit: 'USDT', cashAccount: false },
 ): string | null {
     const block = operatorBlock(blocks, instrument);
     if (block) return `Entries are blocked ${block.ends_at ? `until ${new Date(block.ends_at).toLocaleString()}` : 'until lifted'}${block.reason ? ` (${block.reason})` : ''}`;
@@ -137,9 +138,11 @@ export function refusal(
         return `Below the venue minimum of ${quote.min_quantity} ${base(instrument)}`;
     }
     if (quote?.min_notional != null && figuresNow.notional + 1e-9 < quote.min_notional) {
-        return `Below the venue minimum order value of ${quote.min_notional} USDT`;
+        return `Below the venue minimum order value of ${quote.min_notional}${venue.unit ? ` ${venue.unit}` : ''}`;
     }
-    if (available != null && figuresNow.margin > available) return 'Not enough available margin';
+    if (available != null && figuresNow.margin > available) {
+        return venue.cashAccount ? 'Not enough available cash' : 'Not enough available margin';
+    }
     if (ticket.tpsl) {
         for (const role of ['tp', 'sl'] as const) {
             const levels = ticket.levels.filter(level => level.role === role);

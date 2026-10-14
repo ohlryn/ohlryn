@@ -384,6 +384,57 @@ async def test_unequal_weights_use_allocated_capital(tmp_path, monkeypatch):
         store.close()
 
 
+async def test_a_cash_account_summary_names_its_currency_and_no_short_book(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    import test_live_portfolio as live
+
+    from ohlryn.models.trade import PositionSide
+    from ohlryn.strategy.portfolio import PortfolioWeight
+
+    class LongOnly(live.PortfolioStrategy):
+        can_short = False
+
+        def portfolio_request(self, current_time, instrument_ids):
+            request = super().portfolio_request(current_time, instrument_ids)
+            return replace(request, long_count=2, short_count=0)
+
+        async def portfolio_weights(self, request, instrument_ids):
+            return (
+                PortfolioWeight(live.PAIRS[0], PositionSide.LONG, 0.4),
+                PortfolioWeight(live.PAIRS[1], PositionSide.LONG, 0.6),
+            )
+
+    monkeypatch.setattr(live, "PortfolioStrategy", LongOnly)
+    messages = []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    run = Run(store=store)
+    adapter = notifier(tmp_path, run.clock, messages)
+    adapter.observe_venue("USD", cash_account=True)
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(run.ledger, adapter, {"portfolio": 1}),
+        clock=run.clock,
+    )
+    adapter.observe_orders(run.coordinator.orders)
+    adapter.observe_portfolio_prices(run.venue.get_current_price)
+    try:
+        await run.start()
+        for _ in range(3):
+            await run.tick()
+        run.clock.set(run.now + timedelta(seconds=10))
+        await adapter.process_pending()
+        (summary,) = [m for m in messages if "리밸런싱" in m]
+        assert "목표 40%" in summary and "목표 60%" in summary
+        assert "전략 배정 자본 · 목표 금액" in summary
+        assert "실현손익 0 USD" in summary and "USDT" not in summary
+        assert "숏" not in summary
+    finally:
+        adapter._journal.close()
+        store.close()
+
+
 async def test_stop_during_summary_wait_reports_current_composition_and_current_valuation(tmp_path):
     from ohlryn.live import OrderIntent, StrategyRisk
     from ohlryn.models.trade import OrderType
