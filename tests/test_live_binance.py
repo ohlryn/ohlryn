@@ -51,6 +51,7 @@ from ohlryn.live import (
     TimeInForce,
     UnsupportedOperation,
 )
+from ohlryn.live.exchange.binance import MAX_QUERY_WINDOW_MS
 from ohlryn.models.trade import OrderType
 
 _A_DAY = (datetime(2025, 1, 1, tzinfo=UTC), datetime(2025, 1, 2, tzinfo=UTC))
@@ -1185,11 +1186,12 @@ async def test_a_long_history_is_split_into_windows_the_venue_accepts() -> None:
 
     start = datetime(2025, 1, 1, tzinfo=UTC)
     end = start + timedelta(days=20)
-    client, session = client_with([], [], [])
+    # Each window reads its orders, then the algo orders that fired in it.
+    client, session = client_with([], [], [], [], [], [])
 
     await client.get_orders("BTC/USDT:USDT", start_date=start, end_date=end)
 
-    assert len(session.requests) == 3
+    assert len(session.requests) == 6
     for request in session.requests:
         span = request["params"]["endTime"] - request["params"]["startTime"]
         assert span < timedelta(days=7).total_seconds() * 1000
@@ -1198,11 +1200,15 @@ async def test_a_long_history_is_split_into_windows_the_venue_accepts() -> None:
 async def test_windows_do_not_overlap_or_leave_a_gap() -> None:
     start = datetime(2025, 1, 1, tzinfo=UTC)
     end = start + timedelta(days=20)
-    client, session = client_with([], [], [])
+    client, session = client_with([], [], [], [], [], [])
 
     await client.get_orders("BTC/USDT:USDT", start_date=start, end_date=end)
 
-    bounds = [(r["params"]["startTime"], r["params"]["endTime"]) for r in session.requests]
+    bounds = [
+        (r["params"]["startTime"], r["params"]["endTime"])
+        for r in session.requests
+        if r["url"].endswith("/allOrders")
+    ]
     assert len(bounds) > 1
     for (_, previous_end), (next_start, _) in zip(bounds, bounds[1:], strict=False):
         assert next_start == previous_end + 1
@@ -1244,6 +1250,7 @@ async def test_orders_are_rebuilt_from_fills_when_the_order_read_is_refused() ->
             user_trade(trade_id=1, order_id="7", qty="0.5", price="20000"),
             user_trade(trade_id=2, order_id="7", qty="0.5", price="20100"),
         ],
+        [],
     )
 
     orders = await client.get_orders(
@@ -1256,6 +1263,86 @@ async def test_orders_are_rebuilt_from_fills_when_the_order_read_is_refused() ->
     assert order.order_id == "7"
     assert order.exec_qty == pytest.approx(1.0)
     assert order.avg_price == pytest.approx(20050.0)
+    # A fill row names no client id: who placed it cannot be said.
+    assert not order.authorship_known
+
+
+async def test_an_order_a_fired_algo_order_placed_names_that_algo_order() -> None:
+    """A triggered conditional order is a separate order under the venue's own client id.
+
+    Binance's ``actualOrderId`` is "orderId if triggered" (Query Algo Order), so
+    the fired order of an Ohlryn stop carries the stop's client id as its parent.
+    """
+
+    stop = "oh1_" + "s" * 32
+    client, session = client_with(
+        [
+            order_row(
+                order_id="9001", clientOrderId="venue-child", avg_price="19000", cum_quote="19000"
+            ),
+            order_row(
+                order_id="9002", clientOrderId="web_8f2c1d", avg_price="19000", cum_quote="19000"
+            ),
+        ],
+        [
+            {"algoId": 77, "clientAlgoId": stop, "actualOrderId": "9001", "algoStatus": "FINISHED"},
+            {"algoId": 78, "clientAlgoId": "web_other", "actualOrderId": "", "algoStatus": "NEW"},
+        ],
+    )
+
+    orders = await client.get_orders("BTC/USDT:USDT", *_A_DAY)
+
+    by_id = {order.order_id: order for order in orders}
+    assert by_id["9001"].parent_client_order_id == stop
+    assert by_id["9002"].parent_client_order_id == ""
+    assert all(order.authorship_known for order in orders)
+    assert session.requests[1]["url"].endswith("/fapi/v1/allAlgoOrders")
+    assert session.params_at(1)["limit"] == 1000
+    # A stop placed days before the window can fire inside it: its parent is
+    # looked for over the longest span the venue serves, back from the window's end.
+    algo, orders = session.params_at(1), session.params_at(0)
+    assert algo["endTime"] == orders["endTime"]
+    assert algo["startTime"] == orders["endTime"] - MAX_QUERY_WINDOW_MS
+
+
+@pytest.mark.parametrize(
+    "algo_answer",
+    [
+        error(-1000, "An unknown error occurred while processing the request."),
+        [{"algoId": n, "clientAlgoId": f"c{n}", "actualOrderId": ""} for n in range(1000)],
+    ],
+    ids=["refused", "a full page"],
+)
+async def test_orders_whose_fired_parents_cannot_all_be_read_have_no_known_author(
+    algo_answer,
+) -> None:
+    client, _ = client_with(
+        [
+            order_row(
+                order_id="9001", clientOrderId="venue-child", avg_price="19000", cum_quote="19000"
+            )
+        ],
+        algo_answer,
+    )
+
+    (order,) = await client.get_orders("BTC/USDT:USDT", *_A_DAY)
+
+    assert not order.authorship_known
+
+
+async def test_completing_a_liquidation_from_its_fills_keeps_it_the_venues() -> None:
+    """Only the fill figures come from the trades; who placed the order stays."""
+
+    client, _ = client_with(
+        [order_row(order_id="5", status="FILLED", executed_qty="1.0", type="LIQUIDATION")],
+        [user_trade(trade_id=1, order_id="5", qty="1.0", price="20000")],
+        [],
+    )
+
+    (order,) = await client.get_orders("BTC/USDT:USDT", *_A_DAY)
+
+    assert order.created_by == "LIQUIDATION"
+    assert order.avg_price == pytest.approx(20000.0)
 
 
 # ---------------------------------------------------------------------------
@@ -1555,6 +1642,7 @@ async def test_orders_missing_their_fill_figures_are_completed_in_one_extra_call
             user_trade(trade_id=1, order_id="1", qty="1.0", price="20000"),
             user_trade(trade_id=2, order_id="2", qty="2.0", price="21000"),
         ],
+        [],
     )
 
     orders = await client.get_orders(
@@ -1566,8 +1654,9 @@ async def test_orders_missing_their_fill_figures_are_completed_in_one_extra_call
     by_id = {order.order_id: order for order in orders}
     assert by_id["1"].avg_price == pytest.approx(20000.0)
     assert by_id["2"].avg_price == pytest.approx(21000.0)
-    # One allOrders read plus one userTrades read, not one read per order.
-    assert len(session.requests) == 2
+    # One allOrders read plus one userTrades read, not one read per order
+    # (and the window's one allAlgoOrders read).
+    assert len(session.requests) == 3
 
 
 async def test_completing_an_order_keeps_its_own_identity_and_type() -> None:
@@ -2261,6 +2350,7 @@ async def test_reported_times_are_timezone_aware_and_in_utc() -> None:
 
     client, _ = client_with(
         [order_row(order_id="1", status="FILLED", executed_qty="1.0", avg_price="20000")],
+        [],
         [funding_income()],
     )
 

@@ -455,3 +455,10 @@ def test_an_entry_lead_that_cannot_mean_anything_is_refused(
 
     with pytest.raises(LiveConfigError, match=message):
         _resolved(tmp_path, entry_lead_seconds=lead)
+
+
+def test_the_manual_owner_is_not_a_strategy_id_a_config_may_declare(tmp_path: Path) -> None:
+    """An operator's own holdings are kept under it; a strategy there would share them."""
+
+    with pytest.raises(LiveConfigError, match="reserved for the operator's manual holdings"):
+        _resolved(tmp_path, id="manual")

@@ -396,7 +396,8 @@ Absence from an open-order snapshot is not terminal evidence. `recover()`는 소
 ## Position reconciliation
 
 거래소는 계좌 actual state의 정본으로 남습니다. ledger는 strategy attribution에만
-정본이며 advisory residual `Q_external = Q_exchange - ΣQ_strategy`를 보고합니다. residual이
+정본이며 advisory residual `Q_external = Q_exchange - ΣQ_strategy - Q_manual`을 보고합니다.
+`Q_manual`은 운영자가 예약 owner `manual` 아래에 자기 몫으로 둔 수량입니다. residual이
 0이 아니어도 external/manual 주문·포지션을 adopt·cancel·replace·flatten하지 않으며,
 그 사실만으로 tick이나 routing을 halt하지 않습니다.
 

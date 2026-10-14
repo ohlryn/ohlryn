@@ -45,6 +45,19 @@ from ohlryn.models.trade import OrderType
 logger = logging.getLogger(__name__)
 
 
+def _order_type(value: str) -> tuple[OrderType, str]:
+    """An order type, and who placed it when the type says so.
+
+    A liquidation order is typed ``LIQUIDATION`` -- the venue's order, not
+    the account holder's. It closes at market, so it is read as one and
+    marked, rather than refused and its fill lost from the stream.
+    """
+
+    if value == "LIQUIDATION":
+        return OrderType.MARKET, "LIQUIDATION"
+    return OrderType(value), ""
+
+
 def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
     """Read one ``ORDER_TRADE_UPDATE`` ``o`` object into an order.
 
@@ -59,12 +72,14 @@ def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
     last_fill_qty = _float_field(order_data, "l")
     last_fill_price = _float_field(order_data, "L")
     last_fill_commission = _float_field(order_data, "n")
+    order_type, created_by = _order_type(order_data["o"])
     return ExchangeOrder(
         order_id=str(order_data["i"]),
         client_order_id=str(order_data["c"]),
         symbol=order_data["s"],
         status=OrderStatus(order_data["X"]),
-        type=OrderType(order_data["o"]),
+        type=order_type,
+        created_by=created_by,
         side=OrderSide(order_data["S"]),
         position_side=ExchangePositionSide(order_data.get("ps") or "BOTH"),
         price=_float_field(order_data, "p"),

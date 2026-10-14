@@ -1,5 +1,5 @@
 import { create } from 'zustand';
-import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance } from '../types';
+import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance, ManualSummary, EntryBlock } from '../types';
 import { getBots, getBotDetail, controlBot, controlTrader, getCandles, getCandlesPeriod, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
 import { useConnectionStore } from './connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
@@ -23,6 +23,10 @@ export interface ConnectionStatus {
 export interface AccountSummary {
     account_balance: AccountBalance | null;
     open_position_count: number | null;
+    /** The operator's own holdings on this account, apart from every strategy. */
+    manual?: ManualSummary | null;
+    /** Entry blocks in force or scheduled on this bot. */
+    entry_blocks?: EntryBlock[];
 }
 
 interface BotState {
@@ -56,7 +60,8 @@ interface BotState {
     cancelInflight: () => void;
     startBot: (connectionId: string) => Promise<void>;
     stopBot: (connectionId: string) => Promise<void>;
-    closePosition: (connectionId: string, pair: string, strategyId?: string) => Promise<void>;
+    /** Resolves to whether the close went through; a failure is in `commands`. */
+    closePosition: (connectionId: string, pair: string, strategyId?: string) => Promise<boolean>;
     cancelAllOrders: (connectionId: string) => Promise<void>;
     cancelPairOrders: (connectionId: string, pair: string, strategyId?: string) => Promise<void>;
     cancelOrder: (connectionId: string, pair: string, ids: { client_order_id?: string; order_id?: string }) => Promise<void>;
@@ -189,6 +194,8 @@ export const useBotStore = create<BotState>((set, get) => ({
                     {
                         account_balance: data.account_balance ?? null,
                         open_position_count: data.open_position_count === undefined ? 0 : data.open_position_count,
+                        manual: data.manual ?? null,
+                        entry_blocks: data.entry_blocks ?? [],
                     },
                 );
             } catch (err) {
@@ -362,10 +369,10 @@ export const useBotStore = create<BotState>((set, get) => ({
 
     closePosition: async (connectionId: string, pair: string, strategyId?: string) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
-        if (!conn) return;
+        if (!conn) return false;
         // The strategy is the position's owner, not the screen's: the screen stays
         // on what it shows and is refreshed in place.
-        await runCommand(commandKey.closePosition(pair, strategyId), async () => {
+        return runCommand(commandKey.closePosition(pair, strategyId), async () => {
             await controlBot(conn, pair, 'close_position', strategyId);
             await refreshScreen(connectionId);
         });

@@ -146,6 +146,9 @@ def _driver(frame):
     driver._capital_basis_at = None
     driver._universe_snapshot_identity = {}
     driver._instrument_universe = None
+    driver._candle = timedelta(minutes=15)
+    driver._signals = {}
+    driver._held = {}
     return driver
 
 

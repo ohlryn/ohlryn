@@ -451,7 +451,9 @@ order stays owned until a later terminal observation confirms its outcome.
 
 The exchange remains authoritative for the account's actual state. The ledger
 is authoritative only for strategy attribution and reports the advisory
-residual `Q_external = Q_exchange - ΣQ_strategy`. A non-zero residual never
+residual `Q_external = Q_exchange - ΣQ_strategy - Q_manual`, where `Q_manual`
+is what the operator holds as their own under the reserved owner `manual`. A
+non-zero residual never
 adopts, cancels, replaces, or flattens an external/manual order or position and
 never halts ticks or routing by itself.
 

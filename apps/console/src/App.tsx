@@ -8,6 +8,7 @@ import { Strategy } from './pages/Strategy';
 import { Logs } from './pages/Logs';
 import { Universe } from './pages/Universe';
 import { Navbar } from './components/Navbar';
+import { ManualTrading } from './manual/ManualTrading';
 
 function App() {
   return (
@@ -23,6 +24,7 @@ function App() {
             <Route path="/logs/:connectionId" element={<Logs />} />
             <Route path="/bots/:connectionId" element={<ConnectionDetail />} />
             <Route path="/bot/:connectionId/:pair" element={<BotDetail />} />
+            <Route path="/manual/:connectionId" element={<ManualTrading />} />
             <Route path="/universe/:connectionId" element={<Universe />} />
           </Routes>
         </div>

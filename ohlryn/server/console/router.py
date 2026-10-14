@@ -27,7 +27,7 @@ import inspect
 import logging
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -36,11 +36,11 @@ from fastapi import APIRouter, HTTPException, Query
 
 from ohlryn.application.live.bot_config import load_bot_document, load_live_document
 from ohlryn.application.live.capital import read_account_capital, read_capital_page
-from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.config import MANUAL_OWNER, load_live_run_config
 from ohlryn.application.live.observation import Availability, ObservationValue, ProcessStatus
 from ohlryn.application.live.performance import read_funding_availability
 from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
-from ohlryn.application.live.trade_store import read_live_trade_snapshot
+from ohlryn.application.live.trade_store import read_live_trade_snapshot, read_manual_risk_events
 from ohlryn.data import parse_timeframe
 from ohlryn.live import is_compact_grid_order_id
 from ohlryn.reference import build_reference_identity
@@ -95,6 +95,24 @@ def _unavailable(section: str, reason: str) -> HTTPException:
     return HTTPException(
         503, detail={"availability": "unavailable", "section": section, "reason": reason}
     )
+
+
+async def _asked_of_the_venue(section: str, answer: Awaitable[Any]) -> Any:
+    """A venue read for the operator screen; its failure is the venue's, said as such.
+
+    An instrument the venue does not list, a timeframe it does not serve or a
+    network failure is no fault of this server, and a bare 500 would not let
+    the screen tell "no data" from "broken".
+    """
+
+    try:
+        return await answer
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.warning("%s: the venue could not answer", section, exc_info=True)
+        # The venue's own message can carry its request or response; it stays in the log.
+        raise _unavailable(section, f"venue-error:{type(exc).__name__}") from None
 
 
 def _epoch_to_utc(value: int, *, field: str) -> datetime:
@@ -200,6 +218,7 @@ class _Runtime:
         market: Any = None,
         analyzed_rows: AnalyzedRows | None = None,
         live_path: Path | None = None,
+        manual_market: Any = None,
     ):
         # Both halves, when the run was given both. Reading only the strategy
         # document would refuse here for a bot whose venue and runtime live in a
@@ -227,6 +246,7 @@ class _Runtime:
         self._current = current
         # Asked, not published. The app refuses to serve this screen without it.
         self._analyzed_rows = analyzed_rows
+        self._manual_market = manual_market
 
     async def operator(self):
         """The run's operator document, or None before it has completed a tick.
@@ -441,6 +461,10 @@ class _Runtime:
             ]
         except (OSError, sqlite3.DatabaseError, ValueError):
             raise _unavailable("trades", "artifact-unreadable") from None
+        # The operator's own holdings are not a strategy's trades: they stay
+        # out of every position, history and performance figure here and are
+        # shown on their own (`manual`).
+        rows = [row for row in rows if row[0].strategy_id != MANUAL_OWNER]
         return _matching(
             rows,
             pair=pair,
@@ -619,6 +643,10 @@ class _Runtime:
                         prices[(strategy.strategy_id, instrument.instrument_id)] = (
                             instrument.current_price.value
                         )
+        # The operator's own holdings are counted on their own (`manual`).
+        strategies = (
+            None if strategies is None else [s for s in strategies if s.strategy_id != MANUAL_OWNER]
+        )
         positions = {
             (s.strategy_id, p.instrument_id): p for s in strategies or () for p in s.positions
         }
@@ -670,7 +698,27 @@ class _Runtime:
         ):
             account = _balance(market_snapshot.account.value)
         end = process.stopped_at or datetime.now(UTC)
+        manual = None if operator is None else operator.get("manual")
         return {
+            "manual": None
+            if manual is None
+            else {
+                "positions": len(manual.get("holdings", [])),
+                "orders": len(manual.get("orders", [])),
+                "review": len(manual.get("residuals", [])),
+                "sl_risk": sum(
+                    max(holding["risk"]["amount"] or 0.0, 0.0)
+                    for holding in manual.get("holdings", [])
+                    if holding.get("risk")
+                ),
+            },
+            "entry_blocks": []
+            if operator is None
+            else [
+                block
+                for block in operator.get("entry_blocks", [])
+                if block.get("status") in ("active", "scheduled")
+            ],
             "bots": bots,
             "streams": operator_streams(operator) if operator else [],
             "account_balance": account,
@@ -679,6 +727,31 @@ class _Runtime:
             else None,
             "uptime_seconds": max(0, (end - process.started_at).total_seconds()),
         }
+
+    def manual_market(self):
+        market = self._manual_market
+        if market is None:
+            raise _unavailable("manual", "manual-market-unavailable")
+        return market
+
+    async def entry_blocks(self):
+        document = await self.operator()
+        if document is None:
+            raise _unavailable("entry_blocks", "runtime-not-observed")
+        return document.get("entry_blocks", [])
+
+    async def manual(self):
+        """The operator's own holdings and the unexplained differences, as the run saw them.
+
+        Read from the run's operator document. Before the run first writes it
+        there is nothing to show, and that is said rather than shown as empty.
+        """
+
+        document = await self.operator()
+        section = None if document is None else document.get("manual")
+        if section is None:
+            raise _unavailable("manual", "runtime-not-observed")
+        return section
 
 
 def create_router(
@@ -704,12 +777,79 @@ def create_router(
         registered.market,
         registered.analyzed_rows,
         live_path=live_path,
+        manual_market=registered.manual_market,
     )
     router = APIRouter(prefix="/api/v1/console")
 
     @router.get("/bots")
     async def bots():
         return await runtime.dashboard()
+
+    @router.get("/manual")
+    async def manual():
+        return await runtime.manual()
+
+    @router.get("/manual/instruments")
+    async def manual_instruments(
+        q: str = Query("", max_length=64), limit: int = Query(30, ge=1, le=200)
+    ):
+        return await runtime.manual_market().search(q, limit)
+
+    @router.get("/manual/quote")
+    async def manual_quote(instrument: str = Query(..., min_length=1, max_length=64)):
+        market = runtime.manual_market()
+        return await _asked_of_the_venue("manual_quote", market.quote(instrument))
+
+    @router.get("/manual/candles")
+    async def manual_candles(
+        instrument: str = Query(..., min_length=1, max_length=64),
+        timeframe: str = Query("1h", pattern=r"^[1-9][0-9]*[mhdw]$"),
+        limit: int = Query(300, ge=1, le=1000),
+    ):
+        market = runtime.manual_market()
+        return await _asked_of_the_venue(
+            "manual_candles", market.candles(instrument, timeframe, limit)
+        )
+
+    @router.get("/manual/risk")
+    async def manual_risk(position_id: int = Query(..., ge=1)):
+        """One manual holding's risk at every change, open or closed."""
+
+        return await read_manual_risk_events(
+            runtime.directory / "trades.db", position_id=position_id
+        )
+
+    @router.get("/manual/history")
+    async def manual_history():
+        """Every manual holding that has closed, summarised from its risk events."""
+
+        events = await read_manual_risk_events(runtime.directory / "trades.db")
+        by_position: dict[int, list[dict[str, Any]]] = {}
+        for event in events:
+            by_position.setdefault(event["position_id"], []).append(event)
+        closed = []
+        for position_id, history in by_position.items():
+            last = history[-1]
+            if last["kind"] != "closed":
+                continue
+            risks = [e["risk_pct_capital"] for e in history if e["risk_pct_capital"] is not None]
+            closed.append(
+                {
+                    "position_id": position_id,
+                    "instrument_id": last["symbol"],
+                    "side": last["side"],
+                    "opened_at": history[0]["at"],
+                    "closed_at": last["at"],
+                    "closed_by": last["cause"],
+                    "max_risk_pct_capital": max(risks, default=None),
+                    "events": len(history),
+                }
+            )
+        return sorted(closed, key=lambda row: row["closed_at"], reverse=True)
+
+    @router.get("/entry_blocks")
+    async def entry_blocks():
+        return await runtime.entry_blocks()
 
     @router.get("/balance")
     async def balance():
@@ -983,8 +1123,32 @@ def create_router(
         if len(owned) > 1:
             raise _unavailable("position", "ambiguous-strategy-positions")
         orders = await runtime.active_orders(symbol, strategy.strategy_id)
-        observed = runtime.operator_strategy(await runtime.operator(), strategy.strategy_id)
+        document = await runtime.operator()
+        observed = runtime.operator_strategy(document, strategy.strategy_id)
+        signal = next(
+            (
+                instrument.get("signal")
+                for instrument in (observed or {}).get("instruments", [])
+                if instrument.get("instrument_id") == symbol
+            ),
+            None,
+        )
+        manual = (document or {}).get("manual") or {}
         return {
+            "signal": signal,
+            "manual_position": next(
+                (h for h in manual.get("holdings", []) if h.get("instrument_id") == symbol), None
+            ),
+            "entry_blocks": [
+                block
+                for block in (document or {}).get("entry_blocks", [])
+                if block.get("status") in ("active", "scheduled")
+                and (
+                    block["scope"] == "bot"
+                    or (block["scope"] == "instrument" and block["target"] == symbol)
+                    or (block["scope"] == "strategy" and block["target"] == strategy.strategy_id)
+                )
+            ],
             "status": status,
             "position": owned[0] if owned else None,
             "active_orders": [

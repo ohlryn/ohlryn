@@ -3,6 +3,8 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
+from ohlryn.models.trade import PositionEffect
+
 
 @dataclass(frozen=True)
 class ObservedCosts:
@@ -60,6 +62,22 @@ def _risk(trade) -> dict[str, float | None]:
     }
 
 
+def _origin(order) -> str:
+    """Who decided an order: the operator from this screen, or the strategy's signal."""
+
+    return "operator" if (order.tag or "").startswith("operator_") else "signal"
+
+
+def origins(trade) -> dict[str, str | None]:
+    """Who opened a trade and, once it is closed, who closed it."""
+
+    closing = [o for o in trade.orders if o.position_effect is PositionEffect.CLOSE]
+    return {
+        "entry_origin": _origin(trade.orders[0]) if trade.orders else None,
+        "exit_origin": _origin(closing[-1]) if closing and not trade.is_open else None,
+    }
+
+
 def trade_history(trade, cost):
     known = cost.commission is not None and cost.funding is not None
     total_costs = cost.commission + cost.funding if known else None
@@ -79,6 +97,7 @@ def trade_history(trade, cost):
         "pnl": trade.pnl,
         "pnl_pct": trade.pnl_pct,
         "exit_reason": trade.get_custom_data("exit_tag"),
+        **origins(trade),
         "leverage": trade.leverage,
         "is_open": trade.is_open,
         "fees": cost.commission,
@@ -132,6 +151,7 @@ def position(trade, mark, cost):
         "custom_data": trade.custom_data or None,
         "is_managed": trade.strategy_id is not None,
         "strategy_id": trade.strategy_id,
+        **origins(trade),
         **_risk(trade),
     }
 

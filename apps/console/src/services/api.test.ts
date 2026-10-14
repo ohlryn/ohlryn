@@ -1,7 +1,7 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, deleteManualCashFlowWindow, getCandlesPeriod } from './api';
+import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, deleteManualCashFlowWindow, getCandlesPeriod, adoptResidual, releaseManual, sendManualOrder, getManual, getManualQuote, getManualCandles, getEntryBlocks, setManualExit, removeManualExit, watchInstrument, cancelManualOrder, blockEntries, liftEntryBlock } from './api';
 
 const connection = { id: 'surface-test', name: 'Bot A', url: 'http://localhost:18010', username: 'operator', password: 'fixture' };
 const adapter = axios.defaults.adapter;
@@ -162,4 +162,66 @@ it('기간 캔들 요청에 새 서버가 {candles, truncated}로 답하면 그�
     const result = await getCandlesPeriod(connection, 'BTC/USDT:USDT', 0, 100);
 
     expect(result).toEqual(body);
+});
+
+it('수동 보유분은 콘솔 표면에서 읽고, 명령은 manual owner 이름으로 엔진 inbox에 보낸다', async () => {
+    const writes: Record<string, unknown>[] = [];
+    const reads: string[] = [];
+    axios.defaults.adapter = async config => {
+        if (config.method === 'post') { writes.push(JSON.parse(config.data)); return receipt(config); }
+        reads.push(`${config.baseURL}${config.url}`);
+        return reply(config, { owner: 'manual', instruments: [], observed_at: null, holdings: [], residuals: [] });
+    };
+
+    await getManual(connection);
+    // 2026-10-13 PAXG: 화면이 본 부호 있는 차이를 그대로 등록한다.
+    await adoptResidual(connection, 'PAXG/USDT:USDT', 0.002);
+    await adoptResidual(connection, 'BTC/USDT:USDT', -0.5);
+    await releaseManual(connection, 'PAXG/USDT:USDT');
+    await sendManualOrder(connection, 'PAXG/USDT:USDT', { action: 'manual_entry', side: 'long', amount: 0.01 });
+
+    expect(reads).toEqual([connection.url + '/api/v1/console/manual']);
+    writes.forEach(write => { expect(typeof write.request_id).toBe('string'); delete write.request_id; });
+    expect(writes).toEqual([
+        { action: 'adopt_residual', instrument_id: 'PAXG/USDT:USDT', side: 'long', amount: 0.002 },
+        { action: 'adopt_residual', instrument_id: 'BTC/USDT:USDT', side: 'short', amount: 0.5 },
+        { action: 'release_manual', instrument_id: 'PAXG/USDT:USDT' },
+        { action: 'manual_entry', instrument_id: 'PAXG/USDT:USDT', side: 'long', amount: 0.01, strategy_id: 'manual' },
+    ]);
+});
+
+it('수동 거래 화면의 읽기는 쿼리로 종목을 넘기고, 단계·관심·금지 명령은 서버가 받는 필드만 싣는다', async () => {
+    const writes: Record<string, unknown>[] = [];
+    const reads: { url: string; params: unknown }[] = [];
+    axios.defaults.adapter = async config => {
+        if (config.method === 'post') { writes.push(JSON.parse(config.data)); return receipt(config); }
+        reads.push({ url: `${config.baseURL}${config.url}`, params: config.params });
+        return reply(config, []);
+    };
+
+    await getManualQuote(connection, 'SOL/USDT:USDT');
+    await getManualCandles(connection, 'SOL/USDT:USDT', '4h', 300);
+    await getEntryBlocks(connection);
+    await setManualExit(connection, 'SOL/USDT:USDT', { exit_id: 'e1', role: 'tp', kind: 'limit', price: 120, size: 0.5 });
+    await removeManualExit(connection, 'SOL/USDT:USDT', 'e1');
+    await watchInstrument(connection, 'ETH/USDT:USDT', false);
+    await cancelManualOrder(connection, 'oh1_a');
+    await blockEntries(connection, { scope: 'bot', duration_seconds: 3600, cancel_pending: true, include_operator: false });
+    await liftEntryBlock(connection, 3);
+
+    const console = connection.url + '/api/v1/console';
+    expect(reads).toEqual([
+        { url: `${console}/manual/quote`, params: { instrument: 'SOL/USDT:USDT' } },
+        { url: `${console}/manual/candles`, params: { instrument: 'SOL/USDT:USDT', timeframe: '4h', limit: 300 } },
+        { url: `${console}/entry_blocks`, params: undefined },
+    ]);
+    writes.forEach(write => { delete write.request_id; });
+    expect(writes).toEqual([
+        { action: 'manual_exit_set', instrument_id: 'SOL/USDT:USDT', exit_id: 'e1', role: 'tp', kind: 'limit', price: 120, size: 0.5 },
+        { action: 'manual_exit_remove', instrument_id: 'SOL/USDT:USDT', exit_id: 'e1' },
+        { action: 'manual_watch', instrument_id: 'ETH/USDT:USDT', watch: false },
+        { action: 'cancel_order', strategy_id: 'manual', client_order_id: 'oh1_a' },
+        { action: 'block_entries', scope: 'bot', duration_seconds: 3600, cancel_pending: true, include_operator: false },
+        { action: 'lift_entry_block', block_id: 3 },
+    ]);
 });

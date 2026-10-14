@@ -76,6 +76,7 @@ def create_app(
     current: OperatorDocumentSource | None = None,
     analyzed_rows: Callable[..., list[dict[str, Any]] | None] | None = None,
     operator_commands: Callable[[str], Awaitable[None]] | None = None,
+    manual_market: Any = None,
 ) -> FastAPI:
     """Create an observation API, with separately opted-in operator commands.
 
@@ -154,6 +155,7 @@ def create_app(
         market,
         current=current,
         analyzed_rows=analyzed_rows,
+        manual_market=manual_market,
     )
     app = FastAPI(title="Ohlryn observation API", version="1")
     app.state.served_runtime = runtime

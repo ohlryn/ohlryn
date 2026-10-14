@@ -1,6 +1,7 @@
 """Local PTY fixture; never reaches a venue or canonical data directory."""
 
 import logging
+import signal
 import sys
 from pathlib import Path
 
@@ -13,6 +14,10 @@ from ohlryn.acquisition import AcquisitionError
 from ohlryn.acquisition.control import observe, pause
 from ohlryn.cli import main
 
+# A shell that starts a job in the background starts it with SIGINT ignored, and
+# this probe would inherit that; a terminal's Ctrl-C reaches a program that has
+# the default handler, so that is what it gets here.
+signal.signal(signal.SIGINT, signal.default_int_handler)
 root = Path(sys.argv[1])
 logging.getLogger().handlers = [RichHandler(console=Console(file=sys.stderr))]
 

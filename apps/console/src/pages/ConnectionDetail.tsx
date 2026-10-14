@@ -3,13 +3,14 @@ import { useEffect } from 'react';
 import { useBotStore } from '../store/botStore';
 import { useConnectionStore } from '../store/connectionStore';
 import { BotCard } from '../components/BotCard';
+import { ManualStrip } from '../components/ManualStrip';
 import { botDetailRoute } from '../utils/botRoute';
 import { ArrowLeft, RefreshCw, BarChart3 } from 'lucide-react';
 
 export const ConnectionDetail = () => {
     const { connectionId } = useParams<{ connectionId: string }>();
     const navigate = useNavigate();
-    const { bots, fetchBots, connectionStatuses, isLoading } = useBotStore();
+    const { bots, fetchBots, connectionStatuses, accountSummaries, isLoading } = useBotStore();
     const { connections } = useConnectionStore();
 
     const connection = connections.find(c => c.id === connectionId);
@@ -65,6 +66,13 @@ export const ConnectionDetail = () => {
                         <RefreshCw className={`w-5 h-5 text-gray-400 ${isLoading ? 'animate-spin' : ''}`} />
                     </button>
                 </div>
+            </div>
+
+            <div className="mb-5">
+                <ManualStrip
+                    summary={connectionId ? accountSummaries[connectionId]?.manual : null}
+                    onOpen={() => navigate(`/manual/${connectionId}`)}
+                />
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">

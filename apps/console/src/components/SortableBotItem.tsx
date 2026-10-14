@@ -1,6 +1,6 @@
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
-import { GripVertical } from 'lucide-react';
+import { Ban, GripVertical } from 'lucide-react';
 import clsx from 'clsx';
 import type { Position } from '../types';
 
@@ -11,6 +11,8 @@ interface SortableBotItemProps {
     isSelected: boolean;
     isRunning: boolean;
     position?: Position;
+    /** An entry block holds back this strategy's new entries now. */
+    entriesBlocked?: boolean;
     onClick: () => void;
 }
 
@@ -21,6 +23,7 @@ export const SortableBotItem = ({
     isSelected,
     isRunning,
     position,
+    entriesBlocked = false,
     onClick,
 }: SortableBotItemProps) => {
     const {
@@ -89,6 +92,7 @@ export const SortableBotItem = ({
 
             {/* PnL & Status */}
             <span className="flex items-center gap-2 shrink-0">
+                {entriesBlocked && <Ban className="w-3.5 h-3.5 text-orange-300" aria-label="Entries blocked" />}
                 {position && (
                     <span className={clsx(
                         "text-xs font-mono font-medium px-2 py-0.5 rounded",

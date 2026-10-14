@@ -67,6 +67,7 @@ from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.grid_state import grid_attempt_record
 from ohlryn.application.live.handler import CancelOrder, LiveContext, OrderCommand, SubmitOrder
 from ohlryn.application.live.monitoring import StrategyMarketState
+from ohlryn.application.live.position_ledger import NET_TOLERANCE
 from ohlryn.application.live.selection_state import load_selection, save_selection
 from ohlryn.application.live.shared_config import (
     PROTECTIVE_PLACEMENTS,
@@ -226,6 +227,9 @@ _TAKE_PROFIT = "tp"
 _ADJUST = "adj"
 _GRID = "g"
 _VENUE_TAKE_PROFIT = "vtp"
+#: The venue target last placed smaller than the position because another owner
+#: leaned the other way on the account. Only that one is grown back.
+_VENUE_TAKE_PROFIT_CUT_DOWN = "live_venue_take_profit_cut_down"
 _ENTRIES = frozenset({_ENTRY_LONG, _ENTRY_SHORT})
 
 #: How long an entry the venue refused waits before it is placed again: the
@@ -405,6 +409,12 @@ class LiveStrategyDriver:
         # has actually been reached.
         self._analyzed_through: dict[str, datetime] = {}
         self._decided_through: dict[str, datetime] = {}
+        # What each instrument's last decided candle asked for and the entry
+        # orders it produced, for the operator screen. Not restored: after a
+        # restart it is honestly unknown until the next candle is decided.
+        self._signals: dict[str, dict[str, Any]] = {}
+        # Why the runner held back an entry this driver asked for, by its id.
+        self._held: dict[str, str] = {}
         # A resting grid is reconciled once per completed primary candle.
         # Keep this separate from signal decisions, which may be deferred by
         # an outstanding order while the grid can still be reconciled.
@@ -2066,6 +2076,90 @@ class LiveStrategyDriver:
             else self._capital_basis_at.isoformat(),
         }
 
+    def note_held(self, client_order_id: str, reason: str) -> None:
+        """The runner held back this entry; the signal state says why."""
+
+        if len(self._held) > 1000:
+            self._held.clear()
+        self._held[client_order_id] = reason
+
+    def _record_signal(
+        self,
+        symbol: str,
+        row: Mapping[str, Any],
+        position: Trade | None,
+        closed_at: datetime,
+        commands: Sequence[OrderCommand],
+    ) -> None:
+        sides = list(
+            entry_signals(
+                enter_long=_flag(row, "enter_long"),
+                enter_short=_flag(row, "enter_short"),
+                can_short=self._strategy.can_short,
+            )
+        )
+        entries = [
+            command.intent
+            for command in commands
+            if isinstance(command, SubmitOrder)
+            and command.intent.logical_risk is StrategyRisk.INCREASE
+        ]
+        self._signals[symbol] = {
+            "closed_at": closed_at,
+            "decision": None if not sides else "long" if sides[0] is PositionSide.LONG else "short",
+            "in_position": position is not None,
+            "entries": [
+                (intent.client_order_id, intent.side, intent.price, intent.order_type)
+                for intent in entries
+            ],
+        }
+
+    def signal_observation(self, context: LiveContext, symbol: str) -> dict[str, Any]:
+        """What the last decided candle asked for here, and what came of it."""
+
+        candle = self._candle
+        recorded = self._signals.get(symbol)
+        if recorded is None:
+            return {"state": "unknown", "next_decision_at": None}
+        closed_at = recorded["closed_at"]
+        result, reason, plan = "none", None, None
+        if recorded["decision"] is None:
+            result = "none"
+        elif recorded["in_position"]:
+            result = "already_in_position"
+        elif not recorded["entries"]:
+            result, reason = "no_order", "the strategy declined or could not size the entry"
+        else:
+            client_id, side, price, order_type = recorded["entries"][-1]
+            order = context.order_book.get(client_id)
+            if order is None:
+                held = self._held.get(client_id)
+                result, reason = ("held", held) if held else ("not_sent", None)
+            elif order.cumulative_filled_quantity > 0:
+                result = "filled"
+            elif order.status is ExecutionStatus.REJECTED:
+                result = "rejected"
+            elif order.status.is_terminal:
+                result = "expired"
+            else:
+                result = "working"
+                if price is not None:
+                    plan = {
+                        "side": "long" if side is OrderSide.BUY else "short",
+                        "price": price,
+                        "order_type": order_type.value,
+                        "valid_until": (closed_at + candle).isoformat(),
+                    }
+        return {
+            "state": "known",
+            "closed_at": closed_at.isoformat(),
+            "decision": recorded["decision"],
+            "result": result,
+            "reason": reason,
+            "plan": plan,
+            "next_decision_at": (closed_at + candle).isoformat(),
+        }
+
     def operator_observation(self, context: LiveContext) -> dict[str, Any]:
         """Publish the actual strategy instances and which instruments hold analysis.
 
@@ -2101,6 +2195,7 @@ class LiveStrategyDriver:
             instrument: dict[str, Any] = {
                 "instrument_id": instrument_id,
                 "analyzed": view is not None and view.has_analyzed(instrument_id, timeframe),
+                "signal": self.signal_observation(context, instrument_id),
             }
             strategy = self._strategy_by_instrument[instrument_id]
             if strategy is not self._default_strategy:
@@ -3682,6 +3777,7 @@ class LiveStrategyDriver:
         else:
             self._reasked.setdefault(symbol, set()).add(refused)
         commands = await self._decide(context, symbol, row, position, closed_at)
+        self._record_signal(symbol, row, position, closed_at, commands)
         if symbol not in self._working and not self._in_lead_window(self._candle):
             # A candle decided early was decided on a bar still being written.
             # Leaving the cursor where it was is what lets the same candle be
@@ -4128,6 +4224,39 @@ class LiveStrategyDriver:
         """Preserve the existing target replacement policy outside this SL change."""
 
         wanted = f"{level:.10g}"
+        resting = self._resting_protective(context, symbol, _VENUE_TAKE_PROFIT)
+        # Withdrawn first and only then replaced, never with a replacement
+        # resting beside it: a target larger than may now be sent -- reduce-only
+        # over what the account holds on that side reaches into another owner's
+        # quantity or is refused -- and an untouched one at this level that was
+        # cut down while another owner leaned the other way, so it grows back
+        # when that owner is gone. Any other target keeps its size, as before.
+        cut_down = position.get_custom_data(_VENUE_TAKE_PROFIT_CUT_DOWN)
+        stale = [
+            order
+            for order in resting
+            if (remaining := quantity_difference(order.amount, order.cumulative_filled_quantity))
+            > amount + NET_TOLERANCE
+            or (
+                order.client_order_id == cut_down
+                and order.cumulative_filled_quantity <= NET_TOLERANCE
+                and order.price is not None
+                and f"{order.price:.10g}" == wanted
+                and remaining + NET_TOLERANCE < amount
+            )
+        ]
+        if stale:
+            return tuple(
+                CancelOrder(order.client_order_id)
+                for order in stale
+                if order.status is not ExecutionStatus.CANCEL_PENDING
+            )
+        closing = context.ledger.net(symbol) * position.side.value
+        if closing <= NET_TOLERANCE:
+            # Every unit this strategy holds is offset on the account by an owner
+            # leaning the other way: there is nothing a reduce-only order could
+            # reduce, which is not a venue minimum to report.
+            return ()
         # ``amount`` is already what the venue will be sent
         # (`_venue_take_profit_quantity`). The order is reduce-only, which the
         # venue exempts from its minimum order value, so only a quantity below
@@ -4143,7 +4272,6 @@ class LiveStrategyDriver:
             short=shortfall(context.market, symbol, amount, level) is Shortfall.QUANTITY,
         ):
             return ()
-        resting = self._resting_protective(context, symbol, _VENUE_TAKE_PROFIT)
         at_wanted = [
             order
             for order in resting
@@ -4163,6 +4291,9 @@ class LiveStrategyDriver:
             )
             if identity is None:
                 return ()
+            if closing + NET_TOLERANCE < position.current_amount:
+                position.set_custom_data(_VENUE_TAKE_PROFIT_CUT_DOWN, identity)
+                await context.store.save_trade(position)
             return self._submit(
                 context,
                 symbol=symbol,
@@ -4238,7 +4369,9 @@ class LiveStrategyDriver:
             position.set_custom_data("take_profit_fill_lifecycle", lifecycle_token)
             changed = True
         take_profit_amount = (
-            _venue_take_profit_quantity(context.market, symbol, position, request)
+            _venue_take_profit_quantity(
+                context.market, symbol, position, request, context.ledger.net(symbol)
+            )
             if request is not None
             else 0.0
         )
@@ -4304,7 +4437,9 @@ class LiveStrategyDriver:
                 decision=_VENUE_TAKE_PROFIT,
                 level=request.price,
                 order_type=OrderType.TAKE_PROFIT_MARKET,
-                amount=_venue_take_profit_quantity(context.market, symbol, position, request),
+                amount=_venue_take_profit_quantity(
+                    context.market, symbol, position, request, context.ledger.net(symbol)
+                ),
             )
         fill = resolve_take_profit_fill_price(
             side=position.side,
@@ -5493,7 +5628,7 @@ def _protected_amount(market: Any, symbol: str, held: float) -> float:
 
 
 def _venue_take_profit_quantity(
-    market: Any, symbol: str, position: Trade, request: TakeProfitRequest
+    market: Any, symbol: str, position: Trade, request: TakeProfitRequest, account_net: float
 ) -> float:
     """The quantity a venue take-profit is placed for, as the venue will receive it.
 
@@ -5502,6 +5637,15 @@ def _venue_take_profit_quantity(
     the notice expects are all the quantity actually sent: half of 0.013 is
     0.0065, which the venue's 0.001 step makes 0.006. A remainder too small to
     close on its own is taken too (`decrease_sizing`).
+
+    Never more than the account holds on the side it closes (`account_net`,
+    every owner's signed sum). The order is reduce-only, and reduce-only is
+    account-net wire semantics: on a one-way account where another owner --
+    an opposing strategy, or the operator's own holding -- leans the other way,
+    the strategy's full quantity is more than the venue can reduce, and venues
+    disagree on what they do with that (Binance may reject it, Bybit trims or
+    cancels it). What is left stays the strategy's: its venue stop covers it and
+    its exits close it, and neither is reduce-only.
     """
 
     wanted = swept_amount(
@@ -5511,7 +5655,8 @@ def _venue_take_profit_quantity(
         amount=_take_profit_amount(request, position),
         price=request.price,
     )
-    return _protected_amount(market, symbol, wanted)
+    closing = account_net if position.side is PositionSide.LONG else -account_net
+    return _protected_amount(market, symbol, min(wanted, max(0.0, closing)))
 
 
 def _take_profit_amount(request: TakeProfitRequest, position: Trade) -> float:

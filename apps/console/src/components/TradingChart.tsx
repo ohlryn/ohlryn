@@ -24,7 +24,14 @@ interface TradingChartProps {
     diffOnly?: boolean;
     /** The visible range's left edge is within `NEAR_HISTORY_START_BARS` of the oldest loaded bar. */
     onNearHistoryStart?: () => void;
+    /** Prices to mark that belong to nothing on this chart's own position: an entry plan, the operator's manual holding. */
+    guideLines?: GuideLine[];
 }
+
+export interface GuideLine { price: number; color: string; title: string; dotted?: boolean }
+
+/** Operator entries and exits stand out from the strategy's own. */
+const OPERATOR_COLOR = '#a78bfa';
 
 /** How close to the left edge of what is loaded triggers a scroll-back page. */
 const NEAR_HISTORY_START_BARS = 100;
@@ -40,7 +47,7 @@ const resolveColor = (color?: string): string => {
     return COLOR_MAP[color.toLowerCase()] || color;
 };
 
-export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trades, gridOrders, position, activeOrders, pricePrecision = 2, onTradeClick, onRefTradeClick, referenceTrades, referenceMode = 'none', diffOnly = false, onNearHistoryStart }: TradingChartProps) => {
+export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trades, gridOrders, position, activeOrders, pricePrecision = 2, onTradeClick, onRefTradeClick, referenceTrades, referenceMode = 'none', diffOnly = false, onNearHistoryStart, guideLines }: TradingChartProps) => {
     const mainChartContainerRef = useRef<HTMLDivElement>(null);
     const subChartContainersRef = useRef<Map<string, HTMLDivElement>>(new Map());
     const chartRef = useRef<IChartApi | null>(null);
@@ -68,6 +75,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
     const tpLineRef = useRef<IPriceLine | null>(null);
     const slLineRef = useRef<IPriceLine | null>(null);
     const activeOrderLinesRef = useRef<IPriceLine[]>([]);
+    const guideLinesRef = useRef<IPriceLine[]>([]);
 
     // Refs for click handler (avoids re-subscribing on every render)
     const onTradeClickRef = useRef(onTradeClick);
@@ -334,6 +342,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             slLineRef.current = null;
             gridLinesRef.current = [];
             activeOrderLinesRef.current = [];
+            guideLinesRef.current = [];
             seriesMarkersRef.current = null;
             allIndicatorSeriesRef.current = new Map();
             subChartsRef.current = new Map();
@@ -523,6 +532,24 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
         }
     }, [activeOrders, chartVersion]);
 
+    const guideKey = JSON.stringify(guideLines ?? []);
+    useEffect(() => {
+        if (!candlestickSeriesRef.current) return;
+        guideLinesRef.current.forEach(line => candlestickSeriesRef.current?.removePriceLine(line));
+        guideLinesRef.current = [];
+        (JSON.parse(guideKey) as GuideLine[]).forEach(guide => {
+            const line = candlestickSeriesRef.current?.createPriceLine({
+                price: guide.price,
+                color: guide.color,
+                lineWidth: 1,
+                lineStyle: guide.dotted ? 3 : 2,
+                axisLabelVisible: true,
+                title: guide.title,
+            });
+            if (line) guideLinesRef.current.push(line);
+        });
+    }, [guideKey, chartVersion]);
+
     // Position Lines (Avg, TP, SL)
     useEffect(() => {
         if (!candlestickSeriesRef.current) return;
@@ -671,7 +698,8 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             trades.filter(trade => !(position && trade.is_open)).forEach(trade => {
                 const entryTimeSeconds = new Date(trade.entry_time).getTime() / 1000;
                 let exitTimeSeconds: number | null = null;
-                const color = sideColor(trade.side);
+                const byOperator = trade.entry_origin === 'operator';
+                const color = byOperator ? OPERATOR_COLOR : sideColor(trade.side);
 
                 const snappedEntryTime = findCandleTime(entryTimeSeconds);
                 if (snappedEntryTime) {
@@ -680,7 +708,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                         position: trade.side === 'LONG' ? 'belowBar' : 'aboveBar',
                         color,
                         shape: trade.side === 'LONG' ? 'arrowUp' : 'arrowDown',
-                        text: `${trade.side === 'LONG' ? 'L' : 'S'} @${fmtP(trade.entry_price)}`,
+                        text: `${byOperator ? 'OP ' : ''}${trade.side === 'LONG' ? 'L' : 'S'} @${fmtP(trade.entry_price)}`,
                         size: 1,
                     });
                 }
@@ -694,7 +722,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                             position: trade.side === 'LONG' ? 'aboveBar' : 'belowBar',
                             color: pnlColor(trade.pnl || 0),
                             shape: trade.side === 'LONG' ? 'arrowDown' : 'arrowUp',
-                            text: `${trade.pnl_pct?.toFixed(2)}% @${fmtP(trade.exit_price)}`,
+                            text: `${trade.exit_origin === 'operator' ? 'OP ' : ''}${trade.pnl_pct?.toFixed(2)}% @${fmtP(trade.exit_price)}`,
                         });
                     }
                 }
@@ -738,7 +766,8 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
         // 2. Open Position Markers
         if (position) {
             const isLong = position.side === 'LONG';
-            const color = sideColor(position.side);
+            const byOperator = position.entry_origin === 'operator';
+            const color = byOperator ? OPERATOR_COLOR : sideColor(position.side);
             const entryTimeSeconds = new Date(position.entry_time).getTime() / 1000;
 
             const snappedEntryTime = findCandleTime(entryTimeSeconds);
@@ -748,7 +777,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                     position: isLong ? 'belowBar' : 'aboveBar',
                     color,
                     shape: isLong ? 'arrowUp' : 'arrowDown',
-                    text: `${isLong ? 'L' : 'S'} @${fmtP(position.entry_price)}`,
+                    text: `${byOperator ? 'OP ' : ''}${isLong ? 'L' : 'S'} @${fmtP(position.entry_price)}`,
                     size: 1,
                 });
             }

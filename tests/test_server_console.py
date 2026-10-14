@@ -101,6 +101,9 @@ async def runtime(tmp_path):
     resting(root)
     _SOURCES["market"] = _UnstartedMarket()
     _SOURCES["analyzed_rows"] = None
+    # Shared with every module that imports it, and not every case that sets
+    # it puts it back: a run that has not completed a tick holds no document.
+    _CURRENT["document"] = None
     return path, root, now
 
 
@@ -3159,3 +3162,285 @@ def test_a_trades_risk_is_computed_from_the_account_it_was_entered_against():
     )
     # Recorded but with no stop: no risk, and not the stale ratio either.
     assert trade_history(unstopped, cost)["risk_pct"] is None
+
+
+async def _hold_manually(root, now) -> None:
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        await LivePositionLedger(store).adopt(
+            "BTC/USDT:USDT",
+            0.5,
+            price=100,
+            at=now - timedelta(minutes=30),
+            client_order_id="manual-adopt:1",
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.asyncio
+async def test_the_operators_own_holding_is_not_a_strategy_position_or_trade(runtime):
+    """수동 보유분은 전략 포지션·거래·성과에 섞이지 않고 따로 보인다."""
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now)
+    await _hold_manually(root, now)
+    async with client_for(path) as client:
+        positions = (await client.get("/api/v1/console/positions")).json()
+        trades = (await client.get("/api/v1/console/trades")).json()
+        bots = (await client.get("/api/v1/console/bots")).json()
+
+    assert [position["strategy_id"] for position in positions] == ["fixture"]
+    assert {trade["strategy_id"] for trade in trades} == {"fixture"}
+    assert bots["open_position_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_manual_section_is_the_runs_own_and_unavailable_before_it_observed(runtime):
+    path, _, _ = runtime
+    manual = {
+        "owner": "manual",
+        "instruments": ["BTC/USDT:USDT"],
+        "observed_at": "2026-10-13T11:40:00+00:00",
+        "holdings": [],
+        "residuals": [
+            {
+                "instrument_id": "BTC/USDT:USDT",
+                "residual": 0.002,
+                "strategies": -1.028,
+                "manual": 0.0,
+                "venue": -1.026,
+                "entries_held": True,
+            }
+        ],
+    }
+    async with client_for(path, current=lambda: None) as client:
+        before = await client.get("/api/v1/console/manual")
+    async with client_for(path, current=lambda: {"strategies": [], "manual": manual}) as client:
+        after = await client.get("/api/v1/console/manual")
+
+    assert before.status_code == 503
+    assert after.status_code == 200, after.text
+    assert after.json() == manual
+
+
+@pytest.mark.asyncio
+async def test_a_trade_says_whether_the_operator_or_the_signal_opened_and_closed_it(runtime):
+    """운영자가 연 거래는 신호 거래와 구분해 보인다. 비교에서 빼지는 않는다."""
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.live import OrderSide
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        ledger = LivePositionLedger(store)
+        await ledger.apply_fill(
+            pair="BTC/USDT:USDT",
+            strategy_id="fixture",
+            side=OrderSide.BUY,
+            quantity=1,
+            price=100,
+            at=now - timedelta(hours=2),
+            order_id="in",
+            client_order_id="in",
+            tag="operator_manual_entry",
+        )
+        await ledger.apply_fill(
+            pair="BTC/USDT:USDT",
+            strategy_id="fixture",
+            side=OrderSide.SELL,
+            quantity=1,
+            price=105,
+            at=now - timedelta(hours=1),
+            order_id="out",
+            client_order_id="out",
+            tag="exit_signal",
+        )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        (trade,) = (await client.get("/api/v1/console/trades")).json()
+
+    assert (trade["entry_origin"], trade["exit_origin"]) == ("operator", "signal")
+
+
+class _ManualMarket:
+    """Stands where the run's own answers about any instrument stand."""
+
+    def __init__(self):
+        self.asked = []
+
+    async def search(self, query, limit):
+        self.asked.append(("search", query, limit))
+        return [{"instrument_id": "SOL/USDT:USDT", "strategy_id": None, "held": False}]
+
+    async def quote(self, instrument):
+        self.asked.append(("quote", instrument))
+        return {"instrument_id": instrument, "price": 141.2, "leverage": None}
+
+    async def candles(self, instrument, timeframe, limit):
+        self.asked.append(("candles", instrument, timeframe, limit))
+        return [{"time": 1, "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 3}]
+
+
+@pytest.mark.asyncio
+async def test_the_manual_screen_asks_the_run_about_any_instrument(runtime):
+    path, _, _ = runtime
+    market = _ManualMarket()
+    async with client_for(path, registered=registered_for(path, manual_market=market)) as client:
+        search = await client.get("/api/v1/console/manual/instruments", params={"q": "sol"})
+        quote = await client.get(
+            "/api/v1/console/manual/quote", params={"instrument": "SOL/USDT:USDT"}
+        )
+        candles = await client.get(
+            "/api/v1/console/manual/candles",
+            params={"instrument": "SOL/USDT:USDT", "timeframe": "4h", "limit": 50},
+        )
+        bad = await client.get(
+            "/api/v1/console/manual/candles",
+            params={"instrument": "SOL/USDT:USDT", "timeframe": "soon"},
+        )
+    async with client_for(path) as client:
+        missing = await client.get("/api/v1/console/manual/instruments")
+
+    assert search.json()[0]["instrument_id"] == "SOL/USDT:USDT"
+    assert quote.json()["price"] == 141.2
+    assert candles.json()[0]["close"] == 1.5
+    assert market.asked == [
+        ("search", "sol", 30),
+        ("quote", "SOL/USDT:USDT"),
+        ("candles", "SOL/USDT:USDT", "4h", 50),
+    ]
+    assert bad.status_code == 422
+    assert missing.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_a_venue_that_cannot_answer_the_manual_screen_is_said_to_be_unavailable(runtime):
+    path, _, _ = runtime
+
+    class _Failing(_ManualMarket):
+        async def candles(self, instrument, timeframe, limit):
+            raise RuntimeError("binance: Invalid interval")
+
+        async def quote(self, instrument):
+            raise KeyError(instrument)
+
+    market = _Failing()
+    async with client_for(path, registered=registered_for(path, manual_market=market)) as client:
+        candles = await client.get(
+            "/api/v1/console/manual/candles",
+            params={"instrument": "SOL/USDT:USDT", "timeframe": "7m"},
+        )
+        quote = await client.get("/api/v1/console/manual/quote", params={"instrument": "NOPE"})
+        zero = await client.get(
+            "/api/v1/console/manual/candles",
+            params={"instrument": "SOL/USDT:USDT", "timeframe": "0m"},
+        )
+
+    assert candles.status_code == 503
+    assert candles.json()["detail"]["section"] == "manual_candles"
+    assert candles.json()["detail"]["reason"] == "venue-error:RuntimeError"
+    assert quote.status_code == 503
+    assert zero.status_code == 422
+
+
+def test_a_run_without_a_ledger_yet_has_no_manual_risk_history(tmp_path):
+    from ohlryn.application.live.trade_store import _read_manual_risk_events
+
+    assert _read_manual_risk_events(tmp_path / "trades.db", None) == []
+
+
+@pytest.mark.asyncio
+async def test_a_manual_holdings_risk_history_and_the_closed_ones_are_read_from_the_ledger(
+    runtime,
+):
+    path, root, _ = runtime
+    store = SqliteTradeStore(root / "trades.db")
+
+    def event(position_id, at, kind, risk_pct):
+        return {
+            "position_id": position_id,
+            "symbol": "SOL/USDT:USDT",
+            "side": "short",
+            "at": at,
+            "kind": kind,
+            "cause": "dashboard",
+            "quantity": 3.0,
+            "average_price": 148.1,
+            "stops": [{"price": 152.0, "quantity": 3.0}],
+            "mark_price": 148.1,
+            "capital": 4105.2,
+            "unrealized_pnl": 12.4,
+            "risk": 11.7,
+            "risk_pct_capital": risk_pct,
+            "risk_pct_equity": None,
+            "coverage": 1.0,
+        }
+
+    try:
+        await store.record_manual_risk_event(
+            event(100, "2026-10-11T14:02:00+00:00", "sl_set", 0.0029)
+        )
+        await store.record_manual_risk_event(
+            event(100, "2026-10-12T02:15:00+00:00", "closed", None)
+        )
+        await store.record_manual_risk_event(
+            event(101, "2026-10-12T09:14:00+00:00", "opened", 0.01)
+        )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        risk = (await client.get("/api/v1/console/manual/risk", params={"position_id": 100})).json()
+        history = (await client.get("/api/v1/console/manual/history")).json()
+
+    assert [e["kind"] for e in risk] == ["sl_set", "closed"]
+    assert risk[0]["stops"] == [{"price": 152.0, "quantity": 3.0}]
+    assert [row["position_id"] for row in history] == [100]
+    assert history[0]["max_risk_pct_capital"] == pytest.approx(0.0029)
+
+
+@pytest.mark.asyncio
+async def test_the_bot_list_carries_the_manual_summary_and_the_blocks_in_force(runtime):
+    path, _, _ = runtime
+    document = {
+        "strategies": [
+            {
+                "strategy_id": "fixture",
+                "instruments": [{"instrument_id": "BTC/USDT:USDT", "analyzed": True}],
+                "selection": {
+                    "capability": "candle",
+                    "instruments": ["BTC/USDT:USDT"],
+                    "candidates": [],
+                    "selected": [],
+                    "held": [],
+                },
+            }
+        ],
+        "manual": {
+            "holdings": [
+                {"instrument_id": "ETH/USDT:USDT", "risk": {"amount": 20.0}},
+                {"instrument_id": "PAXG/USDT:USDT", "risk": {"amount": -3.0}},
+            ],
+            "orders": [{"client_order_id": "x"}],
+            "residuals": [],
+        },
+        "streams": {},
+        "entry_blocks": [
+            {"block_id": 1, "scope": "bot", "target": None, "status": "active"},
+            {"block_id": 0, "scope": "bot", "target": None, "status": "ended"},
+        ],
+    }
+    async with client_for(path, current=lambda: document) as client:
+        bots = (await client.get("/api/v1/console/bots")).json()
+        blocks = (await client.get("/api/v1/console/entry_blocks")).json()
+
+    # A stop past the entry locks profit and adds nothing to the risk.
+    assert bots["manual"] == {"positions": 2, "orders": 1, "review": 0, "sl_risk": 20.0}
+    assert [block["block_id"] for block in bots["entry_blocks"]] == [1]
+    assert [block["block_id"] for block in blocks] == [1, 0]

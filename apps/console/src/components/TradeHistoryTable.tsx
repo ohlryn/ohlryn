@@ -4,6 +4,7 @@ import { TradeDetailModal } from './TradeDetailModal';
 import { Inbox, ChevronDown } from 'lucide-react';
 import { riskPctColorClass, formatRiskPct, riskPctOf } from '../utils/customData';
 import { costColorClass, deriveCostSummary } from '../utils/cost';
+import { OriginChip } from './OriginChip';
 
 interface TradeHistoryTableProps {
     trades: TradeHistory[];
@@ -74,12 +75,14 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                             <th className="px-4 py-2.5 font-semibold">Funding</th>
                             <th className="px-4 py-2.5 font-semibold">Net</th>
                             <th className="px-4 py-2.5 font-semibold">Exit Reason</th>
+                            <th className="px-4 py-2.5 font-semibold">Entry Origin</th>
+                            <th className="px-4 py-2.5 font-semibold">Exit Origin</th>
                         </tr>
                     </thead>
                     <tbody>
                         {filteredTrades.length === 0 ? (
                             <tr>
-                                <td colSpan={14} className="px-4 py-10 text-center">
+                                <td colSpan={16} className="px-4 py-10 text-center">
                                     <Inbox className="w-8 h-8 text-gray-700 mx-auto mb-2" />
                                     <span className="text-gray-600 text-sm">No trades found</span>
                                 </td>
@@ -135,6 +138,8 @@ export const TradeHistoryTable = ({ trades, hasMore, onLoadAll }: TradeHistoryTa
                                         {netPnl?.toFixed(2) ?? 'Unavailable'}
                                     </td>
                                     <td className="px-4 py-2.5">{trade.exit_reason || '-'}</td>
+                                    <td className="px-4 py-2.5"><OriginChip origin={trade.entry_origin} /></td>
+                                    <td className="px-4 py-2.5"><OriginChip origin={trade.exit_origin} /></td>
                                     </tr>
                                 );
                             })

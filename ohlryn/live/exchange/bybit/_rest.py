@@ -1004,6 +1004,7 @@ class BybitFuturesClient(IExchange):
             updated_at=datetime.fromtimestamp(int(row["updatedTime"]) / 1000, tz=UTC),
             commission=commission,
             commission_asset=commission_asset,
+            created_by=str(row.get("createType") or ""),
             conditional_triggered=(
                 order_type in {OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET}
                 and (

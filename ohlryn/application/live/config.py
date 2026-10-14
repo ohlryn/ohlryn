@@ -59,6 +59,11 @@ LIVE_RUN_READY_LINE = "live run ready: recovered and started every strategy"
 UNOWNED_VENUE_ORDERS_MARK = "open order(s) this run does not own"
 POSITION_DISAGREEMENT_MARK = "this run's strategies together hold"
 
+#: The owner an operator's own holdings on the account are kept under, beside
+#: the strategies and never as one of them. Reserved: a strategy declaring it
+#: would have its positions read as an operator's, and an operator's as its own.
+MANUAL_OWNER = "manual"
+
 
 @dataclass(frozen=True, slots=True)
 class LiveRunConfig:
@@ -258,6 +263,10 @@ def _strategies(
         )
         if settings.strategy_id in seen:
             raise LiveConfigError(f"bot config repeats strategy id {settings.strategy_id!r}")
+        if settings.strategy_id == MANUAL_OWNER:
+            raise LiveConfigError(
+                f"strategy id {MANUAL_OWNER!r} is reserved for the operator's manual holdings"
+            )
         seen.add(settings.strategy_id)
         resolved.append(_with_environment_verified_run(settings))
     return tuple(resolved)
@@ -289,6 +298,7 @@ def _with_environment_verified_run(settings: SharedStrategyConfig) -> SharedStra
 
 
 __all__ = [
+    "MANUAL_OWNER",
     "ORDER_MODES",
     "VERIFIED_RUN_ENV",
     "LiveRunConfig",

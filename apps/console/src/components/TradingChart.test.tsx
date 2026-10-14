@@ -103,6 +103,24 @@ describe('TradingChart — Lightweight Charts v5', () => {
         });
     });
 
+    it('운영자 진입은 OP 마커로 구분하고 보조 가격선을 그린다', async () => {
+        render(
+            <TradingChart
+                data={candles}
+                currentPrice={null}
+                trades={[{ ...trade, entry_origin: 'operator' }]}
+                guideLines={[{ price: 103, color: '#c4b5fd', title: 'Manual S 0.5', dotted: true }]}
+            />,
+        );
+
+        await waitFor(() => {
+            expect(chartMocks.markerApi.setMarkers).toHaveBeenCalledWith(expect.arrayContaining([
+                expect.objectContaining({ time: 1_704_067_200, color: '#a78bfa', text: expect.stringMatching(/^OP L @/) }),
+            ]));
+            expect(chartMocks.candleSeries.createPriceLine).toHaveBeenCalledWith(expect.objectContaining({ price: 103, title: 'Manual S 0.5', lineStyle: 3 }));
+        });
+    });
+
     it('유효한 live kline을 기존 candlestick series에 update한다', async () => {
         const liveKline = { time: 1_704_070_800, open: 104, high: 109, low: 103, close: 108, volume: 15 };
 

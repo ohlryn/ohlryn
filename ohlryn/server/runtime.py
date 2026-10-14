@@ -36,7 +36,7 @@ class ServedRuntime:
     anything noticing.
     """
 
-    __slots__ = ("analyzed_rows", "current", "id", "market", "path", "reader")
+    __slots__ = ("analyzed_rows", "current", "id", "manual_market", "market", "path", "reader")
 
     def __init__(
         self,
@@ -47,6 +47,7 @@ class ServedRuntime:
         *,
         current: OperatorDocumentSource | None = None,
         analyzed_rows: Callable[..., list[dict[str, Any]] | None] | None = None,
+        manual_market: Any = None,
     ) -> None:
         if not _RUNTIME_ID.fullmatch(runtime_id):
             raise ValueError(
@@ -65,6 +66,9 @@ class ServedRuntime:
         # they are optional here and required there.
         self.current = current
         self.analyzed_rows = analyzed_rows
+        # The run's answers about any instrument for the operator's own trading
+        # screen: search, quote, candles. Asked only while that screen is open.
+        self.manual_market = manual_market
 
 
 __all__ = ["OperatorDocumentSource", "ServedRuntime"]

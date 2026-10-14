@@ -10,7 +10,9 @@ export interface ManualCashFlowEventInput {
 export interface OperatorCommand {
     action: 'start' | 'stop' | 'manual_entry' | 'manual_add' | 'manual_reduce' | 'close_position'
         | 'cancel_order' | 'cancel_all_orders' | 'cancel_grid_orders' | 'close_all_positions'
-        | 'manual_cash_flow_add' | 'manual_cash_flow_edit' | 'manual_cash_flow_delete';
+        | 'manual_cash_flow_add' | 'manual_cash_flow_edit' | 'manual_cash_flow_delete'
+        | 'adopt_residual' | 'release_manual' | 'manual_exit_set' | 'manual_exit_remove' | 'manual_watch'
+        | 'block_entries' | 'lift_entry_block';
     instrument_id?: string;
     strategy_id?: string;
     client_order_id?: string;
@@ -24,6 +26,23 @@ export interface OperatorCommand {
     flows?: ManualCashFlowEventInput[];
     note?: string;
     window_id?: number;
+    order_type?: 'market' | 'limit';
+    price?: number;
+    exits?: { role: 'tp' | 'sl'; kind: 'limit' | 'market'; price: number; size?: number }[];
+    exit_id?: string;
+    role?: 'tp' | 'sl';
+    kind?: 'limit' | 'market';
+    size?: number;
+    watch?: boolean;
+    scope?: 'bot' | 'instrument' | 'strategy';
+    target?: string;
+    starts_at?: string;
+    ends_at?: string;
+    duration_seconds?: number;
+    cancel_pending?: boolean;
+    include_operator?: boolean;
+    reason?: string;
+    block_id?: number;
 }
 
 export interface OperatorReceipt {
@@ -76,11 +95,15 @@ async function execute(api: AxiosInstance, command: OperatorCommand, key: string
                 sessionStorage.removeItem(key);
                 throw new Error('Leverage recovery is confirmed. No order was submitted. Submit again to place a new order.');
             }
-            throw new Error(`Command ${requestId} outcome is uncertain. Check orders before issuing another action.`);
+            const reason = (receipt.result as { reason?: unknown } | null)?.reason;
+            throw new Error(`Command ${requestId} outcome is uncertain. Check orders before issuing another action.`
+                + (typeof reason === 'string' ? ` (${reason})` : ''));
         }
         if (receipt.status === 'rejected') {
             sessionStorage.removeItem(key);
-            throw new Error(receipt.error?.message || 'Command was rejected by the trading runtime.');
+            // The code says which refusal it was; the message alone is often generic.
+            const message = receipt.error?.message || 'Command was rejected by the trading runtime.';
+            throw new Error(receipt.error?.code ? `${message} (${receipt.error.code})` : message);
         }
         if (receipt.status === 'completed') {
             if (!receipt.result || !Array.isArray(receipt.result.outcomes)
@@ -90,7 +113,9 @@ async function execute(api: AxiosInstance, command: OperatorCommand, key: string
             }
             const failures = receipt.result?.outcomes?.filter(outcome => ['rejected', 'uncertain'].includes(outcome.status)) ?? [];
             if (failures.length) {
-                throw new Error('Some commands did not complete. Check the command result before retrying.');
+                const code = failures.find(outcome => outcome.error?.code)?.error?.code;
+                throw new Error('Some commands did not complete. Check the command result before retrying.'
+                    + (code ? ` (${code})` : ''));
             }
             sessionStorage.removeItem(key);
             return receipt;

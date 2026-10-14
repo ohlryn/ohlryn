@@ -356,3 +356,76 @@ async def test_bindings_saved_with_the_old_version_key_restore(setup, monkeypatc
     admission = LeverageAdmission(venue, 10, strategies, symbols)
     await admission.restore(context.store)
     assert admission.bindings() == {}
+
+
+async def test_a_manual_order_on_a_strategys_symbol_takes_its_leverage_and_no_other(setup):
+    """Leverage is one setting per symbol; a strategy declaring it fixes it, flat or not."""
+
+    from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
+
+    venue, context, symbols, strategies, _ = setup
+    admission = LeverageAdmission(venue, 10, strategies, symbols)
+    admitted = await admission.admit(intent(leverage=None, strategy="manual"), context)
+    assert admitted.sizing_leverage == 3
+    with pytest.raises(LeverageAdmissionError) as refused:
+        await admission.admit(intent(leverage=7, strategy="manual"), context)
+    assert refused.value.code == "leverage_fixed_by_strategy"
+    assert venue.changes == []
+
+    await admission.admit(intent(leverage=5), context)
+    assert (
+        await admission.admit(intent(leverage=None, strategy="manual"), context)
+    ).sizing_leverage == 5
+
+    async def uncertain(*args):
+        raise TimeoutError("venue reply lost")
+
+    venue.on_change = uncertain
+    with pytest.raises(TimeoutError):
+        await admission.admit(intent(leverage=4, client="other"), context)
+    with pytest.raises(LeverageAdmissionError, match="original request"):
+        await admission.admit(intent(leverage=None, strategy="manual", client="manual-2"), context)
+
+
+async def test_a_manual_order_on_a_free_symbol_sets_the_leverage_asked_and_then_holds_it(setup):
+    """Nobody depends on ETH here: the operator picks, and from then on depends on it."""
+
+    from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
+    from ohlryn.live import OrderSide
+
+    venue, context, symbols, strategies, pending = setup
+    eth = "ETH/USDT:USDT"
+    admission = LeverageAdmission(venue, 10, strategies, symbols)
+
+    def manual(leverage, client="eth-1"):
+        return OrderIntent(
+            client,
+            eth,
+            OrderSide.BUY,
+            OrderType.MARKET,
+            1,
+            strategy_id="manual",
+            sizing_leverage=leverage,
+        )
+
+    with pytest.raises(LeverageAdmissionError) as unstated:
+        await admission.admit(manual(None), context)
+    assert unstated.value.code == "leverage_required"
+    assert (await admission.admit(manual(5), context)).sizing_leverage == 5
+    assert venue.changes == [(eth, 5)]
+
+    await context.ledger.apply_fill(
+        pair=eth,
+        strategy_id="manual",
+        side=OrderSide.BUY,
+        quantity=1,
+        price=2000,
+        at=NOW,
+        order_id="eth",
+        client_order_id="eth-1",
+        leverage=5,
+    )
+    with pytest.raises(LeverageAdmissionError) as fixed:
+        admission.manual_leverage(eth, 3, context)
+    assert fixed.value.code == "leverage_fixed_by_manual_holding"
+    assert admission.manual_leverage(eth, None, context) == 5

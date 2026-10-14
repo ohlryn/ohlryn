@@ -3,27 +3,31 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useBotStore } from '../store/botStore';
 import { useBotPreferencesStore } from '../store/botPreferencesStore';
-import { Play, Square, AlertTriangle, X, Radio } from 'lucide-react';
+import { Play, Square, AlertTriangle, X, Radio, Ban, HandCoins, ArrowUpRight } from 'lucide-react';
 import clsx from 'clsx';
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, verticalListSortingStrategy, arrayMove } from '@dnd-kit/sortable';
 import { TradingChart } from '../components/TradingChart';
-import type { ReferenceMode } from '../components/TradingChart';
+import type { GuideLine, ReferenceMode } from '../components/TradingChart';
 import { TradeHistoryTable } from '../components/TradeHistoryTable';
 import { PositionTable } from '../components/PositionTable';
 import { GridOrderTable } from '../components/GridOrderTable';
 import { TradeDetailModal } from '../components/TradeDetailModal';
 import { SortableBotItem } from '../components/SortableBotItem';
 import { PositionAllocationChart } from '../components/PositionAllocationChart';
-import { ManualTradingPanel } from '../components/ManualTradingPanel';
+import { StrategyOrderPanel } from '../components/StrategyOrderPanel';
+import { SignalBar } from '../components/SignalBar';
+import { BlockBadge, EntryBlockBanner, EntryBlockModal, EntryBlocksTable } from '../components/EntryBlocks';
+import { activeBlocks } from '../utils/entryBlocks';
 import { useConnectionStore } from '../store/connectionStore';
 import { getErrorCode } from '../utils/errors';
 import { useExchangeStream } from '../hooks/useExchangeStream';
 import { CommandFailure } from '../components/CommandFailure';
 import { commandKey, failureOf, isPending } from '../utils/commands';
 import { usePolling } from '../hooks/usePolling';
-import { getBalance, getRiskStatus, getRiskStatusByConfig, getTrades, INITIAL_CANDLE_LIMIT } from '../services/api';
-import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade } from '../types';
+import { blockEntries, getBalance, getEntryBlocks, getManualQuote, getRiskStatus, getRiskStatusByConfig, getTrades, INITIAL_CANDLE_LIMIT, liftEntryBlock, type EntryBlockInput } from '../services/api';
+import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade, EntryBlock } from '../types';
+import { getErrorMessage } from '../utils/errors';
 import { ChartLegend } from '../components/charts/ChartLegend';
 import { TradePopover } from '../components/TradePopover';
 
@@ -82,7 +86,9 @@ export const BotDetail = () => {
     const selectedBotCandlesRef = useRef(selectedBotCandles);
     useEffect(() => { selectedBotCandlesRef.current = selectedBotCandles; }, [selectedBotCandles]);
 
-    const [activeTab, setActiveTab] = useState<'positions' | 'grid' | 'history'>('positions');
+    const [activeTab, setActiveTab] = useState<'positions' | 'grid' | 'blocks' | 'history'>('positions');
+    // `signal` leaves the operator's own orders off the chart, to compare the strategy with its backtest.
+    const [tradeOrigin, setTradeOrigin] = useState<'all' | 'signal'>('all');
     const [selectedTrade, setSelectedTrade] = useState<TradeHistory | null>(null);
     const [chartPopover, setChartPopover] = useState<{ type: 'live'; trade: TradeHistory; x: number; y: number } | { type: 'bt'; trade: RiskReferenceTrade; x: number; y: number } | null>(null);
     const [referenceState, setReferenceState] = useState<{
@@ -115,7 +121,10 @@ export const BotDetail = () => {
         key: selectedTradesKey,
         trades: [],
     });
-    const selectedPairTrades = selectedTradesState.key === selectedTradesKey ? selectedTradesState.trades : [];
+    const selectedPairTrades = useMemo(
+        () => selectedTradesState.key === selectedTradesKey ? selectedTradesState.trades : [],
+        [selectedTradesState, selectedTradesKey],
+    );
     const selectedTradesAbortRef = useRef<AbortController | null>(null);
 
     useEffect(() => {
@@ -226,7 +235,11 @@ export const BotDetail = () => {
     // Hooks must be called before any early return
     const currentPair = selectedBotDetail?.status.pair;
     const configName = selectedBotDetail?.status.config_name;
-    const chartTrades = selectedPairTrades;
+    const operatorTrades = useMemo(() => selectedPairTrades.filter(t => t.entry_origin === 'operator'), [selectedPairTrades]);
+    const chartTrades = useMemo(
+        () => tradeOrigin === 'signal' ? selectedPairTrades.filter(t => t.entry_origin !== 'operator') : selectedPairTrades,
+        [selectedPairTrades, tradeOrigin],
+    );
     const visibleGlobalTrades = connectionId && globalTradesConnectionId === connectionId ? globalTrades : [];
     const chartGridOrders = useMemo(() => currentPair ? globalGridOrders.filter(o => o.pair === currentPair) : [], [globalGridOrders, currentPair]);
     const selectedGlobalPosition = useMemo(
@@ -294,6 +307,52 @@ export const BotDetail = () => {
     }, [connection]);
     usePolling(fetchRiskStatuses, RISK_STATUS_POLL_MS, !!connection, true);
     useEffect(() => () => { riskAbortRef.current?.abort(); }, []);
+
+    // Entry blocks: the history, so the tab can show what ended too.
+    const [entryBlocks, setEntryBlocks] = useState<EntryBlock[]>([]);
+    const fetchEntryBlocks = useCallback(async () => {
+        if (!connection) return;
+        try {
+            setEntryBlocks(await getEntryBlocks(connection));
+        } catch { /* an older bot has no blocks to show */ }
+    }, [connection]);
+    usePolling(fetchEntryBlocks, 10_000, !!connection, true);
+    const [blockModal, setBlockModal] = useState(false);
+    const [blockCommand, setBlockCommand] = useState<{ key: string; failure: string | null; sending: boolean } | null>(null);
+    const runBlockCommand = useCallback(async (key: string, command: () => Promise<unknown>) => {
+        setBlockCommand({ key, failure: null, sending: true });
+        try {
+            await command();
+            setBlockCommand(null);
+            return true;
+        } catch (err) {
+            setBlockCommand({ key, failure: getErrorMessage(err, 'Command failed.'), sending: false });
+            return false;
+        } finally {
+            await fetchEntryBlocks();
+        }
+    }, [fetchEntryBlocks]);
+    const saveBlock = (block: EntryBlockInput) => {
+        if (!connection) return;
+        void runBlockCommand('new', () => blockEntries(connection, block)).then(ok => {
+            if (ok) { setBlockModal(false); setActiveTab('blocks'); }
+        });
+    };
+    const liftBlock = (block: EntryBlock) => {
+        if (!connection) return;
+        void runBlockCommand(`lift:${block.block_id}`, () => liftEntryBlock(connection, block.block_id));
+    };
+
+    // The leverage the strategy holds this symbol at: an operator order in its name cannot choose another.
+    const [strategyLeverage, setStrategyLeverage] = useState<{ key: string; leverage: number | null }>({ key: '', leverage: null });
+    useEffect(() => {
+        if (!connection || !pair) return;
+        const controller = new AbortController();
+        getManualQuote(connection, pair, controller.signal)
+            .then(quote => setStrategyLeverage({ key: `${connection.id}:${pair}`, leverage: quote.leverage }))
+            .catch(() => { /* shown as "strategy" until known */ });
+        return () => controller.abort();
+    }, [connection, pair]);
 
     // 선택된 봇의 risk status
     const riskStatus = useMemo(
@@ -479,8 +538,26 @@ export const BotDetail = () => {
     const tabs = [
         { key: 'positions' as const, label: 'Open Positions', count: globalPositions.length },
         { key: 'grid' as const, label: 'Active Grid Orders', count: globalGridOrders.length },
+        { key: 'blocks' as const, label: 'Entry Blocks', count: entryBlocks.filter(b => b.status === 'active' || b.status === 'scheduled').length },
         { key: 'history' as const, label: 'Trade History', count: visibleGlobalTrades.length },
     ];
+
+    const signal = selectedBotDetail?.signal ?? null;
+    const manualPosition = selectedBotDetail?.manual_position ?? null;
+    const blocksHere = currentPair && configName ? activeBlocks(entryBlocks, configName, currentPair) : [];
+    const operatorBlocked = currentPair && configName ? activeBlocks(entryBlocks, configName, currentPair, true).length > 0 : false;
+    const botWideBlock = entryBlocks.some(b => b.status === 'active' && b.scope === 'bot');
+    const leverageHere = selectedGlobalPosition?.leverage
+        ?? (connection && strategyLeverage.key === `${connection.id}:${pair}` ? strategyLeverage.leverage : null);
+    const guideLines: GuideLine[] = [];
+    if (signal?.plan) {
+        guideLines.push({ price: signal.plan.price, color: '#3b82f6', title: `Plan ${signal.plan.side.toUpperCase()} until ${new Date(signal.plan.valid_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` });
+    }
+    if (manualPosition) {
+        guideLines.push({ price: manualPosition.average_price, color: '#c4b5fd', title: `Manual ${manualPosition.side === 'long' ? 'L' : 'S'} ${manualPosition.amount}`, dotted: true });
+    }
+    const closedOperator = operatorTrades.filter(t => !t.is_open);
+    const operatorPnl = closedOperator.reduce((sum, t) => sum + (t.pnl ?? 0), 0);
     const bottomPanelHeightPx = activeTab === 'positions'
         ? Math.min(520, Math.max(340, 142 + globalPositions.length * 34))
         : undefined;
@@ -622,6 +699,12 @@ export const BotDetail = () => {
                     </div>
                 )}
 
+                {botWideBlock && (
+                    <div className="px-4 py-2.5 border-b border-orange-500/20 bg-orange-500/5 text-xs text-orange-300 flex items-center gap-2">
+                        <Ban className="w-3.5 h-3.5" aria-hidden />Entries blocked for the whole bot
+                    </div>
+                )}
+
                 {/* Bot List */}
                 <div className="flex-1 overflow-y-auto border-b border-border-subtle">
                     <div className="p-3">
@@ -649,6 +732,7 @@ export const BotDetail = () => {
                                                 isSelected={isSelected}
                                                 isRunning={bot.is_running}
                                                 position={pos ?? undefined}
+                                                entriesBlocked={activeBlocks(entryBlocks, bot.config_name, bot.pair).length > 0}
                                                 onClick={() => navigate(`/bot/${bot.connectionId}/${encodeURIComponent(bot.pair)}?config=${encodeURIComponent(bot.config_name)}`)}
                                             />
                                         );
@@ -736,9 +820,35 @@ export const BotDetail = () => {
                     </div>
                 )}
 
+                {blocksHere[0] && (
+                    <EntryBlockBanner
+                        block={blocksHere[0]}
+                        onLift={() => liftBlock(blocksHere[0])}
+                        lifting={!!blockCommand?.sending && blockCommand.key === `lift:${blocksHere[0].block_id}`}
+                    />
+                )}
+
                 {riskStatus && <section className="px-5 py-2 border-b border-border-subtle shrink-0 bg-surface">
-                    <h2 className="text-xs text-gray-400 mb-1">Reference Backtest</h2>
-                    <ReferenceSummary status={riskStatus} trades={referenceMode === 'none' ? undefined : referenceTrades} />
+                    <div className="flex items-center gap-2 mb-1">
+                        <h2 className="text-xs text-gray-400">Reference Backtest</h2>
+                        {operatorTrades.length > 0 && (
+                            <div className="flex items-center bg-gray-800 rounded-lg p-0.5 ml-2" role="group" aria-label="Live trades shown">
+                                {([['all', 'All live trades'], ['signal', 'Signal only']] as const).map(([mode, label]) => (
+                                    <button key={mode} type="button" aria-pressed={tradeOrigin === mode} onClick={() => setTradeOrigin(mode)} className={clsx('px-2 py-0.5 rounded-md text-[11px]', tradeOrigin === mode ? 'bg-surface-overlay text-white' : 'text-gray-500')}>{label}</button>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                    <details>
+                        <summary className="cursor-pointer text-[11px] text-gray-500 list-none flex flex-wrap gap-x-4 font-mono">
+                            <span>{riskStatus.strategy_id}</span>
+                            {operatorTrades.length > 0 && (tradeOrigin === 'all'
+                                ? <span className="text-violet-300/80">{operatorTrades.length} operator trade{operatorTrades.length === 1 ? '' : 's'} (not in the backtest) · closed PnL {operatorPnl >= 0 ? '+' : ''}{operatorPnl.toFixed(2)}</span>
+                                : <span className="text-gray-600">operator trades hidden</span>)}
+                            <span className="text-blue-300">details</span>
+                        </summary>
+                        <ReferenceSummary status={riskStatus} trades={referenceMode === 'none' ? undefined : referenceTrades} />
+                    </details>
                 </section>}
 
                 {/* Top: Chart */}
@@ -747,9 +857,21 @@ export const BotDetail = () => {
                         <>
                             {/* Header Bar */}
                             <div className="absolute top-0 left-0 right-0 z-10 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50">
-                                <div>
+                                <div className="flex items-center gap-2 flex-wrap">
                                     <span className="font-bold text-white mr-2">{selectedBotDetail.status.pair}</span>
                                     <span className="text-xs text-gray-500">{selectedBotDetail.status.timeframe} &middot; {selectedBotDetail.status.strategy_name}</span>
+                                    <BlockBadge blocks={entryBlocks} strategyId={selectedBotDetail.status.config_name} symbol={selectedBotDetail.status.pair} />
+                                    {manualPosition && (
+                                        <button
+                                            type="button"
+                                            onClick={() => navigate(`/manual/${connectionId}?sym=${encodeURIComponent(manualPosition.instrument_id)}`)}
+                                            className="flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/25 hover:bg-violet-500/25"
+                                        >
+                                            <HandCoins className="w-3 h-3" aria-hidden />
+                                            Manual {manualPosition.side === 'long' ? 'L' : 'S'} {manualPosition.amount} on this symbol
+                                            <ArrowUpRight className="w-3 h-3" aria-hidden />
+                                        </button>
+                                    )}
                                 </div>
                                 <div className="flex items-center gap-4">
                                     {referenceAvailable && riskStatus && (
@@ -809,6 +931,7 @@ export const BotDetail = () => {
                                         referenceMode={referenceMode}
                                         diffOnly={diffOnly}
                                         onNearHistoryStart={handleNearHistoryStart}
+                                        guideLines={guideLines}
                                     />
                                 ) : (
                                     <div className="h-full flex items-center justify-center text-gray-600">
@@ -870,14 +993,29 @@ export const BotDetail = () => {
                                 <div className="flex-1 min-w-0 min-h-0 overflow-hidden flex flex-col">
                                     <div className="shrink-0">
                                         {selectedBotDetail ? (
-                                            <ManualTradingPanel
-                                                currentPosition={selectedGlobalPosition}
-                                                currentPrice={livePrice ?? null}
-                                                onManualEntry={async (side, amt, lev) => !!connectionId && !!pair && await manualEntry(connectionId, pair, side, amt, lev)}
-                                                onManualAdd={async (amt) => !!connectionId && !!pair && await manualAdd(connectionId, pair, amt)}
-                                                onManualReduce={async (amt) => !!connectionId && !!pair && await manualReduce(connectionId, pair, amt)}
-                                                failure={failureOf(commands, commandKey.manual)}
-                                            />
+                                            <>
+                                                <SignalBar signal={signal} timeframe={selectedBotDetail.status.timeframe} />
+                                                <StrategyOrderPanel
+                                                    strategyId={selectedBotDetail.status.config_name}
+                                                    pair={selectedBotDetail.status.pair}
+                                                    currentPosition={selectedGlobalPosition}
+                                                    currentPrice={livePrice ?? null}
+                                                    leverage={leverageHere}
+                                                    lastDecision={signal?.decision ?? null}
+                                                    strategyBlocked={blocksHere.length > 0}
+                                                    operatorBlocked={operatorBlocked}
+                                                    onManualEntry={async (side, amt) => !!connectionId && !!pair && await manualEntry(connectionId, pair, side, amt)}
+                                                    onManualAdd={async (amt) => !!connectionId && !!pair && await manualAdd(connectionId, pair, amt)}
+                                                    onManualReduce={async (amt) => !!connectionId && !!pair && await manualReduce(connectionId, pair, amt)}
+                                                    onClose={async () => {
+                                                        if (!connectionId) return false;
+                                                        return closePosition(connectionId, selectedBotDetail.status.pair, selectedBotDetail.status.config_name);
+                                                    }}
+                                                    onBlock={() => { setBlockCommand(null); setBlockModal(true); }}
+                                                    failure={failureOf(commands, commandKey.manual)
+                                                        ?? failureOf(commands, commandKey.closePosition(selectedBotDetail.status.pair, selectedBotDetail.status.config_name))}
+                                                />
+                                            </>
                                         ) : (
                                             // selectedGlobalPosition needs selectedBotDetail.status.pair, so
                                             // without a detail this panel cannot know the selected pair's real
@@ -912,6 +1050,14 @@ export const BotDetail = () => {
                                 commands={commands}
                             />
                         )}
+                        {activeTab === 'blocks' && (
+                            <EntryBlocksTable
+                                blocks={entryBlocks}
+                                onNew={() => { setBlockCommand(null); setBlockModal(true); }}
+                                onLift={liftBlock}
+                                pending={id => !!blockCommand?.sending && blockCommand.key === `lift:${id}`}
+                            />
+                        )}
                         {activeTab === 'history' && (
                             <TradeHistoryTable
                                 trades={visibleGlobalTrades}
@@ -922,6 +1068,22 @@ export const BotDetail = () => {
                     </div>
                 </div>
             </div>
+
+            {blockModal && selectedBotDetail && (
+                <EntryBlockModal
+                    strategyId={selectedBotDetail.status.config_name}
+                    symbol={selectedBotDetail.status.pair}
+                    strategiesOnSymbol={connectionBots.filter(b => b.pair === selectedBotDetail.status.pair).map(b => b.config_name)}
+                    botStrategies={connectionBots.length}
+                    onSave={saveBlock}
+                    onClose={() => setBlockModal(false)}
+                    sending={!!blockCommand?.sending && blockCommand.key === 'new'}
+                    failure={blockCommand?.key === 'new' ? blockCommand.failure : null}
+                />
+            )}
+            {blockCommand?.failure && blockCommand.key !== 'new' && (
+                <div role="alert" className="fixed right-6 bottom-6 z-50 max-w-sm text-xs px-3 py-2 rounded-lg border bg-red-500/15 text-red-200 border-red-500/30">{blockCommand.failure}</div>
+            )}
 
             {/* Trade Detail Modal */}
             {selectedTrade && (

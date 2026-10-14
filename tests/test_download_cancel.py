@@ -136,8 +136,14 @@ def test_sigint_stops_queued_jobs_and_retry_wait_and_closes_client(tmp_path):
     probe = tmp_path / "cancel.py"
     probe.write_text(
         textwrap.dedent("""
+        import signal
         import sys
         import httpx
+
+        # A shell that starts a job in the background starts it with SIGINT
+        # ignored, and the probe would inherit that; a terminal's Ctrl-C reaches
+        # a program that has the default handler, so that is what it gets here.
+        signal.signal(signal.SIGINT, signal.default_int_handler)
         import ohlryn.acquisition as acquisition
         from ohlryn.acquisition.transfer import TransferPolicy, fetch
         from ohlryn.cli import main

@@ -9,9 +9,15 @@ cannot live is an engine whose two modes disagree about what a position *is*.
 This is the live half of that. Each strategy's position is a ``Trade`` keyed by
 ``(pair, strategy_id)``, built only from managed fills of the orders it asked
 for. The venue remains authoritative for the account, while the attribution
-ledger satisfies ``Q_exchange = ΣQ_strategy + Q_external``. The external
-residual is advisory evidence: it is never adopted, flattened, or used to stop
-the strategy loop.
+ledger satisfies ``Q_exchange = ΣQ_strategy + Q_manual + Q_external``. The
+external residual is advisory evidence: it is never adopted, flattened, or used
+to stop the strategy loop.
+
+``Q_manual`` is what the operator holds on the account as their own, kept under
+the reserved ``MANUAL_OWNER`` beside the strategies and never as one of them. It
+grows from orders placed in that owner's name and from a residual the operator
+explicitly registers (``adopt``); nothing here moves quantity into it unasked,
+and no strategy decision reads it.
 
 Two things follow from keeping ``Trade`` rather than a lighter record:
 
@@ -33,11 +39,12 @@ from __future__ import annotations
 
 import logging
 import math
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta
 
-from ohlryn.application.live.config import POSITION_DISAGREEMENT_MARK
+from ohlryn.application.live.config import MANUAL_OWNER, POSITION_DISAGREEMENT_MARK
+from ohlryn.application.live.manual_attribution import external_client_id
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     EntryCapital,
@@ -81,6 +88,11 @@ class LivePositionLedger:
         # so this is what tells a disagreement that has just been caused apart
         # from one that has been standing.
         self._last_fill: dict[str, datetime] = {}
+        #: Told whenever the operator's own holding changes and is stored:
+        #: the holding, what the change was, the tag of what changed it, when.
+        self.on_manual_change: (
+            Callable[[Trade, PositionEffect, str | None, datetime], Awaitable[None]] | None
+        ) = None
 
     async def restore(self) -> None:
         """Take back the open positions a previous process left behind.
@@ -113,6 +125,11 @@ class LivePositionLedger:
             if pair is None or held_pair == pair
         )
 
+    def last_fill_at(self, pair: str) -> datetime | None:
+        """When this ledger last applied a venue fill on this instrument."""
+
+        return self._last_fill.get(pair)
+
     def take_closed(self, pair: str, strategy_id: str) -> tuple[Trade, ...]:
         """The round trips of one strategy that ended since this was last asked.
 
@@ -133,11 +150,25 @@ class LivePositionLedger:
             trade for (_pair, sid), trade in sorted(self._open.items()) if sid == strategy_id
         )
 
+    def manual_positions(self) -> tuple[Trade, ...]:
+        """What the operator holds as their own, across every instrument."""
+
+        return self.positions_of(MANUAL_OWNER)
+
     def net(self, pair: str) -> float:
-        """The signed quantity every strategy together holds of one instrument."""
+        """The signed quantity every owner -- strategies and manual -- holds of one instrument."""
 
         return quantity_total(
             trade.current_amount * trade.side.value for trade in self.positions(pair)
+        )
+
+    def strategy_net(self, pair: str) -> float:
+        """The signed quantity the strategies alone hold, the operator's own left out."""
+
+        return quantity_total(
+            trade.current_amount * trade.side.value
+            for trade in self.positions(pair)
+            if trade.strategy_id != MANUAL_OWNER
         )
 
     def expectation(self, pair: str) -> PositionExpectation | None:
@@ -284,6 +315,8 @@ class LivePositionLedger:
             if not persisted:
                 self._open.pop(key, None)
                 self._restore_last_fill(pair, previous_last_fill)
+            else:
+                await self._manual_changed(trade, PositionEffect.OPEN, tag, at)
             return trade
 
         before = deepcopy(held)
@@ -342,7 +375,19 @@ class LivePositionLedger:
             raise
         if not persisted:
             self._rollback_existing_fill(key, held, before, previous_last_fill)
+        else:
+            await self._manual_changed(held, effect, tag, at)
         return held
+
+    async def _manual_changed(
+        self, trade: Trade, effect: PositionEffect, tag: str | None, at: datetime
+    ) -> None:
+        if trade.strategy_id != MANUAL_OWNER or self.on_manual_change is None:
+            return
+        try:
+            await self.on_manual_change(trade, effect, tag, at)
+        except Exception:
+            logger.exception("%s: a listener to the manual holding failed", trade.pair)
 
     def _rollback_existing_fill(
         self,
@@ -392,11 +437,186 @@ class LivePositionLedger:
         await self._store.save_trade(trade)
         return True
 
-    def external_residual(self, pair: str, observed: ExchangePosition | None) -> float:
-        """The account quantity no managed strategy fill attributes.
+    async def adopt(
+        self,
+        pair: str,
+        quantity: float,
+        *,
+        price: float,
+        at: datetime,
+        client_order_id: str,
+        leverage: int = 1,
+    ) -> Trade:
+        """Book a signed quantity the operator says is theirs to their manual holding.
 
-        ``Q_external = Q_exchange - ΣQ_strategy``. It is evidence only; this
-        ledger never converts it into a strategy position or order command.
+        Only an operator's explicit registration calls this; it never sends an
+        order. Registered against an opposite holding, it reduces that first and
+        opens the rest on the other side -- what the account itself would hold.
+        """
+
+        if not math.isfinite(quantity) or abs(quantity) <= NET_TOLERANCE:
+            raise ValueError("a registered quantity must be nonzero and finite")
+        return await self._book_signed(
+            pair,
+            quantity,
+            price=price,
+            at=at,
+            client_order_id=client_order_id,
+            tag="manual_adopt",
+            leverage=leverage,
+        )
+
+    async def attribute_external(
+        self,
+        pair: str,
+        *,
+        order_id: str,
+        side: OrderSide,
+        cumulative_quantity: float,
+        cumulative_quote: float,
+        at: datetime,
+        leverage: int = 1,
+    ) -> float:
+        """Book what a venue order placed outside Ohlryn has filled and is not yet booked.
+
+        Booked under the venue's own order id, so the same fill heard twice --
+        pushed, then read back from the account's history -- is booked once:
+        only the cumulative quantity beyond what that order has booked counts.
+        Returns the quantity booked now.
+        """
+
+        client_order_id = external_client_id(order_id)
+        booked, booked_quote = await self._booked(pair, client_order_id)
+        delta = quantity_difference(cumulative_quantity, booked)
+        if delta <= NET_TOLERANCE:
+            return 0.0
+        price = (cumulative_quote - booked_quote) / delta
+        if not math.isfinite(price) or price <= 0:
+            price = cumulative_quote / cumulative_quantity
+        await self._book_signed(
+            pair,
+            delta if side is OrderSide.BUY else -delta,
+            price=price,
+            at=at,
+            client_order_id=client_order_id,
+            tag="manual_external",
+            leverage=leverage,
+            order_id=order_id,
+        )
+        return delta
+
+    async def booked_external(self, pair: str, order_id: str) -> float:
+        """How much of a venue order placed outside Ohlryn is already booked as manual."""
+
+        return (await self._booked(pair, external_client_id(order_id)))[0]
+
+    async def _booked(self, pair: str, client_order_id: str) -> tuple[float, float]:
+        quantity = quote = 0.0
+        for trade in await self._store.get_trades(pair=pair, strategy_id=MANUAL_OWNER):
+            for order in trade.orders:
+                if order.client_order_id == client_order_id or order.client_order_id.startswith(
+                    client_order_id + ":"
+                ):
+                    quantity = quantity_total((quantity, order.amount))
+                    quote += order.amount * order.price
+        return quantity, quote
+
+    async def _book_signed(
+        self,
+        pair: str,
+        quantity: float,
+        *,
+        price: float,
+        at: datetime,
+        client_order_id: str,
+        tag: str,
+        leverage: int,
+        order_id: str = "",
+    ) -> Trade:
+        """Book a signed quantity to the manual holding as the account would hold it.
+
+        Against an opposite holding it reduces that first and opens the rest on
+        the other side.
+        """
+
+        side = OrderSide.BUY if quantity > 0 else OrderSide.SELL
+        remaining = abs(quantity)
+        held = self.position(pair, MANUAL_OWNER)
+        if held is not None and (held.side is PositionSide.LONG) != (quantity > 0):
+            taken = min(remaining, held.current_amount)
+            await self._book(pair, side, taken, price, at, client_order_id, tag, leverage, order_id)
+            remaining = quantity_difference(remaining, taken)
+            client_order_id += ":rest"
+        if remaining > NET_TOLERANCE:
+            await self._book(
+                pair, side, remaining, price, at, client_order_id, tag, leverage, order_id
+            )
+        trade = self.position(pair, MANUAL_OWNER)
+        if trade is None:
+            # Exactly offset: the holding closed and nothing is left on either side.
+            return self._closed[(pair, MANUAL_OWNER)][-1]
+        return trade
+
+    async def release(
+        self, pair: str, *, price: float, at: datetime, client_order_id: str
+    ) -> Trade | None:
+        """Forget the operator's holding of one instrument without sending an order.
+
+        What was held becomes unexplained again: if the account still holds it,
+        the next audit reports it as a disagreement, which is the point.
+        """
+
+        held = self.position(pair, MANUAL_OWNER)
+        if held is None:
+            return None
+        side = OrderSide.SELL if held.side is PositionSide.LONG else OrderSide.BUY
+        return await self._book(
+            pair,
+            side,
+            held.current_amount,
+            price,
+            at,
+            client_order_id,
+            "manual_release",
+            held.leverage,
+        )
+
+    async def _book(
+        self,
+        pair: str,
+        side: OrderSide,
+        quantity: float,
+        price: float,
+        at: datetime,
+        client_order_id: str,
+        tag: str,
+        leverage: int,
+        order_id: str = "",
+    ) -> Trade | None:
+        previous_last_fill = self._last_fill.get(pair)
+        trade = await self.apply_fill(
+            pair=pair,
+            strategy_id=MANUAL_OWNER,
+            side=side,
+            quantity=quantity,
+            price=price,
+            at=at,
+            order_id=order_id,
+            client_order_id=client_order_id,
+            leverage=leverage,
+            tag=tag,
+        )
+        # A booking is not a fill: no venue position endpoint is catching up
+        # with it, so a gap seen right after one is not excused as lag.
+        self._restore_last_fill(pair, previous_last_fill)
+        return trade
+
+    def external_residual(self, pair: str, observed: ExchangePosition | None) -> float:
+        """The account quantity no managed fill and no manual holding attributes.
+
+        ``Q_external = Q_exchange - ΣQ_strategy - Q_manual``. It is evidence
+        only; this ledger never converts it into a position or order command.
+        Only an operator's ``adopt`` turns it into a manual holding.
         """
 
         return quantity_difference(_signed(observed), self.net(pair))
@@ -476,15 +696,22 @@ class LivePositionLedger:
             )
             return False
         logger.warning(
-            "%s: " + POSITION_DISAGREEMENT_MARK + " %g and the venue reports %g, a "
+            "%s: " + POSITION_DISAGREEMENT_MARK + " %g%s and the venue reports %g, a "
             "difference of %g. The venue remains authoritative for actual account state "
             "and the ledger remains strategy attribution; this advisory does not stop orders",
             pair,
-            self.net(pair),
+            self.strategy_net(pair),
+            self.manual_clause(pair),
             _signed(observed),
             gap,
         )
         return True
+
+    def manual_clause(self, pair: str) -> str:
+        """How a sentence about the strategies' sum names the operator's own part, if any."""
+
+        manual = quantity_difference(self.net(pair), self.strategy_net(pair))
+        return "" if abs(manual) <= NET_TOLERANCE else f", the operator holds {manual:g} manually,"
 
 
 def _signed(position: ExchangePosition | None) -> float:
@@ -619,4 +846,4 @@ class LedgerFedSink:
         )
 
 
-__all__ = ["NET_TOLERANCE", "LedgerFedSink", "LivePositionLedger"]
+__all__ = ["NET_TOLERANCE", "RECENT_FILL_GRACE", "LedgerFedSink", "LivePositionLedger"]

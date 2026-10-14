@@ -262,3 +262,29 @@ def test_an_order_event_keeps_the_order_price_and_the_fill_price_apart() -> None
 
     assert order.price == pytest.approx(20000.0)
     assert order.avg_price == pytest.approx(20100.0)
+
+
+def test_a_liquidation_order_in_the_history_is_read_as_the_venues_market_order() -> None:
+    """One LIQUIDATION row must not fail an order history; it is marked, not dropped."""
+
+    client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
+    order = client._parse_rest_order(
+        {
+            "orderId": 8886774,
+            "clientOrderId": "autoclose-1697",
+            "symbol": "PAXGUSDT",
+            "status": "FILLED",
+            "type": "LIQUIDATION",
+            "side": "BUY",
+            "price": "0",
+            "avgPrice": "2650",
+            "origQty": "1.026",
+            "executedQty": "1.026",
+            "cumQuote": "2718.9",
+            "timeInForce": "IOC",
+            "updateTime": 1760355230000,
+        }
+    )
+
+    assert order.type.value == "MARKET"
+    assert order.created_by == "LIQUIDATION"

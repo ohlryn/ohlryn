@@ -2164,3 +2164,12 @@ async def test_strict_open_orders_pages_all_types_and_refuses_missing_or_repeate
         incomplete, _ = client_with(*pages)
         with pytest.raises(ValueError, match="open order"):
             await incomplete.get_open_orders_strict("BTC/USDT:USDT")
+
+
+@pytest.mark.parametrize("create_type", ["CreateByUser", "CreateByLiq", "CreateByAdl_PassThrough"])
+def test_an_order_says_what_placed_it(create_type) -> None:
+    """Bybit's createType tells the operator's orders from the venue's own closes."""
+
+    order = BybitFuturesClient._parse_order(order_row(createType=create_type))
+
+    assert order.created_by == create_type

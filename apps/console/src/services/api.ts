@@ -1,5 +1,5 @@
 import axios, { type AxiosInstance } from 'axios';
-import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest, CapitalPageData, CostReconcileStatus } from '../types';
+import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest, CapitalPageData, CostReconcileStatus, ManualSection, ManualInstrumentRow, ManualQuote, ManualRiskEvent, ManualClosedPosition, EntryBlock, Candle } from '../types';
 import type { ManualCashFlowEventInput } from './operatorCommands';
 import type { BotConnection } from '../store/connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
@@ -346,6 +346,116 @@ export const manualReduce = async (
 ): Promise<unknown> => {
     return sendOperatorCommand(getApi(connection, 'engine'), connection, { action: "manual_reduce", instrument_id: pair, strategy_id: configName, ...request });
 };
+
+// The operator's own holdings (owner `manual`), apart from every strategy
+
+/** The reserved owner manual holdings are kept under; orders naming it belong to no strategy. */
+export const MANUAL_OWNER = 'manual';
+
+export const getManual = async (connection: BotConnection, signal?: AbortSignal): Promise<ManualSection> => {
+    const response = await getApi(connection).get('/manual', { signal });
+    return response.data;
+};
+
+export const searchManualInstruments = async (
+    connection: BotConnection, query: string, signal?: AbortSignal,
+): Promise<ManualInstrumentRow[]> => {
+    const response = await getApi(connection).get('/manual/instruments', { params: { q: query }, signal });
+    return response.data;
+};
+
+export const getManualQuote = async (connection: BotConnection, instrument: string, signal?: AbortSignal): Promise<ManualQuote> => {
+    const response = await getApi(connection).get('/manual/quote', { params: { instrument }, signal });
+    return response.data;
+};
+
+export const getManualCandles = async (
+    connection: BotConnection, instrument: string, timeframe: string, limit = 300, signal?: AbortSignal,
+): Promise<Candle[]> => {
+    const response = await getApi(connection).get('/manual/candles', { params: { instrument, timeframe, limit }, signal });
+    return response.data;
+};
+
+export const getManualRisk = async (connection: BotConnection, positionId: number, signal?: AbortSignal): Promise<ManualRiskEvent[]> => {
+    const response = await getApi(connection).get('/manual/risk', { params: { position_id: positionId }, signal });
+    return response.data;
+};
+
+export const getManualHistory = async (connection: BotConnection, signal?: AbortSignal): Promise<ManualClosedPosition[]> => {
+    const response = await getApi(connection).get('/manual/history', { signal });
+    return response.data;
+};
+
+export const getEntryBlocks = async (connection: BotConnection, signal?: AbortSignal): Promise<EntryBlock[]> => {
+    const response = await getApi(connection).get('/entry_blocks', { signal });
+    return response.data;
+};
+
+/** One closing level as an order states it: share of the fill (`size`), or omitted for Full. */
+export interface ExitLevelInput {
+    role: 'tp' | 'sl';
+    kind: 'limit' | 'market';
+    price: number;
+    size?: number;
+}
+
+export type ManualOrderCommand =
+    | { action: 'manual_entry'; side: 'long' | 'short'; amount: number; order_type?: 'market' | 'limit'; price?: number; leverage?: number; exits?: ExitLevelInput[] }
+    | { action: 'manual_add'; amount: number; order_type?: 'market' | 'limit'; price?: number; exits?: ExitLevelInput[] }
+    | { action: 'manual_reduce'; amount: number }
+    | { action: 'close_position' };
+
+export const sendManualOrder = async (connection: BotConnection, pair: string, order: ManualOrderCommand): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { ...order, instrument_id: pair, strategy_id: MANUAL_OWNER });
+
+export const cancelManualOrder = async (connection: BotConnection, clientOrderId: string): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'cancel_order', strategy_id: MANUAL_OWNER, client_order_id: clientOrderId });
+
+/** Add a closing level, or move or resize one by its id. */
+export const setManualExit = async (
+    connection: BotConnection, pair: string, level: ExitLevelInput & { exit_id?: string },
+): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'manual_exit_set', instrument_id: pair, ...level });
+
+export const removeManualExit = async (connection: BotConnection, pair: string, exitId: string): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'manual_exit_remove', instrument_id: pair, exit_id: exitId });
+
+export const watchInstrument = async (connection: BotConnection, pair: string, watch: boolean): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'manual_watch', instrument_id: pair, watch });
+
+/**
+ * Book an unexplained difference as the operator's own. `residual` is the
+ * signed quantity the screen showed; the run reads the account again and
+ * refuses if it is no longer that (compare-and-set). No order is sent.
+ */
+export const adoptResidual = async (connection: BotConnection, pair: string, residual: number): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, {
+        action: 'adopt_residual',
+        instrument_id: pair,
+        side: residual > 0 ? 'long' : 'short',
+        amount: Math.abs(residual),
+    });
+
+/** Forget the operator's holding of one instrument. No order is sent. */
+export const releaseManual = async (connection: BotConnection, pair: string): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'release_manual', instrument_id: pair });
+
+export interface EntryBlockInput {
+    scope: 'bot' | 'instrument' | 'strategy';
+    target?: string;
+    starts_at?: string;
+    ends_at?: string;
+    duration_seconds?: number;
+    cancel_pending: boolean;
+    include_operator: boolean;
+    reason?: string;
+}
+
+export const blockEntries = async (connection: BotConnection, block: EntryBlockInput): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'block_entries', ...block });
+
+export const liftEntryBlock = async (connection: BotConnection, blockId: number, reason?: string): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'lift_entry_block', block_id: blockId, reason });
 
 // Manual Cash-Flow Log (Capital page)
 

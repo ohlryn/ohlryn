@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Protocol
 
+from ohlryn.application.live.config import MANUAL_OWNER
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.handler import (
@@ -20,6 +21,7 @@ from ohlryn.application.live.handler import (
     OrderCommand,
     SubmitOrder,
 )
+from ohlryn.application.live.manual_exits import AttachedExit, ExitRejection, validate_new
 from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.live import (
     DefinitiveOrderRejection,
@@ -71,6 +73,81 @@ class UndeclaredOwner:
     strategy_id: str
 
 
+@dataclass(frozen=True, slots=True)
+class ManualInstruments:
+    """What the running bot knows about the instruments an operator's own order may trade.
+
+    ``refusal`` names why an instrument may not be traded (``None`` when it
+    may); ``prepare`` binds an instrument no strategy trades before its first
+    order; ``leverage`` is the leverage the order trades at, or raises the
+    refusal -- leverage is fixed by whoever already depends on the symbol.
+    """
+
+    refusal: Callable[[str], str | None]
+    prepare: Callable[[str], Awaitable[None]]
+    leverage: Callable[[str, int | None, LiveContext], int]
+    #: Keeps closing levels an entry carries until it fills.
+    attach: Callable[[str, str, list[AttachedExit]], Awaitable[None]] | None = None
+
+
+def _attached_exits(request: dict[str, Any], direction: str, entry: float) -> list[AttachedExit]:
+    """The closing levels an operator's entry carries, checked against where it enters."""
+
+    side = PositionSide.LONG if direction == "long" else PositionSide.SHORT
+    levels = []
+    for item in request.get("exits") or ():
+        try:
+            validate_new(side, entry, None, item["role"], item["kind"], item["price"])
+        except ExitRejection as exc:
+            raise ControlRejection(exc.code) from None
+        levels.append(AttachedExit(item["role"], item["kind"], item["price"], item.get("size")))
+    for role in ("tp", "sl"):
+        sized = [level.fraction for level in levels if level.role == role]
+        if (
+            sum(1 for fraction in sized if fraction is None) > 1
+            or sum(fraction for fraction in sized if fraction is not None) > 1 + 1e-9
+        ):
+            raise ControlRejection("exits_exceed_holding")
+    return levels
+
+
+class ManualOwner:
+    """The operator, as the owner of what they hold on this account outside every strategy.
+
+    Orders placed in this name are booked to the manual holding and to no
+    strategy, so no strategy's signal ever closes them. It decides nothing. It
+    trades only instruments this run's strategies trade -- the venue, symbol
+    mapping and margin binding exist for those -- at the leverage bound there:
+    leverage is one setting per symbol on the account, not a thing an operator's
+    order may choose apart from the strategies sharing it.
+    """
+
+    strategy_id = MANUAL_OWNER
+
+    def __init__(self, strategies: Sequence[LiveHandler]) -> None:
+        self._strategies = tuple(strategies)
+
+    @property
+    def instrument_ids(self) -> tuple[str, ...]:
+        # Read each time: a dynamic universe moves under a running process.
+        return tuple(
+            dict.fromkeys(
+                instrument
+                for strategy in self._strategies
+                for instrument in getattr(strategy, "instrument_ids", ())
+            )
+        )
+
+    def sizing_leverage_for(self, instrument: str) -> float:
+        for strategy in self._strategies:
+            if instrument in getattr(strategy, "instrument_ids", ()):
+                per_instrument = getattr(strategy, "sizing_leverage_for", None)
+                if callable(per_instrument):
+                    return float(per_instrument(instrument))
+                return float(getattr(strategy, "sizing_leverage", 1.0))
+        return 1.0
+
+
 Limits = Callable[[CommandOwner, OrderCommand, LiveContext], Awaitable[str | None]]
 
 
@@ -91,6 +168,8 @@ class OperatorControl:
         handlers: Mapping[str, CommandHandler] | None = None,
         increase_admission: asyncio.Lock | None = None,
         refuse_increase: Callable[[], str | None] | None = None,
+        manual_instruments: ManualInstruments | None = None,
+        entry_block: Callable[[str, str], str | None] | None = None,
     ) -> None:
         self.handlers = dict(handlers or {})
         # Held from the limit check through the submission of an increase, and
@@ -103,6 +182,11 @@ class OperatorControl:
         self.refuse_increase = refuse_increase or (lambda: None)
         self.store = store
         self.strategies = tuple(strategies)
+        self.manual = ManualOwner(self.strategies)
+        self.manual_instruments = manual_instruments
+        # Why an operator's increase by this owner on this instrument is held
+        # back by an entry block, or ``None``.
+        self.entry_block = entry_block or (lambda _owner, _instrument: None)
         self.coordinator = coordinator
         self.route = route
         self.limits = limits
@@ -301,7 +385,15 @@ class OperatorControl:
                     if (
                         isinstance(command, SubmitOrder)
                         and command.intent.logical_risk is StrategyRisk.INCREASE
-                        and (refusal := self.refuse_increase()) is not None
+                        and (
+                            (refusal := self.refuse_increase()) is not None
+                            or (
+                                refusal := self.entry_block(
+                                    strategy.strategy_id, command.intent.symbol
+                                )
+                            )
+                            is not None
+                        )
                     ):
                         raise ControlRejection(refusal)
                     if await self.limits(strategy, command, context) is not None:
@@ -437,6 +529,22 @@ class OperatorControl:
         """
 
         strategy_id = request.get("strategy_id")
+        if strategy_id == MANUAL_OWNER:
+            if (
+                instrument is None
+                or instrument in self.manual.instrument_ids
+                or (
+                    cleanup is not None
+                    and cleanup.ledger.position(instrument, MANUAL_OWNER) is not None
+                )
+            ):
+                return self.manual
+            if self.manual_instruments is None:
+                raise ControlRejection("instrument_not_traded_by_this_run")
+            refusal = self.manual_instruments.refusal(instrument)
+            if refusal is not None:
+                raise ControlRejection(refusal)
+            return self.manual
         matches = [
             strategy
             for strategy in self.strategies
@@ -466,11 +574,16 @@ class OperatorControl:
         if action == "close_all_positions":
             if request.get("strategy_id") is not None:
                 self._strategy(request, cleanup=context)
+            # "Everything" is every strategy's. The operator's own holdings are
+            # closed only by a command that names them.
             targets = [
                 position
                 for position in context.ledger.positions(instrument)
-                if request.get("strategy_id") is None
-                or position.strategy_id == request["strategy_id"]
+                if (
+                    position.strategy_id != MANUAL_OWNER
+                    if request.get("strategy_id") is None
+                    else position.strategy_id == request["strategy_id"]
+                )
             ]
             plan = []
             for target in targets:
@@ -488,23 +601,21 @@ class OperatorControl:
             request, instrument, cleanup=context if action in _CLEANUP_ACTIONS else None
         )
         position = context.ledger.position(instrument, strategy.strategy_id)
-        leverage_for = getattr(strategy, "sizing_leverage_for", None)
-        leverage = (
-            leverage_for(instrument)
-            if callable(leverage_for)
-            else getattr(strategy, "sizing_leverage", 1.0)
-        )
-        if not math.isfinite(leverage) or leverage <= 0:
-            raise ControlRejection("invalid_configured_leverage")
-        leverage = request.get("leverage", leverage) if position is None else position.leverage
-        if (
-            type(leverage) not in (int, float)
-            or not math.isfinite(leverage)
-            or leverage < 1
-            or int(leverage) != leverage
-        ):
-            raise ControlRejection("invalid_leverage")
-        leverage = int(leverage)
+        manual = strategy.strategy_id == MANUAL_OWNER
+        if not manual and action in {"manual_entry", "manual_add"}:
+            # A strategy's manual order is sized and placed the way the
+            # strategy's own are: by stake, at market.
+            if "amount" in request:
+                raise ControlRejection("amount_requires_manual_owner")
+            if request.get("order_type", "market") != "market":
+                raise ControlRejection("limit_requires_manual_owner")
+        if manual and action == "manual_entry" and position is not None:
+            # The operator's own holding grows from either button; it is never
+            # turned to the other side by an entry.
+            if (position.side is PositionSide.LONG) != (request["side"] == "long"):
+                raise ControlRejection("opposite_to_manual_holding")
+            action = "manual_add"
+        leverage = await self._leverage(strategy, request, instrument, position, context)
         if action == "manual_entry" and position is not None:
             raise ControlRejection("position_already_owned")
         if action != "manual_entry" and position is None:
@@ -517,6 +628,8 @@ class OperatorControl:
             and self.admission.deferred_request_id(instrument, strategy.strategy_id) is not None
         ):
             raise ControlRejection("decrease_already_deferred")
+        limit = request.get("order_type") == "limit"
+        price: float | None = None
         if decreases:
             assert position is not None
             amount = request.get("amount", position.current_amount)
@@ -529,8 +642,10 @@ class OperatorControl:
                 action = "close_position"
             side = OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY
         else:
-            if action == "manual_entry" and context.order_book.pending(
-                instrument, strategy_id=strategy.strategy_id
+            if (
+                not manual
+                and action == "manual_entry"
+                and context.order_book.pending(instrument, strategy_id=strategy.strategy_id)
             ):
                 raise ControlRejection("strategy_orders_pending")
             assert action == "manual_entry" or position is not None
@@ -542,23 +657,39 @@ class OperatorControl:
                 else "short"
             )
             side = OrderSide.BUY if direction == "long" else OrderSide.SELL
-            price = float(await context.market.get_current_price(instrument))
-            if not math.isfinite(price) or price <= 0:
-                raise ControlRejection("market_price_unavailable")
+            if limit:
+                price = request["price"]
+                sizing_price = float(request["price"])
+            else:
+                sizing_price = float(await context.market.get_current_price(instrument))
+                if not math.isfinite(sizing_price) or sizing_price <= 0:
+                    raise ControlRejection("market_price_unavailable")
             stake = request.get("stake_amount")
-            if stake is None:
+            if "amount" in request:
+                # The operator's own order, stated as the quantity to trade.
+                stake = None
+            elif stake is None:
                 sizing = getattr(strategy, "manual_entry_stake", None)
                 if not callable(sizing):
-                    raise ControlRejection("strategy_default_stake_unavailable")
+                    raise ControlRejection(
+                        "amount_required" if manual else "strategy_default_stake_unavailable"
+                    )
                 stake = await sizing(
                     context,
                     instrument,
                     PositionSide.LONG if direction == "long" else PositionSide.SHORT,
-                    price,
+                    sizing_price,
                 )
-            if type(stake) not in (int, float) or not math.isfinite(stake) or stake <= 0:
+            if stake is not None and (
+                type(stake) not in (int, float) or not math.isfinite(stake) or stake <= 0
+            ):
                 raise ControlRejection("invalid_stake")
-            amount = stake * leverage / price
+            amount = request["amount"] if stake is None else stake * leverage / sizing_price
+            attached = _attached_exits(request, direction, sizing_price) if manual else []
+            if request.get("exits") and not manual:
+                raise ControlRejection("exits_require_manual_owner")
+            if manual and self.manual_instruments is not None:
+                await self.manual_instruments.prepare(instrument)
         client_id = compact_client_order_id(
             "operator",
             self.store.runtime_identity,
@@ -570,14 +701,66 @@ class OperatorControl:
             client_id,
             instrument,
             side,
-            OrderType.MARKET,
+            OrderType.LIMIT if limit else OrderType.MARKET,
             amount,
+            price=price,
+            # A resting operator limit waits until it fills or is cancelled.
+            rests=limit,
             strategy_id=strategy.strategy_id,
             logical_risk=StrategyRisk.DECREASE if decreases else StrategyRisk.INCREASE,
             tag="operator_" + action,
             sizing_leverage=leverage,
         )
+        if not decreases and attached and self.manual_instruments is not None:
+            attach = self.manual_instruments.attach
+            if attach is None:
+                raise ControlRejection("exits_unavailable")
+            await attach(client_id, instrument, attached)
         return [(strategy, SubmitOrder(intent))]
+
+    async def _leverage(
+        self,
+        owner: CommandOwner,
+        request: dict[str, Any],
+        instrument: str,
+        position: Any,
+        context: LiveContext,
+    ) -> int:
+        """The leverage this command's order is sized at, or a refusal."""
+
+        requested = request.get("leverage")
+        if owner.strategy_id == MANUAL_OWNER and self.manual_instruments is not None:
+            return self.manual_instruments.leverage(
+                instrument, None if requested is None else int(requested), context
+            )
+        leverage_for = getattr(owner, "sizing_leverage_for", None)
+        leverage = (
+            leverage_for(instrument)
+            if callable(leverage_for)
+            else getattr(owner, "sizing_leverage", 1.0)
+        )
+        if not math.isfinite(leverage) or leverage <= 0:
+            raise ControlRejection("invalid_configured_leverage")
+        if requested is not None:
+            # Leverage is the symbol's, bound by the strategies declaring it --
+            # an operator's order for a strategy states it only to confirm it.
+            bound = (
+                self.manual_instruments.leverage(instrument, None, context)
+                if self.manual_instruments is not None
+                else leverage
+            )
+            if requested != bound:
+                raise ControlRejection("leverage_fixed_by_strategy")
+        if position is not None:
+            leverage = position.leverage
+        if (
+            type(leverage) not in (int, float)
+            or not math.isfinite(leverage)
+            or leverage < 1
+            or int(leverage) != leverage
+        ):
+            raise ControlRejection("invalid_leverage")
+        return int(leverage)
 
     def _cancellations(
         self, request: dict[str, Any], context: LiveContext
@@ -594,6 +777,10 @@ class OperatorControl:
         if request.get("strategy_id") is not None:
             owner = self._strategy(request, cleanup=context).strategy_id
             orders = [order for order in orders if order.strategy_id == owner]
+        elif action != "cancel_order":
+            # As with closing everything: "all" is every strategy's. The
+            # operator's own orders go only by naming them or their identity.
+            orders = [order for order in orders if order.strategy_id != MANUAL_OWNER]
         if action == "cancel_order":
             orders = [
                 order

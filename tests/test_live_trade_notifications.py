@@ -1067,3 +1067,62 @@ def test_a_computed_percentage_reads_as_at_most_two_decimals():
     assert percent(10.0) == "10"
     assert percent(-0.001) == "0"
     assert percent(1234.5678) == "1,234.57"
+
+
+async def test_a_manual_holding_fill_is_announced_without_waiting_for_protection(tmp_path):
+    """The operator's own order: nothing protects it, so nothing is awaited or flagged."""
+
+    clock, messages = Clock(), []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    adapter = notifier(tmp_path, clock, messages)
+    sink = LedgerFedSink(LivePositionLedger(store), adapter, {})
+    try:
+        await sink.emit(fill(clock, strategy_id="manual", tag="operator_manual_entry"))
+        await confirm_fee(store, clock)
+        await adapter.process_pending()
+        assert len(messages) == 1
+        assert "🟢 진입 완료" in messages[0]
+        assert "수동 보유분 (manual)" in messages[0]
+        assert "수동 보유분 · SL·TP 없음" in messages[0]
+        assert "보호 확인 지연" not in messages[0]
+    finally:
+        store.close()
+
+
+def test_a_venue_target_capped_to_nothing_reads_as_covered_not_missing():
+    """Offset entirely by another owner on the account, the target is rightly absent."""
+
+    from datetime import UTC
+    from datetime import datetime as moment
+
+    from ohlryn.application.live.trade_notifications import protection_state
+    from ohlryn.models.trade import PositionSide, TakeProfitRequest, Trade
+
+    trade = Trade(
+        pair="BTC/USDT:USDT",
+        entry_date=moment(2026, 10, 13, tzinfo=UTC),
+        entry_price=100.0,
+        side=PositionSide.LONG,
+        stake_amount=100.0,
+        amount=1.0,
+        leverage=1,
+        strategy_id="breakout",
+    )
+    trade.take_profit_request = TakeProfitRequest(price=120.0)
+    for kind, placement, amount in (("stop_loss", "local", 1.0), ("take_profit", "venue", 0.0)):
+        trade.set_custom_data(
+            f"live_notification_{kind}",
+            {
+                "placement": placement,
+                "fill_count": len(trade.orders),
+                "quantity": trade.current_amount,
+                "venue_price": 120.0,
+                "venue_amount": amount,
+            },
+        )
+
+    states = protection_state(trade, [])[2]
+
+    assert states["TP"]["ready"] is True
+    trade.set_custom_data("live_venue_protection_shortfall:vtp", "120:0")
+    assert protection_state(trade, [])[2]["TP"]["ready"] is False

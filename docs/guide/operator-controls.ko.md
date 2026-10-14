@@ -96,19 +96,29 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 | `start`, `stop` | 전략 판단 재개·일시 정지. 관측·체결 reconcile·위험을 줄이는 수동 명령은 계속하며 재시작 후에도 상태가 유지된다. 명령을 보낸 요청이 봇 유무와 관계없이 바로 적용한다. 인박스가 바빠 `queued`로 남은 것은 같은 요청을 다시 보내거나 다음 봇 시작 때 적용된다. |
 | `safety_halt` | `reason`(공개 가능한 문자열, 500자 이하). runtime 원장에 진입 halt를 latch하고 같은 순간 이 run이 소유한 대기 진입 주문을 취소한다. receipt의 `result.safety`가 기록된 latch다. 봇이 그 디렉터리에서 실행 중이면 `ohlryn live safety halt`가 이것을 보낸다. |
 | `safety_rearm` | `incident_id`: 현재 incident와 정확히 같아야 한다. latch를 re-arm하며, 오래된 id는 거부한다(`safety_rearm_refused`). 봇이 실행 중이면 `ohlryn live safety re-arm`이 이것을 보낸다. |
-| `manual_entry` | `instrument_id`, `side` (`long`/`short`), 선택적 `strategy_id`, `stake_amount`, `leverage`. Stake 생략 시 선택된 native 전략의 `custom_stake_amount`를 사용한다. 해당 전략이 flat이어야 한다. |
+| `manual_entry` | `instrument_id`, `side` (`long`/`short`), 선택적 `strategy_id`, `stake_amount`, `leverage`. Stake 생략 시 선택된 native 전략의 `custom_stake_amount`를 사용한다. 해당 전략이 flat이어야 한다. 운영자 자신의 주문(`strategy_id: "manual"`)은 `amount`, `order_type`/`price`, `exits`도 받는다. 수동 보유분 절 참조. |
 | `manual_add` | `instrument_id`, 양수 `stake_amount`, 선택적 `strategy_id`. 기존 전략 포지션 방향으로 추가한다. |
 | `manual_reduce` | `instrument_id`, 코인 수량인 양수 `amount`, 선택적 `strategy_id`. 소유 수량 이상이면 전량 청산한다. 거래소 최소치에 못 미치는 잔량은 주문 수량을 정할 때 decrease admission이 판단한다. |
 | `close_position` | `instrument_id`, 선택적 `strategy_id`. 선택된 전략의 소유 수량만 청산한다. |
 | `cancel_order` | `client_order_id` 및/또는 `venue_order_id`, 선택적 전략·종목 필터. 두 ID가 있으면 동일 managed 주문을 가리켜야 한다. |
 | `cancel_grid_orders` | 선택적 전략·종목 필터. Native managed grid 주문만 취소한다. |
 | `cancel_all_orders` | 선택적 전략·종목 필터. 보호 주문을 포함해 설정된 전략의 managed 주문만 취소한다. |
-| `close_all_positions` | 선택적 전략·종목 필터. 최초 확정한 managed 전략 포지션 집합을 청산한다. |
+| `close_all_positions` | 선택적 전략·종목 필터. 최초 확정한 managed 전략 포지션 집합을 청산한다. `strategy_id`가 없으면 운영자 자신의 보유분(아래)은 건드리지 않고, `strategy_id: "manual"`이면 그 보유분을 청산한다. |
+| `adopt_residual` | `instrument_id`, `side` (`long`/`short`), 양수 `amount`. 설명되지 않는 계좌 차이를 운영자 자신의 보유분으로 기록한다. 주문은 보내지 않는다. 아래 수동 보유분 절 참조. |
+| `release_manual` | `instrument_id`. 그 종목의 운영자 보유분 기록을 지운다. 주문은 보내지 않는다. |
+| `manual_exit_set` | `instrument_id`, `role`(`tp`/`sl`), `kind`(`limit`/`market`), `price`, 선택적 `size`((0, 1] 비율, 생략하면 보유 전체)와 `exit_id`(그 단계를 옮기거나 크기를 바꿈). 운영자 보유분의 청산 단계다. |
+| `manual_exit_remove` | `instrument_id`, `exit_id`. 청산 단계를 지우고 그 주문을 취소한다. |
+| `manual_watch` | `instrument_id`, `watch`(boolean). 수동 거래 화면의 연결별 관심 종목에 넣거나 뺀다. 주문은 보내지 않는다. |
+| `block_entries` | `scope`(`bot`/`instrument`/`strategy`), `target`(`bot`은 없음), 선택적 `starts_at`, `ends_at` 또는 `duration_seconds`, `cancel_pending`(기본 true), `include_operator`(기본 false), `reason`. 기간 동안 새 진입을 막는다. 진입 금지 절 참조. |
+| `lift_entry_block` | `block_id`, 선택적 `reason`. 금지를 지금 끝내거나, 시작 전이면 취소한다. |
 
-수동 주문은 market 주문이다. `stake_amount`는 quote 통화 증거금이며 현재가와 설정된
-전략 leverage로 수량을 계산한다. 정수 `leverage` override(1 이상)는 진입 수량을 정하고,
-계정이 flat일 때만 변경을 허용하는 내구성 있는 leverage admission을 거쳐 종목에
-적용된다. 결과가 `uncertain`인 변경은 `resolve_leverage`로 정리한다. 단일 포지션 작업은 설정된 전략 하나로
+전략 수동 주문은 market 주문이다. `stake_amount`는 quote 통화 증거금이며 현재가와 설정된
+전략 leverage로 수량을 계산한다. 전략 수동 주문은 다른 레버리지를 고르지 못한다. 종목에 묶인
+값(레버리지 기록, 없으면 전략 선언값)과 다른 `leverage`는 `leverage_fixed_by_strategy`로
+거절하고 같은 값은 받는다. `limit` 주문은 `limit_requires_manual_owner`, `amount`는
+`amount_requires_manual_owner`로 거절한다. 둘 다 운영자 보유분에만 쓴다. 이 주문에는
+`operator_*` 태그가 붙고, 콘솔은 그것으로 열거나 닫은 거래를 Signal이 아닌 Operator로
+표시한다(`entry_origin`/`exit_origin`). 단일 포지션 작업은 설정된 전략 하나로
 전략·종목 선택이 해소되어야 하며, 모호하거나 알 수 없는 대상은 거부한다. 종목은
 설정의 canonical instrument 표기를 사용한다. 전역 `*_all_*` 작업은 의도적으로
 대상에 해당하는 모든 설정 전략을 포함한다.
@@ -129,6 +139,174 @@ canonical 주문·체결 reconciliation은 유지하며, 일시 정지 중에 �
 
 모든 명령은 run의 직렬 큐 하나를 거쳐 실행되므로 판단이나 체결 반영과 나란히 돌지
 않는다. 그래도 요청 안에서, 실행 중인 작업 하나까지만 기다리고 실행된다.
+
+## 수동 보유분
+
+운영자가 어느 전략과도 무관하게 자기 몫으로 들고 있는 포지션은 예약 owner `manual` 아래에
+기록한다. 어떤 전략 신호도 이것을 열거나 늘리거나 줄이거나 닫지 않으며, 콘솔의 전략
+포지션·거래 이력·성과에서도 빠진다. 설정은 id가 `manual`인 전략을 선언할 수 없다.
+
+그래서 수동 주문은 두 종류이고 서로 섞이지 않는다.
+
+- **전략 수동 주문** -- 전략을 지정한 `manual_entry`, `manual_add`, `manual_reduce`,
+  `close_position` -- 은 그 전략의 포지션이 되고, 이후 그 전략의 신호가 관리한다. 위와 같이
+  stake로, 전략의 레버리지로 수량을 정한다.
+- **운영자 자신의 주문** -- 같은 action에 `strategy_id: "manual"` -- 은 주문의 client id로
+  수동 보유분에 귀속된다. 수량은 `amount`(기초 자산 수량)나 `stake_amount`로 정한다. 다른
+  주문과 같은 관문을 지난다: 일시 정지, 계좌 대조, safety latch, order enable, 거래소 최소치.
+  전략의 `max_open_positions`와 `max_notional`은 그 전략의 한도이므로 여기에는 적용되지
+  않는다. `strategy_id` 없는 `cancel_all_orders`는 `close_all_positions`가 보유분을 남기듯
+  이 주문을 남긴다.
+
+### 운영자 주문이 거래할 수 있는 것
+
+이 run의 전략이 거래하는 종목만이 아니라, 거래소가 거래 중으로 올렸고 계좌 통화(전략 계약들의
+정산 통화)로 정산하는 perpetual이면 어느 것이든 된다(아니면 `instrument_unknown_to_venue`,
+`instrument_not_tradable`, `instrument_settles_in_another_currency`). 새 종목의 첫 주문이
+거래소 alias와 계정의 마진 모드를 묶고 그것을 기억하므로, 재시작하면 보유분을 복구하기 전에
+다시 묶는다.
+
+`order_type: "limit"`과 `price`를 주면 체결되거나 `cancel_order`로 거둘 때까지 GTC 지정가로
+걸린다. 기본은 시장가다. 보유분과 같은 방향의 진입은 추가가 되고, 반대 방향은
+`opposite_to_manual_holding`으로 거절한다(줄이거나 청산한다).
+
+레버리지는 그 종목에 기대는 쪽을 따르며 한 곳에서 정한다.
+
+| 종목이 | 레버리지 | 다른 `leverage` |
+| --- | --- | --- |
+| 전략이 선언한 종목(flat이어도, 동적 universe 포함) | 전략의 값 | `leverage_fixed_by_strategy` |
+| manual이 보유하거나 주문 중인 종목 | 그 보유분의 값 | `leverage_fixed_by_manual_holding` |
+| 둘 다 아님 | 요청한 값. 계좌가 그 종목에서 flat일 때 설정 | 생략하면 `leverage_required` |
+
+복구한 manual 보유분의 레버리지가 같은 종목을 선언한 전략과 다르면 run은 시작을 거부한다.
+실행 중 동적 universe가 그런 종목을 고르면 오류로 알리고 manual 값을 유지한다. 그 전략의
+증가 주문은 leverage admission이 거절한다.
+
+### 청산 단계
+
+manual 보유분마다 청산 단계를 둔다: 익절(`tp`)이나 손절(`sl`), 가격, 보유 전체(Full) 또는
+고정 비율. 익절은 걸어 두는 `limit`이거나 트리거에서 나가는 `market`이고, 손절은 항상 stop
+market이다(`stop_loss_is_stop_market`). `manual_exit_set`으로 두거나 진입의 `exits`(
+`{role, kind, price, size?}` 목록, `size`는 진입 체결량의 비율)로 붙인다. 붙인 단계는 체결된
+만큼으로 만들어지고, Full 단계는 그쪽의 기존 Full을 바꾼다. 거절 코드:
+`exit_on_the_wrong_side`(익절은 진입가에서 유리한 쪽, 손절은 불리한 쪽), `exit_would_fire_now`
+(마크 기준 바로 발동), `full_level_exists`, `exits_exceed_holding`, `exit_not_found`,
+`invalid_size`, `manual_not_held`. `exits`를 실은 전략 주문은 `exits_require_manual_owner`로
+거절한다.
+
+run은 거래소 주문을 단계에 맞춰 유지한다.
+
+- 쪽마다 고정 단계가 진입가에 가까운 것부터 수량을 갖고, 보유가 줄면 진입가에서 먼 것부터
+  줄인다. Full 단계는 남은 수량을 덮고, 남은 게 없으면 내지 않는다.
+- 고정 단계는 주문이 체결된 만큼 소진된다. 아직 닫지 않은 수량만 덮고 다 닫으면 지워진다. Full
+  단계는 소진할 수량이 없어 보유가 남아 있는 동안 유지된다. 진입에 붙은 단계는 만들어진 뒤 진입이 더 체결된
+  만큼만 커지므로, 이미 닫은 몫이 되살아나지 않는다.
+- 주문은 reduce-only다. 단, 같은 종목에서 전략이 반대 방향을 들고 있으면 익절과 손절을 manual
+  수량만큼의 일반 주문으로 내고(콘솔은 "plain, not reduce-only"로 표시), 그 수량이 바뀌는 즉시
+  내리며, 전략이 flat이 되거나 같은 방향이 되면 다시 reduce-only로 낸다.
+- **그 종목에서 받아들인 위험.** 거래소는 일반 주문을 상쇄하지 않고, 한쪽이 체결돼도 다른 쪽을
+  취소하지 않는다. 보유 전체의 익절과 손절이 함께 걸리면 합이 보유의 두 배다. 한쪽이 체결되면
+  run이 그 체결을 받는 즉시 다른 쪽을 내린다. 그 순간 run이 꺼져 있거나 거래소와 끊겨 있으면 남은
+  쪽이 거래소에 그대로 있고, 발동하면 어느 원장에도 없는 포지션을 연다. run이 다시 시작하거나 주문
+  스트림이 재연결될 때 하는 전체 대조가 그 포지션을 설명 안 되는 차이로 잡고, 등록하거나 닫을
+  때까지 그 종목의 새 전략 진입을 막는다. 체결 뒤 일반 손절을 바꿔 걸 때는 옛 주문을 먼저
+  내리므로 손절이 없는 짧은 공백이 생긴다.
+- 옛 주문과 새 주문이 모두 reduce-only stop인 교체는 새 주문을 먼저 걸어 보호 공백이 없게 하고,
+  그 밖의 교체는 옛 주문을 먼저 취소한다.
+- 거래소가 거절한 단계는 내용이 바뀔 때까지 다시 내지 않고 거절 사유를 단계에 보인다. 거래소가
+  거절했거나 거래소 최소 수량보다 작은 손절은 그만큼 보유분에 손절이 없으므로 상태 알림도 한 번
+  보낸다. 거래소의 조건부 주문 개수 한도와 최소 주문 금액은 미리 검사하지 않는다.
+- 트리거는 Binance·Bybit 모두 거래소 Last 가격이다.
+- 보유분이 닫히면 단계도 함께 지워, 그 종목의 다음 보유분이 옛 손절을 물려받지 않는다.
+
+### 손절 리스크 이력
+
+manual 보유분의 수량이나 손절이 바뀔 때마다 `trades.db`의 `manual_risk_events`에 한 줄을
+덧붙이고 고쳐 쓰지 않는다. 그 시점의 손절들, 모두 발동했을 때의 위험(`Σ (진입가 − 손절가) ×
+방향 × 수량`, 음수는 잠긴 이익), 그때 읽은 계좌의 자본·평가금 대비 비율, 덮는 비율, 원인(대시보드,
+거래소 앱, 등록, 청산 체결, 해제)이 들어간다. 콘솔은 포지션별로
+(`/api/v1/console/manual/risk?position_id=`) 읽고, 닫힌 보유분은 그동안의 최대 위험과 함께
+나열한다(`/manual/history`).
+
+### 계좌가 들고 있어야 할 수량
+
+계좌가 들고 있어야 할 기대 수량은 전략 합계 **더하기** 수동 보유분이다. 거래소 포지션이 이와
+맞으면 대조 일치로 보므로 진입을 보류하지도, 불일치 알림을 보내지도 않는다. 남는 것은 설명되지
+않는 차이 `venue − strategies − manual`이고, 이것은 지금과 똑같이 다룬다.
+
+**Ohlryn 밖에서 낸 주문의 체결은 저절로 manual이 된다.** 감사가 설명되지 않는 차이를 찾으면
+run은 그 종목이 마지막으로 일치했던 때(5분 여유, 최대 7일)부터 계좌의 주문 이력을 읽는다.
+Ohlryn run이 낸 주문(그 client id), 거래소가 스스로 낸 주문 -- Binance(`autoclose-`,
+`adl_autoclose`, `settlement_autoclose-`, 유형 `LIQUIDATION`)와 Bybit(`createType`)가 문서로
+밝힌 강제청산·자동 디레버리징·상장폐지 정산 -- 과 이 run이 이미 아는 주문은 뺀다. Binance
+조건부 주문이 발동하면 거래소 client id로 별도 주문이 나가는데, 이력은 그 부모(algo 주문의
+`actualOrderId`)를 붙이고 부모를 Ohlryn이 냈으면 그것도 뺀다. 기록하기 전에는 그 종목에 걸어 둔
+이 run의 손절·익절을 하나씩 거래소에 물어, 트리거를 기다리는 상태가 아니면 아직 원장에 들어오지 않은
+그 체결이 차이일 수 있으므로 기록하지 않는다. 거래소 응답이 누가 낸 체결인지
+말하지 못하면 -- 주문 조회가 실패해 체결로 다시 만든 주문, 발동 부모를 다 읽지 못한 주문 --
+아무것도 기록하지 않는다. 남은 체결의
+합이 차이와 정확히 같을 때만 기록하며, 각각 `external:<거래소 주문 id>`로 기록하므로 같은 체결을
+두 번 기록하지 않는다. 같은 차이는 한 번만 읽고, 원장에 체결이 들어온 뒤 30초 안에는 읽지
+않는다. 같은 계좌의 다른 자동매매 주문도 같은 방식으로 기록된다: Ohlryn도 거래소도 내지 않은
+것은 운영자의 몫이다. 이력으로 정확히 설명되지 않는 차이는 차이로 남는다.
+
+`adopt_residual`은 증명할 체결이 없는 차이를 운영자가 자기 것으로 알아볼 때 쓰는 대체 경로다.
+compare-and-set이다: 명령은 화면이 보여 준 부호 있는 차이(`side`와 `amount`)를 싣고, 봇은
+계좌를 다시 읽어 다르면 거절한다. 거절 코드는 다음과 같다.
+
+- `residual_changed` — 차이가 보낸 값과 더 이상 같지 않다.
+- `no_unexplained_difference` — 계좌와 원장이 일치한다.
+- `orders_unresolved` — 봇은 계좌를 읽기 전에 그 종목의 열린 주문을 모두 거래소에 물어, 아직
+  도착하지 않은 체결이 운영자 몫으로 기록되지 않고 그 전략에 반영되게 한다. 거래소가 찾지 못한
+  주문이 있으면 등록을 거절한다.
+- `orders_in_flight` / `fill_just_landed` — 그 종목의 시장가 주문이 아직 정리되지 않았거나,
+  체결을 기록하는 중이거나, 최근 30초 안에 체결이 들어왔다. 그 차이는 거래소가 아직 보고하지
+  않은 전략 체결일 수 있으니 잠시 뒤 다시 시도한다.
+- `instrument_not_traded_by_this_run` — 이 run의 어떤 전략도, manual도 그 종목을 거래하지
+  않는다.
+
+성공하면 그 종목을 바로 대조하고, 이후에 새로 생긴 차이는 다시 불일치가 된다.
+`release_manual`은 그 반대로 주문 없이 보유분 기록만 지운다(보유분이 없으면
+`manual_not_held`, 그 종목의 수동 주문이 열려 있으면 `manual_orders_pending`). 계좌가 그
+수량을 아직 들고 있으면 다음 감사가 다시 불일치로 보고한다. 등록·해제, 밖에서 낸 체결의 기록,
+수동 주문 체결은 정보성 알림으로 보낸다.
+
+## 진입 금지
+
+`block_entries`는 기간 동안 새 진입을 막는다: 봇 전체, 한 종목(그 종목의 모든 전략), 한
+전략(그 전략의 모든 종목). 금지 중에는 진입·추가하려는 전략 신호를 보내지 않으며, 봉마다 한
+번만 판단하므로 그 신호는 금지 뒤로 미뤄지지 않고 건너뛴다. 감소·청산·손절·익절은 계속한다.
+`cancel_pending`이면 금지가 시작될 때 덮는 대기 진입 주문을 한 번 취소한다. 운영자 진입 --
+전략 수동 주문이나 manual owner의 주문 -- 은 `include_operator`일 때만 막는다
+(`entry_blocked`). 전략 범위 금지는 manual owner를 덮지 않는다.
+
+금지는 `trades.db`(`entry_blocks`)에 남고 지우지 않으므로 재시작해도 유지되고, 언제 왜
+풀렸는지와 함께 이력에 남는다. 설정·해제는 정보성 알림으로 보낸다. 거절 코드:
+`invalid_block_target`, `block_already_over`(끝이 시작보다 늦지 않음), `block_not_found`,
+`block_not_in_force`(이미 끝난 것을 해제).
+
+## 신호 상태
+
+전략·종목마다 운영자 문서의 `strategies[].instruments[].signal`에 마지막 닫힌 봉이 무엇을
+결정했고 어떻게 됐는지를 싣는다: 결정(`long`, `short`, 없음), 주문 장부에서 읽은 결과
+(`filled`, `working`, `rejected`, `expired`, `already_in_position`, `no_order`, `not_sent`,
+`none`, 또는 runner가 보류한 사유와 함께 `held` -- `entry_block`, `position_mismatch`,
+`account_not_reconciled`, `unowned_conditional_order`, `operator_close_in_progress`,
+`paused`, `safety_limit`, `order_gate`), 가격이 있는 대기 진입은 계획(방향·가격·주문 유형·유효
+시각), 다음 결정 시각. 재시작 뒤에는 복원하지 않으므로 다음 봉이 닫힐 때까지 `unknown`이다.
+
+## 콘솔의 수동 거래 화면
+
+번들 콘솔은 연결마다 수동 거래 화면(`/manual/:connectionId`)을 둔다: 계좌와 수동 보유분,
+거래소 perpetual 검색과 관심 종목(`manual_watch`, 연결별 저장), 보유분·단계·대기 주문을 그린
+임의 종목 차트, 주문 패널(지정가·시장가, 코인 또는 USDT 수량, 위 표가 정하는 레버리지, 청산
+단계, 쓰는 증거금, 추정 청산가, 손절 리스크), 그리고 포지션·대기 주문·리스크 이력이 있는 닫힌
+포지션·확인이 필요한 차이 탭. 새 주문과 등록은 확인을 받고, 걸린 주문이나 단계를 끌어 옮기면
+바로 반영하고 되돌리기를 준다. 읽는 곳은 `/api/v1/console/manual`, `/manual/instruments`,
+`/manual/quote`, `/manual/candles`, `/manual/risk`, `/manual/history`, `/entry_blocks`(아래 화면
+전용 라우트)이고, 어떤 전략도 스트림으로 받지 않는 종목의 가격·마크·펀딩·캔들은 화면이 물을
+때만 REST로 읽는다. 봇 화면은 신호 상태, 전략의 운영자 주문, 진입 금지, 거래별 Origin을
+보인다. 공개 `/api/v1/snapshot`은 수동 보유분을 전략 옆의 owner `manual`로 보여 준다.
 
 ## 재시작과 불완전한 결과
 

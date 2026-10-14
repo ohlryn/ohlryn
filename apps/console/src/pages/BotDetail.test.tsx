@@ -2,7 +2,7 @@ import { act, render, screen, waitFor, within } from '@testing-library/react';
 import { StrictMode } from 'react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
-import { MemoryRouter, Route, Routes, useNavigate } from 'react-router-dom';
+import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { BotDetail } from './BotDetail';
 import type { BotDetail as BotDetailType, Position, RiskReferenceTrade, RiskStatus, TradeHistory } from '../types';
 import { commandKey, type CommandStates } from '../utils/commands';
@@ -40,6 +40,10 @@ const mockStore = vi.hoisted(() => ({
     getRiskStatus: vi.fn(),
     getRiskStatusByConfig: vi.fn(),
     getTrades: vi.fn(),
+    getEntryBlocks: vi.fn(),
+    getManualQuote: vi.fn(),
+    blockEntries: vi.fn(),
+    liftEntryBlock: vi.fn(),
 }));
 
 vi.mock('../store/connectionStore', () => {
@@ -105,6 +109,10 @@ vi.mock('../services/api', () => ({
     getRiskStatus: (...args: unknown[]) => mockStore.getRiskStatus(...args),
     getRiskStatusByConfig: (...args: unknown[]) => mockStore.getRiskStatusByConfig(...args),
     getTrades: (...args: unknown[]) => mockStore.getTrades(...args),
+    getEntryBlocks: (...args: unknown[]) => mockStore.getEntryBlocks(...args),
+    getManualQuote: (...args: unknown[]) => mockStore.getManualQuote(...args),
+    blockEntries: (...args: unknown[]) => mockStore.blockEntries(...args),
+    liftEntryBlock: (...args: unknown[]) => mockStore.liftEntryBlock(...args),
     INITIAL_CANDLE_LIMIT: 1000,
 }));
 
@@ -269,6 +277,8 @@ describe('BotDetail trade history', () => {
         botStoreState.commands = {};
         mockStore.getBalance.mockResolvedValue(null);
         mockStore.getRiskStatus.mockResolvedValue([]);
+        mockStore.getEntryBlocks.mockResolvedValue([]);
+        mockStore.getManualQuote.mockResolvedValue({ leverage: 3 });
         mockStore.getRiskStatusByConfig.mockResolvedValue({});
         mockStore.getTrades.mockResolvedValue([btcTrade]);
     });
@@ -822,3 +832,105 @@ describe('BotDetail trade history', () => {
         });
     });
 });
+
+describe('BotDetail operator controls', () => {
+    const activeBlock = {
+        block_id: 7, scope: 'instrument' as const, target: 'BTC/USDT:USDT', starts_at: '2026-10-14T00:00:00Z', ends_at: null,
+        cancel_pending: true, include_operator: false, reason: 'CPI', created_at: '2026-10-14T00:00:00Z', requested_by: 'console',
+        lifted_at: null, lift_reason: null, cancelled_at: null, status: 'active' as const,
+    };
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        pollingCalls.length = 0;
+        botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
+        botStoreState.globalPositions = [];
+        botStoreState.selectedBotDetail = selectedBotDetail;
+        botStoreState.commands = {};
+        mockStore.getBalance.mockResolvedValue(null);
+        mockStore.getRiskStatus.mockResolvedValue([]);
+        mockStore.getEntryBlocks.mockResolvedValue([]);
+        mockStore.getManualQuote.mockResolvedValue({ leverage: 3 });
+        mockStore.getTrades.mockResolvedValue([btcTrade]);
+        mockStore.blockEntries.mockResolvedValue({});
+        mockStore.liftEntryBlock.mockResolvedValue({});
+    });
+
+    it('전략의 마지막 신호와 처리 결과를 보이고 반대 방향 운영자 진입은 확인에서 경고한다', async () => {
+        botStoreState.selectedBotDetail = {
+            ...selectedBotDetail,
+            signal: { state: 'known', closed_at: '2026-10-14T00:00:00Z', decision: 'long', result: 'held', reason: 'paused', plan: null, next_decision_at: null },
+        };
+        renderBotDetail();
+
+        expect(screen.getByLabelText('Last signal')).toHaveTextContent('LONG');
+        expect(screen.getByLabelText('Last signal')).toHaveTextContent('held: the bot is paused');
+        await waitFor(() => expect(screen.getByTitle(/cannot choose another/)).toHaveTextContent('3x'));
+        await userEvent.click(screen.getByRole('button', { name: 'SHORT' }));
+        expect(screen.getByRole('dialog', { name: 'Confirm' })).toHaveTextContent('opposite of the last signal');
+        expect(mockStore.manualEntry).not.toHaveBeenCalled();
+    });
+
+    it('이 종목에 걸린 진입 금지를 배너로 보이고 바로 해제할 수 있다', async () => {
+        mockStore.getEntryBlocks.mockResolvedValue([activeBlock]);
+        renderBotDetail();
+
+        const banner = await screen.findByText(/New entries blocked \(symbol\)/);
+        expect(banner).toHaveTextContent('CPI');
+        expect(screen.getByText(/Your order here is still allowed/)).toBeInTheDocument();
+        await userEvent.click(within(banner).getByRole('button', { name: 'Lift now' }));
+        expect(mockStore.liftEntryBlock).toHaveBeenCalledWith(expect.objectContaining({ id: 'conn-1' }), 7);
+    });
+
+    it('진입 금지 창에서 범위와 기간을 정해 보내고 Entry Blocks 탭으로 옮긴다', async () => {
+        renderBotDetail();
+        await userEvent.click(screen.getByRole('button', { name: /Block entries/ }));
+        const dialog = screen.getByRole('dialog', { name: 'Block new entries' });
+        await userEvent.click(within(dialog).getByRole('radio', { name: /This symbol/ }));
+        await userEvent.click(within(dialog).getByRole('button', { name: '12h' }));
+        await userEvent.type(within(dialog).getByPlaceholderText('e.g. US CPI release'), 'FOMC');
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Block entries' }));
+
+        expect(mockStore.blockEntries).toHaveBeenCalledWith(expect.anything(), {
+            scope: 'instrument', target: 'BTC/USDT:USDT', duration_seconds: 43_200,
+            cancel_pending: true, include_operator: false, reason: 'FOMC',
+        });
+        await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Block new entries' })).toBeNull());
+        expect(screen.getByRole('button', { name: /Entry Blocks/ })).toHaveClass('text-white');
+    });
+
+    it('Signal only는 운영자 거래를 차트에서 빼고 운영자 기여 손익을 따로 보인다', async () => {
+        const operatorTrade = { ...makeTrade('OPERATOR', 3), entry_origin: 'operator' as const, pnl: -4 };
+        mockStore.getTrades.mockResolvedValue([btcTrade, operatorTrade]);
+        mockStore.getRiskStatus.mockResolvedValue([makeRiskStatus('btc_breakout')]);
+        renderBotDetail();
+
+        await waitFor(() => expect(screen.getByTestId('chart-trades')).toHaveTextContent('BTC/USDT:USDT,OPERATOR'));
+        expect(screen.getByText(/1 operator trade \(not in the backtest\) · closed PnL -4.00/)).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button', { name: 'Signal only' }));
+        expect(screen.getByTestId('chart-trades')).toHaveTextContent(/^BTC\/USDT:USDT$/);
+        expect(screen.getByText('operator trades hidden')).toBeInTheDocument();
+    });
+
+    it('같은 종목의 수동 포지션 칩은 Manual 화면의 그 종목으로 간다', async () => {
+        botStoreState.selectedBotDetail = {
+            ...selectedBotDetail,
+            manual_position: { instrument_id: 'BTC/USDT:USDT', side: 'short', amount: 0.5, average_price: 99 } as BotDetailType['manual_position'],
+        };
+        render(
+            <MemoryRouter initialEntries={['/bot/conn-1/BTC%2FUSDT%3AUSDT?config=btc_breakout']}>
+                <Routes>
+                    <Route path="/bot/:connectionId/:pair" element={<BotDetail />} />
+                    <Route path="/manual/:connectionId" element={<ManualProbe />} />
+                </Routes>
+            </MemoryRouter>,
+        );
+        await userEvent.click(screen.getByRole('button', { name: /Manual S 0.5 on this symbol/ }));
+        expect(screen.getByTestId('manual-probe')).toHaveTextContent('/manual/conn-1?sym=BTC%2FUSDT%3AUSDT');
+    });
+});
+
+const ManualProbe = () => {
+    const location = useLocation();
+    return <div data-testid="manual-probe">{location.pathname + location.search}</div>;
+};

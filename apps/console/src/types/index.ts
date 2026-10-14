@@ -17,12 +17,15 @@ export interface BotStatus {
 export interface BotsResponse {
     bots: BotStatus[];
     streams: StreamStatus[];
+    manual?: ManualSummary | null;
+    entry_blocks?: EntryBlock[];
     account_balance?: AccountBalance;
     open_position_count?: number | null;
     uptime_seconds?: number;
 }
 
 export interface Position {
+    entry_origin?: 'operator' | 'signal' | null;
     pair: string;
     side: string;
     amount: number;
@@ -78,6 +81,9 @@ export interface GridOrder {
 
 export interface BotDetail {
     status: BotStatus;
+    signal?: SignalState | null;
+    manual_position?: ManualHolding | null;
+    entry_blocks?: EntryBlock[];
     position: Position | null;
     active_orders: Order[];
     grid_orders: GridOrder[];
@@ -115,6 +121,9 @@ export interface Candle {
 
 export interface TradeHistory {
     cost_availability?: "available" | "unavailable";
+    /** Who opened it: the operator from the screen, or the strategy's signal. */
+    entry_origin?: 'operator' | 'signal' | null;
+    exit_origin?: 'operator' | 'signal' | null;
     trade_id: number | null;
     pair: string;
     side: string;
@@ -375,4 +384,206 @@ export interface RiskStatus {
     vanilla_trades?: RiskReferenceTrade[] | null;
     ref_data_end: string | null;
     ref_generated_at: string | null;
+}
+
+/** One closing level of a manual holding: a take profit or a stop loss, for the whole or a fixed amount. */
+export interface ManualExitLevel {
+    exit_id: string;
+    role: 'tp' | 'sl';
+    /** TP: `limit` rests, `market` fires at a trigger. SL is always a stop market. */
+    kind: 'limit' | 'market';
+    price: number;
+    /** Coin quantity, or null for the whole holding (Full). */
+    quantity: number | null;
+    client_order_id: string | null;
+    /** Why the venue would not take it, until it changes. */
+    refused: string | null;
+    /** Why the bot holds it back now (below the venue minimum). */
+    not_sent?: string | null;
+    created_at: string | null;
+    updated_at: string | null;
+    /** What it covers of the holding now. */
+    covers: number;
+    order_status: string | null;
+    reduce_only: boolean | null;
+    locks_profit: boolean;
+}
+
+export interface ManualRiskNow {
+    /** Signed: positive is a loss, negative a profit locked. Null with no stop. */
+    amount: number | null;
+    coverage: number;
+    pct_capital: number | null;
+    pct_equity: number | null;
+}
+
+/** The operator's own holding on one instrument, beside the strategies and never one of them. */
+export interface ManualHolding {
+    position_id: number;
+    instrument_id: string;
+    side: 'long' | 'short';
+    amount: number;
+    average_price: number;
+    leverage: number;
+    mark_price: number | null;
+    unrealized_pnl: number | null;
+    fees: number;
+    funding_fee: number;
+    /** `dashboard`, `venue_app`, `registered` or `unknown`. */
+    source: string;
+    opened_at: string;
+    updated_at: string;
+    exits: ManualExitLevel[];
+    risk: ManualRiskNow;
+    /** Signed sum the strategies hold on this instrument. */
+    strategies: number;
+    /** Strategies lean the other way: the closing levels go out as plain orders, not reduce-only. */
+    plain_exits: boolean;
+}
+
+/** A closing level an entry order carries until it fills. */
+export interface ManualAttachedExit {
+    role: 'tp' | 'sl';
+    kind: 'limit' | 'market';
+    price: number;
+    /** Share of the entry's fill, or null for Full. */
+    fraction: number | null;
+}
+
+export interface ManualOrder {
+    client_order_id: string;
+    instrument_id: string;
+    side: 'buy' | 'sell';
+    order_type: string;
+    price: number | null;
+    amount: number;
+    filled: number;
+    status: string;
+    risk: string | null;
+    created_at: string;
+    exits: ManualAttachedExit[];
+}
+
+/** What the account holds on one instrument that no strategy and no manual holding explains. */
+export interface ManualResidual {
+    instrument_id: string;
+    /** Signed: venue − strategies − manual. Registering books exactly this. */
+    residual: number;
+    strategies: number;
+    manual: number;
+    venue: number;
+    /** Whether exposure-increasing orders on the instrument are held for it. */
+    entries_held: boolean;
+}
+
+export interface ManualAccount {
+    wallet: number | null;
+    available: number | null;
+    unrealized_pnl: number | null;
+    margin_policy: string | null;
+}
+
+export interface ManualSection {
+    owner: 'manual';
+    /** Instruments this run's strategies trade. */
+    instruments: string[];
+    observed_at: string | null;
+    account?: ManualAccount;
+    holdings: ManualHolding[];
+    orders?: ManualOrder[];
+    residuals: ManualResidual[];
+    watchlist?: string[];
+}
+
+export interface ManualInstrumentRow {
+    instrument_id: string;
+    strategy_id: string | null;
+    strategy_leverage: number | null;
+    held: boolean;
+    watched: boolean;
+}
+
+export interface ManualQuote {
+    instrument_id: string;
+    tradable: boolean;
+    refusal: string | null;
+    price: number | null;
+    mark_price: number | null;
+    funding_rate: number | null;
+    next_funding_at: string | null;
+    price_precision: number | null;
+    min_quantity: number | null;
+    min_notional: number | null;
+    leverage: number | null;
+    /** `strategy`, `manual_holding`, or null when the operator may choose. */
+    leverage_fixed_by: string | null;
+    declared_by: string[];
+    strategy_positions: { strategy_id: string; side: string; amount: number }[];
+    strategy_net: number | null;
+}
+
+export interface ManualRiskEvent {
+    id: number;
+    position_id: number;
+    symbol: string;
+    side: string;
+    at: string;
+    kind: string;
+    cause: string;
+    quantity: number;
+    average_price: number;
+    stops: { price: number; quantity: number }[];
+    mark_price: number | null;
+    capital: number | null;
+    unrealized_pnl: number | null;
+    risk: number | null;
+    risk_pct_capital: number | null;
+    risk_pct_equity: number | null;
+    coverage: number | null;
+}
+
+export interface ManualClosedPosition {
+    position_id: number;
+    instrument_id: string;
+    side: string;
+    opened_at: string;
+    closed_at: string;
+    closed_by: string;
+    max_risk_pct_capital: number | null;
+    events: number;
+}
+
+export interface EntryBlock {
+    block_id: number;
+    scope: 'bot' | 'instrument' | 'strategy';
+    target: string | null;
+    starts_at: string;
+    ends_at: string | null;
+    cancel_pending: boolean;
+    include_operator: boolean;
+    reason: string | null;
+    created_at: string;
+    requested_by: string;
+    lifted_at: string | null;
+    lift_reason: string | null;
+    cancelled_at: string | null;
+    status?: 'active' | 'scheduled' | 'ended' | 'lifted';
+}
+
+/** What a strategy's last decided candle asked for here, and what came of it. */
+export interface SignalState {
+    state: 'known' | 'unknown';
+    closed_at?: string;
+    decision?: 'long' | 'short' | null;
+    result?: string;
+    reason?: string | null;
+    plan?: { side: 'long' | 'short'; price: number; order_type: string; valid_until: string } | null;
+    next_decision_at: string | null;
+}
+
+export interface ManualSummary {
+    positions: number;
+    orders: number;
+    review: number;
+    sl_risk: number;
 }

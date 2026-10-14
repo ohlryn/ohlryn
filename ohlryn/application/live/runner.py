@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import signal
 import time
@@ -40,10 +41,13 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, cast
 
+import pandas as pd
+
 from ohlryn.application.accounts import AccountLock, account_fingerprint_of
 from ohlryn.application.live.composition import LiveComposition, compose_live_run
 from ohlryn.application.live.config import (
     LIVE_RUN_READY_LINE,
+    MANUAL_OWNER,
     MEMORY_DIAGNOSTICS_ENV,
     UNOWNED_VENUE_ORDERS_MARK,
     load_live_run_config,
@@ -52,12 +56,15 @@ from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.control_runner import (
     CommandOwner,
     ControlRejection,
+    ManualInstruments,
+    ManualOwner,
     OperatorControl,
 )
 from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.doctor import describe
 from ohlryn.application.live.driver import CANDLE_CLOSE_GRACE
+from ohlryn.application.live.entry_blocks import EntryBlockRejection, EntryBlocks, parse_moment
 from ohlryn.application.live.errors import (
     LiveApplicationError,
     LiveConfigError,
@@ -78,6 +85,10 @@ from ohlryn.application.live.handler import (
     SubmitOrder,
 )
 from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
+from ohlryn.application.live.manual_attribution import placed_by_ohlryn, placed_by_the_venue
+from ohlryn.application.live.manual_exits import AttachedExit, ExitRejection, ManualExits
+from ohlryn.application.live.manual_market import ManualMarket
+from ohlryn.application.live.manual_risk import ManualRiskRecorder, cause_of, stop_risk
 from ohlryn.application.live.monitoring import (
     MonitorStrategy,
     RuntimeMonitorRecorder,
@@ -106,7 +117,12 @@ from ohlryn.application.live.persistence import (
     RuntimeDirectory,
 )
 from ohlryn.application.live.plugins import call_plugin, plugin_path
-from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+from ohlryn.application.live.position_ledger import (
+    NET_TOLERANCE,
+    RECENT_FILL_GRACE,
+    LedgerFedSink,
+    LivePositionLedger,
+)
 from ohlryn.application.live.runtime_logs import configure_runtime_logging
 from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyTransitionError
 from ohlryn.application.live.schedule import LiveScheduler, Priority, Run
@@ -125,8 +141,10 @@ from ohlryn.live import (
     EventSink,
     ExchangeOrder,
     ExchangePosition,
+    ExchangePositionDirection,
     ExchangeRateLimited,
     ExecutionEvent,
+    ExecutionOrderRole,
     ExecutionOrderSnapshot,
     ExecutionPolicy,
     ExecutionRepository,
@@ -139,13 +157,15 @@ from ohlryn.live import (
     MarkPrice,
     OrderIntent,
     OrderSide,
+    OrderStatus,
     PositionReconciliationKind,
     StrategyRisk,
     SystemClock,
     UnsupportedOperation,
 )
 from ohlryn.live._order_identity import is_compact_grid_order_id
-from ohlryn.models.trade import OrderType
+from ohlryn.live._quantity import quantity_difference, quantity_total
+from ohlryn.models.trade import OrderType, PositionEffect, Trade
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -214,6 +234,12 @@ PRICE_POLL_INTERVAL = timedelta(seconds=5)
 COORDINATOR_FLOOR = timedelta(seconds=1)
 #: The longest the screen's account and quotes go between captures.
 MONITOR_INTERVAL_CEILING = timedelta(minutes=1)
+#: How often the operator's closing levels and entry blocks are held against
+#: what rests at the venue when nothing has asked sooner. An order changing, a
+#: holding changing and an operator command each converge at once; this is
+#: what catches a level whose order was refused, or a pass that failed. In
+#: memory unless an order has to be sent, so it is the old tick's cadence.
+MANUAL_CONVERGE_INTERVAL = timedelta(seconds=5)
 
 
 class AccountObservation(Enum):
@@ -551,6 +577,24 @@ class LiveApplication:
         self._listed_external_orders: dict[tuple[str, str, str], ExchangeOrder] = {}
         self._announced_external_orders: frozenset[tuple[str, str, str]] = frozenset()
         self._position_mismatch_symbols: set[str] = set()
+        # The account's positions as the latest audit read them, by canonical
+        # symbol, and when. What the operator screen measures a difference
+        # against; never what an order is sized from.
+        self._cost_ledger: LiveCostLedger | None = None
+        self._manual_exits: ManualExits | None = None
+        # Instruments the operator keeps an eye on, held or not, per bot account.
+        self._manual_watchlist: list[str] = []
+        self._mark_prices: MarkPriceCache | None = None
+        self._entry_blocks: EntryBlocks | None = None
+        # Each (block, strategy, instrument) whose held-back entry was said, once.
+        self._reported_blocks: set[tuple[int, str, str]] = set()
+        self._manual_risk: ManualRiskRecorder | None = None
+        # The unexplained difference per symbol the account's order history was
+        # last searched for, so one standing difference is searched for once.
+        self._explained_residuals: dict[str, str] = {}
+        self._ledger: LivePositionLedger | None = None
+        self._observed_positions: dict[str, ExchangePosition] = {}
+        self._positions_observed_at: datetime | None = None
         # Each symbol whose ledger/venue disagreement the operator was told
         # about, as the (ledger, venue) quantities they were told.
         self._announced_mismatches: dict[str, tuple[float, float]] = {}
@@ -852,6 +896,9 @@ class LiveApplication:
             stack.callback(store.close)
             ledger = LivePositionLedger(store)
             await ledger.restore()
+            self._ledger = ledger
+            self._entry_blocks = EntryBlocks(runtime.directory / "trades.db", self._clock.now)
+            await self._entry_blocks.load()
 
             # Pushed before use: a connector that fails partway through
             # ``initialize`` may already hold a session, and the only way to be
@@ -888,6 +935,7 @@ class LiveApplication:
                 self._instrument_symbols = instrument_symbols
 
             await self._bind_saved_grid_symbols(store, instrument_symbols, venue)
+            await self._bind_saved_manual_symbols(store, ledger, instrument_symbols, venue)
             coordinator = LiveExecutionCoordinator(
                 venue,
                 repository,
@@ -908,6 +956,7 @@ class LiveApplication:
             # pushes none: every read finds nothing there and fetches, which is
             # what every read did before there was a cache.
             prices = MarkPriceCache()
+            self._mark_prices = prices
             admission = StrategyDecreaseAdmission(
                 coordinator,
                 ledger,
@@ -919,6 +968,35 @@ class LiveApplication:
             )
             await admission.restore()
             self._decrease_admission = admission
+
+            async def route_manual_exit(command: OrderIntent | str) -> bool:
+                order: OrderCommand = (
+                    CancelOrder(command) if isinstance(command, str) else SubmitOrder(command)
+                )
+                return await self._route(coordinator, safety, order, self._clock.now())
+
+            self._manual_exits = ManualExits(
+                store=store,
+                ledger=ledger,
+                coordinator=coordinator,
+                route=route_manual_exit,
+                round_quantity=self._round_down,
+                minimum_quantity=self._minimum_quantity,
+                now=self._clock.now,
+                alert=self._alert,
+            )
+            await self._manual_exits.load()
+            saved_watchlist = await store.get_kv(_WATCHLIST_KEY)
+            self._manual_watchlist = (
+                [str(item) for item in saved_watchlist] if isinstance(saved_watchlist, list) else []
+            )
+            self._manual_risk = ManualRiskRecorder(
+                record=store.record_manual_risk_event,
+                levels=self._manual_exits.cached,
+                account=self._account_reading,
+                mark=self._observed_mark,
+            )
+            ledger.on_manual_change = self._manual_holding_changed
             # Restore identities before the stream opens. Otherwise a fill
             # pushed while the strict open-book read is in flight has nothing
             # to match and can be lost before per-order recovery begins.
@@ -1028,7 +1106,9 @@ class LiveApplication:
             self._account_audited_at = time.monotonic()
             self._orders_audited_at = self._account_audited_at
             self._audit_ok = True
+            await self._converge_manual_exits()
             costs = LiveCostLedger(store, venue, symbols=instruments)
+            self._cost_ledger = costs
             stack.push_async_callback(_bounded, costs.close, "the live cost ledger")
             await costs.start()
 
@@ -1062,12 +1142,26 @@ class LiveApplication:
                     admission,
                     increase_admission=self._increase_admission,
                     refuse_increase=self._increase_refusal,
+                    entry_block=self._operator_entry_block,
+                    manual_instruments=ManualInstruments(
+                        refusal=self._manual_instrument_refusal,
+                        prepare=self._prepare_manual_instrument,
+                        leverage=self._manual_leverage,
+                        attach=self._attach_manual_exits,
+                    ),
                     handlers={
                         "import_capital_baseline": self._import_capital,
                         "resolve_leverage": self._resolve_leverage,
                         "manual_cash_flow_add": self._manual_cash_flow_add,
                         "manual_cash_flow_edit": self._manual_cash_flow_edit,
                         "manual_cash_flow_delete": self._manual_cash_flow_delete,
+                        "adopt_residual": self._adopt_residual,
+                        "release_manual": self._release_manual,
+                        "manual_exit_set": self._manual_exit_set,
+                        "manual_exit_remove": self._manual_exit_remove,
+                        "manual_watch": self._manual_watch,
+                        "block_entries": self._block_entries,
+                        "lift_entry_block": self._lift_entry_block,
                         "safety_halt": self._safety_halt_command,
                         "safety_rearm": self._safety_rearm_command,
                     },
@@ -1528,6 +1622,351 @@ class LiveApplication:
             except ValueError as exc:
                 raise LiveConfigError(str(exc)) from exc
 
+    async def _explain_from_history(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        ledger: LivePositionLedger,
+        symbol: str,
+        position: ExchangePosition | None,
+        now: datetime,
+    ) -> bool:
+        """Book an unexplained difference as the operator's when the venue's history proves it.
+
+        Read from the account's orders since the account last agreed with the
+        ledger: fills of orders no Ohlryn run placed and the venue did not
+        place itself. Booked only when they account for the whole difference,
+        exactly -- anything else (a liquidation, a fill still on its way, an
+        order this history does not list) stays a difference for an operator.
+        Each difference is searched for once; a pushed update for somebody
+        else's order brings the audit, and so this, forward.
+
+        This is also how fills made while the bot was down, or before the
+        version that knows the operator's holdings was deployed, find their
+        owner on the first audit.
+        """
+
+        residual = ledger.external_residual(symbol, position)
+        store = self._trade_store
+        if abs(residual) <= NET_TOLERANCE or store is None:
+            return False
+        if _fills_unsettled(coordinator, ledger, symbol, now) is not None:
+            # A strategy fill the ledger has not caught up with -- a market order
+            # not settled, a fill still in the outbox (a fired stop among them),
+            # or one the venue's position read may not show yet. Asked again at
+            # the next audit, so not remembered as decided.
+            return False
+        key = f"{residual:.12g}"
+        if self._explained_residuals.get(symbol) == key:
+            return False
+        self._explained_residuals[symbol] = key
+        began = await store.residual_episode_start(symbol)
+        start = max((began or now - _HISTORY_LOOKBACK) - _HISTORY_MARGIN, now - _HISTORY_LOOKBACK)
+        try:
+            orders = await self._composition.venue.get_orders(symbol, start, now)
+        except Exception:
+            logger.warning(
+                "%s: could not read the account's order history to explain a difference",
+                symbol,
+                exc_info=True,
+            )
+            return False
+        candidates: list[tuple[ExchangeOrder, float]] = []
+        for order in orders:
+            if (
+                order.exec_qty <= NET_TOLERANCE
+                or placed_by_ohlryn(order.client_order_id)
+                or placed_by_ohlryn(order.parent_client_order_id)
+                or placed_by_the_venue(order)
+                or coordinator.knows(order)
+                or await store.owns_venue_order(order.order_id)
+            ):
+                continue
+            if not order.authorship_known:
+                # A liquidation or a fired Ohlryn stop could look exactly like
+                # this; booking it as the operator's would hide that.
+                logger.info(
+                    "%s: the venue's history cannot say who placed order %s; the %g "
+                    "difference stays for an operator to explain",
+                    symbol,
+                    order.order_id,
+                    residual,
+                )
+                return False
+            unbooked = quantity_difference(
+                order.exec_qty, await ledger.booked_external(symbol, order.order_id)
+            )
+            if unbooked > NET_TOLERANCE:
+                candidates.append((order, unbooked))
+        explained = quantity_total(
+            unbooked if order.side is OrderSide.BUY else -unbooked for order, unbooked in candidates
+        )
+        if not candidates or abs(quantity_difference(explained, residual)) > NET_TOLERANCE:
+            logger.info(
+                "%s: fills placed outside Ohlryn since %s account for %g of a %g difference; "
+                "it stays for an operator to explain",
+                symbol,
+                start.isoformat(),
+                explained,
+                residual,
+            )
+            return False
+        if await self._own_conditional_may_have_fired(coordinator, symbol):
+            logger.info(
+                "%s: a stop or take profit of this run may have fired without its fill "
+                "recorded yet; the %g difference is not booked as the operator's",
+                symbol,
+                residual,
+            )
+            return False
+        leverage = self._bound_leverage(symbol)
+        for order, _unbooked in candidates:
+            await ledger.attribute_external(
+                symbol,
+                order_id=order.order_id,
+                side=order.side,
+                cumulative_quantity=order.exec_qty,
+                cumulative_quote=order.exec_quote or order.avg_price * order.exec_qty,
+                at=order.updated_at,
+                leverage=leverage,
+            )
+        await self._inform(
+            f"📝 {symbol}: {len(candidates)} fill(s) placed outside Ohlryn "
+            f"({', '.join(order.client_order_id or order.order_id for order, _ in candidates)}) "
+            f"explain the {residual:g} difference and are booked as the operator's manual "
+            f"holding (now {_signed_amount(ledger.position(symbol, MANUAL_OWNER)):g})"
+        )
+        return True
+
+    async def _own_conditional_may_have_fired(self, coordinator: Any, symbol: str) -> bool:
+        """Whether a resting stop or take profit of this run is no longer resting at the venue.
+
+        A fired conditional order can reach the venue's history -- as the
+        separate order it places, under the venue's own client id -- before its
+        fill reaches the ledger, and however long ago the order was placed. That
+        fill then explains the difference exactly, and is no one's but this
+        run's. Asked of the venue order by order; anything but "still waiting
+        for its trigger" is reason enough not to book.
+        """
+
+        venue = self._composition.venue
+        for order in coordinator.orders(symbol):
+            if order.status.is_terminal or order.order_type not in CONDITIONAL_ORDER_TYPES:
+                continue
+            try:
+                seen = await venue.get_order(symbol, client_order_id=order.client_order_id)
+            except Exception:
+                logger.warning(
+                    "%s: could not ask the venue about conditional order %s",
+                    symbol,
+                    order.client_order_id,
+                    exc_info=True,
+                )
+                return True
+            if (
+                seen is None
+                or seen.conditional_triggered
+                or seen.exec_qty > NET_TOLERANCE
+                or seen.status is not OrderStatus.PENDING
+            ):
+                return True
+        return False
+
+    async def _converge_manual_exits(self, symbol: str | None = None) -> None:
+        """Keep the venue's orders for the operator's closing levels true to their holding.
+
+        Every instrument with a manual holding or a level, or just ``symbol``
+        when an order there changed. A failure is the levels', not the task's:
+        the manual timer (`MANUAL_CONVERGE_INTERVAL`) tries again.
+        """
+
+        exits, ledger = self._manual_exits, self._ledger
+        if exits is None or ledger is None or not self._composition.gate.orders_enabled:
+            return
+        symbols = (
+            [symbol]
+            if symbol is not None
+            else sorted({*exits.instruments(), *(t.pair for t in ledger.manual_positions())})
+        )
+        for instrument in symbols:
+            try:
+                await exits.converge(instrument)
+            except Exception:
+                logger.exception(
+                    "%s: could not keep the manual closing levels on the venue", instrument
+                )
+
+    async def _manual_holding_changed(
+        self, holding: Trade, effect: PositionEffect, tag: str | None, at: datetime
+    ) -> None:
+        if effect is PositionEffect.CLOSE and self._manual_exits is not None:
+            await self._manual_exits.forget(holding.pair)
+        if self._manual_risk is None:
+            return
+        kind = {
+            PositionEffect.OPEN: "opened",
+            PositionEffect.CLOSE: "closed",
+        }.get(effect, "quantity")
+        await self._manual_risk.changed(holding, kind=kind, cause=cause_of(tag), at=at)
+
+    async def _record_stop_change(self, symbol: str, kind: str) -> None:
+        """A stop of the operator's holding was set, moved, resized or removed."""
+
+        holding = None if self._ledger is None else self._ledger.position(symbol, MANUAL_OWNER)
+        if holding is not None and self._manual_risk is not None:
+            await self._manual_risk.changed(
+                holding, kind=kind, cause="dashboard", at=self._clock.now()
+            )
+
+    def _account_reading(self) -> tuple[float | None, float | None]:
+        account: Any = self._capital_followed
+        value = None if account is None else account.value
+        if value is None:
+            return None, None
+        return value.wallet_balance, value.unrealized_pnl
+
+    def _observed_mark(self, symbol: str) -> float | None:
+        position = self._observed_positions.get(symbol)
+        return None if position is None else position.mark_price
+
+    def _round_down(self, symbol: str, quantity: float) -> float:
+        try:
+            return float(self._composition.venue.round_amount_down(symbol, quantity))
+        except Exception:
+            return quantity
+
+    def _minimum_quantity(self, symbol: str) -> float | None:
+        try:
+            return self._composition.venue.get_min_order_quantity(symbol)
+        except Exception:
+            return None
+
+    def _bound_leverage(self, symbol: str) -> int:
+        """The leverage a booking on ``symbol`` records: whatever the symbol is bound at."""
+
+        helper, context = self._leverage_admission, self._live_context
+        if helper is not None and context is not None:
+            try:
+                return helper.manual_leverage(symbol, None, context)
+            except LeverageAdmissionError:
+                pass
+        return max(int(self._operator_manual().sizing_leverage_for(symbol)), 1)
+
+    def _operator_manual(self) -> ManualOwner:
+        return ManualOwner(self._composition.strategies)
+
+    async def _bind_saved_manual_symbols(
+        self,
+        store: SqliteTradeStore,
+        ledger: LivePositionLedger,
+        instrument_symbols: InstrumentSymbols,
+        venue: IExchange,
+    ) -> None:
+        """Bind venue aliases for instruments only the operator trades, before anything reads them.
+
+        No strategy declares them, so without this the account's position there
+        reads as some other symbol and every audit reports the operator's own
+        holding as a disagreement; an order left resting there would not be
+        recognised when the venue reports it.
+        """
+
+        saved = await store.get_kv_by_prefix(_MANUAL_INSTRUMENT_PREFIX)
+        symbols = {key.removeprefix(_MANUAL_INSTRUMENT_PREFIX) for key in saved}
+        symbols.update(trade.pair for trade in ledger.manual_positions())
+        if symbols:
+            try:
+                instrument_symbols.add(sorted(symbols), venue.clean_symbol)
+            except ValueError as exc:
+                raise LiveConfigError(str(exc)) from exc
+
+    def _manual_instrument_refusal(self, instrument: str) -> str | None:
+        """Why the operator may not trade ``instrument`` here, or ``None``.
+
+        Any instrument the venue lists as a trading perpetual, whether or not a
+        strategy trades it. A venue that publishes no catalog allows only the
+        instruments this run's strategies trade.
+        """
+
+        if any(
+            instrument in getattr(strategy, "instrument_ids", ())
+            for strategy in self._composition.strategies
+        ):
+            return None
+        try:
+            catalog = self._composition.venue.get_instrument_catalog()
+        except Exception:
+            return "instrument_not_traded_by_this_run"
+        for entry in catalog.entries:
+            if entry.instrument_id == instrument:
+                if entry.contract != "perpetual" or entry.status != "trading":
+                    return "instrument_not_tradable"
+                if not self._settles_in_account_currency(entry):
+                    return "instrument_settles_in_another_currency"
+                return None
+        return "instrument_unknown_to_venue"
+
+    def _settles_in_account_currency(self, entry: Any) -> bool:
+        """Whether a contract is margined in the currency the account settles in.
+
+        The venue lists USDC-margined perpetuals beside the USDT ones; ordering
+        one from a USDT account would draw on a balance the run does not follow.
+        """
+
+        settles = str(entry.settlement_currency or entry.quote).upper()
+        # The live config states no settlement currency of its own: the
+        # account's is the one its strategies' contracts settle in.
+        account = {
+            instrument.rsplit(":", 1)[1].upper()
+            for strategy in self._composition.strategies
+            for instrument in getattr(strategy, "instrument_ids", ())
+            if ":" in instrument
+        }
+        return not account or settles in account
+
+    async def _prepare_manual_instrument(self, instrument: str) -> None:
+        """Make an instrument only the operator trades known to this run, durably.
+
+        Its alias is bound and remembered, so the account and the order stream
+        read it under its canonical id now and after a restart; its margin mode
+        follows the account's policy. Leverage is set by leverage admission
+        when the order is admitted.
+        """
+
+        venue = self._composition.venue
+        known = self._instrument_symbols.venue(instrument) != instrument or any(
+            instrument in getattr(strategy, "instrument_ids", ())
+            for strategy in self._composition.strategies
+        )
+        if known:
+            return
+        try:
+            self._instrument_symbols.add([instrument], venue.clean_symbol)
+        except ValueError as exc:
+            raise ControlRejection("instrument_alias_conflict") from exc
+        if self._trade_store is not None:
+            await self._trade_store.set_kv(_MANUAL_INSTRUMENT_PREFIX + instrument, True)
+        if self._cost_ledger is not None:
+            self._cost_ledger.add_symbols([instrument])
+        if self._streamed_prices is not None:
+            extra = market_stream_binding(venue, [instrument])
+            if extra is not None:
+                self._streamed_prices.add_symbols(extra)
+        if (
+            self._composition.gate.orders_enabled
+            and self._composition.declarations.margin_supported
+        ):
+            await venue.ensure_margin_mode(
+                (instrument,), MarginMode(self._composition.config.account.margin_policy)
+            )
+
+    def _manual_leverage(self, instrument: str, requested: int | None, context: LiveContext) -> int:
+        helper = self._leverage_admission
+        if helper is None:
+            raise ControlRejection("leverage_admission_unavailable")
+        try:
+            return helper.manual_leverage(instrument, requested, context)
+        except LeverageAdmissionError as exc:
+            raise ControlRejection(exc.code) from None
+
     def _remember_external_orders(
         self,
         coordinator: LiveExecutionCoordinator,
@@ -1684,10 +2123,14 @@ class LiveApplication:
         ledger: LivePositionLedger,
         observed: Sequence[ExchangePosition],
         *,
+        only: str | None = None,
         advisory: bool = False,
     ) -> None:
         """Durably classify each changed gap between ledger and venue state.
 
+        ``only`` classifies one instrument from a reading of the whole account,
+        for an operator command that has just changed what the ledger expects
+        there and should not wait for the next audit to see it agree.
         ``advisory`` announces a disagreement without holding entries for it
         and releases a hold when the two agree again; see `_observe_account`.
         """
@@ -1698,20 +2141,33 @@ class LiveApplication:
         )
         by_symbol = {position.symbol: position for position in canonical}
         observed_at = self._clock.now()
-        symbols = sorted(
-            {
-                *by_symbol,
-                *(trade.pair for trade in ledger.positions()),
-                *self._logged_position_evidence,
-                # An instrument with an order the venue has not acknowledged,
-                # flat or not: whether the account agrees with the ledger there
-                # is what decides if that order may be closed as never placed.
-                *(
-                    order.symbol
-                    for order in coordinator.orders()
-                    if order.status is ExecutionStatus.SUBMITTING and order.order_id is None
-                ),
-            }
+        if only is None:
+            self._observed_positions = dict(by_symbol)
+            # When the whole account was last read; one instrument re-read on
+            # its own does not make the others any fresher.
+            self._positions_observed_at = observed_at
+        elif only in by_symbol:
+            self._observed_positions[only] = by_symbol[only]
+        else:
+            self._observed_positions.pop(only, None)
+        symbols = (
+            [only]
+            if only is not None
+            else sorted(
+                {
+                    *by_symbol,
+                    *(trade.pair for trade in ledger.positions()),
+                    *self._logged_position_evidence,
+                    # An instrument with an order the venue has not acknowledged,
+                    # flat or not: whether the account agrees with the ledger there
+                    # is what decides if that order may be closed as never placed.
+                    *(
+                        order.symbol
+                        for order in coordinator.orders()
+                        if order.status is ExecutionStatus.SUBMITTING and order.order_id is None
+                    ),
+                }
+            )
         )
         for symbol in symbols:
             expected = ledger.expectation(symbol)
@@ -1723,9 +2179,19 @@ class LiveApplication:
                 now=observed_at,
                 symbol=symbol,
             )
+            if reconciliation.kind is not PositionReconciliationKind.MATCHED and (
+                await self._explain_from_history(
+                    coordinator, ledger, symbol, venue_position, observed_at
+                )
+            ):
+                expected = ledger.expectation(symbol)
+                reconciliation = await coordinator.reconcile_position(
+                    expected, venue_position, now=observed_at, symbol=symbol
+                )
             if reconciliation.kind is PositionReconciliationKind.MATCHED:
                 self._logged_position_evidence.pop(symbol, None)
                 self._position_mismatch_symbols.discard(symbol)
+                self._explained_residuals.pop(symbol, None)
                 if self._announced_mismatches.pop(symbol, None) is not None:
                     await self._alert(
                         f"✅ {symbol}: this run's strategies and the venue agree again "
@@ -1753,7 +2219,8 @@ class LiveApplication:
                 continue
             self._announced_mismatches[symbol] = (held, reported)
             await self._alert(
-                f"⚠️ {symbol}: this run's strategies together hold {held:g} and the venue "
+                f"⚠️ {symbol}: this run's strategies together hold "
+                f"{ledger.strategy_net(symbol):g}{ledger.manual_clause(symbol)} and the venue "
                 f"reports {reported:g}. Nothing is corrected automatically. "
                 "Exposure-increasing orders on it are held until the two agree; orders "
                 "that reduce what the ledger holds are still sent"
@@ -1780,7 +2247,9 @@ class LiveApplication:
         report, so a cleanup in progress does not repeat the alarm every audit.
         """
 
+        # The operator's own holdings and orders have an owner: the operator.
         declared = {strategy.strategy_id for strategy in self._composition.strategies}
+        declared.add(MANUAL_OWNER)
         orders: dict[tuple[str, str], int] = {}
         for order in coordinator.orders():
             if (
@@ -2042,6 +2511,7 @@ class LiveApplication:
             priority=Priority.MAINTENANCE,
             label="sweep",
         )
+        self._schedule_manual(now)
         # The poll stands whether or not a stream is held: under a healthy
         # stream it reads the cached price and costs no request; with the
         # stream down, or never opened, it is what keeps the registered
@@ -2079,6 +2549,25 @@ class LiveApplication:
         )
         self._scheduler.at(
             ("monitor",), now, self._run_monitor, priority=Priority.MAINTENANCE, label="monitor"
+        )
+        self._scheduler.at(
+            ("manual",), now, self._run_manual, priority=Priority.MAINTENANCE, label="manual levels"
+        )
+
+    def _schedule_manual(self, now: datetime) -> None:
+        """Be back for the operator's levels and blocks: on the interval, or when a block begins."""
+
+        when = now + MANUAL_CONVERGE_INTERVAL
+        blocks = self._entry_blocks
+        begins = None if blocks is None else blocks.next_start()
+        if begins is not None:
+            when = min(when, max(begins, now))
+        self._scheduler.at(
+            ("manual",),
+            when,
+            self._run_manual,
+            priority=Priority.MAINTENANCE,
+            label="manual levels",
         )
 
     def _schedule_candle(self, strategy: LiveHandler, now: datetime) -> None:
@@ -2493,6 +2982,17 @@ class LiveApplication:
             )
             self._revision += 1
 
+    async def _run_manual(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        coordinator, safety = self._coordinator, self._safety
+        try:
+            await self._converge_manual_exits()
+            if coordinator is not None and safety is not None:
+                await self._converge_entry_blocks(coordinator, safety)
+        finally:
+            self._schedule_manual(self._clock.now())
+            self._schedule_coordinator(self._clock.now())
+            self._revision += 1
+
     async def _run_universe(self, now: datetime, payloads: tuple[Any, ...]) -> None:
         context, costs = self._live_context, self._costs
         if context is None or costs is None:
@@ -2605,6 +3105,10 @@ class LiveApplication:
                 )
         if scheduler.timer_at(("audit",)) is None:
             found.append(("account audit", ("audit",), self._run_audit, Priority.MAINTENANCE, None))
+        if scheduler.timer_at(("manual",)) is None:
+            found.append(
+                ("manual levels", ("manual",), self._run_manual, Priority.MAINTENANCE, None)
+            )
         if self._monitor is not None and scheduler.timer_at(("monitor",)) is None:
             found.append(("monitor", ("monitor",), self._run_monitor, Priority.MAINTENANCE, None))
         if scheduler.timer_at(("prices",)) is None:
@@ -2935,6 +3439,8 @@ class LiveApplication:
             if callable(observe):
                 strategies.append(observe(context))
         capital = [{"strategy_id": item["strategy_id"], **item["capital"]} for item in strategies]
+        manual = self._manual_observation(context)
+        entry_blocks = [] if self._entry_blocks is None else self._entry_blocks.history()
         schedule = self._schedule_observation()
         market_expected = (
             [] if self._streamed_prices is None else list(self._streamed_prices.expected_streams)
@@ -2950,7 +3456,138 @@ class LiveApplication:
                 "orders": await self._stream_observation(self._order_binding, order_expected),
             },
             "capital": _capital_section(monitoring, capital),
+            "manual": manual,
+            "entry_blocks": entry_blocks,
             "schedule": schedule,
+        }
+
+    def _manual_observation(self, context: LiveContext) -> dict[str, Any]:
+        """The operator's own holdings, orders and account, and what nobody explains.
+
+        A difference is measured against the latest audit's reading, so it can
+        trail a fill by one audit; registering one is compare-and-set against a
+        fresh read, never against this.
+        """
+
+        ledger = context.ledger
+        observed = self._observed_positions
+        wallet, unrealized = self._account_reading()
+        exits = self._manual_exits
+        holdings = []
+        for trade in ledger.manual_positions():
+            position = observed.get(trade.pair)
+            mark = position.mark_price if position is not None else None
+            levels = [] if exits is None else exits.cached(trade.pair)
+            assessed = stop_risk(trade, levels)
+            strategies = ledger.strategy_net(trade.pair)
+            holdings.append(
+                {
+                    "position_id": trade.id,
+                    "instrument_id": trade.pair,
+                    "side": trade.side.name.lower(),
+                    "amount": trade.current_amount,
+                    "average_price": trade.current_average_price,
+                    "leverage": trade.leverage,
+                    "mark_price": mark,
+                    "unrealized_pnl": (
+                        (mark - trade.current_average_price)
+                        * trade.current_amount
+                        * trade.side.value
+                        * trade.multiplier
+                        if mark is not None and math.isfinite(mark) and mark > 0
+                        else None
+                    ),
+                    "fees": trade.fees,
+                    "funding_fee": trade.funding_fee,
+                    "source": cause_of(trade.get_custom_data("enter_tag")),
+                    "opened_at": trade.entry_date.isoformat(),
+                    "updated_at": max(order.timestamp for order in trade.orders).isoformat()
+                    if trade.orders
+                    else trade.entry_date.isoformat(),
+                    "exits": [] if exits is None else exits.observation(trade.pair),
+                    "risk": {
+                        "amount": assessed.risk,
+                        "coverage": assessed.coverage,
+                        "pct_capital": None
+                        if assessed.risk is None or not wallet
+                        else assessed.risk / wallet,
+                        "pct_equity": None
+                        if assessed.risk is None or not wallet or unrealized is None
+                        else assessed.risk / (wallet + unrealized),
+                    },
+                    "strategies": strategies,
+                    # A strategy leaning the other way on this one-way symbol:
+                    # the closing levels go out as plain orders, not reduce-only.
+                    "plain_exits": abs(strategies) > NET_TOLERANCE
+                    and (strategies > 0) != (trade.side.value > 0),
+                }
+            )
+        orders = []
+        for order in context.order_book.pending(strategy_id=MANUAL_OWNER):
+            if order.role is not ExecutionOrderRole.PRIMARY:
+                continue
+            orders.append(
+                {
+                    "client_order_id": order.client_order_id,
+                    "instrument_id": order.symbol,
+                    "side": order.side.value.lower(),
+                    "order_type": order.order_type.value,
+                    "price": order.price,
+                    "amount": order.amount,
+                    "filled": order.cumulative_filled_quantity,
+                    "status": order.status.value,
+                    "risk": order.logical_risk.value if order.logical_risk else None,
+                    "created_at": order.created_at.isoformat(),
+                    "exits": [] if exits is None else exits.attached(order.client_order_id),
+                }
+            )
+        residuals = []
+        if self._positions_observed_at is not None:
+            for symbol in sorted({*observed, *(trade.pair for trade in ledger.positions())}):
+                position = observed.get(symbol)
+                residual = ledger.external_residual(symbol, position)
+                if abs(residual) <= NET_TOLERANCE:
+                    continue
+                last_fill = ledger.last_fill_at(symbol)
+                if last_fill is not None and last_fill >= self._positions_observed_at:
+                    # The account was read before this fill: the ledger is ahead of
+                    # the reading, not apart from the account. The next read says.
+                    continue
+                strategies = ledger.strategy_net(symbol)
+                residuals.append(
+                    {
+                        "instrument_id": symbol,
+                        "residual": residual,
+                        "strategies": strategies,
+                        "manual": ledger.net(symbol) - strategies,
+                        "venue": _signed_position(position),
+                        "entries_held": symbol in self._position_mismatch_symbols,
+                    }
+                )
+        account: Any = self._capital_followed
+        reading = None if account is None else account.value
+        return {
+            "owner": MANUAL_OWNER,
+            "instruments": sorted(
+                {
+                    instrument
+                    for strategy in self._composition.strategies
+                    for instrument in getattr(strategy, "instrument_ids", ())
+                }
+            ),
+            "observed_at": None
+            if self._positions_observed_at is None
+            else self._positions_observed_at.isoformat(),
+            "account": {
+                "wallet": wallet,
+                "available": None if reading is None else reading.free,
+                "unrealized_pnl": unrealized,
+                "margin_policy": self._composition.config.account.margin_policy,
+            },
+            "holdings": holdings,
+            "orders": orders,
+            "residuals": residuals,
+            "watchlist": list(self._manual_watchlist),
         }
 
     def _schedule_observation(self) -> dict[str, Any]:
@@ -3059,7 +3696,7 @@ class LiveApplication:
                 if extra is not None:
                     self._streamed_prices.add_symbols(extra)
             async with _venue_phase("setting newly selected instruments' margin and leverage"):
-                await self._bind_margin(venue)
+                await self._bind_margin(venue, startup=False)
 
     async def _sync_held_prices(self, context: LiveContext) -> None:
         quotes = self._streamed_prices
@@ -3571,6 +4208,498 @@ class LiveApplication:
             raise ControlRejection("manual_cash_flow_window_not_found") from None
         return "completed", {"outcomes": []}
 
+    async def _adopt_residual(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Book the difference the operator saw as their own, if it is still that difference.
+
+        Compare-and-set: the command carries the signed quantity the screen
+        showed, and the account is read again here. Anything else -- the
+        difference moved, or a fill is still on its way to the ledger -- is
+        refused, never booked as whatever it has become. No order is sent.
+        """
+
+        control = self._operator_control
+        if control is None:
+            raise ControlRejection("bot_not_running")
+        symbol = self._instrument_symbols.canonical(request["instrument_id"])
+        if symbol not in control.manual.instrument_ids:
+            raise ControlRejection("instrument_not_traded_by_this_run")
+        coordinator, ledger = control.coordinator, context.ledger
+        await self._settle_open_orders(coordinator, symbol)
+        self._refuse_while_fills_settle(coordinator, ledger, symbol, context.now)
+        observed = await self._composition.venue.get_positions(retry_rate_limit=False)
+        position = next(
+            (
+                item
+                for item in observed
+                if self._instrument_symbols.canonical(item.symbol) == symbol
+            ),
+            None,
+        )
+        residual = ledger.external_residual(symbol, position)
+        expected = request["amount"] * (1.0 if request["side"] == "long" else -1.0)
+        if abs(residual) <= NET_TOLERANCE:
+            raise ControlRejection("no_unexplained_difference")
+        if abs(residual - expected) > NET_TOLERANCE:
+            raise ControlRejection("residual_changed")
+        price = position.mark_price if position is not None else 0.0
+        if not math.isfinite(price) or price <= 0:
+            price = float(await context.market.get_current_price(symbol))
+        try:
+            held = await ledger.adopt(
+                symbol,
+                residual,
+                price=price,
+                at=context.now,
+                client_order_id=f"manual-adopt:{request['request_id']}",
+                leverage=max(int(control.manual.sizing_leverage_for(symbol)), 1),
+            )
+        except Exception:
+            # Turning a holding to the other side books twice; a failure after
+            # the first leaves part of it booked, which is not a refusal.
+            logger.exception("%s: registering a manual holding failed part-way", symbol)
+            return "uncertain", {"reason": "manual_booking_incomplete"}
+        await self._reconcile_after_manual_change(coordinator, ledger, observed, symbol)
+        await self._inform(
+            f"📝 {symbol}: registered {residual:g} as the operator's manual holding "
+            f"(now {_signed_amount(ledger.position(symbol, MANUAL_OWNER)):g}). "
+            "No order was sent; it no longer counts as a disagreement"
+        )
+        return "completed", {"manual": _manual_row(held)}
+
+    async def _release_manual(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Forget the operator's holding of one instrument. No order is sent.
+
+        If the account still holds that quantity, the audit below reports it as
+        a disagreement again -- which is what releasing a holding that is still
+        there means.
+        """
+
+        control = self._operator_control
+        if control is None:
+            raise ControlRejection("bot_not_running")
+        symbol = self._instrument_symbols.canonical(request["instrument_id"])
+        coordinator, ledger = control.coordinator, context.ledger
+        held = ledger.position(symbol, MANUAL_OWNER)
+        if held is None:
+            raise ControlRejection("manual_not_held")
+        if coordinator.pending_orders(symbol, strategy_id=MANUAL_OWNER):
+            # A resting entry or close would land on a holding that no longer
+            # exists. Closing levels are withdrawn below, with the holding.
+            raise ControlRejection("manual_orders_pending")
+        self._refuse_while_fills_settle(coordinator, ledger, symbol, context.now)
+        observed = await self._composition.venue.get_positions(retry_rate_limit=False)
+        price = float(await context.market.get_current_price(symbol))
+        if not math.isfinite(price) or price <= 0:
+            raise ControlRejection("market_price_unavailable")
+        released = await ledger.release(
+            symbol,
+            price=price,
+            at=context.now,
+            client_order_id=f"manual-release:{request['request_id']}",
+        )
+        await self._reconcile_after_manual_change(coordinator, ledger, observed, symbol)
+        await self._converge_manual_exits(symbol)
+        await self._inform(
+            f"📝 {symbol}: released the operator's manual holding of "
+            f"{_signed_amount(held):g}. No order was sent"
+        )
+        return "completed", {"manual": None if released is None else _manual_row(released)}
+
+    async def _manual_watch(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Add an instrument to the operator's watchlist, or take one off it."""
+
+        symbol = self._instrument_symbols.canonical(request["instrument_id"])
+        watched = [item for item in self._manual_watchlist if item != symbol]
+        if request["watch"]:
+            refusal = self._manual_instrument_refusal(symbol)
+            if refusal is not None:
+                raise ControlRejection(refusal)
+            watched.append(symbol)
+        if self._trade_store is not None:
+            await self._trade_store.set_kv(_WATCHLIST_KEY, watched)
+        self._manual_watchlist = watched
+        return "completed", {"watchlist": watched}
+
+    def manual_market(self) -> ManualMarket:
+        """What the operator screen reads about any instrument, asked when it is open."""
+
+        return ManualMarket(
+            search=self._manual_search,
+            quote=self._manual_quote,
+            candles=self._manual_candles,
+        )
+
+    async def _manual_search(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
+        try:
+            catalog = self._composition.venue.get_instrument_catalog()
+        except Exception:
+            entries = []
+        else:
+            entries = [
+                entry.instrument_id
+                for entry in catalog.entries
+                if entry.contract == "perpetual"
+                and entry.status == "trading"
+                and self._settles_in_account_currency(entry)
+            ]
+        declared = {
+            instrument: strategy
+            for strategy in self._composition.strategies
+            for instrument in getattr(strategy, "instrument_ids", ())
+        }
+        known = sorted({*entries, *declared})
+        needle = query.strip().upper().replace("/", "")
+        held = {trade.pair for trade in self._ledger.manual_positions()} if self._ledger else set()
+        rows = []
+        for instrument in known:
+            if needle and needle not in instrument.upper().replace("/", ""):
+                continue
+            strategy = declared.get(instrument)
+            rows.append(
+                {
+                    "instrument_id": instrument,
+                    "strategy_id": None if strategy is None else strategy.strategy_id,
+                    "strategy_leverage": None if strategy is None else _sizing_leverage(strategy),
+                    "held": instrument in held,
+                    "watched": instrument in self._manual_watchlist,
+                }
+            )
+            if len(rows) >= limit:
+                break
+        return rows
+
+    async def _manual_quote(self, instrument: str) -> dict[str, Any]:
+        symbol = self._instrument_symbols.canonical(instrument)
+        venue = self._composition.venue
+        refusal = self._manual_instrument_refusal(symbol)
+        price = None
+        try:
+            price = float(await venue.get_current_price(symbol))
+        except Exception:
+            logger.info("%s: no price for the operator screen", symbol, exc_info=True)
+        reading = (
+            None
+            if self._mark_prices is None
+            else self._mark_prices.latest(venue.clean_symbol(symbol), self._clock.now())
+        )
+        leverage, fixed_by = None, None
+        if self._leverage_admission is not None and self._live_context is not None:
+            leverage, fixed_by = self._leverage_admission.manual_binding(symbol, self._live_context)
+        ledger = self._ledger
+        holders = (
+            []
+            if ledger is None
+            else [
+                {
+                    "strategy_id": trade.strategy_id,
+                    "side": trade.side.name.lower(),
+                    "amount": trade.current_amount,
+                }
+                for trade in ledger.positions(symbol)
+                if trade.strategy_id != MANUAL_OWNER
+            ]
+        )
+        declared = [
+            strategy.strategy_id
+            for strategy in self._composition.strategies
+            if symbol in getattr(strategy, "instrument_ids", ())
+        ]
+        return {
+            "instrument_id": symbol,
+            "tradable": refusal is None,
+            "refusal": refusal,
+            "price": price,
+            "mark_price": None if reading is None else reading.price,
+            "funding_rate": None if reading is None else reading.funding_rate,
+            "next_funding_at": None
+            if reading is None
+            else datetime.fromtimestamp(reading.next_funding_time / 1000, tz=UTC).isoformat(),
+            "price_precision": _venue_value(venue.get_price_precision, symbol),
+            "min_quantity": _venue_value(venue.get_min_order_quantity, symbol),
+            "min_notional": _venue_value(getattr(venue, "get_min_notional_value", None), symbol),
+            "leverage": leverage,
+            "leverage_fixed_by": fixed_by,
+            "declared_by": declared,
+            "strategy_positions": holders,
+            "strategy_net": None if ledger is None else ledger.strategy_net(symbol),
+        }
+
+    async def _manual_candles(
+        self, instrument: str, timeframe: str, limit: int
+    ) -> list[dict[str, Any]]:
+        symbol = self._instrument_symbols.canonical(instrument)
+        frame = await self._composition.venue.fetch_ohlcv(symbol, timeframe, limit=limit)
+        rows = []
+        for index, row in frame.iterrows():
+            stamp = row["date"] if "date" in frame.columns else index
+            rows.append(
+                {
+                    "time": int(pd.Timestamp(stamp).timestamp()),
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row["volume"]),
+                }
+            )
+        return rows
+
+    async def _block_entries(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Hold back new exposure for a period, for the bot, an instrument or a strategy."""
+
+        blocks = self._entry_blocks
+        if blocks is None:
+            raise ControlRejection("bot_not_running")
+        scope, target = request["scope"], request.get("target")
+        if scope == "instrument" and target is not None:
+            target = self._instrument_symbols.canonical(target)
+        if scope == "strategy" and target not in {
+            strategy.strategy_id for strategy in self._composition.strategies
+        }:
+            raise ControlRejection("strategy_missing_or_ambiguous")
+        starts_at = None if request.get("starts_at") is None else parse_moment(request["starts_at"])
+        ends_at = None if request.get("ends_at") is None else parse_moment(request["ends_at"])
+        if request.get("duration_seconds") is not None:
+            ends_at = (starts_at or self._clock.now()) + timedelta(
+                seconds=request["duration_seconds"]
+            )
+        try:
+            block = await blocks.add(
+                scope=scope,
+                target=target,
+                starts_at=starts_at,
+                ends_at=ends_at,
+                cancel_pending=request.get("cancel_pending", True),
+                include_operator=request.get("include_operator", False),
+                reason=request.get("reason"),
+                requested_by=request["request_id"],
+            )
+        except EntryBlockRejection as exc:
+            raise ControlRejection(exc.code) from None
+        if self._live_context is not None:
+            await self._converge_entry_blocks_now()
+        begins = blocks.next_start()
+        standing = self._scheduler.timer_at(("manual",))
+        if begins is not None and (standing is None or begins < standing):
+            # A block set to begin later cancels what rests the moment it does.
+            self._scheduler.at(
+                ("manual",),
+                begins,
+                self._run_manual,
+                priority=Priority.MAINTENANCE,
+                label="manual levels",
+            )
+        await self._inform(
+            f"🚫 entry block {block.block_id}: no new entries for "
+            f"{'the whole bot' if scope == 'bot' else f'{scope} {target}'} from "
+            f"{block.starts_at.isoformat()} until "
+            f"{'lifted' if block.ends_at is None else block.ends_at.isoformat()}"
+            + (f" ({block.reason})" if block.reason else "")
+        )
+        return "completed", {"block": block.to_dict(self._clock.now())}
+
+    async def _lift_entry_block(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        blocks = self._entry_blocks
+        if blocks is None:
+            raise ControlRejection("bot_not_running")
+        try:
+            block = await blocks.lift(request["block_id"], reason=request.get("reason"))
+        except EntryBlockRejection as exc:
+            raise ControlRejection(exc.code) from None
+        await self._inform(f"✅ entry block {block.block_id} lifted; entries resume")
+        return "completed", {"block": block.to_dict(self._clock.now())}
+
+    def _operator_entry_block(self, strategy_id: str, symbol: str) -> str | None:
+        blocks = self._entry_blocks
+        if blocks is None:
+            return None
+        return (
+            "entry_blocked"
+            if blocks.blocking(strategy_id, symbol, operator=True) is not None
+            else None
+        )
+
+    async def _converge_entry_blocks_now(self) -> None:
+        control = self._operator_control
+        if control is not None:
+            await self._converge_entry_blocks(control.coordinator, control.safety)
+
+    async def _converge_entry_blocks(
+        self, coordinator: LiveExecutionCoordinator, safety: LedgerSafetyRepository
+    ) -> None:
+        """Cancel the resting entries a block that has begun covers, once per block."""
+
+        blocks = self._entry_blocks
+        if blocks is None or not self._composition.gate.orders_enabled:
+            return
+        for block in blocks.in_force():
+            if not block.cancel_pending or block.cancelled_at is not None:
+                continue
+            for order in coordinator.pending_orders():
+                operator = (order.tag or "").startswith("operator_") or (
+                    order.strategy_id == MANUAL_OWNER
+                )
+                if (
+                    order.strategy_id is not None
+                    and order.logical_risk is StrategyRisk.INCREASE
+                    and order.role is ExecutionOrderRole.PRIMARY
+                    and block.covers(order.strategy_id, order.symbol, operator=operator)
+                ):
+                    try:
+                        await self._route(
+                            coordinator,
+                            safety,
+                            CancelOrder(order.client_order_id),
+                            self._clock.now(),
+                        )
+                    except Exception:
+                        logger.exception(
+                            "could not cancel entry %s for block %d",
+                            order.client_order_id,
+                            block.block_id,
+                        )
+            await blocks.mark_cancelled(block.block_id)
+
+    async def _manual_exit_set(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Add one closing level to the operator's holding, or move or resize one."""
+
+        exits = self._manual_exits
+        if exits is None:
+            raise ControlRejection("bot_not_running")
+        symbol = self._instrument_symbols.canonical(request["instrument_id"])
+        try:
+            level = await exits.set(
+                symbol,
+                exit_id=request.get("exit_id"),
+                role=request["role"],
+                kind=request["kind"],
+                price=request["price"],
+                fraction=request.get("size"),
+                mark=await self._mark(symbol, context),
+            )
+        except ExitRejection as exc:
+            raise ControlRejection(exc.code) from None
+        if level.role == "sl":
+            stops = [item for item in exits.cached(symbol) if item.role == "sl"]
+            await self._record_stop_change(
+                symbol,
+                "sl_moved"
+                if request.get("exit_id")
+                else "sl_set"
+                if len(stops) == 1
+                else "sl_added",
+            )
+        await self._converge_manual_exits(symbol)
+        return "completed", {"exit": level.to_dict()}
+
+    async def _manual_exit_remove(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        exits = self._manual_exits
+        if exits is None:
+            raise ControlRejection("bot_not_running")
+        symbol = self._instrument_symbols.canonical(request["instrument_id"])
+        try:
+            removed = await exits.remove(symbol, request["exit_id"])
+        except ExitRejection as exc:
+            raise ControlRejection(exc.code) from None
+        if removed.role == "sl":
+            await self._record_stop_change(symbol, "sl_removed")
+        await self._converge_manual_exits(symbol)
+        return "completed", {"exit": removed.to_dict()}
+
+    async def _attach_manual_exits(
+        self, entry_client_order_id: str, symbol: str, exits: list[AttachedExit]
+    ) -> None:
+        if self._manual_exits is not None:
+            await self._manual_exits.attach(entry_client_order_id, symbol, exits)
+
+    async def _mark(self, symbol: str, context: LiveContext) -> float | None:
+        """The price a level is checked against so it does not fire the moment it rests."""
+
+        position = self._observed_positions.get(symbol)
+        if position is not None and math.isfinite(position.mark_price) and position.mark_price > 0:
+            return position.mark_price
+        try:
+            return float(await context.market.get_current_price(symbol))
+        except Exception:
+            return None
+
+    async def _settle_open_orders(self, coordinator: LiveExecutionCoordinator, symbol: str) -> None:
+        """Ask the venue about every open order on ``symbol`` before a booking.
+
+        A resting order -- a strategy's venue stop, a limit -- can have filled
+        at the venue while its fill is still on its way: a stream gap, a late
+        push. The account would then show that fill as a difference nobody
+        explains, and booking it as the operator's would hide it behind a
+        reconciled ledger while the strategy still believes it holds. Read
+        here, its fill reaches the ledger first, and the guard after this
+        refuses the booking.
+        """
+
+        for snapshot in coordinator.orders(symbol):
+            if snapshot.status.is_terminal:
+                continue
+            observation = await self._composition.venue.get_order(
+                symbol=snapshot.symbol,
+                order_id=snapshot.order_id,
+                client_order_id=snapshot.client_order_id,
+            )
+            if observation is None:
+                if coordinator.may_never_have_been_placed(snapshot.client_order_id):
+                    continue
+                raise ControlRejection("orders_unresolved")
+            await coordinator.on_exchange_update(observation)
+
+    def _refuse_while_fills_settle(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        ledger: LivePositionLedger,
+        symbol: str,
+        now: datetime,
+    ) -> None:
+        """Refuse a booking while the ledger may still be behind the account.
+
+        A market order not yet settled, a fill still in the outbox, or one
+        applied seconds ago that the venue's position read may not show yet:
+        each makes the difference on screen something other than the
+        operator's, and booking it would hide a strategy's fill as theirs.
+        """
+
+        unsettled = _fills_unsettled(coordinator, ledger, symbol, now)
+        if unsettled is not None:
+            raise ControlRejection(unsettled)
+
+    async def _reconcile_after_manual_change(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        ledger: LivePositionLedger,
+        observed: Sequence[ExchangePosition],
+        symbol: str,
+    ) -> None:
+        # The booking is durable already; failing to classify it now only
+        # leaves that to the next audit, and must not read as the command failing.
+        try:
+            await self._reconcile_positions(coordinator, ledger, observed, only=symbol)
+        except Exception:
+            logger.exception("%s: could not reconcile after a manual holding changed", symbol)
+
+    async def _inform(self, message: str) -> None:
+        if self._state_notifier is not None:
+            await announce(self._state_notifier, "info", message)
+
     async def operator_command(self, request_id: str) -> None:
         """Carry out one accepted operator command now, or refuse it now.
 
@@ -3640,6 +4769,7 @@ class LiveApplication:
         admission = self._decrease_admission
         if admission is not None:
             await self._resume_decreases(admission, symbol)
+        await self._converge_manual_exits(symbol)
         control, context = self._operator_control, self._live_context
         if control is not None and context is not None:
             await control.resume(replace(context, now=self._clock.now()), symbol)
@@ -3830,6 +4960,40 @@ class LiveApplication:
                         strategy.strategy_id,
                         command.intent.client_order_id,
                     )
+                    _note_held(
+                        strategy,
+                        command,
+                        "account_not_reconciled"
+                        if not allow_increase
+                        else "position_mismatch"
+                        if command.intent.symbol in self._position_mismatch_symbols
+                        else "unowned_conditional_order",
+                    )
+                    await self._discard_unsent_grid_attempt(context, command)
+                    continue
+                block = (
+                    self._entry_blocks.blocking(
+                        strategy.strategy_id, command.intent.symbol, operator=False
+                    )
+                    if increase
+                    and self._entry_blocks is not None
+                    and isinstance(command, SubmitOrder)
+                    else None
+                )
+                if block is not None:
+                    assert isinstance(command, SubmitOrder)
+                    self._suppressed += 1
+                    key = (block.block_id, strategy.strategy_id, command.intent.symbol)
+                    if key not in self._reported_blocks:
+                        self._reported_blocks.add(key)
+                        logger.warning(
+                            "strategy %s: entry block %d holds back exposure-increasing orders "
+                            "on %s; this signal is skipped, not sent when the block ends",
+                            strategy.strategy_id,
+                            block.block_id,
+                            command.intent.symbol,
+                        )
+                    _note_held(strategy, command, "entry_block")
                     await self._discard_unsent_grid_attempt(context, command)
                     continue
                 if (
@@ -3848,6 +5012,7 @@ class LiveApplication:
                         command.intent.client_order_id,
                         command.intent.symbol,
                     )
+                    _note_held(strategy, command, "operator_close_in_progress")
                     await self._discard_unsent_grid_attempt(context, command)
                     continue
                 if (
@@ -3868,6 +5033,7 @@ class LiveApplication:
                         strategy.strategy_id,
                         command.intent.client_order_id,
                     )
+                    _note_held(strategy, command, "paused")
                     await self._discard_unsent_grid_attempt(context, command)
                     continue
                 breach = await self._breaches_limits(strategy, command, context)
@@ -3878,6 +5044,7 @@ class LiveApplication:
                         strategy.strategy_id,
                         breach,
                     )
+                    _note_held(strategy, command, "safety_limit")
                     await self._discard_unsent_grid_attempt(context, command)
                     continue
                 try:
@@ -3927,6 +5094,8 @@ class LiveApplication:
                         self._order_command_refusal_streak = 0
                         self._settle_if_done(coordinator, command)
                     else:
+                        if increase:
+                            _note_held(strategy, command, "order_gate")
                         await self._discard_unsent_grid_attempt(context, command)
             finally:
                 if increase:
@@ -4090,7 +5259,7 @@ class LiveApplication:
         self._converged_incident = None
         return "completed", {"safety": _safety_document(status)}
 
-    async def _bind_margin(self, venue: IExchange) -> None:
+    async def _bind_margin(self, venue: IExchange, *, startup: bool = True) -> None:
         """Assure the configured margin mode, then set each symbol's leverage.
 
         Order size is computed from a declared leverage. Until this ran, that
@@ -4150,6 +5319,32 @@ class LiveApplication:
                     bindings[key] = (canonical, leverage, [handler.strategy_id])
                 else:
                     existing[2].append(handler.strategy_id)
+        # The operator's own holdings depend on their symbol's leverage too. One
+        # a strategy now declares at another leverage is the same conflict as
+        # two strategies disagreeing; one no strategy declares keeps its own.
+        restored_bindings = (
+            {} if self._leverage_admission is None else self._leverage_admission.bindings()
+        )
+        for trade in () if self._ledger is None else self._ledger.manual_positions():
+            canonical = self._instrument_symbols.canonical(trade.pair)
+            key = self._instrument_symbols.correlation_key(canonical)
+            leverage = restored_bindings.get(canonical, max(int(trade.leverage), 1))
+            existing = bindings.get(key)
+            if existing is None:
+                bindings[key] = (canonical, leverage, [MANUAL_OWNER])
+            elif existing[1] != leverage and MANUAL_OWNER not in existing[2]:
+                message = (
+                    f"shared symbol {canonical} declares conflicting leverage: "
+                    f"{existing[1]}x for {', '.join(existing[2])} and {leverage}x for "
+                    "the operator's manual holding; no venue setting was changed"
+                )
+                if startup:
+                    raise ValueError(message)
+                # A dynamic universe selecting it mid-run must not stop the run
+                # holding it: the holding keeps its leverage, and leverage
+                # admission refuses the strategy's increases there.
+                logger.error("%s; that strategy cannot add exposure on it", message)
+                bindings[key] = (canonical, leverage, [MANUAL_OWNER])
         ordered_bindings = sorted(bindings.values())
         await venue.ensure_margin_mode(tuple(symbol for symbol, _, _ in ordered_bindings), mode)
         restored = {} if self._leverage_admission is None else self._leverage_admission.bindings()
@@ -4294,8 +5489,8 @@ class LiveApplication:
                                 self._live_context,
                                 fill_projection_pending=_unprojected_fill(coordinator),
                             )
-                        except LeverageAdmissionError:
-                            raise ControlRejection("leverage_admission_refused") from None
+                        except LeverageAdmissionError as exc:
+                            raise ControlRejection(exc.code) from None
                     else:
                         intent = command.intent
                     await coordinator.submit(intent)
@@ -4439,6 +5634,82 @@ def _market_view(composition: LiveComposition, prices: MarkPriceCache | None = N
     if isinstance(venue, ReadOnlyExchange):
         return venue if prices is None else venue.with_prices(prices)
     return ReadOnlyExchange(venue, prices)
+
+
+#: How far back the account's order history is searched to explain a
+#: difference: the venue's own window for one order-history request, and the
+#: slack before the account's last agreeing reading, which is sampled per audit.
+_HISTORY_LOOKBACK = timedelta(days=7)
+
+
+def _fills_unsettled(
+    coordinator: LiveExecutionCoordinator, ledger: LivePositionLedger, symbol: str, now: datetime
+) -> str | None:
+    """Why the ledger may still be behind the account on ``symbol``, or None.
+
+    Both ways a difference becomes the operator's -- registered by hand or
+    found in the venue's history -- wait for this: booking a difference the
+    ledger is about to absorb would hide a strategy's fill as theirs.
+    """
+
+    for order in coordinator.orders(symbol):
+        if coordinator.has_pending_fill_projection(order.client_order_id) or (
+            not order.status.is_terminal and order.order_type is OrderType.MARKET
+        ):
+            return "orders_in_flight"
+    last_fill = ledger.last_fill_at(symbol)
+    if last_fill is not None and now - last_fill <= RECENT_FILL_GRACE:
+        return "fill_just_landed"
+    return None
+
+
+_HISTORY_MARGIN = timedelta(minutes=5)
+
+#: Where the operator's watchlist is kept, in this bot's own ledger.
+_WATCHLIST_KEY = "manual_watchlist"
+
+
+def _venue_value(read: Callable[[str], Any] | None, symbol: str) -> Any:
+    if read is None:
+        return None
+    try:
+        return read(symbol)
+    except Exception:
+        return None
+
+
+#: Store keys naming each instrument only the operator has traded, so its alias
+#: is bound again before a restarted run reads the account or recovers orders.
+_MANUAL_INSTRUMENT_PREFIX = "manual_instrument:"
+
+
+def _note_held(strategy: Any, command: OrderCommand, reason: str) -> None:
+    """Tell the strategy's driver why one of its entries was not sent, for its signal state."""
+
+    note = getattr(strategy, "note_held", None)
+    if callable(note) and isinstance(command, SubmitOrder):
+        note(command.intent.client_order_id, reason)
+
+
+def _signed_position(position: ExchangePosition | None) -> float:
+    if position is None:
+        return 0.0
+    sign = 1.0 if position.direction is ExchangePositionDirection.LONG else -1.0
+    return position.position_amount * sign
+
+
+def _signed_amount(trade: Trade | None) -> float:
+    return 0.0 if trade is None else trade.current_amount * trade.side.value
+
+
+def _manual_row(trade: Trade) -> dict[str, Any]:
+    return {
+        "instrument_id": trade.pair,
+        "side": trade.side.name.lower(),
+        "amount": trade.current_amount if trade.is_open else 0.0,
+        "average_price": trade.current_average_price,
+        "is_open": trade.is_open,
+    }
 
 
 def _describe_external_order(order: ExchangeOrder) -> str:

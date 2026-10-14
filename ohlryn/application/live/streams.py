@@ -77,6 +77,14 @@ class MarkPriceCache:
             return
         self._prices[price.symbol] = price
 
+    def latest(self, symbol: str, now: datetime) -> MarkPrice | None:
+        """The whole pushed reading -- mark, index, funding -- while it is recent."""
+
+        held = self._prices.get(symbol)
+        if held is None or self.fresh(symbol, now) is None:
+            return None
+        return held
+
     def fresh(self, symbol: str, now: datetime) -> float | None:
         """The pushed price for this instrument, or ``None`` to go and ask.
 

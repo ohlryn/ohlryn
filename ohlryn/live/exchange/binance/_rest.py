@@ -105,6 +105,9 @@ from ohlryn.models.trade import OrderType
 logger = logging.getLogger(__name__)
 
 #: Binance rejects a query window of seven days or more, so windows stop just short.
+#: One page of ``allAlgoOrders``, the most it returns.
+_ALGO_HISTORY_LIMIT: Final = 1000
+
 MAX_QUERY_WINDOW_MS: Final = int(
     (timedelta(days=7) - timedelta(milliseconds=1)).total_seconds() * 1000
 )
@@ -1228,12 +1231,16 @@ class BinanceFuturesClient(IExchange):
     def _parse_rest_order(self, order: Mapping[str, Any]) -> ExchangeOrder:
         exec_qty = _float_field(order, "executedQty", _float_field(order, "cumQty"))
         avg_price = self._order_avg_price(order, exec_qty)
+        # A liquidation order is the venue's, typed LIQUIDATION; read as the
+        # market order it is and marked, so one in a history does not fail it.
+        liquidation = order["type"] == "LIQUIDATION"
         return ExchangeOrder(
             order_id=str(order["orderId"]),
             client_order_id=str(order["clientOrderId"]),
             symbol=order["symbol"],
             status=OrderStatus(order["status"]),
-            type=OrderType(order["type"]),
+            type=OrderType.MARKET if liquidation else OrderType(order["type"]),
+            created_by="LIQUIDATION" if liquidation else "",
             side=OrderSide(order["side"]),
             position_side=ExchangePositionSide(order.get("positionSide") or "BOTH"),
             price=_float_field(order, "price"),
@@ -1278,21 +1285,13 @@ class BinanceFuturesClient(IExchange):
         fills = totals["fills"]
         exec_qty = totals["exec_qty"]
         exec_quote = totals["exec_quote"]
-        return ExchangeOrder(
-            order_id=order.order_id,
-            client_order_id=order.client_order_id,
-            symbol=order.symbol,
-            status=order.status,
-            type=order.type,
-            side=order.side,
-            position_side=order.position_side,
-            price=order.price,
+        # Everything not derived from the fills -- who placed it, whether a
+        # trigger fired -- is the order's own and stays.
+        return replace(
+            order,
             avg_price=exec_quote / exec_qty if exec_qty else 0.0,
-            orig_qty=order.orig_qty,
             exec_qty=exec_qty,
             exec_quote=exec_quote,
-            time_in_force=order.time_in_force,
-            updated_at=order.updated_at,
             commission=totals["commission"],
             commission_asset=totals["commission_asset"],
             last_fill_qty=fills[-1].qty if fills else 0.0,
@@ -1806,6 +1805,8 @@ class BinanceFuturesClient(IExchange):
 
         clean_symbol = self.clean_symbol(symbol)
         result_by_id: dict[str, ExchangeOrder] = {}
+        parents: dict[str, str] = {}
+        parents_known = True
 
         for start_ms, end_ms in self._query_windows(start_date, end_date):
             window_start = _as_datetime(start_ms)
@@ -1836,10 +1837,11 @@ class BinanceFuturesClient(IExchange):
                     "binance allOrders returned -1000 for %s; falling back to userTrades",
                     clean_symbol,
                 )
+                # A fill row names no client id, so who placed these is unknown.
                 for order in await self._orders_from_user_trades(
                     symbol, window_start, window_end, limit
                 ):
-                    result_by_id.setdefault(order.order_id, order)
+                    result_by_id.setdefault(order.order_id, replace(order, authorship_known=False))
                 continue
 
             parsed = [self._parse_rest_order(order) for order in orders]
@@ -1876,7 +1878,68 @@ class BinanceFuturesClient(IExchange):
                     )
                 result_by_id.setdefault(order.order_id, order)
 
-        return list(result_by_id.values())
+            # A stop placed days before the window fires inside it: its parent
+            # is looked for over the longest span the venue serves.
+            window_parents = await self._fired_algo_parents(
+                clean_symbol,
+                None if end_ms is None else end_ms - MAX_QUERY_WINDOW_MS,
+                end_ms,
+            )
+            if window_parents is None:
+                parents_known = False
+            else:
+                parents.update(window_parents)
+
+        return [
+            replace(order, parent_client_order_id=parents[order.order_id])
+            if order.order_id in parents
+            else order
+            if parents_known
+            else replace(order, authorship_known=False)
+            for order in result_by_id.values()
+        ]
+
+    async def _fired_algo_parents(
+        self, clean_symbol: str, start_ms: int | None, end_ms: int | None
+    ) -> dict[str, str] | None:
+        """The algo orders that fired in a window: the order each placed, to its client id.
+
+        A conditional order is an algo order on Binance, and when it fires the
+        venue places a separate order under its own client id (the algo
+        order's ``actualOrderId``). Without this, a fired Ohlryn stop would
+        read as an order someone else placed. None when the read fails, or
+        when the window holds more than one page.
+        """
+
+        params: dict[str, Any] = {"symbol": clean_symbol, "limit": _ALGO_HISTORY_LIMIT}
+        if start_ms is not None:
+            params["startTime"] = start_ms
+        if end_ms is not None:
+            params["endTime"] = end_ms
+        try:
+            rows = await self._request_async(
+                "GET", "/fapi/v1/allAlgoOrders", params=params, signed=True
+            )
+        except Exception:
+            logger.warning(
+                "binance allAlgoOrders failed for %s; fired conditional orders cannot be "
+                "told apart from orders placed by hand",
+                clean_symbol,
+                exc_info=True,
+            )
+            return None
+        if len(rows) >= _ALGO_HISTORY_LIMIT:
+            logger.warning(
+                "binance allAlgoOrders filled a page for %s; fired conditional orders in it "
+                "cannot all be told apart from orders placed by hand",
+                clean_symbol,
+            )
+            return None
+        return {
+            str(row["actualOrderId"]): str(row.get("clientAlgoId") or "")
+            for row in rows
+            if row.get("actualOrderId") not in (None, "", 0, "0")
+        }
 
     async def _orders_from_user_trades(
         self,

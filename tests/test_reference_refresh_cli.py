@@ -204,6 +204,7 @@ def test_the_monitor_reads_references_where_the_refresh_writes_them(
         operator_document=None,
         analyzed_rows=None,
         operator_command=None,
+        manual_market=lambda: None,
     )
 
     serving_attachment(serving, config)(application)  # type: ignore[arg-type]
@@ -252,6 +253,7 @@ def test_local_generated_bot_monitor_reads_namespaced_reference_outside_project_
         operator_document=None,
         analyzed_rows=None,
         operator_command=None,
+        manual_market=lambda: None,
     )
 
     serving_attachment(serving, config)(application)  # type: ignore[arg-type]

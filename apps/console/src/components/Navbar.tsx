@@ -3,7 +3,7 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
 import { useBotStore } from '../store/botStore';
 import { useBotPreferencesStore } from '../store/botPreferencesStore';
-import { ChevronDown, Settings, LayoutDashboard, Bot, BarChart3, Code, ScrollText, Check, AlertTriangle, Globe, Wallet } from 'lucide-react';
+import { ChevronDown, Settings, LayoutDashboard, Bot, BarChart3, Code, ScrollText, Check, AlertTriangle, Globe, Wallet, HandCoins } from 'lucide-react';
 import { ConnectionManager } from './ConnectionManager';
 import { botDetailRoute } from '../utils/botRoute';
 
@@ -20,7 +20,7 @@ export const Navbar = () => {
     const navigate = useNavigate();
     const location = useLocation();
     const { connections } = useConnectionStore();
-    const { bots, connectionStatuses, fetchBots } = useBotStore();
+    const { bots, connectionStatuses, accountSummaries, fetchBots } = useBotStore();
     const { connectionOrder, lastConnectionId, setLastConnectionId } = useBotPreferencesStore();
 
     const sortedConnections = useMemo(() => {
@@ -39,7 +39,7 @@ export const Navbar = () => {
     const dropdownRef = useRef<HTMLDivElement>(null);
 
     // Extract connectionId from URL, fall back to last selected
-    const match = location.pathname.match(/\/(bot|bots|performance|capital|strategy|logs|universe)\/([^/]+)/);
+    const match = location.pathname.match(/\/(bot|bots|manual|performance|capital|strategy|logs|universe)\/([^/]+)/);
     const urlConnectionId = match?.[2];
     const currentConnectionId = urlConnectionId ?? lastConnectionId;
     const currentConnection = connections.find(c => c.id === currentConnectionId);
@@ -74,7 +74,9 @@ export const Navbar = () => {
         setDropdownOpen(false);
         const connBots = bots.filter(b => b.connectionId === connId);
 
-        if (location.pathname.startsWith('/universe')) {
+        if (location.pathname.startsWith('/manual')) {
+            navigate(`/manual/${connId}`);
+        } else if (location.pathname.startsWith('/universe')) {
             navigate(`/universe/${connId}`);
         } else if (location.pathname.startsWith('/performance')) {
             navigate(`/performance/${connId}`);
@@ -111,6 +113,12 @@ export const Navbar = () => {
         }
         navigate(connections.length > 0 ? `/bots/${connections[0].id}` : '/');
     };
+
+    const handleNavManual = () => {
+        const target = currentConnectionId ?? connections[0]?.id;
+        navigate(target ? `/manual/${target}` : '/');
+    };
+    const manualReview = currentConnectionId ? accountSummaries[currentConnectionId]?.manual?.review ?? 0 : 0;
 
     const handleNavPerformance = () => {
         if (currentConnectionId) {
@@ -205,6 +213,11 @@ export const Navbar = () => {
                             <button onClick={handleNavBots} className={navLinkClass('/bot')}>
                                 <Bot className="w-3.5 h-3.5" />
                                 Bots
+                            </button>
+                            <button onClick={handleNavManual} className={navLinkClass('/manual')}>
+                                <HandCoins className="w-3.5 h-3.5" />
+                                Manual
+                                {manualReview > 0 && <span className="w-1.5 h-1.5 rounded-full bg-amber-400" aria-label="needs review" />}
                             </button>
                             {hasCrossSectional && (
                                 <button onClick={handleNavUniverse} className={navLinkClass('/universe')}>

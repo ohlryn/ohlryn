@@ -7058,3 +7058,179 @@ async def test_an_entry_carries_the_account_it_was_sized_against() -> None:
 
     (exit_,) = await _tick_with_target(price=130.0)
     assert exit_.intent.entry_capital is None
+
+
+async def test_a_venue_target_takes_no_more_than_the_account_holds_against_a_manual_holding() -> (
+    None
+):
+    """2026-10-13 PAXG, mirrored: a strategy 1.028 and the operator's own 0.002 the other way.
+
+    The account holds 1.026. A reduce-only target for 1.028 is more than the
+    venue can reduce -- Binance may refuse it, Bybit trims or cancels it -- so
+    it is sent for 1.026; the strategy's next market close takes the rest.
+    """
+
+    driver, venue, book, ledger, now = await _venue_target_on(1.028, None)
+    await ledger.adopt(PAIR, -0.002, price=110.0, at=now, client_order_id="adopt")
+
+    (target,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+
+    assert target.intent.order_type is OrderType.TAKE_PROFIT_MARKET
+    assert target.intent.reduce_only
+    assert target.intent.amount == pytest.approx(1.026)
+
+
+async def test_a_venue_target_beside_a_same_side_manual_holding_takes_only_the_strategys() -> None:
+    driver, venue, book, ledger, now = await _venue_target_on(1.0, None)
+    await ledger.adopt(PAIR, 0.5, price=110.0, at=now, client_order_id="adopt")
+
+    (target,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+
+    assert target.intent.amount == pytest.approx(1.0)
+
+
+async def test_a_resting_target_larger_than_the_account_allows_is_replaced_at_its_own_level() -> (
+    None
+):
+    driver, venue, book, ledger, now = await _venue_target_on(1.028, None)
+    (first,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((first,))
+    assert first.intent.amount == pytest.approx(1.028)
+    # The operator registers 0.002 the other way while the target rests.
+    await ledger.adopt(PAIR, -0.002, price=110.0, at=now, client_order_id="adopt")
+
+    (withdrawn,) = await driver.on_candle_close(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+    )
+    assert isinstance(withdrawn, CancelOrder)
+    assert withdrawn.client_order_id == first.intent.client_order_id
+    book.terminal(first.intent.client_order_id, ExecutionStatus.CANCELED)
+    (replacement,) = await driver.on_candle_close(
+        _context(venue, book, now + timedelta(seconds=2), ledger=ledger)
+    )
+    assert replacement.intent.price == first.intent.price
+    assert replacement.intent.amount == pytest.approx(1.026)
+
+
+async def test_a_target_cut_down_for_a_manual_holding_grows_back_once_it_is_released() -> None:
+    driver, venue, book, ledger, now = await _venue_target_on(1.028, None)
+    await ledger.adopt(PAIR, -0.002, price=110.0, at=now, client_order_id="adopt")
+    (cut,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((cut,))
+    assert cut.intent.amount == pytest.approx(1.026)
+
+    await ledger.release(PAIR, price=110.0, at=now, client_order_id="release")
+    (withdrawn,) = await driver.on_candle_close(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+    )
+    assert isinstance(withdrawn, CancelOrder)
+    assert withdrawn.client_order_id == cut.intent.client_order_id
+    book.terminal(cut.intent.client_order_id, ExecutionStatus.CANCELED)
+    (whole,) = await driver.on_candle_close(
+        _context(venue, book, now + timedelta(seconds=2), ledger=ledger)
+    )
+    assert whole.intent.amount == pytest.approx(1.028)
+
+
+async def test_a_target_offset_entirely_by_another_owner_is_withdrawn_and_not_reported(
+    caplog,
+) -> None:
+    """Nothing is left for a reduce-only order to reduce; that is no venue minimum."""
+
+    driver, venue, book, ledger, now = await _venue_target_on(1.0, None)
+    (first,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((first,))
+    await ledger.adopt(PAIR, -1.0, price=110.0, at=now, client_order_id="adopt")
+
+    with caplog.at_level("ERROR"):
+        (withdrawn,) = await driver.on_candle_close(
+            _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+        )
+        book.terminal(first.intent.client_order_id, ExecutionStatus.CANCELED)
+        after = await driver.on_candle_close(
+            _context(venue, book, now + timedelta(seconds=2), ledger=ledger)
+        )
+
+    assert isinstance(withdrawn, CancelOrder)
+    assert after == ()
+    assert not [record for record in caplog.records if "unprotected" in record.message]
+    position = ledger.position(PAIR, STRATEGY_ID)
+    assert position.get_custom_data("live_venue_protection_shortfall:vtp") is None
+
+
+async def test_a_target_that_was_never_cut_down_keeps_its_size_when_the_position_grows() -> None:
+    """An add at the same target level leaves the resting target as it always did."""
+
+    driver, venue, book, ledger, now = await _venue_target_on(1.0, None)
+    (first,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((first,))
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=0.5,
+        price=100.0,
+        at=now,
+        order_id="add",
+        client_order_id="add",
+    )
+
+    assert (
+        await driver.on_candle_close(
+            _context(venue, book, now + timedelta(seconds=1), ledger=ledger)
+        )
+        == ()
+    )
+
+
+async def test_the_signal_state_says_what_the_last_candle_asked_and_what_came_of_it() -> None:
+    """Read off the decision and its order, never guessed: unknown until a candle is decided."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    driver = await _started(venue, frame, book, strategy_type=_ShortStrategy)
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+    context = _context(venue, book, opened + timedelta(seconds=1))
+
+    assert driver.signal_observation(context, PAIR)["state"] == "unknown"
+    (entry,) = await driver.on_candle_close(context)
+    state = driver.signal_observation(context, PAIR)
+    assert (state["state"], state["decision"], state["result"]) == ("known", "short", "not_sent")
+    assert state["next_decision_at"] is not None
+
+    driver.note_held(entry.intent.client_order_id, "entry_block")
+    assert driver.signal_observation(context, PAIR)["result"] == "held"
+    assert driver.signal_observation(context, PAIR)["reason"] == "entry_block"
+
+    book.rest((entry,))
+    assert driver.signal_observation(context, PAIR)["result"] == "working"
+    book.partial_fill(entry.intent.client_order_id, 0.5)
+    assert driver.signal_observation(context, PAIR)["result"] == "filled"
+
+
+async def test_a_resting_entry_shows_its_plan_until_its_candle_ends() -> None:
+    """A breakout's level: the side, the price it waits for, and until when."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    driver = await _started(venue, frame, book, strategy_type=_ShortStrategy)
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+    context = _context(venue, book, opened + timedelta(seconds=1))
+    (entry,) = await driver.on_candle_close(context)
+    planned = replace(entry.intent, order_type=OrderType.STOP_MARKET, price=95.0, rests=True)
+    driver._record_signal(
+        PAIR,
+        {"enter_long": 0, "enter_short": 1},
+        None,
+        driver._signals[PAIR]["closed_at"],
+        (SubmitOrder(planned),),
+    )
+    book.rest((SubmitOrder(planned),))
+
+    state = driver.signal_observation(context, PAIR)
+
+    assert state["result"] == "working"
+    assert state["plan"]["side"] == "short" and state["plan"]["price"] == 95.0
+    assert state["plan"]["valid_until"] == state["next_decision_at"]

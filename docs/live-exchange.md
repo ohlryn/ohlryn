@@ -306,7 +306,7 @@ by every strategy's durable ledger*.
 Both venues publish account-wide rather than per-key, so a manual or external
 order's fill **arrives** on the same socket. It is not accumulated: a fill that
 names no strategy cannot be attributed to one, and `LivePositionLedger` states
-that the external residual `Q_exchange - ΣQ_strategy` is advisory evidence
+that the external residual `Q_exchange - ΣQ_strategy - Q_manual` is advisory evidence
 which is never adopted. So what a push updates is the ledger of orders this run
 asked for; what an external order moved is visible as that residual, and only
 from a poll.

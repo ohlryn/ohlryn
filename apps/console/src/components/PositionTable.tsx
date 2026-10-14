@@ -6,6 +6,7 @@ import { riskPctColorClass, formatRiskPct, riskPctOf } from '../utils/customData
 import { costColorClass } from '../utils/cost';
 import { commandKey, failureOf, isPending, type CommandStates } from '../utils/commands';
 import { CommandFailure } from './CommandFailure';
+import { OriginChip } from './OriginChip';
 
 interface PositionTableProps {
     positions: Position[];
@@ -40,6 +41,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                         <tr>
                             <th className="px-3 py-1.5 font-semibold">Pair</th>
                             <th className="px-3 py-1.5 font-semibold">Strategy</th>
+                            <th className="px-3 py-1.5 font-semibold">Origin</th>
                             <th className="px-3 py-1.5 font-semibold">Side</th>
                             <th className="px-3 py-1.5 font-semibold">Lev</th>
                             <th className="px-3 py-1.5 font-semibold">Avg Price</th>
@@ -81,7 +83,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                     <tbody>
                         {positions.length === 0 ? (
                             <tr>
-                                <td colSpan={12} className="px-4 py-10 text-center">
+                                <td colSpan={13} className="px-4 py-10 text-center">
                                     <Inbox className="w-8 h-8 text-gray-700 mx-auto mb-2" />
                                     <span className="text-gray-600 text-sm">No open positions</span>
                                 </td>
@@ -112,6 +114,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                                             <span className="text-gray-600">-</span>
                                         )}
                                     </td>
+                                    <td className="px-3 py-1.5"><OriginChip origin={pos.entry_origin} /></td>
                                     <td className={`px-3 py-1.5 font-semibold ${pos.side === 'LONG' ? 'text-green-400' : 'text-red-400'}`}>
                                         {pos.side}
                                     </td>

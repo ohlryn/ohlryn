@@ -639,6 +639,50 @@ any rejection are observed as the venue reports them. Ohlryn never changes its
 strategy ledger to make that actual account state disappear, and never adopts
 the external quantity as an arbitrary strategy trade.
 
+#### The operator's own holdings
+
+An operator can hold a position on the same account as their own, under the
+reserved owner `manual` (see
+[operator controls](operator-controls.md)). The account is then
+expected to hold `Σ strategies + manual`; only what is left over is the
+unexplained difference that holds entries back and raises the disagreement
+alert. A portfolio strategy's account check and the funding attribution use the
+same definition. A manual holding comes from orders placed in that owner's
+name, from fills the account's order history shows were placed outside Ohlryn
+(the venue's app or API -- never a liquidation, auto-deleveraging or settlement
+the venue made itself), or from a difference the operator explicitly registers.
+No strategy is ever given it. Its own closing levels, stop-loss risk history and
+leverage rules are in [operator controls](operator-controls.md).
+
+On a one-way account the venue nets the manual holding and the strategies'
+positions into one position, so these rules keep a strategy's decrease off the
+manual quantity:
+
+- A strategy's close is sized from its own ledger and is not reduce-only, so it
+  takes exactly the strategy's quantity. Where the manual holding leans the
+  other way -- a strategy short 1.028 and the operator's own long 0.002, which
+  the account shows as short 1.026 -- the close buys 1.028, the account crosses
+  to long 0.002, and that is the manual holding left as it was. A manual
+  holding on the strategy's own side is left behind the same way.
+- A venue take profit is reduce-only, which is account-net wire semantics, so
+  it is placed for no more than the account holds on the side it closes: 1.026
+  in that example. Binance documents refusing a reduce-only order larger than
+  the position; Bybit trims or cancels it. A resting target whose size is no
+  longer the one to send -- larger, or an untouched one cut down for the other
+  owner, once that owner is gone -- is cancelled first and only then replaced, and when nothing
+  is left on that side no target rests at all. The strategy's remainder stays
+  its own: its venue stop covers it and its exits close it, neither
+  reduce-only.
+- A decrease below the venue's minimum order value goes reduce-only only when
+  the account holds enough on that side, which a manual holding leaning the
+  other way can prevent; it is then reported for a manual close, as before.
+
+Funding is not split between a strategy and a manual holding on the same
+instrument: while both hold it, that instrument's funding stays unattributed.
+Manual PnL is shown with the holding, never in a strategy's figures. Hedge-mode
+accounts are not supported: positions are reconciled per symbol and orders
+carry no position side.
+
 ### Where a stop loss and a take profit are enforced
 
 `custom_stop_loss` and `custom_take_profit` are asked once per candle while a
@@ -1424,6 +1468,9 @@ Being honest about the edge of the evidence is part of the contract:
   until a later read matches it: adopting the venue's
   number would attribute someone's position to whichever strategy touched it
   next, while overriding it would trade against a book that does not exist.
+  Fills the account's order history shows were placed outside Ohlryn become
+  the operator's own manual holding, which is never a strategy's; a difference
+  with no such fills can be registered as theirs by hand.
 - **Venue cost history has a hard edge.** A worker or backfill cannot reconstruct
   rows the exchange no longer serves. Those ranges remain unavailable rather
   than being filled from a configured simulation rate.

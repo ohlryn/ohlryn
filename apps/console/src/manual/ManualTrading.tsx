@@ -1,0 +1,303 @@
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useParams, useSearchParams } from 'react-router-dom';
+import { useConnectionStore } from '../store/connectionStore';
+import { useBotStore } from '../store/botStore';
+import type { ManualExitLevel, ManualHolding, ManualOrder } from '../types';
+import {
+    adoptResidual,
+    cancelManualOrder,
+    releaseManual,
+    removeManualExit,
+    sendManualOrder,
+    setManualExit,
+    watchInstrument,
+} from '../services/api';
+import type { OperatorReceipt } from '../services/operatorCommands';
+import { useCommands, useManualData } from './useManual';
+import { useConfirm, useToast } from './feedback';
+import { ManualSidebar } from './ManualSidebar';
+import { OrderTicket } from './OrderTicket';
+import { ManualChart, type ClickMode, type OrderMove } from './ManualChart';
+import { ManualTabs, type ManualTab } from './ManualTabs';
+import { figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, type EditedLevel, type Side, type TicketState } from './model';
+
+const TIMEFRAMES = ['15m', '1h', '4h', '1d'];
+
+const blankTicket = (tpsl: boolean): TicketState => ({
+    side: null, orderType: 'limit', price: '', size: '', unit: 'base', leverage: 1, tpsl,
+    levels: tpsl ? [newLevel('tp'), newLevel('sl')] : [],
+});
+
+/** The connection's own trading screen: the operator's positions, beside and apart from every strategy. */
+export const ManualTrading = () => {
+    const { connectionId } = useParams<{ connectionId: string }>();
+    const [params] = useSearchParams();
+    // A different connection, or a link to one symbol, starts the screen afresh.
+    return <ManualScreen key={`${connectionId}:${params.get('sym') ?? ''}`} connectionId={connectionId} symbol={params.get('sym')} />;
+};
+
+const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefined; symbol: string | null }) => {
+    const connection = useConnectionStore(state => state.connections.find(c => c.id === connectionId));
+    const [chosen, setChosen] = useState<string | null>(symbol);
+    const [timeframe, setTimeframe] = useState('1h');
+    const [ticket, setTicket] = useState<TicketState>(blankTicket(false));
+    const [clickMode, setClickMode] = useState<ClickMode>('limit');
+    const [tab, setTab] = useState<ManualTab>('positions');
+    const confirm = useConfirm();
+    const toast = useToast();
+    // Opened directly, nothing has read the bots yet: the navbar's status and
+    // review mark come from that read.
+    const botsKnown = useBotStore(state => state.bots.length > 0);
+    const fetchBots = useBotStore(state => state.fetchBots);
+    useEffect(() => {
+        if (botsKnown) return;
+        const timer = setTimeout(() => { void fetchBots(); }, 0);
+        return () => clearTimeout(timer);
+    }, [botsKnown, fetchBots]);
+    const [now, setNow] = useState(() => Date.now());
+    useEffect(() => {
+        const timer = setInterval(() => setNow(Date.now()), 1_000);
+        return () => clearInterval(timer);
+    }, []);
+
+    // Resolved against what the bot reports, so a fresh screen opens on something real.
+    const [fallback, setFallback] = useState('');
+    const instrument = chosen ?? fallback;
+    const data = useManualData(connection, instrument, timeframe);
+    const { section, quote, candles, blocks } = data;
+    if (!chosen && section && !fallback) {
+        const first = section.holdings[0]?.instrument_id ?? section.watchlist?.[0] ?? section.instruments[0] ?? '';
+        if (first) setFallback(first);
+    }
+    const commands = useCommands(data.refresh);
+
+    const holding = section?.holdings.find(h => h.instrument_id === instrument) ?? null;
+    const orders = useMemo(() => (section?.orders ?? []).filter(order => order.instrument_id === instrument), [section, instrument]);
+    const precision = useCallback((symbol: string) => (symbol === instrument ? quote?.price_precision : null) ?? 2, [instrument, quote]);
+    const wallet = section?.account?.wallet ?? null;
+    const available = section?.account?.available ?? null;
+    const unrealized = section?.account?.unrealized_pnl ?? null;
+
+    const select = (symbol: string) => {
+        setChosen(symbol);
+        setTicket(current => blankTicket(current.tpsl));
+        setClickMode('limit');
+    };
+
+    if (!connection) return <div className="p-8 text-white">Connection not found</div>;
+    if (!section) {
+        return (
+            <div className="p-8 text-sm text-gray-500" role="status">
+                {data.unavailable ? `Manual trading is unavailable until the bot reports its account: ${data.unavailable}` : 'Loading…'}
+            </div>
+        );
+    }
+
+    const place = async (side: Side) => {
+        const order = figures(ticket, quote?.price ?? null, available);
+        const exits = ticket.tpsl ? levelsForOrder(ticket.levels) : [];
+        const ok = await commands.run('order', () => sendManualOrder(connection, instrument, {
+            action: 'manual_entry',
+            side,
+            amount: Number(order.quantity.toPrecision(10)),
+            ...(ticket.orderType === 'limit' ? { order_type: 'limit' as const, price: order.price } : {}),
+            // A binding with no value yet (an order resting before any leverage was
+            // recorded) takes the one chosen here, as the panel offers it.
+            ...(quote?.leverage_fixed_by && quote.leverage != null ? {} : { leverage: ticket.leverage }),
+            ...(exits.length ? { exits } : {}),
+        }));
+        if (ok) {
+            toast.show(`${side.toUpperCase()} ${instrument} ${qty(order.quantity)} — ${ticket.orderType === 'limit' ? 'resting on the venue' : 'sent'}`);
+            setTicket(blankTicket(ticket.tpsl));
+            setTab(ticket.orderType === 'limit' ? 'orders' : 'positions');
+        } else {
+            setTicket({ ...ticket, side: null });
+        }
+    };
+
+    const changeExit = async (level: ManualExitLevel, change: { price?: number; fraction?: number | null }) => {
+        if (!holding) return false;
+        const fraction = change.fraction === undefined ? (level.quantity == null ? null : level.quantity / holding.amount) : change.fraction;
+        return commands.run(`exit:${level.exit_id}`, () => setManualExit(connection, instrument, {
+            exit_id: level.exit_id,
+            role: level.role,
+            kind: level.kind,
+            price: change.price ?? level.price,
+            ...(fraction == null || fraction >= 1 ? {} : { size: fraction }),
+        }));
+    };
+
+    const replaceOrder = async (order: ManualOrder, change: { price?: number; amount?: number }): Promise<OrderMove> => {
+        const side: Side = order.side === 'buy' ? 'long' : 'short';
+        const price = change.price ?? order.price;
+        const amount = change.amount ?? order.amount - order.filled;
+        // What the bot would refuse is refused here, before the order resting now is touched.
+        const wrong = price == null ? undefined : order.exits.find(level => !onItsSide(side, level.role, price, level.price));
+        if (wrong) {
+            return { ok: false, cancelled: false, reason: `its ${wrong.role.toUpperCase()} at ${wrong.price} would be on the wrong side of ${price}` };
+        }
+        if (quote?.min_quantity != null && amount + 1e-12 < quote.min_quantity) {
+            return { ok: false, cancelled: false, reason: `below the venue minimum of ${quote.min_quantity}` };
+        }
+        if (quote?.min_notional != null && price != null && amount * price + 1e-9 < quote.min_notional) {
+            return { ok: false, cancelled: false, reason: `below the venue minimum order value of ${quote.min_notional} USDT` };
+        }
+        const resend = async (at: number | null, size: number): Promise<OrderMove> => {
+            let id: string | null = null;
+            const failure = await commands.attempt(`order:${order.client_order_id}`, async () => {
+                const receipt = await sendManualOrder(connection, order.instrument_id, {
+                    action: 'manual_entry',
+                    side,
+                    amount: size,
+                    order_type: 'limit',
+                    price: at ?? undefined,
+                    exits: order.exits.map(level => ({ role: level.role, kind: level.kind, price: level.price, ...(level.fraction == null ? {} : { size: level.fraction }) })),
+                }) as OperatorReceipt;
+                const outcome = receipt?.result?.outcomes?.[0] as { client_order_id?: string } | undefined;
+                id = outcome?.client_order_id ?? null;
+            });
+            return failure === null ? { ok: true, id } : { ok: false, cancelled: true, reason: failure, restore: () => resend(order.price, order.amount - order.filled) };
+        };
+        const cancelled = await commands.attempt(`order:${order.client_order_id}`, () => cancelManualOrder(connection, order.client_order_id));
+        if (cancelled !== null) return { ok: false, cancelled: false, reason: cancelled };
+        return resend(price, amount);
+    };
+
+    const saveLevels = async (target: ManualHolding, draft: EditedLevel[]): Promise<string | null> => {
+        const steps = levelSteps(target.exits, draft, target.amount);
+        let done = 0;
+        const failure = await commands.attempt(`levels:${target.instrument_id}`, async () => {
+            for (const step of steps) {
+                if (step.op === 'remove') await removeManualExit(connection, target.instrument_id, step.exit_id);
+                else {
+                    const { exit_id, role, kind, price, size } = step;
+                    await setManualExit(connection, target.instrument_id, { ...(exit_id ? { exit_id } : {}), role, kind, price, ...(size === undefined ? {} : { size }) });
+                }
+                done += 1;
+            }
+        });
+        if (failure === null) return null;
+        // What went through stays; the dialog shows the levels as the bot now holds them.
+        return done ? `${done} of ${steps.length} changes were applied, then: ${failure}` : failure;
+    };
+
+    const fundingLeft = quote?.next_funding_at ? Math.max(0, new Date(quote.next_funding_at).getTime() - now) : null;
+
+    return (
+        <div className="flex flex-1 h-full min-h-0 overflow-hidden bg-surface-base text-white">
+            <ManualSidebar
+                connection={connection}
+                section={section}
+                selected={instrument}
+                onSelect={select}
+                onWatch={(symbol, watch) => { void commands.run(`watch:${symbol}`, () => watchInstrument(connection, symbol, watch)); }}
+                onCancelOrder={id => { void commands.run(`cancel:${id}`, () => cancelManualOrder(connection, id)); }}
+                onReview={() => setTab('review')}
+            />
+            <div className="flex-1 flex flex-col min-w-0 min-h-0">
+                <div className="flex-1 min-h-0 flex">
+                    <div className="flex-1 min-w-0 min-h-[300px] relative border-b border-border-subtle bg-surface-base">
+                        <div className="absolute top-0 left-0 right-0 z-20 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50 gap-3 flex-wrap">
+                            <div className="flex items-center gap-3 flex-wrap">
+                                <span className="font-bold text-white">{instrument || '—'}</span>
+                                <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
+                                    {TIMEFRAMES.map(tf => (
+                                        <button key={tf} type="button" onClick={() => setTimeframe(tf)} className={`px-2.5 py-0.5 rounded-md text-xs transition-all ${timeframe === tf ? 'bg-surface-overlay text-white' : 'text-gray-500 hover:text-gray-300'}`}>{tf}</button>
+                                    ))}
+                                </div>
+                                <span className="text-[11px] text-gray-500 flex gap-3 font-mono">
+                                    <span>Mark <span className="text-gray-300">{fmt(quote?.mark_price ?? holding?.mark_price, quote?.price_precision ?? 2)}</span></span>
+                                    <span>Funding <span className="text-gray-300">{quote?.funding_rate == null ? '—' : `${(quote.funding_rate * 100).toFixed(4)}%`}</span>
+                                        {fundingLeft != null && ` · ${new Date(fundingLeft).toISOString().slice(11, 19)}`}</span>
+                                </span>
+                                {quote && quote.strategy_positions.length > 0 && (
+                                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">
+                                        {quote.strategy_positions.map(p => `${p.strategy_id} ${p.side === 'long' ? 'L' : 'S'} ${qty(p.amount)}`).join(' · ')}
+                                    </span>
+                                )}
+                                {quote && quote.strategy_positions.length === 0 && quote.declared_by.length > 0 && (
+                                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">{quote.declared_by.join(', ')} (flat)</span>
+                                )}
+                            </div>
+                            <div className="flex items-center gap-3">
+                                <span className="text-[10.5px] text-gray-500">Click sets</span>
+                                <div className="flex items-center bg-gray-800 rounded-lg p-0.5" role="group" aria-label="Chart click sets">
+                                    {([['limit', 'Limit price', 'text-yellow-300'], ['tp', 'TP', 'text-green-400'], ['sl', 'SL', 'text-red-400']] as const).map(([mode, label, color]) => (
+                                        <button key={mode} type="button" aria-pressed={clickMode === mode} onClick={() => setClickMode(mode)} className={`px-2.5 py-0.5 rounded-md text-xs font-medium ${clickMode === mode ? `bg-surface-overlay ${color}` : 'text-gray-500 hover:text-gray-300'}`}>{label}</button>
+                                    ))}
+                                </div>
+                                <span className="text-[10.5px] text-gray-600 max-xl:hidden">· drag a chip ↕ price, ↔ size · Esc cancels · Undo after drop</span>
+                                <div className="font-mono text-white text-lg font-bold tabular-nums">{fmt(quote?.price, quote?.price_precision ?? 2)}</div>
+                            </div>
+                        </div>
+                        <div className="absolute inset-0 pt-11">
+                            {instrument ? (
+                                <ManualChart
+                                    instrument={instrument}
+                                    candles={candles}
+                                    precision={quote?.price_precision ?? 2}
+                                    mark={quote?.mark_price ?? holding?.mark_price ?? quote?.price ?? null}
+                                    holding={holding}
+                                    orders={orders}
+                                    ticket={ticket}
+                                    onTicket={setTicket}
+                                    clickMode={clickMode}
+                                    onClickMode={setClickMode}
+                                    onExit={changeExit}
+                                    onOrder={replaceOrder}
+                                />
+                            ) : <div className="h-full grid place-items-center text-gray-600 text-sm">Search a symbol to trade</div>}
+                        </div>
+                        {toast.element}
+                    </div>
+                    <OrderTicket
+                        instrument={instrument}
+                        ticket={ticket}
+                        onChange={setTicket}
+                        quote={quote}
+                        available={available}
+                        wallet={wallet}
+                        equity={wallet != null && unrealized != null ? wallet + unrealized : null}
+                        marginPolicy={section.account?.margin_policy ?? null}
+                        blocks={blocks}
+                        onPlace={side => { void place(side); }}
+                        sending={commands.sending('order')}
+                        failure={commands.failure('order')}
+                    />
+                </div>
+                <ManualTabs
+                    connection={connection}
+                    section={section}
+                    tab={tab}
+                    onTab={setTab}
+                    precision={precision}
+                    onSelect={select}
+                    onReduce={(h, amount) => commands.attempt(`reduce:${h.instrument_id}`, () => sendManualOrder(connection, h.instrument_id, { action: 'manual_reduce', amount }))}
+                    onClose={h => commands.attempt(`close:${h.instrument_id}`, () => sendManualOrder(connection, h.instrument_id, { action: 'close_position' }))}
+                    onRelease={h => commands.attempt(`release:${h.instrument_id}`, () => releaseManual(connection, h.instrument_id))}
+                    onSaveLevels={saveLevels}
+                    onCancelOrder={order => { void commands.run(`cancel:${order.client_order_id}`, () => cancelManualOrder(connection, order.client_order_id)); }}
+                    onAdopt={(symbol, residual) => confirm.ask(
+                        <>Record {symbol} <b className={residual > 0 ? 'text-green-400' : 'text-red-400'}>{residual > 0 ? 'LONG' : 'SHORT'}</b> {qty(Math.abs(residual))} as your manual position? No order is sent.</>,
+                        () => { void commands.run(`adopt:${symbol}`, () => adoptResidual(connection, symbol, residual)).then(ok => { if (ok) setTab('positions'); }); },
+                        'Record',
+                    )}
+                />
+            </div>
+            {confirm.element}
+            <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'watch:')} onDismiss={commands.clear} />
+        </div>
+    );
+};
+
+/** The latest refusal of a command sent from a list or a dialog that has gone, until dismissed. */
+const CommandErrors = ({ failures, onDismiss }: { failures: { key: string; message: string }[]; onDismiss: (key: string) => void }) => {
+    const latest = failures.at(-1);
+    if (!latest) return null;
+    return (
+        <div role="alert" className="fixed right-6 bottom-6 z-50 max-w-sm flex items-start gap-2 text-xs px-3 py-2 rounded-lg border bg-red-500/15 text-red-200 border-red-500/30">
+            <span>{latest.message}{failures.length > 1 ? ` (+${failures.length - 1} more)` : ''}</span>
+            <button type="button" aria-label="Dismiss" onClick={() => onDismiss(latest.key)} className="text-red-300/70 hover:text-white">×</button>
+        </div>
+    );
+};

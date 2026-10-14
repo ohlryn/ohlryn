@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from ohlryn.application.live.config import MANUAL_OWNER
 from ohlryn.live import ExecutionEvent, ExecutionOrderRole, ExecutionStatus, OrderSide
 from ohlryn.models.trade import OrderType, Trade
 
@@ -53,7 +54,8 @@ def instant(value: str) -> str:
 
 
 def header(trade: Trade, title: str) -> str:
-    name = trade.get_custom_data("live_notification_name", trade.strategy_id or "전략 미확인")
+    default = "수동 보유분" if trade.strategy_id == MANUAL_OWNER else trade.strategy_id
+    name = trade.get_custom_data("live_notification_name", default or "전략 미확인")
     sid = trade.strategy_id or "전략 미확인"
     label = str(name) if name == sid else f"{name} ({sid})"
     return f"{title} · {escape(trade.pair)} {trade.side.name}\n{escape(label)} · #{trade.id}"
@@ -316,6 +318,9 @@ class NotificationJournal:
 
 def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
     """Only successful callback persistence and independent venue facts grant ✓."""
+    if trade.strategy_id == MANUAL_OWNER and trade.is_open:
+        # The operator's own holding: nothing protects it and nothing is meant to.
+        return ("수동 보유분 · SL·TP 없음", True, {})
     active = [
         o
         for o in (orders or ())
@@ -379,7 +384,12 @@ def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
                 and not o.cancel_requested_at
             ]
             shortfall = trade.get_custom_data(f"live_venue_protection_shortfall:{decision}")
-            venue = evaluated and len(relevant) == len(candidates) == 1 and not shortfall
+            # A target capped to nothing -- every unit offset on the account by
+            # an owner leaning the other way -- is rightly absent, not missing.
+            offset = amount == 0 and not relevant and not shortfall
+            venue = evaluated and (
+                offset or (len(relevant) == len(candidates) == 1 and not shortfall)
+            )
             bits.append("거래소 ✓" if venue else "거래소 확인 중")
         item_ready = evaluated and (
             level is None

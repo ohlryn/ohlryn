@@ -18,6 +18,7 @@ from pathlib import Path
 
 import pytest
 
+from ohlryn.application.live.config import MANUAL_OWNER
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
@@ -694,3 +695,172 @@ async def test_an_opening_fill_records_the_account_it_was_sized_against(store) -
         trade.entry_account_unrealized_pnl,
         trade.entry_capital_weight,
     ) == (2_000.0, -30.0, 0.5)
+
+
+# --- the operator's own holdings ---------------------------------------------
+#
+# 2026-10-13, redacted_7a6a475244eadee5: a strategy short PAXG 1.028, and the operator bought
+# back 0.002 of the account's short from the venue's app. The venue said -1.026,
+# the ledger -1.028, and every PAXG entry was held as a disagreement. Registered
+# as the operator's, the same account is understood.
+
+_PAXG = "PAXG/USDT:USDT"
+
+
+def _paxg(amount: float, direction=ExchangePositionDirection.SHORT) -> ExchangePosition:
+    return ExchangePosition(
+        symbol=_PAXG,
+        leverage=1.0,
+        mark_price=2600.0,
+        avg_price=2600.0,
+        position_side=ExchangePositionSide.BOTH,
+        direction=direction,
+        position_amount=abs(amount),
+        initial_margin=abs(amount) * 2600.0,
+        maintenance_margin=0.0,
+        unrealized_pnl=0.0,
+    )
+
+
+async def _paxg_strategy_short(ledger: LivePositionLedger) -> None:
+    await _fill(
+        ledger,
+        "gold-trend",
+        pair=_PAXG,
+        side=OrderSide.SELL,
+        quantity=1.028,
+        price=2600.0,
+        at=_AT - timedelta(hours=1),
+        client_order_id="gold-trend:1",
+    )
+
+
+async def test_a_registered_residual_is_held_manually_and_the_account_agrees(store) -> None:
+    ledger = LivePositionLedger(store)
+    await _paxg_strategy_short(ledger)
+    venue = _paxg(1.026)
+    residual = ledger.external_residual(_PAXG, venue)
+    assert residual == pytest.approx(0.002)
+
+    held = await ledger.adopt(_PAXG, residual, price=2610.0, at=_AT, client_order_id="adopt-1")
+
+    assert held.strategy_id == MANUAL_OWNER
+    assert held.side is PositionSide.LONG
+    assert held.current_amount == pytest.approx(0.002)
+    assert held.get_custom_data("enter_tag") == "manual_adopt"
+    assert ledger.manual_positions() == (held,)
+    # The strategy's own position is untouched; the account sum now includes it.
+    assert ledger.position(_PAXG, "gold-trend").current_amount == pytest.approx(1.028)
+    assert ledger.strategy_net(_PAXG) == pytest.approx(-1.028)
+    assert abs(ledger.external_residual(_PAXG, venue)) <= 1e-9
+    expected = ledger.expectation(_PAXG)
+    assert expected is not None
+    assert expected.direction is ExchangePositionDirection.SHORT
+    assert expected.quantity == pytest.approx(1.026)
+    assert ledger.report_disagreement(_PAXG, venue) is False
+
+
+async def test_a_difference_after_registration_is_a_disagreement_again(store) -> None:
+    ledger = LivePositionLedger(store)
+    await _paxg_strategy_short(ledger)
+    await ledger.adopt(_PAXG, 0.002, price=2610.0, at=_AT, client_order_id="adopt-1")
+
+    # Another 0.001 bought back by hand, not registered. A registration is not
+    # a fill, so a gap seen right after it is not excused as endpoint lag.
+    assert ledger.external_residual(_PAXG, _paxg(1.025)) == pytest.approx(0.001)
+    assert ledger.report_disagreement(_PAXG, _paxg(1.025), now=_AT) is True
+
+
+async def test_manual_holdings_come_back_from_the_store(store) -> None:
+    ledger = LivePositionLedger(store)
+    await _paxg_strategy_short(ledger)
+    await ledger.adopt(_PAXG, 0.002, price=2610.0, at=_AT, client_order_id="adopt-1")
+
+    restored = LivePositionLedger(store)
+    await restored.restore()
+
+    (manual,) = restored.manual_positions()
+    assert manual.side is PositionSide.LONG
+    assert manual.current_amount == pytest.approx(0.002)
+    assert abs(restored.external_residual(_PAXG, _paxg(1.026))) <= 1e-9
+
+
+async def test_registering_more_of_the_same_side_adds_to_the_holding(store) -> None:
+    ledger = LivePositionLedger(store)
+    await ledger.adopt(_PAXG, 0.002, price=2600.0, at=_AT, client_order_id="adopt-1")
+    held = await ledger.adopt(
+        _PAXG, 0.003, price=2700.0, at=_AT + timedelta(minutes=1), client_order_id="adopt-2"
+    )
+
+    assert held.current_amount == pytest.approx(0.005)
+    assert held.current_average_price == pytest.approx(2660.0)
+
+
+async def test_registering_past_the_holding_turns_it_to_the_other_side(store) -> None:
+    ledger = LivePositionLedger(store)
+    await ledger.adopt(_PAXG, 0.002, price=2600.0, at=_AT, client_order_id="adopt-1")
+
+    held = await ledger.adopt(
+        _PAXG, -0.005, price=2650.0, at=_AT + timedelta(minutes=1), client_order_id="adopt-2"
+    )
+
+    assert held.side is PositionSide.SHORT
+    assert held.current_amount == pytest.approx(0.003)
+    assert ledger.net(_PAXG) == pytest.approx(-0.003)
+    closed = [trade for trade in await store.get_trades(pair=_PAXG) if not trade.is_open]
+    assert [trade.strategy_id for trade in closed] == [MANUAL_OWNER]
+
+
+async def test_releasing_drops_the_holding_and_the_difference_is_unexplained_again(store) -> None:
+    ledger = LivePositionLedger(store)
+    await _paxg_strategy_short(ledger)
+    await ledger.adopt(_PAXG, 0.002, price=2610.0, at=_AT, client_order_id="adopt-1")
+
+    released = await ledger.release(
+        _PAXG, price=2620.0, at=_AT + timedelta(hours=1), client_order_id="release-1"
+    )
+
+    assert released is not None and not released.is_open
+    assert released.get_custom_data("exit_tag") == "manual_release"
+    assert ledger.manual_positions() == ()
+    assert ledger.external_residual(_PAXG, _paxg(1.026)) == pytest.approx(0.002)
+    assert await ledger.release(_PAXG, price=2620.0, at=_AT, client_order_id="release-2") is None
+
+
+async def test_a_manual_order_fill_is_booked_to_the_manual_holding(store) -> None:
+    """Placed under the manual owner, so its fill lands where the operator put it."""
+
+    ledger = LivePositionLedger(store)
+    sink_events: list[ExecutionEvent] = []
+
+    class _Recorder:
+        async def emit(self, event: ExecutionEvent) -> None:
+            sink_events.append(event)
+
+    sink = LedgerFedSink(ledger, _Recorder(), {})
+    await sink.emit(
+        ExecutionEvent(
+            event_id="op-manual-1:1",
+            kind=ExecutionEventKind.FILL_APPLIED,
+            severity=ExecutionEventSeverity.INFO,
+            client_order_id="op-manual-1",
+            order_id="9",
+            symbol=_PAXG,
+            occurred_at=_AT,
+            status=ExecutionStatus.FILLED,
+            strategy_id=MANUAL_OWNER,
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            role=ExecutionOrderRole.PRIMARY,
+            fill_quantity=0.01,
+            fill_quote=26.0,
+            fill_price=2600.0,
+            cumulative_filled_quantity=0.01,
+            cumulative_filled_quote=26.0,
+            tag="operator_manual_entry",
+        )
+    )
+
+    (held,) = ledger.manual_positions()
+    assert held.current_amount == pytest.approx(0.01)
+    assert ledger.positions_of("gold-trend") == ()

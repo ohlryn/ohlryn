@@ -179,6 +179,30 @@ CREATE TABLE IF NOT EXISTS position_residual_evidence (
 );
 CREATE INDEX IF NOT EXISTS position_residual_time
     ON position_residual_evidence (symbol, observed_at);
+-- The risk of the operator's own holding, each time it changed: a stop set,
+-- moved or removed, or the holding grown, cut or closed. Append-only, so the
+-- history of one holding -- open to close, one position_id -- stays readable
+-- after it is closed.
+CREATE TABLE IF NOT EXISTS manual_risk_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    position_id INTEGER NOT NULL,
+    symbol TEXT NOT NULL,
+    side TEXT NOT NULL,
+    at TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    cause TEXT NOT NULL,
+    quantity REAL NOT NULL,
+    average_price REAL NOT NULL,
+    stops TEXT NOT NULL,
+    mark_price REAL,
+    capital REAL,
+    unrealized_pnl REAL,
+    risk REAL,
+    risk_pct_capital REAL,
+    risk_pct_equity REAL,
+    coverage REAL
+);
+CREATE INDEX IF NOT EXISTS manual_risk_position ON manual_risk_events (position_id, id);
 -- What the account was worth, over time. A single reading answers "how much is
 -- there now"; only the series answers "how far below its peak", which is the
 -- question an operator actually asks of a live account. It lives here rather
@@ -1143,6 +1167,86 @@ class SqliteTradeStore:
             (symbol, _instant(observed_at), residual),
         )
 
+    async def record_manual_risk_event(self, event: Mapping[str, Any]) -> None:
+        """Append one change of the operator's holding and the risk it carried then."""
+
+        columns = (
+            "position_id",
+            "symbol",
+            "side",
+            "at",
+            "kind",
+            "cause",
+            "quantity",
+            "average_price",
+            "stops",
+            "mark_price",
+            "capital",
+            "unrealized_pnl",
+            "risk",
+            "risk_pct_capital",
+            "risk_pct_equity",
+            "coverage",
+        )
+        values = tuple(
+            json.dumps(event["stops"]) if column == "stops" else event.get(column)
+            for column in columns
+        )
+        await self._write(
+            f"INSERT INTO manual_risk_events ({', '.join(columns)}) "
+            f"VALUES ({', '.join('?' for _ in columns)})",
+            values,
+        )
+
+    async def manual_risk_events(
+        self, *, position_id: int | None = None, symbol: str | None = None
+    ) -> list[dict[str, Any]]:
+        """The recorded risk events, oldest first, of one holding or one instrument."""
+
+        clauses: list[str] = []
+        arguments: list[Any] = []
+        if position_id is not None:
+            clauses.append("position_id = ?")
+            arguments.append(position_id)
+        if symbol is not None:
+            clauses.append("symbol = ?")
+            arguments.append(symbol)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        rows = await self._read(
+            f"SELECT * FROM manual_risk_events{where} ORDER BY id", tuple(arguments)
+        )
+        return [{**dict(row), "stops": json.loads(row["stops"])} for row in rows]
+
+    async def owns_venue_order(self, order_id: str) -> bool:
+        """Whether a fill of this venue order is booked in this ledger, under any owner."""
+
+        if not order_id:
+            return False
+        rows = await self._read("SELECT 1 FROM orders WHERE order_id = ? LIMIT 1", (order_id,))
+        return bool(rows)
+
+    async def residual_episode_start(self, symbol: str) -> datetime | None:
+        """When the account last agreed with the ledger on ``symbol``, as evidence recorded.
+
+        A difference standing now began after that reading. With no agreeing
+        reading on record, the earliest reading of the difference; with no
+        reading at all, ``None``.
+        """
+
+        agreed = await self._read(
+            "SELECT observed_at FROM position_residual_evidence WHERE symbol = ? "
+            "AND abs(residual) <= 1e-9 ORDER BY observed_at DESC LIMIT 1",
+            (symbol,),
+        )
+        if agreed:
+            return _moment(agreed[0]["observed_at"])
+        earliest = await self._read(
+            "SELECT observed_at FROM position_residual_evidence WHERE symbol = ? "
+            "ORDER BY observed_at LIMIT 1",
+            (symbol,),
+        )
+        return _moment(earliest[0]["observed_at"]) if earliest else None
+
     async def get_reconcile_state(self, key: str) -> ReconcileState | None:
         rows = await self._read("SELECT * FROM cost_reconcile_state WHERE key = ?", (key,))
         if not rows:
@@ -2031,6 +2135,35 @@ async def read_live_trade_snapshot(
     return await asyncio.to_thread(_read_live_trade_snapshot, Path(path))
 
 
+async def read_manual_risk_events(
+    path: Path, *, position_id: int | None = None
+) -> list[dict[str, Any]]:
+    """The operator's holdings' risk events, oldest first, from one read-only snapshot."""
+
+    return await asyncio.to_thread(_read_manual_risk_events, Path(path), position_id)
+
+
+def _read_manual_risk_events(path: Path, position_id: int | None) -> list[dict[str, Any]]:
+    if not path.exists():
+        # A run that has not written its ledger yet has no history either.
+        return []
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'manual_risk_events'"
+        ).fetchone()
+        if exists is None:
+            return []
+        where, arguments = ("WHERE position_id = ?", (position_id,)) if position_id else ("", ())
+        rows = connection.execute(
+            f"SELECT * FROM manual_risk_events {where} ORDER BY id", arguments
+        ).fetchall()
+        return [{**dict(row), "stops": json.loads(row["stops"])} for row in rows]
+    finally:
+        connection.close()
+
+
 async def read_open_trades(path: Path) -> tuple[Trade, ...]:
     """Open trades with their orders, read from one immutable SQLite snapshot.
 
@@ -2418,6 +2551,7 @@ __all__ = [
     "SqliteTradeStore",
     "TradeCostSnapshot",
     "read_live_trade_snapshot",
+    "read_manual_risk_events",
     "read_open_trades",
     "read_cost_reconcile_snapshot",
     "read_trades_snapshot",

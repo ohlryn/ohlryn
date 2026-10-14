@@ -203,6 +203,27 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                     )}
                 </div>
 
+                {/* The operator's own holdings: only when there is something to see */}
+                {!isError && summary?.manual && (summary.manual.positions > 0 || summary.manual.review > 0) && (
+                    <button
+                        type="button"
+                        onClick={(e) => { e.stopPropagation(); navigate(`/manual/${conn.id}`); }}
+                        className="flex items-center gap-1.5 shrink-0"
+                        title="Open the manual trading screen"
+                    >
+                        {summary.manual.positions > 0 && (
+                            <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/25">
+                                Manual {summary.manual.positions}
+                            </span>
+                        )}
+                        {summary.manual.review > 0 && (
+                            <span className="text-[11px] font-medium px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-400 border border-amber-500/25 flex items-center gap-1">
+                                <AlertTriangle className="w-3 h-3" />{summary.manual.review}
+                            </span>
+                        )}
+                    </button>
+                )}
+
                 {/* Balance stats */}
                 {balance && !isError && (
                     <div className="flex items-center gap-4 ml-auto text-xs font-mono shrink-0">

@@ -39,14 +39,53 @@ _ACTION_FIELDS = {
     # rather than finding the latch on its next start.
     "safety_halt": {"reason"},
     "safety_rearm": {"incident_id"},
-    "manual_entry": {"strategy_id", "instrument_id", "side", "stake_amount", "leverage"},
-    "manual_add": {"strategy_id", "instrument_id", "stake_amount"},
+    "manual_entry": {
+        "strategy_id",
+        "instrument_id",
+        "side",
+        "stake_amount",
+        "leverage",
+        "amount",
+        "order_type",
+        "price",
+        "exits",
+    },
+    "manual_add": {
+        "strategy_id",
+        "instrument_id",
+        "stake_amount",
+        "amount",
+        "leverage",
+        "order_type",
+        "price",
+        "exits",
+    },
     "manual_reduce": {"strategy_id", "instrument_id", "amount"},
     "close_position": {"strategy_id", "instrument_id"},
     "cancel_order": {"strategy_id", "instrument_id", "client_order_id", "venue_order_id"},
     "cancel_all_orders": {"strategy_id", "instrument_id"},
     "cancel_grid_orders": {"strategy_id", "instrument_id"},
     "close_all_positions": {"strategy_id", "instrument_id"},
+    # The operator's own holdings: book an unexplained difference as theirs, or
+    # forget one. Neither sends an order.
+    "adopt_residual": {"instrument_id", "side", "amount"},
+    "release_manual": {"instrument_id"},
+    # A closing level of the operator's holding: added, or moved or resized by id.
+    "manual_exit_set": {"instrument_id", "exit_id", "role", "kind", "price", "size"},
+    "manual_exit_remove": {"instrument_id", "exit_id"},
+    # A period of no new entries, for the bot, an instrument or a strategy.
+    "block_entries": {
+        "scope",
+        "target",
+        "starts_at",
+        "ends_at",
+        "duration_seconds",
+        "cancel_pending",
+        "include_operator",
+        "reason",
+    },
+    "lift_entry_block": {"block_id", "reason"},
+    "manual_watch": {"instrument_id", "watch"},
 }
 
 
@@ -80,7 +119,7 @@ def parse_command(body: object) -> dict[str, Any]:
             value = command[key]
             if not isinstance(value, str) or not value.strip() or len(value) > 256:
                 raise ValueError(f"{key} must be a nonempty string of at most 256 characters")
-    for key in ("amount", "stake_amount", "leverage"):
+    for key in ("amount", "stake_amount", "leverage", "price"):
         if key in command:
             value = command[key]
             try:
@@ -90,7 +129,14 @@ def parse_command(body: object) -> dict[str, Any]:
             if not valid:
                 raise ValueError(f"{key} must be positive and finite")
             command[key] = float(value)
-    if action in {"manual_entry", "manual_add", "manual_reduce", "close_position"}:
+    if action in {
+        "manual_entry",
+        "manual_add",
+        "manual_reduce",
+        "close_position",
+        "adopt_residual",
+        "release_manual",
+    }:
         if "instrument_id" not in command:
             raise ValueError("instrument_id is required")
     if (
@@ -113,10 +159,48 @@ def parse_command(body: object) -> dict[str, Any]:
         incident = command.get("incident_id")
         if not isinstance(incident, str) or not incident.strip() or len(incident) > 256:
             raise ValueError("safety_rearm requires the current incident_id")
-    if action == "manual_entry" and command.get("side") not in ("long", "short"):
-        raise ValueError("manual_entry side must be long or short")
-    if action == "manual_add" and "stake_amount" not in command:
-        raise ValueError("manual_add stake_amount is required")
+    if action in {"manual_entry", "adopt_residual"} and command.get("side") not in (
+        "long",
+        "short",
+    ):
+        raise ValueError(f"{action} side must be long or short")
+    if action in {"manual_entry", "manual_add"}:
+        order_type = command.get("order_type", "market")
+        if order_type not in ("market", "limit"):
+            raise ValueError(f"{action} order_type must be market or limit")
+        if (order_type == "limit") != ("price" in command):
+            raise ValueError(f"{action} takes a price exactly when order_type is limit")
+    if action in {"manual_exit_set", "manual_exit_remove"}:
+        if "exit_id" in command and (
+            not isinstance(command["exit_id"], str) or not command["exit_id"].strip()
+        ):
+            raise ValueError("exit_id must be a nonempty string")
+    if action == "manual_exit_remove" and "exit_id" not in command:
+        raise ValueError("manual_exit_remove exit_id is required")
+    if action == "manual_exit_set":
+        _exit_level(command, action)
+    for level in command.get("exits") or ():
+        _exit_level(level, f"{action} exits")
+    if "exits" in command and not isinstance(command["exits"], list):
+        raise ValueError(f"{action} exits must be a list")
+    if action == "block_entries":
+        _entry_block(command)
+    if action == "manual_watch":
+        if "instrument_id" not in command or type(command.get("watch")) is not bool:
+            raise ValueError("manual_watch requires instrument_id and watch true or false")
+    if action == "lift_entry_block":
+        block_id = command.get("block_id")
+        if isinstance(block_id, bool) or not isinstance(block_id, int) or block_id <= 0:
+            raise ValueError("block_id must be a positive integer")
+    for key in ("reason",):
+        if key in command and (not isinstance(command[key], str) or len(command[key]) > 500):
+            raise ValueError("reason must be a string of at most 500 characters")
+    if action == "adopt_residual" and "amount" not in command:
+        raise ValueError("adopt_residual amount is required")
+    if action in {"manual_entry", "manual_add"} and {"stake_amount", "amount"} <= command.keys():
+        raise ValueError(f"{action} takes stake_amount or amount, not both")
+    if action == "manual_add" and not {"stake_amount", "amount"} & command.keys():
+        raise ValueError("manual_add stake_amount or amount is required")
     if action == "manual_reduce" and "amount" not in command:
         raise ValueError("manual_reduce amount is required")
     if action == "cancel_order" and not (
@@ -138,6 +222,65 @@ def parse_command(body: object) -> dict[str, Any]:
         if isinstance(window_id, bool) or not isinstance(window_id, int) or window_id <= 0:
             raise ValueError("manual cash-flow window_id must be a positive integer")
     return command
+
+
+def _entry_block(command: dict[str, Any]) -> None:
+    from ohlryn.application.live.entry_blocks import parse_moment
+
+    scope = command.get("scope")
+    if scope not in ("bot", "instrument", "strategy"):
+        raise ValueError("block_entries scope must be bot, instrument or strategy")
+    if (scope == "bot") != ("target" not in command):
+        raise ValueError("a bot block names no target; the others name one")
+    if "target" in command and (
+        not isinstance(command["target"], str) or not command["target"].strip()
+    ):
+        raise ValueError("block_entries target must be a nonempty string")
+    if "ends_at" in command and "duration_seconds" in command:
+        raise ValueError("block_entries takes ends_at or duration_seconds, not both")
+    for key in ("starts_at", "ends_at"):
+        if key in command:
+            if not isinstance(command[key], str):
+                raise ValueError(f"block_entries {key} must be an ISO-8601 moment")
+            parse_moment(command[key])
+    if "duration_seconds" in command:
+        value = command["duration_seconds"]
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError("block_entries duration_seconds must be positive")
+    for key in ("cancel_pending", "include_operator"):
+        if key in command and type(command[key]) is not bool:
+            raise ValueError(f"block_entries {key} must be true or false")
+
+
+def _exit_level(level: object, label: str) -> None:
+    """One closing level as the wire states it: role, kind, price, and an optional share."""
+
+    if not isinstance(level, dict):
+        raise ValueError(f"{label} must be objects")
+    if set(level) - {
+        "instrument_id",
+        "exit_id",
+        "role",
+        "kind",
+        "price",
+        "size",
+        "request_id",
+        "action",
+    }:
+        raise ValueError(f"{label} carries fields a level does not have")
+    if level.get("role") not in ("tp", "sl"):
+        raise ValueError(f"{label} role must be tp or sl")
+    if level.get("kind") not in ("limit", "market"):
+        raise ValueError(f"{label} kind must be limit or market")
+    for key in ("price", "size"):
+        if key not in level and key == "size":
+            continue
+        value: Any = level.get(key)
+        if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{label} {key} must be positive and finite")
+        level[key] = float(value)
+    if "size" in level and level["size"] > 1:
+        raise ValueError(f"{label} size is a share of the holding, at most 1")
 
 
 def _now() -> str:

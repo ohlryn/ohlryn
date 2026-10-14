@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
+from ohlryn.application.live.config import MANUAL_OWNER
 from ohlryn.application.live.handler import LiveContext, LiveHandler
 from ohlryn.live import IExchange, InstrumentSymbols, OrderIntent, StrategyRisk
 from ohlryn.strategy import Repository
@@ -16,7 +17,14 @@ _STATE_KEY = "ohlryn:live:leverage-bindings:v1"
 
 
 class LeverageAdmissionError(ValueError):
-    """A leverage request could not establish an unambiguous account binding."""
+    """A leverage request could not establish an unambiguous account binding.
+
+    ``code`` is the public refusal an operator command reports.
+    """
+
+    def __init__(self, message: str, code: str = "leverage_admission_refused") -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def _leverage(value: Any) -> int:
@@ -140,6 +148,77 @@ class LeverageAdmission:
         except Exception:
             raise LeverageAdmissionError("leverage account observations unavailable") from None
 
+    def manual_leverage(
+        self,
+        symbol: str,
+        requested: int | None,
+        context: LiveContext,
+        *,
+        exclude: str | None = None,
+    ) -> int:
+        """The leverage an operator's own order on ``symbol`` trades at, or a refusal.
+
+        Leverage is one setting per symbol on the account, so it is fixed by
+        whoever already depends on it: a strategy that declares the symbol --
+        flat or not -- or the operator's own holding or open order there. Only
+        a symbol nobody depends on takes the leverage asked for, set on the
+        venue when the order is admitted, and only while the account is flat
+        there. ``exclude`` is the order being admitted, which is not yet a
+        dependant of its own.
+        """
+
+        bound, fixed_by = self._manual_binding(symbol, context, exclude=exclude)
+        desired = requested if requested is not None else bound
+        if desired is None:
+            raise LeverageAdmissionError(
+                "nothing binds this symbol's leverage yet; state one", code="leverage_required"
+            )
+        desired = _leverage(desired)
+        if fixed_by is not None and bound is not None and desired != bound:
+            raise LeverageAdmissionError(
+                f"this symbol's leverage is fixed at {bound}x by {fixed_by}",
+                code=f"leverage_fixed_by_{fixed_by}",
+            )
+        return desired
+
+    def manual_binding(self, symbol: str, context: LiveContext) -> tuple[int | None, str | None]:
+        """The symbol's bound leverage, and who fixes it (``strategy``, ``manual_holding``)."""
+
+        return self._manual_binding(symbol, context, exclude=None)
+
+    def _manual_binding(
+        self, symbol: str, context: LiveContext, *, exclude: str | None
+    ) -> tuple[int | None, str | None]:
+        """What leverage the symbol is bound at, and who fixes it, if anyone."""
+
+        canonical = self._symbols.canonical(symbol)
+        key = self._symbols.correlation_key(canonical)
+        record = self._records.get(canonical)
+        for strategy in self._strategies.values():
+            if any(
+                self._symbols.correlation_key(value) == key
+                for value in getattr(strategy, "instrument_ids", ())
+            ):
+                per_instrument = getattr(strategy, "sizing_leverage_for", None)
+                declared = _leverage(
+                    per_instrument(canonical)
+                    if callable(per_instrument)
+                    else getattr(strategy, "sizing_leverage", 1)
+                )
+                return (record["leverage"] if record else declared), "strategy"
+        held = context.ledger.position(canonical, MANUAL_OWNER)
+        ordering = any(
+            order.strategy_id == MANUAL_OWNER
+            and order.client_order_id != exclude
+            and not order.status.is_terminal
+            and self._symbols.correlation_key(order.symbol) == key
+            for order in context.order_book.all()
+        )
+        if held is not None or ordering:
+            leverage = record["leverage"] if record else (held.leverage if held else None)
+            return leverage, "manual_holding"
+        return (record["leverage"] if record else None), None
+
     async def admit(
         self,
         intent: OrderIntent,
@@ -154,25 +233,36 @@ class LeverageAdmission:
             raise LeverageAdmissionError("leverage changes require orders enabled")
         async with self._lock:
             await self._restore(context.store)
-            strategy = self._strategies.get(intent.strategy_id or "")
-            if strategy is None:
-                raise LeverageAdmissionError("leverage request has no configured strategy owner")
             symbol = self._symbols.canonical(intent.symbol)
-            key = self._symbols.correlation_key(symbol)
-            allowed = tuple(getattr(strategy, "instrument_ids", ())) + tuple(
-                trade.pair for trade in context.ledger.positions_of(strategy.strategy_id)
-            )
-            if not any(self._symbols.correlation_key(value) == key for value in allowed):
-                raise LeverageAdmissionError("leverage instrument is outside the strategy binding")
-            per_instrument = getattr(strategy, "sizing_leverage_for", None)
-            declared = _leverage(
-                per_instrument(symbol)
-                if callable(per_instrument)
-                else getattr(strategy, "sizing_leverage", 1)
-            )
-            desired = _leverage(
-                intent.sizing_leverage if intent.sizing_leverage is not None else declared
-            )
+            declared: int | None
+            if intent.strategy_id == MANUAL_OWNER:
+                desired = self.manual_leverage(
+                    symbol, intent.sizing_leverage, context, exclude=intent.client_order_id
+                )
+                declared = self._manual_binding(symbol, context, exclude=intent.client_order_id)[0]
+            else:
+                strategy = self._strategies.get(intent.strategy_id or "")
+                if strategy is None:
+                    raise LeverageAdmissionError(
+                        "leverage request has no configured strategy owner"
+                    )
+                key = self._symbols.correlation_key(symbol)
+                allowed = tuple(getattr(strategy, "instrument_ids", ())) + tuple(
+                    trade.pair for trade in context.ledger.positions_of(strategy.strategy_id)
+                )
+                if not any(self._symbols.correlation_key(value) == key for value in allowed):
+                    raise LeverageAdmissionError(
+                        "leverage instrument is outside the strategy binding"
+                    )
+                per_instrument = getattr(strategy, "sizing_leverage_for", None)
+                declared = _leverage(
+                    per_instrument(symbol)
+                    if callable(per_instrument)
+                    else getattr(strategy, "sizing_leverage", 1)
+                )
+                desired = _leverage(
+                    intent.sizing_leverage if intent.sizing_leverage is not None else declared
+                )
             if self._maximum is not None and desired > self._maximum:
                 raise LeverageAdmissionError("requested leverage exceeds the account limit")
             record = self._records.get(symbol)

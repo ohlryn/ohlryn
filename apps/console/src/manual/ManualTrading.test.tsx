@@ -1,0 +1,240 @@
+import { render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ManualHolding, ManualOrder, ManualQuote, ManualSection } from '../types';
+import { ManualTrading } from './ManualTrading';
+import type { OrderMove } from './ManualChart';
+
+const api = vi.hoisted(() => ({
+    getManual: vi.fn(),
+    getEntryBlocks: vi.fn(),
+    getManualQuote: vi.fn(),
+    getManualCandles: vi.fn(),
+    getManualHistory: vi.fn(),
+    getManualRisk: vi.fn(),
+    searchManualInstruments: vi.fn(),
+    sendManualOrder: vi.fn(),
+    cancelManualOrder: vi.fn(),
+    setManualExit: vi.fn(),
+    removeManualExit: vi.fn(),
+    watchInstrument: vi.fn(),
+    adoptResidual: vi.fn(),
+    releaseManual: vi.fn(),
+}));
+vi.mock('../services/api', () => api);
+
+vi.mock('../store/connectionStore', () => {
+    const state = { connections: [{ id: 'conn-1', name: 'redacted_7a6a475244eadee5', url: 'http://localhost:8000' }] };
+    return { useConnectionStore: (selector: (value: typeof state) => unknown) => selector(state) };
+});
+
+const bots = vi.hoisted(() => ({ state: { bots: [] as unknown[], fetchBots: vi.fn() } }));
+vi.mock('../store/botStore', () => ({
+    useBotStore: (selector: (value: typeof bots.state) => unknown) => selector(bots.state),
+}));
+
+// The chart draws on a canvas; the stub hands its callbacks to the test.
+const chart = vi.hoisted(() => ({ props: null as null | Record<string, unknown> }));
+vi.mock('./ManualChart', () => ({
+    ManualChart: (props: Record<string, unknown>) => {
+        chart.props = props;
+        return <div data-testid="chart">{String(props.instrument)}</div>;
+    },
+}));
+
+const holding: ManualHolding = {
+    position_id: 12, instrument_id: 'SOL/USDT:USDT', side: 'long', amount: 4, average_price: 100, leverage: 3,
+    mark_price: 101, unrealized_pnl: 4, fees: 0, funding_fee: 0, source: 'dashboard', opened_at: '2026-10-14T00:00:00Z',
+    updated_at: '2026-10-14T00:00:00Z', strategies: 0, plain_exits: false,
+    risk: { amount: 20, coverage: 1, pct_capital: 0.02, pct_equity: 0.02 },
+    exits: [{
+        exit_id: 'sl-1', role: 'sl', kind: 'market', price: 95, quantity: null, client_order_id: 'ex1', refused: null,
+        created_at: null, updated_at: null, covers: 4, order_status: 'NEW', reduce_only: true, locks_profit: false,
+    }],
+};
+
+const restingOrder: ManualOrder = {
+    client_order_id: 'oh1_a', instrument_id: 'SOL/USDT:USDT', side: 'buy', order_type: 'limit', price: 90, amount: 2, filled: 0,
+    status: 'NEW', risk: null, created_at: '2026-10-14T00:00:00Z', exits: [{ role: 'sl', kind: 'market', price: 85, fraction: null }],
+};
+
+const section = (overrides: Partial<ManualSection> = {}): ManualSection => ({
+    owner: 'manual', instruments: ['BTC/USDT:USDT'], observed_at: '2026-10-14T00:00:00Z',
+    account: { wallet: 1000, available: 800, unrealized_pnl: 4, margin_policy: 'cross' },
+    holdings: [holding], orders: [restingOrder], residuals: [], watchlist: ['ETH/USDT:USDT'], ...overrides,
+});
+
+const quote = (instrument: string, overrides: Partial<ManualQuote> = {}): ManualQuote => ({
+    instrument_id: instrument, tradable: true, refusal: null, price: 100, mark_price: 100, funding_rate: 0.0001,
+    next_funding_at: null, price_precision: 2, min_quantity: 0.01, min_notional: 5, leverage: 3, leverage_fixed_by: 'manual_holding',
+    declared_by: [], strategy_positions: [], strategy_net: null, ...overrides,
+});
+
+const renderAt = (path = '/manual/conn-1') => render(
+    <MemoryRouter initialEntries={[path]}>
+        <Routes><Route path="/manual/:connectionId" element={<ManualTrading />} /></Routes>
+    </MemoryRouter>,
+);
+
+describe('ManualTrading', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        api.getManual.mockResolvedValue(section());
+        api.getEntryBlocks.mockResolvedValue([]);
+        api.getManualQuote.mockImplementation((_c: unknown, instrument: string) => Promise.resolve(quote(instrument)));
+        api.getManualCandles.mockResolvedValue([]);
+        api.getManualHistory.mockResolvedValue([]);
+        api.sendManualOrder.mockResolvedValue({ result: { outcomes: [{ client_order_id: 'oh1_b' }] } });
+        api.cancelManualOrder.mockResolvedValue({});
+        api.adoptResidual.mockResolvedValue({});
+    });
+
+    it('처음 열면 보유 중인 종목을 보이고 ?sym=은 그 종목으로 연다', async () => {
+        const first = renderAt();
+        await waitFor(() => expect(screen.getByTestId('chart')).toHaveTextContent('SOL/USDT:USDT'));
+        await waitFor(() => expect(api.getManualQuote).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT'));
+        first.unmount();
+
+        renderAt('/manual/conn-1?sym=ETH%2FUSDT%3AUSDT');
+        await waitFor(() => expect(screen.getByTestId('chart')).toHaveTextContent('ETH/USDT:USDT'));
+    });
+
+    it('레버리지가 잠긴 종목의 지정가 주문은 레버리지 없이 확인 뒤 보낸다', async () => {
+        renderAt();
+        const ticket = await screen.findByLabelText('Manual order');
+        await waitFor(() => expect(within(ticket).getByTitle('Leverage is fixed for this symbol')).toHaveTextContent('3x'));
+        await userEvent.type(within(ticket).getByRole('textbox', { name: 'Limit price' }), '98');
+        await userEvent.type(within(ticket).getByRole('textbox', { name: 'Size' }), '1');
+        await userEvent.click(within(ticket).getByRole('button', { name: 'Buy / Long' }));
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+        await userEvent.click(within(ticket).getByRole('button', { name: 'Place order' }));
+
+        expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT', {
+            action: 'manual_entry', side: 'long', amount: 1, order_type: 'limit', price: 98,
+        });
+    });
+
+    it('레버리지를 고를 수 있는 종목은 고른 레버리지를 싣는다', async () => {
+        api.getManual.mockResolvedValue(section({ holdings: [], orders: [] }));
+        api.getManualQuote.mockImplementation((_c: unknown, instrument: string) => Promise.resolve(quote(instrument, { leverage: null, leverage_fixed_by: null })));
+        renderAt();
+        const ticket = await screen.findByLabelText('Manual order');
+        await waitFor(() => expect(screen.getByTestId('chart')).toHaveTextContent('ETH/USDT:USDT'));
+        await userEvent.selectOptions(within(ticket).getByLabelText('Leverage'), '5');
+        await userEvent.click(within(ticket).getByRole('button', { name: 'Market' }));
+        await userEvent.type(within(ticket).getByRole('textbox', { name: 'Size' }), '0.5');
+        await userEvent.click(within(ticket).getByRole('button', { name: 'Sell / Short' }));
+        await userEvent.click(within(ticket).getByRole('button', { name: 'Place order' }));
+
+        expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(), 'ETH/USDT:USDT', {
+            action: 'manual_entry', side: 'short', amount: 0.5, leverage: 5,
+        });
+    });
+
+    it('차트에서 대기 주문을 옮기면 취소 후 같은 단계로 다시 내고 새 주문 id를 돌려준다', async () => {
+        renderAt();
+        await waitFor(() => expect(chart.props?.orders).toHaveLength(1));
+        const onOrder = chart.props!.onOrder as (order: ManualOrder, change: { price?: number }) => Promise<OrderMove>;
+        await expect(onOrder(restingOrder, { price: 92 })).resolves.toEqual({ ok: true, id: 'oh1_b' });
+
+        expect(api.cancelManualOrder).toHaveBeenCalledWith(expect.anything(), 'oh1_a');
+        expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT', {
+            action: 'manual_entry', side: 'long', amount: 2, order_type: 'limit', price: 92,
+            exits: [{ role: 'sl', kind: 'market', price: 85 }],
+        });
+        expect(api.cancelManualOrder.mock.invocationCallOrder[0]).toBeLessThan(api.sendManualOrder.mock.invocationCallOrder[0]);
+    });
+
+    it('붙은 단계가 새 가격의 반대쪽이 되는 이동은 거는 주문을 건드리지 않고 거절한다', async () => {
+        renderAt();
+        await waitFor(() => expect(chart.props?.orders).toHaveLength(1));
+        const onOrder = chart.props!.onOrder as (order: ManualOrder, change: { price?: number }) => Promise<OrderMove>;
+        // 매수 지정가에 SL 85가 붙어 있다. 84로 끌면 SL이 진입가 위가 된다.
+        const moved = await onOrder(restingOrder, { price: 84 });
+
+        expect(moved).toMatchObject({ ok: false, cancelled: false });
+        expect(api.cancelManualOrder).not.toHaveBeenCalled();
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+    });
+
+    it('취소가 거절되면 새 주문을 내지 않고 그대로 걸려 있다고 말한다', async () => {
+        renderAt();
+        await waitFor(() => expect(chart.props?.orders).toHaveLength(1));
+        api.cancelManualOrder.mockRejectedValueOnce(new Error('order_not_found'));
+        const onOrder = chart.props!.onOrder as (order: ManualOrder, change: { price?: number }) => Promise<OrderMove>;
+
+        await expect(onOrder(restingOrder, { price: 92 })).resolves.toMatchObject({ ok: false, cancelled: false });
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+    });
+
+    it('취소 뒤 재주문이 거절되면 취소됐다고 말하고 원래 주문을 다시 낼 수 있다', async () => {
+        renderAt();
+        await waitFor(() => expect(chart.props?.orders).toHaveLength(1));
+        api.sendManualOrder.mockRejectedValueOnce(new Error('entry_blocked'));
+        const onOrder = chart.props!.onOrder as (order: ManualOrder, change: { price?: number }) => Promise<OrderMove>;
+        const moved = await onOrder(restingOrder, { price: 92 });
+
+        expect(moved).toMatchObject({ ok: false, cancelled: true, reason: expect.stringContaining('entry_blocked') });
+        expect(api.cancelManualOrder).toHaveBeenCalledOnce();
+        if (moved.ok || !moved.cancelled) throw new Error('unreachable');
+        await expect(moved.restore()).resolves.toEqual({ ok: true, id: 'oh1_b' });
+        expect(api.sendManualOrder).toHaveBeenLastCalledWith(expect.anything(), 'SOL/USDT:USDT', expect.objectContaining({ price: 90, amount: 2 }));
+    });
+
+    it('표에서 연 청산 창은 거절 사유를 창 안에 보이고 닫히지 않는다', async () => {
+        api.getManual.mockResolvedValue(section({ holdings: [holding, { ...holding, position_id: 13, instrument_id: 'BTC/USDT:USDT' }] }));
+        api.sendManualOrder.mockRejectedValue(new Error('close_waiting_for_cancellation'));
+        renderAt();
+        await waitFor(() => expect(screen.getByTestId('chart')).toHaveTextContent('SOL/USDT:USDT'));
+        const rows = await screen.findAllByRole('button', { name: 'Close' });
+        await userEvent.click(rows[1]);
+        const dialog = screen.getByRole('dialog', { name: /BTC\/USDT:USDT · Close at market/ });
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Close at market' }));
+
+        expect(await within(dialog).findByRole('alert')).toHaveTextContent('close_waiting_for_cancellation');
+        expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(), 'BTC/USDT:USDT', { action: 'close_position' });
+    });
+
+    it('차트에서 SL을 옮기면 그 단계 id로 가격만 바꾸고 Full은 Full로 둔다', async () => {
+        api.setManualExit.mockResolvedValue({});
+        renderAt();
+        await waitFor(() => expect(chart.props?.holding).toBeTruthy());
+        const onExit = chart.props!.onExit as (level: ManualHolding['exits'][number], change: { price?: number }) => Promise<boolean>;
+        await expect(onExit(holding.exits[0], { price: 97 })).resolves.toBe(true);
+        expect(api.setManualExit).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT', { exit_id: 'sl-1', role: 'sl', kind: 'market', price: 97 });
+    });
+
+    it('설명 안 되는 차이는 확인을 받은 뒤에만 수동 보유로 기록한다', async () => {
+        api.getManual.mockResolvedValue(section({
+            residuals: [{ instrument_id: 'XRP/USDT:USDT', venue: -30, strategies: 0, manual: 0, residual: -30, entries_held: true } as ManualSection['residuals'][number]],
+        }));
+        renderAt();
+        await userEvent.click(await screen.findByRole('tab', { name: /Needs Review/ }));
+        await userEvent.click(screen.getByRole('button', { name: /It was mine/ }));
+        expect(api.adoptResidual).not.toHaveBeenCalled();
+        const dialog = screen.getByRole('dialog', { name: 'Confirm' });
+        expect(dialog).toHaveTextContent('Record XRP/USDT:USDT SHORT 30 as your manual position? No order is sent.');
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Record' }));
+        expect(api.adoptResidual).toHaveBeenCalledWith(expect.anything(), 'XRP/USDT:USDT', -30);
+    });
+
+    it('사이드바에서 낸 주문 취소가 거절되면 그 사유를 보인다', async () => {
+        api.cancelManualOrder.mockRejectedValue(new Error('order_not_found'));
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', { name: 'Cancel order' }));
+
+        expect(await screen.findByRole('alert')).toHaveTextContent('order_not_found');
+    });
+
+    it('바로 열면 봇 목록을 한 번 읽어 상단 연결 상태와 검토 표시를 채운다', async () => {
+        renderAt();
+        await waitFor(() => expect(bots.state.fetchBots).toHaveBeenCalledOnce());
+    });
+
+    it('봇이 계좌를 아직 못 읽었으면 그 이유를 보인다', async () => {
+        api.getManual.mockRejectedValue(new Error('account not observed'));
+        renderAt();
+        expect(await screen.findByText('Manual trading is unavailable until the bot reports its account: account not observed')).toHaveAttribute('role', 'status');
+    });
+});

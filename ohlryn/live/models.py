@@ -188,6 +188,18 @@ class ExchangeOrder:
     fills: tuple[OrderFill, ...] = ()
     #: A conditional market order fired; its old trigger no longer rests.
     conditional_triggered: bool = False
+    #: What placed the order, when the venue says so apart from the client id:
+    #: Bybit's ``createType`` (``CreateByUser``, ``CreateByLiq``...), or
+    #: ``LIQUIDATION`` for a Binance liquidation order. Empty when unpublished.
+    created_by: str = ""
+    #: The client id of the conditional order that placed this one when it
+    #: fired, where the venue makes the fired order a separate one (a Binance
+    #: algo order's ``actualOrderId``). Empty otherwise.
+    parent_client_order_id: str = ""
+    #: False when the venue's answer cannot say who placed the order -- an
+    #: order rebuilt from its fills, or one whose conditional parent could not
+    #: be read. Nothing is decided from such an order's authorship.
+    authorship_known: bool = True
 
 
 @dataclass(frozen=True, slots=True)

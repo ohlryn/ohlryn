@@ -80,6 +80,7 @@ def serving_attachment(
             current=application.operator_document,
             analyzed_rows=application.analyzed_rows,
             operator_commands=application.operator_command,
+            manual_market=application.manual_market(),
         )
         return (
             _RecordedApi(
