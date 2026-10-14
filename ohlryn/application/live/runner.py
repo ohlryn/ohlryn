@@ -2095,6 +2095,27 @@ class LiveApplication:
             group="candle",
         )
 
+    def _pull_candle_forward(self, strategy: LiveHandler, now: datetime) -> None:
+        """Bring the strategy's next close forward if it now wants one sooner.
+
+        Never later: a close standing due is not put off by a settlement that
+        happened to run first, which is how a candle would go undecided.
+        """
+
+        wanted = max(strategy.next_decision_at(self._context_at(now), now), now + COORDINATOR_FLOOR)
+        standing = self._scheduler.timer_at(("candle", strategy.strategy_id))
+        if standing is not None and standing <= wanted:
+            return
+        self._scheduler.at(
+            ("candle", strategy.strategy_id),
+            wanted,
+            self._run_candle_close,
+            priority=Priority.DECISION,
+            label="candle close",
+            payload=(strategy.strategy_id, wanted),
+            group="candle",
+        )
+
     def _schedule_lead(self, strategy: LiveHandler, now: datetime) -> None:
         next_lead_at = getattr(strategy, "next_lead_at", None)
         when = next_lead_at(now) if callable(next_lead_at) else None
@@ -3688,6 +3709,11 @@ class LiveApplication:
                     replace(context, now=now),
                     allow_increase=self._exposure_ready,
                 )
+            # A close this order cut short -- a decision deferred behind it, a
+            # resize placed before the exits were asked -- names now as its
+            # next decision; the candle is asked again inside itself. A close
+            # already standing sooner is left where it is.
+            self._pull_candle_forward(strategy, self._clock.now())
 
     async def _resume_decreases(
         self,

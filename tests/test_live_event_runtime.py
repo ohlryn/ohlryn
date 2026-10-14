@@ -141,6 +141,58 @@ async def test_a_stop_fill_withdraws_the_resting_target_the_moment_it_settles(
     assert run.venue.orders[target.client_order_id].status is OrderStatus.CANCELED
 
 
+async def test_a_settlement_pulls_a_cut_short_close_forward_but_never_puts_one_off(
+    tmp_path, monkeypatch
+):
+    """A close the driver wants again now comes forward; one standing sooner stays."""
+
+    run = _Run(tmp_path, monkeypatch, defer_fills=False)
+    await run.driver.start(run.context())
+    await run.tick()
+    key = ("candle", run.driver.strategy_id)
+
+    monkeypatch.setattr(run.driver, "next_decision_at", lambda context, now: now)
+    run.app._pull_candle_forward(run.driver, run.now)
+    assert run.app._scheduler.timer_at(key) == run.now + COORDINATOR_FLOOR
+
+    # A settlement that runs while a close is already due must not put it off.
+    monkeypatch.setattr(
+        run.driver, "next_decision_at", lambda context, now: now + timedelta(hours=1)
+    )
+    run.app._pull_candle_forward(run.driver, run.now)
+    assert run.app._scheduler.timer_at(key) == run.now + COORDINATOR_FLOOR
+
+
+async def test_an_order_settling_reads_the_drivers_next_decision(tmp_path, monkeypatch):
+    """The settlement path is where a cut-short close is brought back."""
+
+    run = _Run(
+        tmp_path,
+        monkeypatch,
+        defer_fills=True,
+        placement="venue",
+        target_placement="venue",
+        strategy_type=_EnteringWithBracket,
+    )
+    await run.driver.start(run.context())
+    await run.tick()
+    (entry,) = run.venue.orders.values()
+    await run.fill(entry)
+    await run.app._scheduler.run_due(run.now)
+    (stop,) = run.stops()
+    pulled: list = []
+    monkeypatch.setattr(
+        run.app, "_pull_candle_forward", lambda strategy, now: pulled.append(strategy.strategy_id)
+    )
+
+    await run.fill(stop)
+    settled = run.coordinator.get_order(stop.client_order_id)
+    assert settled is not None and settled.status.is_terminal
+    await run.app._after_order_change(PAIR, settled)
+
+    assert pulled == [run.driver.strategy_id]
+
+
 async def test_a_stop_the_venue_refuses_reaches_the_driver_and_is_not_asked_again_on_every_price(
     tmp_path, monkeypatch
 ):

@@ -1624,7 +1624,8 @@ async def test_a_local_stop_that_is_not_breached_asks_for_no_stop() -> None:
 async def test_a_venue_stop_rests_at_the_exchange_before_it_is_breached() -> None:
     """The half that outlives the process: an order is there while nothing happens."""
 
-    (resting,) = await _tick_with_stop(placement="venue", price=120.0)
+    resting, *rest = await _tick_with_stop(placement="venue", price=120.0)
+    assert _only_the_signal_exit(rest)
 
     assert resting.intent.order_type is OrderType.STOP_MARKET
     assert resting.intent.price == 90.0
@@ -1660,9 +1661,10 @@ async def test_equal_timestamp_positions_use_distinct_protective_ids() -> None:
             stop_loss_placement="venue",
         )
         now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-        (command,) = await driver.on_candle_close(
+        command, *rest = await driver.on_candle_close(
             _context(venue, book, now, ledger=ledger, store=store)
         )
+        assert _only_the_signal_exit(rest)
         return command.intent.client_order_id
 
     assert await protective_id("position-a") != await protective_id("position-b")
@@ -1697,9 +1699,10 @@ async def test_finished_partial_protection_is_replaced_for_the_remaining_positio
         stop_loss_placement="venue",
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (initial,) = await driver.on_candle_close(
+    initial, *rest = await driver.on_candle_close(
         _context(venue, _RestingBook(), now, ledger=ledger, store=store)
     )
+    assert _only_the_signal_exit(rest)
     terminal = _TerminalProtectionBook()
     terminal.rest((initial,))
     terminal.terminal(
@@ -1766,6 +1769,66 @@ async def test_a_moved_stop_waits_for_cancellation_before_replacement() -> None:
     assert replacement.intent.client_order_id != old_stop_id
 
 
+class _ExitingStoppedStrategy(_StoppedStrategy):
+    """Holds a stop it may move, and may ask to exit on the same candle; no signals."""
+
+    exit_now = False
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = 0
+        return frame
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["exit_long"] = 0
+        return frame
+
+    async def custom_exit(self, current_time, pair, trade, current_rate):
+        return self.exit_now
+
+
+async def test_a_stop_that_only_moved_lets_the_same_candle_ask_for_the_exit() -> None:
+    """A moved stop is not an exit: the candle goes on to `custom_exit`, as the backtest does.
+
+    Seen in a design review of the tick-free run: the close returned as soon
+    as the stop had anything to say -- the old venue order withdrawn, a new
+    one sized -- and skipped the resize and both exits of that candle. There
+    was no tick to ask them on. A break-even move and an exit signal on the
+    same fifteen-minute candle left the position open; a trailing strategy
+    never had `custom_exit` asked at all.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    _ExitingStoppedStrategy.exit_now = False
+    _ExitingStoppedStrategy.stop_at = 90.0
+    driver = await _started(
+        venue, frame, book, strategy_type=_ExitingStoppedStrategy, stop_loss_placement="venue"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (placed,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((placed,))
+    try:
+        _ExitingStoppedStrategy.stop_at = 95.0
+        _ExitingStoppedStrategy.exit_now = True
+        now = venue.now = now + STEP
+
+        moved, exited = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+
+        assert isinstance(moved, CancelOrder)
+        assert moved.client_order_id == placed.intent.client_order_id
+        assert isinstance(exited, SubmitOrder)
+        assert exited.intent.role is not ExecutionOrderRole.PROTECTIVE
+        assert exited.intent.side is OrderSide.SELL
+        assert exited.intent.order_type is OrderType.MARKET
+    finally:
+        _ExitingStoppedStrategy.exit_now = False
+        _ExitingStoppedStrategy.stop_at = 90.0
+
+
 async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
     """A stop outlives the position it was placed for, and must not.
 
@@ -1783,7 +1846,8 @@ async def test_a_stop_left_by_a_position_that_ended_is_withdrawn() -> None:
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (placed,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    placed, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     book.rest((placed,))
 
     # The position ends -- by an exit, a manual close, anything. The order that
@@ -1901,7 +1965,8 @@ async def test_a_live_venue_stop_is_never_closed_by_the_engine_as_well() -> None
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     assert stop.intent.order_type is OrderType.STOP_MARKET
     book.rest((stop,))
     venue.price_override = 80.0
@@ -1930,7 +1995,8 @@ async def test_a_venue_stop_the_venue_refused_is_enforced_by_the_engine() -> Non
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     # A stop names its own price; only an order without one carries the
     # price it was decided at.
     assert stop.intent.reference_price is None
@@ -1960,7 +2026,8 @@ async def test_a_venue_stop_being_moved_is_enforced_by_the_engine_once_the_old_o
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     book.rest((stop,))
     book.cancel_pending(stop.intent.client_order_id)
     book.terminal(stop.intent.client_order_id, ExecutionStatus.CANCELED)
@@ -1993,7 +2060,8 @@ async def test_a_stop_moved_past_the_price_withdraws_the_venues_old_one_before_c
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     assert stop.intent.price == 90.0
     book.rest((stop,))
     venue.price_override = 100.0
@@ -2001,7 +2069,8 @@ async def test_a_stop_moved_past_the_price_withdraws_the_venues_old_one_before_c
     try:
         later = now + timedelta(hours=1)
         venue.now = later
-        (withdrawn,) = await driver.on_candle_close(_context(venue, book, later, ledger=ledger))
+        withdrawn, *rest = await driver.on_candle_close(_context(venue, book, later, ledger=ledger))
+        assert _only_the_signal_exit(rest)
         assert isinstance(withdrawn, CancelOrder)
         assert withdrawn.client_order_id == stop.intent.client_order_id
         # Until the venue confirms the cancellation the old stop covers the quantity.
@@ -2042,7 +2111,8 @@ async def test_a_venue_that_refuses_the_stop_is_asked_again_on_a_wait_not_on_eve
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     assert stop.intent.order_type is OrderType.STOP_MARKET
     book.rest((stop,))
     book.terminal(stop.intent.client_order_id, ExecutionStatus.REJECTED)
@@ -2087,7 +2157,8 @@ async def test_a_venue_stop_whose_fill_is_still_being_projected_is_not_closed_ag
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     held = ledger.position(PAIR, STRATEGY_ID)
     assert held is not None
     assert held.get_custom_data("live_position_order_id:vsl") == stop.intent.client_order_id
@@ -2180,7 +2251,8 @@ async def test_the_engine_closes_only_what_no_venue_stop_covers() -> None:
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     book.rest((SubmitOrder(replace(stop.intent, amount=0.4)),))
     venue.price_override = 80.0
 
@@ -2200,7 +2272,8 @@ async def test_a_triggered_venue_stop_leaves_the_close_to_the_venue() -> None:
         venue, frame, book, strategy_type=_StoppedStrategy, stop_loss_placement="venue"
     )
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    stop, *rest = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert _only_the_signal_exit(rest)
     book.rest((stop,))
     book.triggered(stop.intent.client_order_id)
     venue.price_override = 80.0
@@ -2358,6 +2431,22 @@ async def test_a_local_stop_waits_for_the_strategy_session_to_open() -> None:
     assert during_close == ()
     assert [command.intent.order_type for command in after_open] == [OrderType.MARKET]
     assert after_open[0].intent.side is OrderSide.SELL
+
+
+def _only_the_signal_exit(rest) -> bool:
+    """What follows a stop on the exit candle: the one exit the signal asked for, nothing else.
+
+    The close used to return on the stop alone, which hid this exit -- the
+    very defect the tick-free run fixed -- so a stop test asserts the tail
+    too, and a second stop or an order the other way would not slip past.
+    """
+
+    return (
+        len(rest) == 1
+        and isinstance(rest[0], SubmitOrder)
+        and rest[0].intent.role is not ExecutionOrderRole.PROTECTIVE
+        and rest[0].intent.logical_risk is StrategyRisk.DECREASE
+    )
 
 
 async def _tick_with_stop(*, placement: str, price: float):
@@ -6225,7 +6314,7 @@ class _ManagementParityStrategy(CrossoverStrategy):
         return False
 
 
-@pytest.mark.parametrize("entry", ["signal", "breakout", "grid"])
+@pytest.mark.parametrize("entry", ["signal", "breakout", "grid", "lead"])
 async def test_management_callbacks_are_asked_when_and_at_what_the_backtest_asks_them(
     entry,
 ) -> None:
@@ -6238,18 +6327,41 @@ async def test_management_callbacks_are_asked_when_and_at_what_the_backtest_asks
     """
 
     frame = candles()
-    _ManagementParityStrategy.entry = entry
+    # ``lead`` is the signal entry decided a few seconds ahead of the close
+    # and filled before it: the entry candle is managed once, on the bar that
+    # signalled it, and the close a moment later finds that done.
+    _ManagementParityStrategy.entry = "signal" if entry == "lead" else entry
+    driving = (
+        {"entry_lead_seconds": 5.0, "tick_offsets": (1.0, STEP.total_seconds() - 3.0)}
+        if entry == "lead"
+        else {}
+    )
 
     _ManagementParityStrategy.calls = []
     await _backtester(frame, _ManagementParityStrategy).run_async()
     simulated = list(_ManagementParityStrategy.calls)
 
     _ManagementParityStrategy.calls = []
-    await _drive(frame=frame, strategy_type=_ManagementParityStrategy)
+    await _drive(frame=frame, strategy_type=_ManagementParityStrategy, **driving)
     live = list(_ManagementParityStrategy.calls)
 
     assert simulated, "the simulation held a position and managed it"
-    assert live == simulated
+    if entry != "lead":
+        assert live == simulated
+        return
+    # The same callbacks, at the same clock, in the same order and number:
+    # the entry candle is managed once, not once in the window and again at
+    # the close it was ahead of. Its price is the early fill's -- the price a
+    # few seconds before the boundary -- where the backtest, which cannot
+    # fill early, has the next open; every later candle manages at the same
+    # price in both.
+    assert [(name, at, context) for name, at, _, context in live] == [
+        (name, at, context) for name, at, _, context in simulated
+    ]
+    entered_at = {at for _, at, _, context in simulated if context == "INITIAL_ENTRY"}
+    assert [rate for _, at, rate, _ in live if at not in entered_at] == [
+        rate for _, at, rate, _ in simulated if at not in entered_at
+    ]
 
 
 class _TrimmingStrategy(_TargetedStrategy):
@@ -6366,6 +6478,202 @@ async def test_an_increase_the_venue_refused_waits_for_the_next_candle() -> None
         )
         == ()
     )
+
+
+class _TrimThenExitStrategy(_TrimmingStrategy):
+    """Trims on every candle and, asked after that, wants out."""
+
+    async def custom_exit(self, current_time, pair, trade, current_rate):
+        return True
+
+
+async def test_a_resize_placed_at_the_close_asks_the_exit_again_once_it_settles() -> None:
+    """The exits of a candle whose resize was placed are asked once that resize has settled.
+
+    The backtest resizes and exits on one candle; the live close places the
+    resize and stops, because the position it would ask the exit about is
+    about to change. Nothing asked again -- the next close was the next
+    candle's. The settlement is what asks: the driver names now as its next
+    decision, and the runner brings the close forward.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(venue, frame, book, strategy_type=_TrimThenExitStrategy)
+    _size_against(driver, 10_000.0)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+
+    (trim,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert trim.intent.logical_risk is StrategyRisk.DECREASE
+    # Nothing is asked again while the resize is working: not before the next close.
+    assert driver.next_decision_at(_context(venue, book, now, ledger=ledger), now) >= now + STEP
+    book.rest((trim,))
+
+    book.terminal(
+        trim.intent.client_order_id,
+        ExecutionStatus.FILLED,
+        cumulative_filled_quantity=trim.intent.amount,
+    )
+    settled_at = now + timedelta(seconds=1)
+    await driver.on_order_settled(
+        _context(venue, book, settled_at, ledger=ledger),
+        _settled(trim.intent, status=ExecutionStatus.FILLED, filled=trim.intent.amount),
+    )
+    # The resize has settled: the same candle's close is wanted now.
+    assert driver.next_decision_at(
+        _context(venue, book, settled_at, ledger=ledger), settled_at
+    ) == (settled_at)
+
+    (exited,) = await driver.on_candle_close(
+        _context(venue, book, settled_at + timedelta(seconds=1), ledger=ledger)
+    )
+    assert exited.intent.role is not ExecutionOrderRole.PROTECTIVE
+    assert exited.intent.logical_risk is StrategyRisk.DECREASE
+    assert exited.intent.side is OrderSide.SELL
+    # Once: the candle is not wanted again until the next one closes.
+    assert (
+        driver.next_decision_at(
+            _context(venue, book, settled_at + timedelta(seconds=2), ledger=ledger),
+            settled_at + timedelta(seconds=2),
+        )
+        >= now + STEP
+    )
+
+
+async def test_a_decision_deferred_behind_a_working_order_is_asked_again_when_it_settles() -> None:
+    """A candle left undecided behind a working order is decided when that order ends.
+
+    The deferral always said the signal would be looked at again when the
+    order settled; nothing scheduled that look, so the candle waited for the
+    next one. The settlement names now as the next decision instead.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    driver = await _started(venue, frame, book)
+    opened = frame.index[_ENTRY_CANDLE].to_pydatetime()
+    (entry,) = await driver.on_candle_close(_context(venue, book, opened + timedelta(seconds=1)))
+    book.rest((entry,))
+
+    later = opened + STEP + timedelta(seconds=1)
+    venue.now = later
+    # Still working at the next close: that candle is deferred, not decided.
+    assert await driver.on_candle_close(_context(venue, book, later)) == ()
+    assert driver.next_decision_at(_context(venue, book, later), later) >= later + STEP - timedelta(
+        seconds=2
+    )
+
+    book.terminal(entry.intent.client_order_id, ExecutionStatus.CANCELED)
+    settled_at = later + timedelta(seconds=1)
+    await driver.on_order_settled(
+        _context(venue, book, settled_at), _settled(entry.intent, status=ExecutionStatus.CANCELED)
+    )
+
+    assert driver.next_decision_at(_context(venue, book, settled_at), settled_at) == settled_at
+    # And the candle is decided on that look, not left for the next one: the
+    # candle that closed at ``later`` is the one that opened at ``opened``.
+    await driver.on_candle_close(_context(venue, book, settled_at + timedelta(seconds=1)))
+    assert driver._decided_through[PAIR] == opened
+
+
+async def test_a_resize_and_exit_reached_behind_a_working_order_are_asked_once_it_settles() -> None:
+    """Reached but not asked is still owed: the resize and the exit of the candle a
+    working order held back are asked on the look its settlement brings.
+
+    Found in review of the first cut: ``ask("adjust")`` recorded the callback
+    as asked before the working order deferred it, so the look after the
+    settlement skipped it, and the exit with it, until the next candle.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(venue, frame, book, strategy_type=_TrimThenExitStrategy)
+    _size_against(driver, 10_000.0)
+    now = frame.index[_EXIT_CANDLE - 1].to_pydatetime() + timedelta(seconds=1)
+    (trim,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((trim,))
+
+    # The next candle closes while that resize is still working: nothing is
+    # asked of the position, and the candle is owed its resize and its exit.
+    later = venue.now = now + STEP
+    assert await driver.on_candle_close(_context(venue, book, later, ledger=ledger)) == ()
+
+    book.terminal(
+        trim.intent.client_order_id,
+        ExecutionStatus.FILLED,
+        cumulative_filled_quantity=trim.intent.amount,
+    )
+    settled_at = later + timedelta(seconds=1)
+    await driver.on_order_settled(
+        _context(venue, book, settled_at, ledger=ledger),
+        _settled(trim.intent, status=ExecutionStatus.FILLED, filled=trim.intent.amount),
+    )
+    assert driver.next_decision_at(
+        _context(venue, book, settled_at, ledger=ledger), settled_at
+    ) == (settled_at)
+
+    # The look the settlement brings asks the resize first, as the backtest does.
+    (again,) = await driver.on_candle_close(
+        _context(venue, book, settled_at + timedelta(seconds=1), ledger=ledger)
+    )
+    assert again.intent.logical_risk is StrategyRisk.DECREASE
+    assert again.intent.client_order_id != trim.intent.client_order_id
+    book.rest((again,))
+    book.terminal(
+        again.intent.client_order_id,
+        ExecutionStatus.FILLED,
+        cumulative_filled_quantity=again.intent.amount,
+    )
+    settled_at = settled_at + timedelta(seconds=2)
+    await driver.on_order_settled(
+        _context(venue, book, settled_at, ledger=ledger),
+        _settled(again.intent, status=ExecutionStatus.FILLED, filled=again.intent.amount),
+    )
+    # And the exit after it, still inside the same candle.
+    (exited,) = await driver.on_candle_close(
+        _context(venue, book, settled_at + timedelta(seconds=1), ledger=ledger)
+    )
+    assert exited.intent.role is not ExecutionOrderRole.PROTECTIVE
+    assert exited.intent.side is OrderSide.SELL
+
+
+async def test_a_close_asked_inside_the_lead_window_manages_the_closed_candle() -> None:
+    """A held position is the closed candle's business, whichever moment asks.
+
+    A close brought inside the lead window -- a retry, a settlement's look --
+    manages the candle that has closed, at its clock, and leaves the candle
+    being written to its own close. Only a fill the window itself placed is
+    managed on the bar being written (`protect_position`).
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    _ManagementParityStrategy.entry = "signal"
+    _ManagementParityStrategy.calls = []
+    driver = await _started(
+        venue, frame, book, strategy_type=_ManagementParityStrategy, entry_lead_seconds=5.0
+    )
+    opened = frame.index[_EXIT_CANDLE - 1].to_pydatetime()
+    inside = venue.now = opened + STEP - timedelta(seconds=3)
+    assert driver.lead_window_closing(inside) == opened + STEP
+
+    await driver.on_candle_close(_context(venue, book, inside, ledger=ledger))
+
+    asked_at = {at for _, at, _, _ in _ManagementParityStrategy.calls}
+    # The candle that closed opened a step earlier; its callbacks are asked at
+    # this candle's open, not at the next one's.
+    assert asked_at == {opened.isoformat()}
+    assert driver._asked_at_close[PAIR][0] == opened - STEP
 
 
 async def _watching_breakout(*, placement: str, supported: bool = True, trigger: float = 200.0):

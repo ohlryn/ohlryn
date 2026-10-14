@@ -460,6 +460,12 @@ class LiveStrategyDriver:
         # callbacks have been asked for it. A close asked again inside the same
         # candle -- a retry, a smoke round -- asks each of them once.
         self._asked_at_close: dict[str, tuple[datetime, set[str]]] = {}
+        # Per instrument: the candle whose close was cut short -- a decision
+        # deferred behind an order this run is working, or a resize placed
+        # before the exits were asked -- and what has to have settled before
+        # it is asked again inside the same candle. There is no tick to ask
+        # again on; the order's own settlement is what asks.
+        self._close_deferred: dict[str, tuple[datetime, str]] = {}
         # Whether the last decision was held back for a closed session.
         self._session_closed = False
         # A declared parameter schedule, resolved once the strategy is built.
@@ -1418,7 +1424,42 @@ class LiveStrategyDriver:
         ):
             if is_order_eligible(self._calendar, self._now):
                 commands.extend(await self._grid(context, symbol, held))
+        self._resume_deferred_close(context, symbol)
         return tuple(commands)
+
+    def _defer_close(self, symbol: str, awaiting: str) -> None:
+        """This candle's close was cut short; it is asked again once ``awaiting`` has settled."""
+
+        opened = self._closing_candle_open(symbol)
+        if opened is None:
+            return
+        self._close_deferred[symbol] = (opened, awaiting)
+
+    def _resume_deferred_close(self, context: LiveContext, symbol: str) -> None:
+        """Ask a close that was cut short again, now, if its candle is still the one closing.
+
+        The runner reads `next_decision_at` after every settlement; naming now
+        here is what brings the close back inside the same candle. A candle
+        that has since closed is not asked for: the new one is decided from
+        scratch and asks everything of its own.
+        """
+
+        deferred = self._close_deferred.get(symbol)
+        if deferred is None:
+            return
+        opened, awaiting = deferred
+        if self._closing_candle_open(symbol) != opened:
+            self._close_deferred.pop(symbol, None)
+            return
+        still_working = (
+            context.order_book.has_pending(symbol, strategy_id=self.strategy_id)
+            if awaiting == _AWAIT_ANY
+            else self._blocking_pending(context, symbol)
+        )
+        if still_working:
+            return
+        self._close_deferred.pop(symbol, None)
+        self._decision_retry_at[symbol] = self._now
 
     def _note_protective_outcome(self, symbol: str, order: ExecutionOrderSnapshot) -> None:
         """Remember a venue's refusal of a stop or target, and forget it once one is taken.
@@ -1664,7 +1705,12 @@ class LiveStrategyDriver:
         # management; a fill that grew it was asked for by that management,
         # and the backtest asks each callback once per candle.
         initial = _sl_tp_context(held, "stop_loss")[0] is StopLossTakeProfitContext.INITIAL_ENTRY
-        self._callback_time = self._management_time(symbol)
+        # A fill the lead window placed, landing before the boundary it was
+        # ahead of: the candle still being written is the bar that signalled
+        # it, and the backtest manages the entry on that bar.
+        ahead_of = self._lead_placed_through.get(symbol)
+        ahead = ahead_of is not None and self._now < ahead_of
+        self._callback_time = self._management_time(symbol, ahead=ahead)
         try:
             commands: list[OrderCommand] = []
             stopped = await self._stop_loss(context, symbol, held, rate=fill_price, price=price)
@@ -1694,7 +1740,7 @@ class LiveStrategyDriver:
                         await self._take_profit(context, symbol, held, rate=rate, price=price)
                     )
                 return tuple(commands)
-            self._mark_asked_this_candle(symbol)
+            self._mark_asked_this_candle(symbol, ahead=ahead)
             if not stopped:
                 commands.extend(
                     await self._stop_loss(context, symbol, held, rate=rate, price=price)
@@ -1717,20 +1763,44 @@ class LiveStrategyDriver:
         finally:
             self._callback_time = None
 
-    def _mark_asked_this_candle(self, symbol: str) -> None:
+    def _mark_asked_this_candle(self, symbol: str, *, ahead: bool = False) -> None:
         """The management callbacks have been asked for the candle now closed.
 
         A close that comes again inside the same candle -- a retry, a smoke
-        round -- then asks none of them a second time.
+        round, the close a lead-window fill was ahead of -- then asks none of
+        them a second time.
+        """
+
+        opened = self._closing_candle_open(symbol, ahead=ahead)
+        if opened is None:
+            return
+        self._asked_at_close[symbol] = (opened, {"sl", "adjust", "exit", "tp"})
+
+    def _unask(self, symbol: str, callback: str) -> None:
+        """A management callback that was reached but not asked is still owed this candle."""
+
+        asked = self._asked_at_close.get(symbol)
+        if asked is not None:
+            asked[1].discard(callback)
+
+    def _closing_candle_open(self, symbol: str, *, ahead: bool = False) -> datetime | None:
+        """The open of the candle a decision now is about: the newest closed one.
+
+        ``ahead`` names the one being written instead -- for a fill the lead
+        window placed before the boundary, so it is managed on the bar that
+        signalled it, as the backtest manages an entry on its own bar, and
+        the close a few seconds later finds that done. A close asked inside
+        the window for any other reason keeps to the closed candle: a held
+        position is the closed candle's business.
         """
 
         completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
         if completed is None or not len(completed):
-            return
-        self._asked_at_close[symbol] = (
-            completed.open_time_at(-1),
-            {"sl", "adjust", "exit", "tp"},
-        )
+            return None
+        opened = completed.open_time_at(-1)
+        if ahead:
+            opened += self._candle
+        return opened
 
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
         from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
@@ -2538,10 +2608,7 @@ class LiveStrategyDriver:
         # Each management callback is asked once per closed candle. A second
         # look inside the same candle asks only what the first did not reach,
         # and otherwise reconciles and enforces what is already registered.
-        completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
-        managing_at = (
-            completed.open_time_at(-1) if completed is not None and len(completed) else None
-        )
+        managing_at = self._closing_candle_open(symbol)
         asked = self._asked_at_close.get(symbol)
         if managing_at is not None and (asked is None or asked[0] != managing_at):
             asked = (managing_at, set())
@@ -2573,11 +2640,20 @@ class LiveStrategyDriver:
             stopped = await self._stop_loss(
                 context, symbol, held, rate=rate, price=price, ask=ask("sl")
             )
-            if stopped:
+            if _leaves_the_position(stopped):
                 return (*commands, *stopped)
+            # A stop that only moved -- its venue order withdrawn, to be sized
+            # again -- leaves the position where it is, and the backtest goes
+            # on to the resize and the exits of the same candle. Returning on
+            # it skipped them, and with no tick there was nothing to ask again.
+            commands.extend(stopped)
             if ask("adjust"):
                 adjusted = await self._adjust_at_close(context, symbol, view, held, rate)
                 if adjusted:
+                    # What is left of this candle -- the exit signal,
+                    # `custom_exit`, the target -- is asked once the resize has
+                    # settled, of the resized position, as the backtest asks it.
+                    self._defer_close(symbol, _AWAIT_BLOCKING)
                     return (*commands, *adjusted)
 
         decided = await self._candle_decision(context, symbol, view)
@@ -2614,7 +2690,7 @@ class LiveStrategyDriver:
             *await self._take_profit(context, symbol, held, rate=rate, price=price, ask=ask("tp")),
         )
 
-    def _management_time(self, symbol: str) -> datetime:
+    def _management_time(self, symbol: str, *, ahead: bool = False) -> datetime:
         """The time a management callback is asked at: the next bar's open.
 
         The backtest's clock for `custom_stop_loss`, `custom_take_profit`,
@@ -2623,9 +2699,9 @@ class LiveStrategyDriver:
         wall clock stands in only when no closed candle is known.
         """
 
-        closed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
-        if closed is not None and len(closed):
-            return closed.open_time_at(-1) + self._candle
+        opened = self._closing_candle_open(symbol, ahead=ahead)
+        if opened is not None:
+            return opened + self._candle
         return self._now
 
     def _callback_now(self) -> datetime:
@@ -3354,8 +3430,14 @@ class LiveStrategyDriver:
         if self._working.get(symbol) is not None:
             # This decision's order is being worked. Re-asking would be the
             # wrong question, and ``_candle_decision`` places the next attempt.
+            self._unask(symbol, "adjust")
+            self._defer_close(symbol, _AWAIT_BLOCKING)
             return ()
         if self._blocking_pending(context, symbol):
+            # Reached, not asked: the resize is still owed this candle, and is
+            # asked once what is working has settled.
+            self._unask(symbol, "adjust")
+            self._defer_close(symbol, _AWAIT_BLOCKING)
             return ()
         if not is_order_eligible(self._calendar, self._now):
             return ()
@@ -3382,8 +3464,12 @@ class LiveStrategyDriver:
         """Ask whether the position should still be held, once per candle."""
 
         if self._working.get(symbol) is not None:
+            self._unask(symbol, "exit")
+            self._defer_close(symbol, _AWAIT_BLOCKING)
             return ()
         if self._blocking_pending(context, symbol):
+            self._unask(symbol, "exit")
+            self._defer_close(symbol, _AWAIT_BLOCKING)
             return ()
         if not is_order_eligible(self._calendar, self._now):
             return ()
@@ -3586,6 +3672,7 @@ class LiveStrategyDriver:
             # This is a deferral and not an answer: the candle is left
             # undecided, so when that order settles the signal -- which is still
             # standing -- is looked at again rather than waiting out the candle.
+            self._defer_close(symbol, _AWAIT_ANY)
             return ()
 
         position = await self._observed_position(context, symbol)
@@ -5310,6 +5397,12 @@ def _grid_fill(position: Trade) -> bool:
         if client_order_id:
             return is_compact_grid_order_id(client_order_id) or ":g:" in client_order_id
     return False
+
+
+#: What a cut-short close waits on before it is asked again: any order of this
+#: strategy on the instrument, or only one that is not resting on the book.
+_AWAIT_ANY = "any"
+_AWAIT_BLOCKING = "blocking"
 
 
 def _leaves_the_position(commands: Sequence[OrderCommand]) -> bool:
