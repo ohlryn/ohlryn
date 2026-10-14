@@ -930,6 +930,196 @@ def test_long_multi_timeframe_resume_respects_each_window_and_global_cursor():
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
 
 
+class SlowTrendBuyer(ResumableBuyer):
+    """Trades the 1h primary against the last closed candle of a 4h informative.
+
+    The informative is the larger timeframe, as the operating Donchian
+    strategies' 1h and 4h are over their 15m: a 4h candle is only read once it
+    has closed, at the 1h row that closes with it.
+    """
+
+    async def calculate_indicators(self, pair, dataframe):
+        rows = dataframe.copy()
+        slow = self.dp.load_ohlcv_data(pair, "4h")
+        slow = pd.DataFrame(
+            {"known": (slow["date"] + 4 * _HOUR).to_numpy(), "slow": slow["close"].to_numpy()}
+        )
+        closed = pd.DataFrame({"closed": (rows["date"] + _HOUR).to_numpy()})
+        merged = pd.merge_asof(closed, slow, left_on="closed", right_on="known")
+        rows["slow"] = merged["slow"].to_numpy()
+        return rows
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = (rows["close"] < rows["slow"]).astype(int)
+        return rows
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["exit_long"] = (rows["close"] > rows["slow"]).astype(int)
+        return rows
+
+
+def _closed_by(hours, revise=None, *, column="close", slow_hours=None):
+    """What a venue has published ``hours`` after the epoch: only closed candles.
+
+    The 1h series has every candle that closed by then; the 4h series stops at
+    the last 4h candle that closed, so a later read has a 4h candle an earlier
+    one did not, opened before the earlier read's cursor. ``slow_hours`` reads
+    the 4h series at another moment than the 1h one, as two downloads do.
+    ``revise`` changes ``column`` of the 4h candle opening at that hour.
+    """
+
+    import math
+
+    from ohlryn.backtest.engine import Backtester, StrategyRun
+    from ohlryn.backtest.engine.market import MarketType
+
+    pair = "AAA/USDT"
+    slow_hours = hours if slow_hours is None else slow_hours
+    closes = [
+        100 + 5 * math.sin(0.3 * hour) + 0.01 * hour for hour in range(max(hours, slow_hours))
+    ]
+    slow = [closes[4 * bar + 3] for bar in range(slow_hours // 4)]
+    if revise is not None and column == "close":
+        slow[revise // 4] += 1.0
+    slow_frame = _frame(slow, step_hours=4)
+    if revise is not None and column != "close":
+        slow_frame.loc[slow_frame["date"] == _at(revise), column] += 1.0
+    frames = {(pair, "1h"): _frame(closes[:hours]), (pair, "4h"): slow_frame}
+    start = _EPOCH + timedelta(hours=24)
+    end = _EPOCH + timedelta(hours=hours)
+    session_map = {pair: "always_open"}
+    provider = _SeriesSource(
+        frames,
+        start_date=start,
+        end_date=end,
+        data_dir="/nonexistent",
+        market_type=MarketType.CRYPTO,
+        exchange=_VENUE,
+        pair_session_map=session_map,
+    )
+    return Backtester(
+        start_date=start,
+        end_date=end,
+        strategy_runs=[
+            StrategyRun(
+                timeframe="1h",
+                pairs=[pair],
+                strategy_cls=SlowTrendBuyer,
+                strategy_id="example",
+                informative_timeframes=("4h",),
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange=_VENUE,
+        initial_capital=1_000.0,
+        commission_rate=0.001,
+        slippage_rate=0.0,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=session_map,
+        data_provider=provider,
+    )
+
+
+def test_a_larger_informative_candle_closing_after_the_cursor_still_resumes():
+    """2026-10-14 redacted_ca6833242f8292e4: every reference run after a 1h or 4h close ran full.
+
+    The cursor's 1h candle opened at 4401; the 4h candle opened at 4400 had not
+    closed when the prefix was read, and has by the next read. No candle the
+    prefix used changed, so the next read resumes.
+    """
+
+    prefix = _closed_by(4402).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    # The 4h series was read a little later than the 1h one: it holds the
+    # candle opened at 4408, which has not closed by the final cursor's close.
+    engine = _closed_by(4410, slow_hours=4412)
+    resumed = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=prefix.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full = _closed_by(4410, slow_hours=4412).run_checkpointed(
+        producer_fingerprint="p", generation_id="final"
+    )
+
+    assert resumed.mode == "resume", resumed.reason
+    assert resumed.active_events == 8
+    # The warmup the prefix had read -- 1000 4h candles through the one opened
+    # at 4396 -- and the three that came since, not 1000 through 4400. It only
+    # tells the two apart while the covered history (1100) outruns the target.
+    assert len(engine.data_provider.dataframes[("AAA/USDT", "4h")]) == 1003
+    (slow,) = [entry for entry in resumed.warmup if entry["timeframe"] == "4h"]
+    assert slow["last"] == _at(4396).isoformat()
+    assert full.trades, "the fixture must trade for the comparison to mean anything"
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def test_a_cursor_one_candle_before_a_4h_close_does_not_cover_that_4h_candle():
+    """The cursor's 1h candle closes at 4403; the 4h candle opened at 4400 closes at 4404.
+
+    Covered one primary candle later, the prefix would cover a 4h candle it
+    could not have read and that its own read did not have.
+    """
+
+    prefix = _closed_by(4403).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    resumed = _closed_by(4410).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=prefix.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full = _closed_by(4410).run_checkpointed(producer_fingerprint="p", generation_id="final")
+
+    assert resumed.mode == "resume", resumed.reason
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def test_a_4h_candle_closing_with_the_cursor_is_covered():
+    """The cursor's 1h candle and the 4h candle opened at 4400 both close at 4404.
+
+    Its volume, which the strategy never reads, changes: only the candle digest
+    can tell, and it must, because the prefix had that candle.
+    """
+
+    prefix = _closed_by(4404).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    revised = _closed_by(4410, revise=4400, column="volume").run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=prefix.checkpoint,
+        expected_generation_id="prefix",
+    )
+
+    assert revised.mode == "fallback_full"
+    assert "data_or_indicator_revision" in revised.reason
+
+
+def test_a_revised_larger_informative_candle_the_prefix_read_still_forces_full():
+    """The 4h candle opened at 4392 closed at 4396 and was read before the cursor.
+
+    Not by the cursor's own row, which reads the next one, so only the candle
+    digest can tell it changed.
+    """
+
+    prefix = _closed_by(4402).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
+    revised = _closed_by(4410, revise=4392).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=prefix.checkpoint,
+        expected_generation_id="prefix",
+    )
+
+    assert revised.mode == "fallback_full"
+    assert "data_or_indicator_revision" in revised.reason
+
+
 def test_attested_venue_holes_checkpoint_and_resume_like_the_full_run():
     first = _gapped(16).run_checkpointed(
         producer_fingerprint="p", generation_id="a", source_gaps=_ATTESTED

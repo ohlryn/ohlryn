@@ -625,6 +625,28 @@ def _boundary_digest(frame, through):
     return {**_frame_digest(prefix, through), "validation": "warmup_boundary_v1"}
 
 
+def _covered_through(through, primary, timeframe, primary_dates):
+    """The last open time of ``timeframe`` a run had read by the cursor ``through``.
+
+    A candle of the primary timeframe or a smaller one is covered once it has
+    opened by the cursor, as it always was. A candle of a larger informative
+    timeframe is read only once it has closed, at the primary row that closes
+    with it, so it is covered when it closed by the close of the last primary
+    candle at the cursor. Counting it from its open instead would cover a 4h
+    candle that had not closed when the checkpoint was made, and every read
+    after it closed would see history revised that no run had used.
+    """
+
+    from ohlryn.data import parse_timeframe
+
+    step = pd.Timedelta(parse_timeframe(primary))
+    span = pd.Timedelta(parse_timeframe(timeframe))
+    if span <= step:
+        return through
+    opened = primary_dates[primary_dates <= through]
+    return (opened.iloc[-1] if len(opened) else through) + step - span
+
+
 class _WarmupOnly:
     def __getattr__(self, name):
         raise CheckpointError(f"warmup_side_effect:{name}")
@@ -673,7 +695,8 @@ class CheckpointSession:
         self.windowed = False
         self.window_start = None
         self.timeline_offset = 0
-        self._resume_through = None
+        # The cursor as each series was covered at it; see `_covered_through`.
+        self._resume_through_by_key = {}
         self._prefix_evidence = {}
         self._prefix_hashers = {}
         # Each strategy's own state as bot_start() left it; see started().
@@ -713,7 +736,6 @@ class CheckpointSession:
 
         engine = self.engine
         through = pd.Timestamp(self.saved["processed_event_cursor"]["timestamp"])
-        self._resume_through = through
         starts = {}
         runtime_frames = {}
         for i, run in enumerate(engine.strategy_runs):
@@ -731,21 +753,26 @@ class CheckpointSession:
                     strategy.dp._source,
                     timeframes=(run.timeframe, *run.informative_timeframes),
                 )
+                primary_dates = None
                 for timeframe, target in budget.items():
                     frame = reader.load_ohlcv_data(pair, timeframe)
                     key = _json([pair, sid, timeframe])
-                    self._validate_frame(
+                    dates = self._validate_frame(
                         frame, key, pair, timeframe, engine.strategy_session_map[(pair, sid)]
                     )
-                    evidence, hasher = _frame_digest_with_hasher(frame, through)
+                    if primary_dates is None:
+                        # The budget names the primary timeframe first.
+                        primary_dates = dates
+                    covered = _covered_through(through, run.timeframe, timeframe, primary_dates)
+                    self._resume_through_by_key[key] = covered
+                    evidence, hasher = _frame_digest_with_hasher(frame, covered)
                     if evidence != self.saved["evidence"]["candles"].get(key):
                         raise CheckpointError("restore_failed:data_or_indicator_revision")
                     self._prefix_evidence[key] = evidence
                     self._prefix_hashers[key] = hasher
-                    dates = _utc(frame["date"])
-                    history = dates[dates <= through]
+                    history = dates[dates <= covered]
                     offset = max(0, len(history) - target)
-                    start = history.iloc[offset] if len(history) else through
+                    start = history.iloc[offset] if len(history) else covered
                     strategy.dp._resume_windows[(pair, timeframe)] = (start, offset)
                     source_key = (pair, timeframe)
                     starts[source_key] = min(starts.get(source_key, start), start)
@@ -844,6 +871,7 @@ class CheckpointSession:
             )
             for pair in run.pairs:
                 strategy = engine.strategy_map[(pair, sid)]
+                primary_dates = None
                 for timeframe, target in budget.items():
                     frame = strategy.dp.load_ohlcv_data(pair, timeframe)
                     key = _json([pair, sid, timeframe])
@@ -851,9 +879,15 @@ class CheckpointSession:
                     dates = self._validate_frame(
                         frame, key, pair, timeframe, engine.strategy_session_map[(pair, sid)]
                     )
+                    if primary_dates is None:
+                        primary_dates = dates
                     boundary = through if through is not None else pd.Timestamp(engine.start_date)
                     if boundary.tzinfo is None:
                         boundary = boundary.tz_localize("UTC")
+                    if through is not None:
+                        boundary = _covered_through(
+                            boundary, run.timeframe, timeframe, primary_dates
+                        )
                     history = dates[dates <= boundary] if self.saved else dates[dates < boundary]
                     self.warmup_events += len(history)
                     history = history.tail(target)
@@ -892,12 +926,14 @@ class CheckpointSession:
             through = through.tz_localize("UTC")
         raw = {}
         for key, frame in self.raw_frames.items():
+            covered = self._covered(key, through)
             if not self.windowed:
-                raw[key] = _frame_digest(frame, through)
+                raw[key] = _frame_digest(frame, covered)
                 continue
             previous = self._prefix_evidence[key]
             appended = frame.loc[
-                (_utc(frame["date"]) > self._resume_through) & (_utc(frame["date"]) <= through)
+                (_utc(frame["date"]) > self._resume_through_by_key[key])
+                & (_utc(frame["date"]) <= covered)
             ]
             digest = self._prefix_hashers[key].copy()
             digest.update(pd.util.hash_pandas_object(appended, index=False).values.tobytes())
@@ -930,6 +966,21 @@ class CheckpointSession:
             frame = self.engine.data_provider.load_funding_rate(pair)
             funding[pair] = _frame_digest(frame, through)
         return {"candles": raw, "funding": funding, "analyzed": analyzed}
+
+    def _covered(self, key, through):
+        pair, sid, timeframe = json.loads(key)
+        primary = self.engine.strategy_map[(pair, sid)].timeframe
+        if timeframe == primary:
+            return through
+        primary_dates = _utc(self.raw_frames[_json([pair, sid, primary])]["date"])
+        return _covered_through(through, primary, timeframe, primary_dates)
+
+    def _larger_informative(self, key):
+        from ohlryn.data import parse_timeframe
+
+        pair, sid, timeframe = json.loads(key)
+        primary = self.engine.strategy_map[(pair, sid)].timeframe
+        return parse_timeframe(timeframe) > parse_timeframe(primary)
 
     def cursor(self, timestamps, index):
         timestamp = pd.Timestamp(timestamps[index])
@@ -979,6 +1030,12 @@ class CheckpointSession:
         # A source considered ended before the old cursor may become active in
         # appended data. Its prior pair_inactive liquidation is then invalid.
         for key, old in saved["evidence"]["candles"].items():
+            if self._larger_informative(key):
+                # Its covered prefix closes before the cursor by design, and a
+                # candle closing after it was never read; the digest above
+                # already holds every one that was. Only the primary series
+                # decides whether a pair had ended.
+                continue
             dates = _utc(self.raw_frames[key]["date"])
             if (
                 old["last"]
