@@ -38,7 +38,7 @@ Binance 예제를 계속한다면
 
 ```bash
 ohlryn live doctor --config examples/trading-workflow/bot.jsonc
-ohlryn live run --config examples/trading-workflow/bot.jsonc --max-ticks 2
+ohlryn live run --config examples/trading-workflow/bot.jsonc --rounds 1
 ```
 
 `doctor`는 연결 없이 설정을 검사합니다. 짧은 실행은 실제 계좌에 접속하되

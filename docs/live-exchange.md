@@ -343,7 +343,7 @@ precisely the fills nobody pushed.
 The other way round, an audit the interval alone made due waits while a
 strategy's entry lead window is open: it would otherwise run before the early
 decision, which has seconds to reach the venue. The last audit succeeded, so its
-reading stands, and the audit runs on the first tick after that candle's close.
+reading stands, and the audit runs a moment after that candle's close.
 The routine poll of a resting order the venue has already acknowledged waits the
 same way. Nothing else waits — a failed or refused audit, a replaced socket, a
 requested book read, an unhealthy stream, an order still owed its confirmation —
@@ -426,8 +426,8 @@ not only the refused one — for that read's back-off (1s, doubling on a repeat)
 so reads made side by side do not keep walking into the same refusal. Account
 and order requests are not held by it.
 
-A refusal answered by sleeping inside the tick turns venue congestion into
-trading latency, so the tick's account reads are the ones that do not sleep.
+A refusal answered by sleeping inside the queue turns venue congestion into
+trading latency, so the audit's account reads are the ones that do not sleep.
 `get_positions` and `get_open_orders` take `retry_rate_limit=False`, and the
 connector raises `ExchangeRateLimited` rather than waiting and asking again.
 Which of its own numbers means "too often" is the connector's to know: a run
@@ -441,9 +441,11 @@ account-observation failure streak alone, and stands the reading down for a
 minute — the window the venue counts in, so the next attempt is asked of a
 fresh budget instead of the exhausted one.
 
-An operator's command is carried out by the request that sends it, not by a
-tick: one that adds exposure is refused (`account_not_reconciled`) until the
-account has been read again, while one that takes risk off still goes out.
+An operator's command is carried out by the request that sends it, through
+the run's queue: one that adds exposure is refused (`account_not_reconciled`)
+while the run cannot add exposure -- the order stream down or unreconciled,
+or on a venue without one the last audit failed -- while one that takes risk
+off still goes out.
 Binance and Bybit report a rate refusal, and every other refusal their error
 pages name as a check on the request or the order, as
 `DefinitiveOrderRejection`, so a refused order reads as refused rather than as
@@ -456,12 +458,12 @@ entry is placed again while its candle is still the one being decided.
 That excuse is spent after one window. A venue reports an hours-long IP ban
 with the code it reports a busy minute with — Binance puts `banned until` in a
 `-1003` — so a refusal that survives a whole window of the run not asking at
-all is counted like any other failed observation, and every tick after that
-reports the run as not having seen its account until it does. Otherwise a
+all is counted like any other failed observation, and a run without an order
+stream reports itself as not having seen its account until it does. Otherwise a
 banned run would stand down, report itself reconciled, and go on trading
 against an account nothing had audited for as long as the ban lasted — and on
 a default config, where the failure threshold is omitted, nothing else would
-have stopped it. It keeps standing down rather than asking each tick: a banned
+have stopped it. It keeps standing down rather than asking again: a banned
 IP is not made less banned by being asked, and repetition is what extends the
 ban.
 

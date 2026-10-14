@@ -111,15 +111,36 @@ def test_the_committed_example_satisfies_both_the_schema_and_the_parser() -> Non
     assert not config.orders_requested
 
 
-def test_strategy_owned_both_stop_example_is_accepted_by_schema_and_parser(tmp_path: Path) -> None:
+def test_strategy_owned_venue_stop_example_is_accepted_by_schema_and_parser(tmp_path: Path) -> None:
     document = _example_document()
-    document["strategies"][0].setdefault("live", {})["stop_loss"] = "both"
+    document["strategies"][0].setdefault("live", {})["stop_loss"] = "venue"
+    document["strategies"][0]["live"]["entry_target"] = "local"
     path = tmp_path / "bot.json"
     path.write_text(json.dumps(document), encoding="utf-8")
 
     _validator("live", "v1", "bot-config.schema.json").validate(document)
     config = load_live_run_config(path)
-    assert config.strategies[0].stop_loss_placement == "both"
+    assert config.strategies[0].stop_loss_placement == "venue"
+    assert config.strategies[0].entry_target_placement == "local"
+
+
+@pytest.mark.parametrize("field", ["stop_loss", "take_profit", "entry_target"])
+def test_the_retired_both_placement_is_refused_and_told_to_use_venue(
+    tmp_path: Path, field: str
+) -> None:
+    """``both`` -- a venue order and a local watch racing for one quantity -- is gone."""
+
+    import jsonschema
+
+    document = _example_document()
+    document["strategies"][0].setdefault("live", {})[field] = "both"
+    path = tmp_path / "bot.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(jsonschema.ValidationError):
+        _validator("live", "v1", "bot-config.schema.json").validate(document)
+    with pytest.raises(LiveConfigError, match="'both' is no longer supported; state 'venue'"):
+        load_live_run_config(path)
 
 
 def test_a_combined_document_accepts_strategy_owned_cost_models(tmp_path: Path) -> None:
@@ -437,22 +458,19 @@ def test_the_audit_ceiling_is_the_one_its_own_reason_implies() -> None:
     assert _MAX_ACCOUNT_AUDIT_SECONDS + spent == _FUNDING_EVIDENCE_WINDOW_SECONDS
 
 
-def test_the_widest_audit_gap_counts_the_ticks_the_audit_waits_for(tmp_path: Path) -> None:
-    """The bound is joint: a slower tick buys a longer gap for the same interval.
+def test_the_widest_audit_gap_counts_the_stand_downs_the_audit_waits_out(tmp_path: Path) -> None:
+    """The bound counts a congested spell: the interval plus the minutes stood down.
 
-    The audit is not scheduled on a timer. It fires on the first tick at or
-    past its deadline, and again after each stand-down, so every attempt it
-    takes to get through costs up to one more tick. Validating the two knobs
-    independently let a pair through that neither one looked wrong in.
+    The audit is a timer of its own, so nothing else lengthens the gap; what
+    does is the venue refusing it for request rate, a minute at a time.
     """
 
     document = _example_document()
     document["runtime"] = {
         **document["runtime"],
-        "tick_interval_seconds": 30,
-        # Inside the published ceiling, and still too long beside this tick:
-        # 180 + 120 + 3*30 = 390s against a 300s budget.
-        "account_audit_interval_seconds": 180,
+        # Inside the published ceiling, and still too long once a congested
+        # spell is counted: 180 + 120 = 300s is the whole budget, 181 is over.
+        "account_audit_interval_seconds": 181,
     }
     path = tmp_path / "bot.jsonc"
     path.write_text(json.dumps(document), encoding="utf-8")
@@ -460,7 +478,19 @@ def test_the_widest_audit_gap_counts_the_ticks_the_audit_waits_for(tmp_path: Pat
     with pytest.raises(LiveConfigError) as caught:
         load_live_run_config(path)
 
-    assert "beside a tick of 30s" in str(caught.value)
+    assert "is too long" in str(caught.value)
+
+
+def test_a_tick_interval_is_refused_by_name(tmp_path: Path) -> None:
+    """A document from before the periodic tick was removed is told what to drop."""
+
+    document = _example_document()
+    document["runtime"] = {**document["runtime"], "tick_interval_seconds": 5}
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(LiveConfigError, match="tick_interval_seconds is no longer supported"):
+        load_live_run_config(path)
 
 
 def test_an_audit_interval_that_would_orphan_funding_fees_is_refused(tmp_path: Path) -> None:
@@ -605,6 +635,7 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
             "verified_run",
             "stop_loss",
             "take_profit",
+            "entry_target",
             "entry_lead_seconds",
             "execution_policy",
         }
@@ -619,11 +650,7 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
 
     return [
         ("a field nothing reads", mutate(unknown_field="value")),
-        ("no runtime directory", mutate(runtime={"tick_interval_seconds": 1})),
-        (
-            "a tick interval of zero",
-            mutate(runtime={"directory": "runtime", "tick_interval_seconds": 0}),
-        ),
+        ("no runtime directory", mutate(runtime={})),
         ("no venue", without("venue")),
         (
             "a venue field nothing reads",

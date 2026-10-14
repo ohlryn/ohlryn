@@ -124,6 +124,11 @@ CONDITIONAL_ORDER_TYPES: Final = frozenset(
     }
 )
 
+#: How long an undelivered outbox event waits before delivery is tried again.
+#: The sink is this process's own ledger and event log; what makes it fail is
+#: a file lock or a disk, neither of which clears in milliseconds.
+OUTBOX_RETRY: Final = timedelta(seconds=5)
+
 #: How much earlier than the run's resting cadence an order may be polled next,
 #: as a share of that cadence. Orders restored together, or placed in one
 #: burst, would otherwise come due on the same tick for as long as they rest.
@@ -607,6 +612,10 @@ class LiveExecutionCoordinator:
         self._checkpoint_lock = asyncio.Lock()
         self._unmatched_updates: list[BufferedExchangeUpdate] = []
         self._pending_events: list[ExecutionEvent] = []
+        # When a delivery last failed, the moment it is tried again. Fixed at
+        # the failure: asked relative to every caller's clock it would move
+        # with every ask and never arrive.
+        self._outbox_retry_at: datetime | None = None
         self._revision = 0
         self._position_event_sequence = 0
         self._emitted_position_evidence: dict[str, tuple[object, ...]] = {}
@@ -937,6 +946,35 @@ class LiveExecutionCoordinator:
             now = require_utc_datetime(self._clock.now(), "execution clock now")
             await self._request_cancel_unlocked(order, now)
             return order.snapshot()
+
+    def next_due_at(self, now: datetime) -> datetime | None:
+        """When `tick` next has something to do, or ``None`` when nothing is owed.
+
+        The earliest of: an open order's deadline -- a cancellation, a resting
+        poll, a confirmation still owed -- an undelivered outbox event's retry,
+        a buffered update's expiry, and a terminal order's retirement. A run
+        with no periodic tick sets a timer for this moment after every change
+        it makes or hears about, so an order is asked about exactly when it is
+        due and never because a clock went round.
+        """
+
+        current = require_utc_datetime(now, "live execution now")
+        due: list[datetime] = []
+        if self._pending_events:
+            retry = self._outbox_retry_at
+            due.append(current + OUTBOX_RETRY if retry is None else retry)
+        for order in self._orders.values():
+            if order.status.is_terminal:
+                if not self.has_pending_fill_projection(order.intent.client_order_id):
+                    due.append(order.updated_at + self._policy.retired_order_ttl)
+            elif self._can_ask_the_venue_about(order):
+                due.append(order.deadline)
+        if self._unmatched_updates:
+            due.append(
+                min(buffered.received_at for buffered in self._unmatched_updates)
+                + self._policy.unmatched_update_ttl
+            )
+        return min(due, default=None)
 
     async def tick(
         self, now: datetime, *, hold_resting_polls: bool = False
@@ -1914,7 +1952,12 @@ class LiveExecutionCoordinator:
                 except Exception:
                     # The durable outbox retains the event; operations delivery
                     # cannot prevent the already-checkpointed order command.
+                    self._outbox_retry_at = (
+                        require_utc_datetime(self._clock.now(), "execution clock now")
+                        + OUTBOX_RETRY
+                    )
                     return
+                self._outbox_retry_at = None
                 del self._pending_events[0]
                 self._revision += 1
                 try:

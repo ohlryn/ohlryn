@@ -18,8 +18,10 @@ chances to resolve it differently.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable, Iterable
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
@@ -79,9 +81,55 @@ def serving_attachment(
             analyzed_rows=application.analyzed_rows,
             operator_commands=application.operator_command,
         )
-        return (ApiService(app, host=serving.host, port=serving.port),)
+        return (
+            _RecordedApi(
+                ApiService(app, host=serving.host, port=serving.port),
+                api_record_path(config.runtime.directory),
+                {
+                    "host": serving.host,
+                    "port": serving.port,
+                    "username_env": serving.username_env,
+                    "password_env": serving.password_env,
+                    "operator_writes": serving.operator_writes or serving.username_env is not None,
+                },
+            ),
+        )
 
     return attach
+
+
+#: Where a running bot says how to reach its API, beside its other runtime
+#: state. An operator command line on the same host reads it to put a safety
+#: halt through the running bot rather than past it.
+API_RECORD_FILE = "api.json"
+
+
+def api_record_path(runtime_directory: Path) -> Path:
+    return Path(runtime_directory) / API_RECORD_FILE
+
+
+class _RecordedApi:
+    """The API service, and a record of where it is for as long as it serves.
+
+    Written as the service starts, under the runtime lock the run holds, and
+    removed as it stops: a record left behind by a run that is gone would send
+    a command to a port nobody answers on.
+    """
+
+    def __init__(self, service: object, path: Path, record: dict[str, object]) -> None:
+        self._service = service
+        self._path = path
+        self._record = record
+
+    async def serve(self) -> None:
+        self._path.write_text(json.dumps(self._record, indent=2) + "\n", encoding="utf-8")
+        try:
+            await self._service.serve()  # type: ignore[attr-defined]
+        finally:
+            try:
+                self._path.unlink()
+            except OSError:
+                pass
 
 
 def _credential(name: str | None) -> str | None:
@@ -93,4 +141,4 @@ def _credential(name: str | None) -> str | None:
     return value
 
 
-__all__ = ["CredentialMissing", "serving_attachment"]
+__all__ = ["API_RECORD_FILE", "CredentialMissing", "api_record_path", "serving_attachment"]

@@ -22,13 +22,13 @@ from ohlryn.application.live.driven_capabilities import (
     DRIVEN_CALLBACKS,
     UNDRIVEN_DECLARATIONS,
 )
+from ohlryn.application.live.handler import LiveHandler
 from ohlryn.application.live.shared_config import SharedStrategyConfig, StrategyDataRequirements
 from ohlryn.application.live.streams import (
     PRICE_STALE_AFTER,
     market_stream_binding,
     order_stream_binding,
 )
-from ohlryn.application.live.tick import TickHandler
 from ohlryn.application.live.verified import DEFERRED_CHECKS, PERFORMED_CHECKS
 
 
@@ -60,11 +60,14 @@ def describe(composition: LiveComposition) -> Iterator[str]:
         )
     yield f"account: {config.account.margin_policy} margin{_account_ceiling(config)}"
     yield f"runtime: {_display(config.runtime.directory)}"
-    yield f"  tick every {config.runtime.tick_interval_seconds:g}s"
-    # Reported beside the tick because the two are read together and no longer
-    # move together: this one sets what the run spends against the venue's
-    # request budget, and how late a liquidation nobody's order caused is seen.
-    yield f"  account audit every {config.runtime.account_audit_interval_seconds:g}s"
+    yield "  no periodic tick: candle closes, lead windows, order deadlines and retries are timers"
+    # The one cadence the document states: what the run spends against the
+    # venue's request budget, and how late an unowned change on the account
+    # is noticed. Observation only; it decides no order.
+    yield (
+        f"  account audit every {config.runtime.account_audit_interval_seconds:g}s "
+        "(observation only)"
+    )
     yield f"  checkpoint {_repository_label(config)}"
     yield f"  events {_event_sink_label(config)}"
     yield f"  news {_notifier_label(config)}"
@@ -106,7 +109,7 @@ def _account_ceiling(config: LiveRunConfig) -> str:
     return "" if ceiling is None else f", at most {ceiling:g}x"
 
 
-def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[str]:
+def _strategy(shared: SharedStrategyConfig, handler: LiveHandler) -> Iterator[str]:
     """One strategy, and what the document it was read from states.
 
     What an operator has to check before enabling orders is that document, and
@@ -146,6 +149,7 @@ def _strategy(shared: SharedStrategyConfig, handler: TickHandler) -> Iterator[st
     yield f"  capital weight {shared.capital_weight:g}x of the account"
     yield f"  calendar {shared.calendar.id.value}"
     yield f"  {_entry_lead(shared)}"
+    yield f"  {_placements(shared, handler)}"
     yield f"  {_effective_order_policy(shared)}"
     if shared.safety_limits:
         stated = ", ".join(
@@ -199,6 +203,28 @@ def _verified(composition: LiveComposition) -> Iterator[str]:
             yield f"  not checked: {check}"
 
 
+def _placements(shared: SharedStrategyConfig, handler: LiveHandler) -> str:
+    """Where each order kind is enforced on this venue, as the run will do it.
+
+    Stated as the run resolves it rather than as the document states it: a
+    ``venue`` placement on a venue that holds no conditional order is carried
+    out by the engine, and an operator reading the document alone would
+    expect the venue to.
+    """
+
+    summary = getattr(handler, "placement_summary", None)
+    if callable(summary):
+        resolved = summary()
+        return (
+            f"stop loss {resolved['stop_loss']}, take profit {resolved['take_profit']}, "
+            f"entry target {resolved['entry_target']}"
+        )
+    return (
+        f"stop loss {shared.stop_loss_placement}, take profit {shared.take_profit_placement}, "
+        f"entry target {shared.entry_target_placement}"
+    )
+
+
 def _entry_lead(shared: SharedStrategyConfig) -> str:
     """Whether this strategy decides a candle before it closes, and by how much.
 
@@ -228,9 +254,9 @@ def _effective_order_policy(shared: SharedStrategyConfig) -> str:
 
 
 def _price_stream(composition: LiveComposition) -> str:
-    """Whether prices are pushed or asked for, which is what a tick costs.
+    """Whether prices are pushed or asked for, which is what a decision costs.
 
-    A strategy asks what an instrument is worth several times a tick, and each
+    A strategy asks what an instrument is worth several times a decision, and each
     ask is a request against a budget the venue counts. Worth a line because a
     run that is being rate limited is one whose operator wants to know which of
     these two it is on.
@@ -272,7 +298,7 @@ def _order_stream(composition: LiveComposition) -> str:
     """Whether fills arrive pushed as well as polled for.
 
     Worth a line because it is the difference between acting on a fill in the
-    second it happened and acting on it a tick later, and because its absence
+    second it happened and acting on it a poll later, and because its absence
     is not a fault: polling is what a fill *is* either way, so a venue without
     a stream trades correctly and answers later.
 
@@ -282,7 +308,10 @@ def _order_stream(composition: LiveComposition) -> str:
 
     binding = order_stream_binding(composition.venue)
     if binding is None:
-        return "no order stream: fills are polled for, one read per open order per tick"
+        return (
+            "no order stream: fills are polled for, one read per open order on the "
+            "coordinator's timer"
+        )
     return (
         f"order stream {', '.join(binding.order_events)}: fills arrive pushed as well as polled for"
     )

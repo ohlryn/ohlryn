@@ -88,11 +88,13 @@ class ProcessObservation:
 
     status: ProcessStatus
     started_at: datetime
-    last_tick_at: datetime | None
+    #: When the run last said it was alive. The run has no periodic tick; it
+    #: sweeps its own schedule every `heartbeat_interval_seconds` and says so.
+    last_heartbeat_at: datetime | None
     stopped_at: datetime | None
     orders_enabled: bool
-    tick_interval_seconds: float
-    ticks: int
+    heartbeat_interval_seconds: float
+    heartbeats: int
     #: ``disabled``, ``paper`` or ``enabled``. ``orders_enabled`` is true for
     #: both of the last two, because both write orders; this says whether
     #: they reach the venue or a paper book.
@@ -376,10 +378,10 @@ class RuntimeObservationReader:
     ) -> ObservationValue[tuple[ManagedOrderObservation, ...]]:
         """Every order the coordinator owns, read from the coordinator itself.
 
-        Not from the checkpoint it writes, and not from a per-tick document
-        either: an order is submitted, filled and cancelled between ticks, and
-        a section refreshed once per tick would show a resting order that is
-        already gone. The checkpoint is written on each of those changes, so
+        Not from the checkpoint it writes, and not from a periodic document
+        either: an order is submitted, filled and cancelled between two
+        refreshes, and a section refreshed on a period would show a resting
+        order that is already gone. The checkpoint is written on each of those changes, so
         reading the coordinator keeps the freshness the file path already had
         and drops the parse.
         """
@@ -411,12 +413,12 @@ class RuntimeObservationRecorder:
             "revision": 0,
             "status": ProcessStatus.STARTING.value,
             "started_at": None,
-            "last_tick_at": None,
+            "last_heartbeat_at": None,
             "stopped_at": None,
             "orders_enabled": False,
             "order_mode": "disabled",
-            "tick_interval_seconds": 0.0,
-            "ticks": 0,
+            "heartbeat_interval_seconds": 0.0,
+            "heartbeats": 0,
             "counters": _counters_document(RunCounters()),
         }
 
@@ -425,7 +427,7 @@ class RuntimeObservationRecorder:
         *,
         at: datetime,
         orders_enabled: bool,
-        tick_interval_seconds: float,
+        heartbeat_interval_seconds: float,
         order_mode: str | None = None,
     ) -> None:
         mode = order_mode or ("enabled" if orders_enabled else "disabled")
@@ -438,7 +440,7 @@ class RuntimeObservationRecorder:
                 started_at=_instant(at),
                 orders_enabled=orders_enabled,
                 order_mode=mode,
-                tick_interval_seconds=tick_interval_seconds,
+                heartbeat_interval_seconds=heartbeat_interval_seconds,
             )
             await self._publish()
 
@@ -448,22 +450,20 @@ class RuntimeObservationRecorder:
             self._document["status"] = self._visible_status().value
             await self._publish()
 
-    async def tick_started(self, *, at: datetime) -> None:
-        await self.update_started(at=at)
-
     async def update_started(self, *, at: datetime) -> None:
         async with self._lock:
             self._updates += 1
             self._document["status"] = self._visible_status().value
             await self._publish()
 
-    async def tick_completed(self, *, at: datetime, counters: RunCounters) -> None:
+    async def heartbeat(self, *, at: datetime, counters: RunCounters) -> None:
+        """Say the run is alive and what it has counted, on the sweep's cadence."""
+
         async with self._lock:
-            self._finish_update()
             self._document.update(
                 status=self._visible_status().value,
-                last_tick_at=_instant(at),
-                ticks=_integer(self._document["ticks"]) + 1,
+                last_heartbeat_at=_instant(at),
+                heartbeats=_integer(self._document["heartbeats"]) + 1,
                 counters=_counters_document(counters),
             )
             await self._publish()
@@ -546,11 +546,11 @@ def _process_of(document: dict[str, object]) -> ProcessObservation:
     return ProcessObservation(
         status=ProcessStatus(str(document["status"])),
         started_at=_moment(document["started_at"]),
-        last_tick_at=_optional_moment(document.get("last_tick_at")),
+        last_heartbeat_at=_optional_moment(document.get("last_heartbeat_at")),
         stopped_at=_optional_moment(document.get("stopped_at")),
         orders_enabled=orders_enabled,
-        tick_interval_seconds=_positive_number(document["tick_interval_seconds"]),
-        ticks=_nonnegative_integer(document["ticks"]),
+        heartbeat_interval_seconds=_positive_number(document["heartbeat_interval_seconds"]),
+        heartbeats=_nonnegative_integer(document["heartbeats"]),
         order_mode=str(document["order_mode"]),
     )
 
@@ -558,10 +558,10 @@ def _process_of(document: dict[str, object]) -> ProcessObservation:
 def _process_value(
     process: ProcessObservation, *, captured_at: datetime
 ) -> ObservationValue[ProcessObservation]:
-    cadence_anchor = process.last_tick_at or process.started_at
+    cadence_anchor = process.last_heartbeat_at or process.started_at
     if (
         process.status in {ProcessStatus.RUNNING, ProcessStatus.UPDATING}
-        and (captured_at - cadence_anchor).total_seconds() > process.tick_interval_seconds * 3
+        and (captured_at - cadence_anchor).total_seconds() > process.heartbeat_interval_seconds * 3
     ):
         return ObservationValue(
             Availability.UNKNOWN,

@@ -5,6 +5,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _control_fixtures import NOW, PAIR, execute_accepted, setup_control, venue_order
+from _live_rounds import audit as _audit
+from _live_rounds import tick as _tick
 
 from ohlryn.application.live.control import ControlStore, parse_command
 from ohlryn.application.live.runner import LiveApplication
@@ -78,7 +80,7 @@ async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_
     store, _, _, coordinator, admission, context, inbox, control = await setup_control(tmp_path)
     try:
         strategy = control.strategies[0]
-        strategy.on_tick = AsyncMock(return_value=())
+        strategy.on_candle_close = AsyncMock(return_value=())
         composition = SimpleNamespace(
             strategies=(strategy,),
             config=SimpleNamespace(
@@ -97,13 +99,13 @@ async def test_runner_pause_skips_decisions_but_keeps_reconciliation_and_manual_
         # Applied by the request that accepted it; the tick only reads it.
         inbox.accept(parse_command({"request_id": "pause", "action": "stop"}))
         inbox.drain_lifecycle()
-        await app._tick(coordinator, control.safety, context, NOW)
-        strategy.on_tick.assert_not_called()
+        await _tick(app, coordinator, control.safety, context, NOW)
+        strategy.on_candle_close.assert_not_called()
         coordinator.tick.assert_awaited_once()
         inbox.accept(parse_command({"request_id": "resume", "action": "start"}))
         inbox.drain_lifecycle()
-        await app._tick(coordinator, control.safety, context, NOW)
-        strategy.on_tick.assert_awaited_once()
+        await _tick(app, coordinator, control.safety, context, NOW)
+        strategy.on_candle_close.assert_awaited_once()
         assert coordinator.tick.await_count == 2
     finally:
         store.close()
@@ -119,7 +121,7 @@ async def test_a_pause_that_lands_mid_tick_stops_what_adds_exposure_not_what_tak
     loss or an exit goes out, since holding one back is what a pause must not do.
     """
 
-    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
     from ohlryn.models.trade import OrderType
 
@@ -148,7 +150,7 @@ async def test_a_pause_that_lands_mid_tick_stops_what_adds_exposure_not_what_tak
                 intent("exit", OrderSide.SELL, StrategyRisk.DECREASE),
             )
 
-        strategy.on_tick = decide_then_paused
+        strategy.on_candle_close = decide_then_paused
         composition = SimpleNamespace(
             strategies=(strategy,),
             config=SimpleNamespace(
@@ -168,7 +170,7 @@ async def test_a_pause_that_lands_mid_tick_stops_what_adds_exposure_not_what_tak
         app._route = routed
         coordinator.tick = AsyncMock(return_value=())
 
-        await app._tick(coordinator, control.safety, context, NOW)
+        await _tick(app, coordinator, control.safety, context, NOW)
 
         sent = [call.args[2].intent.client_order_id for call in routed.await_args_list]
         assert sent == ["exit"]
@@ -182,13 +184,15 @@ async def test_a_pause_that_lands_mid_tick_asks_no_further_strategy(tmp_path):
     store, _, _, coordinator, _, context, inbox, control = await setup_control(tmp_path)
     try:
         first = control.strategies[0]
-        second = SimpleNamespace(strategy_id="strategy-b", on_tick=AsyncMock(return_value=()))
+        second = SimpleNamespace(
+            strategy_id="strategy-b", on_candle_close=AsyncMock(return_value=())
+        )
 
         async def decide_then_paused(_context):
             inbox.set_paused(True)
             return ()
 
-        first.on_tick = decide_then_paused
+        first.on_candle_close = decide_then_paused
         composition = SimpleNamespace(
             strategies=(first, second),
             config=SimpleNamespace(
@@ -205,9 +209,9 @@ async def test_a_pause_that_lands_mid_tick_asks_no_further_strategy(tmp_path):
         app._converge_safety = AsyncMock()
         coordinator.tick = AsyncMock(return_value=())
 
-        await app._tick(coordinator, control.safety, context, NOW)
+        await _tick(app, coordinator, control.safety, context, NOW)
 
-        second.on_tick.assert_not_called()
+        second.on_candle_close.assert_not_called()
     finally:
         store.close()
 
@@ -219,7 +223,7 @@ async def test_an_unreadable_pause_holds_back_an_entry_and_still_sends_the_exit(
 
     import sqlite3
 
-    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
     from ohlryn.models.trade import OrderType
 
@@ -571,7 +575,7 @@ async def test_venue_failure_is_durable_and_not_silently_reported_as_submitted(t
 
 
 async def test_deferred_close_fences_strategy_increases_until_primary_close_is_terminal(tmp_path):
-    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, OrderStatus
     from ohlryn.models.trade import OrderType
 
@@ -643,9 +647,10 @@ async def test_an_unreconciled_account_refuses_an_add_and_still_takes_risk_off(t
         app._observe_account = AsyncMock(side_effect=RuntimeError("fixture account failure"))
         app._converge_safety = AsyncMock()
         coordinator.tick = AsyncMock(return_value=())
-        control.strategies[0].on_tick = AsyncMock(return_value=())
-        await app._tick(coordinator, control.safety, context, NOW)
-        assert app._exposure_reconciliation_ready is False
+        control.strategies[0].on_candle_close = AsyncMock(return_value=())
+        await _tick(app, coordinator, control.safety, context, NOW)
+        await _audit(app, coordinator, control.safety, context)
+        assert app._audit_ok is False
         created = len(venue.created)
 
         inbox.accept(
@@ -1138,7 +1143,7 @@ async def test_audit_reports_an_orphan_order_that_fills_into_a_new_orphan_positi
             get_open_orders=AsyncMock(return_value=[]),
         )
         app._reconcile_positions = AsyncMock()
-        app._remember_external_orders = lambda *args: None
+        app._remember_external_orders = lambda *args, **kwargs: None
         caplog.clear()
         with caplog.at_level(logging.ERROR, logger="ohlryn.live"):
             await app._observe_account(coordinator, ledger)
@@ -1224,7 +1229,7 @@ async def test_an_operator_add_and_a_strategy_entry_pass_the_limits_one_at_a_tim
 
     import asyncio
 
-    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, OrderStatus, StrategyRisk
     from ohlryn.models.trade import OrderType
 
@@ -1345,13 +1350,13 @@ async def test_a_tick_reads_no_command_from_the_inbox(tmp_path):
         app._observe_account = AsyncMock()
         app._converge_safety = AsyncMock()
         coordinator.tick = AsyncMock(return_value=())
-        control.strategies[0].on_tick = AsyncMock(return_value=())
+        control.strategies[0].on_candle_close = AsyncMock(return_value=())
         created = len(venue.created)
         inbox.accept(
             parse_command({"request_id": "left", "action": "close_position", "instrument_id": PAIR})
         )
 
-        await app._tick(coordinator, control.safety, context, NOW)
+        await _tick(app, coordinator, control.safety, context, NOW)
 
         assert inbox.get("left")["status"] == "queued"
         assert len(venue.created) == created
@@ -1369,7 +1374,7 @@ async def test_a_strategy_entry_caught_mid_admission_does_not_reopen_a_finished_
 
     import asyncio
 
-    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
     from ohlryn.models.trade import OrderType
 
@@ -1388,7 +1393,7 @@ async def test_a_strategy_entry_caught_mid_admission_does_not_reopen_a_finished_
             return await limits(owner, command, ctx)
 
         app._breaches_limits = slow_limits
-        app._exposure_reconciliation_ready = True
+        app._audit_ok = True
         entry = SubmitOrder(
             OrderIntent(
                 "entry",
@@ -1471,7 +1476,7 @@ async def test_a_strategy_entry_admitted_while_a_close_is_on_its_way_is_held_bac
 
     import asyncio
 
-    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
     from ohlryn.models.trade import OrderType
 
@@ -1530,7 +1535,7 @@ async def test_a_tick_carries_on_a_close_whose_cancellation_settled_unannounced(
         app._decrease_admission = admission
         app._observe_account = AsyncMock()
         app._converge_safety = AsyncMock()
-        control.strategies[0].on_tick = AsyncMock(return_value=())
+        control.strategies[0].on_candle_close = AsyncMock(return_value=())
         await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
         await coordinator.submit(
             OrderIntent(
@@ -1564,7 +1569,7 @@ async def test_a_tick_carries_on_a_close_whose_cancellation_settled_unannounced(
         assert inbox.get("close")["status"] == "executing"
         coordinator.tick = AsyncMock(return_value=())
 
-        await app._tick(coordinator, control.safety, context, NOW)
+        await _tick(app, coordinator, control.safety, context, NOW)
 
         assert inbox.get("close")["status"] == "completed"
     finally:

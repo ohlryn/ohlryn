@@ -117,7 +117,7 @@ testnet 인증 정보를 제공하세요. testnet 전용 runtime 폴더를 지�
 
 ```bash
 ohlryn live doctor --config /path/to/testnet.json
-ohlryn live run --config /path/to/testnet.json --max-ticks 2
+ohlryn live run --config /path/to/testnet.json --rounds 1
 ```
 
 `doctor`는 연결 없이 설정을 검사합니다. testnet 요청이 확인되었다고 보고하는지

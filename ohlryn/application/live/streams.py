@@ -24,6 +24,8 @@ from collections.abc import Awaitable, Callable, Sequence
 from datetime import UTC, datetime, timedelta
 
 from ohlryn.live import (
+    ExchangeOrder,
+    ExecutionOrderSnapshot,
     LiveExecutionCoordinator,
     MarketStreamBinding,
     MarkPrice,
@@ -103,10 +105,14 @@ class StreamedPrices:
         cache: MarkPriceCache,
         *,
         clean_symbol: Callable[[str], str] | None = None,
+        on_price: Callable[[MarkPrice], None] | None = None,
     ) -> None:
         self._binding = binding
         self._cache = cache
         self._clean_symbol = clean_symbol
+        # Told after the cache holds the price, so what it wakes reads the
+        # price that woke it. Synchronous: it only records that prices moved.
+        self._announce_price = on_price
         self._streams = dict(binding.mark_price_streams)
         self._started = False
         self._requested: set[str] = set()
@@ -174,6 +180,11 @@ class StreamedPrices:
             return
         if price is not None:
             self._cache.record(price)
+            if self._announce_price is not None:
+                try:
+                    self._announce_price(price)
+                except Exception:
+                    logger.exception("could not announce a pushed price")
 
 
 class StreamedFills:
@@ -186,8 +197,12 @@ class StreamedFills:
         *,
         before_update: Callable[[], Awaitable[None]] | None = None,
         after_update: Callable[[], Awaitable[None]] | None = None,
-        after_projection: Callable[[str], Awaitable[object]] | None = None,
+        after_projection: Callable[[str, ExecutionOrderSnapshot | None], Awaitable[object]]
+        | None = None,
         on_foreign_update: Callable[[], None] | None = None,
+        on_reconnect: Callable[[int], None] | None = None,
+        enqueue: Callable[[Callable[[ExchangeOrder], Awaitable[None]], ExchangeOrder], None]
+        | None = None,
     ) -> None:
         self._binding = binding
         self._coordinator = coordinator
@@ -195,6 +210,15 @@ class StreamedFills:
         self._after_update = after_update
         self._after_projection = after_projection
         self._on_foreign_update = on_foreign_update
+        # Where an update is applied: handed to the run's queue when there is
+        # one, so a fill is never applied beside a decision reading the
+        # ledger; applied here otherwise. Order is kept either way.
+        self._enqueue = enqueue
+        # Told with the new socket count when the stream comes back after a
+        # drop, on a manager that announces it. The gap a reconnection leaves
+        # is what nobody pushed, and the run reconciles it on this signal
+        # rather than on a clock.
+        self._on_reconnect = on_reconnect
 
     async def open(self) -> None:
         """Connect, ask for what must be asked for, and start listening."""
@@ -202,6 +226,9 @@ class StreamedFills:
         manager = self._binding.manager
         for event in self._binding.order_events:
             manager.add_user_stream_event_handler(event, self._on_order_event)
+        listen = getattr(manager, "add_connection_listener", None)
+        if self._on_reconnect is not None and callable(listen):
+            listen(self._on_reconnect)
         await manager.start()
         for topic in self._binding.subscriptions:
             await manager.subscribe(topic)
@@ -234,30 +261,38 @@ class StreamedFills:
                 # applied, because applying one this run does not know is at most
                 # a buffered update -- the account audit is what looks at it.
                 self._on_foreign_update()
-            await self._transition(self._before_update)
+            if self._enqueue is not None:
+                self._enqueue(self.apply, observation)
+            else:
+                await self.apply(observation)
+
+    async def apply(self, observation: ExchangeOrder) -> None:
+        """Apply one pushed update and carry on what was waiting for it."""
+
+        await self._transition(self._before_update)
+        try:
+            snapshot = await self._coordinator.on_exchange_update(observation)
+        except Exception:
+            logger.exception(
+                "could not apply the pushed update for order %s; polling will still see it",
+                observation.client_order_id or observation.order_id,
+            )
+        else:
             try:
-                await self._coordinator.on_exchange_update(observation)
+                await self._resume(observation.symbol, snapshot)
             except Exception:
                 logger.exception(
-                    "could not apply the pushed update for order %s; polling will still see it",
+                    "could not resume a deferred decrease after the pushed update for %s; "
+                    "polling and restart recovery will retry it",
                     observation.client_order_id or observation.order_id,
                 )
-            else:
-                try:
-                    await self._resume(observation.symbol)
-                except Exception:
-                    logger.exception(
-                        "could not resume a deferred decrease after the pushed update for %s; "
-                        "polling and restart recovery will retry it",
-                        observation.client_order_id or observation.order_id,
-                    )
-            finally:
-                await self._transition(self._after_update)
+        finally:
+            await self._transition(self._after_update)
 
-    async def _resume(self, symbol: str) -> None:
+    async def _resume(self, symbol: str, snapshot: ExecutionOrderSnapshot | None) -> None:
         if self._after_projection is None:
             return
-        await self._after_projection(symbol)
+        await self._after_projection(symbol, snapshot)
 
     async def _transition(self, callback: Callable[[], Awaitable[None]] | None) -> None:
         if callback is None:

@@ -27,7 +27,7 @@ async def test_actual_driver_publishes_dynamic_charts_and_answers_with_causal_ro
             self.charts["price"]["slow_ma"] = {"color": "red"}
 
     observed = []
-    original = LiveStrategyDriver.on_tick
+    original = LiveStrategyDriver.on_candle_close
 
     async def capture(self, context):
         commands = await original(self, context)
@@ -36,7 +36,7 @@ async def test_actual_driver_publishes_dynamic_charts_and_answers_with_causal_ro
         observed.append((document, self.analyzed_rows(instrument_id), self._now))
         return commands
 
-    monkeypatch.setattr(LiveStrategyDriver, "on_tick", capture)
+    monkeypatch.setattr(LiveStrategyDriver, "on_candle_close", capture)
     await _drive(strategy_type=Charts)
     result, rows, as_of = observed[-1]
     assert "slow_ma" in result["charts"]["price"]
@@ -58,14 +58,14 @@ async def test_selection_records_actual_ranked_candidates_and_selected_side(monk
     from ohlryn.application.live.driver import LiveStrategyDriver
 
     observed = []
-    original = LiveStrategyDriver.on_tick
+    original = LiveStrategyDriver.on_candle_close
 
     async def capture(self, context):
         commands = await original(self, context)
         observed.append(self.operator_observation(context))
         return commands
 
-    monkeypatch.setattr(LiveStrategyDriver, "on_tick", capture)
+    monkeypatch.setattr(LiveStrategyDriver, "on_candle_close", capture)
     await _tick_ranking(instruments=("AAA/USDT:USDT", "ZZZ/USDT:USDT"))
     selection = observed[-1]["selection"]
     assert selection["capability"] == "cross_sectional"

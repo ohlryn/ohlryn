@@ -49,20 +49,29 @@ from ohlryn.strategy_data import (
 
 logger = logging.getLogger(__name__)
 
-#: Where a stop loss or a take profit is enforced, which is a live-only
-#: question because a backtest has no venue to leave an order resting at.
+#: Where a stop loss, a take profit or a breakout entry is enforced, which is
+#: a live-only question because a backtest has no venue to leave an order
+#: resting at.
 #:
-#: ``local`` is the driver watching the price and closing at market when the
-#: stop is breached. It is what a backtest does, so it is the default and the
-#: two modes agree -- and it protects nothing while the process is down.
+#: ``local`` is the engine watching the price stream and sending a market
+#: order when the level is reached. It is what a backtest does, so it is the
+#: default for a stop and a target -- and it protects nothing while the
+#: process is down.
 #:
-#: ``venue`` leaves a reduce-only stop order at the exchange. It survives the
-#: bot, and it triggers on the venue's own rule rather than on the price this
-#: driver read, so it can fire at a moment a backtest would not.
+#: ``venue`` leaves the order at the exchange, where it survives the bot and
+#: triggers on the venue's own rule. For a stop the engine still watches, on
+#: the price stream, whatever quantity the venue has not confirmed as
+#: protected -- while the stop is being moved, after a refusal, on a venue
+#: that cannot hold one -- and closes that much at market. For a target or an
+#: entry the engine watches only where the venue cannot hold the order.
 #:
-#: ``both`` is the arrangement a serious deployment wants: the venue order as
-#: the net that outlives the process, and the local watch for the precise rule.
-PROTECTIVE_PLACEMENTS = ("local", "venue", "both")
+#: ``both`` -- a venue order and a local watch on the same quantity -- is no
+#: longer accepted: two paths racing to close one quantity is how a position
+#: gets closed twice. A document that states it is refused and told to use
+#: ``venue``, which keeps the one thing ``both`` was for.
+PROTECTIVE_PLACEMENTS = ("local", "venue")
+#: The placement a document stated before ``venue`` absorbed it.
+_RETIRED_PLACEMENT = "both"
 
 _SAFETY_FIELDS = frozenset({"max_notional", "max_open_positions"})
 _UNIVERSE_FIELDS = frozenset(
@@ -155,6 +164,12 @@ class SharedStrategyConfig:
     requirements: StrategyDataRequirements
     stop_loss_placement: str
     take_profit_placement: str
+    #: Where a breakout entry target (``long_entry_target`` and its short
+    #: counterpart) rests: at the venue as a stop-market order, or watched by
+    #: the engine on the price stream. ``venue`` by default: the venue sees the
+    #: level before a one-second mark price does, and fills the way a backtest
+    #: fills a level a candle reached.
+    entry_target_placement: str
     #: How long before a candle closes a live run may treat it as closed, to be
     #: filled ahead of the boundary rather than into it. Live only, and stated
     #: beside the other live-only execution choices for that reason: a backtest
@@ -219,6 +234,7 @@ _LIVE_FIELDS = frozenset(
         "verified_run",
         "stop_loss",
         "take_profit",
+        "entry_target",
         "entry_lead_seconds",
         "execution_policy",
     }
@@ -327,6 +343,9 @@ def strategy_settings(
         requirements=requirements,
         stop_loss_placement=_placement(stated("stop_loss"), label, "stop_loss"),
         take_profit_placement=_placement(stated("take_profit"), label, "take_profit"),
+        entry_target_placement=_placement(
+            stated("entry_target"), label, "entry_target", default="venue"
+        ),
         entry_lead_seconds=_entry_lead(
             stated("entry_lead_seconds"), label, requirements.primary_timeframe
         ),
@@ -496,11 +515,22 @@ def _entry_lead(value: object, label: str, timeframe: str) -> float:
     return lead
 
 
-def _placement(value: object, label: str, field: str) -> str:
-    """Where one kind of protection is enforced, defaulting to what a backtest does."""
+def _placement(value: object, label: str, field: str, *, default: str = "local") -> str:
+    """Where one kind of order is enforced, defaulting to what a backtest does.
+
+    A stop and a target default to ``local``, which is the backtest's rule. An
+    entry target defaults to ``venue``, which is closer to the backtest's fill
+    on a level the candle reached than a one-second price stream is.
+    """
 
     if value is None:
-        return "local"
+        return default
+    if value == _RETIRED_PLACEMENT:
+        raise LiveConfigError(
+            f"{label} {field} 'both' is no longer supported; state 'venue', which leaves the "
+            "order at the venue and still has the engine watch whatever the venue has not "
+            "confirmed as protected"
+        )
     if value not in PROTECTIVE_PLACEMENTS:
         raise LiveConfigError(f"{label} {field} must be one of {list(PROTECTIVE_PLACEMENTS)}")
     return value

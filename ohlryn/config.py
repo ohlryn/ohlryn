@@ -420,6 +420,7 @@ _STRATEGY_LIVE_FIELDS = frozenset(
         "verified_run",
         "stop_loss",
         "take_profit",
+        "entry_target",
         "entry_lead_seconds",
         "execution_policy",
     }
@@ -903,6 +904,13 @@ def _load_strategy_payload(value: object, label: str) -> StrategyConfig:
         for field in ("stop_loss", "take_profit"):
             if field in live:
                 payload[field] = live[field]
+        # Read for its value alone: a simulation places no entry on a venue,
+        # but a document the live run would refuse must not be verified.
+        placement = live.get("entry_target")
+        if placement is not None and placement not in ("venue", "local"):
+            raise SpecValidationError(
+                f"{label} live entry_target must be 'venue' or 'local', not {placement!r}"
+            )
     return StrategyConfig(payload)
 
 

@@ -57,7 +57,7 @@ ID when retrying the same operation, including after a lost HTTP response.
 
 The request carries the command out before it answers, through the running
 bot's own order interface in the same process: the receipt it returns is the
-outcome, not a promise of one. No tick reads the inbox; it is the record of what
+outcome, not a promise of one. Nothing polls the inbox; it is the record of what
 was asked and how it was answered. A command that cannot be carried out now is
 refused now, with the reason in `error.code`:
 
@@ -87,7 +87,7 @@ results remain visible individually. `completed` means the bot handled the
 request; it does **not** mean the exchange filled or cancelled every order. A
 close that has to wait for an increase's cancellation to settle stays
 `executing` with `waiting_for_cancellation`, and is carried on by that order's
-own update -- pushed or polled -- rather than by a tick.
+own update -- pushed or polled -- rather than by a clock.
 `deferred` means canonical decrease admission durably retained a close behind
 protective orders. Subsequent exchange state belongs to the existing snapshots
 and order event stream, not the command receipt.
@@ -104,7 +104,9 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 
 | Action | Fields and behavior |
 | --- | --- |
-| `start`, `stop` | Resume/pause strategy ticks. Observation, fill reconciliation and manual commands that take risk off keep running. Persisted across restart. Applied by the request that submits it, with or without a running bot; one left `queued` by a busy inbox is applied by a repeat of the request or when a bot next starts. |
+| `start`, `stop` | Resume/pause strategy decisions. Observation, fill reconciliation and manual commands that take risk off keep running. Persisted across restart. Applied by the request that submits it, with or without a running bot; one left `queued` by a busy inbox is applied by a repeat of the request or when a bot next starts. |
+| `safety_halt` | `reason` (public-safe, at most 500 characters). Latches the entry halt in the runtime's ledger and, in the same moment, cancels the resting entry orders this run owns. The receipt's `result.safety` is the latch as written. `ohlryn live safety halt` sends this when a bot is running on the directory. |
+| `safety_rearm` | `incident_id`: the current incident, exactly. Re-arms the latch; a stale id is refused (`safety_rearm_refused`). `ohlryn live safety re-arm` sends this when a bot is running. |
 | `manual_entry` | `instrument_id`, `side` (`long`/`short`), optional `strategy_id`, `stake_amount`, `leverage`. Omitted stake uses the selected native strategy's `custom_stake_amount`. Must be flat for this strategy. |
 | `manual_add` | `instrument_id`, positive `stake_amount`, optional `strategy_id`. Adds in the existing strategy position's direction. |
 | `manual_reduce` | `instrument_id`, positive `amount` in base-asset units, optional `strategy_id`. An amount at or above the owned quantity becomes a full close; a remainder below the venue's minimum is decided by decrease admission when the order is sized. |
@@ -135,11 +137,15 @@ still pass runner limits, order-enable and exposure safety admission.
 protectors and canonical order/fill reconciliation continue, and so does placing
 the venue stop of a position that fills while paused — an entry sent just before
 the pause, or a manual one — which asks that strategy's stop callback once. A pause that lands
-while a tick is deciding asks no strategy that has not started deciding, and
+while a round is deciding asks no strategy that has not started deciding, and
 holds back the exposure-increasing orders the others answer; their decreases —
 stop losses, exits — are still sent. Use the safety latch
 for an exposure halt without pausing strategy callbacks. A manual cancellation
-does not disable the strategy; a subsequent strategy tick can request new orders.
+does not disable the strategy; a subsequent candle close can request new orders.
+
+Every command is carried out through the run's one serial queue, so it never
+runs beside a decision or a fill being applied; it is still carried out inside
+the request, at most one running task away.
 
 ## Restart and incomplete outcomes
 

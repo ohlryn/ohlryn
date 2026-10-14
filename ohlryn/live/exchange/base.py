@@ -150,6 +150,12 @@ class IExchange(ABC):
     SHORT_SELLING_SUPPORTED: ClassVar[bool] = True
 
     CLIENT_ORDER_ID_SUPPORTED: ClassVar[bool] = True
+    #: Whether the venue keeps a conditional order (``STOP_MARKET``,
+    #: ``TAKE_PROFIT_MARKET``) on its own book until it triggers. A venue that
+    #: declares ``False`` is given no such order: a ``venue`` placement on it
+    #: is carried out by the engine watching the price stream and sending a
+    #: market order when the level is reached.
+    CONDITIONAL_ORDERS_SUPPORTED: ClassVar[bool] = True
     """Whether this venue stores an identifier the caller chose for an order.
 
     Most do, and a caller that sends one finds it again on every later read.

@@ -34,6 +34,11 @@ _ACTION_FIELDS = {
     },
     "start": set(),
     "stop": set(),
+    # The safety latch, asked of the running bot so it converges on the halt
+    # the moment it is latched -- cancelling the entry orders it has resting --
+    # rather than finding the latch on its next start.
+    "safety_halt": {"reason"},
+    "safety_rearm": {"incident_id"},
     "manual_entry": {"strategy_id", "instrument_id", "side", "stake_amount", "leverage"},
     "manual_add": {"strategy_id", "instrument_id", "stake_amount"},
     "manual_reduce": {"strategy_id", "instrument_id", "amount"},
@@ -100,6 +105,14 @@ def parse_command(body: object) -> dict[str, Any]:
         <= command.keys()
     ):
         raise ValueError("leverage resolution requires original binding identity")
+    if action == "safety_halt":
+        reason = command.get("reason")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 500:
+            raise ValueError("safety_halt requires a reason of at most 500 characters")
+    if action == "safety_rearm":
+        incident = command.get("incident_id")
+        if not isinstance(incident, str) or not incident.strip() or len(incident) > 256:
+            raise ValueError("safety_rearm requires the current incident_id")
     if action == "manual_entry" and command.get("side") not in ("long", "short"):
         raise ValueError("manual_entry side must be long or short")
     if action == "manual_add" and "stake_amount" not in command:
@@ -297,10 +310,10 @@ class ControlStore:
     def drain_lifecycle(self) -> None:
         """Carry out every queued pause and resume, in the order they were accepted.
 
-        Neither needs anything a tick holds -- no market view, no order book --
-        so whoever accepted one may carry it out at once rather than leave it
-        for the run's next tick, which is up to a tick interval away and two
-        when a tick overran. Claimed through the inbox like any command, so a
+        Neither needs anything a decision holds -- no market view, no order
+        book -- so whoever accepted one may carry it out at once rather than
+        leave it for the run's next moment. Claimed through the inbox like any
+        command, so a
         process that dies part-way leaves it `executing` for
         `recover_interrupted` exactly as before.
         """

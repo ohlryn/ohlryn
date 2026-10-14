@@ -72,7 +72,7 @@ async def _recorded_runtime(
     runtime = tmp_path / "runtime"
     runtime.mkdir()
     recorder = RuntimeObservationRecorder(run_id=run_id)
-    await recorder.started(at=AT, orders_enabled=True, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=True, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
     return runtime, recorder
 
@@ -108,7 +108,7 @@ async def test_a_tick_in_flight_still_answers_with_orders_and_strategies(tmp_pat
     orders = (_order("resting-1"),)
     reader = RuntimeObservationReader(runtime, recorded=recorder.observation, orders=lambda: orders)
 
-    await recorder.tick_started(at=AT)
+    await recorder.update_started(at=AT)
     during = await reader.snapshot(captured_at=AT)
 
     assert during.process.value is not None
@@ -121,7 +121,8 @@ async def test_a_tick_in_flight_still_answers_with_orders_and_strategies(tmp_pat
     assert during.strategies.value is not None
     assert [strategy.strategy_id for strategy in during.strategies.value] == ["strategy-a"]
 
-    await recorder.tick_completed(at=AT, counters=RunCounters(submitted=1))
+    await recorder.update_completed(at=AT, counters=RunCounters(submitted=1))
+    await recorder.heartbeat(at=AT, counters=RunCounters(submitted=1))
     outside = await reader.snapshot(captured_at=AT)
     assert outside.process.value is not None
     assert outside.process.value.status is ProcessStatus.RUNNING
@@ -216,8 +217,9 @@ async def test_a_run_that_stopped_answering_its_cadence_is_still_reported_stale(
     """메모리에서 읽는다고 해서 오래된 tick이 최신인 척하지는 않는다."""
 
     runtime, recorder = await _recorded_runtime(tmp_path, run_id="stale")
-    await recorder.tick_started(at=AT)
-    await recorder.tick_completed(at=AT, counters=RunCounters())
+    await recorder.update_started(at=AT)
+    await recorder.update_completed(at=AT, counters=RunCounters())
+    await recorder.heartbeat(at=AT, counters=RunCounters())
     reader = RuntimeObservationReader(runtime, recorded=recorder.observation, orders=lambda: ())
 
     snapshot = await reader.snapshot(captured_at=AT.replace(minute=45))

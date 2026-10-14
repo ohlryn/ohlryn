@@ -45,7 +45,7 @@ application.attach(YourHttpService(app, host="127.0.0.1", port=8000))
 
 `runtime_id`는 server가 snapshot에 넣는 identity로 남는다. 경로는 app을 조립할 때
 고정되고 app 하나가 runtime 하나를 담당하며 HTTP request로는 경로를 넘길
-수 없다. run 안에서 서빙한다는 것이 tick 중에도 모든 section이 답할 수 있는 이유다.
+수 없다. run 안에서 서빙한다는 것이 판단 중에도 모든 section이 답할 수 있는 이유다.
 run과 리더 사이에 반쯤 쓰인 채로 잡힐 artifact가 없다. 이 endpoint는 directory를
 수선하거나 runtime artifact를 쓰거나 trading import path에 들어가지 않는다.
 
@@ -120,7 +120,7 @@ reason은 안정된 v1 문자열이다. `observation-not-recorded`,
 `account-observation-failed`, `account-ledger-unsupported`,
 `account-baseline-unavailable`, `market-observation-failed`,
 `cost-reconcile-pending`, `cost-reconcile-failed`, `cost-history-unavailable`가 있다. 실행 중인
-process가 명시한 tick interval 세 번 동안 완료 tick을 남기지 않으면
+process가 heartbeat 주기(run의 30초 내부 점검) 세 번 동안 heartbeat를 남기지 않으면
 `runtime-stale`이 된다. 진단용 process value는 반환하지만 availability는 여전히
 `unknown`이다.
 
@@ -159,7 +159,7 @@ P2·P3을 승인하지 않는다.
 
 비어 있지 않은 reconciliation evidence와 증가한 unmanaged-order count는 공유 계좌가
 Ohlryn 밖에서 바뀌었다는 뜻이다. 검토하고 보존하되 그것만으로 process를 멈추거나
-order gate를 닫거나 strategy tick을 막지 않는다. 실제 계좌 state는 거래소가
+order gate를 닫거나 전략 판단을 막지 않는다. 실제 계좌 state는 거래소가
 authoritative source이고, strategy ledger는 Ohlryn-owned fill의 귀속에 대해서만
 정본이다. 외부 수량을 전략에 채택하거나 ledger로 거래소 상태를 덮어쓰거나 외부
 주문을 cancel·replace·flatten하지 않는다.

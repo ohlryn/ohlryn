@@ -57,7 +57,9 @@ async def test_opted_in_grid_ladder_restores_then_protects_owned_fill():
         stop_loss_placement="venue",
         store=store,
     )
-    ladder = await first.on_tick(fixture._context(venue, book, now, ledger=ledger, store=store))
+    ladder = await first.on_candle_close(
+        fixture._context(venue, book, now, ledger=ledger, store=store)
+    )
     assert len(ladder) == 2
     book.rest(ladder)
     filled = next(command.intent for command in ladder if command.intent.price == 90.0)
@@ -88,7 +90,7 @@ async def test_opted_in_grid_ladder_restores_then_protects_owned_fill():
         stop_loss_placement="venue",
         store=store,
     )
-    commands = await restarted.on_tick(
+    commands = await restarted.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger, store=store)
     )
     assert len(commands) == 1
@@ -101,7 +103,7 @@ async def test_opted_in_grid_ladder_restores_then_protects_owned_fill():
     assert any(order.client_order_id != filled.client_order_id for order in book.pending())
     book.rest((stop,))
     assert (
-        await restarted.on_tick(
+        await restarted.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger, store=store)
         )
         == ()
@@ -121,7 +123,7 @@ async def test_stop_covers_latest_owned_quantity(side, change):
     )
     driver._strategy.stop_at = 90.0 if side is OrderSide.BUY else 130.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    initial = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    initial = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     assert len(initial) == 1 and initial[0].intent.amount == pytest.approx(1.0)
     book.rest(initial)
     if change != "unchanged":
@@ -137,7 +139,7 @@ async def test_stop_covers_latest_owned_quantity(side, change):
         )
     if change == "price_and_quantity":
         driver._strategy.stop_at += 1 if side is OrderSide.BUY else -1
-    result = await driver.on_tick(
+    result = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
     )
     if change == "unchanged":
@@ -149,12 +151,12 @@ async def test_stop_covers_latest_owned_quantity(side, change):
     assert len(result) == 1 and isinstance(result[0], fixture.CancelOrder)
     assert result[0].client_order_id == initial[0].intent.client_order_id
     book.cancel_pending(result[0].client_order_id)
-    waiting = await driver.on_tick(
+    waiting = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
     )
     assert waiting == ()
     book.terminal(result[0].client_order_id, fixture.ExecutionStatus.CANCELED)
-    (replacement,) = await driver.on_tick(
+    (replacement,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=3), ledger=ledger)
     )
     assert isinstance(replacement, fixture.SubmitOrder)
@@ -174,7 +176,7 @@ async def test_stop_decrease_waits_for_cancellation_and_uses_remaining_ledger(si
     )
     driver._strategy.stop_at = 90.0 if side is OrderSide.BUY else 130.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (initial,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (initial,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     book.rest((initial,))
     closing_side = OrderSide.SELL if side is OrderSide.BUY else OrderSide.BUY
     await ledger.apply_fill(
@@ -187,19 +189,19 @@ async def test_stop_decrease_waits_for_cancellation_and_uses_remaining_ledger(si
         order_id="partial-exit",
         client_order_id="partial-exit",
     )
-    (cancel,) = await driver.on_tick(
+    (cancel,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
     )
     assert isinstance(cancel, fixture.CancelOrder)
     book.cancel_pending(cancel.client_order_id)
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
         )
         == ()
     )
     book.terminal(cancel.client_order_id, fixture.ExecutionStatus.CANCELED)
-    (replacement,) = await driver.on_tick(
+    (replacement,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=3), ledger=ledger)
     )
     assert replacement.intent.amount == pytest.approx(0.6)
@@ -216,7 +218,7 @@ async def test_partially_filled_stop_with_matching_ledger_remainder_is_reused():
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (initial,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (initial,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     book.rest((initial,))
     book.partially_filled(initial.intent.client_order_id, 0.4)
     await ledger.apply_fill(
@@ -230,7 +232,7 @@ async def test_partially_filled_stop_with_matching_ledger_remainder_is_reused():
         client_order_id=initial.intent.client_order_id,
     )
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
         )
         == ()
@@ -248,7 +250,7 @@ async def test_triggered_partial_stop_waits_for_child_terminal_then_protects_rem
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (initial,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (initial,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     book.rest((initial,))
     book.partially_filled(initial.intent.client_order_id, 0.4)
     book.triggered(initial.intent.client_order_id)
@@ -263,21 +265,18 @@ async def test_triggered_partial_stop_waits_for_child_terminal_then_protects_rem
         client_order_id=initial.intent.client_order_id,
     )
     driver._strategy.stop_at = 91.0
+    # The strategy is asked again at the next close.
+    now = venue.now = now + fixture.STEP
 
     # The triggered child can still fill; never submit another stop against it.
-    assert (
-        await driver.on_tick(
-            fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
-        )
-        == ()
-    )
+    assert await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger)) == ()
     book.terminal(
         initial.intent.client_order_id,
         fixture.ExecutionStatus.CANCELED,
         cumulative_filled_quantity=0.4,
     )
-    (replacement,) = await driver.on_tick(
-        fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
+    (replacement,) = await driver.on_candle_close(
+        fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
     )
     assert replacement.intent.amount == pytest.approx(0.6)
     assert replacement.intent.price == 91.0
@@ -287,7 +286,7 @@ async def test_triggered_partial_stop_waits_for_child_terminal_then_protects_rem
     "terminal_status",
     [fixture.ExecutionStatus.CANCELED, fixture.ExecutionStatus.REJECTED],
 )
-async def test_both_closes_only_the_residual_after_a_triggered_partial_stop_ends(
+async def test_a_venue_stop_that_ends_part_filled_has_its_residual_closed_by_the_engine(
     terminal_status,
 ):
     frame = fixture.candles()
@@ -296,11 +295,11 @@ async def test_both_closes_only_the_residual_after_a_triggered_partial_stop_ends
     book = fixture._RestingBook()
     ledger = await fixture._holding(frame)
     driver = await fixture._started(
-        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="both"
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="venue"
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (stop,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     book.rest((stop,))
     book.partially_filled(stop.intent.client_order_id, 0.4)
     book.triggered(stop.intent.client_order_id)
@@ -318,7 +317,7 @@ async def test_both_closes_only_the_residual_after_a_triggered_partial_stop_ends
 
     # The triggered child may still fill, so local fallback must wait.
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
         )
         == ()
@@ -328,7 +327,7 @@ async def test_both_closes_only_the_residual_after_a_triggered_partial_stop_ends
         terminal_status,
         cumulative_filled_quantity=0.4,
     )
-    (local,) = await driver.on_tick(
+    (local,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
     )
     assert local.intent.order_type is fixture.OrderType.MARKET
@@ -336,7 +335,7 @@ async def test_both_closes_only_the_residual_after_a_triggered_partial_stop_ends
     assert local.intent.tag == "stop_loss"
     book.rest((local,))
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=3), ledger=ledger)
         )
         == ()
@@ -354,7 +353,7 @@ async def test_rejected_replacement_retries_with_a_fresh_identity():
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (first,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (first,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     book.rest((first,))
     await ledger.apply_fill(
         pair=fixture.PAIR,
@@ -366,17 +365,17 @@ async def test_rejected_replacement_retries_with_a_fresh_identity():
         order_id="later-entry",
         client_order_id="later-entry",
     )
-    (cancel,) = await driver.on_tick(
+    (cancel,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
     )
     assert isinstance(cancel, fixture.CancelOrder)
     book.terminal(first.intent.client_order_id, fixture.ExecutionStatus.CANCELED)
-    (rejected,) = await driver.on_tick(
+    (rejected,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
     )
     book.rest((rejected,))
     book.terminal(rejected.intent.client_order_id, fixture.ExecutionStatus.REJECTED)
-    (retry,) = await driver.on_tick(
+    (retry,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=3), ledger=ledger)
     )
     assert retry.intent.client_order_id not in {
@@ -386,7 +385,7 @@ async def test_rejected_replacement_retries_with_a_fresh_identity():
     assert retry.intent.amount == pytest.approx(1.4)
     book.rest((retry,))
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=4), ledger=ledger)
         )
         == ()
@@ -430,7 +429,7 @@ async def test_opposing_strategy_stops_close_only_their_ledger_owner(first, long
         )
         driver._strategy.stop_at = level
         drivers[strategy_id] = driver
-        (stop,) = await driver.on_tick(
+        (stop,) = await driver.on_candle_close(
             fixture._context(venue, book, now, ledger=ledger, store=store)
         )
         stops[strategy_id] = stop
@@ -464,7 +463,7 @@ async def test_opposing_strategy_stops_close_only_their_ledger_owner(first, long
     # The account is netted, while the surviving strategy's ledger is not.
     assert ledger.net(fixture.PAIR) == pytest.approx(-remaining if other == "short" else remaining)
     assert (
-        await drivers[other].on_tick(
+        await drivers[other].on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger, store=store)
         )
         == ()
@@ -500,7 +499,7 @@ async def test_same_direction_strategies_keep_distinct_stop_levels_and_quantitie
             stop_loss_placement="venue",
         )
         driver._strategy.stop_at = level
-        (stop,) = await driver.on_tick(
+        (stop,) = await driver.on_candle_close(
             fixture._context(venue, book, now, ledger=ledger, store=store)
         )
         placed[strategy_id] = stop.intent
@@ -560,7 +559,7 @@ async def test_manual_account_position_does_not_change_strategy_stop_or_external
     assert ledger.external_residual(fixture.PAIR, venue.positions[fixture.PAIR]) == pytest.approx(
         external_quantity
     )
-    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (stop,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     assert stop.intent.side is OrderSide.SELL
     assert stop.intent.amount == pytest.approx(1.0)
     assert not stop.intent.reduce_only
@@ -570,7 +569,7 @@ async def test_manual_account_position_does_not_change_strategy_stop_or_external
     # strategy's one-unit ownership or the stop protecting it.
     venue.positions[fixture.PAIR] = account_position(1.0 - external_quantity)
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
         )
         == ()
@@ -615,7 +614,7 @@ async def test_stop_compares_venue_quantized_price_and_remaining_quantity():
     )
     driver._strategy.stop_at = 90.09
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (first,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (first,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     assert first.intent.price == 90.0
     assert (
         ledger.position(fixture.PAIR, fixture.STRATEGY_ID).get_custom_data("live_venue_stop_level")
@@ -634,7 +633,7 @@ async def test_stop_compares_venue_quantized_price_and_remaining_quantity():
     )
     driver._strategy.stop_at = 90.04
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
         )
         == ()
@@ -649,12 +648,12 @@ async def test_stop_compares_venue_quantized_price_and_remaining_quantity():
         order_id="step-add",
         client_order_id="step-add",
     )
-    (cancel,) = await driver.on_tick(
+    (cancel,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
     )
     assert isinstance(cancel, fixture.CancelOrder)
     book.terminal(cancel.client_order_id, fixture.ExecutionStatus.CANCELED)
-    (replacement,) = await driver.on_tick(
+    (replacement,) = await driver.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=3), ledger=ledger)
     )
     assert replacement.intent.amount == pytest.approx(1.2)
@@ -688,13 +687,13 @@ async def test_restarted_driver_reuses_confirmed_stop_then_replaces_stale_quanti
         return driver
 
     first_driver = await started()
-    (first,) = await first_driver.on_tick(
+    (first,) = await first_driver.on_candle_close(
         fixture._context(venue, book, now, ledger=ledger, store=store)
     )
     book.rest((first,))
     restarted = await started()
     assert (
-        await restarted.on_tick(
+        await restarted.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger, store=store)
         )
         == ()
@@ -714,13 +713,13 @@ async def test_restarted_driver_reuses_confirmed_stop_then_replaces_stale_quanti
     ledger = fixture.LivePositionLedger(store)
     await ledger.restore()
     after_fill_restart = await started()
-    (cancel,) = await after_fill_restart.on_tick(
+    (cancel,) = await after_fill_restart.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger, store=store)
     )
     assert cancel.client_order_id == first.intent.client_order_id
     book.cancel_pending(cancel.client_order_id)
     assert (
-        await after_fill_restart.on_tick(
+        await after_fill_restart.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=3), ledger=ledger, store=store)
         )
         == ()
@@ -729,7 +728,7 @@ async def test_restarted_driver_reuses_confirmed_stop_then_replaces_stale_quanti
     ledger = fixture.LivePositionLedger(store)
     await ledger.restore()
     later_restart = await started()
-    (replacement,) = await later_restart.on_tick(
+    (replacement,) = await later_restart.on_candle_close(
         fixture._context(venue, book, now + timedelta(seconds=4), ledger=ledger, store=store)
     )
     assert replacement.intent.amount == pytest.approx(1.4)
@@ -774,13 +773,13 @@ async def test_first_fill_survives_process_exit_before_the_first_stop_is_submitt
         store=store,
     )
     restarted._strategy.stop_at = 90.0
-    (stop,) = await restarted.on_tick(
+    (stop,) = await restarted.on_candle_close(
         fixture._context(venue, book, now, ledger=ledger, store=store)
     )
     assert stop.intent.amount == pytest.approx(1.0)
     book.rest((stop,))
     assert (
-        await restarted.on_tick(
+        await restarted.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger, store=store)
         )
         == ()
@@ -798,12 +797,12 @@ async def test_fill_during_stop_replacement_is_projected_before_new_stop():
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (initial,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (initial,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     book.rest((initial,))
     driver._strategy.stop_at = 95.0
-    (cancel,) = await driver.on_tick(
-        fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
-    )
+    # The moved stop is answered at the next close.
+    now = venue.now = now + fixture.STEP
+    (cancel,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     assert isinstance(cancel, fixture.CancelOrder)
     book.cancel_pending(cancel.client_order_id)
     book.pending_fill_projection(cancel.client_order_id)
@@ -813,8 +812,8 @@ async def test_fill_during_stop_replacement_is_projected_before_new_stop():
         cumulative_filled_quantity=0.4,
     )
     assert (
-        await driver.on_tick(
-            fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
+        await driver.on_candle_close(
+            fixture._context(venue, book, now + timedelta(seconds=1), ledger=ledger)
         )
         == ()
     )
@@ -829,8 +828,8 @@ async def test_fill_during_stop_replacement_is_projected_before_new_stop():
         client_order_id=initial.intent.client_order_id,
     )
     book._pending_fill_projections.remove(cancel.client_order_id)
-    (replacement,) = await driver.on_tick(
-        fixture._context(venue, book, now + timedelta(seconds=3), ledger=ledger)
+    (replacement,) = await driver.on_candle_close(
+        fixture._context(venue, book, now + timedelta(seconds=2), ledger=ledger)
     )
     assert replacement.intent.amount == pytest.approx(0.6)
     assert replacement.intent.price == 95.0
@@ -860,7 +859,7 @@ async def test_stop_below_venue_minimum_is_reported_without_submission(caplog):
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
-    assert await driver.on_tick(fixture._context(venue, book, now, ledger=ledger)) == ()
+    assert await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger)) == ()
     assert "unprotected" in caplog.text
     assert (
         ledger.position(fixture.PAIR, fixture.STRATEGY_ID).get_custom_data(
@@ -900,11 +899,11 @@ async def _restarted_with_a_recorded_shortfall(*, price: float, minimum: float |
     position.set_custom_data("live_venue_protection_shortfall:vsl", "90:0")
     await store.save_trade(position)
     driver = await fixture._started(
-        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="both"
+        venue, frame, book, strategy_type=HoldWithStop, stop_loss_placement="venue"
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    commands = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    commands = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     return commands, ledger.position(fixture.PAIR, fixture.STRATEGY_ID), now
 
 
@@ -987,7 +986,7 @@ async def test_lot_step_stop_follows_partial_exits_down_to_the_last_lot():
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (stop,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     assert stop.intent.amount == 0.013
 
     for step, remaining in enumerate((0.007, 0.001), start=1):
@@ -1004,10 +1003,10 @@ async def test_lot_step_stop_follows_partial_exits_down_to_the_last_lot():
         )
         assert ledger.position(fixture.PAIR, fixture.STRATEGY_ID).current_amount == remaining
         tick = now + timedelta(seconds=10 * step)
-        (cancel,) = await driver.on_tick(fixture._context(venue, book, tick, ledger=ledger))
+        (cancel,) = await driver.on_candle_close(fixture._context(venue, book, tick, ledger=ledger))
         assert isinstance(cancel, fixture.CancelOrder)
         book.terminal(cancel.client_order_id, fixture.ExecutionStatus.CANCELED)
-        (stop,) = await driver.on_tick(
+        (stop,) = await driver.on_candle_close(
             fixture._context(venue, book, tick + timedelta(seconds=1), ledger=ledger)
         )
         assert isinstance(stop, fixture.SubmitOrder)
@@ -1070,7 +1069,7 @@ async def test_the_venue_stop_covers_a_ledger_amount_a_float_hair_under_a_lot(he
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
-    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (stop,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
 
     assert stop.intent.amount == covered
     assert not stop.intent.reduce_only
@@ -1080,7 +1079,7 @@ async def test_the_venue_stop_covers_a_ledger_amount_a_float_hair_under_a_lot(he
     # The stop it placed is recognised as the one wanted, not replaced every tick.
     book.rest((stop,))
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=10), ledger=ledger)
         )
         == ()
@@ -1115,7 +1114,7 @@ async def test_a_venue_that_rounds_quantities_up_never_gets_a_stop_above_the_hol
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
-    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (stop,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
 
     assert stop.intent.amount == 0.01
 
@@ -1145,7 +1144,7 @@ async def test_a_venue_that_does_not_quantize_gets_the_holding_exactly():
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
 
-    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (stop,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
 
     assert stop.intent.amount == 0.016
 
@@ -1179,7 +1178,7 @@ async def test_a_partly_filled_stop_still_covering_the_holding_is_kept():
     )
     driver._strategy.stop_at = 90.0
     now = frame.index[fixture._EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
-    (stop,) = await driver.on_tick(fixture._context(venue, book, now, ledger=ledger))
+    (stop,) = await driver.on_candle_close(fixture._context(venue, book, now, ledger=ledger))
     assert stop.intent.amount == 0.011
     book.rest((stop,))
     book.partial_fill(stop.intent.client_order_id, 0.001)
@@ -1195,7 +1194,7 @@ async def test_a_partly_filled_stop_still_covering_the_holding_is_kept():
     )
 
     assert (
-        await driver.on_tick(
+        await driver.on_candle_close(
             fixture._context(venue, book, now + timedelta(seconds=10), ledger=ledger)
         )
         == ()

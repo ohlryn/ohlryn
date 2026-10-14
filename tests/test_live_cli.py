@@ -216,7 +216,7 @@ def test_live_run_logs_where_the_bot_document_says(tmp_path: Path, monkeypatch) 
             str(config),
             "--log-level",
             "INFO",
-            "--max-ticks",
+            "--rounds",
             "1",
         ]
     )
@@ -255,7 +255,7 @@ def test_live_run_without_a_manifest_serves_nothing(tmp_path: Path, monkeypatch)
 
     monkeypatch.setattr("ohlryn.server.service.ApiService", _refuse)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
 
 def test_the_manifest_and_the_flags_are_not_mixed(tmp_path: Path, capsys) -> None:
@@ -378,7 +378,7 @@ def test_live_run_refuses_a_split_pair(tmp_path: Path, monkeypatch) -> None:
     strategy, live = _offline_split_run(tmp_path)
 
     exit_code = main(
-        ["live", "run", "--config", str(strategy), "--live", str(live), "--max-ticks", "1"]
+        ["live", "run", "--config", str(strategy), "--live", str(live), "--rounds", "1"]
     )
 
     assert exit_code == 2
@@ -714,7 +714,7 @@ def test_live_doctor_accepts_a_dynamic_universe_without_querying_the_exchange(
     assert "instruments exchange catalog where quote=USDT" in out
     assert "dynamic price streams are bound after the exchange catalog is resolved" in out
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
 
 @pytest.mark.usefixtures("demo_credentials")
@@ -832,3 +832,289 @@ def test_live_doctor_refuses_a_loader_that_does_not_name_a_strategy(
     # Named, with what the workspace does hold, rather than found at a tick.
     assert "could not be loaded" in out
     assert "status: error" in out
+
+
+# -- the safety latch through a running bot ---------------------------------------
+
+
+def _running(tmp_path: Path):
+    """Hold the runtime directory the way a running bot does."""
+
+    from ohlryn.application.live.persistence import RuntimeDirectory
+
+    return RuntimeDirectory(tmp_path / "runtime").acquired()
+
+
+def test_live_safety_writes_the_ledger_directly_when_no_bot_runs(tmp_path: Path, capsys) -> None:
+    from ohlryn.cli import _running_bot_api
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+
+    assert _running_bot_api(tmp_path / "runtime") is None
+
+
+def test_live_safety_halt_goes_through_the_running_bots_api(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A running bot latches the halt itself, cancelling its resting entries in the same moment."""
+
+    import json
+
+    import httpx
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    (tmp_path / "runtime" / "api.json").write_text(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "username_env": "TEST_WEB_USERNAME",
+                "password_env": "TEST_WEB_PASSWORD",
+                "operator_writes": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_WEB_USERNAME", "operator")
+    monkeypatch.setenv("TEST_WEB_PASSWORD", "secret")
+    posted: list[dict] = []
+
+    def post(url, *, json, auth, headers, timeout):
+        posted.append({"url": url, "json": json, "auth": auth})
+        safety = {
+            "artifact_status": "available",
+            "revision": 2,
+            "state": "entry-halted",
+            "incident_id": "abc123",
+            "occurred_at": "2026-10-13T12:00:00+00:00",
+            "trigger": "manual",
+            "source": "operator-api",
+            "reason": json["reason"],
+            "exposure_allowed": False,
+        }
+        return httpx.Response(
+            202,
+            json={
+                "request_id": json["request_id"],
+                "status": "completed",
+                "result": {"outcomes": [], "safety": safety},
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", post)
+
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "halt", "--config", str(config), "--reason", "operator drill"])
+            == 0
+        )
+
+    out = capsys.readouterr().out
+    assert "state: entry-halted" in out
+    assert "source: operator-api" in out
+    (request,) = posted
+    assert request["url"] == "http://127.0.0.1:8765/api/v1/commands"
+    assert request["auth"] == ("operator", "secret")
+    assert request["json"]["action"] == "safety_halt"
+    assert request["json"]["reason"] == "operator drill"
+    # The ledger was the bot's to write, not this command's.
+    assert safety_state(tmp_path / "runtime")["state"] == "running"
+
+
+def test_live_safety_halt_with_a_running_bot_and_no_api_writes_the_ledger_and_says_so(
+    tmp_path: Path, capsys
+) -> None:
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "halt", "--config", str(config), "--reason", "operator drill"])
+            == 0
+        )
+
+    captured = capsys.readouterr()
+    assert "state: entry-halted" in captured.out
+    assert "internal sweep" in captured.err
+    assert safety_state(tmp_path / "runtime")["state"] == "entry-halted"
+
+
+def test_live_safety_halt_without_operator_credentials_writes_the_ledger_anyway(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A halt is never refused for want of a channel; a re-arm, which reopens exposure, is."""
+
+    import json
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    (tmp_path / "runtime" / "api.json").write_text(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "username_env": "TEST_WEB_USERNAME",
+                "password_env": "TEST_WEB_PASSWORD",
+                "operator_writes": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TEST_WEB_USERNAME", raising=False)
+
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "halt", "--config", str(config), "--reason", "operator drill"])
+            == 0
+        )
+    captured = capsys.readouterr()
+    assert "could not be asked to halt" in captured.err and "TEST_WEB_USERNAME" in captured.err
+    assert "state: entry-halted" in captured.out
+    assert safety_state(tmp_path / "runtime")["state"] == "entry-halted"
+
+    incident = safety_state(tmp_path / "runtime")["incident_id"]
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "re-arm", "--config", str(config), "--incident-id", incident])
+            == 2
+        )
+    assert "TEST_WEB_USERNAME" in capsys.readouterr().err
+    assert safety_state(tmp_path / "runtime")["state"] == "entry-halted"
+
+
+def test_live_safety_halt_names_the_request_when_the_bots_receipt_is_malformed(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A completed receipt whose safety state cannot be read is reported with its request id,
+    not as a bare traceback, and the halt still lands in the ledger."""
+
+    import json
+
+    import httpx
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    (tmp_path / "runtime" / "api.json").write_text(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "username_env": "TEST_WEB_USERNAME",
+                "password_env": "TEST_WEB_PASSWORD",
+                "operator_writes": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_WEB_USERNAME", "operator")
+    monkeypatch.setenv("TEST_WEB_PASSWORD", "secret")
+    request_ids: list[str] = []
+
+    def post(url, *, json, auth, headers, timeout):
+        request_ids.append(json["request_id"])
+        safety = {
+            "artifact_status": "available",
+            "revision": 2,
+            "state": "entry-halted",
+            "incident_id": "abc123",
+            "occurred_at": 1760356800,  # an epoch number, not an ISO string
+        }
+        return httpx.Response(
+            202,
+            json={
+                "request_id": json["request_id"],
+                "status": "completed",
+                "result": {"outcomes": [], "safety": safety},
+            },
+            request=httpx.Request("POST", url),
+        )
+
+    monkeypatch.setattr(httpx, "post", post)
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "halt", "--config", str(config), "--reason", "operator drill"])
+            == 0
+        )
+
+    captured = capsys.readouterr()
+    (request_id,) = request_ids
+    assert "safety state is malformed" in captured.err
+    assert request_id in captured.err
+    assert safety_state(tmp_path / "runtime")["state"] == "entry-halted"
+
+
+def test_live_safety_halt_writes_the_ledger_when_the_bots_api_does_not_answer(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    import httpx
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    (tmp_path / "runtime" / "api.json").write_text(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "username_env": "TEST_WEB_USERNAME",
+                "password_env": "TEST_WEB_PASSWORD",
+                "operator_writes": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_WEB_USERNAME", "operator")
+    monkeypatch.setenv("TEST_WEB_PASSWORD", "secret")
+
+    def unreachable(url, **kwargs):
+        raise httpx.ConnectError("connection refused", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", unreachable)
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "halt", "--config", str(config), "--reason", "operator drill"])
+            == 0
+        )
+
+    captured = capsys.readouterr()
+    assert "did not answer" in captured.err
+    assert safety_state(tmp_path / "runtime")["state"] == "entry-halted"

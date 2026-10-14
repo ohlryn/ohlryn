@@ -122,10 +122,12 @@ def _exercise(width, cancel, root, resize=False):
                 os.kill(process.pid, signal.SIGWINCH)
                 # A full refresh paints the new actual pane, not COLUMNS=999.
                 until(
-                    lambda before=before, columns=columns: "\x1b[Hdownload" in captured[before:]
-                    and wcswidth(captured[before:].rsplit("\x1b[H", 1)[-1].split("\r\n", 1)[0])
-                    == columns
-                    and frame_ready(3)
+                    lambda before=before, columns=columns: (
+                        "\x1b[Hdownload" in captured[before:]
+                        and wcswidth(captured[before:].rsplit("\x1b[H", 1)[-1].split("\r\n", 1)[0])
+                        == columns
+                        and frame_ready(3)
+                    )
                 )
                 check_active(3)
         (root / "release-FIRST").touch()

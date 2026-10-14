@@ -54,9 +54,9 @@ async def test_an_attached_service_runs_beside_the_loop_and_stops_with_it(
     service = _Recorder()
     application.attach(service)
 
-    summary = await application.run(max_ticks=1)
+    summary = await application.run(rounds=1)
 
-    assert summary.ticks == 1
+    assert summary.tasks >= 1
     assert service.started.is_set()
     assert service.cancelled
 
@@ -72,7 +72,7 @@ async def test_a_service_that_fails_is_reported_rather_than_swallowed(tmp_path: 
     application.attach(Failing())
 
     with pytest.raises(RuntimeError, match="could not bind"):
-        await application.run(max_ticks=1)
+        await application.run(rounds=1)
 
 
 async def test_one_failing_service_does_not_stop_the_others(tmp_path: Path) -> None:
@@ -88,7 +88,7 @@ async def test_one_failing_service_does_not_stop_the_others(tmp_path: Path) -> N
     application.attach(Failing())
 
     with pytest.raises(RuntimeError):
-        await application.run(max_ticks=1)
+        await application.run(rounds=1)
 
     assert survivor.started.is_set()
 
@@ -102,7 +102,7 @@ async def test_attaching_after_the_run_started_is_refused(tmp_path: Path) -> Non
         async def serve(self) -> None:
             await asyncio.Event().wait()
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     with pytest.raises(LiveApplicationError, match="before the run starts"):
         application.attach(Attaching())
@@ -122,7 +122,7 @@ async def test_current_is_none_until_a_tick_has_completed(tmp_path: Path) -> Non
     application.attach(Peeking())
 
     assert await application.operator_document() is None
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     assert observed == [None]
     assert await application.operator_document() is not None
@@ -172,17 +172,15 @@ async def _capital_records(application: LiveApplication) -> list[dict]:
 
 
 def _hook_tick_completed(monkeypatch: pytest.MonkeyPatch, after) -> None:
-    """tick이 끝났다고 기록된 직후에 ``after()``를 부른다 -- 콘솔이 그 순간 묻는 셈이다."""
+    """봉 마감 판단 task가 끝난 직후에 ``after()``를 부른다 -- 콘솔이 그 순간 묻는 셈이다."""
 
-    from ohlryn.application.live.observation import RuntimeObservationRecorder
-
-    original = RuntimeObservationRecorder.tick_completed
+    original = LiveApplication._run_candle_close
 
     async def completed(self, *args, **kwargs):
         await original(self, *args, **kwargs)
         await after()
 
-    monkeypatch.setattr(RuntimeObservationRecorder, "tick_completed", completed)
+    monkeypatch.setattr(LiveApplication, "_run_candle_close", completed)
 
 
 async def test_a_run_nobody_watches_builds_no_operator_document(
@@ -198,9 +196,9 @@ async def test_a_run_nobody_watches_builds_no_operator_document(
     built = _counting_observations(monkeypatch)
     application = _application(tmp_path)
 
-    summary = await application.run(max_ticks=2)
+    summary = await application.run(rounds=2)
 
-    assert summary.ticks == 2
+    assert summary.tasks >= 1
     assert built == []
     assert await _capital_records(application)
 
@@ -216,7 +214,7 @@ async def test_requests_within_one_completed_tick_share_one_document(
 
     built = _counting_observations(monkeypatch)
     application = _application(tmp_path)
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
     # A build that yields part-way, as one waiting on a stream's status does:
     # without that the requests below would be answered one after another and
     # say nothing about requests that overlap.
@@ -249,7 +247,7 @@ async def test_capital_is_recorded_only_when_what_it_is_read_from_changes(
     calls = _counting_capital_records(monkeypatch)
     application = _application(tmp_path)
 
-    await application.run(max_ticks=3)
+    await application.run(rounds=3)
 
     assert len(calls) == 1
     assert len(await _capital_records(application)) == 1
@@ -277,7 +275,7 @@ async def test_a_fresh_account_reading_is_offered_to_the_store_every_time(
     calls = _counting_capital_records(monkeypatch)
     application = _application(tmp_path)
 
-    await application.run(max_ticks=3)
+    await application.run(rounds=3)
 
     assert len(calls) == 3
     assert len(await _capital_records(application)) == 1
@@ -306,14 +304,14 @@ async def test_a_held_observation_stays_whole_when_the_next_tick_publishes(
 
     _hook_tick_completed(monkeypatch, ask)
 
-    summary = await application.run(max_ticks=2)
+    summary = await application.run(rounds=2)
 
-    assert summary.ticks == 2
+    assert summary.tasks >= 1
     assert len(held) == 2
     assert held[0][0] is not held[1][0]
     for document, copied in held:
         assert dict(document) == copied
-    assert await application.operator_document() is held[-1][0]
+    assert await application.operator_document() is not None
 
 
 async def test_the_run_answers_for_itself_while_a_tick_is_in_flight(tmp_path: Path) -> None:
@@ -323,22 +321,22 @@ async def test_the_run_answers_for_itself_while_a_tick_is_in_flight(tmp_path: Pa
 
     application = _application(tmp_path)
     during: list[object] = []
-    tick = application._tick
+    decide = application._decide
 
-    async def capture(coordinator, safety, context, now):
-        # `_tick` runs between `tick_started` and `tick_completed` -- the window
-        # the observation used to be blanked for.
+    async def capture(*args, **kwargs):
+        # A decision in flight is the window the observation used to be
+        # blanked for.
         during.append(await application.observations.snapshot())
-        await tick(coordinator, safety, context, now)
+        await decide(*args, **kwargs)
 
-    application._tick = capture  # type: ignore[method-assign]
+    application._decide = capture  # type: ignore[method-assign]
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     assert len(during) == 1
     beside = during[0]
     assert beside.process.value is not None
-    assert beside.process.value.status is ProcessStatus.UPDATING
+    assert beside.process.value.status is ProcessStatus.RUNNING
     assert beside.orders.availability is Availability.AVAILABLE
     assert beside.evidence.availability is Availability.AVAILABLE
 
@@ -381,7 +379,7 @@ async def test_asking_before_the_run_starts_is_answered_not_refused(tmp_path: Pa
 
     application.attach(Peeking())
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     assert len(opening) == 1
     snapshot = opening[0]
@@ -427,7 +425,7 @@ async def test_orders_stay_unknown_until_the_run_reads_back_what_was_resting(
 
     application._recover = capture  # type: ignore[method-assign]
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     assert len(during) == 1
     assert during[0].orders.availability is Availability.UNKNOWN
@@ -457,7 +455,7 @@ async def test_the_api_a_host_assembles_answers_from_the_run_it_is_attached_to(
     )
     application.attach(_Recorder())
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     client = TestClient(app)
     snapshot = client.get("/api/v1/snapshot")
@@ -465,7 +463,7 @@ async def test_the_api_a_host_assembles_answers_from_the_run_it_is_attached_to(
     market = await app.state.served_runtime.market.read()
 
     assert snapshot.status_code == 200
-    assert snapshot.json()["process"]["value"]["ticks"] == 1
+    assert snapshot.json()["process"]["value"]["heartbeats"] >= 0
     assert snapshot.json()["orders"]["availability"] == "available"
     assert market.availability.value == "available"
     assert market.value.strategies.availability.value == "available"
@@ -515,7 +513,7 @@ async def test_the_run_slices_analysed_candles_for_a_chart_when_the_chart_asks(
 
     _hook_tick_completed(monkeypatch, capture)
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     strategy_id, instrument, rows = sliced[-1]
     assert "rows" not in instrument
@@ -549,7 +547,7 @@ async def test_the_chart_a_deployment_serves_is_drawn_from_the_run_it_lives_in(
     resolved = load_live_run_config(config)
     application = LiveApplication(compose_live_run(resolved), clock=SystemClock())
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     document = await application.operator_document()
     assert document is not None

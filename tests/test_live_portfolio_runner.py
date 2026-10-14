@@ -6,6 +6,8 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 from _live_driver_fixtures import MemoryEventSink, MemoryRepository
+from _live_rounds import tick as _tick
+from _live_rounds import wait_for_fills as _wait_for_fills
 from _safety_state import write_running_safety
 from test_live_portfolio import PAIRS, PortfolioVenue, Run
 from test_live_runner import _enabled_config
@@ -13,7 +15,7 @@ from test_live_runner import _enabled_config
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.position_ledger import LedgerFedSink
-from ohlryn.application.live.runner import AccountObservation, LiveApplication
+from ohlryn.application.live.runner import LiveApplication
 from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.live import LiveExecutionCoordinator, OrderStatus
 
@@ -25,16 +27,14 @@ async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strateg
     for i in range(10):
         await run.seed(f"OLD{i}/USDT:USDT", 1)
     await run.start()
-    ordinary = SimpleNamespace(strategy_id="ordinary", on_tick=AsyncMock(return_value=()))
+    ordinary = SimpleNamespace(strategy_id="ordinary", on_candle_close=AsyncMock(return_value=()))
     composition = replace(
         compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
         venue=run.venue,
         strategies=(run.driver, ordinary),
     )
     app = LiveApplication(composition, clock=run.clock)
-    monkeypatch.setattr(
-        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-    )
+    app._audit_ok = True
     run.coordinator = LiveExecutionCoordinator(
         run.venue,
         MemoryRepository(),
@@ -45,10 +45,10 @@ async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strateg
     )
     write_running_safety(tmp_path / "safety")
     safety = LedgerSafetyRepository(tmp_path / "safety")
-    await app._tick(run.coordinator, safety, run.context(), run.now)
+    await _tick(app, run.coordinator, safety, run.context(), run.now)
     assert len(run.venue.orders) == 10
     assert all(o.side.value == "SELL" for o in run.venue.orders.values())
-    assert ordinary.on_tick.call_count == 1
+    assert ordinary.on_candle_close.call_count == 1
     closes = list(run.venue.orders.values())
     for order in closes[:-1]:
         filled = replace(
@@ -80,7 +80,7 @@ async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strateg
         return result
 
     monkeypatch.setattr(run.venue, "create_order", observe_submission)
-    waiter = asyncio.create_task(app._wait_for_fills(run.coordinator, safety, run.context(), 5.0))
+    waiter = asyncio.create_task(_wait_for_fills(app, run.coordinator, safety, run.context(), 5.0))
     run.venue._apply_fill(order.symbol, order.side, order.orig_qty, 100)
     await run.coordinator.on_exchange_update(filled)
     await run.coordinator.on_exchange_update(filled)  # repeated WS/REST evidence
@@ -91,7 +91,7 @@ async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strateg
         await waiter
     assert len(run.venue.orders) == 20
     assert {o.symbol for o in list(run.venue.orders.values())[10:]} == set(PAIRS)
-    assert ordinary.on_tick.call_count == 1
+    assert ordinary.on_candle_close.call_count == 1
     assert run.driver._portfolio.state["status"] == "RUNNING"
     await app._resume_portfolios(run.coordinator, safety, run.context())
     assert len(run.venue.orders) == 20
@@ -109,13 +109,11 @@ async def test_ack_only_portfolio_entries_respect_reserved_position_slots(
     )
     app = LiveApplication(composition, clock=run.clock)
     app._safety_limits = {"portfolio": {"max_open_positions": 1}}
-    monkeypatch.setattr(
-        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-    )
+    app._audit_ok = True
     write_running_safety(tmp_path / "safety")
     safety = LedgerSafetyRepository(tmp_path / "safety")
     for _ in range(3):
-        await app._tick(run.coordinator, safety, run.context(), run.now)
+        await _tick(app, run.coordinator, safety, run.context(), run.now)
     assert len(run.venue.orders) == 1
     assert run.driver._portfolio.state["status"] == "INCOMPLETE"
     assert run.driver._portfolio.state["progress"]["unsent"] == 9
@@ -126,7 +124,7 @@ async def test_portfolio_resume_preserves_calendar_admission(monkeypatch):
     await run.start()
     await run.tick()
     monkeypatch.setattr("ohlryn.application.live.driver.is_order_eligible", lambda *args: False)
-    assert await run.driver.on_tick(run.context()) == ()
+    assert await run.driver.on_candle_close(run.context()) == ()
     assert await run.driver.resume_portfolio(run.context()) == ()
     assert run.venue.orders == {}
 
@@ -154,9 +152,7 @@ async def test_failed_ledger_projection_never_wakes_or_advances_the_phase(
         strategies=(run.driver,),
     )
     app = LiveApplication(composition, clock=run.clock)
-    monkeypatch.setattr(
-        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-    )
+    app._audit_ok = True
     run.coordinator = LiveExecutionCoordinator(
         run.venue,
         MemoryRepository(),
@@ -167,14 +163,14 @@ async def test_failed_ledger_projection_never_wakes_or_advances_the_phase(
     )
     write_running_safety(tmp_path / "safety")
     safety = LedgerSafetyRepository(tmp_path / "safety")
-    await app._tick(run.coordinator, safety, run.context(), run.now)
+    await _tick(app, run.coordinator, safety, run.context(), run.now)
     assert len(run.venue.orders) == 1
     assert not app._portfolio_resume_ids
     assert run.driver._portfolio.state["phase"] == "CLOSE"
     assert run.coordinator.has_pending_fill_projection(next(iter(run.venue.orders)))
     await app._resume_portfolios(run.coordinator, safety, run.context())
     assert len(run.venue.orders) == 1
-    await app._tick(run.coordinator, safety, run.context(), run.now)
+    await _tick(app, run.coordinator, safety, run.context(), run.now)
     await app._resume_portfolios(run.coordinator, safety, run.context())
     assert len(run.venue.orders) == 11
     assert run.driver._portfolio.state["status"] == "COMPLETE"
@@ -187,16 +183,14 @@ async def test_terminal_signals_during_checkpoint_save_are_consumed_without_idle
 
     run = Run(PortfolioVenue(defer_fills=True))
     await run.start()
-    ordinary = SimpleNamespace(strategy_id="ordinary", on_tick=AsyncMock(return_value=()))
+    ordinary = SimpleNamespace(strategy_id="ordinary", on_candle_close=AsyncMock(return_value=()))
     composition = replace(
         compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
         venue=run.venue,
         strategies=(run.driver, ordinary),
     )
     app = LiveApplication(composition, clock=run.clock)
-    monkeypatch.setattr(
-        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-    )
+    app._audit_ok = True
     run.coordinator = LiveExecutionCoordinator(
         run.venue,
         MemoryRepository(),
@@ -217,7 +211,9 @@ async def test_terminal_signals_during_checkpoint_save_are_consumed_without_idle
     )
     run.venue.orders[first.client_order_id] = partial
     await run.coordinator.on_exchange_update(partial)
-    await run.driver.on_tick(run.context())  # pending metadata already reflects this first signal
+    await run.driver.on_candle_close(
+        run.context()
+    )  # pending metadata already reflects this first signal
     save = run.store.set_kv_many
     injected = False
 
@@ -251,9 +247,9 @@ async def test_terminal_signals_during_checkpoint_save_are_consumed_without_idle
 
     monkeypatch.setattr(app, "_resume_portfolios", counted)
     await app._resume_portfolios(run.coordinator, safety, run.context())
-    await app._wait_for_fills(run.coordinator, safety, run.context(), 0.02)
+    await _wait_for_fills(app, run.coordinator, safety, run.context(), 0.02)
     assert calls <= 2
     assert run.driver._portfolio.state["status"] == "COMPLETE"
-    assert not app._portfolio_resume_ids and not app._fill_wake.is_set()
+    assert not app._portfolio_resume_ids and not app._scheduler.has_events
     assert len(run.venue.orders) == 10
-    assert ordinary.on_tick.call_count == 0
+    assert ordinary.on_candle_close.call_count == 0

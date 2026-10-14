@@ -411,7 +411,7 @@ async def test_terminal_fill_reconcile_intent_survives_restart_and_publishes_act
     runtime.mkdir()
     filled_at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
     recorder = RuntimeObservationRecorder(run_id="cost-tracer")
-    await recorder.started(at=filled_at, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=filled_at, orders_enabled=False, heartbeat_interval_seconds=30)
 
     path = runtime / "trades.db"
     first_store = SqliteTradeStore(path)
@@ -497,7 +497,7 @@ async def test_exchange_confirmed_zero_commission_is_available_not_unknown(tmp_p
     runtime.mkdir()
     at = datetime(2026, 8, 29, 3, 0, tzinfo=UTC)
     recorder = RuntimeObservationRecorder(run_id="known-zero")
-    await recorder.started(at=at, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=at, orders_enabled=False, heartbeat_interval_seconds=30)
     store = SqliteTradeStore(runtime / "trades.db")
     await _one_terminal_fill(store, at=at)
     costs = LiveCostLedger(store, ZeroExecutionLedger(), commission_delay=timedelta())

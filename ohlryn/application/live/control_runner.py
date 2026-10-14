@@ -13,14 +13,14 @@ from typing import Any, Protocol
 
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
-from ohlryn.application.live.safety import LedgerSafetyRepository
-from ohlryn.application.live.tick import (
+from ohlryn.application.live.handler import (
     CancelOrder,
     LiveContext,
+    LiveHandler,
     OrderCommand,
     SubmitOrder,
-    TickHandler,
 )
+from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.live import (
     DefinitiveOrderRejection,
     ExecutionOrderRole,
@@ -65,7 +65,7 @@ class UndeclaredOwner:
     the coordinator still attribute it to that ID, and no declared strategy may
     touch it. This owner exists only so an operator can take that risk off in
     the owner's own name -- a cancel, or a decrease the ledger books against
-    the owner's trade. It never ticks and never sizes an increase.
+    the owner's trade. It is never asked to decide and never sizes an increase.
     """
 
     strategy_id: str
@@ -82,7 +82,7 @@ class OperatorControl:
     def __init__(
         self,
         store: ControlStore,
-        strategies: Sequence[TickHandler],
+        strategies: Sequence[LiveHandler],
         coordinator: LiveExecutionCoordinator,
         route: Route,
         limits: Limits,
@@ -123,7 +123,7 @@ class OperatorControl:
         """Carry out one accepted command now, or refuse it now.
 
         Called by the request that accepted it, in this process, rather than
-        left in the inbox for the next tick: the inbox records the command and
+        left in the inbox for a later moment: the inbox records the command and
         its receipt; it is not a queue. A command that cannot be carried out
         now is refused with the reason, never kept to run later.
         """

@@ -447,7 +447,7 @@ async def test_the_driver_hands_the_monitor_only_each_instruments_last_closed_ca
     from ohlryn.data.timeframes import parse_timeframe
 
     observed = []
-    original = LiveStrategyDriver.on_tick
+    original = LiveStrategyDriver.on_candle_close
 
     async def capture(self, context):
         commands = await original(self, context)
@@ -459,7 +459,7 @@ async def test_the_driver_hands_the_monitor_only_each_instruments_last_closed_ca
         observed.append((self.monitor_market_state(), retained))
         return commands
 
-    monkeypatch.setattr(LiveStrategyDriver, "on_tick", capture)
+    monkeypatch.setattr(LiveStrategyDriver, "on_candle_close", capture)
     await _drive()
 
     state, retained = observed[-1]

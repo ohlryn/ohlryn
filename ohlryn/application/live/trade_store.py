@@ -1485,10 +1485,10 @@ class SqliteTradeStore:
     async def record_capital(self, observation: Mapping[str, Any]) -> None:
         """Append one reading of the account, unless it says what the last one said.
 
-        An account answers the same thing most ticks and `captured_at` is the
-        key, so storing every reading wrote the previous row again under a new
-        time -- on a five-second tick that is over seventeen thousand rows a
-        day, nearly all of them copies. What the series is for is the shape of
+        An account answers the same thing on most readings and `captured_at` is
+        the key, so storing every reading wrote the previous row again under a
+        new time -- read every five seconds that is over seventeen thousand
+        rows a day, nearly all of them copies. What the series is for is the shape of
         the account over time, and a repeated value adds no shape.
         """
 

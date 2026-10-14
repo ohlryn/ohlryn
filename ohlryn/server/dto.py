@@ -33,11 +33,11 @@ class ObservationValueDTO[V](_DTO):
 class ProcessDTO(_DTO):
     status: str
     started_at: datetime
-    last_tick_at: datetime | None
+    last_heartbeat_at: datetime | None
     stopped_at: datetime | None
     orders_enabled: bool
-    tick_interval_seconds: float
-    ticks: int
+    heartbeat_interval_seconds: float
+    heartbeats: int
     order_mode: Literal["disabled", "paper", "enabled"]
 
 

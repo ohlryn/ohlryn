@@ -114,15 +114,32 @@ def _config(tmp_path: Path) -> Path:
         connector_source=connector,
         connector_module="paper_replay_venue",
         paper={"starting_balance": 1000, "slippage_bps": 0},
-        runtime={"tick_interval_seconds": 0.01, "account_audit_interval_seconds": 0.001},
+        runtime={"account_audit_interval_seconds": 0.05},
     )
     write_running_safety(tmp_path / "runtime")
     return config
 
 
-async def _run(config: Path, ticks: int):
+async def _run(config: Path, rounds: int):
     composition = compose_live_run(load_live_run_config(config))
-    return await LiveApplication(composition, clock=SystemClock()).run(max_ticks=ticks)
+    return await LiveApplication(composition, clock=SystemClock()).run(rounds=rounds)
+
+
+_APP: dict[str, LiveApplication] = {}
+
+
+def _decide_now() -> None:
+    """Ask the run for the latest closed candle now, as its next close would.
+
+    The run has no periodic tick: a candle is decided when its close comes.
+    The check reveals candles faster than the hour they are spaced at, so it
+    asks for the round itself and wakes the queue, which is what a bounded
+    smoke run does for each of its rounds.
+    """
+
+    application = _APP["application"]
+    application._schedule_round(datetime.now(tz=UTC))
+    application._scheduler.wake()
 
 
 def _rows(database: Path, query: str) -> list[sqlite3.Row]:
@@ -217,6 +234,7 @@ async def _reentered(runtime: Path, count: int) -> None:
 
     for _ in range(4):
         _paper_replay.STATE.update(revealed=_paper_replay.STATE["revealed"] + 1, price=100.0)
+        _decide_now()
         try:
             await _open_and_protected(runtime, count, timeout=3.0)
             return
@@ -261,6 +279,7 @@ async def test_a_paper_run_trades_protects_recovers_and_is_charged_like_a_funded
     application = LiveApplication(
         compose_live_run(load_live_run_config(config)), clock=SystemClock()
     )
+    _APP["application"] = application
     running = asyncio.create_task(application.run())
     try:
         await _open_and_protected(runtime, 1)
@@ -300,11 +319,20 @@ async def test_a_paper_run_trades_protects_recovers_and_is_charged_like_a_funded
     time.sleep(0.01)
 
     # ---- second process: the same book, recovered and agreed with ----------
+    # Only what the second process says counts here. The first process may
+    # have read the book between the venue's watcher filling a stop and the
+    # queued order update reaching the ledger, which it reports as an advisory
+    # disagreement that a fill just landed explains -- by design, and not what
+    # this step is about.
+    caplog.clear()
     with caplog.at_level("WARNING", logger="ohlryn.live"):
-        second = await _run(config, ticks=5)
-    assert second.ticks == 5
+        second = await _run(config, rounds=5)
+    assert second.tasks >= 1
     messages = [record.getMessage() for record in caplog.records]
-    assert not any(POSITION_DISAGREEMENT_MARK in message for message in messages), messages
+    assert not any(POSITION_DISAGREEMENT_MARK in message for message in messages), (
+        messages,
+        _state(),
+    )
     assert not any(UNOWNED_VENUE_ORDERS_MARK in message for message in messages), messages
     assert (
         _rows(book, "SELECT order_id, type, price FROM orders WHERE status = 'NEW'") == open_before

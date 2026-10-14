@@ -67,7 +67,7 @@ class StrategyDecreaseAdmission:
     `decrease_sizing`): one that would leave a remainder too small to close on
     its own takes the remainder too, and one the venue would refuse is not sent
     but reported once -- sent anyway it is refused, and the driver asks again
-    under a new id on every tick. The account net is read for one decision
+    under a new id on every decision. The account net is read for one decision
     only: whether an order below the minimum order value may go reduce-only,
     which the venue exempts from that minimum.
     """
@@ -84,11 +84,11 @@ class StrategyDecreaseAdmission:
         self._coordinator = coordinator
         self._venue = venue
         # The last shortfall reported per (instrument, strategy), so one that
-        # stays the same is logged once rather than every tick.
+        # stays the same is logged once rather than every decision.
         self._reported: dict[tuple[str, str], str] = {}
         # The latest refused decrease per (instrument, strategy). Only the one
         # just asked for is ever looked up, and the driver asks under a new id
-        # every tick, so older ones are not kept.
+        # every decision, so older ones are not kept.
         self._shortfalls: dict[tuple[str, str], tuple[str, Shortfall]] = {}
         self._ledger = ledger
         self._instrument_symbols = instrument_symbols

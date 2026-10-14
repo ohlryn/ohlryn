@@ -7,10 +7,14 @@ without a shutdown path that has to guess which attributes exist yet. The same
 stack unwinds a normal stop and a signal, so there is one teardown rather than
 three that drift apart.
 
-What a tick is: the coordinator reconciles the orders it manages, then each
-strategy is asked what it wants done, and what it answers is routed through the
-coordinator. A strategy that raises loses its tick and nothing else -- one
-strategy's bad afternoon is not a reason to stop managing another's orders.
+There is no periodic tick. Everything with a moment of its own -- a candle
+closing, a lead window opening, an order's deadline, a refused entry's retry,
+the account audit -- is a timer, and everything without one -- a pushed price,
+a fill, an operator's command, the safety latch closing -- is an event. All of
+them go through one serial queue (`schedule.py`), most urgent first, so no two
+of them touch the coordinator or the ledger at once. A strategy that raises
+loses that turn and nothing else -- one strategy's bad afternoon is not a
+reason to stop managing another's orders.
 """
 
 from __future__ import annotations
@@ -20,10 +24,18 @@ import logging
 import os
 import signal
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Hashable,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol, cast
@@ -45,6 +57,7 @@ from ohlryn.application.live.control_runner import (
 from ohlryn.application.live.cost_ledger import LiveCostLedger
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
 from ohlryn.application.live.doctor import describe
+from ohlryn.application.live.driver import CANDLE_CLOSE_GRACE
 from ohlryn.application.live.errors import (
     LiveApplicationError,
     LiveConfigError,
@@ -53,6 +66,17 @@ from ohlryn.application.live.errors import (
     SafetyControlError,
 )
 from ohlryn.application.live.grid_state import prepared_grid_intent
+from ohlryn.application.live.handler import (
+    CancelOrder,
+    LeadingHandler,
+    LiveContext,
+    LiveHandler,
+    LiveOrderBook,
+    OrderCommand,
+    PortfolioHandler,
+    ProtectingHandler,
+    SubmitOrder,
+)
 from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
 from ohlryn.application.live.monitoring import (
     MonitorStrategy,
@@ -84,23 +108,14 @@ from ohlryn.application.live.persistence import (
 from ohlryn.application.live.plugins import call_plugin, plugin_path
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.runtime_logs import configure_runtime_logging
-from ohlryn.application.live.safety import LedgerSafetyRepository
+from ohlryn.application.live.safety import LedgerSafetyRepository, SafetyTransitionError
+from ohlryn.application.live.schedule import LiveScheduler, Priority, Run
 from ohlryn.application.live.streams import (
     MarkPriceCache,
     StreamedFills,
     StreamedPrices,
     market_stream_binding,
     order_stream_binding,
-)
-from ohlryn.application.live.tick import (
-    CancelOrder,
-    LiveContext,
-    LiveOrderBook,
-    OrderCommand,
-    PortfolioTickHandler,
-    ProtectingTickHandler,
-    SubmitOrder,
-    TickHandler,
 )
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
@@ -121,6 +136,7 @@ from ohlryn.live import (
     InvalidClientOrderIdentity,
     LiveExecutionCoordinator,
     MarginMode,
+    MarkPrice,
     OrderIntent,
     OrderSide,
     PositionReconciliationKind,
@@ -172,27 +188,39 @@ _MIN_SECONDS_BETWEEN_FORCED_AUDITS: float = 10.0
 #: healthy -- the monitor's own default.
 _MONITOR_ACCOUNT_INTERVAL = timedelta(minutes=1)
 
-#: How far past a lead window's opening a tick is woken, so that a timer firing
-#: a little early still starts it inside the window rather than just before it.
-_LEAD_WAKE_MARGIN_SECONDS = 0.05
+_RATE_LIMIT_OBSERVATION_STAND_DOWN_DELTA = timedelta(seconds=_RATE_LIMIT_OBSERVATION_STAND_DOWN)
+
+#: How often the run sweeps its own schedule: says it is alive, and looks for a
+#: moment it should have had a timer for and has not. A constant rather than a
+#: setting, because a healthy run finds nothing on any cadence, and what it
+#: finds is a defect to be fixed rather than a dial to be turned.
+SWEEP_INTERVAL = timedelta(seconds=30)
+#: How far past its moment an item has to be before the sweep calls it overdue.
+#: A timer registered a moment ago for a moment just passed is running next.
+SWEEP_TOLERANCE = timedelta(seconds=5)
+#: The least time between two looks at the registered levels on a busy price
+#: stream. The queue picks the most urgent due task after every task, and a
+#: watch posted on every message would be due again before any decision was.
+PRICE_WATCH_SPACING = timedelta(milliseconds=250)
+#: How many one-second re-deliveries a settled order whose fill is still in the
+#: outbox is given before its strategy is no longer told.
+SETTLE_REDELIVERY_LIMIT = 60
+#: How often the registered levels are held against a fetched price on a venue
+#: that pushes none. The one cadence left that is a poll, and only there.
+PRICE_POLL_INTERVAL = timedelta(seconds=5)
+#: The least time before the coordinator is asked again about what is due. An
+#: order whose look cannot settle it is due again at once, and this is what
+#: keeps that from being a loop.
+COORDINATOR_FLOOR = timedelta(seconds=1)
+#: The longest the screen's account and quotes go between captures.
+MONITOR_INTERVAL_CEILING = timedelta(minutes=1)
 
 
 class AccountObservation(Enum):
-    """What this tick learned by asking the venue about the account.
-
-    Three states because two consumers want different halves of the answer.
-    Whether a tick may *admit new action* turns on having looked; whether it
-    may run its *defensive* path turns on nothing having gone wrong. A venue
-    that was merely busy separates those two for the first time, which a
-    boolean cannot say.
-    """
+    """What one account audit learned by asking the venue."""
 
     #: The venue answered and the evidence was applied.
     FRESH = "fresh"
-    #: The audit was not due. Nothing was asked because the last reading is
-    #: still inside its interval, which is the ordinary state of most ticks
-    #: once the audit has its own cadence.
-    NOT_DUE = "not-due"
     #: The venue refused for request rate, or the run is standing down from an
     #: earlier such refusal. Nothing is wrong; nothing was looked at either.
     DEFERRED = "deferred"
@@ -216,7 +244,8 @@ def _unprojected_fill(coordinator: LiveExecutionCoordinator) -> Callable[[str], 
 class LiveRunSummary:
     """What one finished process did, for the line it prints on the way out."""
 
-    ticks: int
+    #: How many scheduled tasks the run carried out.
+    tasks: int
     submitted: int
     cancelled: int
     suppressed: int
@@ -237,7 +266,7 @@ async def run_live_application(
     attach: Callable[[LiveApplication], Iterable[AttachedService]] | None = None,
     runtime_directory: Path | None = None,
     workspace: Path | None = None,
-    max_ticks: int | None = None,
+    rounds: int | None = None,
     clock: Clock | None = None,
 ) -> int:
     """Assemble, open, drive and close one live process.
@@ -298,14 +327,14 @@ async def run_live_application(
             if diagnostics is not None:
                 diagnostics.start_snapshots()
 
-        summary = await application.run(max_ticks=max_ticks, on_ready=ready)
+        summary = await application.run(rounds=rounds, on_ready=ready)
     finally:
         if diagnostics is not None:
             diagnostics.stop()
     if summary.unmanaged_orders:
         print(f"unmanaged orders observed and left untouched: {summary.unmanaged_orders}")
     print(
-        f"stopped after {summary.ticks} tick{'' if summary.ticks == 1 else 's'}: "
+        f"stopped after {summary.tasks} task{'' if summary.tasks == 1 else 's'}: "
         f"{summary.submitted} submitted, {summary.cancelled} cancelled, "
         f"{summary.suppressed} suppressed, {summary.refused} refused, "
         f"{summary.breached} over a stated limit"
@@ -318,10 +347,10 @@ async def run_live_application(
     return 1 if summary.refused else 0
 
 
-def _sizing_leverage(handler: TickHandler) -> float:
+def _sizing_leverage(handler: LiveHandler) -> float:
     """What one handler sizes at, or 1x where it does not say.
 
-    Read the way :attr:`TickHandler.decision_retention` is read: the protocol
+    Read the way :attr:`LiveHandler.decision_retention` is read: the protocol
     declares it and a handler this package did not write may not have it.
     Unstated means unlevered, which is the conservative reading -- an account
     left at 1x posts more margin than one levered, never less.
@@ -340,8 +369,8 @@ class _RunMarketSource:
     able to say "nothing observed yet" rather than assume the recorder exists.
 
     The run reads through this too. Its operator projection used to parse back
-    the document it had just written, on every tick. It now sees the object the
-    capture produced -- the same value it was getting, and none of the work.
+    the document it had just written. It now sees the object the capture
+    produced -- the same value it was getting, and none of the work.
     """
 
     __slots__ = ("_recorder",)
@@ -414,14 +443,18 @@ class LiveApplication:
         # protocol a strategy sees, and the account's capital is not something
         # a strategy writes.
         self._trade_store: SqliteTradeStore | None = None
-        # How many ticks this run has completed, and the operator document
-        # built for the count it was built at. The document is built when the
-        # console asks rather than by the tick, and each build is a new mapping
-        # rather than an edit of the last, so whatever a slow reader is
+        # The one queue every timer and event goes through, and the clock it
+        # reads. Made here so a check can register and run work without
+        # opening a venue.
+        self._scheduler = LiveScheduler(lambda: self._clock.now())
+        # How many tasks have changed this run's state, and the operator
+        # document built at the count it was built at. The document is built
+        # when the console asks rather than by a task, and each build is a new
+        # mapping rather than an edit of the last, so whatever a slow reader is
         # part-way through serialising stays the answer it started from. The
         # lock makes the endpoints a screen asks for together wait on one
         # build instead of each starting their own.
-        self._completed_ticks = 0
+        self._revision = 0
         self._document: tuple[int, Mapping[str, Any]] | None = None
         self._document_lock = asyncio.Lock()
         # What the capital history was last recorded from: the monitor's
@@ -451,17 +484,26 @@ class LiveApplication:
         # Strategy and operator increases alike: see `_apply_commands`.
         self._increase_admission = asyncio.Lock()
         self._stopping = asyncio.Event()
-        self._fill_wake = asyncio.Event()
         self._portfolio_resume_ids: set[str] = set()
         # (strategy, instrument) pairs whose position grew since its stop and
-        # target were last reconciled. Filled from the fill projection, drained by the
-        # drive loop alone -- see `_protect_filled`.
+        # target were last reconciled. Filled from the fill projection, drained
+        # by the queue alone -- see `_protect_filled`.
         self._protection_due: set[tuple[str, str]] = set()
-        # When the drive loop last started a tick, whatever that tick then did.
-        self._tick_started_at: datetime | None = None
-        # The close of the lead window the last tick fell in, and whether that
-        # window held routine venue reads back. See `_holds_routine_reads`.
-        self._read_window: tuple[datetime, bool] | None = None
+        self._settle_redeliveries: dict[str, int] = {}
+        # What the queue's tasks need and the run opens along the way.
+        self._safety: LedgerSafetyRepository | None = None
+        self._costs: LiveCostLedger | None = None
+        # The earliest the price watch may look again; see `_prices_moved`.
+        self._price_watch_after = datetime.min.replace(tzinfo=UTC)
+        self._order_update_sequence = 0
+        # How each strategy's last decision of each kind was timed, for the
+        # operator document and the log: scheduled, started, decided, sent.
+        self._decision_timings: dict[tuple[str, str], dict[str, Any]] = {}
+        # Overdue items the sweep found and ran. Zero on a healthy run.
+        self._sweep_recovered = 0
+        # The safety incident this run last converged on, so the sweep does
+        # not cancel the same entry orders every half minute.
+        self._converged_incident: str | None = None
         self._submitted = 0
         self._cancelled = 0
         self._suppressed = 0
@@ -478,13 +520,16 @@ class LiveApplication:
         # long "the venue was busy" may go on being the answer.
         self._account_observation_stand_downs = 0
         # When the account was last audited against the venue, on the monotonic
-        # clock. `None` is "never", which is why the first tick audits.
+        # clock. `None` is "never".
         self._account_audited_at: float | None = None
-        # The order stream's socket count when the audit last ran. A change
-        # means the socket was replaced, and the gap it left is precisely the
-        # fills nobody pushed -- so the audit that covers it cannot wait for
-        # its interval.
+        # The order stream's socket count the last full reconciliation
+        # covered. A different count now means the socket was replaced, and
+        # the gap it left is precisely the fills nobody pushed.
         self._account_audited_stream_epoch: int | None = None
+        # Whether the last account audit succeeded. What a run without an
+        # order stream answers "may I add exposure" from. True until the first
+        # audit says otherwise: startup reconciles before anything routes.
+        self._audit_ok = True
         # When the venue's open-order book was last read, on the monotonic
         # clock. Separate from the account audit because the two have different
         # floors: positions are read every audit for the funding evidence they
@@ -492,7 +537,7 @@ class LiveApplication:
         # safety-net cadence while the stream is healthy.
         self._orders_audited_at: float | None = None
         # Set by the order stream when an order this run did not place moves on
-        # the account; the next tick reads the order book instead of waiting.
+        # the account; the next audit reads the order book instead of waiting.
         self._order_audit_requested = False
         self._order_command_refusal_streak = 0
         self._external_order_ids: set[tuple[str, str, str]] = set()
@@ -511,9 +556,6 @@ class LiveApplication:
         self._announced_mismatches: dict[str, tuple[float, float]] = {}
         # Where state alerts go; bound once the run's notifier is open.
         self._state_notifier: Notifier | None = None
-        # Commands are routed only after startup recovery; each tick replaces
-        # this with the result of its account/order observation.
-        self._exposure_reconciliation_ready = True
         self._logged_position_evidence: dict[str, tuple[object, ...]] = {}
         # What undeclared strategy IDs were last reported as owning, so an
         # audit repeats the alarm only when something new is left behind.
@@ -531,7 +573,7 @@ class LiveApplication:
         }
 
     def stop(self) -> None:
-        """Ask the loop to finish the tick it is on and unwind."""
+        """Ask the queue to finish the task it is on and unwind."""
 
         self._stopping.set()
 
@@ -548,42 +590,41 @@ class LiveApplication:
         self._services.append(service)
 
     async def operator_document(self) -> Mapping[str, Any] | None:
-        """The operator document, built when first asked after each completed tick.
+        """The operator document, built when first asked after each task that changed state.
 
-        ``None`` is the honest answer for a process that has not finished a
-        tick; substituting an empty document here would make "nothing has been
+        ``None`` is the honest answer for a process that has not run a task;
+        substituting an empty document here would make "nothing has been
         observed yet" indistinguishable from "there is nothing to observe".
 
-        The tick used to build this at its end, every tick, for a reader that
-        was once another process reading a file. The only reader left is this
-        process's console, so a run nobody is watching builds nothing, and
-        every request until the next tick completes gets the one built first.
+        Built when the console asks, for a reader that was once another
+        process reading a file. A run nobody is watching builds nothing, and
+        every request until the next task completes gets the one built first.
 
-        What it describes is the moment it was built, not a tick boundary. A
-        request is answered on the loop the tick runs on, and can arrive while
-        a tick is suspended part-way -- after a strategy ranked its candidates
+        What it describes is the moment it was built, not a task boundary. A
+        request is answered on the loop the tasks run on, and can arrive while
+        a task is suspended part-way -- after a strategy ranked its candidates
         and before it finished placing the entries it selected, say. Each part
         that reads trading state is read in one synchronous pass, before
         anything here awaits, so the parts agree with each other; such a
-        document is replaced by the first request after that tick completes.
+        document is replaced by the first request after that task completes.
         A build that fails is logged and answered with the last document
-        built, which is what a failed tick-end publish used to leave.
+        built.
         """
 
         async with self._document_lock:
-            completed = self._completed_ticks
+            revision = self._revision
             context = self._live_context
-            if completed == 0 or context is None:
+            if revision == 0 or context is None:
                 return None
             held = self._document
-            if held is not None and held[0] == completed:
+            if held is not None and held[0] == revision:
                 return held[1]
             try:
                 document = await self._observation_document(context)
             except Exception:
                 logger.exception("could not build this run's operator document")
                 return None if held is None else held[1]
-            self._document = (completed, document)
+            self._document = (revision, document)
             return document
 
     @property
@@ -643,15 +684,18 @@ class LiveApplication:
     async def run(
         self,
         *,
-        max_ticks: int | None = None,
+        rounds: int | None = None,
         on_ready: Callable[[], None] | None = None,
     ) -> LiveRunSummary:
-        """Open, recover, start every strategy, drive, and close one live process.
+        """Open, recover, start every strategy, serve the queue, and close one live process.
 
         ``on_ready`` is called once, when recovery has passed and every strategy
-        has started -- the moment this run starts ticking. A process supervisor
+        has started -- the moment this run starts serving. A process supervisor
         reads that as "the restart took"; until then a run that is still alive
         may yet refuse its checkpoint and exit.
+
+        ``rounds`` bounds a smoke run: each round decides the latest closed
+        candle and runs everything due, then the run leaves; see `_serve`.
         """
 
         config = self._composition.config
@@ -723,7 +767,7 @@ class LiveApplication:
                     lambda: recorder.started(
                         at=self._clock.now(),
                         orders_enabled=self._composition.gate.orders_enabled,
-                        tick_interval_seconds=config.runtime.tick_interval_seconds,
+                        heartbeat_interval_seconds=SWEEP_INTERVAL.total_seconds(),
                         order_mode=self._composition.gate.mode,
                     )
                 )
@@ -754,7 +798,7 @@ class LiveApplication:
                         recorder,
                         instruments=instruments,
                         instrument_symbols=instrument_symbols,
-                        max_ticks=max_ticks,
+                        rounds=rounds,
                         on_ready=on_ready,
                     )
                 except Exception as exc:
@@ -785,7 +829,7 @@ class LiveApplication:
         *,
         instruments: Sequence[str],
         instrument_symbols: InstrumentSymbols,
-        max_ticks: int | None,
+        rounds: int | None,
         on_ready: Callable[[], None] | None = None,
     ) -> LiveRunSummary:
         """Everything a run acquires once there is somewhere to report it."""
@@ -793,10 +837,6 @@ class LiveApplication:
         venue = self._composition.venue
         self._decrease_admission = None
         self._decrease_admission_ready = False
-        # Bound before the body rather than inside it: a teardown callback that
-        # swallowed an exception would otherwise turn a failed run into an
-        # UnboundLocalError here, which reports nothing about what went wrong.
-        ticks = 0
         self._state_notifier = notifier
         if True:
             repository = self._repository(runtime)
@@ -898,15 +938,19 @@ class LiveApplication:
             )
             self._market_binding = market
             if market is not None:
-                quotes = StreamedPrices(market, prices, clean_symbol=venue.clean_symbol)
-                self._streamed_prices = quotes
+                quotes = StreamedPrices(
+                    market, prices, clean_symbol=venue.clean_symbol, on_price=self._prices_moved
+                )
                 stack.push_async_callback(_bounded, quotes.close, "the venue price stream")
                 try:
                     await quotes.open()
                 except Exception:
                     # As with fills: an accelerator that would not start leaves
-                    # the run correct and asking the venue for every price.
+                    # the run correct and asking the venue for every price --
+                    # which the poll timer does only while no stream is held.
                     logger.exception("could not open this venue's price stream; prices are fetched")
+                else:
+                    self._streamed_prices = quotes
 
             binding = order_stream_binding(venue)
             self._order_binding = binding
@@ -929,8 +973,10 @@ class LiveApplication:
                             at=self._clock.now(), counters=self._counters()
                         )
                     ),
-                    after_projection=lambda symbol: self._after_order_change(symbol),
+                    after_projection=self._after_order_change,
                     on_foreign_update=self._request_order_audit,
+                    on_reconnect=self._stream_reconnected,
+                    enqueue=self._enqueue_order_update,
                 )
                 stack.push_async_callback(_bounded, fills.close, "the venue order stream")
                 try:
@@ -975,6 +1021,13 @@ class LiveApplication:
                 observed = await venue.get_positions()
             await self._reconcile_positions(coordinator, ledger, observed)
             self._report_undeclared_owners(coordinator, ledger, startup=True)
+            # The full reconciliation just done is what the stream's socket is
+            # measured against from here on, and what a run without a stream
+            # answers "may I add exposure" from until its first audit.
+            self._account_audited_stream_epoch = self._order_stream_epoch()
+            self._account_audited_at = time.monotonic()
+            self._orders_audited_at = self._account_audited_at
+            self._audit_ok = True
             costs = LiveCostLedger(store, venue, symbols=instruments)
             stack.push_async_callback(_bounded, costs.close, "the live cost ledger")
             await costs.start()
@@ -1015,6 +1068,8 @@ class LiveApplication:
                         "manual_cash_flow_add": self._manual_cash_flow_add,
                         "manual_cash_flow_edit": self._manual_cash_flow_edit,
                         "manual_cash_flow_delete": self._manual_cash_flow_delete,
+                        "safety_halt": self._safety_halt_command,
+                        "safety_rearm": self._safety_rearm_command,
                     },
                 )
                 # Unwound before the coordinator and the stores it writes to are:
@@ -1026,13 +1081,21 @@ class LiveApplication:
                 "info",
                 f"live run started on {venue.name} with orders {self._composition.gate.mode}",
             )
+            for strategy in self._composition.strategies:
+                summary = getattr(strategy, "placement_summary", None)
+                if callable(summary):
+                    logger.info(
+                        "strategy %s placement: %s",
+                        strategy.strategy_id,
+                        ", ".join(f"{key}={value}" for key, value in summary().items()),
+                    )
             stack.push_async_callback(_bounded, lambda: drain(notifier), "the notifier")
             if on_ready is not None:
                 on_ready()
             await self._record(lambda: recorder.running(at=self._clock.now()))
             monitor = RuntimeMonitorRecorder(store)
             self._monitor = monitor
-            ticks = await self._drive(
+            await self._serve(
                 coordinator,
                 safety,
                 context,
@@ -1040,12 +1103,12 @@ class LiveApplication:
                 monitor,
                 venue=venue,
                 costs=costs,
-                max_ticks=max_ticks,
+                rounds=rounds,
             )
             await self._record(lambda: recorder.stopping(at=self._clock.now()))
 
         return LiveRunSummary(
-            ticks=ticks,
+            tasks=int(self._scheduler.stats()["ran"]),
             submitted=self._submitted,
             cancelled=self._cancelled,
             suppressed=self._suppressed,
@@ -1107,7 +1170,7 @@ class LiveApplication:
 
         policy = ExecutionPolicy()
         # Asked of the object rather than of the contract: the low-level
-        # TickHandler protocol has no such member, and a plugin answering it
+        # LiveHandler protocol has no such member, and a plugin answering it
         # owns its own ids and needs nothing from this.
         needed = [
             retention
@@ -1471,12 +1534,15 @@ class LiveApplication:
         observed: Sequence[ExchangeOrder],
         *,
         complete: bool = False,
+        advisory: bool = False,
     ) -> set[tuple[str, str, str]]:
         """Count venue orders this coordinator does not own, without acting on them.
 
         Returns the held conditional orders this read did not list. A
         ``complete`` read releases them; any other read may have left the
         conditional half out, so its silence is a question for a complete one.
+        An ``advisory`` read names a new unowned order without holding entries
+        for it; the hold is a full reconciliation's to place.
         """
 
         managed = coordinator.orders()
@@ -1510,7 +1576,7 @@ class LiveApplication:
         # holds back entries on its symbol until a complete read drops it.
         self._external_order_ids.update(external_ids)
         for key, order in listed.items():
-            if order.type in CONDITIONAL_ORDER_TYPES:
+            if order.type in CONDITIONAL_ORDER_TYPES and not advisory:
                 self._unowned_conditionals[key] = order
         unlisted = set(self._unowned_conditionals) - external_ids
         if complete:
@@ -1617,8 +1683,14 @@ class LiveApplication:
         coordinator: LiveExecutionCoordinator,
         ledger: LivePositionLedger,
         observed: Sequence[ExchangePosition],
+        *,
+        advisory: bool = False,
     ) -> None:
-        """Durably classify each changed gap between ledger and venue state."""
+        """Durably classify each changed gap between ledger and venue state.
+
+        ``advisory`` announces a disagreement without holding entries for it
+        and releases a hold when the two agree again; see `_observe_account`.
+        """
 
         canonical = (
             replace(position, symbol=self._instrument_symbols.canonical(position.symbol))
@@ -1661,7 +1733,8 @@ class LiveApplication:
                         "are no longer held for the disagreement"
                     )
                 continue
-            self._position_mismatch_symbols.add(symbol)
+            if not advisory:
+                self._position_mismatch_symbols.add(symbol)
             evidence = (
                 reconciliation.kind,
                 None if expected is None else expected.direction,
@@ -1696,7 +1769,7 @@ class LiveApplication:
         """Say when a strategy ID this config does not declare still owns something.
 
         A renamed or removed strategy leaves its orders and positions behind
-        under the old ID. Nothing ticks for that ID any more, so its resting
+        under the old ID. Nothing decides for that ID any more, so its resting
         orders can still fill and its positions have no exit -- and the run
         would carry on looking healthy. Warned rather than refused: the
         operator clears it with ``close_position``/``cancel_order`` naming the
@@ -1829,16 +1902,22 @@ class LiveApplication:
         ledger: LivePositionLedger,
         *,
         orders: bool = True,
+        advisory: bool = False,
     ) -> None:
-        """Refresh advisory account evidence once per strategy tick.
+        """Read the account and the order book, and apply what they show.
 
         Both reads are asked without the transport's rate-limit retry. The
-        retry is a sleep, and a sleep here is a sleep in the trading loop: a
-        tick that waits out a busy minute has missed the candle close it was
-        awake for, and a run whose entry signal fires seconds before a close
-        has no later chance at it. The evidence this gathers is advisory --
-        what the ledger holds is what the run trades on -- so going without it
-        for a tick costs a reading, and waiting for it costs the tick.
+        retry is a sleep, and a sleep here is a sleep in the trading queue: a
+        decision waiting behind a busy minute has missed the candle close it
+        was scheduled for. The evidence this gathers is advisory -- what the
+        ledger holds is what the run trades on -- so going without it costs a
+        reading, and waiting for it costs the decision.
+
+        ``advisory`` is the periodic audit while the order stream is healthy:
+        a disagreement it finds is announced and recorded, and a hold an
+        earlier full reconciliation placed is released when it finds the two
+        agree, but it places no hold itself. The stream is what the run acts
+        on; the audit is what says when the two disagree.
         """
 
         venue = self._composition.venue
@@ -1856,16 +1935,18 @@ class LiveApplication:
         observed_orders = (
             list(await venue.get_open_orders(retry_rate_limit=False)) if orders else None
         )
-        await self._reconcile_positions(coordinator, ledger, observed_positions)
+        await self._reconcile_positions(coordinator, ledger, observed_positions, advisory=advisory)
         if observed_orders is not None:
-            unlisted = self._remember_external_orders(coordinator, observed_orders)
+            unlisted = self._remember_external_orders(
+                coordinator, observed_orders, advisory=advisory
+            )
             await self._confirm_conditionals_gone(coordinator, unlisted)
             await self._announce_external_orders()
         self._report_undeclared_owners(coordinator, ledger)
 
-    # ---- the loop --------------------------------------------------------
+    # ---- the schedule ----------------------------------------------------
 
-    async def _drive(
+    async def _serve(
         self,
         coordinator: LiveExecutionCoordinator,
         safety: LedgerSafetyRepository,
@@ -1875,28 +1956,501 @@ class LiveApplication:
         *,
         venue: IExchange,
         costs: LiveCostLedger,
-        max_ticks: int | None,
-    ) -> int:
-        interval = self._composition.config.runtime.tick_interval_seconds
-        loop = asyncio.get_running_loop()
-        ticks = 0
-        overran = False
-        while not self._stopping.is_set() and (max_ticks is None or ticks < max_ticks):
-            started = loop.time()
-            self._tick_started_at = self._clock.now()
-            await self._record(lambda: recorder.tick_started(at=self._clock.now()))
-            await self._refresh_dynamic_universes(venue, costs, context, self._clock.now())
-            await self._sync_held_prices(context)
-            await self._tick(coordinator, safety, context, self._clock.now())
+        rounds: int | None,
+    ) -> None:
+        """Run every timer and event through the one queue until asked to stop.
+
+        ``rounds`` bounds a smoke run: each round asks every strategy for the
+        latest closed candle now and runs everything that is due, which is
+        what the first moments of a run do, and then the run leaves rather
+        than waiting for the next candle to close.
+        """
+
+        self._safety = safety
+        self._monitor = monitor
+        self._costs = costs
+        scheduler = self._scheduler
+        scheduler.on_failure(self._task_failed)
+        try:
+            # Once, before anything decides: a latch left closed by the last
+            # run, or by an operator while this one was down, still has entry
+            # orders resting that it withholds.
+            await self._converge_safety(coordinator, safety)
+            self._schedule_startup(self._clock.now())
+            if rounds is None:
+                await scheduler.serve(self._stopping)
+                return
+            for round_index in range(rounds):
+                if self._stopping.is_set():
+                    break
+                if round_index:
+                    self._schedule_round(self._clock.now())
+                # What is due at the round's start, and what those tasks post;
+                # a timer that comes due while the round runs waits for the
+                # next round, as it would have waited for the next tick.
+                await scheduler.run_due(self._clock.now())
+        finally:
+            scheduler.shutdown()
+
+    def _task_failed(self, error: BaseException, label: str) -> None:
+        logger.error("live task %s failed", label, exc_info=error)
+
+    def _schedule_startup(self, now: datetime) -> None:
+        """Set every timer the run keeps, as the first moments of a run set them.
+
+        The latest closed candle is decided now, as the first tick decided
+        it; the lead windows, the coordinator, the audit, the monitor and the
+        sweep each take their own moment from here on.
+        """
+
+        for strategy in self._composition.strategies:
+            self._scheduler.at(
+                ("candle", strategy.strategy_id),
+                now,
+                self._run_candle_close,
+                priority=Priority.DECISION,
+                label="candle close",
+                payload=(strategy.strategy_id, now),
+                group="candle",
+            )
+            self._schedule_lead(strategy, now)
+            self._schedule_universe(strategy, now)
+        self._scheduler.at(
+            ("coordinator",),
+            now,
+            self._run_coordinator,
+            priority=Priority.EVENT,
+            label="order deadlines",
+        )
+        # The start-up reconciliation just read the account; the first
+        # periodic audit is an interval away from it.
+        self._scheduler.at(
+            ("audit",),
+            now
+            + timedelta(seconds=self._composition.config.runtime.account_audit_interval_seconds),
+            self._run_audit,
+            priority=Priority.MAINTENANCE,
+            label="account audit",
+        )
+        self._scheduler.at(
+            ("monitor",), now, self._run_monitor, priority=Priority.MAINTENANCE, label="monitor"
+        )
+        self._scheduler.at(
+            ("sweep",),
+            now + SWEEP_INTERVAL,
+            self._run_sweep,
+            priority=Priority.MAINTENANCE,
+            label="sweep",
+        )
+        # The poll stands whether or not a stream is held: under a healthy
+        # stream it reads the cached price and costs no request; with the
+        # stream down, or never opened, it is what keeps the registered
+        # levels watched.
+        self._scheduler.at(
+            ("prices",),
+            now + PRICE_POLL_INTERVAL,
+            self._run_price_watch,
+            priority=Priority.PROTECT,
+            label="price watch",
+        )
+
+    def _schedule_round(self, now: datetime) -> None:
+        """What a further smoke round asks for now: every close, the audit, the monitor."""
+
+        for strategy in self._composition.strategies:
+            self._scheduler.at(
+                ("candle", strategy.strategy_id),
+                now,
+                self._run_candle_close,
+                priority=Priority.DECISION,
+                label="candle close",
+                payload=(strategy.strategy_id, now),
+                group="candle",
+            )
+        self._scheduler.at(
+            ("coordinator",),
+            now,
+            self._run_coordinator,
+            priority=Priority.EVENT,
+            label="order deadlines",
+        )
+        self._scheduler.at(
+            ("audit",), now, self._run_audit, priority=Priority.MAINTENANCE, label="account audit"
+        )
+        self._scheduler.at(
+            ("monitor",), now, self._run_monitor, priority=Priority.MAINTENANCE, label="monitor"
+        )
+
+    def _schedule_candle(self, strategy: LiveHandler, now: datetime) -> None:
+        # Never sooner than a moment from now: a close that was just decided is
+        # not decided again on the same instant.
+        when = max(strategy.next_decision_at(self._context_at(now), now), now + COORDINATOR_FLOOR)
+        self._scheduler.at(
+            ("candle", strategy.strategy_id),
+            when,
+            self._run_candle_close,
+            priority=Priority.DECISION,
+            label="candle close",
+            payload=(strategy.strategy_id, when),
+            group="candle",
+        )
+
+    def _schedule_lead(self, strategy: LiveHandler, now: datetime) -> None:
+        next_lead_at = getattr(strategy, "next_lead_at", None)
+        when = next_lead_at(now) if callable(next_lead_at) else None
+        if when is None:
+            return
+        # A window asked for this instant is over: a handler that answered
+        # without recording it must not be asked for the same window again.
+        if self._scheduler.running is not None and when <= now:
+            when = now + COORDINATOR_FLOOR
+        self._scheduler.at(
+            ("lead", strategy.strategy_id),
+            max(when, now),
+            self._run_lead,
+            priority=Priority.DECISION,
+            label="lead entry",
+            payload=(strategy.strategy_id, when),
+            group="lead",
+        )
+
+    def _schedule_universe(self, strategy: LiveHandler, now: datetime) -> None:
+        next_refresh = getattr(strategy, "next_universe_refresh_at", None)
+        when = next_refresh() if callable(next_refresh) else None
+        if when is None:
+            return
+        self._scheduler.at(
+            ("universe", strategy.strategy_id),
+            max(when, now),
+            self._run_universe,
+            priority=Priority.MAINTENANCE,
+            label="universe refresh",
+            payload=strategy.strategy_id,
+        )
+
+    def _schedule_coordinator(self, now: datetime) -> None:
+        """Ask the coordinator when it next has something to do, and be there."""
+
+        coordinator = self._coordinator
+        next_due_at = getattr(coordinator, "next_due_at", None)
+        if coordinator is None or not callable(next_due_at):
+            return
+        when = next_due_at(now)
+        if when is None:
+            self._scheduler.cancel(("coordinator",))
+            return
+        # Never in a hot loop: an order due that a look cannot settle is due
+        # again at once, and the floor is what keeps that from spinning. And
+        # never pushed back: a timer already set for an earlier moment stands,
+        # or a price stream pushing faster than the floor would move the
+        # deadline ahead of itself forever.
+        target = max(when, now + COORDINATOR_FLOOR)
+        standing = self._scheduler.timer_at(("coordinator",))
+        if standing is not None and standing <= target:
+            # Earlier, or already due and about to run: left as it is.
+            return
+        self._scheduler.at(
+            ("coordinator",),
+            target,
+            self._run_coordinator,
+            priority=Priority.EVENT,
+            label="order deadlines",
+        )
+
+    def _prices_moved(self, price: MarkPrice) -> None:
+        """A pushed price: have the watch look, no sooner than its spacing allows.
+
+        Called on every message of every subscribed stream. One timer stands
+        for all of them, and it is never set closer than `PRICE_WATCH_SPACING`
+        to the last look, so a busy stream cannot keep a decision waiting
+        behind an endless run of watches.
+        """
+
+        when = max(self._clock.now(), self._price_watch_after)
+        standing = self._scheduler.timer_at(("prices",))
+        if standing is not None and standing <= when:
+            return
+        self._scheduler.at(
+            ("prices",),
+            when,
+            self._run_price_watch,
+            priority=Priority.PROTECT,
+            label="price watch",
+        )
+
+    def _enqueue_order_update(
+        self, apply: Callable[[ExchangeOrder], Awaitable[None]], update: ExchangeOrder
+    ) -> None:
+        """Put a pushed order update through the queue, in the order it arrived."""
+
+        self._order_update_sequence += 1
+
+        async def run(now: datetime, payloads: tuple[Any, ...]) -> None:
+            await apply(update)
+
+        self._scheduler.post(
+            ("order-update", self._order_update_sequence),
+            run,
+            priority=Priority.PROTECT,
+            label="order update",
+        )
+
+    def _stream_reconnected(self, epoch: int) -> None:
+        """The order stream came back on a new socket; reconcile the gap it left."""
+
+        self._scheduler.post(
+            ("reconnect",),
+            self._run_reconnected,
+            priority=Priority.PROTECT,
+            label="stream reconnection",
+            payload=epoch,
+        )
+
+    def _context_at(self, now: datetime) -> LiveContext:
+        context = self._live_context
+        if context is None:
+            raise RuntimeError("the live context is not open")
+        return replace(context, now=now)
+
+    # ---- tasks -----------------------------------------------------------
+
+    async def _run_candle_close(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        strategies = self._strategies_named(payload[0] for payload in payloads)
+        scheduled = {payload[0]: payload[1] for payload in payloads}
+        try:
+            await self._decide(strategies, "candle", now, scheduled=scheduled)
+        finally:
+            after = self._clock.now()
+            for strategy in strategies:
+                self._schedule_candle(strategy, after)
+            self._schedule_coordinator(after)
+            self._revision += 1
+
+    async def _run_lead(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        strategies = self._strategies_named(payload[0] for payload in payloads)
+        scheduled = {payload[0]: payload[1] for payload in payloads}
+        try:
+            await self._decide(strategies, "lead", now, scheduled=scheduled)
+        finally:
+            after = self._clock.now()
+            for strategy in strategies:
+                self._schedule_lead(strategy, after)
+            self._schedule_coordinator(after)
+            self._revision += 1
+
+    async def _run_price_watch(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        self._price_watch_after = now + PRICE_WATCH_SPACING
+        coordinator, safety = self._coordinator, self._safety
+        if coordinator is None or safety is None:
+            return
+        context = self._context_at(now)
+        try:
+            for strategy in self._composition.strategies:
+                watch = getattr(strategy, "watch_prices", None)
+                if not callable(watch):
+                    continue
+                try:
+                    commands = await watch(context)
+                except Exception:
+                    logger.exception(
+                        "strategy %s could not hold its levels against the price",
+                        strategy.strategy_id,
+                    )
+                    continue
+                if commands:
+                    await self._apply_commands(
+                        coordinator,
+                        safety,
+                        strategy,
+                        commands,
+                        now,
+                        context,
+                        allow_increase=self._exposure_ready,
+                    )
+        finally:
+            # The poll stands whether or not a stream is held -- behind a
+            # price that was pushed while this watch ran, which set its own,
+            # earlier timer and must not be put off by the poll's.
+            poll_at = now + PRICE_POLL_INTERVAL
+            standing = self._scheduler.timer_at(("prices",))
+            if standing is None or standing > poll_at:
+                self._scheduler.at(
+                    ("prices",),
+                    poll_at,
+                    self._run_price_watch,
+                    priority=Priority.PROTECT,
+                    label="price watch",
+                )
+            self._schedule_coordinator(self._clock.now())
+
+    async def _run_protect_filled(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        coordinator, safety = self._coordinator, self._safety
+        if coordinator is None or safety is None:
+            return
+        try:
             await self._protect_filled(coordinator, safety)
-            await self._resume_portfolios(coordinator, safety, context)
+        finally:
+            self._schedule_coordinator(self._clock.now())
+
+    async def _run_resume_portfolios(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        coordinator, safety = self._coordinator, self._safety
+        if coordinator is None or safety is None or self._live_context is None:
+            return
+        try:
+            await self._resume_portfolios(coordinator, safety, self._live_context)
+        finally:
+            self._schedule_coordinator(self._clock.now())
+
+    async def _run_coordinator(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        """Settle what the coordinator has due: deadlines, confirmations, the outbox."""
+
+        coordinator = self._coordinator
+        if coordinator is None:
+            return
+        try:
+            if self._composition.gate.orders_enabled:
+                coordinator.poll_resting_every(
+                    self._safety_net() if self._order_stream_healthy() else None
+                )
+                hold = self._lead_window_open(now) and self._order_stream_healthy()
+                changed = await (
+                    coordinator.tick(now, hold_resting_polls=True)
+                    if hold
+                    else coordinator.tick(now)
+                )
+                for order in changed:
+                    await self._after_order_change(order.symbol, order)
+                context = self._live_context
+                if context is not None:
+                    await self._resume_operator_commands(context, now)
+            else:
+                # ``tick`` ends by asking the venue to cancel a due order, which
+                # a read-only run has no capability to do. Skipping it entirely
+                # would also stop *observing*, though -- a recovered order that
+                # fills would never be applied and never reach the event log --
+                # so the reading half is driven here instead.
+                await self._observe(coordinator)
+        except Exception:
+            logger.exception("live order reconciliation failed")
+        finally:
+            self._schedule_coordinator(self._clock.now())
+            self._revision += 1
+
+    async def _run_reconnected(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        """Reconcile every open order and the account after the stream came back."""
+
+        coordinator = self._coordinator
+        context = self._live_context
+        if coordinator is None or context is None:
+            return
+        # The socket now, not the one that was announced: a flapping stream
+        # announces several, and the reconciliation covers whichever is up.
+        current = self._order_stream_epoch()
+        epoch = current if current is not None else max(int(payload) for payload in payloads)
+        logger.info(
+            "the order stream reconnected (socket %d); reconciling the gap it left before "
+            "any order that adds exposure is let through",
+            epoch,
+        )
+        try:
+            await self._reconcile_stream_gap(coordinator)
+            await self._observe_account(coordinator, context.ledger, orders=True, advisory=False)
+        except ExchangeRateLimited as refusal:
+            logger.warning(
+                "the venue refused the reconnection audit for request rate (%s); exposure "
+                "stays held and the audit is tried again",
+                refusal,
+            )
+            self._scheduler.at(
+                ("reconnect-retry",),
+                now + _RATE_LIMIT_OBSERVATION_STAND_DOWN_DELTA,
+                self._run_reconnected,
+                priority=Priority.PROTECT,
+                label="stream reconnection",
+                payload=epoch,
+            )
+            return
+        except Exception:
+            logger.exception("could not reconcile after the order stream reconnected")
+            self._scheduler.at(
+                ("reconnect-retry",),
+                now + timedelta(seconds=_MIN_SECONDS_BETWEEN_FORCED_AUDITS),
+                self._run_reconnected,
+                priority=Priority.PROTECT,
+                label="stream reconnection",
+                payload=epoch,
+            )
+            return
+        self._account_audited_stream_epoch = epoch
+        self._account_audited_at = time.monotonic()
+        self._orders_audited_at = self._account_audited_at
+        self._audit_ok = True
+        self._scheduler.cancel(("reconnect-retry",))
+        self._schedule_coordinator(self._clock.now())
+        self._revision += 1
+
+    async def _run_safety(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        coordinator, safety = self._coordinator, self._safety
+        if coordinator is None or safety is None:
+            return
+        await self._converge_safety(coordinator, safety)
+        self._schedule_coordinator(self._clock.now())
+        self._revision += 1
+
+    async def _run_audit(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        """Observe the account on its interval, out of the way of a lead window."""
+
+        closing = self._lead_window_closing(now)
+        if closing is not None and self._audit_is_routine():
+            # A round trip the early decision would wait behind. Held for the
+            # window and taken straight after it. Only the routine is held: a
+            # reason to look now -- a failed audit, a book read the stream
+            # asked for, a stand-down just ended -- is never held.
+            self._scheduler.at(
+                ("audit",),
+                closing + CANDLE_CLOSE_GRACE,
+                self._run_audit,
+                priority=Priority.MAINTENANCE,
+                label="account audit",
+            )
+            return
+        interval = timedelta(
+            seconds=self._composition.config.runtime.account_audit_interval_seconds
+        )
+        try:
+            outcome = await self._audit(now)
+        finally:
+            later = self._clock.now()
+            stand_down = self._account_observation_stand_down_until
+            if stand_down is not None:
+                wait = max(stand_down - time.monotonic(), 0.0)
+                when = later + timedelta(seconds=wait)
+            else:
+                when = later + interval
+            self._scheduler.at(
+                ("audit",),
+                when,
+                self._run_audit,
+                priority=Priority.MAINTENANCE,
+                label="account audit",
+            )
+            self._revision += 1
+        if outcome is AccountObservation.FRESH:
+            self._schedule_coordinator(self._clock.now())
+
+    async def _run_monitor(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        monitor, context = self._monitor, self._live_context
+        if monitor is None or context is None:
+            return
+        try:
             await self._sync_held_prices(context)
-            monitor.observe_account_every(
+            interval = (
                 self._safety_net() if self._order_stream_healthy() else _MONITOR_ACCOUNT_INTERVAL
             )
+            monitor.observe_account_every(interval)
             await self._record(
                 lambda: monitor.capture(
-                    at=self._clock.now(),
+                    at=now,
                     market=context.market,
                     strategies=cast(Sequence[MonitorStrategy], self._composition.strategies),
                     live_symbols=tuple(trade.pair for trade in context.ledger.positions()),
@@ -1908,73 +2462,366 @@ class LiveApplication:
                 # The last capital stands; the next reading is tried again.
                 logger.exception("could not size strategies from this account reading")
             await self._record(self._record_capital)
-            self._completed_ticks += 1
-            ticks += 1
-            await self._record(
-                lambda: recorder.tick_completed(
-                    at=self._clock.now(),
-                    counters=self._counters(),
-                )
+        finally:
+            self._scheduler.at(
+                ("monitor",),
+                self._clock.now() + min(interval, MONITOR_INTERVAL_CEILING),
+                self._run_monitor,
+                priority=Priority.MAINTENANCE,
+                label="monitor",
             )
-            if max_ticks is not None and ticks >= max_ticks:
-                # Breaking rather than looping: the guard above would stop just
-                # as well, but only after sleeping out an interval nothing is
-                # waiting for, which a bounded smoke run would pay for in full.
-                break
-            # The interval is a period, not a gap: sleeping the whole of it
-            # after the work would make one slow tick push every later one
-            # later still. A tick that overran its period has already missed a
-            # slot, so the next one waits for the following boundary rather
-            # than firing immediately -- firing immediately would turn a slow
-            # venue into a poll loop running as fast as it will answer, which
-            # is how an account earns a rate-limit ban.
-            elapsed = loop.time() - started
-            if elapsed > interval and not overran:
-                overran = True
-                logger.warning(
-                    "a tick took %.1fs, longer than the %gs interval; ticks are being "
-                    "skipped to stay on the period",
-                    elapsed,
-                    interval,
-                )
-            elif elapsed <= interval:
-                overran = False
-            await self._wait_for_fills(coordinator, safety, context, self._next_wait(elapsed))
-        return ticks
+            self._revision += 1
 
-    def _next_wait(self, elapsed: float) -> float:
-        """Seconds until the next tick: the next period boundary, or a lead window first.
+    async def _run_universe(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        context, costs = self._live_context, self._costs
+        if context is None or costs is None:
+            return
+        strategies = self._strategies_named(payloads)
+        try:
+            await self._refresh_dynamic_universes(
+                self._composition.venue, costs, context, now, only=strategies
+            )
+            await self._sync_held_prices(context)
+        finally:
+            after = self._clock.now()
+            for strategy in strategies:
+                self._schedule_universe(strategy, after)
+            self._revision += 1
 
-        A strategy deciding a candle early needs a tick to *start* inside its
-        lead window, and a period whose phase ignores the candle lands one
-        there at a random offset -- sometimes milliseconds before the close.
-        So the wait ends when the earliest such window opens, if that is
-        sooner -- or if the periodic tick before it would, at this tick's
-        length, still be running when it opens. It adds at most one tick per
-        candle per such strategy: once a tick has begun inside the window, the
-        next one named is a candle away. That keeps the rule above -- an
-        overrunning tick never turns the loop into a poll.
+    async def _run_sweep(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        """Say the run is alive, and look for anything that should have run and has not.
+
+        Internal state only: no venue is asked. Every moment the run keeps is
+        a timer it registered itself, so what this finds is a timer that was
+        not registered -- a defect -- and it registers it now, says so in the
+        log and to the operator, and counts it. A healthy run finds nothing.
         """
 
-        interval = self._composition.config.runtime.tick_interval_seconds
-        wait = interval - (elapsed % interval)
-        now = self._clock.now()
-        openings = [
-            opens_at
-            for strategy in self._composition.strategies
-            if callable(next_lead_at := getattr(strategy, "next_lead_at", None))
-            and (opens_at := next_lead_at(now, last_tick_at=self._tick_started_at)) is not None
+        recorder = self._recorder
+        try:
+            if recorder is not None:
+                await self._record(lambda: recorder.heartbeat(at=now, counters=self._counters()))
+            overdue = self._overdue_work(now)
+            for label, key, run, priority, payload in overdue:
+                logger.warning(
+                    "internal sweep: %s was due and had no timer; running it now. This is a "
+                    "scheduling defect, not a venue problem",
+                    label,
+                )
+                self._sweep_recovered += 1
+                self._scheduler.at(key, now, run, priority=priority, label=label, payload=payload)
+            if overdue:
+                await self._alert(
+                    f"⚠️ The run's internal sweep found {len(overdue)} overdue item(s) with no "
+                    f"timer and ran them: {', '.join(item[0] for item in overdue)}. "
+                    "Nothing was lost, but this is a scheduling defect worth a look."
+                )
+            await self._sweep_safety(now)
+            self._sweep_stream_epoch()
+        finally:
+            self._scheduler.at(
+                ("sweep",),
+                self._clock.now() + SWEEP_INTERVAL,
+                self._run_sweep,
+                priority=Priority.MAINTENANCE,
+                label="sweep",
+            )
+            self._revision += 1
+
+    def _overdue_work(self, now: datetime) -> list[tuple[str, Hashable, Run, Priority, Any]]:
+        """Every moment this run should have a timer for, and has not."""
+
+        scheduler = self._scheduler
+        found: list[tuple[str, Hashable, Run, Priority, Any]] = []
+        tolerance = SWEEP_TOLERANCE
+        context = self._live_context
+        for strategy in self._composition.strategies:
+            key = ("candle", strategy.strategy_id)
+            if scheduler.timer_at(key) is None and context is not None:
+                found.append(
+                    (
+                        f"candle close for {strategy.strategy_id}",
+                        key,
+                        self._run_candle_close,
+                        Priority.DECISION,
+                        (strategy.strategy_id, now),
+                    )
+                )
+            next_lead_at = getattr(strategy, "next_lead_at", None)
+            if callable(next_lead_at):
+                lead_key = ("lead", strategy.strategy_id)
+                due = next_lead_at(now)
+                if (
+                    due is not None
+                    and due <= now - tolerance
+                    and scheduler.timer_at(lead_key) is None
+                ):
+                    found.append(
+                        (
+                            f"lead entry for {strategy.strategy_id}",
+                            lead_key,
+                            self._run_lead,
+                            Priority.DECISION,
+                            (strategy.strategy_id, due),
+                        )
+                    )
+        coordinator = self._coordinator
+        if coordinator is not None:
+            due = coordinator.next_due_at(now)
+            if (
+                due is not None
+                and due <= now - tolerance
+                and scheduler.timer_at(("coordinator",)) is None
+            ):
+                found.append(
+                    (
+                        "order deadlines",
+                        ("coordinator",),
+                        self._run_coordinator,
+                        Priority.EVENT,
+                        None,
+                    )
+                )
+        if scheduler.timer_at(("audit",)) is None:
+            found.append(("account audit", ("audit",), self._run_audit, Priority.MAINTENANCE, None))
+        if self._monitor is not None and scheduler.timer_at(("monitor",)) is None:
+            found.append(("monitor", ("monitor",), self._run_monitor, Priority.MAINTENANCE, None))
+        if scheduler.timer_at(("prices",)) is None:
+            found.append(
+                ("price watch", ("prices",), self._run_price_watch, Priority.PROTECT, None)
+            )
+        if self._protection_due and not scheduler.has_events:
+            found.append(
+                (
+                    "protection after fill",
+                    ("protect",),
+                    self._run_protect_filled,
+                    Priority.PROTECT,
+                    None,
+                )
+            )
+        if self._portfolio_resume_ids and not scheduler.has_events:
+            found.append(
+                (
+                    "portfolio resume",
+                    ("portfolio",),
+                    self._run_resume_portfolios,
+                    Priority.EVENT,
+                    None,
+                )
+            )
+        return found
+
+    async def _sweep_safety(self, now: datetime) -> None:
+        """Converge on a halt latched from outside -- an operator CLI with no API to reach."""
+
+        safety = self._safety
+        if safety is None or not self._composition.gate.orders_enabled:
+            return
+        try:
+            status = await safety.status()
+        except Exception:
+            logger.exception("the sweep could not read the safety latch")
+            return
+        incident = status.incident_id
+        if status.exposure_allowed:
+            self._converged_incident = None
+            return
+        if incident is not None and incident != self._converged_incident:
+            logger.warning(
+                "the safety latch is closed (incident %s) and this run has not converged on "
+                "it; cancelling resting entry orders now",
+                incident,
+            )
+            self._scheduler.post(
+                ("safety",), self._run_safety, priority=Priority.PROTECT, label="safety convergence"
+            )
+            self._converged_incident = incident
+
+    def _sweep_stream_epoch(self) -> None:
+        """Catch a socket that was replaced without the manager announcing it."""
+
+        epoch = self._order_stream_epoch()
+        if epoch is None or epoch == self._account_audited_stream_epoch:
+            return
+        if self._scheduler.timer_at(("reconnect-retry",)) is not None:
+            return
+        logger.warning(
+            "internal sweep: the order stream is on socket %d and the last reconciliation "
+            "covered socket %s; reconciling now",
+            epoch,
+            self._account_audited_stream_epoch,
+        )
+        self._sweep_recovered += 1
+        self._stream_reconnected(epoch)
+
+    def _strategies_named(self, ids: Iterable[str]) -> list[LiveHandler]:
+        wanted = set(ids)
+        return [
+            strategy for strategy in self._composition.strategies if strategy.strategy_id in wanted
         ]
-        if openings:
-            # Just past the opening rather than on it, so a timer that fires a
-            # hair early still starts the tick inside the window.
-            lead = max((min(openings) - now).total_seconds() + _LEAD_WAKE_MARGIN_SECONDS, 0.0)
-            # A periodic tick that would still be running when the window
-            # opens -- judged by how long this one took -- would hold the loop
-            # through the window, so it is skipped for the window's own.
-            if lead <= wait or lead - wait < elapsed:
-                wait = lead
-        return wait
+
+    def _lead_window_closing(self, now: datetime) -> datetime | None:
+        closings = [
+            closing
+            for strategy in self._composition.strategies
+            if callable(lead_window_closing := getattr(strategy, "lead_window_closing", None))
+            and (closing := lead_window_closing(now)) is not None
+        ]
+        return min(closings) if closings else None
+
+    def _lead_window_open(self, now: datetime) -> bool:
+        return self._lead_window_closing(now) is not None
+
+    # ---- deciding --------------------------------------------------------
+
+    async def _decide(
+        self,
+        strategies: Sequence[LiveHandler],
+        trigger: str,
+        now: datetime,
+        *,
+        scheduled: Mapping[str, datetime] | None = None,
+        portfolio_only: frozenset[str] | None = None,
+    ) -> None:
+        """Ask these strategies at once and submit what they answer one at a time.
+
+        ``trigger`` names the door: ``candle`` is the closed candle,
+        ``lead`` the entry decided ahead of the close, ``portfolio`` a
+        portfolio target carried on after a fill. Every strategy decides at
+        once: reading candles and deciding does not wait on another
+        strategy's reads, decision or submission, and the candles they share
+        are read once. Submitting is one at a time, in the order decisions
+        end: the gate an order passes reads what the account holds and has
+        asked for, so it must see every order submitted before it.
+        """
+
+        coordinator, safety = self._coordinator, self._safety
+        base = self._live_context
+        if coordinator is None or safety is None or base is None:
+            return
+        context = LiveContext(
+            now=now,
+            market=base.market,
+            order_book=base.order_book,
+            orders_enabled=base.orders_enabled,
+            store=base.store,
+            ledger=base.ledger,
+        )
+        self._live_context = context
+        if self._operator_control is not None and self._operator_control.store.status()["paused"]:
+            return
+        allow_increase = self._exposure_ready
+        ticked: set[str] = set()
+        submission = asyncio.Lock()
+        broken: list[BaseException] = []
+        timings = self._decision_timings
+
+        async def submit(strategy: LiveHandler, commands: Sequence[OrderCommand]) -> None:
+            if broken:
+                # A submission that broke ends the round, as it did when
+                # strategies took turns. What broke may be what keeps entries
+                # closed -- a safety halt that could not be recorded -- so no
+                # strategy still waiting its turn is let in on the way down.
+                logger.error(
+                    "strategy %s: not submitting this round's orders after an earlier "
+                    "submission failed",
+                    strategy.strategy_id,
+                )
+                return
+            try:
+                await self._apply(
+                    coordinator,
+                    safety,
+                    strategy,
+                    commands,
+                    now,
+                    context,
+                    allow_increase=allow_increase,
+                )
+                ticked.add(strategy.strategy_id)
+                timings[(strategy.strategy_id, trigger)]["submitted_at"] = self._clock.now()
+                # Inside the same turn, so a fill this submission made is
+                # protected before the next strategy's orders are let in --
+                # through the same gate, so its failures end the turns still
+                # waiting too. A strategy still deciding is not asked: a handler
+                # is not re-entrant, and its own close reconciles its stop.
+                await self._protect_filled(coordinator, safety, ticked=frozenset(ticked))
+            except BaseException as exc:
+                broken.append(exc)
+                raise
+
+        async def decide(strategy: LiveHandler) -> Sequence[OrderCommand] | None:
+            if self._read_paused() is True:
+                # Paused by a request while this round was asking strategies:
+                # one that has not started deciding is not asked. What the
+                # others answer is still sent, entries excepted -- see
+                # `_apply_commands`.
+                return None
+            timing: dict[str, Any] = {
+                "trigger": trigger,
+                "scheduled_at": None if scheduled is None else scheduled.get(strategy.strategy_id),
+                "started_at": self._clock.now(),
+                "decided_at": None,
+                "submitted_at": None,
+            }
+            timings[(strategy.strategy_id, trigger)] = timing
+            try:
+                if portfolio_only is not None:
+                    answer = await cast(PortfolioHandler, strategy).resume_portfolio(context)
+                elif trigger == "lead":
+                    answer = await cast(LeadingHandler, strategy).on_lead(context)
+                else:
+                    answer = await strategy.on_candle_close(context)
+            except Exception:
+                # One strategy's failure is not a reason to stop managing
+                # another's orders, or to drop the round that reconciles them.
+                logger.exception("strategy %s failed to decide (%s)", strategy.strategy_id, trigger)
+                return None
+            timing["decided_at"] = self._clock.now()
+            logger.info(
+                "decision timing: strategy=%s trigger=%s scheduled=%s started=%s decided=%s "
+                "commands=%d",
+                strategy.strategy_id,
+                trigger,
+                None if timing["scheduled_at"] is None else timing["scheduled_at"].isoformat(),
+                timing["started_at"].isoformat(),
+                timing["decided_at"].isoformat(),
+                len(answer),
+            )
+            return answer
+
+        async def decide_and_submit(strategy: LiveHandler) -> None:
+            if getattr(strategy, "decides_from_the_account", False):
+                # A decision that reads the whole account -- the venue's net
+                # position, the balance, every strategy's pending margin --
+                # would read another strategy's order half-submitted. It
+                # decides between submissions instead, and submits in the
+                # same turn.
+                async with submission:
+                    commands = await decide(strategy)
+                    if commands is not None:
+                        await submit(strategy, commands)
+                return
+            commands = await decide(strategy)
+            if commands is None:
+                return
+            async with submission:
+                await submit(strategy, commands)
+
+        outcomes = await asyncio.gather(
+            *(
+                decide_and_submit(strategy)
+                for strategy in strategies
+                if portfolio_only is None or strategy.strategy_id in portfolio_only
+            ),
+            return_exceptions=True,
+        )
+        failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
+        for failure in failures[1:]:
+            logger.error("another submission also failed this round", exc_info=failure)
+        if failures:
+            raise failures[0]
 
     async def _attached(self, stack: AsyncExitStack) -> None:
         """Run every attached service beside the loop, and take it down with the loop.
@@ -1994,11 +2841,11 @@ class LiveApplication:
     async def _follow_account(self) -> None:
         """Hand each strategy the wallet balance the monitor just read.
 
-        The monitor already reads the account every stream safety-net interval
-        for the screen and the capital history; sizing follows that reading
-        rather than asking the venue again. A reading the monitor could not
-        take leaves the last capital standing -- an unknown balance is not a
-        zero one.
+        The monitor already reads the account on its own interval for the
+        screen and the capital history; sizing follows that reading rather
+        than asking the venue again. A reading the monitor could not take
+        leaves the last capital standing -- an unknown balance is not a zero
+        one.
         """
 
         monitoring = await self._market.read()
@@ -2027,10 +2874,8 @@ class LiveApplication:
 
         The monitor re-reads the account and its cash flows on their own
         intervals and hands back the same reading in between, so a reading
-        held by identity is one already recorded. Asking the store anyway
-        costs a read of its newest row to find the two equal, every tick, for
-        nothing it keeps. The store's own comparison still decides what a new
-        reading adds.
+        held by identity is one already recorded. The store's own comparison
+        still decides what a new reading adds.
         """
 
         if self._trade_store is None:
@@ -2060,7 +2905,7 @@ class LiveApplication:
 
     async def _observation_document(self, context: LiveContext) -> Mapping[str, Any]:
         # Everything that reads trading state is read here, before the first
-        # await: a tick can run between two awaits, and a document whose
+        # await: a task can run between two awaits, and a document whose
         # strategies were read either side of one would describe no moment at
         # all. What is awaited below is read on its own cadence.
         strategies = []
@@ -2069,6 +2914,7 @@ class LiveApplication:
             if callable(observe):
                 strategies.append(observe(context))
         capital = [{"strategy_id": item["strategy_id"], **item["capital"]} for item in strategies]
+        schedule = self._schedule_observation()
         market_expected = (
             [] if self._streamed_prices is None else list(self._streamed_prices.expected_streams)
         )
@@ -2083,6 +2929,40 @@ class LiveApplication:
                 "orders": await self._stream_observation(self._order_binding, order_expected),
             },
             "capital": _capital_section(monitoring, capital),
+            "schedule": schedule,
+        }
+
+    def _schedule_observation(self) -> dict[str, Any]:
+        """What the run has set for itself, and how its last decisions were timed."""
+
+        return {
+            "timers": [
+                {
+                    "key": [
+                        json_value(part)
+                        for part in (work.key if isinstance(work.key, tuple) else (work.key,))
+                    ],
+                    "at": json_value(work.when),
+                    "priority": work.priority.name.lower(),
+                    "label": work.label,
+                }
+                for work in self._scheduler.timers()
+            ],
+            "running": self._scheduler.running,
+            "decisions": [
+                {
+                    "strategy_id": strategy_id,
+                    "trigger": trigger,
+                    "scheduled_at": json_value(timing["scheduled_at"]),
+                    "started_at": json_value(timing["started_at"]),
+                    "decided_at": json_value(timing["decided_at"]),
+                    "submitted_at": json_value(timing["submitted_at"]),
+                }
+                for (strategy_id, trigger), timing in sorted(self._decision_timings.items())
+            ],
+            "exposure_ready": self._exposure_ready,
+            "sweep_recovered": self._sweep_recovered,
+            "tasks": json_value(self._scheduler.stats()),
         }
 
     async def _stream_observation(self, binding: Any, expected: list[str]) -> dict[str, Any]:
@@ -2122,9 +3002,11 @@ class LiveApplication:
         costs: LiveCostLedger,
         context: LiveContext,
         now: datetime,
+        *,
+        only: Sequence[LiveHandler] | None = None,
     ) -> None:
         due: list[Any] = []
-        for handler in self._composition.strategies:
+        for handler in self._composition.strategies if only is None else only:
             refresh_due = getattr(handler, "universe_refresh_due", None)
             if callable(refresh_due) and refresh_due(now):
                 due.append(handler)
@@ -2174,75 +3056,35 @@ class LiveApplication:
         except Exception:
             logger.exception("could not update strategy price subscriptions; prices are fetched")
 
-    async def _observe_account_if_due(
-        self,
-        coordinator: LiveExecutionCoordinator,
-        safety: LedgerSafetyRepository,
-        context: LiveContext,
-        *,
-        hold: bool = False,
-    ) -> AccountObservation:
-        """Gather this tick's advisory account evidence, and say what came of it.
+    # ---- the account audit -----------------------------------------------
 
-        Three outcomes, not two, because "the venue was busy" is not "this run
-        cannot see its account". A read that *failed* counts toward the
-        configured failure threshold. A read the venue *throttled* counts
-        toward nothing and stands the observation down for a minute: the
-        account is not in doubt, the minute's request budget was, and asking
-        again on the next tick would spend a refusal learning what this one
-        already said.
+    async def _audit(self, now: datetime) -> AccountObservation:
+        """Observe the account on its interval, and say what came of it.
 
-        What the caller does with those is in :meth:`_tick`; the distinction
-        exists because the tick's two consumers want different halves of it.
+        Observation: what it finds is reported, recorded as evidence and
+        announced, and -- while the order stream is healthy -- changes no
+        order decision. The stream is what the run acts on; this is what says
+        when the stream and the account disagree. While the stream is down or
+        absent, the audit is the run's picture of the venue again, and what
+        it finds holds entries as it always did.
 
-        The excuse is bounded, and that bound is the point. A venue reports an
-        hours-long IP ban with the same code it reports a busy minute with, so
-        an unbounded "the venue was busy" would let a run trade indefinitely
-        against an account nothing has audited. After
-        ``_RATE_LIMIT_OBSERVATION_GRACE_WINDOWS`` stand-downs with no reading
-        in between, a refusal stops being congestion: it is counted like any
-        other failed observation, *and* the ticks spent waiting out the next
-        stand-down report ``FAILED`` rather than ``DEFERRED``. That second half
-        is what makes the bound hold on a default config, where
-        ``account_observation_failure_threshold`` is omitted and no streak ever
-        trips anything. It also means this run keeps standing down rather than
-        asking again every tick -- a banned IP is not made less banned by being
-        asked, and on some venues repetition is what extends the ban.
-
-        One consequence worth stating: because a refusal only happens once per
-        stand-down, that threshold counts *windows* for this failure kind where
-        it counts ticks for every other one.
-
-        ``_account_audited_at`` advances on success and on nothing else. That
-        is what keeps ``NOT_DUE`` meaning "the last reading is still good": a
-        refused or failed audit leaves the clock where it was, so the next tick
-        is due again and the run cannot fall back into ``NOT_DUE`` while stale.
-        Advancing it on a refusal -- to stop asking so often, say -- would
-        invert the enum quietly.
+        A read the venue *throttled* counts toward nothing and stands the
+        audit down for a minute: the account is not in doubt, the minute's
+        request budget was. After `_RATE_LIMIT_OBSERVATION_GRACE_WINDOWS`
+        stand-downs with no reading in between, a refusal is counted like any
+        other failed reading, because a venue reports an hours-long ban with
+        the same code it reports a busy minute with.
         """
 
-        epoch = self._order_stream_epoch()
-        reconnected = self._order_stream_reconnected(epoch)
+        coordinator, context, safety = self._coordinator, self._live_context, self._safety
+        if coordinator is None or context is None or safety is None:
+            return AccountObservation.FAILED
         healthy = self._order_stream_healthy()
-        if not self._account_audit_due(reconnected=reconnected, healthy=healthy):
-            return AccountObservation.NOT_DUE
-        if hold and self._audit_due_only_by_interval(healthy=healthy):
-            # The last reading succeeded and is merely old; it stands until the
-            # lead window's decision is in. `NOT_DUE` says exactly that.
-            return AccountObservation.NOT_DUE
-        orders_due = self._order_book_audit_due(reconnected=reconnected, healthy=healthy)
-
         stand_down_until = self._account_observation_stand_down_until
         if stand_down_until is not None:
             if time.monotonic() < stand_down_until:
-                # While the excuse holds, this is a tick that chose not to
-                # look. Once it is spent it is a tick that cannot see the
-                # account, and waiting does not make that less true -- so the
-                # ticks between refusals say so too. Otherwise a banned run
-                # would report itself reconciled for 59 of every 60 seconds,
-                # and the only thing left standing between it and trading blind
-                # for the length of the ban would be a threshold the operator
-                # is free to omit.
+                if not healthy:
+                    self._audit_ok = False
                 return (
                     AccountObservation.DEFERRED
                     if self._spending_the_congestion_excuse()
@@ -2250,37 +3092,24 @@ class LiveApplication:
                 )
             self._account_observation_stand_down_until = None
             logger.info("asking the venue about the account again after its rate-limit refusal")
-
-        if reconnected:
-            # Said here rather than where it was decided: a tick can be due and
-            # still not read, and a line that announces an audit no-one made is
-            # worse than no line at all in the one situation -- a socket
-            # dropping while the venue is throttling -- where an operator most
-            # needs the log to be literally true.
-            logger.info(
-                "the order stream reconnected; auditing the account now rather than "
-                "waiting out the interval, because the gap it left is what a stream "
-                "cannot report"
-            )
-
+        orders_due = self._order_book_audit_due(healthy=healthy)
         try:
-            if reconnected and self._account_audited_stream_epoch is not None:
-                await self._reconcile_stream_gap(coordinator)
-            await self._observe_account(coordinator, context.ledger, orders=orders_due)
+            await self._observe_account(
+                coordinator, context.ledger, orders=orders_due, advisory=healthy
+            )
         except ExchangeRateLimited as refusal:
             self._account_observation_stand_downs += 1
             self._account_observation_stand_down_until = (
                 time.monotonic() + _RATE_LIMIT_OBSERVATION_STAND_DOWN
             )
+            if not healthy:
+                # A run with no stream to act on did not look: nothing new is
+                # admitted until it has.
+                self._audit_ok = False
             if self._spending_the_congestion_excuse():
-                # Said out loud rather than swallowed: an audit that quietly
-                # stopped running is the failure this whole path exists to
-                # avoid. The streak is left exactly as it was -- neither
-                # raised, because congestion is not evidence the account cannot
-                # be seen, nor cleared, because it is not evidence that it can.
                 logger.warning(
-                    "the venue refused this tick's account observation for request rate (%s); "
-                    "standing down for %.0fs instead of waiting inside the tick",
+                    "the venue refused the account observation for request rate (%s); "
+                    "standing down for %.0fs",
                     refusal,
                     _RATE_LIMIT_OBSERVATION_STAND_DOWN,
                 )
@@ -2292,28 +3121,49 @@ class LiveApplication:
                 self._account_observation_stand_downs,
                 self._account_observation_stand_downs * _RATE_LIMIT_OBSERVATION_STAND_DOWN,
             )
+            if not healthy:
+                self._audit_ok = False
             await self._count_account_observation_failure(safety)
             return AccountObservation.FAILED
         except Exception:
-            logger.exception("live account observation failed for this tick")
+            logger.exception("live account observation failed")
+            if not healthy:
+                self._audit_ok = False
             await self._count_account_observation_failure(safety)
             return AccountObservation.FAILED
 
         self._account_observation_failure_streak = 0
         self._account_observation_stand_downs = 0
         self._account_audited_at = time.monotonic()
-        self._account_audited_stream_epoch = epoch
+        if not healthy:
+            self._audit_ok = True
         if orders_due:
             self._orders_audited_at = self._account_audited_at
             self._order_audit_requested = False
         return AccountObservation.FRESH
+
+    @property
+    def _exposure_ready(self) -> bool:
+        """Whether this run's picture of the venue is current enough to add exposure.
+
+        With an order stream: the socket is up and it is the socket the last
+        full reconciliation covered. A socket that dropped has left a gap
+        nobody pushed, and until the reconnection reconciles it, nothing that
+        adds exposure goes out; what takes it off still does. Without a
+        stream, the last account audit succeeded.
+        """
+
+        epoch = self._order_stream_epoch()
+        if epoch is not None:
+            return self._stream_connected() and epoch == self._account_audited_stream_epoch
+        return self._audit_ok
 
     def _order_stream_epoch(self) -> int | None:
         """How many sockets this run's order stream has opened, if it has one.
 
         ``None`` for a run with no order stream, or a binding that does not
         publish the count: both mean "this cannot tell a reconnect from a
-        quiet socket", and a run that cannot tell falls back to the interval.
+        quiet socket", and such a run answers from its audits.
         """
 
         binding = self._order_binding
@@ -2322,36 +3172,21 @@ class LiveApplication:
         epoch = getattr(getattr(binding, "manager", None), "connection_epoch", None)
         return epoch if isinstance(epoch, int) else None
 
-    def _order_stream_reconnected(self, epoch: int | None) -> bool:
-        """Whether the socket has been replaced since the last audit covered it.
-
-        Damped rather than taken at face value. A socket cycling on its
-        reconnect backoff produces a new count every couple of seconds, and
-        honouring each one would make every tick due again -- the per-tick REST
-        this cadence exists to stop, arriving during a stream failure. The
-        floor is far below a normal audit interval, so a real reconnection is
-        never delayed by it.
-        """
-
-        if epoch is None or epoch == self._account_audited_stream_epoch:
-            return False
-        audited_at = self._account_audited_at
-        if audited_at is None:
-            return True
-        return time.monotonic() - audited_at >= _MIN_SECONDS_BETWEEN_FORCED_AUDITS
+    def _stream_connected(self) -> bool:
+        manager = getattr(self._order_binding, "manager", None)
+        return getattr(manager, "connected", False) is True
 
     def _order_stream_healthy(self) -> bool:
         """Whether the order stream is what this run learns its fills from now.
 
-        Connected, and connected on the socket the last audit already covered:
-        a socket that came back since has left a gap nobody pushed, and until
-        the audit that reconciles it has run, the fast poll is what covers it.
-        A run with no stream, one that never opened, or one whose manager gave
-        up reconnecting is not healthy, and polls as it always has.
+        Connected, and connected on the socket the last reconciliation
+        covered: a socket that came back since has left a gap nobody pushed,
+        and until that is reconciled the fast poll is what covers it. A run
+        with no stream, one that never opened, or one whose manager gave up
+        reconnecting is not healthy, and polls as it always has.
         """
 
-        manager = getattr(self._order_binding, "manager", None)
-        if getattr(manager, "connected", False) is not True:
+        if not self._stream_connected():
             return False
         epoch = self._order_stream_epoch()
         return epoch is not None and epoch == self._account_audited_stream_epoch
@@ -2360,22 +3195,39 @@ class LiveApplication:
         return timedelta(seconds=self._composition.config.runtime.stream_safety_net_seconds)
 
     def _request_order_audit(self) -> None:
-        """Read the open-order book on the next tick; see ``StreamedFills``."""
+        """Read the open-order book at the next audit; see ``StreamedFills``.
+
+        Brought forward rather than waited for: an order this run did not
+        place moved on the account, and the audit is what names it.
+        """
 
         self._order_audit_requested = True
-
-    def _order_audit_forced(self) -> bool:
-        """A requested order-book read, damped like a reconnect's."""
-
-        if not self._order_audit_requested:
-            return False
+        now = self._clock.now()
         audited_at = self._account_audited_at
-        return (
+        if (
             audited_at is None
             or time.monotonic() - audited_at >= _MIN_SECONDS_BETWEEN_FORCED_AUDITS
+        ):
+            self._scheduler.at(
+                ("audit",),
+                now,
+                self._run_audit,
+                priority=Priority.MAINTENANCE,
+                label="account audit",
+            )
+
+    def _audit_is_routine(self) -> bool:
+        """Whether nothing but the elapsed interval makes this audit due."""
+
+        return (
+            self._account_audited_at is not None
+            and not self._order_audit_requested
+            and self._account_observation_stand_down_until is None
+            and self._account_observation_failure_streak == 0
+            and self._account_observation_stand_downs == 0
         )
 
-    def _order_book_audit_due(self, *, reconnected: bool, healthy: bool) -> bool:
+    def _order_book_audit_due(self, *, healthy: bool) -> bool:
         """Whether this audit reads the open-order book as well as positions.
 
         Every audit while the stream is not healthy, as before. While it is, on
@@ -2383,7 +3235,7 @@ class LiveApplication:
         this run did not place, since that is the order book changing under it.
         """
 
-        if not healthy or reconnected or self._order_audit_requested:
+        if not healthy or self._order_audit_requested:
             return True
         audited_at = self._orders_audited_at
         return (
@@ -2391,79 +3243,13 @@ class LiveApplication:
             or time.monotonic() - audited_at >= self._safety_net().total_seconds()
         )
 
-    def _account_audit_due(self, *, reconnected: bool, healthy: bool = False) -> bool:
-        """Whether this tick asks the venue about the account at all.
-
-        Three reasons, and the last two are why this is not a plain timer. The
-        run has never audited; the interval has elapsed; or the order stream
-        has been replaced since the last audit, which is the one case where
-        waiting out the interval would leave the gap unexamined for exactly as
-        long as the gap matters.
-
-        Says nothing. Being due is not being audited -- a stand-down can still
-        turn this tick away -- so the announcement belongs beside the reading
-        it announces, not here.
-        """
-
-        if self._account_audited_at is None or reconnected:
-            return True
-        if healthy and self._order_audit_forced():
-            return True
-        interval = self._composition.config.runtime.account_audit_interval_seconds
-        return time.monotonic() - self._account_audited_at >= interval
-
-    def _audit_due_only_by_interval(self, *, healthy: bool) -> bool:
-        """Whether nothing but the elapsed interval makes this audit due.
-
-        Not after a failed or refused audit, not for a requested book read, and
-        not while the stream that reports fills in between is unhealthy -- which
-        includes a replaced socket, since healthy means "on the socket the last
-        audit covered": each of those is a reason to look now, not a routine.
-        """
-
-        return (
-            healthy
-            and self._account_audited_at is not None
-            and not self._order_audit_requested
-            and self._account_observation_stand_down_until is None
-            and self._account_observation_failure_streak == 0
-            and self._account_observation_stand_downs == 0
-        )
-
-    def _holds_routine_reads(self, now: datetime) -> bool:
-        """Whether this tick keeps its routine venue reads out of a lead window.
-
-        The account audit and the resting-order poll run before any strategy
-        is asked, so one that comes due inside a lead window is a round trip
-        the early decision waits behind. Inside a window they wait for the
-        tick after its close instead -- one window at most: a window that
-        begins straight after a held one does not hold, so back-to-back
-        windows cannot keep the reads away.
-        """
-
-        closings = [
-            closing
-            for strategy in self._composition.strategies
-            if callable(lead_window_closing := getattr(strategy, "lead_window_closing", None))
-            and (closing := lead_window_closing(now)) is not None
-        ]
-        if not closings:
-            self._read_window = None
-            return False
-        closing = min(closings)
-        if self._read_window is not None and self._read_window[0] == closing:
-            return self._read_window[1]
-        held = self._read_window is None or not self._read_window[1]
-        self._read_window = (closing, held)
-        return held
-
     def _spending_the_congestion_excuse(self) -> bool:
         """Whether "the venue was busy" is still an answer this run will accept."""
 
         return self._account_observation_stand_downs <= _RATE_LIMIT_OBSERVATION_GRACE_WINDOWS
 
     async def _count_account_observation_failure(self, safety: LedgerSafetyRepository) -> None:
-        """Hold one more tick against the threshold the operator configured.
+        """Hold one more failure against the threshold the operator configured.
 
         Counting only. Each caller has already said in its own words what went
         wrong, because a rate-limit refusal and a dead endpoint do not read the
@@ -2482,19 +3268,27 @@ class LiveApplication:
                 ),
             )
 
+    # ---- fills -----------------------------------------------------------
+
     def _fill_projected(self, event: ExecutionEvent) -> None:
         if not event.strategy_id:
             return
         if event.tag == "portfolio_rebalance":
             self._portfolio_resume_ids.add(event.strategy_id)
-            self._fill_wake.set()
+            self._scheduler.post(
+                ("portfolio",),
+                self._run_resume_portfolios,
+                priority=Priority.EVENT,
+                label="portfolio resume",
+            )
         elif event.logical_risk is StrategyRisk.INCREASE:
             self._protection_due.add((event.strategy_id, event.symbol))
-            self._fill_wake.set()
-
-    def _settle_fill_wake(self) -> None:
-        if not self._portfolio_resume_ids and not self._protection_due:
-            self._fill_wake.clear()
+            self._scheduler.post(
+                ("protect",),
+                self._run_protect_filled,
+                priority=Priority.PROTECT,
+                label="protection after fill",
+            )
 
     async def _protect_filled(
         self,
@@ -2503,28 +3297,25 @@ class LiveApplication:
         *,
         ticked: frozenset[str] | None = None,
     ) -> None:
-        """Reconcile the stop and target of every position that grew, without waiting for a tick.
+        """Reconcile the stop and target of every position that grew, the moment it did.
 
         A fill reaches the ledger whenever the venue says so -- in the
         acknowledgement, or pushed a few milliseconds later -- and the position
-        is unprotected from then until its stop rests at the venue. The tick
-        that used to place it came up to one interval later, and fetched
-        candles before it got there: an entry filled at 11:45:01.106 on
-        2026-10-06 had its STOP_MARKET registered 4.8s afterwards.
+        is unprotected from then until its stop is registered: a local one
+        with the price watch, a venue one resting at the venue. This asks the
+        strategy for the same reconciliation a close runs, so the close that
+        follows finds the stop -- and a venue target -- in place and sends
+        nothing.
 
-        This asks the strategy for the same reconciliation a tick runs, so the
-        tick that follows finds the stop -- and a venue target -- resting and
-        sends nothing. Only the
-        drive loop calls it -- between ticks, and within one right after each
-        strategy's submission, inside the same turn of the submission lock --
-        because a handler is not re-entrant: the projection that queued the
-        work runs under the coordinator's lock and only signals.
+        Only the queue calls it -- as its own task, and within a decision
+        right after each strategy's submission, inside the same turn of the
+        submission lock -- because a handler is not re-entrant: the projection
+        that queued the work runs under the coordinator's lock and only
+        signals.
 
-        Within a tick, ``ticked`` names the strategies already decided in it;
-        the rest are left for their own ``on_tick``, which comes moments later
-        and publishes the analysis their stop callback reads. Asking one ahead
-        of that would hand a just-restarted strategy an empty frame for its
-        initial-entry stop, and would place a stop the coming tick may move.
+        Within a decision, ``ticked`` names the strategies already decided in
+        it; the rest are left for their own turn, which comes moments later
+        and publishes the analysis their stop callback reads.
         """
 
         while not self._stopping.is_set():
@@ -2534,10 +3325,10 @@ class LiveApplication:
             self._protection_due -= due
             context = self._live_context
             if context is None:
-                # The first tick has not run yet. It reconciles every held
+                # The first decision has not run yet. It reconciles every held
                 # position's stop anyway; keeping these would only spin.
                 continue
-            # Not skipped while paused. A paused tick asks no strategy, so a
+            # Not skipped while paused. A paused run asks no strategy, so a
             # fill that lands after the pause -- an entry sent just before it,
             # an operator's manual one -- would otherwise rest unguarded until
             # the run is resumed. The stop takes risk off, which a pause still
@@ -2551,12 +3342,12 @@ class LiveApplication:
                     if strategy_id != strategy.strategy_id:
                         continue
                     try:
-                        commands = await cast(ProtectingTickHandler, strategy).protect_position(
+                        commands = await cast(ProtectingHandler, strategy).protect_position(
                             context, symbol
                         )
                     except Exception:
                         logger.exception(
-                            "strategy %s could not protect %s after its fill; the next tick will",
+                            "strategy %s could not protect %s after its fill; the next close will",
                             strategy.strategy_id,
                             symbol,
                         )
@@ -2568,213 +3359,41 @@ class LiveApplication:
                         commands,
                         context.now,
                         context,
-                        allow_increase=self._exposure_reconciliation_ready,
+                        allow_increase=self._exposure_ready,
                     )
-        self._settle_fill_wake()
 
     async def _resume_portfolios(self, coordinator, safety, context) -> None:
-        # This is called only by the owning drive loop, after coordinator locks
-        # are released. Periodic ticks and operator consumption share this path.
+        # Called only from the queue, after coordinator locks are released.
+        # What it is handed is what the run opened; a check driving it by
+        # hand hands it its own, and the turn below reads them from the run.
+        self._coordinator = coordinator
+        self._safety = safety
+        if self._live_context is None:
+            self._live_context = context
         while self._portfolio_resume_ids and not self._stopping.is_set():
             requested = frozenset(self._portfolio_resume_ids)
             self._portfolio_resume_ids.clear()
-            self._settle_fill_wake()
             handlers = [
-                cast(PortfolioTickHandler, s)
+                cast(PortfolioHandler, s)
                 for s in self._composition.strategies
                 if s.strategy_id in requested and callable(getattr(s, "resume_portfolio", None))
             ]
             before = {s.strategy_id: s.portfolio_resume_token() for s in handlers}
-            await self._tick(
-                coordinator, safety, context, self._clock.now(), portfolio_only=requested
+            # What a turn did before asking: settle the orders that are due,
+            # so a fill still in the outbox reaches the ledger the target reads.
+            await self._run_coordinator(self._clock.now(), ())
+            await self._decide(
+                list(self._composition.strategies),
+                "portfolio",
+                self._clock.now(),
+                portfolio_only=requested,
             )
             for strategy in handlers:
                 if before[strategy.strategy_id] != strategy.portfolio_resume_token():
                     self._portfolio_resume_ids.add(strategy.strategy_id)
-                # Unchanged tokens do not erase signals queued while _tick
-                # awaited storage or transport. Those belong to the next pass.
-        self._settle_fill_wake()
-
-    async def _wait_for_fills(self, coordinator, safety, context, delay: float) -> None:
-        deadline = asyncio.get_running_loop().time() + delay
-        while not self._stopping.is_set():
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                return
-            tasks = [
-                asyncio.create_task(self._stopping.wait()),
-                asyncio.create_task(self._fill_wake.wait()),
-            ]
-            try:
-                done, _ = await asyncio.wait(
-                    tasks, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
-                )
-            finally:
-                for task in tasks:
-                    task.cancel()
-                await asyncio.gather(*tasks, return_exceptions=True)
-            if not done or self._stopping.is_set():
-                return
-            await self._protect_filled(coordinator, safety)
-            await self._resume_portfolios(coordinator, safety, context)
-
-    async def _tick(
-        self,
-        coordinator: LiveExecutionCoordinator,
-        safety: LedgerSafetyRepository,
-        context: LiveContext,
-        now: datetime,
-        *,
-        portfolio_only: frozenset[str] | None = None,
-    ) -> None:
-        hold = self._holds_routine_reads(now)
-        observation = await self._observe_account_if_due(coordinator, safety, context, hold=hold)
-        # "This run's picture of the venue is current." It is what gates
-        # admitting new action: order reconciliation below, and the operator's
-        # queue at the end, which claims lifecycle requests only while it is
-        # false. A tick whose audit was not due qualifies -- the last one
-        # succeeded and its interval has not run out, which is the ordinary
-        # state of most ticks now that the audit has its own cadence. A
-        # *deferred* reading does not: there the audit came due, the venue
-        # refused, and nothing has verified the account since. An operator's
-        # manual entry waits for a tick that did look.
-        reconciliation_ready = observation in (
-            AccountObservation.FRESH,
-            AccountObservation.NOT_DUE,
-        )
-        try:
-            if self._composition.gate.orders_enabled:
-                coordinator.poll_resting_every(
-                    self._safety_net() if self._order_stream_healthy() else None
-                )
-                changed = await (
-                    coordinator.tick(now, hold_resting_polls=True)
-                    if hold and self._order_stream_healthy()
-                    else coordinator.tick(now)
-                )
-                for symbol in {order.symbol for order in changed}:
-                    await self._after_order_change(symbol)
-                await self._resume_operator_commands(context, now)
-            else:
-                # ``tick`` ends by asking the venue to cancel a due order, which
-                # a read-only run has no capability to do. Skipping it entirely
-                # would also stop *observing*, though -- a recovered order that
-                # fills would never be applied and never reach the event log --
-                # so the reading half is driven here instead.
-                await self._observe(coordinator)
-        except Exception:
-            reconciliation_ready = False
-            logger.exception("live order reconciliation failed for this tick")
-
-        self._exposure_reconciliation_ready = reconciliation_ready
-
-        await self._converge_safety(coordinator, safety)
-
-        tick_context = LiveContext(
-            now=now,
-            market=context.market,
-            order_book=context.order_book,
-            orders_enabled=context.orders_enabled,
-            store=context.store,
-            ledger=context.ledger,
-        )
-        self._live_context = tick_context
-        if self._operator_control is not None and self._operator_control.store.status()["paused"]:
-            return
-        # Every strategy decides at once: reading candles and deciding does not
-        # wait on another strategy's reads, decision or submission, and the
-        # candles they share are read once. Submitting is one at a time, in the
-        # order decisions end: the gate an order passes reads what the account
-        # holds and has asked for, so it must see every order submitted before
-        # it. A strategy whose decision ends first does not wait for the
-        # slowest to finish deciding.
-        ticked: set[str] = set()
-        submission = asyncio.Lock()
-        broken: list[BaseException] = []
-
-        async def submit(strategy: TickHandler, commands: Sequence[OrderCommand]) -> None:
-            if broken:
-                # A submission that broke ends the tick, as it did when
-                # strategies took turns. What broke may be what keeps entries
-                # closed -- a safety halt that could not be recorded -- so no
-                # strategy still waiting its turn is let in on the way down.
-                logger.error(
-                    "strategy %s: not submitting this tick's orders after an earlier "
-                    "submission failed",
-                    strategy.strategy_id,
-                )
-                return
-            try:
-                await self._apply(
-                    coordinator,
-                    safety,
-                    strategy,
-                    commands,
-                    now,
-                    tick_context,
-                    allow_increase=reconciliation_ready,
-                )
-                ticked.add(strategy.strategy_id)
-                # Inside the same turn, so a fill this submission made is
-                # protected before the next strategy's orders are let in --
-                # through the same gate, so its failures end the turns still
-                # waiting too. A strategy still deciding is not asked: a handler
-                # is not re-entrant, and its own tick reconciles its stop.
-                await self._protect_filled(coordinator, safety, ticked=frozenset(ticked))
-            except BaseException as exc:
-                broken.append(exc)
-                raise
-
-        async def decide(strategy: TickHandler) -> Sequence[OrderCommand] | None:
-            if self._read_paused() is True:
-                # Paused by a request while this tick was asking strategies:
-                # one that has not started deciding is not asked. What the
-                # others answer is still sent, entries excepted -- see
-                # `_apply_commands`.
-                return None
-            try:
-                return (
-                    await strategy.on_tick(tick_context)
-                    if portfolio_only is None
-                    else await cast(PortfolioTickHandler, strategy).resume_portfolio(tick_context)
-                )
-            except Exception:
-                # One strategy's failure is not a reason to stop managing
-                # another's orders, or to drop the tick that reconciles them.
-                logger.exception("strategy %s failed this tick", strategy.strategy_id)
-                return None
-
-        async def decide_and_submit(strategy: TickHandler) -> None:
-            if getattr(strategy, "decides_from_the_account", False):
-                # A decision that reads the whole account -- the venue's net
-                # position, the balance, every strategy's pending margin --
-                # would read another strategy's order half-submitted. It
-                # decides between submissions instead, and submits in the
-                # same turn.
-                async with submission:
-                    commands = await decide(strategy)
-                    if commands is not None:
-                        await submit(strategy, commands)
-                return
-            commands = await decide(strategy)
-            if commands is None:
-                return
-            async with submission:
-                await submit(strategy, commands)
-
-        outcomes = await asyncio.gather(
-            *(
-                decide_and_submit(strategy)
-                for strategy in self._composition.strategies
-                if portfolio_only is None or strategy.strategy_id in portfolio_only
-            ),
-            return_exceptions=True,
-        )
-        failures = [outcome for outcome in outcomes if isinstance(outcome, BaseException)]
-        for failure in failures[1:]:
-            logger.error("another submission also failed this tick", exc_info=failure)
-        if failures:
-            raise failures[0]
+                # Unchanged tokens do not erase signals queued while the
+                # decision awaited storage or transport. Those belong to the
+                # next pass.
 
     async def _resolve_leverage(
         self, request: dict[str, Any], context: LiveContext
@@ -2949,7 +3568,17 @@ class LiveApplication:
         if control is None or context is None or self._stopping.is_set():
             store.refuse(request_id, "bot_not_running", "The bot is not running; nothing was sent.")
             return
-        await control.execute(request_id, replace(context, now=self._clock.now()))
+
+        async def run(now: datetime, payloads: tuple[Any, ...]) -> None:
+            await control.execute(request_id, replace(context, now=now))
+            self._schedule_coordinator(self._clock.now())
+            self._revision += 1
+
+        # Through the queue, so it never runs beside a decision; it is still
+        # carried out in this request, at most one running task away.
+        await self._scheduler.run_now(
+            ("operator", request_id), run, priority=Priority.EVENT, label="operator command"
+        )
 
     async def _resume_operator_commands(self, context: LiveContext, now: datetime) -> None:
         """Carry on commands waiting on an order, in case its update went unannounced.
@@ -2972,12 +3601,20 @@ class LiveApplication:
 
         if self._read_paused() is not False:
             return "paused"
-        if not self._exposure_reconciliation_ready:
+        if not self._exposure_ready:
             return "account_not_reconciled"
         return None
 
-    async def _after_order_change(self, symbol: str) -> None:
-        """Carry on what was waiting for an order on ``symbol`` to settle."""
+    async def _after_order_change(
+        self, symbol: str, order: ExecutionOrderSnapshot | None = None
+    ) -> None:
+        """Carry on what was waiting for an order on ``symbol`` to settle.
+
+        A deferred decrease, an operator command waiting on a cancellation,
+        and -- for an order that reached its end -- whatever its strategy
+        asks for on that: a ladder level to replace, a decrease to ask for
+        again, a round trip to announce.
+        """
 
         admission = self._decrease_admission
         if admission is not None:
@@ -2985,6 +3622,72 @@ class LiveApplication:
         control, context = self._operator_control, self._live_context
         if control is not None and context is not None:
             await control.resume(replace(context, now=self._clock.now()), symbol)
+        coordinator, safety = self._coordinator, self._safety
+        if (
+            order is None
+            or not order.status.is_terminal
+            or order.strategy_id is None
+            or coordinator is None
+            or safety is None
+            or context is None
+        ):
+            return
+        if coordinator.has_pending_fill_projection(order.client_order_id):
+            # Its fill has not reached the ledger yet; the strategy would read
+            # a position the fill has not changed. Asked again in a moment,
+            # by which time the outbox has delivered it -- for as long as a
+            # stuck outbox is worth waiting on, and then no more.
+            tries = self._settle_redeliveries.get(order.client_order_id, 0) + 1
+            self._settle_redeliveries[order.client_order_id] = tries
+            if tries > SETTLE_REDELIVERY_LIMIT:
+                logger.warning(
+                    "order %s settled %d seconds ago and its fill is still not projected; "
+                    "its strategy is not told again",
+                    order.client_order_id,
+                    tries,
+                )
+                self._settle_redeliveries.pop(order.client_order_id, None)
+                return
+            settled_order = order
+
+            async def later(now: datetime, payloads: tuple[Any, ...]) -> None:
+                await self._after_order_change(settled_order.symbol, settled_order)
+
+            self._scheduler.at(
+                ("settled", order.client_order_id),
+                self._clock.now() + timedelta(seconds=1),
+                later,
+                priority=Priority.PROTECT,
+                label="settled submission",
+            )
+            return
+        self._settle_redeliveries.pop(order.client_order_id, None)
+        for strategy in self._composition.strategies:
+            if strategy.strategy_id != order.strategy_id:
+                continue
+            settled = getattr(strategy, "on_order_settled", None)
+            if not callable(settled):
+                continue
+            now = self._clock.now()
+            try:
+                commands = await settled(replace(context, now=now), order)
+            except Exception:
+                logger.exception(
+                    "strategy %s could not answer for its settled order %s",
+                    strategy.strategy_id,
+                    order.client_order_id,
+                )
+                continue
+            if commands:
+                await self._apply_commands(
+                    coordinator,
+                    safety,
+                    strategy,
+                    commands,
+                    now,
+                    replace(context, now=now),
+                    allow_increase=self._exposure_ready,
+                )
 
     async def _resume_decreases(
         self,
@@ -3032,7 +3735,7 @@ class LiveApplication:
         self,
         coordinator: LiveExecutionCoordinator,
         safety: LedgerSafetyRepository,
-        strategy: TickHandler,
+        strategy: LiveHandler,
         commands: Sequence[OrderCommand],
         now: datetime,
         context: LiveContext,
@@ -3064,7 +3767,7 @@ class LiveApplication:
         self,
         coordinator: LiveExecutionCoordinator,
         safety: LedgerSafetyRepository,
-        strategy: TickHandler,
+        strategy: LiveHandler,
         commands: Sequence[OrderCommand],
         now: datetime,
         context: LiveContext,
@@ -3192,14 +3895,42 @@ class LiveApplication:
                                 f"time{'s' if threshold != 1 else ''}"
                             ),
                         )
+                    self._settle_if_done(coordinator, command)
                 else:
                     if routed:
                         self._order_command_refusal_streak = 0
+                        self._settle_if_done(coordinator, command)
                     else:
                         await self._discard_unsent_grid_attempt(context, command)
             finally:
                 if increase:
                     self._increase_admission.release()
+
+    def _settle_if_done(self, coordinator: LiveExecutionCoordinator, command: OrderCommand) -> None:
+        """An outcome the submission itself returned -- refused, filled, filled in part and
+        done -- is an outcome like one the venue pushes later: the strategy hears it.
+
+        Through the queue, as the next task, rather than inside the submission:
+        what the strategy answers -- the remainder of a decrease asked for
+        again, a stop it now waits to place -- is applied on its own turn.
+        """
+
+        if not isinstance(command, SubmitOrder):
+            return
+        lookup = getattr(coordinator, "get_order", None)
+        done = lookup(command.intent.client_order_id) if callable(lookup) else None
+        if done is None or not getattr(done, "status", None) or not done.status.is_terminal:
+            return
+
+        async def run(now: datetime, payloads: tuple[Any, ...]) -> None:
+            await self._after_order_change(done.symbol, done)
+
+        self._scheduler.post(
+            ("settled", done.client_order_id),
+            run,
+            priority=Priority.PROTECT,
+            label="settled submission",
+        )
 
     def _read_paused(self) -> bool | None:
         """Whether the operator has paused this run; ``None`` when that cannot be read."""
@@ -3279,6 +4010,59 @@ class LiveApplication:
             status.incident_id,
             reason,
         )
+        self._converged_incident = status.incident_id
+        # The latch closed this instant; the entry orders it withholds are
+        # cancelled this instant too, not at a later look.
+        self._scheduler.post(
+            ("safety",), self._run_safety, priority=Priority.PROTECT, label="safety convergence"
+        )
+
+    async def _safety_halt_command(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Latch the entry halt an operator asked for, and converge on it now."""
+
+        safety = self._safety
+        if safety is None:
+            raise ControlRejection("safety_unavailable")
+        try:
+            status = await safety.halt(
+                occurred_at=context.now,
+                trigger="manual",
+                source="operator-api",
+                reason=str(request["reason"]),
+            )
+        except (SafetyControlError, ValueError) as exc:
+            logger.error("the operator's safety halt could not be recorded: %s", exc)
+            raise ControlRejection("safety_halt_failed") from None
+        logger.error(
+            "safety-control entry halt latched by the operator: incident %s (%s)",
+            status.incident_id,
+            request["reason"],
+        )
+        coordinator = self._coordinator
+        if coordinator is not None:
+            await self._converge_safety(coordinator, safety)
+        self._converged_incident = status.incident_id
+        return "completed", {"safety": _safety_document(status)}
+
+    async def _safety_rearm_command(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        safety = self._safety
+        if safety is None:
+            raise ControlRejection("safety_unavailable")
+        try:
+            status = await safety.rearm(str(request["incident_id"]))
+        except SafetyTransitionError as exc:
+            logger.warning("the operator's safety re-arm was refused: %s", exc)
+            raise ControlRejection("safety_rearm_refused") from None
+        except (SafetyControlError, ValueError) as exc:
+            logger.error("the operator's safety re-arm could not be recorded: %s", exc)
+            raise ControlRejection("safety_rearm_failed") from None
+        logger.warning("safety-control re-armed by the operator (revision %s)", status.revision)
+        self._converged_incident = None
+        return "completed", {"safety": _safety_document(status)}
 
     async def _bind_margin(self, venue: IExchange) -> None:
         """Assure the configured margin mode, then set each symbol's leverage.
@@ -3435,7 +4219,7 @@ class LiveApplication:
         ):
             owned = coordinator.get_order(command.client_order_id)
             if (
-                not self._exposure_reconciliation_ready
+                not self._exposure_ready
                 or owned is None
                 or owned.symbol in self._position_mismatch_symbols
             ):
@@ -3449,7 +4233,7 @@ class LiveApplication:
         enabled = self._composition.gate.orders_enabled
         if isinstance(command, SubmitOrder):
             if command.intent.logical_risk is StrategyRisk.INCREASE and (
-                not self._exposure_reconciliation_ready
+                not self._exposure_ready
                 or command.intent.symbol in self._position_mismatch_symbols
                 or self._held_by_unowned_conditional(command.intent.symbol)
             ):
@@ -3617,7 +4401,7 @@ def _market_view(composition: LiveComposition, prices: MarkPriceCache | None = N
 
     On a read-only run the composed venue already is that view; on an authorized
     run it is not, so it is wrapped here. Why a strategy never gets the writing
-    half is stated once, on :class:`~ohlryn.application.live.tick.LiveContext`.
+    half is stated once, on :class:`~ohlryn.application.live.handler.LiveContext`.
     """
 
     from ohlryn.application.live.orders import ReadOnlyExchange
@@ -3703,6 +4487,20 @@ def _refusal_reason(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
 
 
+def _safety_document(status: Any) -> dict[str, Any]:
+    return {
+        "artifact_status": status.artifact_status.value,
+        "revision": status.revision,
+        "state": status.state.value,
+        "incident_id": status.incident_id,
+        "occurred_at": None if status.occurred_at is None else status.occurred_at.isoformat(),
+        "trigger": status.trigger,
+        "source": status.source,
+        "reason": status.reason,
+        "exposure_allowed": status.exposure_allowed,
+    }
+
+
 def _report_suppressed(intent: OrderIntent, now: datetime) -> None:
     logger.info(
         "orders are disabled: not sending %s %s %s %g @ %s (client id %s) at %s",
@@ -3716,4 +4514,10 @@ def _report_suppressed(intent: OrderIntent, now: datetime) -> None:
     )
 
 
-__all__ = ["LiveApplication", "LiveRunSummary", "run_live_application"]
+__all__ = [
+    "SWEEP_INTERVAL",
+    "AccountObservation",
+    "LiveApplication",
+    "LiveRunSummary",
+    "run_live_application",
+]

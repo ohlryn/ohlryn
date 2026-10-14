@@ -5,8 +5,8 @@ coordinator, and the durable seams a consumer supplies. This package is the
 process around it, in four layers that only ever depend downward:
 
 **Documents** state what a run is. A live run config says what a *process* is --
-which strategies, where durable state lives, how often a tick fires, which
-account, whether order writes are opened at all. What a *strategy* is lives in
+which strategies, where durable state lives, how often the account is audited,
+which account, whether order writes are opened at all. What a *strategy* is lives in
 its own Shared Strategy config, which both execution modes read, so nothing
 about a strategy is stated in two places.
 
@@ -19,8 +19,9 @@ is what makes ``live doctor`` answerable offline.
 than as a flag anything could consult.
 
 **Execution** is the process: the runner owns the lock, the venue, the
-coordinator, the checkpoint and the cadence, and knows nothing about strategies.
-Once per tick it asks a :class:`TickHandler`. The one handler in this package is
+coordinator, the checkpoint and the queue of timers and events, and knows
+nothing about strategies. At each moment a strategy is due it asks a
+:class:`LiveHandler`. The one handler in this package is
 :class:`LiveStrategyDriver`, which drives a canonical ``ohlryn.strategy``
 strategy -- the only contract a strategy author writes against.
 
@@ -69,6 +70,16 @@ if TYPE_CHECKING:
         SafetyControlError,
         SafetyTransitionError,
     )
+
+    # ---- the handler port -------------------------------------------------------
+    from ohlryn.application.live.handler import (
+        CancelOrder,
+        LiveContext,
+        LiveHandler,
+        LiveOrderBook,
+        OrderCommand,
+        SubmitOrder,
+    )
     from ohlryn.application.live.observation import (
         Availability,
         AvailabilityReason,
@@ -107,16 +118,6 @@ if TYPE_CHECKING:
         SharedStrategyConfig,
         StrategyDataRequirements,
         strategy_settings,
-    )
-
-    # ---- the tick port -------------------------------------------------------
-    from ohlryn.application.live.tick import (
-        CancelOrder,
-        LiveContext,
-        LiveOrderBook,
-        OrderCommand,
-        SubmitOrder,
-        TickHandler,
     )
 
 
@@ -168,7 +169,7 @@ __all__ = [
     "StrategyDecreaseAdmission",
     "SubmitOrder",
     "StrategyObservation",
-    "TickHandler",
+    "LiveHandler",
     "TradeObservation",
     "UNINITIALIZED_INCIDENT_ID",
     "UndrivenCapabilityError",
@@ -193,15 +194,15 @@ _SOURCE_MODULES = {
     "DRIVER_CAPABILITY": "ohlryn.application.live.driven_capabilities",
     "UNDRIVEN_CALLBACKS": "ohlryn.application.live.driven_capabilities",
     "UNDRIVEN_DECLARATIONS": "ohlryn.application.live.driven_capabilities",
-    "CancelOrder": "ohlryn.application.live.tick",
+    "CancelOrder": "ohlryn.application.live.handler",
     "EvidenceObservation": "ohlryn.application.live.observation",
     "LiveApplicationError": "ohlryn.application.live.errors",
     "LiveComposition": "ohlryn.application.live.composition",
     "LiveConfigError": "ohlryn.application.live.errors",
     "LiveCostLedger": "ohlryn.application.live.cost_ledger",
-    "LiveContext": "ohlryn.application.live.tick",
+    "LiveContext": "ohlryn.application.live.handler",
     "LiveCredentialError": "ohlryn.application.live.errors",
-    "LiveOrderBook": "ohlryn.application.live.tick",
+    "LiveOrderBook": "ohlryn.application.live.handler",
     "LiveObservationSnapshot": "ohlryn.application.live.observation",
     "LiveOrderPolicy": "ohlryn.application.live.bot_config",
     "LivePluginError": "ohlryn.application.live.errors",
@@ -211,7 +212,7 @@ _SOURCE_MODULES = {
     "LiveStrategyDriver": "ohlryn.application.live.driver",
     "InstrumentUniverse": "ohlryn.application.live.shared_config",
     "OrderAuthorization": "ohlryn.application.live.orders",
-    "OrderCommand": "ohlryn.application.live.tick",
+    "OrderCommand": "ohlryn.application.live.handler",
     "OrderGateDecision": "ohlryn.application.live.orders",
     "OrdersNotEnabledError": "ohlryn.application.live.errors",
     "ManagedOrderObservation": "ohlryn.application.live.observation",
@@ -230,9 +231,9 @@ _SOURCE_MODULES = {
     "SharedStrategyConfig": "ohlryn.application.live.shared_config",
     "StrategyDataRequirements": "ohlryn.application.live.shared_config",
     "StrategyDecreaseAdmission": "ohlryn.application.live.decrease_admission",
-    "SubmitOrder": "ohlryn.application.live.tick",
+    "SubmitOrder": "ohlryn.application.live.handler",
     "StrategyObservation": "ohlryn.application.live.observation",
-    "TickHandler": "ohlryn.application.live.tick",
+    "LiveHandler": "ohlryn.application.live.handler",
     "TradeObservation": "ohlryn.application.live.observation",
     "UNINITIALIZED_INCIDENT_ID": "ohlryn.application.live.safety",
     "UndrivenCapabilityError": "ohlryn.application.live.driven_capabilities",

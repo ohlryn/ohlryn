@@ -54,7 +54,7 @@ def test_standalone_cli_sends_startup_and_shutdown_using_only_config(tmp_path, t
     document["runtime"]["notifier"] = SETTINGS
     path = tmp_path / "bot.json"
     path.write_text(json.dumps(document))
-    assert main(["live", "run", "--config", str(path), "--max-ticks", "0"]) == 0
+    assert main(["live", "run", "--config", str(path), "--rounds", "1"]) == 0
     texts = [item["text"] for item in telegram.payloads]
     assert texts == [
         "[fixture-server] Live Trader startup complete.",
@@ -574,7 +574,7 @@ async def test_native_runner_failure_drains_before_teardown_and_closes_after_err
         testnet_confirmed=None,
     )
     with pytest.raises(Exception, match="fixture <initialization> refused"):
-        await LiveApplication(composition, clock=SystemClock()).run(max_ticks=0)
+        await LiveApplication(composition, clock=SystemClock()).run(rounds=0)
     texts = [p["text"] for p in telegram.payloads]
     assert budgets == [40.0]
     assert len(texts) == 3
@@ -812,7 +812,7 @@ def test_standalone_cli_automatically_projects_fills_to_telegram(tmp_path, teleg
     document = json.loads(path.read_text())
     document["runtime"]["notifier"] = SETTINGS
     path.write_text(json.dumps(document))
-    assert main(["live", "run", "--config", str(path), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(path), "--rounds", "1"]) == 0
     texts = [item["text"] for item in telegram.payloads]
     assert not any("진입 " in text for text in texts)
     # Stopping before readiness/deadline preserves the notification for restart.

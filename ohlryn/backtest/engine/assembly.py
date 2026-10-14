@@ -118,6 +118,7 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         "entry_lead_seconds",
         "stop_loss",
         "take_profit",
+        "entry_target",
         "execution_policy",
     }
 )
@@ -660,11 +661,18 @@ def _pair_sessions(
     return sessions
 
 
-_PLACEMENTS = ("local", "venue", "both")
+_PLACEMENTS = ("local", "venue")
 
 
 def _placement(payload: Mapping[str, Any], field: str) -> str:
     placement = payload.get(field, "local")
+    if placement == "both":
+        # Refused on this path too: one document is read by both modes, and a
+        # backtest that accepted what the live run refuses would verify a
+        # document that cannot be deployed.
+        raise EngineAssemblyError(
+            f"strategy {payload['id']!r} {field} 'both' is no longer supported; state 'venue'"
+        )
     if placement not in _PLACEMENTS:
         raise EngineAssemblyError(
             f"strategy {payload['id']!r} {field} must be one of {list(_PLACEMENTS)}"

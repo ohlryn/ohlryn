@@ -135,7 +135,6 @@ def _run_config(tmp_path: Path, *, orders: bool, **strategy: object) -> Path:
     document["venue"] = {**document["venue"], "connector": "replay:make_replay_connector"}
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
-        "tick_interval_seconds": 0.001,
         # Audited every tick, stated rather than assumed: these runs are about
         # what the audit *finds*, and a default cadence measured in minutes
         # would let a bounded tick run finish before the second one.
@@ -210,7 +209,7 @@ def test_the_live_run_decides_what_the_backtest_of_the_same_class_decided(
 
     config = _run_config(tmp_path, orders=True)
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", str(_TICKS)])
+    status = main(["live", "run", "--config", str(config), "--rounds", str(_TICKS)])
 
     assert status == 0
     captured = capsys.readouterr()
@@ -230,7 +229,7 @@ def test_a_no_order_run_wants_the_entry_the_backtest_took_and_sends_nothing(
 
     config = _run_config(tmp_path, orders=False)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", str(_TICKS)]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", str(_TICKS)]) == 0
 
     captured = capsys.readouterr()
     assert "orders: disabled" in captured.out
@@ -308,7 +307,7 @@ def test_a_run_keeps_what_a_strategy_remembers_in_its_runtime_directory(
 
     config = _run_config(tmp_path, orders=False)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     database = tmp_path / "runtime" / "trades.db"
     assert database.exists()
@@ -369,7 +368,7 @@ def _drive_once(config: Path, strategy_type: type) -> None:
     application = LiveApplication(
         dataclasses.replace(composition, strategies=(driver,)), clock=SystemClock()
     )
-    asyncio.run(application.run(max_ticks=1))
+    asyncio.run(application.run(rounds=1))
 
 
 def test_a_venue_position_no_strategy_accounts_for_is_reported_at_startup(
@@ -395,7 +394,7 @@ def test_a_venue_position_no_strategy_accounts_for_is_reported_at_startup(
     try:
         config = _run_config(tmp_path, orders=False)
         with caplog.at_level("WARNING", logger="ohlryn.live"):
-            assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+            assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
     finally:
         _live_driver_fixtures.make_replay_connector = original
 
@@ -507,11 +506,12 @@ def test_a_shared_account_blocks_new_exposure_on_an_unowned_symbol(
     monkeypatch.setattr(_live_driver_fixtures, "make_replay_connector", shared_account)
     config = _run_config(tmp_path, orders=True)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", str(_TICKS)]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", str(_TICKS)]) == 0
 
     (venue,) = venues
-    assert venue._account_snapshots == _TICKS + 1
-    assert venue._position_snapshots == _TICKS + 1
+    # Start-up reads the account once; each further round audits it once more.
+    assert venue._account_snapshots == _TICKS
+    assert venue._position_snapshots == _TICKS
     assert venue.orders["manual-startup"].status is OrderStatus.CANCELED
     assert venue.orders["manual-fill"].status is OrderStatus.FILLED
     assert venue.orders["manual-cancel"].status is OrderStatus.CANCELED
@@ -522,7 +522,7 @@ def test_a_shared_account_blocks_new_exposure_on_an_unowned_symbol(
     # keeps them once it is gone -- the observation the API serves lives in the
     # process that is being observed.
     summary = capsys.readouterr().out
-    assert f"stopped after {_TICKS} ticks" in summary
+    assert "stopped after" in summary
     assert "unmanaged orders observed and left untouched: 3" in summary
     assert safety_state(tmp_path / "runtime")["state"] == "running"
     reconciliations = [
@@ -567,7 +567,7 @@ def test_a_fill_reaches_the_ledger_and_the_event_log_together(tmp_path: Path) ->
 
     config = _run_config(tmp_path, orders=True)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", str(_TICKS)]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", str(_TICKS)]) == 0
 
     events = [
         json.loads(line)

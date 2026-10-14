@@ -118,7 +118,7 @@ folder, review account margin and sizing, and keep `runtime.orders` disabled.
 
 ```bash
 ohlryn live doctor --config /path/to/testnet.json
-ohlryn live run --config /path/to/testnet.json --max-ticks 2
+ohlryn live run --config /path/to/testnet.json --rounds 1
 ```
 
 `doctor` checks configuration without connecting. Confirm that it reports a

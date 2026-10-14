@@ -27,6 +27,8 @@ from _live_driver_fixtures import (
     ReplayVenue,
     candles,
 )
+from _live_rounds import tick as _tick
+from _live_rounds import wait_for_fills as _wait_for_fills
 from _safety_state import write_running_safety
 from test_live_runner import _enabled_config
 
@@ -40,7 +42,7 @@ from ohlryn.application.live import (
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
-from ohlryn.application.live.runner import AccountObservation, LiveApplication
+from ohlryn.application.live.runner import LiveApplication
 from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.live import (
     ExecutionOrderRole,
@@ -121,9 +123,7 @@ class _Run:
             strategies=(self.driver,),
         )
         self.app = LiveApplication(composition, clock=self.clock)
-        monkeypatch.setattr(
-            self.app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-        )
+        self.app._audit_ok = True
         self.coordinator = LiveExecutionCoordinator(
             self.venue,
             MemoryRepository(),
@@ -149,7 +149,7 @@ class _Run:
         )
 
     async def tick(self) -> None:
-        await self.app._tick(self.coordinator, self.safety, self.context(), self.now)
+        await _tick(self.app, self.coordinator, self.safety, self.context(), self.now)
 
     def stops(self):
         return [o for o in self.venue.orders.values() if o.type is OrderType.STOP_MARKET]
@@ -175,7 +175,7 @@ async def _protection_commands_on_the_next_tick(run: _Run):
     run.now += timedelta(seconds=5)
     run.clock.set(run.now)
     run.venue.now = run.now
-    commands = await run.driver.on_tick(run.context())
+    commands = await run.driver.on_candle_close(run.context())
     return [
         command
         for command in commands
@@ -185,7 +185,7 @@ async def _protection_commands_on_the_next_tick(run: _Run):
     ]
 
 
-@pytest.mark.parametrize("placement", ["venue", "both"])
+@pytest.mark.parametrize("placement", ["venue"])
 async def test_a_stop_rests_as_soon_as_a_pushed_entry_fill_lands(
     tmp_path, monkeypatch, demo_credentials, placement
 ):
@@ -208,7 +208,7 @@ async def test_a_stop_rests_as_soon_as_a_pushed_entry_fill_lands(
 
     monkeypatch.setattr(run.venue, "create_order", observe_submission)
     waiter = asyncio.create_task(
-        run.app._wait_for_fills(run.coordinator, run.safety, run.context(), 5.0)
+        _wait_for_fills(run.app, run.coordinator, run.safety, run.context(), 5.0)
     )
     await run.fill(entry)
     try:
@@ -244,7 +244,7 @@ async def test_a_stop_rests_in_the_tick_whose_entry_filled_on_acknowledgement(
     assert len(run.stops()) == 1
 
 
-@pytest.mark.parametrize("target_placement", ["venue", "both"])
+@pytest.mark.parametrize("target_placement", ["venue"])
 async def test_a_venue_target_rests_beside_the_stop_as_soon_as_the_entry_fills(
     tmp_path, monkeypatch, demo_credentials, target_placement
 ):
@@ -276,8 +276,8 @@ async def test_a_venue_target_rests_beside_the_stop_as_soon_as_the_entry_fills(
     assert len(run.stops()) == 1 and len(run.targets()) == 1
 
 
-async def test_a_local_target_is_left_to_the_tick(tmp_path, monkeypatch, demo_credentials):
-    """Nothing rests at the venue for a local target, so only the stop is hurried."""
+async def test_a_local_target_is_registered_with_the_stop(tmp_path, monkeypatch, demo_credentials):
+    """Nothing rests at the venue for a local target, but the level is registered with the stop."""
 
     run = _Run(tmp_path, monkeypatch, defer_fills=True, strategy_type=_EnteringWithBracket)
     await run.driver.start(run.context())
@@ -290,7 +290,15 @@ async def test_a_local_target_is_left_to_the_tick(tmp_path, monkeypatch, demo_cr
 
     assert len(run.stops()) == 1
     assert run.targets() == []
-    assert _EnteringWithBracket.targets == []
+    # The fill's own ask, then the entry candle's management ask -- the
+    # backtest's order on the candle a position is entered on.
+    assert _EnteringWithBracket.targets == [
+        StopLossTakeProfitContext.INITIAL_ENTRY,
+        StopLossTakeProfitContext.UPDATE,
+    ]
+    held = run.ledger.position(PAIR, STRATEGY_ID)
+    assert held is not None and held.take_profit_request is not None
+    assert held.take_profit_request.price == TARGET
 
 
 async def test_a_stop_that_closes_the_position_asks_for_no_target(
@@ -302,7 +310,7 @@ async def test_a_stop_that_closes_the_position_asks_for_no_target(
         tmp_path,
         monkeypatch,
         defer_fills=True,
-        placement="both",
+        placement="venue",
         target_placement="venue",
         strategy_type=_EnteringWithBracket,
     )
@@ -312,7 +320,7 @@ async def test_a_stop_that_closes_the_position_asks_for_no_target(
     take_profit = AsyncMock(return_value=())
     monkeypatch.setattr(run.driver, "_take_profit", take_profit)
 
-    async def breaching_stop(context, symbol, position):
+    async def breaching_stop(context, symbol, position, **_):
         return (
             SubmitOrder(
                 OrderIntent(
@@ -335,26 +343,28 @@ async def test_a_stop_that_closes_the_position_asks_for_no_target(
     take_profit.assert_not_awaited()
 
 
-async def test_a_local_stop_is_left_to_the_tick(tmp_path, monkeypatch, demo_credentials):
-    """Nothing rests at the venue for a local stop, so a fill has nothing to hurry.
+async def test_a_local_stop_is_registered_the_moment_the_entry_fills(
+    tmp_path, monkeypatch, demo_credentials
+):
+    """Nothing rests at the venue for a local stop, but the level is registered now.
 
-    The tick evaluates it as it always has; asking between ticks would only
-    move the initial-entry callback and a local breach close ahead of it.
+    The price watch enforces a local stop between closes, and it can only
+    enforce a level that exists: the initial-entry callback is asked at the
+    fill, as a venue stop's is, so the position is never held without one.
     """
 
     run = _Run(tmp_path, monkeypatch, defer_fills=True, placement="local")
     await run.driver.start(run.context())
     await run.tick()
     (entry,) = run.venue.orders.values()
-    stop_loss = AsyncMock(return_value=())
-    monkeypatch.setattr(run.driver, "_stop_loss", stop_loss)
 
     await run.fill(entry)
     await run.app._protect_filled(run.coordinator, run.safety)
 
-    stop_loss.assert_not_awaited()
     assert run.stops() == []
-    assert run.ledger.position(PAIR, STRATEGY_ID) is not None
+    held = run.ledger.position(PAIR, STRATEGY_ID)
+    assert held is not None
+    assert held.stop_loss == STOP
 
 
 async def test_a_closing_fill_does_not_ask_for_protection(tmp_path, monkeypatch, demo_credentials):
@@ -371,7 +381,6 @@ async def test_a_closing_fill_does_not_ask_for_protection(tmp_path, monkeypatch,
     await run.fill(stop)
 
     assert run.app._protection_due == set()
-    assert not run.app._fill_wake.is_set()
 
 
 class _AnalysedStop(CrossoverStrategy):
@@ -417,7 +426,7 @@ async def _holder_beside_a_quiet_strategy(tmp_path, monkeypatch, at: int):
         capital_weight=1_000.0,
         stop_loss_placement="venue",
     )
-    quiet = SimpleNamespace(strategy_id="quiet", on_tick=AsyncMock(return_value=()))
+    quiet = SimpleNamespace(strategy_id="quiet", on_candle_close=AsyncMock(return_value=()))
     run.app._composition = replace(run.app._composition, strategies=(quiet, holder))
     run.app._live_context = run.context()
     await holder.start(run.context())
@@ -440,7 +449,6 @@ async def _held_by(run: _Run, strategy_id: str) -> None:
         client_order_id="filled",
     )
     run.app._protection_due.add((strategy_id, PAIR))
-    run.app._fill_wake.set()
 
 
 async def test_a_fill_recovered_on_restart_waits_for_its_strategy_to_analyse(
@@ -460,7 +468,7 @@ async def test_a_fill_recovered_on_restart_waits_for_its_strategy_to_analyse(
 
     assert _AnalysedStop.seen == []
     assert run.stops() == []
-    assert not run.app._fill_wake.is_set()
+    assert not run.app._scheduler.has_events
 
     await run.tick()
 
@@ -482,7 +490,7 @@ async def test_a_strategy_not_yet_decided_this_tick_places_its_own_stop(
     """
 
     run, holder = await _holder_beside_a_quiet_strategy(tmp_path, monkeypatch, at=-2)
-    await holder.on_tick(run.context())
+    await holder.on_candle_close(run.context())
     assert holder._view.has_analyzed(PAIR, TIMEFRAME)
     run.now = candles().index[-1].to_pydatetime() + timedelta(seconds=1)
     run.clock.set(run.now)

@@ -44,7 +44,7 @@ def _new_bot_document() -> dict[str, object]:
     strategy["informative_timeframes"] = ["4h"]
     strategy["live"] = {
         "stop_loss": "venue",
-        "take_profit": "both",
+        "take_profit": "venue",
         "entry_lead_seconds": 7,
     }
     return document
@@ -90,7 +90,7 @@ def test_live_run_reads_the_nested_live_block_and_root_data_store(
     assert strategy.requirements.informative_timeframes == ("4h",)
     assert strategy.requirements.required_history_bars == {"1h": 200, "4h": 50}
     assert strategy.stop_loss_placement == "venue"
-    assert strategy.take_profit_placement == "both"
+    assert strategy.take_profit_placement == "venue"
     assert strategy.entry_lead_seconds == 7
     assert config.candle_store is not None
     assert config.candle_store.directory == ohlryn_root / "data"
@@ -160,6 +160,7 @@ def test_strategy_document_refuses_unknown_live_fields() -> None:
         "verified_run",
         "stop_loss",
         "take_profit",
+        "entry_target",
         "entry_lead_seconds",
         "execution_policy",
     ],
@@ -169,6 +170,32 @@ def test_strategy_document_refuses_old_flat_live_fields(field: str) -> None:
     document["strategies"][0][field] = {}
 
     with pytest.raises(SpecValidationError, match=field):
+        load_backtest_spec(json.dumps(document))
+
+
+@pytest.mark.parametrize("placement", ["venue", "local"])
+def test_a_backtest_reads_past_the_entry_target_placement(placement: str) -> None:
+    """A live-only placement loads for the simulation, which places nothing on a venue.
+
+    Found by a paper run: the document a bot is authored in is the one its
+    verifying backtest reads, so a field the backtest refuses is a bot that
+    cannot be verified at all.
+    """
+
+    document = _converted_example()
+    document["strategies"][0]["live"]["entry_target"] = placement
+
+    spec = load_backtest_spec(json.dumps(document))
+
+    assert spec.strategies[0].payload["id"] == document["strategies"][0]["id"]
+
+
+@pytest.mark.parametrize("placement", ["both", "garbage"])
+def test_a_backtest_refuses_an_entry_target_placement_the_live_run_would(placement: str) -> None:
+    document = _converted_example()
+    document["strategies"][0]["live"]["entry_target"] = placement
+
+    with pytest.raises(SpecValidationError, match="entry_target must be 'venue' or 'local'"):
         load_backtest_spec(json.dumps(document))
 
 

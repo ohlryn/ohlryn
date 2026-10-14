@@ -38,7 +38,7 @@ With `runtime.orders` still set to `disabled`, run:
 
 ```bash
 ohlryn live doctor --config examples/trading-workflow/bot.jsonc
-ohlryn live run --config examples/trading-workflow/bot.jsonc --max-ticks 2
+ohlryn live run --config examples/trading-workflow/bot.jsonc --rounds 1
 ```
 
 `doctor` checks configuration without opening a connection. The short run

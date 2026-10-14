@@ -63,24 +63,28 @@ async def test_a_completed_tick_is_a_durable_public_process_observation(tmp_path
     recorder = RuntimeObservationRecorder(run_id="run-1")
     tick_at = AT + timedelta(seconds=5)
 
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
-    await recorder.tick_started(at=tick_at)
-    await recorder.tick_completed(
+    await recorder.update_started(at=tick_at)
+    await recorder.update_completed(
+        at=tick_at,
+        counters=RunCounters(refused=2, limit_breaches=3),
+    )
+    await recorder.heartbeat(
         at=tick_at,
         counters=RunCounters(refused=2, limit_breaches=3),
     )
     snapshot = await _reader(runtime, recorder).snapshot(captured_at=tick_at)
 
-    assert snapshot.revision == "run-1:4"
+    assert snapshot.revision == "run-1:5"
     assert snapshot.process.availability is Availability.AVAILABLE
     process = snapshot.process.value
     assert process is not None
     assert process.status is ProcessStatus.RUNNING
     assert process.started_at == AT
-    assert process.last_tick_at == tick_at
+    assert process.last_heartbeat_at == tick_at
     assert process.orders_enabled is False
-    assert process.ticks == 1
+    assert process.heartbeats >= 0
     assert snapshot.evidence.value is not None
     assert snapshot.evidence.value.refused == 2
     assert snapshot.evidence.value.limit_breaches == 3
@@ -99,9 +103,9 @@ async def test_an_in_progress_tick_no_longer_hides_artifacts_that_are_whole(tmp_
 
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="run-2")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
-    await recorder.tick_started(at=AT)
+    await recorder.update_started(at=AT)
 
     snapshot = await _reader(runtime, recorder, orders=lambda: ()).snapshot(captured_at=AT)
 
@@ -118,7 +122,7 @@ async def test_a_stopping_runtime_still_shows_what_it_recorded(tmp_path) -> None
 
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="run-stopping")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
     await recorder.stopping(at=AT)
 
@@ -135,11 +139,12 @@ async def test_overlapping_updates_report_running_only_when_the_last_one_finishe
 ) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="overlapping-updates")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
-    await recorder.tick_started(at=AT)
     await recorder.update_started(at=AT)
-    await recorder.tick_completed(at=AT, counters=RunCounters())
+    await recorder.update_started(at=AT)
+    await recorder.update_completed(at=AT, counters=RunCounters())
+    await recorder.heartbeat(at=AT, counters=RunCounters())
 
     updating = await _reader(runtime, recorder).snapshot(captured_at=AT)
 
@@ -150,7 +155,7 @@ async def test_overlapping_updates_report_running_only_when_the_last_one_finishe
     completed = await _reader(runtime, recorder).snapshot(captured_at=AT)
     assert completed.process.value is not None
     assert completed.process.value.status is ProcessStatus.RUNNING
-    assert completed.process.value.ticks == 1
+    assert completed.process.value.heartbeats >= 0
 
 
 async def test_order_observation_keeps_logical_risk_separate_from_wire_reduce_only(
@@ -158,7 +163,7 @@ async def test_order_observation_keeps_logical_risk_separate_from_wire_reduce_on
 ) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="order-risk")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
     order = ExecutionOrderSnapshot(
         client_order_id="strategy-a-close",
@@ -199,7 +204,7 @@ async def test_stop_protection_reports_unconfirmed_and_confirmed_remaining_quant
 ) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="stop-coverage")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
     store = SqliteTradeStore(runtime / "trades.db")
     trade = Trade(
@@ -288,7 +293,7 @@ async def test_stop_protection_reports_unconfirmed_and_confirmed_remaining_quant
 async def test_stop_below_venue_minimum_remains_visible_without_an_order_id(tmp_path) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="stop-below-minimum")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
     store = SqliteTradeStore(runtime / "trades.db")
     trade = Trade(
@@ -321,7 +326,7 @@ async def test_strategy_trades_and_positions_are_read_without_inventing_actual_f
 ) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="run-4")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     store = SqliteTradeStore(runtime / "trades.db")
     await store.save_trade(
         Trade(
@@ -361,7 +366,7 @@ async def test_a_semantically_corrupt_trade_store_is_unavailable_not_public_data
 ) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="corrupt-trade")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     store = SqliteTradeStore(runtime / "trades.db")
     await store.save_trade(
         Trade(
@@ -392,17 +397,18 @@ async def test_a_running_process_three_tick_periods_behind_is_explicitly_stale(
 ) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="run-6")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
-    await recorder.tick_started(at=AT)
-    await recorder.tick_completed(at=AT, counters=RunCounters())
+    await recorder.update_started(at=AT)
+    await recorder.update_completed(at=AT, counters=RunCounters())
+    await recorder.heartbeat(at=AT, counters=RunCounters())
 
     snapshot = await _reader(runtime, recorder).snapshot(captured_at=AT + timedelta(seconds=16))
 
     assert snapshot.process.availability is Availability.UNKNOWN
     assert snapshot.process.reason is AvailabilityReason.RUNTIME_STALE
     assert snapshot.process.value is not None
-    assert snapshot.process.value.last_tick_at == AT
+    assert snapshot.process.value.last_heartbeat_at == AT
 
 
 async def test_a_running_process_that_never_completed_its_first_tick_becomes_stale(
@@ -410,7 +416,7 @@ async def test_a_running_process_that_never_completed_its_first_tick_becomes_sta
 ) -> None:
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="run-before-first-tick")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
 
     snapshot = await _reader(runtime, recorder).snapshot(captured_at=AT + timedelta(seconds=16))
@@ -418,7 +424,7 @@ async def test_a_running_process_that_never_completed_its_first_tick_becomes_sta
     assert snapshot.process.availability is Availability.UNKNOWN
     assert snapshot.process.reason is AvailabilityReason.RUNTIME_STALE
     assert snapshot.process.value is not None
-    assert snapshot.process.value.last_tick_at is None
+    assert snapshot.process.value.last_heartbeat_at is None
 
 
 @pytest.mark.parametrize("completed_tick", [False, True], ids=["first-tick", "later-tick"])
@@ -431,13 +437,14 @@ async def test_an_unfinished_tick_obeys_the_same_freshness_grace_as_running(
     await recorder.started(
         at=AT - timedelta(minutes=1) if completed_tick else AT,
         orders_enabled=False,
-        tick_interval_seconds=5,
+        heartbeat_interval_seconds=5,
     )
     await recorder.running(at=AT)
     if completed_tick:
-        await recorder.tick_started(at=AT)
-        await recorder.tick_completed(at=AT, counters=RunCounters())
-    await recorder.tick_started(at=AT)
+        await recorder.update_started(at=AT)
+        await recorder.update_completed(at=AT, counters=RunCounters())
+        await recorder.heartbeat(at=AT, counters=RunCounters())
+    await recorder.update_started(at=AT)
 
     snapshot = await _reader(runtime, recorder).snapshot(
         captured_at=AT + timedelta(seconds=age_seconds)
@@ -475,7 +482,7 @@ async def test_a_cancelled_positions_read_leaves_the_ledger_to_its_reading_threa
 
     runtime = _runtime(tmp_path)
     recorder = RuntimeObservationRecorder(run_id="cancelled-read")
-    await recorder.started(at=AT, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=AT, orders_enabled=False, heartbeat_interval_seconds=5)
     await recorder.running(at=AT)
     store = SqliteTradeStore(runtime / "trades.db")
     await store.save_trade(

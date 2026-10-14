@@ -10,7 +10,7 @@ source's refresh cursor, a read in flight, and when the series was last read.
 What is not shared is anything a strategy derives -- its analysed frames, the
 moment its reads are bounded by, and the frame it is handed, which is a copy.
 Each strategy reads through a snapshot of its own, fixed when its reads for the
-tick end, so another strategy's fetch never lands in the middle of a decision.
+decision end, so another strategy's fetch never lands in the middle of one.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from ohlryn.data.providers import LiveCandleProvider, LiveCandleSnapshot
 from ohlryn.live import IExchange
 
 #: Candle reads the whole run keeps on the wire at once. Enough that a
-#: lead-window tick over a handful of instruments reads them in a round trip or
+#: lead-window decision over a handful of instruments reads them in a round trip or
 #: two rather than one after another; few enough that the venue's weight count
 #: comes back before many more go out, which is what the connector paces candle
 #: reads by. One bound for the run rather than one per strategy, which would

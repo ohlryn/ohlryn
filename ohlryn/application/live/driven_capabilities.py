@@ -38,7 +38,7 @@ DRIVEN_ATTRIBUTES: tuple[str, ...] = (
     "portfolio_rebalance_enable",
 )
 
-#: Everything this driver asks a strategy, in the order one tick asks it. Held
+#: Everything this driver asks a strategy, in the order one decision asks it. Held
 #: here so the report an operator reads and the manifest a reader has cannot
 #: drift from what the code does.
 DRIVEN_CALLBACKS: tuple[str, ...] = (

@@ -1,7 +1,7 @@
 """Assembling one live run, and stopping before anything is opened.
 
 Assembling is the whole preflight. Everything a run refuses before its first
-tick -- a config field it does not read, a plugin that will not import, a
+decision -- a config field it does not read, a plugin that will not import, a
 strategy that does not answer the calls the loop makes, an environment variable
 the deployment forgot, a verified run that is not this engine's -- is decided by
 putting the run together. So ``live doctor`` is this function followed by a
@@ -29,6 +29,7 @@ from ohlryn.application.live.errors import (
     LiveConfigError,
     LivePluginError,
 )
+from ohlryn.application.live.handler import LiveHandler
 from ohlryn.application.live.orders import (
     OrderGateDecision,
     PaperBook,
@@ -39,7 +40,6 @@ from ohlryn.application.live.orders import (
 from ohlryn.application.live.persistence import CHECKPOINT_FILE, checkpoint_records_orders
 from ohlryn.application.live.plugins import load_plugin, plugin_path
 from ohlryn.application.live.shared_config import SharedStrategyConfig
-from ohlryn.application.live.tick import TickHandler
 from ohlryn.application.live.trade_store import ledger_records_history
 from ohlryn.application.live.verified import require_verified
 from ohlryn.live import IExchange, Secret
@@ -79,7 +79,7 @@ class LiveComposition:
     #: *delegate's* declarations, and ``venue`` may be the read-only view, which
     #: carries none of them. A replacement venue needs its own read.
     declarations: VenueDeclarations
-    strategies: tuple[TickHandler, ...]
+    strategies: tuple[LiveHandler, ...]
     gate: OrderGateDecision
     #: What the connector said about the endpoint it opened: ``True`` on a
     #: rehearsal one, ``False`` explicitly not, ``None`` where it does not say.
@@ -126,7 +126,13 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         # the same coin at the same timeframe read it from the venue once.
         candles = LiveCandleCache()
         strategies = tuple(
-            _strategy(declaration, config, candles) for declaration in config.strategies
+            _strategy(
+                declaration,
+                config,
+                candles,
+                conditional_orders_supported=declarations.conditional_orders_supported,
+            )
+            for declaration in config.strategies
         )
         # Held against the run that verified it while the strategies are still
         # importable from the same workspace they were resolved in.
@@ -469,9 +475,9 @@ def _accepts_testnet(factory: object) -> bool:
 
 
 def _reads_that_would_sleep(venue: IExchange) -> tuple[str, ...]:
-    """The tick's account reads this connector cannot be asked to fail fast on.
+    """The audit's account reads this connector cannot be asked to fail fast on.
 
-    Asked here because the alternative is finding out on the first tick that
+    Asked here because the alternative is finding out on the first audit that
     reads the account, and the three reads fail differently enough that no
     operator would recognise them as one cause. A mismatched ``get_positions``
     or ``get_open_orders`` arrives as a ``TypeError`` inside the generic
@@ -562,6 +568,8 @@ def _strategy(
     shared: SharedStrategyConfig,
     config: LiveRunConfig,
     candles: LiveCandleCache,
+    *,
+    conditional_orders_supported: bool = True,
 ) -> LiveStrategyDriver:
     """Wrap one canonical ``IStrategy`` in the driver that runs it live.
 
@@ -604,6 +612,8 @@ def _strategy(
         calendar=shared.calendar,
         stop_loss_placement=shared.stop_loss_placement,
         take_profit_placement=shared.take_profit_placement,
+        entry_target_placement=shared.entry_target_placement,
+        conditional_orders_supported=conditional_orders_supported,
         entry_lead_seconds=shared.entry_lead_seconds,
         parameter_schedule=shared.parameter_schedule,
         order_policy=shared.execution_policy,

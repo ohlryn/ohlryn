@@ -531,12 +531,13 @@ class _Runtime:
         return selected[0]
 
     async def market(self):
-        # The tick interval is all this needs from the run, and the recorder
-        # holds it. Asking the whole snapshot for it read the whole ledger.
+        # The heartbeat interval is all this needs from the run, and the
+        # recorder holds it. Asking the whole snapshot for it read the whole
+        # ledger.
         process = _value("process", self.observation.process())
         value = _value("market", await self.monitor.read())
         if (datetime.now(UTC) - value.captured_at).total_seconds() > max(
-            60, process.tick_interval_seconds * 3
+            60, process.heartbeat_interval_seconds * 3
         ):
             raise _unavailable("market", "runtime-stale")
         return value
@@ -601,7 +602,7 @@ class _Runtime:
         market_snapshot = market.value if market.availability is Availability.AVAILABLE else None
         if market_snapshot and (
             datetime.now(UTC) - market_snapshot.captured_at
-        ).total_seconds() > max(60, process.tick_interval_seconds * 3):
+        ).total_seconds() > max(60, process.heartbeat_interval_seconds * 3):
             market_snapshot = None
         prices = {}
         precisions: dict[tuple[str, str], int | None] = {}
@@ -643,7 +644,7 @@ class _Runtime:
                         # process rather than the document: `paper` is the one
                         # a reader must never mistake for the account.
                         "order_mode": process.order_mode,
-                        "last_updated": process.last_tick_at,
+                        "last_updated": process.last_heartbeat_at,
                         "current_price": prices.get((strategy.strategy_id, pair)),
                         # The venue's own tick, when it named one. This used to
                         # be 8 for every instrument, which is why a chart axis

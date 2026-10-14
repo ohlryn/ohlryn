@@ -49,7 +49,7 @@ application.attach(YourHttpService(app, host="127.0.0.1", port=8000))
 `runtime_id` remains server-owned snapshot identity. The path is fixed when the
 app is assembled, one runtime per app, and HTTP requests cannot supply a
 path. Serving from inside the run is what lets every section answer
-during a tick: there is no artifact between the run and the reader to be caught
+during a decision: there is no artifact between the run and the reader to be caught
 half-written. The endpoint never repairs the directory, writes a runtime
 artifact or enters the trading import path.
 
@@ -131,7 +131,8 @@ Reasons are stable v1 strings: `observation-not-recorded`,
 `account-baseline-unavailable`, `market-observation-failed`,
 `cost-reconcile-pending`, `cost-reconcile-failed` and
 `cost-history-unavailable`. A running process becomes `runtime-stale` after
-three stated tick intervals without a completed tick. A stale process value is
+three heartbeat intervals -- the run's thirty-second internal sweep -- without
+a heartbeat. A stale process value is
 returned for diagnosis, but its availability is still `unknown`.
 
 `actual_fee` is available only when every known owned order has completed its
@@ -173,7 +174,7 @@ still does not authorize P2 or P3 by itself.
 
 Non-empty reconciliation evidence and an increased unmanaged-order count mean
 that the shared account changed outside Ohlryn. Review and retain them, but do
-not stop the process, close the order gate, or block a strategy tick for that
+not stop the process, close the order gate, or block a strategy decision for that
 reason alone. The venue is authoritative for actual account state; the
 strategy ledger remains authoritative only for attribution of Ohlryn-owned
 fills. Do not adopt an external quantity into a strategy, overwrite the venue

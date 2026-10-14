@@ -17,7 +17,7 @@ from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
 
-from ohlryn.application.live.tick import LiveContext, SubmitOrder
+from ohlryn.application.live.handler import LiveContext, SubmitOrder
 from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, StrategyRisk
 from ohlryn.live.errors import LiveError
 from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade

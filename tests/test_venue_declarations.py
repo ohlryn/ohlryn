@@ -32,6 +32,7 @@ _DECLARATIONS = {
     "margin_supported": "MARGIN_SUPPORTED",
     "short_selling_supported": "SHORT_SELLING_SUPPORTED",
     "client_order_id_supported": "CLIENT_ORDER_ID_SUPPORTED",
+    "conditional_orders_supported": "CONDITIONAL_ORDERS_SUPPORTED",
 }
 
 

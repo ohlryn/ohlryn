@@ -2,7 +2,7 @@ import math
 import sqlite3
 import sys
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from _live_driver_fixtures import (
@@ -16,9 +16,9 @@ from _live_driver_fixtures import (
 )
 
 from ohlryn.application.live.driver import LiveStrategyDriver
+from ohlryn.application.live.handler import CancelOrder, LiveContext, LiveOrderBook
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.shared_config import StrategyDataRequirements
-from ohlryn.application.live.tick import CancelOrder, LiveContext, LiveOrderBook
 from ohlryn.live import AccountBalance, LiveExecutionCoordinator, OrderSide
 from ohlryn.live.exchange.binance._rest import BinanceFuturesClient
 from ohlryn.models.trade import PositionSide
@@ -150,7 +150,13 @@ class Run:
         self.now += timedelta(seconds=5)
         self.clock.set(self.now)
         self.venue.now = self.now
-        commands = await self.driver.on_tick(self.context())
+        context = self.context()
+        ask = (
+            self.driver.on_lead
+            if self.driver.lead_window_closing(context.now) is not None
+            else self.driver.on_candle_close
+        )
+        commands = await ask(context)
         for command in commands:
             if isinstance(command, CancelOrder):
                 await self.coordinator.cancel(command.client_order_id)
@@ -207,7 +213,7 @@ async def test_partial_dispatch_restart_submits_only_saved_unsent_identities():
     run = Run(PortfolioVenue(defer_fills=True))
     await run.start()
     await run.tick()
-    commands = await run.driver.on_tick(run.context())
+    commands = await run.driver.on_candle_close(run.context())
     assert len(commands) == 10
     for command in commands[:2]:
         assert await run.driver.prepare_portfolio_order(run.context(), command)
@@ -277,7 +283,7 @@ async def test_legacy_unknown_submission_migrates_without_reissuing_identity():
     run = Run(PortfolioVenue(defer_fills=True))
     await run.start()
     await run.tick()
-    commands = await run.driver.on_tick(run.context())
+    commands = await run.driver.on_candle_close(run.context())
     state = copy.deepcopy(run.driver._portfolio.state)
     state.pop("phase_id")
     state.pop("orders")
@@ -1223,23 +1229,6 @@ async def test_steady_ticks_do_not_rebuild_frames_until_a_candle_closes(monkeypa
     assert built == []
 
 
-async def test_the_candle_being_decided_early_is_analysed_on_every_tick(monkeypatch):
-    # Inside the entry lead the newest candle is still being written: its
-    # open time stays put while its prices move, so it is read on every tick.
-    run = Run()
-    await run.start()
-    await run.tick()
-    run.driver._entry_lead = timedelta(minutes=30)
-    step = timedelta(hours=1)
-    closes = run.now - (run.now - datetime.min.replace(tzinfo=run.now.tzinfo)) % step + step
-    run.now = closes - timedelta(minutes=10)
-    await run.tick()
-    built = _count_strategy_frames(monkeypatch)
-    await run.tick()
-    await run.tick()
-    assert len(built) == 2 * len(run.driver._instrument_ids)
-
-
 async def test_a_universe_whose_candles_stopped_is_still_refused_without_a_new_frame(monkeypatch):
     # The skipped frame used to be where staleness was read. An instrument the
     # venue stopped publishing leaves its last analysis current forever; that
@@ -1263,24 +1252,6 @@ async def test_a_universe_whose_candles_stopped_is_still_refused_without_a_new_f
     await run.tick()
     assert reasons == ["universe analysis incomplete"]
     assert built == []
-
-
-async def test_the_lead_window_reanalyses_even_before_the_forming_candle_arrives(monkeypatch):
-    # Inside the lead window the previous candle is analysed again on every
-    # tick, whether or not the venue has published the forming one yet --
-    # which is the case here, where the fixture has no candle after 17:00.
-    run = Run()
-    await run.start()
-    await run.tick()
-    run.now += timedelta(hours=1)
-    await run.tick()
-    run.driver._entry_lead = timedelta(minutes=30)
-    step = timedelta(hours=1)
-    closes = run.now - (run.now - datetime.min.replace(tzinfo=run.now.tzinfo)) % step + step
-    run.now = closes - timedelta(minutes=10)
-    built = _count_strategy_frames(monkeypatch)
-    await run.tick()
-    assert len(built) == len(run.driver._instrument_ids)
 
 
 async def test_a_portfolio_checkpoint_saved_with_the_old_version_key_restores():

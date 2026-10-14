@@ -6,9 +6,9 @@ come from, when a row is allowed to be read, what a position is, and how a
 decision becomes an order. All four are execution concerns, and this is where
 they are absorbed.
 
-What the driver hides from a strategy: candle refresh, tick cadence, the
-closed-candle cutoff, order identity, the coordinator, credentials, the release
-lock, the runtime directory and the checkpoint. A strategy sees the same
+What the driver hides from a strategy: candle refresh, the moments it is
+asked at, the closed-candle cutoff, order identity, the coordinator,
+credentials, the release lock, the runtime directory and the checkpoint. A strategy sees the same
 ``DataProvider``, ``TradeExecutor`` and ``Repository`` it sees in a backtest,
 and answers the same callbacks.
 
@@ -26,8 +26,15 @@ inventing behaviour rather than reproducing it:
   strategy is refused by :func:`undriven_callbacks`, by name, rather than run
   with that part of it silently dropped.
 - A simulated fill is instant and a real one is not. So a decision that would
-  open and close inside one backtest candle opens here and closes on a later
-  tick, once the position it would close exists.
+  open and close inside one backtest candle opens here and closes at a later
+  candle, once the position it would close exists.
+
+When the driver is asked is the runner's business, and there are four doors:
+``on_candle_close`` is the closed candle (the backtest's loop body, in the
+backtest's order), ``on_lead`` is the entry decided a few seconds before the
+close, ``watch_prices`` is a pushed price checked against the levels already
+registered -- no strategy callback is asked there -- and ``on_order_settled``
+is what one of this strategy's orders ending asks for.
 """
 
 from __future__ import annotations
@@ -58,6 +65,7 @@ from ohlryn.application.live.driven_services import (
 )
 from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.grid_state import grid_attempt_record
+from ohlryn.application.live.handler import CancelOrder, LiveContext, OrderCommand, SubmitOrder
 from ohlryn.application.live.monitoring import StrategyMarketState
 from ohlryn.application.live.selection_state import load_selection, save_selection
 from ohlryn.application.live.shared_config import (
@@ -66,7 +74,6 @@ from ohlryn.application.live.shared_config import (
     StrategyDataRequirements,
 )
 from ohlryn.application.live.stored_candles import LocalCandleStore
-from ohlryn.application.live.tick import CancelOrder, LiveContext, OrderCommand, SubmitOrder
 from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.engine.orders import EntryTarget
@@ -89,7 +96,7 @@ from ohlryn.backtest.execution import (
 )
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
 from ohlryn.backtest.spec import InstrumentSpec
-from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible
+from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible, next_open
 from ohlryn.data import parse_timeframe
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
@@ -233,11 +240,65 @@ _ENTRIES = frozenset({_ENTRY_LONG, _ENTRY_SHORT})
 _REFUSAL_RETRY_FIRST = timedelta(minutes=1)
 _REFUSAL_RETRY_LONGEST = timedelta(minutes=30)
 
+#: How long after a candle's close its decision is scheduled. The venue
+#: publishes the closed bar and the first bar of the next candle a moment
+#: after the boundary, and the management callbacks want that next open.
+CANDLE_CLOSE_GRACE = timedelta(seconds=1)
+
+#: How a candle whose decision could not be reached -- the venue has not
+#: published the closed bar yet, a read failed -- is asked again: the first
+#: wait, doubled, up to the longest. A candle is never left undecided for
+#: the clock's sake; it is asked again inside its own span.
+_DECISION_RETRY_FIRST = timedelta(seconds=1)
+_DECISION_RETRY_LONGEST = timedelta(seconds=30)
+
+#: How many times a decrease a management callback asked for is asked for
+#: again in the same candle after the venue refused it or filled it in part.
+#: A bound, because a venue that refuses every time is not made to accept by
+#: being asked a fourth time, and the next candle asks afresh.
+DECREASE_RETRIES = 3
+
+
+@dataclass(frozen=True, slots=True)
+class _EntryWatch:
+    """A breakout level the engine watches on the price stream for one candle.
+
+    What ``long_entry_target`` answered when the market had not reached it and
+    the venue is not holding the order: the level, the side, the candle it
+    belongs to, and the size already decided for it. Reached, it becomes the
+    market entry that decision would have placed; the candle ending unreached
+    withdraws it, exactly as the venue order's deadline would.
+    """
+
+    side: PositionSide
+    trigger: float
+    closed_at: datetime
+    amount: float
+    tag: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _ManagedDecrease:
+    """A decrease a management callback asked for, remembered until it settles.
+
+    The venue may refuse it or fill part of it. The callback is then asked
+    again in the same candle -- it sees the smaller position and asks for the
+    rest -- up to `DECREASE_RETRIES` times. An increase is not: it waits for
+    the next candle, as it would have anyway.
+    """
+
+    symbol: str
+    closed_at: datetime
+    #: ``adj`` for `adjust_trade_position`, ``x`` for `custom_exit`.
+    kind: str
+    attempt: int
+    rate: float
+
 
 class LiveStrategyDriver:
     """One canonical ``IStrategy``, driven as a live decision maker.
 
-    Answers the :class:`~ohlryn.application.live.tick.TickHandler`
+    Answers the :class:`~ohlryn.application.live.handler.LiveHandler`
     contract, so the runner, the order gate, the coordinator and the checkpoint
     are the same ones a hand-written live plugin uses. What changes is who
     writes the decision.
@@ -257,6 +318,8 @@ class LiveStrategyDriver:
         calendar: TradingCalendar | None = None,
         stop_loss_placement: str = "local",
         take_profit_placement: str = "local",
+        entry_target_placement: str = "venue",
+        conditional_orders_supported: bool = True,
         entry_lead_seconds: float = 0.0,
         parameter_schedule: Sequence[Mapping[str, Any]] | None = None,
         order_policy: LiveOrderPolicy | None = None,
@@ -308,6 +371,15 @@ class LiveStrategyDriver:
                 f"take profit placement must be one of {list(PROTECTIVE_PLACEMENTS)}"
             )
         self._take_profit_placement = take_profit_placement
+        if entry_target_placement not in PROTECTIVE_PLACEMENTS:
+            raise LiveConfigError(
+                f"entry target placement must be one of {list(PROTECTIVE_PLACEMENTS)}"
+            )
+        self._entry_target_placement = entry_target_placement
+        # Decided once, from what the venue declares: a ``venue`` placement on
+        # a venue that holds no conditional order is carried out by the engine
+        # watching the price, which is what ``local`` is.
+        self._venue_conditionals = bool(conditional_orders_supported)
         self._candle = parse_timeframe(requirements.primary_timeframe)
         self._candidates: list[EntryCandidate] = []
         self._now = datetime.now(UTC)
@@ -352,6 +424,44 @@ class LiveStrategyDriver:
         # closed. Zero, and nothing below it happens: the run waits for the
         # close as it always did.
         self._entry_lead = timedelta(seconds=max(float(entry_lead_seconds), 0.0))
+        # True only while `on_lead` runs: the one stretch in which the candle
+        # being written is read as the newest closed one.
+        self._leading = False
+        # The close each instrument's lead decision last placed an order for.
+        # That candle's close is not decided again for an entry.
+        self._lead_placed_through: dict[str, datetime] = {}
+        # The close the last lead window was asked for, so its opening is not
+        # named again once it has had its turn.
+        self._lead_window_asked: datetime | None = None
+        # Breakout levels the engine is watching, per instrument.
+        self._entry_watch: dict[str, _EntryWatch] = {}
+        # Decreases a management callback asked for, by client order id, and
+        # how many times each candle has asked again.
+        self._managed_decreases: dict[str, _ManagedDecrease] = {}
+        self._decrease_retries: dict[tuple[str, datetime], int] = {}
+        # When a candle whose decision was not reached is asked again, per
+        # instrument, and how many times it has been.
+        self._decision_retry_at: dict[str, datetime] = {}
+        self._decision_retries: dict[str, int] = {}
+        # When a refused entry's next attempt is due, per instrument, read off
+        # the order book as the candle is decided.
+        self._refusal_due: dict[str, datetime] = {}
+        # A venue's definitive refusal of a protective order, per (instrument,
+        # kind): how many in a row, and when it is asked again. The engine
+        # holds the level against the price in between.
+        self._protective_refusals: dict[tuple[str, str], tuple[int, datetime]] = {}
+        # The next bar's open per instrument, read with the closed candle, for
+        # the management callbacks that are asked at that price.
+        self._next_open: dict[str, tuple[datetime, float]] = {}
+        # The moment the management callbacks of the close being decided are
+        # asked at: the new candle's open. None outside a close.
+        self._callback_time: datetime | None = None
+        # Per instrument: the closed candle being managed and which management
+        # callbacks have been asked for it. A close asked again inside the same
+        # candle -- a retry, a smoke round -- asks each of them once.
+        self._asked_at_close: dict[str, tuple[datetime, set[str]]] = {}
+        # Whether the last decision was held back for a closed session.
+        self._session_closed = False
         # A declared parameter schedule, resolved once the strategy is built.
         self._schedule: ParameterSchedule | None = None
         self._schedule_cursor: ParameterScheduleCursor | None = None
@@ -469,6 +579,34 @@ class LiveStrategyDriver:
         )
 
     @property
+    def stop_at_venue(self) -> bool:
+        """Whether this strategy's stop rests at the venue, as the venue allows."""
+
+        return self._stop_loss_placement == "venue" and self._venue_conditionals
+
+    @property
+    def target_at_venue(self) -> bool:
+        return self._take_profit_placement == "venue" and self._venue_conditionals
+
+    @property
+    def entry_target_at_venue(self) -> bool:
+        return self._entry_target_placement == "venue" and self._venue_conditionals
+
+    def placement_summary(self) -> dict[str, str]:
+        """How each kind of order is actually enforced on this venue, for a report."""
+
+        def effective(stated: str, at_venue: bool) -> str:
+            if stated == "venue" and not at_venue:
+                return "local (venue holds no conditional order)"
+            return stated
+
+        return {
+            "stop_loss": effective(self._stop_loss_placement, self.stop_at_venue),
+            "take_profit": effective(self._take_profit_placement, self.target_at_venue),
+            "entry_target": effective(self._entry_target_placement, self.entry_target_at_venue),
+        }
+
+    @property
     def decision_retention(self) -> timedelta:
         """How long one decision's order has to stay recognisable.
 
@@ -482,7 +620,7 @@ class LiveStrategyDriver:
 
         return 2 * parse_timeframe(self._requirements.primary_timeframe)
 
-    # ---- the tick port ---------------------------------------------------
+    # ---- the handler port ---------------------------------------------------
 
     async def start(self, context: LiveContext) -> None:
         """Bind this run's venue to the data the strategy reads, then open it."""
@@ -891,7 +1029,7 @@ class LiveStrategyDriver:
         sure nobody finds out afterwards.
         """
 
-        if self._stop_loss_placement == "local" and self._take_profit_placement == "local":
+        if not self.stop_at_venue and not self.target_at_venue:
             return
         for symbol in self._instrument_ids:
             try:
@@ -1014,17 +1152,25 @@ class LiveStrategyDriver:
             for timeframe in self._requirements.timeframes:
                 self._report_shortfall(symbol, timeframe, parse_timeframe(timeframe))
 
-    async def on_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
+    async def on_candle_close(self, context: LiveContext) -> Sequence[OrderCommand]:
         """Answer for every instrument whose last closed candle is undecided.
 
-        One instrument's failure loses that instrument's tick and nothing else,
-        for the reason the runner gives one strategy's failure the same
-        treatment: an instrument whose price read timed out must not discard a
-        decision another instrument had already reached, and must not mark its
-        own candle decided on the way out.
+        The backtest's loop body for one candle, in the backtest's order per
+        instrument: the stop, then what a held position asks for, then the
+        signal, then the ladder, then the target. Management callbacks are
+        asked once here, at the next bar's open, where a backtest asks them.
+
+        One instrument's failure loses that instrument's turn and nothing
+        else, for the reason the runner gives one strategy's failure the same
+        treatment: an instrument whose price read timed out must not discard
+        a decision another instrument had already reached, and must not mark
+        its own candle decided on the way out. It is asked again inside its
+        candle; see `next_decision_at`.
         """
 
         self._now = context.now
+        self._leading = False
+        self._session_closed = False
         # Cleared here and drained below: a ranking strategy chooses between
         # instruments, so its entries cannot be decided while the instruments
         # are still being walked one at a time.
@@ -1038,8 +1184,6 @@ class LiveStrategyDriver:
         # then enters nothing, because it cannot choose between instruments it
         # has not all read -- but what it already holds does not depend on the
         # others, so every held position is still stopped, managed and exited.
-        # Returning here instead used to skip the stop of every open position
-        # whenever any one instrument in the universe failed to load.
         entries_blocked = False
         if self._ranks or self._default_strategy.portfolio_rebalance_enable:
             # Cross-sectional lifecycle callbacks consume the same universe as
@@ -1066,12 +1210,13 @@ class LiveStrategyDriver:
             if entries_blocked and context.ledger.position(symbol, self.strategy_id) is None:
                 # Not decided either, so its signal is still asked for once the
                 # universe reads whole again.
+                self._note_decision_retry(symbol)
                 continue
             self._strategy = self._strategy_by_instrument[symbol]
             try:
-                commands.extend(await self._instrument_tick(context, symbol))
+                commands.extend(await self._instrument_close(context, symbol))
             except SpecValidationError:
-                # Not a bad tick to be retried. A strategy answering with
+                # Not a bad turn to be retried. A strategy answering with
                 # something no execution mode can represent will answer the
                 # same way on the next candle, and the backtest refuses the
                 # whole run for it -- so this run stops rather than quietly
@@ -1079,14 +1224,334 @@ class LiveStrategyDriver:
                 raise
             except Exception:
                 logger.exception(
-                    "strategy %s could not answer for %s this tick; it will be asked "
+                    "strategy %s could not answer for %s at this candle; it will be asked "
                     "again while this candle is current",
                     self.strategy_id,
                     symbol,
                 )
+                self._note_decision_retry(symbol)
         if self._candidates and not entries_blocked:
             commands.extend(await self._rank_and_enter(context))
         return tuple(commands)
+
+    async def on_lead(self, context: LiveContext) -> Sequence[OrderCommand]:
+        """Decide this strategy's entries on the candle about to close.
+
+        Only the entries, and only for instruments this strategy does not
+        hold: what a held position asks for -- its stop, its exit, its resize
+        -- is the closed candle's business and is asked at the close. The
+        candle being written is read as the newest closed one for the length
+        of this call and at no other time (`_data_as_of`). A ranking strategy
+        walks its whole universe, because its candidates are compared.
+        """
+
+        if not self._entry_lead or self._default_strategy.portfolio_rebalance_enable:
+            return ()
+        self._now = context.now
+        step = self._candle
+        self._lead_window_asked = _candle_start(self._now, step) + step
+        self._leading = True
+        try:
+            view = self._view
+            if view is None:  # pragma: no cover - start binds it
+                raise LiveConfigError("the live driver was asked before it was started")
+            self._candidates = []
+            self._apply_schedule()
+            await self._refresh_due()
+            if self._ranks:
+                for symbol in self._instrument_ids:
+                    self._strategy = self._strategy_by_instrument[symbol]
+                    try:
+                        await self._prepare_analysis(symbol)
+                    except SpecValidationError:
+                        raise
+                    except Exception:
+                        logger.exception(
+                            "strategy %s universe analysis incomplete", self.strategy_id
+                        )
+                        return ()
+            await self._mark_open_positions(context)
+            commands: list[OrderCommand] = []
+            for symbol in self._instrument_ids:
+                held = context.ledger.position(symbol, self.strategy_id)
+                if held is not None and not self._ranks:
+                    continue
+                self._strategy = self._strategy_by_instrument[symbol]
+                try:
+                    await self._receive(symbol)
+                    self._executor.observe(symbol, held)
+                    commands.extend(await self._candle_decision(context, symbol, view))
+                except SpecValidationError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "strategy %s could not decide %s early; the close decides it",
+                        self.strategy_id,
+                        symbol,
+                    )
+            if self._candidates:
+                commands.extend(await self._rank_and_enter(context))
+            placed = {
+                command.intent.symbol for command in commands if isinstance(command, SubmitOrder)
+            }
+            for symbol in placed:
+                self._lead_placed_through[symbol] = self._lead_window_asked
+                # The close does not decide this candle again for an entry:
+                # what it asked for has been placed, and a second look would
+                # be a second position on one signal.
+                self._decided_through[symbol] = self._lead_window_asked - step
+            return tuple(commands)
+        finally:
+            self._leading = False
+
+    async def watch_prices(self, context: LiveContext) -> Sequence[OrderCommand]:
+        """Hold every registered level against the price the stream just pushed.
+
+        No strategy callback is asked here. The stop, the target and the
+        breakout level were registered when the strategy last answered -- at
+        a close, at a fill -- and this only asks whether the price has reached
+        one of them. That is what keeps it cheap enough to run on every push
+        and what keeps a management decision from depending on which push
+        happened to arrive.
+        """
+
+        self._now = context.now
+        commands: list[OrderCommand] = []
+        symbols = dict.fromkeys(
+            (
+                *self._instrument_ids,
+                *(trade.pair for trade in context.ledger.positions_of(self.strategy_id)),
+            )
+        )
+        prices: dict[str, float] = {}
+        for symbol in symbols:
+            held = context.ledger.position(symbol, self.strategy_id)
+            watch = self._entry_watch.get(symbol)
+            if held is None and watch is None:
+                continue
+            if not is_order_eligible(self._calendar, self._now):
+                continue
+            strategy = self._strategy_by_instrument.get(symbol)
+            if strategy is None:
+                continue
+            self._strategy = strategy
+            try:
+                price = float(await context.market.get_current_price(symbol))
+            except Exception:
+                logger.debug(
+                    "strategy %s could not read %s's price for its watch",
+                    self.strategy_id,
+                    symbol,
+                    exc_info=True,
+                )
+                continue
+            if held is not None:
+                prices[symbol] = price
+                self._executor.observe(symbol, held)
+                stopped = await self._enforce_stop(context, symbol, held, price)
+                if stopped:
+                    commands.extend(stopped)
+                    continue
+                commands.extend(await self._enforce_target(context, symbol, held, price))
+            elif watch is not None:
+                commands.extend(await self._enter_watched(context, symbol, watch, price))
+        if prices:
+            self._executor.mark(prices)
+        return tuple(commands)
+
+    async def on_order_settled(
+        self, context: LiveContext, order: ExecutionOrderSnapshot
+    ) -> Sequence[OrderCommand]:
+        """What one of this strategy's orders reaching its end asks for.
+
+        A grid order ending -- filled, cancelled -- changes the ladder the
+        venue holds, so the ladder is reconciled now rather than at the next
+        close. A decrease a management callback asked for that the venue
+        refused or filled in part asks the callback again, bounded per
+        candle. A round trip the fill ended is announced to the strategy.
+        """
+
+        if order.strategy_id != self.strategy_id or not order.status.is_terminal:
+            return ()
+        if context.order_book.has_pending_fill_projection(order.client_order_id):
+            return ()
+        symbol = order.symbol
+        strategy = self._strategy_by_instrument.get(symbol)
+        if strategy is None:
+            return ()
+        self._now = context.now
+        self._leading = False
+        self._strategy = strategy
+        commands: list[OrderCommand] = []
+        for closed in context.ledger.take_closed(symbol, self.strategy_id):
+            await self._strategy.after_close_position(
+                current_time=self._now, pair=symbol, trade=closed
+            )
+        held = context.ledger.position(symbol, self.strategy_id)
+        self._executor.observe(symbol, held)
+        if held is None:
+            # A position that ended takes its refusal history with it.
+            for key in [key for key in self._protective_refusals if key[0] == symbol]:
+                self._protective_refusals.pop(key, None)
+        if order.role is ExecutionOrderRole.PROTECTIVE and order.tag in (
+            _VENUE_STOP,
+            _VENUE_TAKE_PROFIT,
+        ):
+            self._note_protective_outcome(symbol, order)
+        if held is None and order.logical_risk is StrategyRisk.DECREASE:
+            # The position this order closed is gone; a target or a stop
+            # still resting for it would open the other side when reached.
+            commands.extend(self._abandoned_protection(context, symbol))
+        decrease = self._managed_decreases.pop(order.client_order_id, None)
+        if (
+            decrease is not None
+            and held is not None
+            and (order.refused_on_submission or order.cumulative_filled_quantity < order.amount)
+            and is_order_eligible(self._calendar, self._now)
+        ):
+            commands.extend(await self._retry_decrease(context, decrease, held))
+        if _declares_grid(type(self._strategy)) and (
+            is_compact_grid_order_id(order.client_order_id)
+            or order.client_order_id.startswith(
+                f"{self.strategy_id}:{_symbol_key(symbol)}:{_GRID}:"
+            )
+        ):
+            if is_order_eligible(self._calendar, self._now):
+                commands.extend(await self._grid(context, symbol, held))
+        return tuple(commands)
+
+    def _note_protective_outcome(self, symbol: str, order: ExecutionOrderSnapshot) -> None:
+        """Remember a venue's refusal of a stop or target, and forget it once one is taken.
+
+        A refused protective order used to be placed again on the next price,
+        every price: a venue that will not take the stop was asked a thousand
+        times an hour. It is asked again on the entry's wait instead -- a
+        minute, doubling to thirty -- and the engine holds the level against
+        the price in between, which is the same cover a stop being moved has.
+        """
+
+        key = (symbol, str(order.tag))
+        if not order.refused_on_submission:
+            self._protective_refusals.pop(key, None)
+            return
+        refusals = self._protective_refusals.get(key, (0, self._now))[0] + 1
+        wait = min(_REFUSAL_RETRY_FIRST * 2 ** (refusals - 1), _REFUSAL_RETRY_LONGEST)
+        due = self._now + wait
+        self._protective_refusals[key] = (refusals, due)
+        logger.warning(
+            "strategy %s: the venue refused %s's %s order (%d in a row); the engine holds the "
+            "level against the price and asks the venue again at %s",
+            self.strategy_id,
+            symbol,
+            order.tag,
+            refusals,
+            due.isoformat(),
+        )
+
+    def _protective_refusal_holds(self, symbol: str, decision: str) -> bool:
+        refused = self._protective_refusals.get((symbol, decision))
+        return refused is not None and self._now < refused[1]
+
+    def next_decision_at(self, context: LiveContext, now: datetime) -> datetime:
+        """When this strategy next wants `on_candle_close`.
+
+        The next close, a moment after it; or sooner -- a candle whose
+        decision was not reached is asked again on a short wait, a refused
+        entry is placed again when its wait is over, and a decision held for a
+        closed session is asked when the session opens.
+        """
+
+        step = self._candle
+        due = _candle_start(now, step) + step + CANDLE_CLOSE_GRACE
+        for symbol in self._instrument_ids:
+            retry = self._decision_retry_at.get(symbol)
+            if retry is not None:
+                due = min(due, retry)
+        for symbol in self._instrument_ids:
+            refused = self._refusal_due_for(context, symbol)
+            if refused is not None:
+                due = min(due, refused)
+        if self._session_closed:
+            due = min(due, next_open(self._calendar, now))
+        return max(due, now)
+
+    def next_lead_at(self, now: datetime) -> datetime | None:
+        """When `on_lead` is next due: the opening of the next lead window.
+
+        A window already asked for is not named again; one that has opened
+        and not been asked -- the run started inside it -- is due now.
+        ``None`` for a strategy without a lead.
+        """
+
+        if not self._entry_lead or self._default_strategy.portfolio_rebalance_enable:
+            return None
+        step = self._candle
+        closes_at = _candle_start(now, step) + step
+        if self._lead_window_asked is not None and self._lead_window_asked >= closes_at:
+            closes_at += step
+        return closes_at - self._entry_lead
+
+    def lead_window_closing(self, now: datetime) -> datetime | None:
+        """The close a lead window open at ``now`` is deciding ahead of, if one is.
+
+        For the runner, which keeps its routine venue reads out of the way of
+        a decision that has seconds to reach the venue.
+        """
+
+        if not self._entry_lead:
+            return None
+        step = self._candle
+        closes_at = _candle_start(now, step) + step
+        return closes_at if now >= closes_at - self._entry_lead else None
+
+    def next_universe_refresh_at(self) -> datetime | None:
+        """When the instrument universe is next re-read from the venue's catalog."""
+
+        if self._instrument_universe is None:
+            return None
+        return self._universe_refresh_at
+
+    def _note_decision_retry(self, symbol: str) -> None:
+        """Ask this instrument's candle again, waiting a little longer each time."""
+
+        count = self._decision_retries.get(symbol, 0)
+        wait = min(_DECISION_RETRY_FIRST * 2**count, _DECISION_RETRY_LONGEST)
+        self._decision_retries[symbol] = count + 1
+        self._decision_retry_at[symbol] = self._now + wait
+
+    def _refusal_due_for(self, context: LiveContext, symbol: str) -> datetime | None:
+        """When a refused entry of this instrument's current candle may be placed again."""
+
+        completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
+        if completed is None or not len(completed):
+            return None
+        closed_at = completed.open_time_at(-1)
+        book = context.order_book
+        earliest: datetime | None = None
+        for decision in sorted(_ENTRIES):
+            if not self._retries_refusals(decision):
+                continue
+            base = self._identity(symbol, decision, closed_at)
+            attempts: list[tuple[str, str | None]] = [
+                (base, self._legacy_identity(symbol, decision, closed_at))
+            ]
+            index = 1
+            while (
+                book.get(limit := compact_client_order_id("attempt", base, "limit", index))
+                is not None
+            ):
+                attempts.append((limit, None))
+                index += 1
+            attempts.append((compact_client_order_id("attempt", base, "market"), None))
+            for identity, legacy_identity in attempts:
+                placement = self._placement(context, identity, legacy_identity, retries=True)
+                if (
+                    placement.latest is not None
+                    and placement.due is not None
+                    and placement.latest.client_order_id not in self._reasked.get(symbol, ())
+                ):
+                    earliest = placement.due if earliest is None else min(earliest, placement.due)
+        return earliest
 
     @property
     def decides_from_the_account(self) -> bool:
@@ -1145,12 +1610,13 @@ class LiveStrategyDriver:
         return await self._portfolio.submission_result(context, command.intent.client_order_id)
 
     async def protect_position(self, context: LiveContext, symbol: str) -> Sequence[OrderCommand]:
-        """The stop and target of a position that has just grown, asked for between ticks.
+        """The stop and target of a position that has just grown, asked for on its fill.
 
-        The same reconciliation a tick runs on a held position -- ``_stop_loss``
-        and ``_take_profit`` and the venue orders they keep -- so the tick that
-        follows finds both already resting and sends nothing. The target used
-        to wait for that tick after the stop had stopped waiting: on 2026-10-10
+        The same reconciliation a candle close runs on a held position --
+        ``_stop_loss`` and ``_take_profit`` and the venue orders they keep -- so
+        the close that follows finds both already resting and sends nothing.
+        The target used to wait for that close after the stop had stopped
+        waiting: on 2026-10-10
         a paper ETH entry filled at 06:51:44 had its stop resting that second
         and its TAKE_PROFIT_MARKET three seconds later. The target is asked
         after the stop, in the tick's own order, and not when the stop has just
@@ -1167,10 +1633,7 @@ class LiveStrategyDriver:
         one first.
         """
 
-        if (
-            self._default_strategy.portfolio_rebalance_enable
-            or self._stop_loss_placement == "local"
-        ):
+        if self._default_strategy.portfolio_rebalance_enable:
             return ()
         strategy = self._strategy_by_instrument.get(symbol)
         held = context.ledger.position(symbol, self.strategy_id)
@@ -1183,18 +1646,91 @@ class LiveStrategyDriver:
         ):
             return ()
         self._now = context.now
+        self._leading = False
         self._strategy = strategy
         self._executor.observe(symbol, held)
         if not is_order_eligible(self._calendar, self._now):
             return ()
-        stopped = await self._stop_loss(context, symbol, held)
-        if self._take_profit_placement == "local" or any(
-            isinstance(command, SubmitOrder)
-            and command.intent.role is not ExecutionOrderRole.PROTECTIVE
-            for command in stopped
-        ):
-            return stopped
-        return (*stopped, *await self._take_profit(context, symbol, held))
+        price = float(await context.market.get_current_price(symbol))
+        # The backtest's order on the candle a fill lands in: the stop and the
+        # target asked at the fill's own price, then -- the position now
+        # existing -- the management callbacks at that candle's open, as
+        # every later candle asks them at its own. Asked here, on the fill,
+        # rather than left to the next close: the backtest manages a position
+        # on the candle it entered on, and a local stop is registered the
+        # moment the position exists so the price watch has a level to hold.
+        fill_price = _last_fill_price(held) or price
+        # Only the fill that opened the position is followed by its candle's
+        # management; a fill that grew it was asked for by that management,
+        # and the backtest asks each callback once per candle.
+        initial = _sl_tp_context(held, "stop_loss")[0] is StopLossTakeProfitContext.INITIAL_ENTRY
+        self._callback_time = self._management_time(symbol)
+        try:
+            commands: list[OrderCommand] = []
+            stopped = await self._stop_loss(context, symbol, held, rate=fill_price, price=price)
+            commands.extend(stopped)
+            if _leaves_the_position(commands):
+                return tuple(commands)
+            taken = await self._take_profit(context, symbol, held, rate=fill_price, price=price)
+            commands.extend(taken)
+            if _leaves_the_position(commands):
+                return tuple(commands)
+            view = self._view
+            if view is None or not initial:
+                return tuple(commands)
+            # At the fill's price, which is what the backtest's entry candle
+            # manages at: a breakout filled at its trigger is managed at the
+            # trigger, not at the candle's open. A stop or target just sent
+            # to the venue is not asked about again here: the order it would
+            # reconcile against is not resting yet, and a second ask would
+            # send a second one.
+            rate = fill_price
+            if _grid_fill(held):
+                # A grid level filling asks the target again and nothing else
+                # on its candle, as the backtest's ladder does; the stop, the
+                # resize and the exit are asked at the next close.
+                if not taken:
+                    commands.extend(
+                        await self._take_profit(context, symbol, held, rate=rate, price=price)
+                    )
+                return tuple(commands)
+            self._mark_asked_this_candle(symbol)
+            if not stopped:
+                commands.extend(
+                    await self._stop_loss(context, symbol, held, rate=rate, price=price)
+                )
+                if _leaves_the_position(commands):
+                    return tuple(commands)
+            adjusted = await self._adjust_at_close(context, symbol, view, held, rate)
+            commands.extend(adjusted)
+            if adjusted:
+                return tuple(commands)
+            exited = await self._custom_exit_at_close(context, symbol, view, held, rate)
+            commands.extend(exited)
+            if exited:
+                return tuple(commands)
+            if not taken:
+                commands.extend(
+                    await self._take_profit(context, symbol, held, rate=rate, price=price)
+                )
+            return tuple(commands)
+        finally:
+            self._callback_time = None
+
+    def _mark_asked_this_candle(self, symbol: str) -> None:
+        """The management callbacks have been asked for the candle now closed.
+
+        A close that comes again inside the same candle -- a retry, a smoke
+        round -- then asks none of them a second time.
+        """
+
+        completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
+        if completed is None or not len(completed):
+            return
+        self._asked_at_close[symbol] = (
+            completed.open_time_at(-1),
+            {"sl", "adjust", "exit", "tp"},
+        )
 
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
         from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
@@ -1272,14 +1808,16 @@ class LiveStrategyDriver:
             held = context.ledger.position(symbol, self.strategy_id)
             self._executor.observe(symbol, held)
             if held is not None:
-                stopped = await self._stop_loss(context, symbol, held)
+                rate = await self._management_rate(context, symbol)
+                price = float(await context.market.get_current_price(symbol))
+                stopped = await self._stop_loss(context, symbol, held, rate=rate, price=price)
                 if stopped:
                     if target is not None:
                         await self._portfolio.halt(
                             context, target, "protective stop interrupted target"
                         )
                     return stopped
-                taken = await self._take_profit(context, symbol, held)
+                taken = await self._take_profit(context, symbol, held, rate=rate, price=price)
                 if taken:
                     if target is not None:
                         await self._portfolio.halt(
@@ -1305,7 +1843,7 @@ class LiveStrategyDriver:
                 prices[position.pair] = float(await context.market.get_current_price(position.pair))
             except Exception:
                 logger.exception(
-                    "strategy %s could not read %s's price to mark equity this tick",
+                    "strategy %s could not read %s's price to mark equity for this decision",
                     self.strategy_id,
                     position.pair,
                 )
@@ -1412,7 +1950,7 @@ class LiveStrategyDriver:
         for strategy in self._strategies:
             await strategy.bot_end()
 
-    # ---- one instrument, one tick ----------------------------------------
+    # ---- one instrument, one decision ----------------------------------------
 
     @property
     def price_instrument_ids(self) -> tuple[str, ...]:
@@ -1785,10 +2323,10 @@ class LiveStrategyDriver:
     def _data_as_of(self) -> datetime:
         """The moment this strategy's reads are bounded by, which is usually now.
 
-        Inside the lead window it is the close of the candle now forming, so
-        that candle reads as the newest closed one. The decision it produces is
-        the decision that candle was going to produce anyway -- the rule is the
-        backtest's, unchanged -- taken a few seconds early so the order is
+        While `on_lead` runs it is the close of the candle now forming, so
+        that candle reads as the newest closed one. The decision it produces
+        is the decision that candle was going to produce anyway -- the rule is
+        the backtest's, unchanged -- taken a few seconds early so the order is
         filled before the boundary every other bot fires on. What is bought is
         the spread at that boundary; what is paid is that the last few seconds
         of the candle could still have moved the signal.
@@ -1798,53 +2336,18 @@ class LiveStrategyDriver:
         being published and never a candle from the future.
         """
 
-        if not self._entry_lead:
+        if not self._in_lead_window(self._candle):
             return self._now
-        step = parse_timeframe(self._requirements.primary_timeframe)
-        closes_at = _candle_start(self._now, step) + step
-        return closes_at if self._now >= closes_at - self._entry_lead else self._now
-
-    def next_lead_at(self, now: datetime, *, last_tick_at: datetime | None) -> datetime | None:
-        """When the runner must next start a tick for this strategy to decide early.
-
-        A run ticks on a fixed period whose phase has nothing to do with the
-        candle, so a five-second lead on a five-second tick got one tick inside
-        the window at a random offset -- as late as a few milliseconds before
-        the close, after which the candle reads still had to be made. This is
-        the moment the window opens, so a tick can be started there.
-
-        A window already open that no tick has started in is still owed its
-        tick, so its opening -- in the past -- is the answer, and the runner
-        starts one at once. Whether one has is the runner's to say, from when
-        it last started a tick: a tick that never reached this strategy -- the
-        run was paused -- still had its turn, and judging by this strategy's
-        own ticks instead would name the same past opening on every wait.
-        ``None`` for a strategy without a lead.
-        """
-
-        if not self._entry_lead:
-            return None
-        step = parse_timeframe(self._requirements.primary_timeframe)
-        closes_at = _candle_start(now, step) + step
-        opens_at = closes_at - self._entry_lead
-        taken = last_tick_at is not None and opens_at <= last_tick_at < closes_at
-        return opens_at + step if taken else opens_at
-
-    def lead_window_closing(self, now: datetime) -> datetime | None:
-        """The close a lead window open at ``now`` is deciding ahead of, if one is.
-
-        For the runner, which keeps its own routine venue reads out of the way
-        of a decision that has seconds to reach the venue.
-        """
-
-        if not self._entry_lead:
-            return None
-        step = parse_timeframe(self._requirements.primary_timeframe)
-        closes_at = _candle_start(now, step) + step
-        return closes_at if now >= closes_at - self._entry_lead else None
+        return _candle_start(self._now, self._candle) + self._candle
 
     def _in_lead_window(self, step: timedelta) -> bool:
-        """Whether this run is inside the stretch it decides a candle early in."""
+        """Whether this run is inside the stretch it decides a candle early in.
+
+        A moment, not a mode: the candle being written reads as the newest
+        closed one from the window's opening to the close, whichever door is
+        asking, so a stop registered for an entry placed early reads the bar
+        that signalled it -- the backtest's bar -- rather than the one before.
+        """
 
         if not self._entry_lead:
             return False
@@ -1978,32 +2481,48 @@ class LiveStrategyDriver:
         ):
             raise LiveConfigError(f"portfolio universe has stale candles for {symbol}")
 
-    async def _instrument_tick(
+    async def _instrument_close(
+        self,
+        context: LiveContext,
+        symbol: str,
+    ) -> tuple[OrderCommand, ...]:
+        """The close below, with the callbacks' clock set to the new candle's open."""
+
+        try:
+            return await self.__instrument_close_at_the_next_open(context, symbol)
+        finally:
+            self._callback_time = None
+
+    async def __instrument_close_at_the_next_open(
         self,
         context: LiveContext,
         symbol: str,
     ) -> tuple[OrderCommand, ...]:
         """One instrument, in the order the backtest resolves a candle in.
 
-        Stop loss, then what a held position asks for, then the signal, then
-        take profit. Everything about a position this run already holds is
-        looked at every tick rather than once a candle: a stop that is only
-        consulted when a candle closes was not there for the hour it mattered,
-        and neither was an exit condition that came true a minute after the
-        one tick that asked. Only the signal is answered once per closed
-        candle, because that is what a signal is -- a candle either asked to
-        open a position or it did not, and asking again inside the same candle
-        would be asking for a second position on one signal.
+        The stop, then the resize, then the signal, then ``custom_exit``,
+        then the ladder, then the target -- the loop's own order, so a candle
+        on which several of these apply is resolved as the backtest resolves
+        it. One order per instrument per close: what is placed is answered
+        before the next question is asked, as an instant fill would have been.
+
+        Everything about a held position is asked here, at the close, at the
+        next bar's open -- the backtest's moment and price. Between closes
+        the registered levels are held against the price stream instead
+        (`watch_prices`); no callback is asked there.
         """
 
         view = self._view
         if view is None:  # pragma: no cover - start binds it
-            raise LiveConfigError("the live driver was ticked before it was started")
+            raise LiveConfigError("the live driver was asked before it was started")
         await self._receive(symbol)
+        self._decision_retry_at.pop(symbol, None)
+        self._callback_time = self._management_time(symbol)
 
-        # A round trip that ended since the last tick is announced before
-        # anything is decided about the next one, which is the order a backtest
-        # announces it in -- it closes, and only then does the candle go on.
+        # A round trip that ended since the last close is announced before
+        # anything is decided about the next one, which is the order a
+        # backtest announces it in -- it closes, and only then does the
+        # candle go on.
         for closed in context.ledger.take_closed(symbol, self.strategy_id):
             await self._strategy.after_close_position(
                 current_time=self._now, pair=symbol, trade=closed
@@ -2011,40 +2530,68 @@ class LiveStrategyDriver:
 
         held = context.ledger.position(symbol, self.strategy_id)
         # Observed before the position is asked anything about itself: a
-        # callback this tick reads this tick's own holding, not last tick's,
-        # and that includes get_equity, which sums unrealized profit over
-        # exactly what has been observed so far.
+        # callback this close reads this close's own holding, not the last
+        # one's, and that includes get_equity, which sums unrealized profit
+        # over exactly what has been observed so far.
         self._executor.observe(symbol, held)
+        commands: list[OrderCommand] = list(self._withdraw_stale_entry_targets(context, symbol))
+        # Each management callback is asked once per closed candle. A second
+        # look inside the same candle asks only what the first did not reach,
+        # and otherwise reconciles and enforces what is already registered.
+        completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
+        managing_at = (
+            completed.open_time_at(-1) if completed is not None and len(completed) else None
+        )
+        asked = self._asked_at_close.get(symbol)
+        if managing_at is not None and (asked is None or asked[0] != managing_at):
+            asked = (managing_at, set())
+            self._asked_at_close[symbol] = asked
+
+        def ask(callback: str) -> bool:
+            if managing_at is None or asked is None or callback in asked[1]:
+                return False
+            asked[1].add(callback)
+            return True
+
         if held is not None and not is_order_eligible(self._calendar, self._now):
             # Outside the strategy's session nothing about a held position is
             # decided -- no stop or target it watches, no exit, no resize, no
             # ladder -- which is what a backtest does with the candles it never
             # loads. What rests at the venue fills there regardless.
-            return ()
+            self._session_closed = True
+            return tuple(commands)
         if held is not None:
             # A driven strategy's lifecycle callbacks have the same analyzed
-            # frame available here that they have in a backtest.  This matters
+            # frame available here that they have in a backtest. This matters
             # on restart: a recovered position reaches its stop callback before
             # this run has made a candle decision of its own.
             raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
             if not raw.empty:
                 await self._publish_analysis(symbol, view, raw, _as_utc(raw.index[-1]))
-            stopped = await self._stop_loss(context, symbol, held)
+            rate = await self._management_rate(context, symbol)
+            price = float(await context.market.get_current_price(symbol))
+            stopped = await self._stop_loss(
+                context, symbol, held, rate=rate, price=price, ask=ask("sl")
+            )
             if stopped:
-                return stopped
-            managed = await self._manage(context, symbol, view, held)
-            if managed:
-                return managed
+                return (*commands, *stopped)
+            if ask("adjust"):
+                adjusted = await self._adjust_at_close(context, symbol, view, held, rate)
+                if adjusted:
+                    return (*commands, *adjusted)
 
         decided = await self._candle_decision(context, symbol, view)
         if decided:
-            return decided
+            return (*commands, *decided)
 
         held = context.ledger.position(symbol, self.strategy_id)
+        if held is not None and ask("exit"):
+            rate = await self._management_rate(context, symbol)
+            exited = await self._custom_exit_at_close(context, symbol, view, held, rate)
+            if exited:
+                return (*commands, *exited)
+
         if _declares_grid(type(self._strategy)):
-            # The strategy view can expose the forming candle inside the entry
-            # lead window. A ladder follows completed candles only, so read
-            # the provider at the real tick time.
             completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
             if completed is not None:
                 closed_at = completed.open_time_at(-1)
@@ -2055,12 +2602,101 @@ class LiveStrategyDriver:
                     laddered = await self._grid(context, symbol, held)
                     self._grid_checked_through[symbol] = closed_at
                     if laddered:
-                        return laddered
+                        return (*commands, *laddered)
 
         # Last, and only for a position that survived everything above it.
         if held is None:
-            return self._abandoned_protection(context, symbol)
-        return await self._take_profit(context, symbol, held)
+            return (*commands, *self._abandoned_protection(context, symbol))
+        rate = await self._management_rate(context, symbol)
+        price = float(await context.market.get_current_price(symbol))
+        return (
+            *commands,
+            *await self._take_profit(context, symbol, held, rate=rate, price=price, ask=ask("tp")),
+        )
+
+    def _management_time(self, symbol: str) -> datetime:
+        """The time a management callback is asked at: the next bar's open.
+
+        The backtest's clock for `custom_stop_loss`, `custom_take_profit`,
+        `adjust_trade_position` and `custom_exit` -- the start of the candle
+        after the one that closed, however late the close was decided. The
+        wall clock stands in only when no closed candle is known.
+        """
+
+        closed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
+        if closed is not None and len(closed):
+            return closed.open_time_at(-1) + self._candle
+        return self._now
+
+    def _callback_now(self) -> datetime:
+        return self._now if self._callback_time is None else self._callback_time
+
+    async def _management_rate(self, context: LiveContext, symbol: str) -> float:
+        """The price a management callback is asked at: the next bar's open.
+
+        The backtest asks `custom_stop_loss`, `custom_exit` and
+        `adjust_trade_position` at the open of the candle after the one that
+        closed, because that is the price their answer transacts at. The
+        venue publishes that bar a moment after the boundary; when it has
+        not yet, the current price stands in, and the substitution is said.
+        """
+
+        step = self._candle
+        opens_at: datetime | None = None
+        closed = self._candles.read_candles(symbol, step, as_of=self._now)
+        if closed is not None and len(closed):
+            opens_at = closed.open_time_at(-1) + step
+            held = self._candles.held(symbol, step)
+            if held is not None and len(held) and held.open_time_at(-1) == opens_at:
+                rate = float(held.open[-1])
+                self._next_open[symbol] = (opens_at, rate)
+                return rate
+            known = self._next_open.get(symbol)
+            if known is not None and known[0] == opens_at:
+                return known[1]
+        price = float(await context.market.get_current_price(symbol))
+        # One price for every callback this close asks, read once and said
+        # once; the venue is not asked again by the next callback.
+        if opens_at is not None:
+            self._next_open[symbol] = (opens_at, price)
+        logger.debug(
+            "strategy %s: the next %s bar's open is not published yet; management callbacks "
+            "are asked at the current price %g",
+            self.strategy_id,
+            symbol,
+            price,
+        )
+        return price
+
+    def _withdraw_stale_entry_targets(
+        self, context: LiveContext, symbol: str
+    ) -> tuple[OrderCommand, ...]:
+        """Withdraw a breakout entry the candle that asked for it has left behind.
+
+        A venue-held target carries its candle as its deadline and the
+        coordinator withdraws it then; this is the same rule read at the
+        close, so a target whose deadline slipped past is not left resting
+        into the next candle on a signal that candle has replaced. An
+        engine-watched one is forgotten the same way.
+        """
+
+        completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
+        if completed is None or not len(completed):
+            return ()
+        closed_at = completed.open_time_at(-1)
+        watch = self._entry_watch.get(symbol)
+        if watch is not None and watch.closed_at != closed_at:
+            del self._entry_watch[symbol]
+        return tuple(
+            CancelOrder(order.client_order_id)
+            for order in context.order_book.pending(symbol, strategy_id=self.strategy_id)
+            if order.order_type is OrderType.STOP_MARKET
+            and order.role is ExecutionOrderRole.PRIMARY
+            and order.logical_risk is StrategyRisk.INCREASE
+            and order.status is not ExecutionStatus.CANCEL_PENDING
+            and order.created_at < closed_at + self._candle
+            and order.created_at < _candle_start(self._now, self._candle)
+        )
 
     def _abandoned_protection(self, context: LiveContext, symbol: str) -> tuple[OrderCommand, ...]:
         """Withdraw what this run left resting to protect a position it no longer has.
@@ -2077,8 +2713,6 @@ class LiveStrategyDriver:
         that one is reported and left alone.
         """
 
-        if self._stop_loss_placement == "local" and self._take_profit_placement == "local":
-            return ()
         return (
             *self._withdraw(context, symbol, _VENUE_STOP),
             *self._withdraw(context, symbol, _VENUE_TAKE_PROFIT),
@@ -2707,25 +3341,15 @@ class LiveStrategyDriver:
                 # is what makes the closed one a cache miss.
                 self._analyzed_through[symbol] = closed_at
 
-    async def _manage(
+    async def _adjust_at_close(
         self,
         context: LiveContext,
         symbol: str,
         view: StrategyDataView,
         position: Trade,
+        rate: float,
     ) -> tuple[OrderCommand, ...]:
-        """Scale a held position, or close it, on every tick that holds one.
-
-        The two questions a backtest asks of an open candle -- should this be
-        bigger or smaller, and should it still be held -- read the current
-        price, not a signal. The backtest asks them once a candle because a
-        candle is all the time it has; a live run has every tick, and asking
-        only on the tick that first sees a closed candle makes the answer
-        depend on where in the candle that tick landed. A condition that comes
-        true a minute later is then not seen until the next candle, or ever.
-
-        Scaled before asked whether to hold, as the loop resolves them.
-        """
+        """Scale a held position, once per candle, at the next bar's open."""
 
         if self._working.get(symbol) is not None:
             # This decision's order is being worked. Re-asking would be the
@@ -2739,15 +3363,148 @@ class LiveStrategyDriver:
         if raw.empty:
             return ()
         closed_at = _as_utc(raw.index[-1])
+        return self._remember_decrease(
+            await self._adjust(context, symbol, position, rate, closed_at),
+            symbol,
+            closed_at,
+            _ADJUST,
+            rate,
+        )
+
+    async def _custom_exit_at_close(
+        self,
+        context: LiveContext,
+        symbol: str,
+        view: StrategyDataView,
+        position: Trade,
+        rate: float,
+    ) -> tuple[OrderCommand, ...]:
+        """Ask whether the position should still be held, once per candle."""
+
+        if self._working.get(symbol) is not None:
+            return ()
+        if self._blocking_pending(context, symbol):
+            return ()
+        if not is_order_eligible(self._calendar, self._now):
+            return ()
+        raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
+        if raw.empty:
+            return ()
+        closed_at = _as_utc(raw.index[-1])
         row = view.get_latest_bar(symbol, self._requirements.primary_timeframe, self._data_as_of())
         if row is None:  # pragma: no cover - a published prefix always has a last row
             return ()
-        price = float(await context.market.get_current_price(symbol))
-        adjusted = await self._adjust(context, symbol, position, price, closed_at)
-        if adjusted:
-            return adjusted
-        return await self._exit(
-            context, symbol, row, position, price, closed_at, stages=("custom",)
+        return self._remember_decrease(
+            await self._exit(context, symbol, row, position, rate, closed_at, stages=("custom",)),
+            symbol,
+            closed_at,
+            _EXIT,
+            rate,
+        )
+
+    def _remember_decrease(
+        self,
+        commands: tuple[OrderCommand, ...],
+        symbol: str,
+        closed_at: datetime,
+        kind: str,
+        rate: float,
+        *,
+        attempt: int = 0,
+    ) -> tuple[OrderCommand, ...]:
+        """Keep a management callback's decrease in view until it settles."""
+
+        for command in commands:
+            if isinstance(command, SubmitOrder) and (
+                command.intent.logical_risk is StrategyRisk.DECREASE
+            ):
+                self._managed_decreases[command.intent.client_order_id] = _ManagedDecrease(
+                    symbol, closed_at, kind, attempt, rate
+                )
+        return commands
+
+    async def _retry_decrease(
+        self, context: LiveContext, decrease: _ManagedDecrease, position: Trade
+    ) -> tuple[OrderCommand, ...]:
+        """Ask the callback again for a decrease the venue refused or cut short.
+
+        Bounded per candle and tied to the candle that asked: once the next
+        one closes, that close asks afresh with the new bar and this record
+        is stale.
+        """
+
+        completed = self._candles.read_candles(decrease.symbol, self._candle, as_of=self._now)
+        if (
+            completed is None
+            or not len(completed)
+            or completed.open_time_at(-1) != (decrease.closed_at)
+        ):
+            return ()
+        key = (decrease.symbol, decrease.closed_at)
+        asked = self._decrease_retries.get(key, 0)
+        if asked >= DECREASE_RETRIES:
+            logger.warning(
+                "strategy %s: the decrease %s asked for on %s has been asked again %d times this "
+                "candle; the next candle asks afresh",
+                self.strategy_id,
+                decrease.kind,
+                decrease.symbol,
+                asked,
+            )
+            return ()
+        for stale in [
+            other for other in self._decrease_retries if other[0] == key[0] and other != key
+        ]:
+            del self._decrease_retries[stale]
+        self._decrease_retries[key] = asked + 1
+        attempt = decrease.attempt + 1
+        if self._blocking_pending(context, decrease.symbol):
+            return ()
+        view = self._view
+        if view is None:  # pragma: no cover - start binds it
+            return ()
+        if decrease.kind == _ADJUST:
+            commands = await self._adjust(
+                context,
+                decrease.symbol,
+                position,
+                decrease.rate,
+                decrease.closed_at,
+                attempt=attempt,
+            )
+        else:
+            row = view.get_latest_bar(
+                decrease.symbol, self._requirements.primary_timeframe, self._data_as_of()
+            )
+            if row is None:  # pragma: no cover - a published prefix always has a last row
+                return ()
+            commands = await self._exit(
+                context,
+                decrease.symbol,
+                row,
+                position,
+                decrease.rate,
+                decrease.closed_at,
+                stages=("custom",),
+                attempt=attempt,
+            )
+        if commands:
+            logger.info(
+                "strategy %s: asking %s again for the decrease on %s the venue did not take "
+                "(attempt %d of %d this candle)",
+                self.strategy_id,
+                decrease.kind,
+                decrease.symbol,
+                asked + 1,
+                DECREASE_RETRIES,
+            )
+        return self._remember_decrease(
+            commands,
+            decrease.symbol,
+            decrease.closed_at,
+            decrease.kind,
+            decrease.rate,
+            attempt=attempt,
         )
 
     def _blocking_pending(self, context: LiveContext, symbol: str) -> bool:
@@ -2821,6 +3578,7 @@ class LiveStrategyDriver:
             # Outside this strategy's own sessions. A deferral rather than an
             # answer: the candle is left undecided, so the standing signal is
             # acted on when the session opens instead of being walked past.
+            self._session_closed = True
             return ()
         if context.order_book.has_pending(symbol, strategy_id=self.strategy_id):
             # An order this process already asked for is still working, so
@@ -2840,9 +3598,11 @@ class LiveStrategyDriver:
         if symbol not in self._working and not self._in_lead_window(self._candle):
             # A candle decided early was decided on a bar still being written.
             # Leaving the cursor where it was is what lets the same candle be
-            # decided again once it has actually closed -- the second look the
-            # lead is an optimisation on top of, not a replacement for.
+            # decided again once it has actually closed, when the early look
+            # placed nothing; one that placed an order marks it on the way out
+            # of `on_lead`, so the close does not ask for a second position.
             self._decided_through[symbol] = closed_at
+            self._decision_retries.pop(symbol, None)
         return commands
 
     async def _stop_loss(
@@ -2850,23 +3610,33 @@ class LiveStrategyDriver:
         context: LiveContext,
         symbol: str,
         position: Trade,
+        *,
+        rate: float,
+        price: float,
+        ask: bool = True,
     ) -> tuple[OrderCommand, ...]:
-        """Refresh this position's stop, keep the venue's copy of it, and act.
+        """Refresh this position's stop at ``rate``, then enforce it at ``price``.
 
         The refresh is the backtest's: ``custom_stop_loss`` is asked with the
-        update context and what it answers becomes the position's stop. What
-        differs is only where the stop is *enforced*, which a backtest has no
-        way to vary because it has no venue to leave an order at.
+        update context at the next bar's open, and what it answers becomes
+        the position's stop. What differs is only where the stop is
+        *enforced*, which a backtest has no way to vary because it has no
+        venue to leave an order at -- see `_enforce_stop`.
         """
 
-        price = float(await context.market.get_current_price(symbol))
         callback_context, lifecycle_token = _sl_tp_context(position, "stop_loss")
-        answered = await self._strategy.custom_stop_loss(
-            current_time=self._now,
-            trade=position,
-            current_rate=price,
-            side=position.side,
-            context=callback_context,
+        # Asked once per closed candle; a second look inside the same candle
+        # keeps the stop it has and only reconciles and enforces it.
+        answered = (
+            await self._strategy.custom_stop_loss(
+                current_time=self._callback_now(),
+                trade=position,
+                current_rate=rate,
+                side=position.side,
+                context=callback_context,
+            )
+            if ask
+            else None
         )
         changed = False
         if answered:
@@ -2888,7 +3658,7 @@ class LiveStrategyDriver:
         )
         venue_amount = _protected_amount(context.market, symbol, position.current_amount)
         marker = {
-            "placement": self._stop_loss_placement,
+            "placement": "venue" if self.stop_at_venue else "local",
             "at": self._now.isoformat(),
             "fill_count": len({order.client_order_id for order in position.orders}),
             "quantity": position.current_amount,
@@ -2914,88 +3684,150 @@ class LiveStrategyDriver:
         )
         if changed:
             await context.store.save_trade(position)
+        return await self._enforce_stop(context, symbol, position, price)
+
+    async def _enforce_stop(
+        self,
+        context: LiveContext,
+        symbol: str,
+        position: Trade,
+        price: float,
+    ) -> tuple[OrderCommand, ...]:
+        """Act on the registered stop at this price, asking the strategy nothing.
+
+        ``local``: the price reached the stop, so the position is closed at
+        market -- the backtest's rule over a candle of one price.
+
+        ``venue``: the stop rests at the venue and the venue fires it. The
+        engine keeps that order in place, and watches only the quantity the
+        venue has not confirmed as protected -- while the stop is being moved,
+        after a refusal, before the first acknowledgement -- and closes that
+        much at market when the price reaches the level. A quantity the venue
+        holds a live stop for is never closed from here as well: two paths
+        racing for one quantity is how a position is closed twice.
+        """
 
         stop = position.stop_loss
-        fill = None
-        if stop is not None and stop > 0 and self._stop_loss_placement != "venue":
-            # The canonical resolver, over a candle of one price. It answers
-            # the same question as the backtest's stop.
-            fill = resolve_stop_loss_fill_price(
+        if stop is None or stop <= 0:
+            return self._withdraw(context, symbol, _VENUE_STOP) if self.stop_at_venue else ()
+        # The canonical resolver, over a candle of one price. It answers the
+        # same question as the backtest's stop.
+        reached = (
+            resolve_stop_loss_fill_price(
                 side=position.side,
                 trigger_price=exact_number(stop),
                 open_price=exact_number(price),
                 low_price=exact_number(price),
                 high_price=exact_number(price),
             )
-        saved_breach = (
-            position.get_custom_data("live_local_stop_breached_level")
-            if self._stop_loss_placement == "both"
-            else None
+            is not None
         )
-        breached_level = (
-            float(saved_breach)
-            if isinstance(saved_breach, (int, float)) and saved_breach > 0
-            else None
-        )
-        if fill is not None and self._stop_loss_placement == "both" and breached_level is None:
-            assert stop is not None
-            breached_level = float(stop)
-            position.set_custom_data("live_local_stop_breached_level", breached_level)
-            await context.store.save_trade(position)
-        if fill is None and not breached_level:
-            if self._stop_loss_placement in ("venue", "both"):
-                return (
-                    self._withdraw(context, symbol, _VENUE_STOP)
-                    if stop is None or stop <= 0
-                    else await self._venue_protective(
-                        context,
-                        symbol,
-                        position,
-                        decision=_VENUE_STOP,
-                        level=float(stop),
-                        order_type=OrderType.STOP_MARKET,
-                        amount=position.current_amount,
-                    )
-                )
-            return ()
-        # Breached. Whatever is resting at the venue for this stop is about to
-        # be redundant. Its cancellation must finish before a market close can
-        # be submitted; the old stop may still fill while cancellation waits.
-        if self._stop_loss_placement == "both":
-            resting = self._resting_protective(context, symbol, _VENUE_STOP)
-            if resting:
-                if any(order.conditional_triggered for order in resting):
-                    return ()
-                return self._withdraw(context, symbol, _VENUE_STOP)
-        if breached_level is None:
-            assert stop is not None
-            effective_stop = float(stop)
-        else:
-            effective_stop = breached_level
-        identity = await self._position_order_identity(
-            context, symbol, position, _STOP_LOSS, effective_stop, position.current_amount
-        )
-        commands: list[OrderCommand] = []
-        if identity is not None:
-            commands.extend(
-                self._submit(
-                    context,
-                    symbol=symbol,
-                    decision=_STOP_LOSS,
-                    closed_at=position.entry_date,
-                    side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
-                    amount=position.current_amount,
-                    logical_risk=StrategyRisk.DECREASE,
-                    tag="stop_loss",
-                    stop_key=f"{effective_stop:.10g}",
-                    compact_key=_position_protection_key(
-                        position, effective_stop, position.current_amount
-                    ),
-                    identity=identity,
-                    reference_price=price,
-                )
+        if not self.stop_at_venue:
+            if not reached:
+                return ()
+            amount = position.current_amount
+            logger.info(
+                "strategy %s: %s reached its stop %g at %g; closing %g at market",
+                self.strategy_id,
+                symbol,
+                stop,
+                price,
+                amount,
             )
-        return tuple(commands)
+        else:
+            if not reached:
+                return await self._venue_protective(
+                    context,
+                    symbol,
+                    position,
+                    decision=_VENUE_STOP,
+                    level=float(stop),
+                    order_type=OrderType.STOP_MARKET,
+                    amount=position.current_amount,
+                )
+            resting = self._resting_protective(context, symbol, _VENUE_STOP)
+            if any(order.conditional_triggered for order in resting):
+                # The venue is closing it; its fill settles the position.
+                return ()
+            owner_id = position.get_custom_data(f"live_position_order_id:{_VENUE_STOP}")
+            if owner_id and context.order_book.has_pending_fill_projection(str(owner_id)):
+                # The venue's stop has filled and its fill is on its way to the
+                # ledger: the position read here is already closed there.
+                return ()
+            wanted = f"{float(context.market.round_price(symbol, stop)):.10g}"
+            stale = [
+                order
+                for order in resting
+                if order.status is not ExecutionStatus.CANCEL_PENDING
+                and order.price is not None
+                and f"{float(context.market.round_price(symbol, order.price)):.10g}" != wanted
+            ]
+            if stale:
+                # The stop moved to a level the price has already crossed while
+                # the venue still holds it at the old one. The old order is
+                # withdrawn first -- it covers the quantity until the venue
+                # confirms it gone -- and the next price closes what it left.
+                logger.warning(
+                    "strategy %s: %s moved its stop to %g, which the price %g has already "
+                    "reached, while the venue holds it at %s; withdrawing that first",
+                    self.strategy_id,
+                    symbol,
+                    stop,
+                    price,
+                    ", ".join(f"{order.price:g}" for order in stale),
+                )
+                return tuple(CancelOrder(order.client_order_id) for order in stale)
+            amount = self._unprotected_quantity(position, resting)
+            if amount <= 0:
+                return ()
+            logger.warning(
+                "strategy %s: %s reached its stop %g at %g with %g of %g not confirmed "
+                "protected at the venue; closing that much at market",
+                self.strategy_id,
+                symbol,
+                stop,
+                price,
+                amount,
+                position.current_amount,
+            )
+        identity = await self._position_order_identity(
+            context, symbol, position, _STOP_LOSS, float(stop), amount
+        )
+        if identity is None:
+            return ()
+        return self._submit(
+            context,
+            symbol=symbol,
+            decision=_STOP_LOSS,
+            closed_at=position.entry_date,
+            side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
+            amount=amount,
+            logical_risk=StrategyRisk.DECREASE,
+            tag="stop_loss",
+            stop_key=f"{float(stop):.10g}",
+            compact_key=_position_protection_key(position, float(stop), amount),
+            identity=identity,
+            reference_price=price,
+        )
+
+    @staticmethod
+    def _unprotected_quantity(
+        position: Trade, resting: tuple[ExecutionOrderSnapshot, ...]
+    ) -> float:
+        """How much of the position no live venue stop covers.
+
+        Every stop still open at the venue counts, whatever level it rests at
+        and whether or not its cancellation has been asked for: until the
+        venue confirms it gone it can still fire, and a quantity two orders
+        can close is a quantity closed twice.
+        """
+
+        covered = sum(
+            max(0.0, quantity_difference(order.amount, order.cumulative_filled_quantity))
+            for order in resting
+            if not order.status.is_terminal
+        )
+        return max(0.0, quantity_difference(position.current_amount, covered))
 
     async def _position_order_identity(
         self,
@@ -3124,6 +3956,8 @@ class LiveStrategyDriver:
                 for order in resting
                 if order.status is not ExecutionStatus.CANCEL_PENDING
             )
+        if self._protective_refusal_holds(symbol, decision):
+            return ()
         if await self._venue_shortfall(
             context,
             symbol,
@@ -3229,6 +4063,8 @@ class LiveStrategyDriver:
             if order.price is not None and f"{order.price:.10g}" == wanted
         ]
         if not at_wanted:
+            if self._protective_refusal_holds(symbol, _VENUE_TAKE_PROFIT):
+                return ()
             identity = await self._position_order_identity(
                 context,
                 symbol,
@@ -3269,23 +4105,32 @@ class LiveStrategyDriver:
         context: LiveContext,
         symbol: str,
         position: Trade,
+        *,
+        rate: float,
+        price: float,
+        ask: bool = True,
     ) -> tuple[OrderCommand, ...]:
-        """Refresh this position's target, keep the venue's copy, and take it.
+        """Refresh this position's target at ``rate``, keep the venue's copy, and take it.
 
-        One level per tick, where a backtest walks a ladder within one candle.
-        A backtest can, because its fill is instant and the position is smaller
-        by the time it asks again; here the reduction is an order that has not
-        filled yet, and asking again would sell the same quantity twice. The
-        next tick sees the smaller position and asks for the next level.
+        One level per close, where a backtest walks a ladder within one
+        candle. A backtest can, because its fill is instant and the position
+        is smaller by the time it asks again; here the reduction is an order
+        that has not filled yet, and asking again would sell the same quantity
+        twice. The next close sees the smaller position and asks for the next
+        level.
         """
 
         callback_context, lifecycle_token = _sl_tp_context(position, "take_profit")
-        answered = await self._strategy.custom_take_profit(
-            current_time=self._now,
-            trade=position,
-            current_rate=float(await context.market.get_current_price(symbol)),
-            side=position.side,
-            context=callback_context,
+        answered = (
+            await self._strategy.custom_take_profit(
+                current_time=self._callback_now(),
+                trade=position,
+                current_rate=rate,
+                side=position.side,
+                context=callback_context,
+            )
+            if ask
+            else None
         )
         request = (
             position.take_profit_request
@@ -3311,7 +4156,7 @@ class LiveStrategyDriver:
             else 0.0
         )
         marker = {
-            "placement": self._take_profit_placement,
+            "placement": "venue" if self.target_at_venue else "local",
             "at": self._now.isoformat(),
             "fill_count": len({order.client_order_id for order in position.orders}),
             "quantity": position.current_amount,
@@ -3342,30 +4187,38 @@ class LiveStrategyDriver:
         )
         if changed:
             await context.store.save_trade(position)
+        return await self._enforce_target(context, symbol, position, price)
+
+    async def _enforce_target(
+        self,
+        context: LiveContext,
+        symbol: str,
+        position: Trade,
+        price: float,
+    ) -> tuple[OrderCommand, ...]:
+        """Act on the registered target at this price, asking the strategy nothing.
+
+        ``venue``: the target rests at the venue and the venue takes it; the
+        engine keeps that order in place and nothing else. ``local`` -- and a
+        ``venue`` placement on a venue that holds no such order -- is the
+        engine taking the level at market when the price reaches it.
+        """
+
+        request = position.take_profit_request
         if request is None or request.price <= 0:
             return (
-                self._withdraw(context, symbol, _VENUE_TAKE_PROFIT)
-                if self._take_profit_placement in ("venue", "both")
-                else ()
+                self._withdraw(context, symbol, _VENUE_TAKE_PROFIT) if self.target_at_venue else ()
             )
-
-        price = float(await context.market.get_current_price(symbol))
-        commands: list[OrderCommand] = []
-        if self._take_profit_placement in ("venue", "both"):
-            commands.extend(
-                await self._venue_protective(
-                    context,
-                    symbol,
-                    position,
-                    decision=_VENUE_TAKE_PROFIT,
-                    level=request.price,
-                    order_type=OrderType.TAKE_PROFIT_MARKET,
-                    amount=_venue_take_profit_quantity(context.market, symbol, position, request),
-                )
+        if self.target_at_venue:
+            return await self._venue_protective(
+                context,
+                symbol,
+                position,
+                decision=_VENUE_TAKE_PROFIT,
+                level=request.price,
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                amount=_venue_take_profit_quantity(context.market, symbol, position, request),
             )
-        if self._take_profit_placement == "venue":
-            return tuple(commands)
-
         fill = resolve_take_profit_fill_price(
             side=position.side,
             trigger_price=exact_number(request.price),
@@ -3374,8 +4227,18 @@ class LiveStrategyDriver:
             high_price=exact_number(price),
         )
         if fill is None:
-            return tuple(commands)
+            return ()
         amount = _take_profit_amount(request, position)
+        logger.info(
+            "strategy %s: %s reached its target %g at %g; taking %g at market",
+            self.strategy_id,
+            symbol,
+            request.price,
+            price,
+            amount,
+        )
+        # A venue target an earlier configuration left resting is withdrawn
+        # before the level is taken here, so the two cannot take it twice.
         commands = list(self._withdraw(context, symbol, _VENUE_TAKE_PROFIT))
         identity = await self._position_order_identity(
             context, symbol, position, _TAKE_PROFIT, request.price, amount
@@ -3456,10 +4319,8 @@ class LiveStrategyDriver:
         with the exit decided alongside it.
 
         Scaling and exiting a position this run already holds are not asked
-        here. They are asked every tick, in ``_manage``, beside the stop and
-        the target: they are answers about a position and the current price,
-        not about a candle's signal, and a once-a-candle ask makes them depend
-        on where in the candle that one ask happened to land.
+        here. They are asked at the close, beside the stop and the target, at
+        the next bar's open -- the backtest's moment and price.
         """
 
         # Ranking compares all instruments on the closed candle. Only an
@@ -3486,6 +4347,8 @@ class LiveStrategyDriver:
         position: Trade,
         price: float,
         closed_at: datetime,
+        *,
+        attempt: int = 0,
     ) -> tuple[OrderCommand, ...]:
         """Scale this position, if the strategy wants it scaled and may.
 
@@ -3509,7 +4372,7 @@ class LiveStrategyDriver:
         ):
             return ()
         answered = await self._strategy.adjust_trade_position(
-            current_time=self._now,
+            current_time=self._callback_now(),
             trade=position,
             current_rate=price,
             current_profit=position.calculate_unrealized_pnl_pct(price),
@@ -3544,6 +4407,14 @@ class LiveStrategyDriver:
         if amount is None:
             return ()
         if _below_exchange_minimum(context.market, symbol, amount, adjust_price):
+            logger.info(
+                "strategy %s: %s adjustment of %g stake (%g) is below the venue's minimum "
+                "order; not sent",
+                self.strategy_id,
+                symbol,
+                stake,
+                amount,
+            )
             return ()
         adding = stake > 0
         return self._place(
@@ -3552,7 +4423,7 @@ class LiveStrategyDriver:
             _Working(
                 closed_at=closed_at,
                 decision=_ADJUST,
-                stop_key=tag,
+                stop_key=tag if attempt == 0 else f"{tag or ''}#retry{attempt}",
                 side=(
                     OrderSide.BUY
                     if (position.side is PositionSide.LONG) == adding
@@ -3639,6 +4510,24 @@ class LiveStrategyDriver:
                 continue
             decision = _ENTRY_LONG if side is PositionSide.LONG else _ENTRY_SHORT
             order_side = OrderSide.BUY if side is PositionSide.LONG else OrderSide.SELL
+            if target.trigger is not None and not self.entry_target_at_venue:
+                # The venue is not holding this level, so the engine watches
+                # it on the price stream for the length of this candle.
+                self._entry_watch[symbol] = _EntryWatch(
+                    side=side,
+                    trigger=target.trigger,
+                    closed_at=closed_at,
+                    amount=amount,
+                    tag=_tag(row),
+                )
+                logger.info(
+                    "strategy %s: watching %s for a %s entry at %g until its candle ends",
+                    self.strategy_id,
+                    symbol,
+                    side.name.lower(),
+                    target.trigger,
+                )
+                return ()
             if resolved is not None:
                 return self._place(
                     context,
@@ -3675,6 +4564,59 @@ class LiveStrategyDriver:
             )
         return ()
 
+    async def _enter_watched(
+        self,
+        context: LiveContext,
+        symbol: str,
+        watch: _EntryWatch,
+        price: float,
+    ) -> tuple[OrderCommand, ...]:
+        """Place the entry a watched level was registered for, once reached."""
+
+        resolve = (
+            resolve_long_entry_target_fill_price
+            if watch.side is PositionSide.LONG
+            else resolve_short_entry_target_fill_price
+        )
+        reached = resolve(
+            trigger_price=exact_number(watch.trigger),
+            open_price=exact_number(price),
+            low_price=exact_number(price),
+            high_price=exact_number(price),
+        )
+        if reached is None:
+            return ()
+        if self._now >= watch.closed_at + 2 * self._candle:
+            # The candle that asked for it (the one after `closed_at`) has
+            # ended: the level is withdrawn, as the venue order's deadline
+            # would have been. Judged by the clock, not by the candles held --
+            # the next close may not have been received yet.
+            self._entry_watch.pop(symbol, None)
+            return ()
+        if context.order_book.has_pending(symbol, strategy_id=self.strategy_id):
+            return ()
+        del self._entry_watch[symbol]
+        decision = _ENTRY_LONG if watch.side is PositionSide.LONG else _ENTRY_SHORT
+        logger.info(
+            "strategy %s: %s reached the watched %s entry level %g at %g; entering at market",
+            self.strategy_id,
+            symbol,
+            watch.side.name.lower(),
+            watch.trigger,
+            price,
+        )
+        return self._submit(
+            context,
+            symbol=symbol,
+            decision=decision,
+            closed_at=watch.closed_at,
+            side=OrderSide.BUY if watch.side is PositionSide.LONG else OrderSide.SELL,
+            amount=watch.amount,
+            logical_risk=StrategyRisk.INCREASE,
+            tag=watch.tag,
+            reference_price=price,
+        )
+
     async def _entry_target(
         self,
         context: LiveContext,
@@ -3691,7 +4633,7 @@ class LiveStrategyDriver:
         rises to it. A backtest asks whether the candle reached it; here the
         same resolver is asked over a candle of one price, so a market that has
         already passed the trigger enters now and one that has not leaves a
-        resting order at it.
+        resting order at it -- at the venue, or watched by the engine.
         """
 
         answered = await (
@@ -3737,6 +4679,7 @@ class LiveStrategyDriver:
         closed_at: datetime,
         *,
         stages: tuple[str, ...],
+        attempt: int = 0,
     ) -> tuple[OrderCommand, ...]:
         wanted, tag = await self._wants_out(symbol, row, position, price, stages=stages)
         if not wanted:
@@ -3758,7 +4701,7 @@ class LiveStrategyDriver:
             _Working(
                 closed_at=closed_at,
                 decision=_EXIT,
-                stop_key=None,
+                stop_key=None if attempt == 0 else f"retry{attempt}",
                 side=(OrderSide.SELL if position.side is PositionSide.LONG else OrderSide.BUY),
                 amount=position.current_amount,
                 logical_risk=StrategyRisk.DECREASE,
@@ -3782,7 +4725,7 @@ class LiveStrategyDriver:
         Which stages are asked depends on when this is being asked. A signal
         belongs to the candle that carried it, so it is read once that candle
         is decided. ``custom_exit`` answers about the position and the price in
-        front of it, so it is asked on every tick that holds one. The reason it
+        front of it, and is asked once a candle at the next bar's open. The reason it
         gives with ``(True, "reason")`` tags the exit order and is handed to
         ``get_exit_order``, as a backtest does with it; a signal exit has none.
         """
@@ -3798,7 +4741,7 @@ class LiveStrategyDriver:
         if "custom" not in stages:
             return False, None
         custom = await self._strategy.custom_exit(
-            current_time=self._now,
+            current_time=self._callback_now(),
             pair=symbol,
             trade=position,
             current_rate=price,
@@ -4349,6 +5292,36 @@ def _grid_order_matches(order: ExecutionOrderSnapshot, entry: GridEntry) -> bool
     )
 
 
+def _last_fill_price(position: Trade) -> float | None:
+    """The price the position's latest fill took, which its initial callbacks are asked at."""
+
+    for order in reversed(position.orders):
+        price = getattr(order, "avg_price", None) or getattr(order, "price", None)
+        if price:
+            return float(price)
+    return None
+
+
+def _grid_fill(position: Trade) -> bool:
+    """Whether the position's latest fill was a grid level."""
+
+    for order in reversed(position.orders):
+        client_order_id = str(getattr(order, "client_order_id", "") or "")
+        if client_order_id:
+            return is_compact_grid_order_id(client_order_id) or ":g:" in client_order_id
+    return False
+
+
+def _leaves_the_position(commands: Sequence[OrderCommand]) -> bool:
+    """Whether what has been asked for so far closes or resizes the position."""
+
+    return any(
+        isinstance(command, SubmitOrder)
+        and command.intent.role is not ExecutionOrderRole.PROTECTIVE
+        for command in commands
+    )
+
+
 def _declares_grid(strategy_type: type[IStrategy]) -> bool:
     """Whether this strategy has a ladder at all, rather than the empty default."""
 
@@ -4550,4 +5523,4 @@ def _as_utc(value: Any) -> datetime:
     return stamp.to_pydatetime()
 
 
-__all__ = ["LiveStrategyDriver", "decision_id"]
+__all__ = ["CANDLE_CLOSE_GRACE", "DECREASE_RETRIES", "LiveStrategyDriver", "decision_id"]

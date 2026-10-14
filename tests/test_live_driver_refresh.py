@@ -114,7 +114,7 @@ async def _lead_tick(venue: _RoundTripVenue):
     venue.most_in_flight = 0
     now = frame.index[-1].to_pydatetime() + timedelta(hours=1, seconds=-2)
     venue.now = now
-    return await driver.on_tick(context(now))
+    return await driver.on_lead(context(now))
 
 
 def _entered(commands) -> set[str]:

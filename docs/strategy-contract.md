@@ -192,7 +192,7 @@ current raw candle and a live engine creates it from its own raw current-candle
 source. `DataProvider` intentionally exposes no current-candle raw field, so a
 strategy cannot bypass the context to read high, low, or close. The former
 positional `current_rate` target callback signature has no compatibility adapter
-because its live tick and backtest-open meanings differ.
+because its live and backtest-open meanings differ.
 
 Python source adapters that already hold the canonical strategy DataFrame may
 publish that raw frame directly through `StrategyDataView.publish_raw`. This is
@@ -285,8 +285,8 @@ top of this page.
   `self.get_capital(include_unrealized=True)` adds the unrealized profit on
   the strategy's own open positions, unweighted, marked at the last prices
   the engine read -- every pair's at once in a backtest candle, and live every
-  held pair's price read once at the start of the tick, before any instrument
-  is decided; a pair whose price read failed this tick answers from its
+  held pair's price read once at the start of the candle close, before any
+  instrument is decided; a pair whose price read failed answers from its
   previous mark. Each decision names its basis at
   the call, so one strategy can size on realized capital and guard on marked
   capital.
@@ -356,7 +356,7 @@ and the declared leverage. It applies the same instance preflight. Both an
 inline `parameter_schedule` and the strategy's `param_schedule` are supported;
 live applies the current interval and holds the last one after its range ends.
 Scheduled keys must satisfy the strategy's parameter contracts, and live refuses
-scheduled `custom_leverage` because venue leverage is bound before the first tick.
+scheduled `custom_leverage` because venue leverage is bound before the first decision.
 The manifest entry states the same callback inventory. Both runtimes compose
 signals through `ohlryn.strategy.analyze_signals`; backtest prepares causal
 columns over the full executed frame, while live analyzes the closed prefix,

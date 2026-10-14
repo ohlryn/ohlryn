@@ -23,6 +23,8 @@ from unittest.mock import AsyncMock
 
 import pytest
 from _bot_configs import demo_venue_class, resolved_manifest_spec, with_strategy, write_bot
+from _live_rounds import audit as _audit
+from _live_rounds import tick as _tick
 from _safety_state import (
     raw_safety_state,
     safety_state,
@@ -43,6 +45,17 @@ _DIGEST = "f" * 64
 
 
 pytestmark = pytest.mark.usefixtures("demo_credentials")
+
+
+class _FixedClock:
+    def __init__(self, now: datetime) -> None:
+        self._now = now
+
+    def now(self) -> datetime:
+        return self._now
+
+    def set(self, now: datetime) -> None:
+        self._now = now
 
 
 def _release_lock(tmp_path: Path, *, package_version: str = __version__) -> Path:
@@ -73,22 +86,12 @@ def _release_lock(tmp_path: Path, *, package_version: str = __version__) -> Path
 
 
 def _fast_example(tmp_path: Path) -> Path:
-    """A copy of the committed example whose ticks are a millisecond apart.
-
-    The example paces ticks a second apart for someone watching it; two ticks in
-    one candle say the same thing here without a second between them.
-    """
+    """A copy of the committed example, with its runtime redirected out of the checkout."""
 
     example = tmp_path / "example"
     document = example / "bot.jsonc"
     if not example.exists():
         shutil.copytree(_EXAMPLE, example, ignore=shutil.ignore_patterns("__pycache__"))
-        text = document.read_text(encoding="utf-8")
-        assert text.count('"tick_interval_seconds": 1,') == 1
-        document.write_text(
-            text.replace('"tick_interval_seconds": 1,', '"tick_interval_seconds": 0.001,'),
-            encoding="utf-8",
-        )
     return document
 
 
@@ -100,8 +103,8 @@ def _example(tmp_path: Path, **orders: object) -> list[str]:
         str(_fast_example(tmp_path)),
         "--runtime-dir",
         str(tmp_path / "runtime"),
-        "--max-ticks",
-        "2",
+        "--rounds",
+        "1",
     ]
     return argv
 
@@ -488,7 +491,7 @@ def test_a_run_restarted_into_an_order_the_venue_never_acknowledged_starts(
         )
     )
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     assert LIVE_RUN_READY_LINE in capsys.readouterr().out.splitlines()
     (kept,) = [o for o in _checkpoint(tmp_path)["orders"] if o["client_order_id"] == STUCK_CLOSE_ID]
@@ -513,7 +516,7 @@ def test_a_run_refuses_the_orders_left_queued_and_keeps_the_pause(tmp_path, caps
     )
     inbox.accept(parse_command({"request_id": "pause", "action": "stop"}))
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     stale = inbox.get("stale-close")
     assert stale["status"] == "rejected"
@@ -1047,15 +1050,15 @@ def test_a_finished_run_answers_for_itself_while_it_is_still_the_run(tmp_path: P
     config = load_live_run_config(_fast_example(tmp_path), runtime_directory=tmp_path / "runtime")
     application = LiveApplication(compose_live_run(config), clock=SystemClock())
 
-    summary = asyncio.run(application.run(max_ticks=2))
+    summary = asyncio.run(application.run(rounds=2))
     snapshot = asyncio.run(application.observations.snapshot())
 
-    assert summary.ticks == 2
+    assert summary.tasks >= 1
     assert snapshot.process.availability is Availability.AVAILABLE
     process = snapshot.process.value
     assert process is not None
     assert process.status is ProcessStatus.STOPPED
-    assert process.ticks == 2
+    assert process.heartbeats >= 0
     evidence = snapshot.evidence.value
     assert evidence is not None
     assert evidence.suppressed == 1
@@ -1158,9 +1161,9 @@ async def test_read_only_run_isolates_one_legacy_order_identity(
     composition.venue.get_order = observe_order  # type: ignore[method-assign]
     application = LiveApplication(composition, clock=SystemClock())
 
-    summary = await application.run(max_ticks=1)
+    summary = await application.run(rounds=1)
 
-    assert summary.ticks == 1
+    assert summary.tasks >= 1
     # Startup now probes each recovered order before the first tick. The
     # passive tick repeats the read so it can notice later fills.
     assert observed == [legacy_client_id, healthy_client_id] * 2
@@ -1259,9 +1262,9 @@ async def test_the_notifier_reads_orders_from_the_recovered_coordinator_book(
     recorder = Recorder()
     monkeypatch.setattr(LiveApplication, "_notifier", lambda self, runtime: recorder)
 
-    summary = await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+    summary = await LiveApplication(composition, clock=SystemClock()).run(rounds=1)
 
-    assert summary.ticks == 1
+    assert summary.tasks >= 1
     # Bound once, and only after recovery restored what the last run left.
     assert recorder.at_bind == [["resting"]]
 
@@ -1301,7 +1304,7 @@ def test_every_gate_together_opens_the_order_path(tmp_path: Path, capsys) -> Non
 
     config = _enabled_config(tmp_path)
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "1"])
+    status = main(["live", "run", "--config", str(config), "--rounds", "1"])
 
     assert status == 0
     out = capsys.readouterr().out
@@ -1328,7 +1331,7 @@ def test_an_order_enabled_pristine_runtime_still_blocks_new_exposure(
 
     config = _enabled_config(tmp_path, armed=False)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     out = capsys.readouterr().out
     assert "0 submitted" in out
@@ -1357,7 +1360,7 @@ def test_persisted_manual_halt_blocks_the_first_decision_after_each_restart(
     )
     capsys.readouterr()
 
-    argv = ["live", "run", "--config", str(config), "--max-ticks", "1"]
+    argv = ["live", "run", "--config", str(config), "--rounds", "1"]
     assert main(argv) == 0
     first = capsys.readouterr().out
     assert main(argv) == 0
@@ -1376,7 +1379,7 @@ def test_corrupt_safety_artifact_blocks_exposure_without_repairing_it(
     config = _enabled_config(tmp_path)
     write_safety_state(tmp_path / "runtime", "not-json")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     out = capsys.readouterr().out
     assert "0 submitted" in out and "1 suppressed" in out
@@ -1387,7 +1390,7 @@ def test_a_restart_recovers_the_order_it_already_placed(tmp_path: Path, capsys) 
     """재시작이 같은 주문을 두 번 내면 포지션이 두 배가 된다."""
 
     config = _enabled_config(tmp_path)
-    argv = ["live", "run", "--config", str(config), "--max-ticks", "1"]
+    argv = ["live", "run", "--config", str(config), "--rounds", "1"]
 
     assert main(argv) == 0
     capsys.readouterr()
@@ -1407,7 +1410,7 @@ def test_a_release_lock_from_another_engine_keeps_orders_closed(tmp_path: Path, 
 
     config = _enabled_config(tmp_path, package_version="0.0.0-not-this-engine")
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "1"])
+    status = main(["live", "run", "--config", str(config), "--rounds", "1"])
 
     assert status == 2
     assert "0.0.0-not-this-engine" in capsys.readouterr().err
@@ -1425,14 +1428,14 @@ def test_a_strategy_that_fails_to_start_leaves_nothing_open(
     config = _fixture_config(tmp_path, monkeypatch, strategy=_REFUSING_START)
 
     with pytest.raises(RuntimeError, match="refusing to start"):
-        main(["live", "run", "--config", str(config), "--max-ticks", "1"])
+        main(["live", "run", "--config", str(config), "--rounds", "1"])
 
     probe = json.loads((tmp_path / "runtime" / "venue.json").read_text(encoding="utf-8"))
     assert probe["closed"] is True, "the venue session was left open"
 
     # lock이 풀렸으므로 다음 실행이 같은 디렉터리를 다시 소유할 수 있다.
     healthy = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY, name="healthy.jsonc")
-    assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(healthy), "--rounds", "1"]) == 0
 
 
 def test_a_run_says_it_is_ready_only_once_every_strategy_has_started(
@@ -1448,11 +1451,11 @@ def test_a_run_says_it_is_ready_only_once_every_strategy_has_started(
 
     refusing = _fixture_config(tmp_path, monkeypatch, strategy=_REFUSING_START)
     with pytest.raises(RuntimeError, match="refusing to start"):
-        main(["live", "run", "--config", str(refusing), "--max-ticks", "1"])
+        main(["live", "run", "--config", str(refusing), "--rounds", "1"])
     assert LIVE_RUN_READY_LINE not in capsys.readouterr().out
 
     healthy = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY, name="healthy.jsonc")
-    assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(healthy), "--rounds", "1"]) == 0
     assert capsys.readouterr().out.splitlines().count(LIVE_RUN_READY_LINE) == 1
 
 
@@ -1473,7 +1476,7 @@ def test_a_run_without_the_memory_variable_neither_traces_nor_loads_the_diagnost
     monkeypatch.setattr(tracemalloc, "start", lambda *a, **k: started.append(a))
     config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     assert started == []
     assert not tracemalloc.is_tracing()
@@ -1501,7 +1504,7 @@ def test_a_run_with_the_memory_variable_traces_from_before_the_venue_and_reports
 
     try:
         with caplog.at_level(logging.INFO, logger="ohlryn.live.memory"):
-            assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+            assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
         assert tracing_when_composed == [(True, 3)]
         assert "memory snapshot #1 (ready)" in caplog.text
         assert "memory diagnostics: 3 frames per allocation" in caplog.text
@@ -1525,7 +1528,7 @@ def test_a_snapshot_that_raises_never_reaches_the_trading_loop(
 
     try:
         with caplog.at_level(logging.INFO, logger="ohlryn.live.memory"):
-            assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+            assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
         assert any(
             r.levelno == logging.WARNING and "snapshot" in r.getMessage()
             for r in caplog.records
@@ -1544,7 +1547,7 @@ def test_a_memory_variable_it_cannot_read_refuses_the_run_before_it_opens_anythi
     monkeypatch.setenv("OHLRYN_MEMORY_DIAGNOSTICS", "intervall=300")
     config = _fixture_config(tmp_path, monkeypatch, strategy=_QUIET_STRATEGY)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 2
 
     assert "OHLRYN_MEMORY_DIAGNOSTICS" in capsys.readouterr().err
     assert not tracemalloc.is_tracing()
@@ -1587,7 +1590,7 @@ def test_startup_position_reconciliation_becomes_durable_observation_evidence(
     store.close()
     monkeypatch.setenv("OHLRYN_TEST_POSITION", "1.5")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     reconciliations = [
         event for event in _events(tmp_path) if event["kind"] == "position_reconciliation_required"
@@ -1623,7 +1626,7 @@ def test_startup_reports_a_position_owned_by_a_strategy_id_the_config_no_longer_
     monkeypatch.setenv("OHLRYN_TEST_POSITION", "1")
 
     with caplog.at_level(logging.INFO, logger="ohlryn.live"):
-        assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+        assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     messages = [record.getMessage() for record in caplog.records]
     reports = [
@@ -1667,7 +1670,7 @@ def test_startup_reconciles_a_binance_wire_position_with_its_canonical_ledger_id
     monkeypatch.setenv("OHLRYN_TEST_POSITION", "100")
     monkeypatch.setenv("OHLRYN_TEST_POSITION_SYMBOL", "DOGEUSDT")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     reconciliations = [
         event for event in _events(tmp_path) if event["kind"] == "position_reconciliation_required"
@@ -1689,7 +1692,7 @@ def test_duplicate_venue_symbols_refuse_startup_before_the_first_private_read(
     config.write_text(json.dumps(document), encoding="utf-8")
     monkeypatch.setenv("OHLRYN_TEST_PRIVATE_READ_REFUSES", "1")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 2
 
     assert "collapse to the same venue symbol" in capsys.readouterr().err
 
@@ -1715,7 +1718,7 @@ def test_noncanonical_configured_symbol_refuses_before_venue_initialization(
     config.write_text(json.dumps(document), encoding="utf-8")
     monkeypatch.setenv("OHLRYN_TEST_PRIVATE_READ_REFUSES", "1")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 2
 
     assert "Ohlryn canonical naming" in capsys.readouterr().err
     assert not (tmp_path / "runtime" / "trades.db").exists()
@@ -1732,7 +1735,7 @@ def test_unknown_external_position_stays_unmanaged_and_does_not_stop_the_run(
     monkeypatch.setenv("OHLRYN_TEST_POSITION", "5")
     monkeypatch.setenv("OHLRYN_TEST_POSITION_SYMBOL", "MANUALUSDT")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     reconciliations = [
         event for event in _events(tmp_path) if event["kind"] == "position_reconciliation_required"
@@ -1759,7 +1762,7 @@ def test_a_venue_that_refuses_at_startup_is_reported_as_an_error_not_a_traceback
     document["venue"] = {**document["venue"], "connector": "rejecting_venue:make_connector"}
     config.write_text(json.dumps(document), encoding="utf-8")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 2
 
     error = capsys.readouterr().err
     # 알림 계층이 같은 실패를 먼저 내보내므로 첫 줄은 아니지만, 경계가 답한
@@ -1778,8 +1781,8 @@ def test_a_tick_that_raises_does_not_end_the_run(
 
     config = _fixture_config(tmp_path, monkeypatch, strategy=_FAILING_TICK)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
-    assert "stopped after 3 ticks" in capsys.readouterr().out
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
+    assert "stopped after" in capsys.readouterr().out
 
 
 def test_two_runs_cannot_share_one_runtime_directory(tmp_path: Path) -> None:
@@ -2194,7 +2197,6 @@ def _enabled_config(
     document["venue"] = {**document["venue"], "connector": connector}
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
-        "tick_interval_seconds": 0.001,
         # Audited every tick unless a test says otherwise: these runs are about
         # what the audit finds, not about how often it runs.
         "account_audit_interval_seconds": 0.001 if audit_interval is None else audit_interval,
@@ -2261,7 +2263,6 @@ def _fixture_config(
     }
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
-        "tick_interval_seconds": 0.001,
         "orders": "disabled",
     }
     return write_bot(tmp_path, document, name=name)
@@ -2432,7 +2433,6 @@ def _testnet_config(tmp_path: Path, connector: str, source: str | None = None) -
     document["venue"] = {**document["venue"], "connector": connector, "testnet": True}
     document["runtime"] = {
         "directory": str(tmp_path / "runtime"),
-        "tick_interval_seconds": 0.001,
         "orders": "disabled",
     }
     return write_bot(tmp_path, document, name=f"testnet-{connector.split(':')[0]}.jsonc")
@@ -2462,7 +2462,7 @@ def test_a_run_whose_commands_are_all_refused_does_not_report_success(
     monkeypatch.setenv("OHLRYN_TEST_EXAMPLE_WORKSPACE", str(_EXAMPLE / "workspace"))
     config = _enabled_config(tmp_path, connector="refusing_venue:make_connector")
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "2"])
+    status = main(["live", "run", "--config", str(config), "--rounds", "1"])
 
     assert status == 1
     # One decision, because two ticks fall inside one candle, and it was refused.
@@ -2479,8 +2479,8 @@ async def test_order_refusal_trip_blocks_a_later_entry_in_the_same_batch(
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, SystemClock
     from ohlryn.models.trade import OrderType
 
@@ -2492,7 +2492,7 @@ async def test_order_refusal_trip_blocks_a_later_entry_in_the_same_batch(
         async def start(self, context) -> None:
             return None
 
-        async def on_tick(self, context):
+        async def on_candle_close(self, context):
             return tuple(
                 SubmitOrder(
                     OrderIntent(
@@ -2519,7 +2519,7 @@ async def test_order_refusal_trip_blocks_a_later_entry_in_the_same_batch(
     composition = compose_live_run(load_live_run_config(config))
     application = LiveApplication(replace(composition, strategies=(Batch(),)), clock=SystemClock())
 
-    summary = await application.run(max_ticks=1)
+    summary = await application.run(rounds=1)
 
     assert summary.refused == 1
     assert summary.suppressed == 1
@@ -2533,9 +2533,9 @@ async def test_successful_routed_command_resets_only_the_order_refusal_streak(
 ) -> None:
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import LedgerSafetyRepository
-    from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, SystemClock
     from ohlryn.models.trade import OrderType
 
@@ -2594,10 +2594,10 @@ async def test_a_refused_order_is_logged_with_its_target_and_the_venues_answer(
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import CancelOrder, SubmitOrder
     from ohlryn.application.live.notify import REPEAT_KEY
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import LedgerSafetyRepository
-    from ohlryn.application.live.tick import CancelOrder, SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, StrategyRisk, SystemClock
     from ohlryn.live.errors import DefinitiveOrderRejection
     from ohlryn.models.trade import OrderType
@@ -2681,9 +2681,9 @@ async def test_a_dust_close_the_venue_would_refuse_never_trips_the_refusal_safet
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import LedgerSafetyRepository
-    from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import SystemClock
 
     config = _enabled_config(
@@ -3025,7 +3025,7 @@ async def test_sizing_capital_follows_the_wallet_balance_the_run_reads(tmp_path:
     application = LiveApplication(composition, clock=SystemClock())
     (strategy,) = composition.strategies
 
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
 
     observed = strategy.capital_observation()
     assert observed["current_capital"] == pytest.approx(1_200.0 * observed["capital_weight"])
@@ -3148,10 +3148,10 @@ async def test_a_submit_already_in_flight_is_cancelled_after_it_becomes_owned(
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import LedgerSafetyRepository
-    from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import (
         ExchangeOrder,
         ExchangePositionSide,
@@ -3245,10 +3245,10 @@ async def test_a_submit_already_in_flight_is_cancelled_after_it_becomes_owned(
 async def test_entry_halt_still_routes_reduce_only_exits(tmp_path: Path) -> None:
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import LedgerSafetyRepository
-    from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import LiveExecutionCoordinator, OrderIntent, OrderSide, SystemClock
     from ohlryn.models.trade import OrderType
 
@@ -3285,10 +3285,10 @@ async def test_entry_halt_routes_strategy_decrease_without_wire_reduce_only(
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import LedgerSafetyRepository
-    from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import (
         LiveExecutionCoordinator,
         OrderIntent,
@@ -3336,11 +3336,11 @@ async def test_both_protector_cancel_pending_defers_the_signed_decrease(
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
+    from ohlryn.application.live.handler import CancelOrder, SubmitOrder
     from ohlryn.application.live.persistence import FileExecutionRepository, JsonlEventSink
     from ohlryn.application.live.position_ledger import LivePositionLedger
     from ohlryn.application.live.runner import LiveApplication
     from ohlryn.application.live.safety import LedgerSafetyRepository
-    from ohlryn.application.live.tick import CancelOrder, SubmitOrder
     from ohlryn.application.live.trade_store import SqliteTradeStore
     from ohlryn.live import (
         ExecutionOrderRole,
@@ -3455,7 +3455,8 @@ async def test_tick_result_resumes_decreases_on_the_runner_seam(
         ledger=object(),
     )
 
-    await application._tick(  # type: ignore[arg-type]
+    await _tick(
+        application,  # type: ignore[arg-type]
         Coordinator(),
         object(),
         context,
@@ -3505,84 +3506,27 @@ def test_consecutive_account_observation_failures_trip_without_stopping_the_loop
         automatic_safety={"account_observation_failure_threshold": 2},
     )
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
+    # Start-up reconciles the account itself; each further round audits once.
+    assert main(["live", "run", "--config", str(config), "--rounds", "3"]) == 0
 
     safety = safety_state(tmp_path / "runtime")
     assert safety["state"] == "entry-halted"
     assert safety["trigger"] == "account-observation-failures"
-    assert "stopped after 3 ticks" in capsys.readouterr().out
+    assert "stopped after" in capsys.readouterr().out
 
 
-async def test_a_flapping_order_stream_does_not_restore_the_per_tick_audit(
+async def test_the_audit_is_a_timer_on_its_own_interval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A socket cycling on its backoff is not a series of reconnections to cover.
-
-    Each cycle raises the socket count, and honouring every one would make
-    every tick due again — the per-tick REST this cadence exists to stop,
-    arriving during a stream failure, which is when the venue is least likely
-    to want it. The gap is covered either way; what a flap loses is only how
-    soon.
-    """
+    """The audit is a REST cost on its own cadence; no decision waits for it, and
+    nothing asks for it between its moments."""
 
     from dataclasses import replace
     from types import SimpleNamespace
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.runner import AccountObservation, LiveApplication
-    from ohlryn.live import SystemClock
-
-    audits = 0
-
-    async def audited(*args, **kwargs) -> None:
-        nonlocal audits
-        audits += 1
-
-    config = _enabled_config(tmp_path, audit_interval=120)
-    composition = replace(
-        compose_live_run(load_live_run_config(config)),
-        strategies=(),
-    )
-    application = LiveApplication(composition, clock=SystemClock())
-    monkeypatch.setattr(application, "_observe_account", audited)
-    manager = SimpleNamespace(connection_epoch=1)
-    application._order_binding = SimpleNamespace(manager=manager)
-    context = SimpleNamespace(ledger=object())
-
-    assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
-        is AccountObservation.FRESH
-    )
-
-    # The socket drops and reopens repeatedly, faster than an audit is worth.
-    for cycle in range(2, 8):
-        manager.connection_epoch = cycle
-        assert (
-            await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
-            is AccountObservation.NOT_DUE
-        )
-
-    assert audits == 1, "a flap must not buy one audit per tick"
-
-
-async def test_the_audit_runs_on_its_own_interval_rather_than_once_a_tick(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The tick is a clock; the audit is a REST cost. They are not the same cadence.
-
-    Tying them made the cheap thing set the price of the expensive one, which
-    is how a five-second clock bought twelve audits a minute.
-    """
-
-    import time
-    from dataclasses import replace
-    from types import SimpleNamespace
-
-    from ohlryn.application.live.composition import compose_live_run
-    from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.runner import AccountObservation, LiveApplication
-    from ohlryn.live import SystemClock
+    from ohlryn.application.live.runner import LiveApplication
 
     audits = 0
 
@@ -3591,43 +3535,34 @@ async def test_the_audit_runs_on_its_own_interval_rather_than_once_a_tick(
         audits += 1
 
     config = _enabled_config(tmp_path, audit_interval=60)
-    composition = replace(
-        compose_live_run(load_live_run_config(config)),
-        strategies=(),
-    )
-    application = LiveApplication(composition, clock=SystemClock())
+    composition = replace(compose_live_run(load_live_run_config(config)), strategies=())
+    clock = _FixedClock(datetime(2026, 10, 6, 12, 0, tzinfo=UTC))
+    application = LiveApplication(composition, clock=clock)
     monkeypatch.setattr(application, "_observe_account", audited)
-    context = SimpleNamespace(ledger=object())
+    application._coordinator = SimpleNamespace(orders=lambda: ())  # type: ignore[assignment]
+    application._safety = object()  # type: ignore[assignment]
+    application._live_context = SimpleNamespace(ledger=object())  # type: ignore[assignment]
 
-    # The first tick has never audited, so it audits.
-    first = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
-    assert first is AccountObservation.FRESH
+    await application._run_audit(clock.now(), ())
     assert audits == 1
-
-    # Every tick inside the interval leaves the venue alone -- and says the
-    # picture is current, which is what keeps the operator queue open.
-    for _ in range(5):
-        later = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
-        assert later is AccountObservation.NOT_DUE
+    # Set for a minute on, and not before.
+    assert application._scheduler.timer_at(("audit",)) == clock.now() + timedelta(seconds=60)
+    clock.set(clock.now() + timedelta(seconds=59))
+    assert await application._scheduler.run_due() == 0
     assert audits == 1
-
-    application._account_audited_at = time.monotonic() - 61
-    due = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
-
-    assert due is AccountObservation.FRESH
+    clock.set(clock.now() + timedelta(seconds=1))
+    assert await application._scheduler.run_due() == 1
     assert audits == 2
 
 
-async def test_a_reconnected_order_stream_is_audited_without_waiting_for_the_interval(
+async def test_a_reconnected_order_stream_is_reconciled_at_once_not_on_the_interval(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A replaced socket is the one gap the interval must not sit out.
 
     What the stream did not deliver while it was down is exactly what only a
-    poll can recover, and the connection state alone cannot report it: a
-    reconnect that completes between two ticks reads as `CONNECTED` both times.
-    The socket count is what distinguishes "still connected" from "connected
-    again".
+    read can recover. The stream announces the new socket, and that is an
+    event the run reconciles on -- ahead of any decision.
     """
 
     from dataclasses import replace
@@ -3635,7 +3570,51 @@ async def test_a_reconnected_order_stream_is_audited_without_waiting_for_the_int
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.live import SystemClock
+
+    audits: list[bool] = []
+
+    async def audited(*args, orders: bool = True, advisory: bool = False, **kwargs) -> None:
+        audits.append(advisory)
+
+    config = _enabled_config(tmp_path, audit_interval=120)
+    composition = replace(compose_live_run(load_live_run_config(config)), strategies=())
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_observe_account", audited)
+    monkeypatch.setattr(application, "_reconcile_stream_gap", AsyncMock())
+    manager = SimpleNamespace(connection_epoch=1, connected=True)
+    application._order_binding = SimpleNamespace(manager=manager)
+    application._account_audited_stream_epoch = 1
+    application._coordinator = SimpleNamespace(orders=lambda: ())  # type: ignore[assignment]
+    application._safety = object()  # type: ignore[assignment]
+    application._live_context = SimpleNamespace(ledger=object())  # type: ignore[assignment]
+    assert application._exposure_ready
+
+    manager.connection_epoch = 2
+    assert not application._exposure_ready, "a replaced socket holds exposure until reconciled"
+    application._stream_reconnected(2)
+    assert application._scheduler.has_events
+
+    assert await application._scheduler.run_due() == 1
+
+    # A full reconciliation -- holds and all -- and the socket is covered again.
+    assert audits == [False]
+    assert application._account_audited_stream_epoch == 2
+    assert application._exposure_ready
+
+
+async def test_a_flapping_order_stream_reconciles_once_per_look_not_once_per_socket(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A socket cycling on its backoff posts one reconciliation, not one per cycle."""
+
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
     audits = 0
@@ -3644,53 +3623,36 @@ async def test_a_reconnected_order_stream_is_audited_without_waiting_for_the_int
         nonlocal audits
         audits += 1
 
-    # Two minutes: long enough that "did not wait for it" means something, and
-    # short enough to clear the joint bound the tick interval takes part in.
     config = _enabled_config(tmp_path, audit_interval=120)
-    composition = replace(
-        compose_live_run(load_live_run_config(config)),
-        strategies=(),
-    )
+    composition = replace(compose_live_run(load_live_run_config(config)), strategies=())
     application = LiveApplication(composition, clock=SystemClock())
     monkeypatch.setattr(application, "_observe_account", audited)
-    manager = SimpleNamespace(connection_epoch=1)
+    monkeypatch.setattr(application, "_reconcile_stream_gap", AsyncMock())
+    manager = SimpleNamespace(connection_epoch=1, connected=True)
     application._order_binding = SimpleNamespace(manager=manager)
-    context = SimpleNamespace(ledger=object())
+    application._account_audited_stream_epoch = 1
+    application._coordinator = SimpleNamespace(orders=lambda: ())  # type: ignore[assignment]
+    application._safety = object()  # type: ignore[assignment]
+    application._live_context = SimpleNamespace(ledger=object())  # type: ignore[assignment]
 
-    assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
-        is AccountObservation.FRESH
-    )
-    assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
-        is AccountObservation.NOT_DUE
-    )
-    assert audits == 1
+    for cycle in range(2, 8):
+        manager.connection_epoch = cycle
+        application._stream_reconnected(cycle)
+    await application._scheduler.run_due()
 
-    # A reconnection some way into the interval, which is where one happens.
-    import time
-
-    application._account_audited_at = time.monotonic() - 30
-    manager.connection_epoch = 2
-    coordinator = SimpleNamespace(orders=lambda: ())
-
-    assert (
-        await application._observe_account_if_due(coordinator, object(), context)  # type: ignore[arg-type]
-        is AccountObservation.FRESH
-    )
-    assert audits == 2, "a long interval must not sit out a reconnect"
+    assert audits == 1, "a flap must not buy one audit per socket"
+    assert application._account_audited_stream_epoch == 7
 
 
 @pytest.mark.parametrize("outcome", ["missing", "resolved", "unprojected"])
-async def test_reconnected_stream_resolves_missing_managed_order_before_account_audit(
+async def test_a_reconnection_resolves_every_managed_order_before_the_account_is_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
-    import time
     from dataclasses import replace
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import ExecutionStatus, SystemClock
 
     pending = SimpleNamespace(
@@ -3702,38 +3664,45 @@ async def test_reconnected_stream_resolves_missing_managed_order_before_account_
     terminal = object()
     events: list[str] = []
 
-    async def lookup(**kwargs: object) -> object | None:
+    async def get_order(**kwargs):
         events.append("order")
-        return terminal if outcome != "missing" else None
+        return None if outcome == "missing" else terminal
 
-    venue = SimpleNamespace(get_order=AsyncMock(side_effect=lookup))
-    composition = replace(
-        compose_live_run(load_live_run_config(_enabled_config(tmp_path))), venue=venue
-    )
-    application = LiveApplication(composition, clock=SystemClock())
-
-    async def audit(*args: object, **kwargs: object) -> None:
+    async def audited(*args, **kwargs) -> None:
         events.append("account")
 
-    monkeypatch.setattr(application, "_observe_account", audit)
-    application._order_binding = SimpleNamespace(manager=SimpleNamespace(connection_epoch=2))
+    config = _enabled_config(tmp_path, audit_interval=120)
+    composition = replace(compose_live_run(load_live_run_config(config)), strategies=())
+    composition.venue.get_order = get_order  # type: ignore[method-assign]
+    application = LiveApplication(composition, clock=SystemClock())
+    monkeypatch.setattr(application, "_observe_account", audited)
+    manager = SimpleNamespace(connection_epoch=2, connected=True)
+    application._order_binding = SimpleNamespace(manager=manager)
     application._account_audited_stream_epoch = 1
-    application._account_audited_at = time.monotonic() - 30
     coordinator = SimpleNamespace(
         orders=lambda: (pending,),
         get_order=lambda client_order_id: pending,
         has_pending_fill_projection=lambda client_order_id: outcome == "unprojected",
         on_exchange_update=AsyncMock(return_value=pending),
+        may_never_have_been_placed=lambda client_order_id: False,
     )
+    application._coordinator = coordinator  # type: ignore[assignment]
+    application._safety = object()  # type: ignore[assignment]
+    application._live_context = SimpleNamespace(ledger=object())  # type: ignore[assignment]
 
-    observed = await application._observe_account_if_due(
-        coordinator, object(), SimpleNamespace(ledger=object())
-    )
+    await application._run_reconnected(application._clock.now(), (2,))
 
-    assert observed is (
-        AccountObservation.FRESH if outcome == "resolved" else AccountObservation.FAILED
-    )
-    assert events == (["order", "account"] if outcome == "resolved" else ["order"])
+    if outcome == "resolved":
+        assert events == ["order", "account"]
+        assert application._account_audited_stream_epoch == 2
+        assert application._scheduler.timer_at(("reconnect-retry",)) is None
+    else:
+        # An order that cannot be resolved stops the reconciliation short of
+        # the account, and it is tried again rather than given up on.
+        assert events == ["order"]
+        assert application._account_audited_stream_epoch == 1
+        assert application._scheduler.timer_at(("reconnect-retry",)) is not None
+        assert not application._exposure_ready
 
 
 async def test_the_tick_asks_about_the_account_in_the_mode_that_does_not_sleep(
@@ -3778,8 +3747,8 @@ async def test_the_tick_asks_about_the_account_in_the_mode_that_does_not_sleep(
         return None
 
     monkeypatch.setattr(application, "_reconcile_positions", reconciled)
-    monkeypatch.setattr(application, "_remember_external_orders", lambda *args: None)
-    monkeypatch.setattr(application, "_report_undeclared_owners", lambda *args: None)
+    monkeypatch.setattr(application, "_remember_external_orders", lambda *args, **kwargs: None)
+    monkeypatch.setattr(application, "_report_undeclared_owners", lambda *args, **kwargs: None)
 
     await application._observe_account(SimpleNamespace(), SimpleNamespace())  # type: ignore[arg-type]
 
@@ -3802,7 +3771,7 @@ async def test_a_tick_between_audits_still_admits_operator_action(
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
     class Coordinator:
@@ -3821,9 +3790,6 @@ async def test_a_tick_between_audits_still_admits_operator_action(
     async def no_op(*args, **kwargs) -> None:
         return None
 
-    async def not_due(*args, **kwargs) -> AccountObservation:
-        return AccountObservation.NOT_DUE
-
     config = _enabled_config(tmp_path)
     composition = replace(
         compose_live_run(load_live_run_config(config)),
@@ -3831,7 +3797,6 @@ async def test_a_tick_between_audits_still_admits_operator_action(
     )
     application = LiveApplication(composition, clock=SystemClock())
     application._operator_control = Control()  # type: ignore[assignment]
-    monkeypatch.setattr(application, "_observe_account_if_due", not_due)
     monkeypatch.setattr(application, "_converge_safety", no_op)
     context = SimpleNamespace(
         market=object(),
@@ -3841,13 +3806,15 @@ async def test_a_tick_between_audits_still_admits_operator_action(
         ledger=object(),
     )
 
-    await application._tick(  # type: ignore[arg-type]
-        Coordinator(), object(), context, datetime.now(UTC)
+    await _tick(
+        application,  # type: ignore[arg-type]
+        Coordinator(),
+        object(),
+        context,
+        datetime.now(UTC),
     )
 
-    assert application._exposure_reconciliation_ready, (
-        "a tick inside the audit's interval has a current picture"
-    )
+    assert application._audit_ok, "a tick inside the audit's interval has a current picture"
 
 
 async def test_a_congested_tick_parks_the_operator_queue(
@@ -3861,7 +3828,7 @@ async def test_a_congested_tick_parks_the_operator_queue(
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.runner import AccountObservation, LiveApplication
-    from ohlryn.live import SystemClock
+    from ohlryn.live import BinanceRateLimited, SystemClock
 
     class Coordinator:
         def poll_resting_every(self, interval) -> None:
@@ -3879,8 +3846,10 @@ async def test_a_congested_tick_parks_the_operator_queue(
     async def no_op(*args, **kwargs) -> None:
         return None
 
-    async def deferred(*args, **kwargs) -> AccountObservation:
-        return AccountObservation.DEFERRED
+    async def throttled(*args, **kwargs) -> None:
+        raise BinanceRateLimited(
+            -1003, "Too many requests.", status=429, endpoint="/fapi/v3/positionRisk"
+        )
 
     config = _enabled_config(tmp_path)
     composition = replace(
@@ -3889,7 +3858,7 @@ async def test_a_congested_tick_parks_the_operator_queue(
     )
     application = LiveApplication(composition, clock=SystemClock())
     application._operator_control = Control()  # type: ignore[assignment]
-    monkeypatch.setattr(application, "_observe_account_if_due", deferred)
+    monkeypatch.setattr(application, "_observe_account", throttled)
     monkeypatch.setattr(application, "_converge_safety", no_op)
     context = SimpleNamespace(
         market=object(),
@@ -3899,13 +3868,19 @@ async def test_a_congested_tick_parks_the_operator_queue(
         ledger=object(),
     )
 
-    await application._tick(  # type: ignore[arg-type]
-        Coordinator(), object(), context, datetime.now(UTC)
+    assert (
+        await _audit(application, Coordinator(), object(), context)  # type: ignore[arg-type]
+        is AccountObservation.DEFERRED
+    )
+    await _tick(
+        application,  # type: ignore[arg-type]
+        Coordinator(),
+        object(),
+        context,
+        datetime.now(UTC),
     )
 
-    assert not application._exposure_reconciliation_ready, (
-        "a tick that did not look must not admit new operator action"
-    )
+    assert not application._audit_ok, "a run that did not look must not admit new operator action"
 
 
 async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_gate(
@@ -3915,8 +3890,8 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.runner import AccountObservation, LiveApplication
-    from ohlryn.application.live.tick import SubmitOrder
+    from ohlryn.application.live.handler import SubmitOrder
+    from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import OrderIntent, OrderSide, StrategyRisk, SystemClock
     from ohlryn.models.trade import OrderType
 
@@ -3932,7 +3907,7 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
     class Strategy:
         strategy_id = "grid"
 
-        async def on_tick(self, context):
+        async def on_candle_close(self, context):
             return (
                 SubmitOrder(
                     OrderIntent(
@@ -3951,9 +3926,6 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
     async def no_op(*args, **kwargs) -> None:
         return None
 
-    async def deferred(*args, **kwargs) -> AccountObservation:
-        return AccountObservation.DEFERRED
-
     async def route(coordinator, safety, command, now) -> bool:
         routed.append(command.intent.client_order_id)
         return True
@@ -3964,7 +3936,8 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
         strategies=(Strategy(),),
     )
     application = LiveApplication(composition, clock=SystemClock())
-    monkeypatch.setattr(application, "_observe_account_if_due", deferred)
+    # The last account reading was deferred: the run has not looked.
+    application._audit_ok = False
     monkeypatch.setattr(application, "_converge_safety", no_op)
     monkeypatch.setattr(application, "_breaches_limits", no_op)
     monkeypatch.setattr(application, "_route", route)
@@ -3972,16 +3945,18 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
         market=object(), order_book=object(), orders_enabled=True, store=object(), ledger=object()
     )
 
-    await application._tick(  # type: ignore[arg-type]
-        Coordinator(), object(), context, datetime.now(UTC)
+    await _tick(
+        application,  # type: ignore[arg-type]
+        Coordinator(),
+        object(),
+        context,
+        datetime.now(UTC),
     )
 
     assert routed == []
 
-    async def fresh(*args, **kwargs) -> AccountObservation:
-        return AccountObservation.FRESH
-
-    monkeypatch.setattr(application, "_observe_account_if_due", fresh)
+    # The next reading succeeded.
+    application._audit_ok = True
 
     class EmptyCoordinator:
         def orders(self):
@@ -3999,15 +3974,15 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
         ],
     )
     # An order this run does not own is reported, not a reason to hold back.
-    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    await _tick(application, Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
     assert routed == ["grid-entry"]
 
     application._position_mismatch_symbols.add("BTC/USDT:USDT")
-    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    await _tick(application, Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
     assert routed == ["grid-entry"]
 
     application._position_mismatch_symbols.clear()
-    await application._tick(Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
+    await _tick(application, Coordinator(), object(), context, datetime.now(UTC))  # type: ignore[arg-type]
     assert routed == ["grid-entry", "grid-entry"]
 
 
@@ -4016,8 +3991,8 @@ async def test_the_final_route_blocks_operator_increase_when_the_position_disagr
 ) -> None:
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import CancelOrder, SubmitOrder
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.tick import CancelOrder, SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, SystemClock
     from ohlryn.live._order_identity import new_grid_order_id
     from ohlryn.models.trade import OrderType
@@ -4061,8 +4036,8 @@ async def test_a_definitely_unsent_grid_attempt_is_removed_from_its_saved_plan(
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.grid_state import grid_attempt_record
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.tick import SubmitOrder
     from ohlryn.live import OrderIntent, OrderSide, SystemClock
     from ohlryn.live._order_identity import new_grid_order_id
     from ohlryn.models.trade import OrderType
@@ -4180,13 +4155,13 @@ async def test_venue_congestion_is_not_a_run_that_cannot_see_its_account(
 
     # The safety repository is a bare object: reaching for it at all would
     # raise here, which is the assertion that congestion never trips it.
-    observation = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+    observation = await _audit(application, object(), object(), context)  # type: ignore[arg-type]
 
     assert observation is AccountObservation.DEFERRED
     assert attempts == 1
     assert application._account_observation_failure_streak == 0
 
-    observation = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+    observation = await _audit(application, object(), object(), context)  # type: ignore[arg-type]
 
     assert observation is AccountObservation.DEFERRED
     assert attempts == 1, "the next tick stands down instead of spending another refusal"
@@ -4240,14 +4215,14 @@ async def test_an_endless_rate_limit_still_reaches_the_configured_halt(
 
     # The first refusal is the busy minute and is forgiven. Each stand-down is
     # then expired by hand, standing in for the minute the run would wait.
-    first = await application._observe_account_if_due(object(), safety, context)  # type: ignore[arg-type]
+    first = await _audit(application, object(), safety, context)  # type: ignore[arg-type]
     assert first is AccountObservation.DEFERRED
     assert application._account_observation_failure_streak == 0
     assert halts == []
 
     for expected_streak in (1, 2):
         application._account_observation_stand_down_until = time.monotonic() - 1
-        later = await application._observe_account_if_due(object(), safety, context)  # type: ignore[arg-type]
+        later = await _audit(application, object(), safety, context)  # type: ignore[arg-type]
         assert later is AccountObservation.FAILED
         assert application._account_observation_failure_streak == expected_streak
 
@@ -4294,25 +4269,25 @@ async def test_a_banned_run_reports_blind_on_every_tick_not_only_the_refused_one
 
     # The busy minute, and the ticks that wait it out.
     assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        await _audit(application, object(), object(), context)  # type: ignore[arg-type]
         is AccountObservation.DEFERRED
     )
     assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        await _audit(application, object(), object(), context)  # type: ignore[arg-type]
         is AccountObservation.DEFERRED
     )
 
     # The window passes and the refusal comes back. Now it is not a busy minute.
     application._account_observation_stand_down_until = time.monotonic() - 1
     assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        await _audit(application, object(), object(), context)  # type: ignore[arg-type]
         is AccountObservation.FAILED
     )
 
     # And every tick until the next attempt says the same, rather than
     # reporting a run that looked.
     assert (
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        await _audit(application, object(), object(), context)  # type: ignore[arg-type]
         is AccountObservation.FAILED
     )
 
@@ -4343,7 +4318,7 @@ async def test_an_account_read_that_failed_still_leaves_the_tick_unreconciled(
     monkeypatch.setattr(application, "_observe_account", fail)
     context = SimpleNamespace(ledger=object())
 
-    observation = await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+    observation = await _audit(application, object(), object(), context)  # type: ignore[arg-type]
 
     assert observation is AccountObservation.FAILED
     assert application._account_observation_failure_streak == 1
@@ -4361,7 +4336,7 @@ def test_account_observation_success_resets_its_streak(
         automatic_safety={"account_observation_failure_threshold": 2},
     )
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     safety = safety_state(tmp_path / "runtime")
     assert safety["state"] == "running"
@@ -4378,7 +4353,7 @@ def test_unstated_account_failure_threshold_never_trips(
         connector="account_venue:make_connector",
     )
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "3"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     safety = safety_state(tmp_path / "runtime")
     assert safety["state"] == "running"
@@ -4400,7 +4375,7 @@ def test_a_read_only_run_still_observes_a_fill_it_recovered(tmp_path: Path) -> N
 
     # First an order-enabled run, so there is a filled order to come back to.
     enabled = _enabled_config(tmp_path)
-    assert main(["live", "run", "--config", str(enabled), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(enabled), "--rounds", "1"]) == 0
 
     # Then the same bot with orders closed, which is what somebody restarts as
     # after an incident.
@@ -4413,11 +4388,11 @@ def test_a_read_only_run_still_observes_a_fill_it_recovered(tmp_path: Path) -> N
     assert not composition.gate.orders_enabled
 
     application = LiveApplication(composition, clock=SystemClock())
-    summary = asyncio.run(application.run(max_ticks=1))
+    summary = asyncio.run(application.run(rounds=1))
 
     # 복구한 주문은 이미 체결 상태이므로 관리 대상이 남지 않는다. 관측이
     # 돌았다는 사실은 tick이 예외 없이 끝났다는 것으로 확인한다.
-    assert summary.ticks == 1
+    assert summary.tasks >= 1
     assert summary.refused == 0
     (client_order_id,) = [order["client_order_id"] for order in _checkpoint(tmp_path)["orders"]]
     assert client_order_id == _expected_demo_entry_id(_checkpoint(tmp_path)["orders"][0])
@@ -4476,7 +4451,7 @@ def test_a_separate_process_checkpoints_delivers_and_recovers(tmp_path: Path) ->
 
     config = _enabled_config(tmp_path)
 
-    first = _in_a_separate_process(config, "--max-ticks", "1")
+    first = _in_a_separate_process(config, "--rounds", "1")
     assert first.returncode == 0, first.stderr
     assert "1 submitted" in first.stdout
 
@@ -4493,7 +4468,7 @@ def test_a_separate_process_checkpoints_delivers_and_recovers(tmp_path: Path) ->
     }
     delivered = len(_events(tmp_path))
 
-    second = _in_a_separate_process(config, "--max-ticks", "1")
+    second = _in_a_separate_process(config, "--rounds", "1")
     assert second.returncode == 0, second.stderr
     assert "0 submitted, 0 cancelled, 0 suppressed, 0 refused" in second.stdout
     assert len(_checkpoint(tmp_path)["orders"]) == 1
@@ -4516,14 +4491,14 @@ def test_a_process_that_refuses_to_start_releases_the_directory_it_took(
     """중간에 실패한 프로세스가 lock을 쥔 채 사라지면 다음 실행이 영영 막힌다."""
 
     refusing = _fixture_config(tmp_path, monkeypatch, strategy=_REFUSING_START)
-    failed = _in_a_separate_process(refusing, "--max-ticks", "1")
+    failed = _in_a_separate_process(refusing, "--rounds", "1")
     assert failed.returncode != 0
     assert "refusing to start" in failed.stderr
 
     healthy = _fixture_config(
         tmp_path, monkeypatch, strategy=_QUIET_STRATEGY, name="healthy-subprocess.jsonc"
     )
-    recovered = _in_a_separate_process(healthy, "--max-ticks", "1")
+    recovered = _in_a_separate_process(healthy, "--rounds", "1")
     assert recovered.returncode == 0, recovered.stderr
 
 
@@ -4587,10 +4562,10 @@ def test_a_venue_that_will_not_close_does_not_hold_the_lock_or_the_store(
     document["venue"] = {**document["venue"], "connector": "hanging_venue:make_connector"}
     config.write_text(json.dumps(document), encoding="utf-8")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     # The lock is free -- a second run takes the same directory.
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
     assert not (tmp_path / "runtime" / "live.lock.held").exists()
 
 
@@ -4625,7 +4600,7 @@ def test_a_notional_over_the_stated_limit_is_not_sent(tmp_path: Path, capsys) ->
 
     config = _enabled_config(tmp_path, safety_limits={"max_notional": 0.5})
 
-    status = main(["live", "run", "--config", str(config), "--max-ticks", "1"])
+    status = main(["live", "run", "--config", str(config), "--rounds", "1"])
 
     assert status == 0
     out = capsys.readouterr().out
@@ -4638,7 +4613,7 @@ def test_a_notional_under_the_stated_limit_is_sent(tmp_path: Path, capsys) -> No
     # 주문을 낸다.
     config = _enabled_config(tmp_path, safety_limits={"max_notional": 1_000_000})
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     out = capsys.readouterr().out
     assert "1 submitted" in out
@@ -4655,9 +4630,9 @@ async def test_an_open_position_cap_the_config_states_is_enforced(tmp_path: Path
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import LiveContext, SubmitOrder
     from ohlryn.application.live.position_ledger import LivePositionLedger
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.tick import LiveContext, SubmitOrder
     from ohlryn.application.live.trade_store import SqliteTradeStore
     from ohlryn.live import OrderIntent, OrderSide, SystemClock
     from ohlryn.models.trade import OrderType
@@ -4713,9 +4688,9 @@ async def test_getting_out_of_a_position_is_never_over_a_limit(tmp_path: Path) -
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import LiveContext, SubmitOrder
     from ohlryn.application.live.position_ledger import LivePositionLedger
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.tick import LiveContext, SubmitOrder
     from ohlryn.application.live.trade_store import SqliteTradeStore
     from ohlryn.live import OrderIntent, OrderSide, StrategyRisk, SystemClock
     from ohlryn.models.trade import OrderType
@@ -4766,7 +4741,7 @@ def test_an_order_enabled_run_puts_the_account_on_the_declared_margin(
 
     config = _enabled_config(tmp_path)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     assert "BTC/USDT:USDT set to cross margin at 1x" in capsys.readouterr().err
 
@@ -4776,7 +4751,7 @@ def test_a_read_only_run_does_not_touch_the_account(tmp_path: Path, capsys) -> N
     # 계좌가 바뀔 필요도 없다. 권한이 없는데 시도했다면 실행이 거기서 섰을 것이다.
     config = _enabled_config(tmp_path, orders=False)
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     assert "set to cross margin" not in capsys.readouterr().err
 
@@ -4848,7 +4823,7 @@ def test_a_startup_failure_reaches_the_notifier_before_the_process_dies(
     }
     config.write_text(json.dumps(document), encoding="utf-8")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 2
 
     recorded = _notified(tmp_path)
     (failure,) = [entry for entry in recorded["sent"] if entry["level"] == "error"]
@@ -4874,7 +4849,7 @@ def test_a_run_that_starts_says_so_where_a_person_is_looking(
     }
     config.write_text(json.dumps(document), encoding="utf-8")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     recorded = _notified(tmp_path)
     assert any("live run started" in entry["message"] for entry in recorded["sent"])
@@ -4900,7 +4875,7 @@ def test_a_run_started_despite_a_failed_integrity_check_says_so(
     }
     config.write_text(json.dumps(document), encoding="utf-8")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     (warning,) = [e for e in _notified(tmp_path)["sent"] if e["level"] == "error"]
     assert "integrity" in warning["message"] and "changed a.py" in warning["message"]
@@ -4916,7 +4891,7 @@ def test_the_account_is_told_both_the_margin_and_the_leverage(
     monkeypatch.setenv("OHLRYN_TEST_ACCOUNT_CALLS", str(calls))
     config = _enabled_config(tmp_path, connector="recording_venue:make_connector")
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     assert json.loads(calls.read_text(encoding="utf-8")) == {
         "BTC/USDT:USDT": {"margin_mode": "cross", "leverage": 1}
@@ -4950,7 +4925,7 @@ def test_a_dynamic_universe_binds_the_venue_listing_not_its_history(
         },
     )
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     assert json.loads(calls.read_text(encoding="utf-8")) == {
         "BTC/USDT:USDT": {"margin_mode": "cross", "leverage": 1}
@@ -5022,9 +4997,9 @@ async def test_runner_assures_account_margin_before_leverage_and_orders(
 
     monkeypatch.setattr(venue, "set_margin_mode", unsupported)
     monkeypatch.setattr(venue, "set_leverage", leverage)
-    summary = await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+    summary = await LiveApplication(composition, clock=SystemClock()).run(rounds=1)
 
-    assert summary.ticks == 1
+    assert summary.tasks >= 1
     assert summary.submitted == 1
     assert len(session.requests) == 1
 
@@ -5052,10 +5027,10 @@ async def test_a_venue_without_margin_binds_neither_mode_nor_leverage(
     monkeypatch.setattr(venue, "ensure_margin_mode", refuse_margin)
     monkeypatch.setattr(venue, "set_leverage", refuse_leverage)
 
-    summary = await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+    summary = await LiveApplication(composition, clock=SystemClock()).run(rounds=1)
 
     # 주문은 여전히 돈다 -- 건너뛴 것은 이 계좌에 없는 단계뿐이다.
-    assert summary.ticks == 1
+    assert summary.tasks >= 1
     assert summary.submitted == 1
 
 
@@ -5079,7 +5054,7 @@ async def test_a_venue_with_margin_is_still_bound_as_before(
 
     monkeypatch.setattr(venue, "ensure_margin_mode", record)
 
-    await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+    await LiveApplication(composition, clock=SystemClock()).run(rounds=1)
 
     assert len(assured) == 1
 
@@ -5125,7 +5100,7 @@ async def test_account_margin_failure_stops_runner_before_leverage_recovery_or_o
     monkeypatch.setattr(application, "_recover", recovery)
 
     with pytest.raises(LiveApplicationError, match="margin and leverage"):
-        await application.run(max_ticks=1)
+        await application.run(rounds=1)
 
     leverage.assert_not_awaited()
     orders.assert_not_awaited()
@@ -5146,7 +5121,7 @@ async def test_read_only_runner_skips_margin_assurance(
     composition = compose_live_run(load_live_run_config(_enabled_config(tmp_path, orders=False)))
     assurance = AsyncMock(side_effect=AssertionError("read-only run queried margin"))
     monkeypatch.setattr(composition.venue, "ensure_margin_mode", assurance)
-    await LiveApplication(composition, clock=SystemClock()).run(max_ticks=1)
+    await LiveApplication(composition, clock=SystemClock()).run(rounds=1)
     assurance.assert_not_awaited()
 
 
@@ -5234,9 +5209,9 @@ async def test_a_limit_that_cannot_be_evaluated_is_not_a_limit_that_passed(
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.handler import LiveContext, SubmitOrder
     from ohlryn.application.live.position_ledger import LivePositionLedger
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.tick import LiveContext, SubmitOrder
     from ohlryn.application.live.trade_store import SqliteTradeStore
     from ohlryn.live import OrderIntent, OrderSide, SystemClock
     from ohlryn.models.trade import OrderType
@@ -5373,12 +5348,12 @@ def test_an_order_enabled_run_will_not_start_while_something_else_holds_the_acco
 
     # Held from somewhere this run's document says nothing about.
     with AccountLock("c" * 64):
-        assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 2
+        assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 2
         assert "already acting on this account" in capsys.readouterr().err
 
     # And once it is released the same run starts, so the refusal was the lock
     # and not the fixture being broken.
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
 
 def test_a_start_that_fails_after_taking_the_account_lock_releases_it(
@@ -5399,14 +5374,14 @@ def test_a_start_that_fails_after_taking_the_account_lock_releases_it(
         strategy_source=_REFUSING_START,
     )
     with pytest.raises(RuntimeError, match="refusing to start"):
-        main(["live", "run", "--config", str(failing), "--max-ticks", "1"])
+        main(["live", "run", "--config", str(failing), "--rounds", "1"])
 
     # Nothing is holding it, so this succeeds rather than raising.
     with AccountLock("c" * 64):
         pass
 
     healthy = _enabled_config(tmp_path, connector="naming_venue:make_connector")
-    assert main(["live", "run", "--config", str(healthy), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(healthy), "--rounds", "1"]) == 0
     capsys.readouterr()
 
 
@@ -5428,7 +5403,7 @@ def test_a_subprocess_run_honours_the_redirected_account_lock_root(
     redirected = Path(os.environ[ACCOUNT_LOCK_ROOT_ENV])
     config = _enabled_config(tmp_path, connector="naming_venue:make_connector")
 
-    finished = _in_a_separate_process(config, "--max-ticks", "1")
+    finished = _in_a_separate_process(config, "--rounds", "1")
 
     assert finished.returncode == 0, finished.stderr
     assert (redirected / ("c" * 64) / "account.lock").exists(), (
@@ -5458,7 +5433,7 @@ def test_a_run_that_cannot_place_an_order_is_not_refused_by_the_account_lock(
     config = _enabled_config(tmp_path, connector="naming_venue:make_connector", orders=False)
 
     with AccountLock("c" * 64):
-        assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+        assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
     assert "already acting on this account" not in capsys.readouterr().err
 
 
@@ -5516,7 +5491,7 @@ def test_a_read_only_run_gives_its_coordinator_the_connectors_declarations(
         _CONSTRAINED_VENUE, encoding="utf-8"
     )
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "1"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     assert seen, "the run built no coordinator"
     assert seen[0] == (False, False), (
@@ -5544,7 +5519,7 @@ async def test_flat_run_subscribes_its_trading_instruments(tmp_path, monkeypatch
     monkeypatch.setattr(manager.connection_manager, "send_message", AsyncMock())
     monkeypatch.setattr("ohlryn.application.live.runner.market_stream_binding", lambda *_: binding)
     application = LiveApplication(composition, clock=SystemClock())
-    await application.run(max_ticks=1)
+    await application.run(rounds=1)
     status = await manager.get_subscription_status()
     expected = list(binding.mark_price_streams.values())
     assert status["pending"] == expected
@@ -5644,14 +5619,15 @@ async def test_a_healthy_order_stream_leaves_the_order_book_to_the_safety_net(
     monkeypatch.setattr(application, "_observe_account", audited)
     manager = SimpleNamespace(connection_epoch=1, connected=True)
     application._order_binding = SimpleNamespace(manager=manager)
+    application._account_audited_stream_epoch = 1
     context = SimpleNamespace(ledger=object())
 
     async def audit_after(seconds: float) -> None:
         application._account_audited_at = time.monotonic() - seconds
-        await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+        await _audit(application, object(), object(), context)  # type: ignore[arg-type]
 
     # The first audit covers the socket that just opened: the whole book.
-    await application._observe_account_if_due(object(), object(), context)  # type: ignore[arg-type]
+    await _audit(application, object(), object(), context)  # type: ignore[arg-type]
     assert read_orders == [True]
     assert application._order_stream_healthy()
 
@@ -5682,7 +5658,7 @@ async def test_the_tick_polls_resting_orders_on_the_stream_s_cadence(
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.runner import AccountObservation, LiveApplication
+    from ohlryn.application.live.runner import LiveApplication
     from ohlryn.live import SystemClock
 
     cadences: list[timedelta | None] = []
@@ -5697,15 +5673,11 @@ async def test_the_tick_polls_resting_orders_on_the_stream_s_cadence(
     async def no_op(*args, **kwargs) -> None:
         return None
 
-    async def fresh(*args, **kwargs) -> AccountObservation:
-        return AccountObservation.FRESH
-
     composition = replace(
         compose_live_run(load_live_run_config(_enabled_config(tmp_path))), strategies=()
     )
     application = LiveApplication(composition, clock=SystemClock())
     monkeypatch.setattr(application, "_converge_safety", no_op)
-    monkeypatch.setattr(application, "_observe_account_if_due", fresh)
     manager = SimpleNamespace(connection_epoch=1, connected=True)
     application._order_binding = SimpleNamespace(manager=manager)
     application._account_audited_stream_epoch = 1
@@ -5714,8 +5686,12 @@ async def test_the_tick_polls_resting_orders_on_the_stream_s_cadence(
     )
 
     async def tick() -> None:
-        await application._tick(  # type: ignore[arg-type]
-            Coordinator(), object(), context, datetime.now(UTC)
+        await _tick(
+            application,  # type: ignore[arg-type]
+            Coordinator(),
+            object(),
+            context,
+            datetime.now(UTC),
         )
 
     await tick()

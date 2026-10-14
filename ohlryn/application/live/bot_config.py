@@ -13,9 +13,9 @@ matters here: a field that both modes need, filed under one of them, silently
 absent from the other. The calendar was exactly that before this existed.
 
 What is genuinely one mode's own still lives under its own subject. A runtime
-directory and a tick interval are the process, and a simulation has neither, so
-they sit in ``runtime`` -- named for what they are rather than for who reads
-them.
+directory and an audit cadence are the process, and a simulation has neither,
+so they sit in ``runtime`` -- named for what they are rather than for who
+reads them.
 """
 
 from __future__ import annotations
@@ -114,7 +114,6 @@ _CREDENTIAL_FIELDS = frozenset(
 _RUNTIME_FIELDS = frozenset(
     {
         "directory",
-        "tick_interval_seconds",
         "account_audit_interval_seconds",
         "stream_safety_net_seconds",
         "orders",
@@ -159,11 +158,9 @@ _FUNDING_EVIDENCE_WINDOW_SECONDS: Final = 300.0
 _CONGESTION_WINDOWS_SPENT: Final = 2
 _CONGESTION_WINDOW_SECONDS: Final = 60.0
 
-#: The longest audit interval any tick interval could permit -- the limit as
-#: the tick approaches zero, which is what the schema publishes. The real bound
-#: is joint and is checked below, because the audit fires on the first tick at
-#: or past its deadline rather than on a timer, so a slower tick buys a longer
-#: gap for the same stated interval.
+#: The longest audit interval the funding evidence window permits once the
+#: stand-downs a congested spell can add are taken off; what the schema
+#: publishes, and checked below.
 _MAX_ACCOUNT_AUDIT_SECONDS: Final = (
     _FUNDING_EVIDENCE_WINDOW_SECONDS - _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS
 )
@@ -216,15 +213,18 @@ class TelegramSettings:
 
 @dataclass(frozen=True, slots=True)
 class RuntimeSettings:
-    """The process: where its durable state lives and how often it wakes."""
+    """The process: where its durable state lives and how often it audits.
+
+    There is no cadence for decisions here. A live run has no periodic tick:
+    every candle close, lead window, order deadline and retry is a timer of
+    its own, and prices, fills and operator commands arrive as events. The one
+    period a document may state is the account audit, which is a REST cost
+    paid against a budget the venue counts.
+    """
 
     directory: Path
-    tick_interval_seconds: float
-    #: How often the account is audited against the venue. Separate from the
-    #: tick because they answer different questions: the tick is a clock a
-    #: candle close and an order deadline need, and the audit is a REST cost
-    #: paid against a budget the venue counts. Tying them made the cheap thing
-    #: set the price of the expensive one.
+    #: How often the account is audited against the venue, for observation.
+    #: The audit reports a disagreement; it does not decide an order.
     account_audit_interval_seconds: float
     #: How often what a healthy order stream reports is still checked by REST.
     #: While the stream is down the run polls at ``order_timeout`` and audits
@@ -411,13 +411,20 @@ def read_runtime(
     root: Path,
     override: Path | None = None,
 ) -> RuntimeSettings:
-    """Where this process keeps what it must not lose, and how often it wakes."""
+    """Where this process keeps what it must not lose, and how often it audits."""
 
     runtime = _object(document.get("runtime"), "bot config runtime")
     if "paper" in runtime:
         # Where an earlier format put it. Named rather than refused as an
         # unknown field, so the document says where the paper account went.
         raise LiveConfigError(_PAPER_MOVED)
+    if "tick_interval_seconds" in runtime:
+        # Named rather than refused as an unknown field, so a document from
+        # before the periodic tick was removed says what to do.
+        raise LiveConfigError(
+            "bot config runtime tick_interval_seconds is no longer supported: a live run "
+            "has no periodic tick, so drop the field"
+        )
     _closed(runtime, _RUNTIME_FIELDS, "bot config runtime")
     if "directory" not in runtime:
         raise LiveConfigError("bot config runtime requires directory")
@@ -426,9 +433,6 @@ def read_runtime(
         if override is not None
         else _resolve(root, _text(runtime["directory"], "bot config runtime directory"))
     )
-    interval = runtime.get("tick_interval_seconds", 5)
-    if type(interval) is bool or not isinstance(interval, (int, float)) or interval <= 0:
-        raise LiveConfigError("bot config runtime tick_interval_seconds must be a positive number")
     audit = runtime.get("account_audit_interval_seconds", _DEFAULT_ACCOUNT_AUDIT_SECONDS)
     if type(audit) is bool or not isinstance(audit, (int, float)) or audit <= 0:
         raise LiveConfigError(
@@ -439,28 +443,21 @@ def read_runtime(
         raise LiveConfigError(
             "bot config runtime stream_safety_net_seconds must be a positive number"
         )
-    # Both knobs set the widest gap between two evidence rows, so both are named
-    # when it does not fit. The audit is not on a timer: it fires on the first
-    # tick at or past each deadline, so every attempt it takes to get through
-    # costs up to one more tick on top of the interval and the stand-downs.
-    attempts = _CONGESTION_WINDOWS_SPENT + 1
-    widest_gap = (
-        audit + _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS + attempts * interval
-    )
+    # The audit is on a timer of its own, so the widest gap between two
+    # evidence rows is the interval plus the stand-downs a congested spell
+    # costs. Named when it does not fit.
+    widest_gap = audit + _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS
     if widest_gap > _FUNDING_EVIDENCE_WINDOW_SECONDS:
-        allowed = (
-            _FUNDING_EVIDENCE_WINDOW_SECONDS
-            - _CONGESTION_WINDOWS_SPENT * _CONGESTION_WINDOW_SECONDS
-            - attempts * interval
+        allowed = _FUNDING_EVIDENCE_WINDOW_SECONDS - _CONGESTION_WINDOWS_SPENT * (
+            _CONGESTION_WINDOW_SECONDS
         )
         raise LiveConfigError(
-            f"bot config runtime account_audit_interval_seconds {audit:g}s is too long beside a "
-            f"tick of {interval:g}s: through a congested spell those two can leave "
-            f"{widest_gap:g}s between the evidence rows that say which trade a funding fee "
-            f"belongs to, and anything past {_FUNDING_EVIDENCE_WINDOW_SECONDS:g}s leaves "
-            "settlements with no evidence near them, so their fees are recorded against no "
-            f"trade and this run's reported cost is quietly short by them. Use at most "
-            f"{allowed:g}s, or shorten the tick"
+            f"bot config runtime account_audit_interval_seconds {audit:g}s is too long: "
+            f"through a congested spell it can leave {widest_gap:g}s between the evidence "
+            "rows that say which trade a funding fee belongs to, and anything past "
+            f"{_FUNDING_EVIDENCE_WINDOW_SECONDS:g}s leaves settlements with no evidence near "
+            "them, so their fees are recorded against no trade and this run's reported cost "
+            f"is quietly short by them. Use at most {allowed:g}s"
         )
     mode = _order_mode(document)
     plugins = _object(runtime.get("plugins", {}), "bot config runtime plugins")
@@ -471,7 +468,6 @@ def read_runtime(
     return RuntimeSettings(
         telegram=telegram,
         directory=directory,
-        tick_interval_seconds=float(interval),
         account_audit_interval_seconds=float(audit),
         stream_safety_net_seconds=float(safety_net),
         orders=mode,

@@ -2386,8 +2386,6 @@ def test_a_catalog_records_the_workspace_it_was_read_from(workspace: Path) -> No
     [
         ({"stop_loss": "local"}, "us_rth", False),
         ({"stop_loss": "venue"}, "always_open", True),
-        # The venue half of `both` rests there too, so it fills the same way.
-        ({"stop_loss": "both"}, "always_open", True),
         # The target rests at the venue, so the market's candles are loaded;
         # the watched stop still does not act on the ones outside the session.
         ({"stop_loss": "local", "take_profit": "venue"}, "always_open", False),

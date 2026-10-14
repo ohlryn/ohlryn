@@ -50,7 +50,7 @@ Basic 자격 증명을 선언하지 않은 서버에는 해당 라우트 자체�
 HTTP 응답을 잃은 경우를 포함해 같은 작업을 재시도할 때는 같은 ID를 사용해야 한다.
 
 요청은 응답하기 전에, 같은 프로세스에서 실행 중인 봇의 주문 인터페이스로 명령을
-실행한다. 돌려받는 receipt가 곧 결과이며, 나중에 실행하겠다는 약속이 아니다. tick은
+실행한다. 돌려받는 receipt가 곧 결과이며, 나중에 실행하겠다는 약속이 아니다. 아무것도
 인박스를 읽지 않는다. 인박스는 무엇을 요청했고 어떻게 답했는지의 기록이다. 지금 실행할
 수 없는 명령은 지금 거절되며, 이유는 `error.code`에 담긴다.
 
@@ -77,7 +77,7 @@ receipt가 `queued`로 돌아오면 그 순간 인박스가 바빠 실행하지 
 `cancel_requested`, `deferred`, `rejected`, `uncertain`이다. Batch의 부분 성공·실패는
 개별 outcome에 남는다. `completed`는 봇이 요청을 처리했다는 뜻이며, 거래소의
 모든 주문 체결·취소가 끝났다는 뜻이 **아니다**. 증가 주문의 취소 확정을 기다려야 하는
-청산은 `waiting_for_cancellation`과 함께 `executing`으로 남고, tick이 아니라 그 주문의
+청산은 `waiting_for_cancellation`과 함께 `executing`으로 남고, 시계가 아니라 그 주문의
 업데이트(푸시 또는 조회)가 이어서 진행한다. `deferred`는 canonical decrease
 admission이 보호 주문 뒤에 청산을 내구성 있게 보관했다는 뜻이다. 이후 거래소 상태는
 명령 receipt가 아니라 기존 snapshot과 주문 event stream에서 확인한다.
@@ -93,7 +93,9 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 
 | Action | 필드와 동작 |
 | --- | --- |
-| `start`, `stop` | 전략 tick 재개·일시 정지. 관측·체결 reconcile·위험을 줄이는 수동 명령은 계속하며 재시작 후에도 상태가 유지된다. 명령을 보낸 요청이 봇 유무와 관계없이 바로 적용한다. 인박스가 바빠 `queued`로 남은 것은 같은 요청을 다시 보내거나 다음 봇 시작 때 적용된다. |
+| `start`, `stop` | 전략 판단 재개·일시 정지. 관측·체결 reconcile·위험을 줄이는 수동 명령은 계속하며 재시작 후에도 상태가 유지된다. 명령을 보낸 요청이 봇 유무와 관계없이 바로 적용한다. 인박스가 바빠 `queued`로 남은 것은 같은 요청을 다시 보내거나 다음 봇 시작 때 적용된다. |
+| `safety_halt` | `reason`(공개 가능한 문자열, 500자 이하). runtime 원장에 진입 halt를 latch하고 같은 순간 이 run이 소유한 대기 진입 주문을 취소한다. receipt의 `result.safety`가 기록된 latch다. 봇이 그 디렉터리에서 실행 중이면 `ohlryn live safety halt`가 이것을 보낸다. |
+| `safety_rearm` | `incident_id`: 현재 incident와 정확히 같아야 한다. latch를 re-arm하며, 오래된 id는 거부한다(`safety_rearm_refused`). 봇이 실행 중이면 `ohlryn live safety re-arm`이 이것을 보낸다. |
 | `manual_entry` | `instrument_id`, `side` (`long`/`short`), 선택적 `strategy_id`, `stake_amount`, `leverage`. Stake 생략 시 선택된 native 전략의 `custom_stake_amount`를 사용한다. 해당 전략이 flat이어야 한다. |
 | `manual_add` | `instrument_id`, 양수 `stake_amount`, 선택적 `strategy_id`. 기존 전략 포지션 방향으로 추가한다. |
 | `manual_reduce` | `instrument_id`, 코인 수량인 양수 `amount`, 선택적 `strategy_id`. 소유 수량 이상이면 전량 청산한다. 거래소 최소치에 못 미치는 잔량은 주문 수량을 정할 때 decrease admission이 판단한다. |
@@ -120,10 +122,13 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 `stop`은 local stop-loss를 포함한 모든 전략 callback을 정지한다. 거래소 보호 주문과
 canonical 주문·체결 reconciliation은 유지하며, 일시 정지 중에 체결된 포지션(정지 직전에 보낸
 진입이나 수동 진입)의 거래소 손절 등록도 유지한다. 이때 그 전략의 손절 callback을 한 번 묻는다. 전략이 판단하는 도중에 일시 정지가 들어오면
-그 tick은 아직 판단을 시작하지 않은 전략을 묻지 않고, 다른 전략의 답 중 노출 증가 주문은 보내지 않으며,
+그 round는 아직 판단을 시작하지 않은 전략을 묻지 않고, 다른 전략의 답 중 노출 증가 주문은 보내지 않으며,
 손절·청산 같은 감소 주문은 그대로 보낸다. 전략 callback을 멈추지 않고 exposure를
-중단하려면 safety latch를 사용한다. 수동 취소는 전략을 비활성화하지 않으므로 후속 전략
-tick이 새 주문을 요구할 수 있다.
+중단하려면 safety latch를 사용한다. 수동 취소는 전략을 비활성화하지 않으므로 후속 봉
+마감이 새 주문을 요구할 수 있다.
+
+모든 명령은 run의 직렬 큐 하나를 거쳐 실행되므로 판단이나 체결 반영과 나란히 돌지
+않는다. 그래도 요청 안에서, 실행 중인 작업 하나까지만 기다리고 실행된다.
 
 ## 재시작과 불완전한 결과
 

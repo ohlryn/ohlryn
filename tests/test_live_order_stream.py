@@ -210,7 +210,7 @@ async def test_a_pushed_update_resumes_deferred_work_after_projection() -> None:
     coordinator = _Coordinator()
     transitions: list[str] = []
 
-    async def after_projection(symbol: str) -> None:
+    async def after_projection(symbol: str, snapshot) -> None:
         assert [order.client_order_id for order in coordinator.applied] == ["abc"]
         transitions.append(symbol)
 
@@ -1023,3 +1023,31 @@ async def test_an_order_this_run_did_not_place_asks_for_the_account_to_be_looked
     manager._parsed = [foreign]
     await manager.handlers["ORDER_TRADE_UPDATE"](_event())
     assert requested == [True]
+
+
+async def test_a_pushed_update_is_handed_to_the_queue_when_the_run_has_one() -> None:
+    """With a queue, the handler records the update and the queue applies it, in order."""
+
+    manager = _Manager(parsed=[_order("first"), _order("second")])
+    coordinator = _Coordinator()
+    queued: list = []
+
+    def enqueue(apply, update) -> None:
+        queued.append((apply, update))
+
+    fills = StreamedFills(
+        OrderStreamBinding(manager=manager, order_events=("ORDER_TRADE_UPDATE",)),
+        coordinator,
+        enqueue=enqueue,
+    )
+    await fills.open()
+    await manager.handlers["ORDER_TRADE_UPDATE"](
+        StreamData(stream="ORDER_TRADE_UPDATE", timestamp=0, data={})
+    )
+
+    # Nothing applied yet: the queue decides when.
+    assert coordinator.applied == []
+    assert [update.client_order_id for _, update in queued] == ["first", "second"]
+    for apply, update in queued:
+        await apply(update)
+    assert [order.client_order_id for order in coordinator.applied] == ["first", "second"]

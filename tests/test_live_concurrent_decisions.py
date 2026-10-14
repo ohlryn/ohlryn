@@ -27,6 +27,7 @@ from _live_driver_fixtures import (
     ReplayVenue,
     candles,
 )
+from _live_rounds import tick as _tick
 from _safety_state import write_running_safety
 from test_live_protection_runner import STOP, _EnteringWithStop
 from test_live_runner import _enabled_config
@@ -42,7 +43,7 @@ from ohlryn.application.live.candle_cache import LiveCandleCache
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
-from ohlryn.application.live.runner import AccountObservation, LiveApplication
+from ohlryn.application.live.runner import LiveApplication
 from ohlryn.application.live.safety import LedgerSafetyRepository
 from ohlryn.live import LiveExecutionCoordinator, OrderIntent, OrderSide
 from ohlryn.models.trade import OrderType
@@ -65,7 +66,7 @@ class _Deciding:
         self._log = log
         self._fails = fails
 
-    async def on_tick(self, context):
+    async def on_candle_close(self, context):
         self._log.append(("decide", self.strategy_id))
         await self.decided.wait()
         if self._fails:
@@ -84,9 +85,7 @@ class _Tick:
         self.now = candles().index[-1].to_pydatetime()
         self.app = LiveApplication(composition, clock=FixedClock(self.now))
         monkeypatch.setattr(self.app, "_converge_safety", AsyncMock())
-        monkeypatch.setattr(
-            self.app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-        )
+        self.app._audit_ok = True
         self.log: list = []
         self.submitting = 0
         self.most_submitting = 0
@@ -126,7 +125,7 @@ class _Tick:
             store=object(),
             ledger=object(),
         )
-        return asyncio.create_task(self.app._tick(_Coordinator(), object(), context, self.now))  # type: ignore[arg-type]
+        return asyncio.create_task(_tick(self.app, _Coordinator(), object(), context, self.now))  # type: ignore[arg-type]
 
     def submitted(self) -> list[str]:
         return [entry[1] for entry in self.log if entry[0] == "submit"]
@@ -346,7 +345,7 @@ class _Ordering:
         self.strategy_id = strategy_id
         self.decided = asyncio.Event()
 
-    async def on_tick(self, context):
+    async def on_candle_close(self, context):
         await self.decided.wait()
         return (
             SubmitOrder(
@@ -379,9 +378,7 @@ async def _refused_in_turn(tmp_path, monkeypatch, *, halt_fails: bool):
         clock=FixedClock(candles().index[-1].to_pydatetime()),
     )
     monkeypatch.setattr(app, "_converge_safety", AsyncMock())
-    monkeypatch.setattr(
-        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-    )
+    app._audit_ok = True
     safety = LedgerSafetyRepository(tmp_path / "runtime")
     if halt_fails:
         monkeypatch.setattr(
@@ -397,7 +394,7 @@ async def _refused_in_turn(tmp_path, monkeypatch, *, halt_fails: bool):
         store=MemoryTradeStore(),
         ledger=LivePositionLedger(MemoryTradeStore()),
     )
-    running = asyncio.create_task(app._tick(coordinator, safety, context, now))  # type: ignore[arg-type]
+    running = asyncio.create_task(_tick(app, coordinator, safety, context, now))  # type: ignore[arg-type]
     await _turns()
     for name in ("third", "first", "second"):
         next(strategy for strategy in strategies if strategy.strategy_id == name).decided.set()
@@ -477,9 +474,7 @@ async def test_two_strategies_on_one_instrument_each_protect_their_own_entry(
         strategies=tuple(drivers),
     )
     app = LiveApplication(composition, clock=clock)
-    monkeypatch.setattr(
-        app, "_observe_account_if_due", AsyncMock(return_value=AccountObservation.FRESH)
-    )
+    app._audit_ok = True
     coordinator = LiveExecutionCoordinator(
         venue,
         MemoryRepository(),
@@ -505,7 +500,7 @@ async def test_two_strategies_on_one_instrument_each_protect_their_own_entry(
         await driver.start(context)
     fetched = venue.ohlcv_calls
 
-    running = asyncio.create_task(app._tick(coordinator, safety, context, now))
+    running = asyncio.create_task(_tick(app, coordinator, safety, context, now))
     await asyncio.wait_for(deciding.wait(), timeout=1.0)
     for _ in range(200):
         if any(order.type is OrderType.STOP_MARKET for order in venue.orders.values()):

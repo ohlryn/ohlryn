@@ -8,7 +8,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
-from ohlryn.application.live.tick import LiveContext, TickHandler
+from ohlryn.application.live.handler import LiveContext, LiveHandler
 from ohlryn.live import IExchange, InstrumentSymbols, OrderIntent, StrategyRisk
 from ohlryn.strategy import Repository
 
@@ -42,7 +42,7 @@ class LeverageAdmission:
         self,
         venue: IExchange,
         max_leverage: float | None,
-        strategies: Sequence[TickHandler],
+        strategies: Sequence[LiveHandler],
         instrument_symbols: InstrumentSymbols,
     ) -> None:
         self._venue = venue

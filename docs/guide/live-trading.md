@@ -13,7 +13,7 @@ cannot place an order by mistake, because there is nothing to call.
 
 Ohlryn owns the process: it reads one config, binds the venue's credential
 environment references to secret values, loads your strategy, decides the order
-gate, opens the venue, restores the last checkpoint, drives a tick, and unwinds
+gate, opens the venue, restores the last checkpoint, decides the latest closed candle, and unwinds
 everything in reverse when it stops or is stopped.
 
 You bring the strategy — the same `IStrategy` you backtested. Ohlryn's live
@@ -79,12 +79,12 @@ venue: demo futures one-way
   credential secret_key_env: $OHLRYN_DEMO_SECRET_KEY resolved
   connector demo_venue:make_connector -> demo
   no testnet requested: this run reaches the venue's own default endpoint
-  no order stream: fills are polled for, one read per open order per tick
+  no order stream: fills are polled for, one read per open order on the coordinator's timer
   no price stream: every price a strategy asks for is fetched
 account: cross margin, at most 1x
 runtime: examples/live-walkthrough/runtime
-  tick every 1s
-  account audit every 1s
+  no periodic tick: candle closes, lead windows, order deadlines and retries are timers
+  account audit every 1s (observation only)
   checkpoint portable file repository
   events portable JSONL event log
   news the log only; this config names no notifier
@@ -96,6 +96,7 @@ strategy 'demo-momentum' -> MomentumStrategy
   capital weight 1x of the account
   calendar always_open
   decides on closed candles only
+  stop loss local, take profit local, entry target venue
   effective primary orders follow the strategy OrderSpec (existing driver default)
   driver runs calculate_indicators, calculate_entry_trend, calculate_exit_trend, bot_start, bot_end, confirm_trade_entry, custom_stake_amount, custom_exit, custom_stop_loss, custom_take_profit, after_close_position, adjust_trade_position, long_entry_target, short_entry_target, grid_entries, rank_candidates, portfolio_request, portfolio_weights, portfolio_rebalance_due, get_entry_order, get_exit_order, get_adjust_order
   driver refuses nothing it is asked
@@ -112,21 +113,23 @@ not import, a strategy that does not answer the calls the loop makes, an
 environment variable the deployment forgot, a verified run from another engine
 — is reachable here, without a socket and without a production window.
 
-Then run it. `--max-ticks` bounds the run so it stops on its own:
+Then run it. `--rounds` bounds the run so it stops on its own: one round
+decides the latest closed candle, runs everything else that is due at that
+moment, and leaves rather than waiting for the next candle to close:
 
 ```bash
-ohlryn live run --config examples/live-walkthrough/bot.jsonc --max-ticks 2
+ohlryn live run --config examples/live-walkthrough/bot.jsonc --rounds 1
 ```
 
-The report is the same, and the last line says what the ticks did:
+The report is the same, and the last line says what the round did:
 
 ```
-stopped after 2 ticks: 0 submitted, 0 cancelled, 1 suppressed, 0 refused, 0 over a stated limit
+stopped after 3 tasks: 0 submitted, 0 cancelled, 1 suppressed, 0 refused, 0 over a stated limit
 ```
 
-One order was wanted and it was not sent. Two ticks, one decision: both ticks
-fall inside the same hourly candle, and the candle that closed before them is
-the same candle, so there is nothing new to decide on the second. What the
+One order was wanted and it was not sent. Three tasks, one decision: the
+candle close, the first look at the order book, and the monitor's reading of
+the account. What the
 order would have been is on the diagnostic stream, so a shadow run is readable
 by redirecting it:
 
@@ -170,7 +173,7 @@ example directory. Its demo connector is offline and orders stay disabled:
   "mark_policy": "position_worst",
   "liquidation_policy": 0.005,
   "data": {"exchange": "demo"},
-  "runtime": {"directory": "runtime", "tick_interval_seconds": 1, "account_audit_interval_seconds": 1, "orders": "disabled", "safety": {}},
+  "runtime": {"directory": "runtime", "account_audit_interval_seconds": 1, "orders": "disabled", "safety": {}},
   "strategies": [{
     "id": "demo-momentum", "class_name": "MomentumStrategy",
     "instruments": ["BTC/USDT:USDT"], "calendar": "always_open",
@@ -187,16 +190,15 @@ example directory. Its demo connector is offline and orders stay disabled:
 |---|---|
 | `workspace.path` | Directory put on the import path while your strategy and plugins resolve, so a run keeps its code beside its config |
 | `runtime.directory` | Where process observation, the checkpoint, trade store, event log and process lock live |
-| `runtime.tick_interval_seconds` | How often every strategy is asked. Defaults to 5 |
-| `runtime.account_audit_interval_seconds` | How often the account is audited against the venue. Defaults to 60. Separate from the tick because they answer different questions: the tick is a clock a candle close and an order deadline need, and the audit is a REST cost paid against a budget the venue counts. What sets the floor of usefulness is how late you can afford to hear about a liquidation or an ADL — those are the only changes no fill reports. The ceiling is not yours to choose, and it is not a number on its own: this audit also writes the evidence that says which trade a funding fee belongs to, and a settlement with no evidence within five minutes on each side has its fee recorded against no trade. The audit fires on the first tick at or past its deadline rather than on a timer, so the tick interval takes part in the bound — a pair that is too wide together is refused naming both, whichever one you would rather change. A value below the tick interval simply audits every tick |
+| `runtime.account_audit_interval_seconds` | How often the account is audited against the venue, for observation. Defaults to 60. There is no periodic tick to tie it to: a candle close, a lead window, an order's deadline and a refused entry's retry are each a timer of their own, and prices, fills and operator commands arrive as events, so this is the one cadence the document states. It is a REST cost paid against a budget the venue counts. What sets the floor of usefulness is how late you can afford to hear about a liquidation or an ADL — those are the only changes no fill reports. The ceiling is not yours to choose: this audit also writes the evidence that says which trade a funding fee belongs to, and a settlement with no evidence within five minutes on each side has its fee recorded against no trade, so an interval that leaves that window empty through a congested spell is refused. While the order stream is healthy the audit decides no order: a disagreement it finds is announced in the log and to the notifier, and nothing more. While the stream is down or absent, it is the run's picture of the venue again, and what it finds holds entries as a full reconciliation does |
 | `runtime.stream_safety_net_seconds` | How often REST still checks what a healthy order stream reports. Defaults to 300. While the venue's order stream is connected and its last reconnection has been reconciled, fills are learned from the stream, and each resting order (a grid level, a venue-side stop), the whole open-order book and the screen's balance are read only this often — resting orders on one instrument that come due together are confirmed by one open-order listing, and only those missing from it or changed are looked up one by one; each comes due up to a tenth of this interval early, so orders restored together drift apart — positions keep `account_audit_interval_seconds`, because they carry the funding evidence. An order event for an order this run did not place reads the order book at once. While the stream is down or unreconciled the run polls resting orders every ten seconds and reads the book on every audit, as without a stream |
-| `account.margin.policy` | `cross`, `isolated` or `cash`. Before the first tick, an order-enabled run asks the connector to assure the declared mode; how it does so depends on the venue. The backtest resolves the same field |
+| `account.margin.policy` | `cross`, `isolated` or `cash`. Before the first decision, an order-enabled run asks the connector to assure the declared mode; how it does so depends on the venue. The backtest resolves the same field |
 | `venue.connector` | For a custom exchange connector factory. `binance`, `bybit` and `kis` need no line |
 | `venue.testnet` | Ask the connector for its rehearsal endpoint. A connector that cannot be asked for one refuses rather than quietly using the live one |
 | `venue.paper` | In place of `venue.credentials`: a paper account the run keeps itself, with its starting balance, fees and slippage ([Paper trading](#paper-trading)). Needs `runtime.orders: "enabled"` |
 | `strategies[]` | One strategy each, stated inline in this same document |
 | `runtime.orders` | `disabled` (the default) or `enabled`. `enabled` also needs every strategy to name a `verified_run` that still matches. Where the orders go is the venue's account: the one `venue.credentials` opens, or `venue.paper` |
-| `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger. The first read the venue refuses for request rate is not one of these: it says the minute was busy, not that the account cannot be seen, and the run stands the reading down for a minute instead of counting it. A refusal drawn by the *next* window counts like any other failure, so an IP ban — which venues report with the same code — still reaches this threshold. Note the unit: because a refusal happens once per stand-down, this threshold counts one-minute windows for that failure kind where it counts ticks for every other one. A run whose excuse is spent also reports itself unreconciled on every tick until it sees the account again, which is the part that does not depend on this setting being present |
+| `runtime.safety.account_observation_failure_threshold` | Optional consecutive account-observation failures before an automatic entry halt. Omit it to disable this trigger. The first read the venue refuses for request rate is not one of these: it says the minute was busy, not that the account cannot be seen, and the run stands the reading down for a minute instead of counting it. A refusal drawn by the *next* window counts like any other failure, so an IP ban — which venues report with the same code — still reaches this threshold. Note the unit: because a refusal happens once per stand-down, this threshold counts one-minute windows for that failure kind where it counts audits for every other one. A run without an order stream whose excuse is spent also reports itself unreconciled until it sees the account again, which is the part that does not depend on this setting being present |
 | `runtime.safety.order_command_refusal_threshold` | Optional consecutive routed order-command refusals before an automatic entry halt. Omit it to disable this trigger |
 | `runtime.plugins.repository` | Your own `ExecutionRepository`, instead of the portable file one |
 | `runtime.plugins.event_sink` | Your own `EventSink`, instead of the portable JSONL log |
@@ -236,7 +238,7 @@ ohlryn live run  --config strategy-run.jsonc --live live-b.jsonc
       "secret_key_env": "BOT_A_SECRET_KEY"
     }
   },
-  "runtime": {"directory": "/srv/ohlryn/bot-a", "tick_interval_seconds": 5, "orders": "disabled"}
+  "runtime": {"directory": "/srv/ohlryn/bot-a", "orders": "disabled"}
 }
 ```
 
@@ -315,7 +317,7 @@ Both modes read it. The following is one entry, not a standalone config:
   "required_history_bars": 200,
   "informative_timeframes": [],
   "live": {
-    "stop_loss": "both"
+    "stop_loss": "venue"
   },
   "capital_weight": 1.0
 }
@@ -334,8 +336,9 @@ Both modes read it. The following is one entry, not a standalone config:
 | `capital_weight` | Fraction of the account's wallet balance (unrealized profit excluded) this strategy sizes against; re-read with the account every `stream_safety_net_seconds` (5 minutes by default) |
 | `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
 | `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |
-| `live.stop_loss` | Where this strategy's stop is enforced: `local`, `venue` or `both`. Defaults to `local` |
+| `live.stop_loss` | Where this strategy's stop is enforced: `local` or `venue`. Defaults to `local`. `both` is no longer accepted: a document stating it is refused and told to use `venue`, which keeps the one thing `both` was for ([below](#where-a-stop-loss-and-a-take-profit-are-enforced)) |
 | `live.take_profit` | The same, for its target |
+| `live.entry_target` | Where a breakout entry (`long_entry_target`, `short_entry_target`) rests while the market has not reached it: `venue` (the default) as a stop-market order at the exchange, or `local`, watched by the engine on the price stream and entered at market when reached. Either is withdrawn when the candle that asked for it ends |
 
 The common inputs are `timeframe`, `informative_timeframes` and `required_history_bars`. A strategy requesting an undeclared candle timeframe gets an error before data is read, even if storage or a sibling strategy cache contains it. Resampling candles already supplied to the strategy is a computation, not a stored-series request. Legacy `data_requirements` and `live.informative_timeframes` produce migration errors, including duplicate declarations with equal values. Move `primary_timeframe` to `timeframe` and the other data fields beside it. The optional common `event_timing` supports only `"closed-candle-only"`. The history floor `max(1000, value)` and counting bars after calendar filtering are unchanged.
 
@@ -343,9 +346,9 @@ Update the engine and configs together, rebuild the Rust provider against the ne
 
 ### Scope of strategy-owned venue stops
 
-The example's `"stop_loss": "both"` submits a conditional market stop for the remaining quantity in that strategy's ledger and also evaluates the local stop while the process runs. Binance USD-M uses `CONTRACT_PRICE` and Bybit uses `LastPrice` as the trigger source. Opposing strategies on one instrument each keep their own stop quantity. These stops do not use account-net `reduceOnly`: if A owns long 3 and B owns short 2, A's sell 3 leaves B's short 2 in the ledger. A venue may reject a triggered stop for insufficient margin or quantity limits.
+The example's `"stop_loss": "venue"` submits a conditional market stop for the remaining quantity in that strategy's ledger. Binance USD-M uses `CONTRACT_PRICE` and Bybit uses `LastPrice` as the trigger source. Opposing strategies on one instrument each keep their own stop quantity. These stops do not use account-net `reduceOnly`: if A owns long 3 and B owns short 2, A's sell 3 leaves B's short 2 in the ledger. A venue may reject a triggered stop for insufficient margin or quantity limits.
 
-When the level or quantity changes, the old stop must be confirmed canceled and any fill projected into the ledger before a replacement is submitted. That creates a protection gap, as does the interval between an entry fill and its first stop. That interval is kept short: when an entry or increase fill reaches the ledger, the run submits that position's stop at once, between ticks or between strategies within one, without fetching candles or waiting for the next tick, and with it a `take_profit` placed at the venue unless the stop has just closed the position. The tick that follows finds both resting and sends nothing. A `local` stop leaves both to the tick. The local side of `both` works only while the process runs; during downtime only a previously confirmed venue order remains. A create-order acknowledgement does not confirm protection. The observation API's `positions[].stop_protection` reports requested quantity, independently observed resting quantity, uncovered quantity, unknown state, and last confirmation time. It does not promise that a future trigger will fill.
+When the level or quantity changes, the old stop must be confirmed canceled and any fill projected into the ledger before a replacement is submitted. While the venue holds no live stop for some of the quantity — between that cancellation and the replacement, after a refusal, before the first acknowledgement, on a venue that holds no conditional order at all — the engine watches that quantity on the price stream and closes it at market when the stop is reached; a quantity the venue holds a live stop for is left to the venue, so no quantity is ever closed from both sides. The interval between an entry fill and its first stop is kept short: when an entry or increase fill reaches the ledger, the run registers that position's stop at once — at the venue, or with the price watch for a `local` stop — without fetching candles or waiting for the candle to close, and with it a `take_profit` placed at the venue unless the stop has just closed the position. The close that follows finds both in place and sends nothing. A create-order acknowledgement does not confirm protection. The observation API's `positions[].stop_protection` reports requested quantity, independently observed resting quantity, uncovered quantity, unknown state, and last confirmation time. It does not promise that a future trigger will fill.
 
 On a stop rejection or unknown-state alert, compare the strategy ledger quantity, venue conditional orders, and account net position before restoring protection. External/manual orders are recorded as reconciliation evidence; the run does not adopt or cancel them. Before enabling venue stops on a live account, decide whether the cancel/resubmit gap is acceptable and define when a failed stop pauses new entries and when that pause clears.
 
@@ -384,7 +387,7 @@ are refused until an operator performs their separate approval flow.
 
     A read-only run calculates diagnostic sizes but does not change the account.
     After both order gates pass, the runner first ensures the declared margin
-    mode, then sets instrument leverage before recovery and the first tick.
+    mode, then sets instrument leverage before recovery and the first decision.
     Binance applies margin mode per instrument. Bybit reads the UTA account mode
     and refuses startup if it differs from the config or cannot be checked.
     It never changes the account-wide mode. An operator must make any required
@@ -407,7 +410,7 @@ are refused until an operator performs their separate approval flow.
     only to logical strategy-risk `INCREASE`; a strategy `DECREASE` is never
     trapped by a ceiling already exceeded, regardless of the account-level
     `reduceOnly` wire flag. If a market order cannot be priced for
-    `max_notional`, it is held for a later tick rather than treated as passing.
+    `max_notional`, it is held for a later close rather than treated as passing.
 
 ### Production parameter, universe, and order contract
 
@@ -547,7 +550,7 @@ class MomentumStrategy(IStrategy):
         return self.stake_amount
 ```
 
-What the driver does with it, once per tick, per instrument:
+What the driver does with it at each candle close, per instrument:
 
 1. **Refresh** the declared timeframes off the venue this run already opened.
 2. **Cut** at the candles that have closed. The one in progress is never a
@@ -560,17 +563,29 @@ What the driver does with it, once per tick, per instrument:
    backtest reads the previous candle's signals to act on this one.
 5. **Read this strategy's position** from the attribution ledger built only
    from fills of orders Ohlryn owns.
-6. **Decide**, in the order a backtest resolves a candle in. Flat and the row
-   says enter: ask where it wants in. A `long_entry_target` above the market is
-   a breakout, and the order waits at that level rather than entering now — the
-   same trigger a backtest asks a candle about. One the market has already
-   passed enters at market. Then ask `confirm_trade_entry` and size with
-   `custom_stake_amount`. Holding: offer `adjust_trade_position` the chance
-   to scale first — a positive stake adds, a negative one trims — and then ask
-   whether the row, or `custom_exit`, wants out.
+6. **Decide**, in the order a backtest resolves a candle in. Holding: refresh
+   the stop with `custom_stop_loss`, offer `adjust_trade_position` the chance
+   to scale — a positive stake adds, a negative one trims — then ask whether
+   the row wants out, then `custom_exit`. Flat and the row says enter: ask
+   where it wants in. A `long_entry_target` above the market is a breakout,
+   and the order waits at that level rather than entering now — the same
+   trigger a backtest asks a candle about. One the market has already passed
+   enters at market. Then ask `confirm_trade_entry` and size with
+   `custom_stake_amount`. The management callbacks are asked once per candle,
+   at the open of the candle that just started — the price their answer
+   transacts at, and the backtest's moment and price.
 7. **Take profit**, last, for a position that survived all of it. A round trip
-   that ended is announced to `after_close_position` before the next tick
+   that ended is announced to `after_close_position` before the next close
    decides anything.
+
+Between closes nothing is asked of the strategy. The stop, the target and a
+`local` breakout level it registered are held against every price the venue
+pushes (or, on a venue that pushes none, against a price fetched every five
+seconds), and reached, they become the market order the backtest would have
+filled. A strategy with `entry_lead_seconds` is asked for its entries once
+more, exactly that many seconds before the close, on the candle still being
+written; the close then decides everything else and skips an entry the lead
+already placed.
 
 The order carries a client order id derived from the strategy, the instrument,
 which decision it is and the candle that produced it. Nothing about it is
@@ -584,12 +599,13 @@ takes it or the next candle closes. A restart keeps the same waits.
 
 A live account is not assumed to belong to Ohlryn. Orders, fills,
 cancellations and position changes may come from a person or another system
-before startup or during any tick. The venue snapshot is authoritative for
+before startup or at any moment. The venue snapshot is authoritative for
 what the account actually holds and what is open. The strategy ledger answers
 a different question: which Ohlryn-owned fills belong to each strategy, and
 therefore which position and PnL that strategy may act on.
 
-The runner reads positions and open orders at startup and once per tick.
+The runner reads positions and open orders at startup, when the order stream
+reconnects after a drop, and on the audit interval.
 Position differences become advisory reconciliation events. An unchanged
 expected/observed direction and quantity is not emitted again; a changed
 quantity or side produces new evidence. Open orders the coordinator does not
@@ -599,15 +615,22 @@ the open snapshot. A recovered Ohlryn order that a read-only run must leave
 passive also contributes to this counter. Ohlryn neither imports external
 orders nor cancels, replaces or flattens them.
 
-A same-symbol collision does not close the order gate or stop strategy ticks,
-and orders that take risk off still go out. A plain venue order this run does
-not own -- an operator's manual limit order -- holds nothing back.
-Exposure-increasing orders are held back on a symbol whose venue position
-disagrees with the strategies' sum, until a later audit matches it, and on a
-symbol where an unowned conditional order (a stop left by another engine or by
-hand) rests, until a complete open-order read no longer lists it: such a stop
-can fire on the position a new entry opens and close it behind the ledger's
-back. (A Bybit conditional *limit* order is listed as a plain limit order, so
+A same-symbol collision does not close the order gate or stop strategy
+decisions, and orders that take risk off still go out. A plain venue order
+this run does not own -- an operator's manual limit order -- holds nothing
+back. A full reconciliation -- at startup, and after the order stream
+reconnects -- holds exposure-increasing orders back on a symbol whose venue
+position disagrees with the strategies' sum, until a later read matches it,
+and on a symbol where an unowned conditional order (a stop left by another
+engine or by hand) rests, until a complete open-order read no longer lists it:
+such a stop can fire on the position a new entry opens and close it behind the
+ledger's back. The periodic audit, while the order stream is healthy, only
+announces such a disagreement and releases a hold once the two agree; it
+places none. Whether an exposure-increasing order may go out at all is
+answered by the stream: it goes while the socket is up and is the one the last
+full reconciliation covered, and is held from a drop until the reconnection
+has been reconciled. A venue without an order stream answers from its last
+audit instead. (A Bybit conditional *limit* order is listed as a plain limit order, so
 it does not hold entries back.) Otherwise
 Ohlryn submits the strategy's request through the normal verified-run,
 explicit-enable, margin/leverage and safety-limit checks. The
@@ -618,31 +641,37 @@ the external quantity as an arbitrary strategy trade.
 
 ### Where a stop loss and a take profit are enforced
 
-`custom_stop_loss` and `custom_take_profit` are asked every tick a position is
-open, with the update context, exactly as a backtest asks them. What differs is
-where the answer is *enforced*. A backtest fills either at the level it
-resolves, having no venue rule of its own; what it does follow is *when* each can
-fire, described below the table. Each has its own `placement`, because a stop
-that must outlive the process and a target that need not are different
-decisions.
+`custom_stop_loss` and `custom_take_profit` are asked once per candle while a
+position is open, with the update context and the new candle's open as the
+rate, exactly as a backtest asks them. Between closes the level they last
+answered is held against the price stream; the callbacks are not asked again
+on a price. What differs from a backtest is where the answer is *enforced*. A
+backtest fills either at the level it resolves, having no venue rule of its
+own; what it does follow is *when* each can fire, described below the table.
+Each has its own `placement`, because a stop that must outlive the process and
+a target that need not are different decisions.
 
 | `placement` | What it does | What it costs |
 |---|---|---|
-| `local` (default) | The driver watches the price and closes at market when the stop is breached, resolved by the same function that resolves a backtest's stop | Protects nothing while the process is down |
-| `venue` | A reduce-only stop order rests at the exchange, replaced when the stop moves | Triggers on the venue's own rule rather than on the price this driver read, so it can fire where a backtest would not |
-| `both` | The venue order as the net that outlives the process, and the local watch for the precise rule. On a local breach the resting order is cancelled first | Two orders' worth of venue traffic, and the two rules can disagree at the edge |
+| `local` (default) | The engine holds the level against every pushed price and closes at market when it is reached, resolved by the same function that resolves a backtest's stop | Protects nothing while the process is down |
+| `venue` | A stop order rests at the exchange, replaced when the stop moves. Whatever quantity the venue holds no live stop for -- while it is being moved, after a refusal, on a venue that holds no conditional order -- the engine watches as it would a `local` one | Triggers on the venue's own rule rather than on the price this engine read, so it can fire where a backtest would not |
+
+`both` -- a venue order and a local watch racing for one quantity -- is no
+longer a placement; a document stating it is refused. A `venue` target on a
+venue that holds no conditional order is watched by the engine as a `local`
+one; `live doctor` and the start-up log say which it is for each strategy.
 
 Outside the strategy's `calendar` nothing about a held position is decided: no
 locally watched stop or target, no exit, no resize, no ladder. A breach while
-the session is shut is acted on at the first tick after it opens. What rests at
-the venue fills there regardless, so a `venue` or `both` stop still protects a
-position across a closed session -- and can fire on a move the strategy never
-trades in. A backtest follows the same rule: it loads no candle outside the
+the session is shut is acted on when the session opens. What rests at the
+venue fills there regardless, so a `venue` stop still protects a position
+across a closed session -- and can fire on a move the strategy never trades
+in. A backtest follows the same rule: it loads no candle outside the
 calendar for a strategy that only watches locally, and for one with a venue
 order it loads the market's candles and fills only that order on them.
 
-A strategy that ranks is asked once per tick, with every candidate that tick
-produced, and the order it returns is the order they are taken in — until the
+A strategy that ranks is asked once per candle, with every candidate that
+candle produced, and the order it returns is the order they are taken in — until the
 open-position cap it declared is reached. The cap counts what the strategy
 holds across every instrument, which is the one question a venue cannot answer:
 it knows the account's positions and not whose they are. An unreached breakout
@@ -663,23 +692,24 @@ the target is resolved against one candle's high and low and then forgotten.
 
 A target may take the position whole or in part: a `TakeProfitRequest` whose
 `percent` is below one, or whose `amount` is below what is held, reduces and
-leaves the rest. The next tick sees the smaller position and asks about the
+leaves the rest. The next close sees the smaller position and asks about the
 level after this one — where a backtest walks the whole ladder inside one
 candle, because its fill is instant and this one is an order that has not
 filled yet.
 
 A stop and a target rest side by side, and moving one does not withdraw the
 other. A stop left resting behind a closed position is the one that opens the
-next one, so a local breach cancels before it closes, and an exit cancels what it
-finds. The orders are reduce-only, which is the second guard on the same thing.
+next one, so the order that closed a position withdraws what was protecting it
+the moment it settles, and a close withdraws what it finds. The orders are
+reduce-only, which is the second guard on the same thing.
 
 Two details are there because a stop that is briefly absent is a stop that was
 not there:
 
-- **A moved stop is placed before the one it replaces is withdrawn.** Cancelling
-  first would leave the position unprotected for a moment, every time the stop
-  moves — which for a trailing stop is every tick. The two halves land on
-  different ticks.
+- **A moved stop's quantity is watched while it is moved.** The old order is
+  withdrawn and confirmed gone before the new one is placed, and for that
+  stretch the engine holds the level itself, closing at market if the price
+  reaches it.
 - **A resting stop is not expired.** An ordinary order that outlives its
   deadline is cancelled, because waiting forever for a fill is not a plan. A
   protective order is the opposite: resting is the plan, and its deadline is a
@@ -687,7 +717,7 @@ not there:
 
 What the run will *not* do is cancel a conditional order it did not place. One
 left by a process whose checkpoint was lost, or placed by hand, is observed at
-startup and on later ticks and left alone — the same stance the ledger takes
+startup and on later audits and left alone — the same stance the ledger takes
 on a position it cannot account for.
 
 ### What the driver runs, and what it refuses
@@ -723,11 +753,11 @@ have identical clocks or resource-cleanup behavior. General capability preflight
 still refuses unsupported requests such as legacy filters.
 
 A parameter schedule is resolved by the same schedule builder as a backtest.
-At each tick the live driver applies the interval covering that instant; after
+At each candle close the live driver applies the interval covering that instant; after
 the declared range ends it holds the last interval that started instead of
 falling back to base parameters. Scheduled keys re-run analysis unless the
 strategy declares them runtime-only. `custom_leverage` cannot be scheduled:
-an order-enabled live run applies account leverage once before its first tick,
+an order-enabled live run applies account leverage once before its first decision,
 so changing the sizing leverage later would make account state and strategy
 arithmetic disagree.
 
@@ -755,7 +785,7 @@ is served from inside the run — and a reader at a distance had to pay for the
 distance twice: once in the write, and again in refusing whatever it could not
 prove the run had not changed underneath it. The API is handed the run's own
 state instead: the document the recorder holds, and the coordinator's own order
-snapshots. Both are as fresh as the tick, and neither can be outrun, so an
+snapshots. Both are as fresh as the last task, and neither can be outrun, so an
 answer of `runtime-updating` no longer exists. What has to survive the process
 — the account baseline a return is measured from — is in `trades.db`.
 
@@ -775,7 +805,7 @@ its sink call succeeds, so a crash between the two redelivers the same
 `event_id` rather than losing it. Anything that must act once per event keys on
 `event_id` rather than counting lines.
 
-`SIGINT` and `SIGTERM` are a normal shutdown: the tick in progress finishes and
+`SIGINT` and `SIGTERM` are a normal shutdown: the task in progress finishes and
 every resource is released in the reverse of the order it was acquired — and
 each step that talks to a network is given a bounded time to finish. What is
 released last is the store and then the directory lock, and those are the two
@@ -1178,11 +1208,25 @@ re-armed or overwritten by this CLI. Preserve and diagnose the bad artifact,
 then deliberately quarantine it; `status` will report `uninitialized` and the
 explicit initialization command above becomes available again.
 
-While entry-halted, the process, strategy ticks, account/order/fill
+While entry-halted, the process, strategy decisions, account/order/fill
 reconciliation and observation continue. `CancelOrder`, logical strategy
 `DECREASE`, and protective submits continue. Strategy-risk `INCREASE`
-`SubmitOrder` commands are suppressed. On every tick the runner converges by
+`SubmitOrder` commands are suppressed. The moment the latch closes -- an
+automatic trip inside the run, or an operator's `safety halt` put through the
+running bot's API -- and once at every start, the runner converges by
 cancelling only its coordinator-owned, non-terminal, logical-increase orders.
+A latch written to the ledger from outside while the bot runs (a CLI with no
+API to reach) is noticed by the run's internal sweep within thirty seconds
+and converged on then.
+
+`ohlryn live safety halt` and `re-arm` go through the running bot when there
+is one: the bot records where its API answers in `api.json` beside its
+runtime state, and the command needs the same operator credentials the API
+does (`WEB_USERNAME`, `WEB_PASSWORD` by default). With no bot running the
+ledger is written directly, as before, and the next start converges. A halt
+the running bot cannot be asked for -- no credentials, no answer, a refusal
+-- is written directly too, and said so; the bot converges on it at its next
+internal sweep (within 30s). A re-arm reopens exposure and is not: it fails.
 Venue `reduceOnly` is not the safety classification: primary strategy decreases
 remain normal signed one-way orders, while only explicit account-level
 protectors set that wire flag. The runner never adopts, cancels or flattens external/manual
@@ -1212,7 +1256,7 @@ successfully routed order command resets only the command-refusal streak. A
 threshold trip latches and never auto-rearms. Omitting a threshold disables
 that trigger; Ohlryn supplies no hidden default. External/unmanaged orders,
 external/manual positions and ledger-versus-venue reconciliation mismatches are
-advisory evidence only: they do not trip safety-control, stop ticks, block
+advisory evidence only: they do not trip safety-control, stop decisions, block
 trading or authorize mutation of shared-account state.
 
 The read-only observation v1 snapshot exposes the public safety state,
@@ -1241,7 +1285,8 @@ compatibility fixture. Later incompatible shapes require a new API version.
 | `orders a read-only run cannot manage` | The checkpoint has live orders and this run cannot cancel them. Their timeouts are not driven until a run with orders enabled takes the directory over |
 | `state: entry-halted` | New exposure is blocked. Read the artifact status, reason and current incident id; fix the cause and re-arm that exact incident deliberately |
 | `artifact: corrupt` or `unreadable` | Exposure remains fail-closed and the CLI will not repair the document to `running`. Preserve and diagnose it before deliberately quarantining it |
-| `strategy <id> failed this tick` | Your strategy raised. Its decision for this tick was lost; the other strategies' decisions and orders in the same tick went on, and the traceback is on the diagnostic stream |
+| `strategy <id> failed to decide (candle)` | Your strategy raised. Its decision for this candle was lost and is asked again inside the candle; the other strategies' decisions and orders in the same round went on, and the traceback is on the diagnostic stream |
+| `internal sweep: ... was due and had no timer` | The run's thirty-second sweep found a moment it should have had a timer for and ran it. Nothing was lost, but it is a scheduling defect worth reporting with the log line |
 | `<command> was refused` | The coordinator or the venue rejected an order command — an expired key, an IP ban, too little margin, a duplicate id. The run continues and **exits non-zero**, because a run whose every command was refused otherwise looks exactly like a quiet one |
 | `publishes no testnet endpoint to ask for` | `venue.testnet` was asked of a connector whose signature cannot take it. Bring a connector that has a rehearsal endpoint — dropping the line instead points the run at the live endpoint |
 | `accepted venue.testnet and reports it is not on a testnet endpoint` | The connector took the argument and did not act on it. That is its defect to fix, not yours to work around |
@@ -1318,10 +1363,10 @@ Being honest about the edge of the evidence is part of the contract:
   venue reports about orders it recovered, so its checkpoint and event log
   stay honest — but no timeout expires and no cancellation is requested until
   a run with orders enabled takes the runtime directory over. That honesty
-  costs one venue read per open order per tick, with no backoff, so a
-  read-only run left over an order book on a short interval spends a real
-  request budget. Lengthen `tick_interval_seconds` for a long watch.
-- **Account evidence runs on its own clock, not on the tick's.** Every run
+  costs one venue read per open order each time one comes due, with no
+  backoff, so a read-only run left over a busy order book spends a real
+  request budget.
+- **Account evidence runs on its own clock.** Every run
   calls the connector's `get_positions` once at startup and then once per
   `account_audit_interval_seconds`; `get_open_orders` follows the same cadence
   while no healthy order stream is connected, and otherwise every
@@ -1356,11 +1401,11 @@ Being honest about the edge of the evidence is part of the contract:
   not read from an instrument registry.
 - **A read-only run does not set venue leverage or margin mode.** An
   order-enabled run assures margin mode and then sets leverage before recovery
-  and the first tick. Bybit only verifies the account mode and refuses startup
+  and the first decision. Bybit only verifies the account mode and refuses startup
   on a mismatch or unavailable evidence; it never changes that mode automatically.
 - **A simulated fill is instant and a real one is not.** A decision that would
-  open and close inside one backtest candle opens here and closes on a later
-  tick, once the position it would close exists.
+  open and close inside one backtest candle opens here and closes at a later
+  candle, once the position it would close exists.
 - **`live.safety_limits` are order ceilings, not a circuit breaker.**
   `max_notional` and `max_open_positions` refuse exposure-increasing orders and
   increment durable limit evidence. They do not stop the process, define a
@@ -1374,9 +1419,9 @@ Being honest about the edge of the evidence is part of the contract:
   strategy's position is what its own fills built, so something the venue holds
   that no strategy accounts for shows up as a disagreement between the sum and
   the venue. The run reports it at startup and whenever it changes at runtime.
-  The disagreement does not stop ticks or orders that take risk off, though it
-  holds back exposure-increasing orders on that symbol until a later audit
-  matches it: adopting the venue's
+  The disagreement does not stop decisions or orders that take risk off, though
+  a full reconciliation holds back exposure-increasing orders on that symbol
+  until a later read matches it: adopting the venue's
   number would attribute someone's position to whichever strategy touched it
   next, while overriding it would trade against a book that does not exist.
 - **Venue cost history has a hard edge.** A worker or backfill cannot reconstruct
@@ -1394,7 +1439,7 @@ Being honest about the edge of the evidence is part of the contract:
   candle at the venue boundary. That budget is what the *first* read of a
   series costs; every read after it asks only for the intervals that have
   closed since, so a long-lived run pays the declared window once per series
-  rather than once per tick. A backtest that starts at its first candle walks
+  rather than once per decision. A backtest that starts at its first candle walks
   the whole window regardless, so a depth declared smaller than a strategy's
   real lookback can leave an indicator empty only in live -- or in a backtest
   that starts later, such as a reference restarted from a flat point. `live

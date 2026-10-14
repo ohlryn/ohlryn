@@ -69,7 +69,6 @@
       "required": ["directory"],
       "properties": {
         "directory": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/nonBlankString"},
-        "tick_interval_seconds": {"type": "number", "exclusiveMinimum": 0},
         "account_audit_interval_seconds": {
           "type": "number",
           "exclusiveMinimum": 0,

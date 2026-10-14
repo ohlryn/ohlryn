@@ -311,6 +311,8 @@ class KisUsStockClient(IExchange):
     #: venue, the ticker, a quantity and a price, and the only identifier that
     #: comes back out is the venue's own ``ODNO``.
     CLIENT_ORDER_ID_SUPPORTED = False
+    #: KIS takes limit orders only; a stop or a target is watched by the engine.
+    CONDITIONAL_ORDERS_SUPPORTED = False
 
     #: Every market this connector reads settles in this one currency, which
     #: is what lets the balance sum rather than merely list.

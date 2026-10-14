@@ -23,8 +23,8 @@ from test_live_runner import _enabled_config
 
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
+from ohlryn.application.live.handler import CancelOrder
 from ohlryn.application.live.runner import LiveApplication
-from ohlryn.application.live.tick import CancelOrder
 from ohlryn.live import InstrumentSymbols, OrderStatus, SystemClock
 from ohlryn.live._order_identity import new_grid_order_id
 from ohlryn.models.trade import OrderType
@@ -193,7 +193,7 @@ async def test_an_unowned_conditional_order_does_not_hold_back_cancelling_own_gr
         compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
         clock=SystemClock(),
     )
-    application._exposure_reconciliation_ready = True
+    application._audit_ok = True
     application._unowned_conditionals[(PAIR, "someone", "venue-1")] = SimpleNamespace(
         symbol=PAIR, type=OrderType.STOP_MARKET
     )

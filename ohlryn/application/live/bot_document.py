@@ -156,7 +156,6 @@ def assemble_bot_document(
         runtime_directory = Path(str(server.root)) / bot.runtime_id
     runtime: dict[str, Any] = {
         "directory": str(runtime_directory),
-        "tick_interval_seconds": 5,
         "orders": "enabled",
     }
     if bot.notifications != "none":

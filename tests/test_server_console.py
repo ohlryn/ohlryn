@@ -53,7 +53,7 @@ def bot_document(root, workspace) -> dict:
         "mark_policy": {"policy": "position_worst"},
         "liquidation_policy": {"maintenance_margin_rate": 0.01},
         "data": {"exchange": "binance"},
-        "runtime": {"directory": str(root), "tick_interval_seconds": 5.0, "orders": "disabled"},
+        "runtime": {"directory": str(root), "orders": "disabled"},
         "strategies": [
             {
                 "id": "fixture",
@@ -88,11 +88,12 @@ async def runtime(tmp_path):
     SqliteTradeStore(root / "trades.db").close()
     recorder = RuntimeObservationRecorder()
     await recorder.started(
-        at=now - timedelta(seconds=20), orders_enabled=False, tick_interval_seconds=5
+        at=now - timedelta(seconds=20), orders_enabled=False, heartbeat_interval_seconds=30
     )
     await recorder.running(at=now)
-    await recorder.tick_started(at=now)
-    await recorder.tick_completed(at=now, counters=RunCounters())
+    await recorder.update_started(at=now)
+    await recorder.update_completed(at=now, counters=RunCounters())
+    await recorder.heartbeat(at=now, counters=RunCounters())
     # What the run is holding. The engine no longer writes these to the runtime
     # directory -- the reader stands beside the run instead of at a distance --
     # so a test that builds the surface has to stand where the run would.
@@ -265,12 +266,13 @@ async def test_dashboard_says_which_order_mode_the_process_runs_in(runtime):
     await paper.started(
         at=now - timedelta(seconds=20),
         orders_enabled=True,
-        tick_interval_seconds=5,
+        heartbeat_interval_seconds=30,
         order_mode="paper",
     )
     await paper.running(at=now)
-    await paper.tick_started(at=now)
-    await paper.tick_completed(at=now, counters=RunCounters())
+    await paper.update_started(at=now)
+    await paper.update_completed(at=now, counters=RunCounters())
+    await paper.heartbeat(at=now, counters=RunCounters())
     _SOURCES["recorder"] = paper
     resting(path.parent / "runtime")
     async with client_for(path) as client:
@@ -295,9 +297,9 @@ async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(r
 
     path, root, now = runtime
     recorder = observing(root)
-    await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=now, orders_enabled=False, heartbeat_interval_seconds=30)
     await recorder.running(at=now)
-    await recorder.tick_started(at=now)
+    await recorder.update_started(at=now)
     async with client_for(path) as client:
         response = await client.get("/api/v1/console/bots")
         assert response.status_code == 200, response.text
@@ -306,7 +308,8 @@ async def test_dashboard_reports_positions_through_a_tick_rather_than_blanking(r
         assert result["bots"][0]["position_side"] is None
         during = result["open_position_count"]
         assert during == 0
-        await recorder.tick_completed(at=now, counters=RunCounters())
+        await recorder.update_completed(at=now, counters=RunCounters())
+        await recorder.heartbeat(at=now, counters=RunCounters())
         settled = (await client.get("/api/v1/console/bots")).json()
         # 틱이 끝났다고 답이 달라지지 않는다 — 둘 다 같은 관측을 읽었다.
         assert settled["open_position_count"] == during
@@ -851,10 +854,13 @@ async def test_stale_or_missing_runtime_never_looks_empty_and_healthy(runtime):
     path, root, now = runtime
     # A run whose last completed tick is an hour behind its own cadence.
     stale = observing(root)
-    await stale.started(at=now - timedelta(hours=2), orders_enabled=False, tick_interval_seconds=5)
+    await stale.started(
+        at=now - timedelta(hours=2), orders_enabled=False, heartbeat_interval_seconds=30
+    )
     await stale.running(at=now - timedelta(hours=1))
-    await stale.tick_started(at=now - timedelta(hours=1))
-    await stale.tick_completed(at=now - timedelta(hours=1), counters=RunCounters())
+    await stale.update_started(at=now - timedelta(hours=1))
+    await stale.update_completed(at=now - timedelta(hours=1), counters=RunCounters())
+    await stale.heartbeat(at=now - timedelta(hours=1), counters=RunCounters())
     async with client_for(path) as client:
         response = await client.get("/api/v1/console/bots")
         assert response.status_code == 503
@@ -1079,9 +1085,9 @@ async def test_pause_projection_uses_only_the_public_control_reader(runtime, mon
     path, root, now = runtime
     if updating:
         recorder = observing(root)
-        await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+        await recorder.started(at=now, orders_enabled=False, heartbeat_interval_seconds=30)
         await recorder.running(at=now)
-        await recorder.tick_started(at=now)
+        await recorder.update_started(at=now)
     module = ModuleType("ohlryn.application.live.control")
 
     def read_control_status(runtime_directory):
@@ -1709,9 +1715,9 @@ async def test_the_ledger_stays_readable_while_a_tick_is_in_flight(runtime, oper
     await publish_market(root, now)
 
     recorder = observing(root)
-    await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=now, orders_enabled=False, heartbeat_interval_seconds=30)
     await recorder.running(at=now)
-    await recorder.tick_started(at=now)  # 이 시점부터 status는 `updating`이다
+    await recorder.update_started(at=now)  # 이 시점부터 status는 `updating`이다
 
     async with client_for(path) as client:
         trades = await client.get("/api/v1/console/trades")
@@ -1734,7 +1740,7 @@ async def test_a_stopped_run_can_still_show_what_it_traded(runtime, operator_rea
     await fill_trade(root, now, close=True)
 
     recorder = observing(root)
-    await recorder.started(at=now, orders_enabled=False, tick_interval_seconds=5)
+    await recorder.started(at=now, orders_enabled=False, heartbeat_interval_seconds=30)
     await recorder.running(at=now)
     from ohlryn.application.live.observation import RunCounters
 

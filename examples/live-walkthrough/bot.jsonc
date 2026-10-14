@@ -45,10 +45,9 @@
   // The process. A simulation has none of this.
   "runtime": {
     "directory": "runtime",
-    "tick_interval_seconds": 1,
-    // The tick is a clock; the audit is a REST cost. They are separate because
-    // they answer different questions. A second here keeps the walkthrough's
-    // output legible; a live run wants the default, which is a minute.
+    // How often the account is audited against the venue, a REST cost. A
+    // second here keeps the walkthrough's output legible; a live run wants
+    // the default, which is a minute.
     "account_audit_interval_seconds": 1,
     "orders": "disabled",
     // Omitted thresholds disable automatic trips; safety is still explicitly

@@ -582,6 +582,7 @@ class BaseStreamManager(ABC):
         self.secret_key = secret_key
         self._subscription_retry_counts: dict[str, int] = {}
         self._last_health_check: float = 0
+        self._connection_listeners: list[Callable[[int], None]] = []
 
     # ---- lifecycle -------------------------------------------------------
 
@@ -671,6 +672,26 @@ class BaseStreamManager(ABC):
 
         return self.connection_manager.connection_epoch
 
+    def add_connection_listener(self, callback: Callable[[int], None]) -> None:
+        """Be told, with the socket count, each time a dropped socket comes back.
+
+        Synchronous and never awaited by the loop that calls it: a listener
+        records that the gap exists, and whatever reconciles it runs on its
+        own. The first connection is not announced -- the run audits before
+        it starts -- only the ones that replace a socket that dropped.
+        """
+
+        if callback not in self._connection_listeners:
+            self._connection_listeners.append(callback)
+
+    def _announce_reconnection(self) -> None:
+        epoch = self.connection_manager.connection_epoch
+        for listener in tuple(self._connection_listeners):
+            try:
+                listener(epoch)
+            except Exception:
+                logger.exception("a connection listener failed")
+
     @property
     def connected(self) -> bool:
         """Whether a socket is up now and this manager still means to keep one.
@@ -746,6 +767,7 @@ class BaseStreamManager(ABC):
                             if await self._on_reconnect():
                                 await self._restore_subscriptions()
                                 reconnect_failures = 0
+                                self._announce_reconnection()
                             else:
                                 logger.warning("post-reconnect setup failed, retrying")
                                 reconnected = False

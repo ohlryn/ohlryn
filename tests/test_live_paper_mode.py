@@ -375,7 +375,7 @@ async def test_the_process_observation_carries_the_mode() -> None:
     await recorder.started(
         at=datetime(2026, 10, 10, tzinfo=UTC),
         orders_enabled=True,
-        tick_interval_seconds=5,
+        heartbeat_interval_seconds=30,
         order_mode="paper",
     )
     observed = recorder.observation()
@@ -388,7 +388,7 @@ async def test_the_process_observation_carries_the_mode() -> None:
         await RuntimeObservationRecorder().started(
             at=datetime(2026, 10, 10, tzinfo=UTC),
             orders_enabled=False,
-            tick_interval_seconds=5,
+            heartbeat_interval_seconds=30,
             order_mode="paper",
         )
 
@@ -402,7 +402,7 @@ def test_telegram_marks_every_message_of_a_paper_run(tmp_path: Path, telegram) -
 
     config = write_paper_bot(tmp_path, runtime={"notifier": SETTINGS})
 
-    assert main(["live", "run", "--config", str(config), "--max-ticks", "0"]) == 0
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
 
     texts = [item["text"] for item in telegram.payloads]
     assert texts == [

@@ -86,8 +86,7 @@
     "protectivePlacement": {
       "enum": [
         "local",
-        "venue",
-        "both"
+        "venue"
       ]
     },
     "credentialEnvRefs": {

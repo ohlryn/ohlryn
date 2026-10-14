@@ -20,11 +20,11 @@
     "value": {
       "status": "running",
       "started_at": "2026-08-27T05:29:00Z",
-      "last_tick_at": "2026-08-27T05:29:55Z",
+      "last_heartbeat_at": "2026-08-27T05:29:55Z",
       "stopped_at": null,
       "orders_enabled": false,
-      "tick_interval_seconds": 5.0,
-      "ticks": 12,
+      "heartbeat_interval_seconds": 30.0,
+      "heartbeats": 2,
       "order_mode": "disabled"
     }
   },

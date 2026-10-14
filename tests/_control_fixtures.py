@@ -15,10 +15,10 @@ from _execution_doubles import MemoryRepository, NullEventSink
 from ohlryn.application.live.control import ControlStore
 from ohlryn.application.live.control_runner import OperatorControl
 from ohlryn.application.live.decrease_admission import StrategyDecreaseAdmission
+from ohlryn.application.live.handler import LiveContext, LiveOrderBook
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.runner import LiveApplication
 from ohlryn.application.live.safety import LedgerSafetyRepository
-from ohlryn.application.live.tick import LiveContext, LiveOrderBook
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     ExchangeOrder,

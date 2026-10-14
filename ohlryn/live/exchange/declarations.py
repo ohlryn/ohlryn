@@ -134,6 +134,10 @@ class VenueDeclarations:
     #: Facilities -- these change what this framework does, and forbid nothing.
     instrument_catalog_supported: bool
     client_order_id_supported: bool
+    #: Whether the venue holds a conditional order -- a stop-market, a
+    #: take-profit-market -- on its own book. Where it cannot, a ``venue``
+    #: placement is carried out by the engine watching the price instead.
+    conditional_orders_supported: bool
 
     #: Constraints -- each one is some run, order or binding being turned away.
     max_account_leverage: int | float | None
@@ -170,6 +174,7 @@ class VenueDeclarations:
             margin_supported=_boolean(venue, "MARGIN_SUPPORTED", True),
             short_selling_supported=_boolean(venue, "SHORT_SELLING_SUPPORTED", True),
             client_order_id_supported=_boolean(venue, "CLIENT_ORDER_ID_SUPPORTED", True),
+            conditional_orders_supported=_boolean(venue, "CONDITIONAL_ORDERS_SUPPORTED", True),
         )
 
 

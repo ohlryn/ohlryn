@@ -329,7 +329,7 @@ adjustment·grid·ranking·order 콜백을 실행합니다. filter 그룹은 미
 인스턴스 preflight를 적용합니다. inline `parameter_schedule`과 전략의
 `param_schedule`을 모두 지원하며, live는 현재 구간을 적용하고 범위가 끝난 뒤
 마지막 구간을 유지합니다. scheduled key는 전략 parameter contract를 만족해야
-하며, venue leverage는 첫 tick 전에 설정하므로 live의 `custom_leverage`
+하며, venue leverage는 첫 판단 전에 설정하므로 live의 `custom_leverage`
 schedule은 거부합니다. manifest도 같은 콜백 목록을 진술합니다. 두 runtime은
 `ohlryn.strategy.analyze_signals`를 공유합니다. backtest는 전체 실행 frame에서
 causal column을 준비하고 live는 닫힌 prefix를 분석하며, 진입 lead 구간에서는

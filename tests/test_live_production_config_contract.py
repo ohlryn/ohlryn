@@ -264,7 +264,7 @@ async def test_the_production_fixture_reaches_runtime_and_wire_without_semantic_
     driver.resolve_instrument_universe(catalog, now=now)
 
     await driver.start(context)
-    commands = await driver.on_tick(context)
+    commands = await driver.on_candle_close(context)
     for command in commands:
         await coordinator.submit(command.intent)
     await driver.stop()
@@ -358,7 +358,7 @@ async def test_mixed_policies_reach_distinct_strategy_orders_on_one_account(
     commands = []
     for driver in composition.strategies:
         await driver.start(context)
-        strategy_commands = await driver.on_tick(context)
+        strategy_commands = await driver.on_candle_close(context)
         commands.extend(strategy_commands)
         for command in strategy_commands:
             await coordinator.submit(command.intent)
@@ -450,8 +450,8 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
     )
 
     await driver.start(context)
-    await driver.on_tick(context)
-    await driver.on_tick(context)
+    await driver.on_candle_close(context)
+    await driver.on_candle_close(context)
 
     # Both legacy declarations are below the common 1000-bar target. The
     # venue page limit is 1000; a leading shortfall is reported, not refused.

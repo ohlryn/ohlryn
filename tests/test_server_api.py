@@ -256,7 +256,7 @@ def test_safety_incident_changes_the_v1_revision_without_adding_a_write_route(tm
     runtime.mkdir()
     recorder = RuntimeObservationRecorder(run_id="safety-run")
     at = datetime(2026, 8, 27, 5, 30, tzinfo=UTC)
-    asyncio.run(recorder.started(at=at, orders_enabled=True, tick_interval_seconds=5))
+    asyncio.run(recorder.started(at=at, orders_enabled=True, heartbeat_interval_seconds=30))
     asyncio.run(recorder.running(at=at))
     safety = LedgerSafetyRepository(runtime)
     asyncio.run(safety.rearm(UNINITIALIZED_INCIDENT_ID))

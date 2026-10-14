@@ -48,7 +48,6 @@ BOT: dict[str, Any] = {
     "data": {"exchange": "demo"},
     "runtime": {
         "directory": "runtime",
-        "tick_interval_seconds": 0.001,
         "orders": "disabled",
     },
     "strategies": [
@@ -92,6 +91,7 @@ def with_strategy(**changes: Any) -> dict[str, Any]:
         "verified_run",
         "stop_loss",
         "take_profit",
+        "entry_target",
         "entry_lead_seconds",
         "execution_policy",
     }

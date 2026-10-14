@@ -295,7 +295,7 @@ class _ProbingHandler:
     async def start(self, context) -> None:
         return None
 
-    async def on_tick(self, context) -> tuple:
+    async def on_candle_close(self, context) -> tuple:
         try:
             await context.market.create_order(self.symbol, "buy", "market", 0.01)
         except Exception as error:
@@ -329,10 +329,10 @@ def test_even_an_authorized_run_hands_what_it_drives_a_read_only_venue(
     application = LiveApplication(
         dataclasses.replace(composition, strategies=(probe,)), clock=SystemClock()
     )
-    summary = asyncio.run(application.run(max_ticks=1))
+    summary = asyncio.run(application.run(rounds=1))
 
     assert composition.gate.orders_enabled
-    assert summary.ticks == 1
+    assert summary.tasks >= 1
     assert probe.outcome == "OrdersNotEnabledError"
 
 

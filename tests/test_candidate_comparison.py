@@ -77,7 +77,6 @@ def _candidate_into(store: Path, build_root: Path, *, stake_amount: float) -> di
         source = project(root / "project", engine.path)
         runtime = {
             "directory": str(_runtime_directory(root)),
-            "tick_interval_seconds": 1,
             "orders": "disabled",
         }
         write_split_bot(
@@ -124,7 +123,6 @@ def _manifest(tmp_path: Path, store: Path, candidate: dict) -> Path:
         live_name="live-a.jsonc",
         runtime={
             "directory": str(_runtime_directory(tmp_path)),
-            "tick_interval_seconds": 1,
             "orders": "disabled",
         },
     )

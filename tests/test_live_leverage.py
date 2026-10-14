@@ -5,8 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from ohlryn.application.live.handler import LiveContext
 from ohlryn.application.live.position_ledger import LivePositionLedger
-from ohlryn.application.live.tick import LiveContext
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import InstrumentSymbols, OrderIntent, OrderSide
 from ohlryn.models.trade import OrderType
@@ -305,9 +305,9 @@ async def test_an_unprojected_fill_never_refuses_an_entry_that_changes_no_levera
     """
     from _control_fixtures import setup_control
 
+    from ohlryn.application.live.handler import SubmitOrder
     from ohlryn.application.live.leverage import LeverageAdmission
     from ohlryn.application.live.runner import LiveApplication
-    from ohlryn.application.live.tick import SubmitOrder
 
     store, _, venue, coordinator, decrease, context, _, control = await setup_control(tmp_path)
     try:

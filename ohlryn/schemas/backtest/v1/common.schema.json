@@ -119,8 +119,9 @@
           "additionalProperties": false
         },
         "verified_run": {"$ref": "#/$defs/nonBlankString"},
-        "stop_loss": {"enum": ["local", "venue", "both"]},
-        "take_profit": {"enum": ["local", "venue", "both"]},
+        "stop_loss": {"enum": ["local", "venue"]},
+        "take_profit": {"enum": ["local", "venue"]},
+        "entry_target": {"enum": ["local", "venue"]},
         "entry_lead_seconds": {"type": "number", "minimum": 0},
         "execution_policy": {"$ref": "#/$defs/strategyExecutionPolicy"}
       },
@@ -166,6 +167,7 @@
           {"required": ["verified_run"]},
           {"required": ["stop_loss"]},
           {"required": ["take_profit"]},
+          {"required": ["entry_target"]},
           {"required": ["entry_lead_seconds"]},
           {"required": ["execution_policy"]}
         ]

@@ -393,7 +393,7 @@ def test_a_calendar_this_engine_does_not_ship_is_refused_while_it_is_read(
         _resolved(tmp_path, calendar="tokyo_lunch")
 
 
-@pytest.mark.parametrize("placement", ["local", "venue", "both"])
+@pytest.mark.parametrize("placement", ["local", "venue"])
 @pytest.mark.parametrize("field", ["stop_loss", "take_profit"])
 def test_where_protection_is_enforced_is_stated_by_the_strategy_config(
     tmp_path: Path, placement: str, field: str

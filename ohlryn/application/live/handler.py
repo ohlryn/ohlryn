@@ -1,9 +1,11 @@
-"""What one tick is: what it hands over, and what it may ask for back.
+"""What the runner hands a strategy handler, and what it may ask for back.
 
 The runner owns the process -- the lock, the venue, the coordinator, the order
-gate, the checkpoint, the cadence -- and knows nothing about strategies. Once
-per tick it hands a :class:`LiveContext` to a :class:`TickHandler` and routes
-whatever commands come back through the coordinator.
+gate, the checkpoint, the schedule -- and knows nothing about strategies. At
+each moment it keeps for a handler -- a candle closing, a lead window opening,
+a price pushed, an order settling -- it hands a :class:`LiveContext` to a
+:class:`LiveHandler` and routes whatever commands come back through the
+coordinator.
 
 That seam is internal. There is exactly one handler in this package, the live
 strategy driver, and exactly one contract a strategy author writes against,
@@ -106,7 +108,7 @@ class LiveOrderBook:
 
 @dataclass(frozen=True, slots=True)
 class LiveContext:
-    """Everything one tick hands a strategy.
+    """Everything one call hands a strategy.
 
     ``market`` is always the read-only venue view, even on a run that has been
     authorized to trade: order writes belong to the coordinator, which owns
@@ -128,8 +130,8 @@ class LiveContext:
     ledger: LivePositionLedger
 
 
-class TickHandler(Protocol):
-    """Whatever the runner asks once per tick, and how it is bracketed."""
+class LiveHandler(Protocol):
+    """Whatever the runner asks at the moments it keeps, and how it is bracketed."""
 
     strategy_id: str
 
@@ -163,11 +165,15 @@ class TickHandler(Protocol):
         ...
 
     async def start(self, context: LiveContext) -> None:
-        """Prepare for the first tick. Raising here refuses the whole run."""
+        """Prepare for the first decision. Raising here refuses the whole run."""
         ...
 
-    async def on_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
-        """Decide what this tick wants done. Returning nothing is normal."""
+    async def on_candle_close(self, context: LiveContext) -> Sequence[OrderCommand]:
+        """Decide what the latest closed candle wants done. Returning nothing is normal."""
+        ...
+
+    def next_decision_at(self, context: LiveContext, now: datetime) -> datetime:
+        """When ``on_candle_close`` is next due: the next close, or sooner for a retry."""
         ...
 
     async def stop(self) -> None:
@@ -177,15 +183,18 @@ class TickHandler(Protocol):
 
 __all__ = [
     "CancelOrder",
+    "LeadingHandler",
     "LiveContext",
+    "LiveHandler",
     "LiveOrderBook",
-    "TickHandler",
     "OrderCommand",
+    "PortfolioHandler",
+    "ProtectingHandler",
     "SubmitOrder",
 ]
 
 
-class PortfolioTickHandler(TickHandler, Protocol):
+class PortfolioHandler(LiveHandler, Protocol):
     """Internal runner resume seam; strategy authors still implement IStrategy."""
 
     def portfolio_resume_token(self) -> tuple[Any, ...]: ...
@@ -193,9 +202,17 @@ class PortfolioTickHandler(TickHandler, Protocol):
     async def resume_portfolio(self, context: LiveContext) -> Sequence[OrderCommand]: ...
 
 
-class ProtectingTickHandler(TickHandler, Protocol):
+class ProtectingHandler(LiveHandler, Protocol):
     """Internal runner seam for the stop and target of a position that has just grown."""
 
     async def protect_position(
         self, context: LiveContext, symbol: str
     ) -> Sequence[OrderCommand]: ...
+
+
+class LeadingHandler(LiveHandler, Protocol):
+    """Internal runner seam for a strategy that decides its entries ahead of the close."""
+
+    def next_lead_at(self, now: datetime) -> datetime | None: ...
+
+    async def on_lead(self, context: LiveContext) -> Sequence[OrderCommand]: ...

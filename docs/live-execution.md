@@ -89,6 +89,60 @@ venue quantity, status, fills, and fees remain authoritative.
 | [Bybit private Execution stream](https://bybit-exchange.github.io/docs/v5/websocket/private/execution) | one message may contain multiple executions; `execId`, `execQty`, and `seq` remain optional connector evidence rather than application ledger keys |
 | [Bybit private Position stream](https://bybit-exchange.github.io/docs/v5/websocket/private/position) and [V5 changelog](https://bybit-exchange.github.io/docs/changelog/v5) | position pushes use an array of symbol-bearing rows; newly added optional fields remain safe to ignore |
 
+## Timers, events and the queue
+
+A live run has no periodic tick. Everything with a moment of its own is a
+timer set for exactly that moment, everything without one arrives as an
+event, and all of them go through one serial queue (`application/live/schedule.py`).
+The queue runs one task at a time and picks the most urgent of what is due
+after each: what takes risk off first (a stop the price reached, a safety
+halt to converge on, a fill to protect), then what settles an order (a pushed
+update, a deadline, an operator's command), then a strategy's decision, then
+bookkeeping. A task that is due waits for at most the one task already
+running. Deciding stays concurrent *inside* a task -- strategies whose
+candles close together read and decide side by side and submit one at a time
+-- only the tasks are serial.
+
+| Moment | Timer or event | What runs |
+|---|---|---|
+| A strategy's candle closes | timer, a second after the boundary, per strategy, coalesced across strategies due together | the closed candle: the stop refreshed, resize, exit signal, `custom_exit`, entry, ladder, target -- the backtest's order; the management callbacks at the new candle's open |
+| `entry_lead_seconds` before a close | timer, per leading strategy | that strategy's entries only, on the candle still forming |
+| A decision could not be reached (the closed bar not published yet, a read failed) | timer, 1s doubling to 30s, inside the candle | the same close again |
+| A refused entry's wait is over (#391: 1min doubling to 30min) | timer, per instrument | the same close again, which places the retry |
+| An order's deadline, a cancellation's confirmation, an unacknowledged submission's look, a buffered update's expiry, the outbox's retry, a retired order's removal | one timer at `coordinator.next_due_at()`, reset after every change the run makes or hears | `coordinator.tick()` |
+| A price the venue pushed | event, coalesced, at least 250ms apart; and a timer every 5s regardless -- the watch itself on a venue that pushes none, a safety net under a stream (it reads the cached price and costs no request) | the registered local stops, targets and breakout levels, and the venue-stop quantity the venue has not confirmed, held against the price; no callback |
+| An order update the venue pushed | event, in arrival order | applied through the coordinator, then whatever was waiting on it: a deferred decrease, an operator command, the owner strategy's ladder or decrease retry, `after_close_position`, withdrawal of what protected a position that ended |
+| An entry or increase fill reached the ledger | event | `protect_position`: the stop and target registered at once |
+| A portfolio rebalance fill | event | the portfolio target carried on |
+| The order stream came back on a new socket | event | every open order looked up, then a full account reconciliation; exposure-increasing orders are held until it completes |
+| The safety latch closed | event, from the automatic trip or the operator API | resting entry orders cancelled |
+| An operator command arrived | run now through the queue, in the request | the command |
+| `account_audit_interval_seconds` | timer, held past a lead window when routine | the account and the order book read; observation only while the stream is healthy |
+| The monitor's cadence (`stream_safety_net_seconds` while the stream is healthy, a minute otherwise) | timer | the screen's balance and quotes, the strategies' sizing capital, the capital history |
+| A dynamic universe's `refresh_interval_seconds` | timer, per strategy | the catalog re-read |
+| Every 30 seconds | timer | the internal sweep: a heartbeat for the observation API, and a look for any moment above that has no timer -- run then, with a warning and an alert, and counted |
+
+The sweep asks the venue nothing. A healthy run finds nothing on any cadence;
+what it finds is a defect in the run's own scheduling, which is why it is a
+constant rather than a setting.
+
+**Whether an order that adds exposure may go out** is answered by the order
+stream: it goes while the socket is up and is the one the last full
+reconciliation covered, and is held from a drop until the reconnection has
+been reconciled. A venue without an order stream answers from its last
+account audit. Orders that take risk off are never held for this.
+
+**The periodic audit is observation.** While the stream is healthy it reports
+a disagreement -- in the log, to the notifier, as reconciliation evidence --
+and releases a hold once the two agree; the holds themselves are placed by a
+full reconciliation, at startup and after a reconnection. While the stream is
+down or absent the audit is the run's picture of the venue again and holds as
+before.
+
+Each decision is timed -- when it was scheduled, started, decided and
+submitted, per strategy and trigger -- in the log and in the operator
+document's `schedule` section, beside the timers the run currently keeps.
+
 ## Order identity and state
 
 An `OrderIntent` is one semantic attempt with an explicit `client_order_id`.
@@ -219,7 +273,8 @@ A cancel response is only a transport acknowledgement. `cancel()` enters
 until REST or WebSocket confirms a terminal status.
 
 If a process stops after checkpointing `CANCEL_PENDING` but before transport,
-or if the connector exhausts its own transport retry, a later `tick()` queries
+or if the connector exhausts its own transport retry, `tick()` -- run by the
+run's timer at the coordinator's next due moment -- queries
 the order and reissues cancellation when it is still open. This repeats the
 same cancel command; it is not a replacement order.
 
@@ -248,7 +303,7 @@ Limit, resting, and conditional orders, and venues that carry no client order
 ID, are never closed this way.
 Startup recovery and the audit after an order-stream reconnection leave an
 order of this shape open when the venue denies it, instead of refusing to run:
-refusing would also stop the tick loop that closes it, so a process restarted
+refusing would also stop the timer that closes it, so a process restarted
 into one would never start again. Every other missing managed order still stops
 startup.
 
@@ -277,7 +332,7 @@ no ratio is used, so a partial reduce of a large holding stays partial and an
 operator `manual_reduce` follows the same rule. A decrease below the minimum
 quantity is not sent at all: it is reported once and the call returns without
 an order, because sent it is refused and the driver asks again under a new id
-every tick, which a refusal threshold would turn into a bot-wide halt. One
+every decision, which a refusal threshold would turn into a bot-wide halt. One
 below only the minimum order value goes `reduce_only=true` when the account
 holds at least that much on the side it closes — Binance exempts reduce-only
 orders from MIN_NOTIONAL and Bybit exempts closing orders from its minimum
@@ -304,9 +359,9 @@ Any managed decrease fill still present in the coordinator delivery outbox is
 also a deferred dependency, so a terminal status cannot release stale ledger
 ownership after a projection failure. A later coordinator tick retries that
 local durable outbox without polling the terminal order. When every pending
-fill projection for the order is acknowledged, the tick reports the order
+fill projection for the order is acknowledged, the call reports the order
 through its existing changed-order result so admission resumes the latest
-owned remainder in the same tick. A tick with no pending outbox adds neither a
+owned remainder in the same call. A call with no pending outbox adds neither a
 network round trip nor a checkpoint write.
 
 The private order WebSocket is the immediate path. Duplicate and out-of-order
@@ -433,12 +488,12 @@ one candle cache and every driven strategy subscribes to it, so a series is
 keyed by instrument and timeframe rather than by strategy.
 
 - **One read per series.** A read in flight is joined rather than repeated, and
-  a read that succeeded during this tick counts for every strategy. Inside an
-  entry lead window a series is still read once per tick; outside it, once per
-  candle once the candle before it is held, as before.
+  a read that succeeded for this moment counts for every strategy. Inside an
+  entry lead window a series is read for every lead decision; outside it, once
+  per candle once the candle before it is held.
 - **Failures are not kept.** Every strategy waiting on a read that failed sees
   the failure, and the next request asks the venue again. One strategy giving
-  up -- a cancelled or timed-out tick -- does not cancel a read another
+  up -- a cancelled or timed-out decision -- does not cancel a read another
   strategy is waiting on.
 - **History.** The first read and the retention of a series follow the longest
   history any strategy reading it declared. Each strategy reads the window it
@@ -452,7 +507,7 @@ keyed by instrument and timeframe rather than by strategy.
   universe drops an instrument releases it; the series, its candles and its
   refresh cursor stay while another strategy reads it.
 - **Snapshots.** Each strategy fixes what it reads when its receive step ends --
-  after the tick's reads, and again after an instrument's own retry -- so a
+  after the decision's reads, and again after an instrument's own retry -- so a
   decision never reads one timeframe as it was received and another as a
   different strategy fetched it since.
 - **One bound.** At most 8 candle reads are in flight for the whole run, not
@@ -467,9 +522,10 @@ of read-only candle columns.
 
 ## Strategies decide side by side
 
-A tick asks every strategy at once. Reading candles and deciding do not wait on
-another strategy's reads, decision or orders, so the last strategy in a bot no
-longer decides after every other one has read, decided and submitted.
+A candle close asks every strategy whose candle closed at once. Reading
+candles and deciding do not wait on another strategy's reads, decision or
+orders, so the last strategy in a bot does not decide after every other one
+has read, decided and submitted.
 
 Submitting is one strategy at a time, in the order decisions end. The gate an
 order passes -- account limits, leverage on the same instrument, the safety
@@ -478,16 +534,16 @@ asked for, so each strategy's orders go through it after the previous
 strategy's, and that strategy's fills are protected before the next one's
 orders are let in. A strategy whose decision ends first does not wait for the
 slowest one. When an account limit is nearly full, which strategy gets in first
-therefore depends on how fast each decided that tick, where a backtest walks
+therefore depends on how fast each decided that close, where a backtest walks
 strategies in a fixed order.
 
 One strategy failing to decide costs only its own orders. A submission that
 breaks -- including submitting the stop for the fills it made (a stop callback
-that fails is only logged and left to the next tick) -- still fails the tick,
+that fails is only logged and left to the next close) -- still fails the round,
 and no strategy still waiting for its turn submits on the way down: what broke may be what keeps entries closed, such as a safety
 halt that could not be recorded.
 
-A pause that lands while a tick is under way asks no strategy that has not
+A pause that lands while a round is under way asks no strategy that has not
 started deciding; what the others answer is still sent, entries excepted.
 
 A portfolio target is the exception to deciding side by side. Its decision
@@ -503,10 +559,10 @@ positions and round trips in the ledger, its orders in the order book, and its
 trade-store records (the store writes one call at a time) are keyed by
 strategy, and while strategies are deciding, a strategy's orders reach the
 venue only through a submission turn. Orders sent outside that step do not take
-a turn: a stop placed for a fill between ticks, a decrease resumed once an
-order settles, and an operator's order command, which is carried out inside its
-request. Only the last two can land while a tick is deciding, so a portfolio target's decision
-can still meet those, as it could before strategies decided side by side.
+a turn: a stop placed for a fill, a decrease resumed once an order settles,
+and an operator's order command, which is carried out inside its request. All
+of them go through the same queue as the decision, one task at a time, so none
+of them lands while a round is deciding.
 
 ## Reading stored files and memory
 

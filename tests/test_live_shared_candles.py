@@ -164,6 +164,14 @@ class _Run:
         self.venue.most_in_flight = 0
 
 
+async def _ask(driver: LiveStrategyDriver, context: LiveContext):
+    """The door the runner uses at this moment: the lead inside its window, the close otherwise."""
+
+    if driver.lead_window_closing(context.now) is not None:
+        return await driver.on_lead(context)
+    return await driver.on_candle_close(context)
+
+
 async def _turns(count: int = 20) -> None:
     for _ in range(count):
         await asyncio.sleep(0)
@@ -196,7 +204,7 @@ async def test_two_strategies_asking_for_one_series_at_once_send_one_request() -
 
     venue.gate = asyncio.Event()
     context = run.context(_close_of(frame) + timedelta(seconds=1))
-    ticks = [asyncio.create_task(driver.on_tick(context)) for driver in (first, second)]
+    ticks = [asyncio.create_task(_ask(driver, context)) for driver in (first, second)]
     await _turns()
     venue.gate.set()
     await asyncio.gather(*ticks)
@@ -215,8 +223,8 @@ async def test_a_series_read_this_tick_is_not_read_again_for_another_strategy() 
     await run.start(first, second, now=frame.index[-1].to_pydatetime() + timedelta(minutes=1))
 
     context = run.context(_close_of(frame) + timedelta(seconds=1))
-    await first.on_tick(context)
-    await second.on_tick(context)
+    await _ask(first, context)
+    await _ask(second, context)
 
     assert Counter(venue.reads) == Counter(
         (pair, label) for pair in PAIRS for label in ("1h", *INFORMATIVE)
@@ -235,8 +243,8 @@ async def test_a_lead_window_still_reads_every_tick_once_for_every_strategy() ->
 
     for seconds_left, ticks in ((3, 1), (2, 2)):
         context = run.context(_close_of(frame) - timedelta(seconds=seconds_left))
-        await first.on_tick(context)
-        await second.on_tick(context)
+        await _ask(first, context)
+        await _ask(second, context)
         assert Counter(venue.reads) == Counter(dict.fromkeys(every_series, ticks))
 
 
@@ -265,10 +273,10 @@ async def test_strategies_with_different_leads_share_each_ticks_read(side_by_sid
     for seconds_left, reads, five_reads_forming in ((7, 1, False), (6, 2, False), (5, 3, True)):
         context = run.context(_close_of(frame) - timedelta(seconds=seconds_left))
         if side_by_side:
-            await asyncio.gather(seven.on_tick(context), five.on_tick(context))
+            await asyncio.gather(_ask(seven, context), _ask(five, context))
         else:
-            await seven.on_tick(context)
-            await five.on_tick(context)
+            await _ask(seven, context)
+            await _ask(five, context)
 
         assert Counter(venue.reads) == Counter(dict.fromkeys(every_series, reads))
         # Inside its own window the five-second strategy reads the candle about
@@ -290,12 +298,12 @@ async def test_a_deciding_strategy_reads_only_the_bars_it_received() -> None:
     leading = _driver("leading", cache, PAIRS[:1], lead=LEAD)
     await run.start(steady, leading, now=frame.index[-1].to_pydatetime() + timedelta(seconds=1))
     context = run.context(_close_of(frame) - timedelta(seconds=3))
-    await steady.on_tick(context)
+    await _ask(steady, context)
     view = steady._view
     before = {label: view.load_ohlcv_data(PAIRS[0], label) for label in ("1h", "2h")}
 
     venue.revisions = {"1h": 0.5, "2h": 0.5}
-    await leading.on_tick(context)
+    await _ask(leading, context)
 
     restated = before["2h"].index[-1]
     revised = leading._view.load_ohlcv_data(PAIRS[0], "2h")
@@ -304,7 +312,7 @@ async def test_a_deciding_strategy_reads_only_the_bars_it_received() -> None:
         pd.testing.assert_frame_equal(view.load_ohlcv_data(PAIRS[0], label), frame_before)
 
     # Its own next look is a new receive step, and that one sees the restatement.
-    await steady.on_tick(run.context(_close_of(frame) - timedelta(seconds=2)))
+    await _ask(steady, run.context(_close_of(frame) - timedelta(seconds=2)))
     assert (
         view.load_ohlcv_data(PAIRS[0], "2h")["close"].iloc[-1]
         == before["2h"]["close"].iloc[-1] + 0.5
@@ -337,7 +345,7 @@ async def test_an_instrument_read_across_is_the_one_received_this_tick() -> None
     await run.start(driver, now=frame.index[-2].to_pydatetime() + timedelta(minutes=1))
     _ReadsAcross.seen.clear()
 
-    await driver.on_tick(run.context(_close_of(frame) + timedelta(seconds=1)))
+    await _ask(driver, run.context(_close_of(frame) + timedelta(seconds=1)))
 
     # Decided first, it reads the third instrument before that one's turn.
     assert _ReadsAcross.seen == [frame.index[-1]]
@@ -357,7 +365,7 @@ async def test_a_failed_shared_read_fails_every_waiter_and_is_retried_once_next_
     venue.failing = {PAIRS[1]}
     venue.gate = asyncio.Event()
     context = run.context(_close_of(frame) - timedelta(seconds=3))
-    ticks = [asyncio.create_task(driver.on_tick(context)) for driver in drivers]
+    ticks = [asyncio.create_task(_ask(driver, context)) for driver in drivers]
     await _turns()
     venue.gate.set()
     answers = await asyncio.gather(*ticks)
@@ -369,7 +377,7 @@ async def test_a_failed_shared_read_fails_every_waiter_and_is_retried_once_next_
     venue.gate = None
     venue.reads.clear()
     context = run.context(_close_of(frame) - timedelta(seconds=2))
-    answers = [await driver.on_tick(context) for driver in drivers]
+    answers = [await _ask(driver, context) for driver in drivers]
 
     assert all(PAIRS[1] in _entered(commands) for commands in answers)
     assert Counter(read for read in venue.reads if read[0] == PAIRS[1]) == Counter(
@@ -388,8 +396,8 @@ async def test_one_strategy_giving_up_does_not_cancel_the_read_another_waits_on(
 
     venue.gate = asyncio.Event()
     context = run.context(_close_of(frame) - timedelta(seconds=3))
-    abandoned = asyncio.create_task(first.on_tick(context))
-    waiting = asyncio.create_task(second.on_tick(context))
+    abandoned = asyncio.create_task(_ask(first, context))
+    waiting = asyncio.create_task(_ask(second, context))
     await _turns()
     abandoned.cancel()
     await _turns()
@@ -413,7 +421,7 @@ async def _lengths(drivers, *, cache_for, frame, now) -> dict[str, int]:
     await run.start(*built, now=now)
     context = run.context(now + timedelta(minutes=1))
     for driver in built:
-        await driver.on_tick(context)
+        await _ask(driver, context)
     return {
         driver.strategy_id: len(driver._view.load_ohlcv_data(PAIRS[0], "1h")) for driver in built
     }
@@ -457,7 +465,7 @@ async def test_a_strategy_letting_go_of_a_series_leaves_it_whole_for_the_others(
     later = now + timedelta(minutes=5)
     rotating.resolve_instrument_universe(_catalog(PAIRS[1], at=later), now=later)
     assert rotating.instrument_ids == (PAIRS[1],)
-    await staying.on_tick(run.context(now + HOUR))
+    await _ask(staying, run.context(now + HOUR))
 
     # Its next read is a refresh measured from what is still held, not the
     # whole window a series nobody held any more would be read with again.
@@ -504,7 +512,7 @@ async def test_a_strategy_joining_a_series_later_still_reads_its_whole_history(
     joining.resolve_instrument_universe(_catalog(*joined, at=now), now=now)
     context = run.context(now + HOUR)
     for driver in (joining, short) if joining_first else (short, joining):
-        await driver.on_tick(context)
+        await _ask(driver, context)
 
     assert len(joining._view.load_ohlcv_data(PAIRS[0], "1h")) == 1_300
     assert len(short._view.load_ohlcv_data(PAIRS[0], "1h")) == 1_101
@@ -535,8 +543,8 @@ async def test_strategies_spelling_a_timeframe_differently_read_their_own_series
     await run.start(hourly, minutes, now=frame.index[-1].to_pydatetime() + timedelta(minutes=1))
     venue.reads.clear()
     context = run.context(_close_of(frame) + timedelta(seconds=1))
-    await hourly.on_tick(context)
-    await minutes.on_tick(context)
+    await _ask(hourly, context)
+    await _ask(minutes, context)
 
     assert sorted(venue.reads) == [(PAIRS[0], "1h"), (PAIRS[0], "60m")]
 
@@ -580,7 +588,7 @@ async def test_the_whole_run_keeps_one_bound_on_reads_in_flight() -> None:
     await run.start(*drivers, now=frame.index[-1].to_pydatetime() + timedelta(seconds=1))
 
     context = run.context(_close_of(frame) - timedelta(seconds=2))
-    answers = await asyncio.gather(*(driver.on_tick(context) for driver in drivers))
+    answers = await asyncio.gather(*(_ask(driver, context) for driver in drivers))
 
     assert all(len(_entered(commands)) == 7 for commands in answers)
     assert len(venue.reads) == 2 * 7 * 3
@@ -607,7 +615,7 @@ async def test_three_strategies_over_three_shared_instruments_read_each_series_o
         # The tick after 15m, 1h and 4h all close at once.
         context = run.context(frame.index[-1].to_pydatetime() + step + timedelta(seconds=1))
         for driver in drivers:
-            await driver.on_tick(context)
+            await _ask(driver, context)
         return len(venue.reads)
 
     shared = LiveCandleCache()

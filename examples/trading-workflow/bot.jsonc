@@ -35,7 +35,6 @@
   "data": {"exchange": "binance"},
   "runtime": {
     "directory": "runtime",
-    "tick_interval_seconds": 1,
     "orders": "disabled",
     "safety": {}
   },

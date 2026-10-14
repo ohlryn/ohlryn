@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from ohlryn import __version__
 from ohlryn.backtest.report_render import BACKTEST_RENDERER, DEFAULT_RENDERER, renderer_names
@@ -299,8 +299,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Run the live process one config states.",
         description=(
             "Assembles the run, acquires the runtime directory, recovers the "
-            "last checkpoint, and drives every strategy on the config's tick "
-            "interval until it is asked to stop. Order writes stay structurally "
+            "last checkpoint, and serves every strategy's candle closes, lead "
+            "windows, prices and fills until it is asked to stop. Order writes stay structurally "
             "unreachable unless the config states runtime.orders 'enabled' "
             "and every strategy still matches the backtest run that verified it. "
             "A venue that states paper in place of credentials passes the same "
@@ -360,9 +360,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Comma-separated browser origins the monitor accepts.",
     )
     live_run.add_argument(
-        "--max-ticks",
+        "--rounds",
         type=int,
-        help="Stop after this many scheduler ticks. Runs until stopped when unstated.",
+        help=(
+            "Decide the latest closed candle this many times, running everything due in "
+            "between, then stop: a smoke run. Runs until stopped when unstated."
+        ),
     )
     live_run.set_defaults(func=run_live_run_command)
 
@@ -1178,7 +1181,7 @@ def run_live_run_command(args: argparse.Namespace) -> int:
                 attach=_serving_attachment(inputs),
                 runtime_directory=args.runtime_dir,
                 workspace=args.workspace,
-                max_ticks=args.max_ticks,
+                rounds=args.rounds,
             )
         )
     except _live_boundary_errors() + (OhlrynRootError,) as exc:
@@ -1241,6 +1244,28 @@ def run_live_safety_command(args: argparse.Namespace) -> int:
         repository = LedgerSafetyRepository(runtime.directory)
         if args.safety_command == "status":
             return await repository.status()
+        # A running bot is asked rather than written past: it latches the halt
+        # and cancels the entry orders it has resting in the same moment. A
+        # bot that is not running has nothing resting to converge on, and the
+        # ledger is written directly, as before; it converges when it starts.
+        through_api = _running_bot_api(runtime.directory)
+        if through_api is not None:
+            from ohlryn.application.live.errors import LiveApplicationError
+
+            try:
+                return _safety_through_api(through_api, args)
+            except LiveApplicationError as exc:
+                if args.safety_command != "halt":
+                    raise
+                # A halt is never refused for want of a channel: the latch is
+                # written directly and the running bot converges on it at its
+                # next internal sweep. A re-arm, which reopens exposure, is not.
+                print(
+                    f"the running bot could not be asked to halt ({exc}); the latch is "
+                    "written directly and the running bot converges on it at its next "
+                    "internal sweep (within 30s)",
+                    file=sys.stderr,
+                )
         if args.safety_command == "halt":
             return await repository.halt(
                 trigger="manual",
@@ -1258,6 +1283,135 @@ def run_live_safety_command(args: argparse.Namespace) -> int:
         return 2
     _print_safety_status(status)
     return 0
+
+
+def _running_bot_api(runtime_directory: Path) -> dict[str, Any] | None:
+    """Where the bot running on this runtime directory answers, or ``None``.
+
+    ``None`` when no bot holds the directory. A bot that holds it and serves
+    no API, or one whose record cannot be read, is said out loud: the ledger
+    is written directly then, and the running bot converges on the latch at
+    its next internal sweep rather than at once.
+    """
+
+    import json
+
+    from ohlryn.application.live.errors import LiveRuntimeLockError
+    from ohlryn.application.live.persistence import RuntimeDirectory
+
+    try:
+        with RuntimeDirectory(runtime_directory).acquired():
+            return None
+    except LiveRuntimeLockError:
+        pass
+    record_path = runtime_directory / "api.json"
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        print(
+            "a bot is running on this runtime directory and serves no API this command can "
+            "reach; the latch is written directly and the running bot converges on it at "
+            "its next internal sweep (within 30s)",
+            file=sys.stderr,
+        )
+        return None
+    if not isinstance(record, dict) or not record.get("operator_writes"):
+        print(
+            "a bot is running on this runtime directory and its API accepts no operator "
+            "commands; the latch is written directly and the running bot converges on it at "
+            "its next internal sweep (within 30s)",
+            file=sys.stderr,
+        )
+        return None
+    return record
+
+
+def _safety_through_api(record: dict[str, Any], args: argparse.Namespace) -> Any:
+    """Put a halt or a re-arm through the running bot's operator command API."""
+
+    import os
+    import uuid
+
+    import httpx
+
+    from ohlryn.application.live.errors import LiveApplicationError
+    from ohlryn.application.live.safety import (
+        SafetyArtifactStatus,
+        SafetyStateName,
+        SafetyStatus,
+    )
+
+    username = os.environ.get(str(record.get("username_env") or ""), "")
+    password = os.environ.get(str(record.get("password_env") or ""), "")
+    if not username or not password:
+        raise LiveApplicationError(
+            "a bot is running on this runtime directory; reaching it needs the operator "
+            f"credentials in ${record.get('username_env')} and ${record.get('password_env')}"
+        )
+    if args.safety_command == "halt":
+        command = {"action": "safety_halt", "reason": args.reason}
+    else:
+        command = {"action": "safety_rearm", "incident_id": args.incident_id}
+    request_id = f"cli-{uuid.uuid4().hex[:24]}"
+    try:
+        host = str(record["host"])
+        port = int(record["port"])
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LiveApplicationError(
+            f"the running bot's api.json names no usable address: {exc}"
+        ) from exc
+    authority = f"[{host}]" if ":" in host else host
+    url = f"http://{authority}:{port}/api/v1/commands"
+    try:
+        response = httpx.post(
+            url,
+            json={"request_id": request_id, **command},
+            auth=(username, password),
+            headers={"content-type": "application/json"},
+            timeout=30.0,
+        )
+    except (httpx.HTTPError, httpx.InvalidURL) as exc:
+        raise LiveApplicationError(
+            f"the running bot's API at {url} did not answer {request_id}: {exc}"
+        ) from exc
+    if response.status_code not in (200, 202):
+        raise LiveApplicationError(
+            f"the running bot's API refused {request_id} ({response.status_code}): {response.text}"
+        )
+    try:
+        receipt = response.json()
+        if not isinstance(receipt, dict):
+            raise ValueError("the receipt is not an object")
+    except ValueError as exc:
+        raise LiveApplicationError(
+            f"the running bot's API answered {request_id} with no receipt: {exc}"
+        ) from exc
+    if receipt.get("status") != "completed":
+        error = receipt.get("error") or {}
+        code = error.get("code", receipt.get("status")) if isinstance(error, dict) else error
+        raise LiveApplicationError(f"the running bot did not carry {request_id} out: {code}")
+    result = receipt.get("result") or {}
+    safety = result.get("safety") if isinstance(result, dict) else None
+    if not isinstance(safety, dict):
+        raise LiveApplicationError(
+            f"the running bot carried {request_id} out but answered with no safety state"
+        )
+    occurred = safety.get("occurred_at")
+    try:
+        return SafetyStatus(
+            artifact_status=SafetyArtifactStatus(safety.get("artifact_status", "available")),
+            revision=safety.get("revision"),
+            state=SafetyStateName(safety.get("state", "running")),
+            incident_id=safety.get("incident_id"),
+            occurred_at=None if occurred is None else datetime.fromisoformat(occurred),
+            trigger=safety.get("trigger"),
+            source=safety.get("source"),
+            reason=safety.get("reason"),
+        )
+    except (ValueError, TypeError) as exc:
+        raise LiveApplicationError(
+            f"the running bot carried {request_id} out but its safety state is malformed: {exc}"
+        ) from exc
 
 
 def _print_safety_status(status: object) -> None:
