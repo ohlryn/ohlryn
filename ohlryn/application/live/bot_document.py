@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from ohlryn.application.live.deploy import (
-    CREDENTIAL_ENVS,
+    DEPLOY_VENUES,
     PAPER_ACCOUNT,
     BotDeployment,
+    DeployVenue,
     ServerSettings,
     deploy_account,
     deploy_exchange,
@@ -59,8 +60,9 @@ def assemble_bot_document(
     # names, the venue, and the data the candidate is verified on.
     environment = read_deploy_environment(bot.environment_file)
     exchange = deploy_exchange(environment, bot.environment_file)
+    venue = DEPLOY_VENUES[exchange]
     # And which account on it: the keys', or a paper account (``ACCOUNT=paper``).
-    paper = deploy_account(environment, bot.environment_file) == PAPER_ACCOUNT
+    paper = deploy_account(environment, bot.environment_file, exchange) == PAPER_ACCOUNT
     sources = [_read_strategy(path) for path in bot.strategies]
     first_path, first = sources[0]
     for path, document in sources[1:]:
@@ -142,6 +144,7 @@ def assemble_bot_document(
     workspace_path = workspace_root.relative_to(bot.repository.resolve()).as_posix()
     # Exactly what the strategy documents declare; leverage comes from them.
     profile_account = copy.deepcopy(first["account"])
+    _require_venue_account(bot, exchange, first_path, profile_account)
 
     if bot.is_local:
         try:
@@ -169,21 +172,12 @@ def assemble_bot_document(
         "account": profile_account,
         "venue": {
             "exchange": exchange,
-            "market": "futures",
+            "market": venue.market,
             "position_mode": "one-way",
             "testnet": False,
             # A paper account in place of the keys: the bot reaches the venue's
             # public market only, with the paper defaults.
-            **(
-                {"paper": {}}
-                if paper
-                else {
-                    "credentials": {
-                        "api_key_env": CREDENTIAL_ENVS[exchange][0],
-                        "secret_key_env": CREDENTIAL_ENVS[exchange][1],
-                    }
-                }
-            ),
+            **({"paper": {}} if paper else {"credentials": _credentials(venue, environment)}),
         },
         # The top-level value remains the source-compatible default. Every
         # strategy also carries its actual model, which execution now reads.
@@ -193,13 +187,14 @@ def assemble_bot_document(
         ),
         "mark_policy": copy.deepcopy(first["mark_policy"]),
         "liquidation_policy": copy.deepcopy(first["liquidation_policy"]),
-        # The exchange is the environment file's. A stated ``start`` bounds the
+        # The history of the environment file's exchange: its own for a crypto
+        # venue, the ``us`` store for a US stock broker. A stated ``start`` bounds the
         # history candidate verification downloads and walks, and so every
         # reference refresh too -- what keeps a one-minute bot from walking
         # every candle since its listing. ``end`` is never carried: a deployed
         # bot's reference has to keep reaching the candle that just closed.
         "data": {
-            "exchange": exchange,
+            "exchange": venue.data_exchange,
             **({"start": first["data"]["start"]} if "start" in first["data"] else {}),
         },
         "runtime": runtime,
@@ -212,6 +207,46 @@ def assemble_bot_document(
     except (TypeError, ValueError) as exc:
         raise LiveConfigError(f"assembled bot {bot.name!r} is invalid: {exc}") from exc
     return assembled
+
+
+def _credentials(venue: DeployVenue, environment: Mapping[str, str]) -> dict[str, str]:
+    """The variable names the document points the connector at, never their values.
+
+    An optional one is named only when the file holds it: a name with nothing
+    behind it fails to resolve when the bot starts, which would make leaving
+    out an accelerator cost the whole run.
+    """
+
+    credentials = dict(venue.credentials)
+    credentials.update(
+        (field, env) for field, env in venue.optional_credentials if environment.get(env)
+    )
+    return credentials
+
+
+def _require_venue_account(
+    bot: BotDeployment, exchange: str, path: Path, account: Mapping[str, Any]
+) -> None:
+    """Refuse strategies verified on an account the venue cannot be.
+
+    The connector says whether its account has a margin mode at all. Where it
+    has none, the backtest that verified the strategies has to have simulated
+    a cash account -- which is also what holds them to leverage 1 and no
+    shorts -- or the run would trade an account its evidence never saw.
+    """
+
+    from ohlryn.application.live.composition import _BUILTIN_VENUES
+    from ohlryn.application.live.plugins import load_plugin
+
+    connector = load_plugin(_BUILTIN_VENUES[exchange], label="live connector")
+    if getattr(connector, "MARGIN_SUPPORTED", True) is not False:
+        return
+    policy = _at(account, ("margin", "policy"))
+    if policy != "cash":
+        raise LiveConfigError(
+            f"bots.{bot.name} trades on {exchange}, whose account has no margin; "
+            f"{path} account.margin.policy must be 'cash', not {policy!r}"
+        )
 
 
 def bot_document_bytes(document: Mapping[str, Any]) -> bytes:

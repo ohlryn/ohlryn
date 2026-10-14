@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ohlryn.application.live.bot_config import (
+    _PAPER_REFUSED_EXCHANGES,
     _closed,
     _object,
     _resolve,
@@ -48,10 +49,76 @@ EXCHANGE_ENV = "EXCHANGE"
 #: filled against the venue's public market and needing no keys.
 ACCOUNT_ENV = "ACCOUNT"
 PAPER_ACCOUNT = "paper"
-#: The API key and secret variable names each supported exchange reads.
-CREDENTIAL_ENVS = {
-    "binance": ("BINANCE_API_KEY", "BINANCE_SECRET_KEY"),
-    "bybit": ("BYBIT_API_KEY", "BYBIT_SECRET_KEY"),
+
+
+@dataclass(frozen=True, slots=True)
+class DeployVenue:
+    """What a bot on one exchange is assembled with, beyond its strategies.
+
+    The environment names are the deploy's own convention -- a bot document only
+    ever names variables -- so each exchange has one fixed set rather than one
+    per bot. What the venue itself permits (a margin mode, a leverage ceiling)
+    is not here: the connector declares that, and assembly reads it there.
+    """
+
+    #: The venue's ``market``, which the bot document states for the record.
+    market: str
+    #: Where the candidate's verification and the reference read history from.
+    #: A crypto venue publishes its own; US stocks live in the ``us`` store
+    #: whichever broker trades them.
+    data_exchange: str
+    #: Bot document credential field -> environment variable. Every one is required.
+    credentials: tuple[tuple[str, str], ...]
+    #: The variable that identifies the account, which two enabled bots may not
+    #: share, and what the refusal calls it.
+    account_env: str
+    account_label: str
+    #: Carried into the document only when the file states a value.
+    optional_credentials: tuple[tuple[str, str], ...] = ()
+
+    @property
+    def credential_envs(self) -> tuple[str, ...]:
+        return tuple(env for _field, env in self.credentials)
+
+
+#: Every exchange a deploy manifest can place a bot on.
+DEPLOY_VENUES: Mapping[str, DeployVenue] = {
+    "binance": DeployVenue(
+        market="futures",
+        data_exchange="binance",
+        credentials=(
+            ("api_key_env", "BINANCE_API_KEY"),
+            ("secret_key_env", "BINANCE_SECRET_KEY"),
+        ),
+        account_env="BINANCE_API_KEY",
+        account_label="API key",
+    ),
+    "bybit": DeployVenue(
+        market="futures",
+        data_exchange="bybit",
+        credentials=(
+            ("api_key_env", "BYBIT_API_KEY"),
+            ("secret_key_env", "BYBIT_SECRET_KEY"),
+        ),
+        account_env="BYBIT_API_KEY",
+        account_label="API key",
+    ),
+    "kis": DeployVenue(
+        market="stock",
+        data_exchange="us",
+        credentials=(
+            ("app_key_env", "KIS_APP_KEY"),
+            ("app_secret_env", "KIS_APP_SECRET"),
+            ("account_no_env", "KIS_ACCOUNT_NO"),
+        ),
+        # The account number, not the app key: it is what names the account,
+        # and the venue's order and balance calls are keyed by it.
+        account_env="KIS_ACCOUNT_NO",
+        account_label="account number",
+        # The execution-notice stream's login. An accelerator: without it the
+        # bot learns fills by polling, so a file that leaves it out still deploys.
+        optional_credentials=(("hts_id_env", "KIS_HTS_ID"),),
+    ),
 }
 
 #: What the unit runs. A path because a deployment installs the engine into a
@@ -278,10 +345,10 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
         try:
             environment = read_deploy_environment(bot.environment_file)
             exchange = deploy_exchange(environment, bot.environment_file)
-            credential_names = CREDENTIAL_ENVS[exchange]
-            paper = deploy_account(environment, bot.environment_file) == PAPER_ACCOUNT
+            venue = DEPLOY_VENUES[exchange]
+            paper = deploy_account(environment, bot.environment_file, exchange) == PAPER_ACCOUNT
             required_names = [
-                *(() if paper else credential_names),
+                *(() if paper else venue.credential_envs),
                 "WEB_USERNAME",
                 "WEB_PASSWORD",
             ]
@@ -294,17 +361,16 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
                 )
             if paper:
                 continue
-            api_key_name = credential_names[0]
-            api_key = environment.get(api_key_name)
-            assert api_key
-            identity = (exchange, hashlib.sha256(api_key.encode("utf-8")).hexdigest())
+            account = environment.get(venue.account_env)
+            assert account
+            identity = (exchange, hashlib.sha256(account.encode("utf-8")).hexdigest())
         except (LiveConfigError, OSError, UnicodeError) as exc:
             findings.append(f"bots.{name}: {exc}")
             continue
         owner = accounts.setdefault(identity, name)
         if owner != name:
             findings.append(
-                f"bots.{name} and bots.{owner} use the same {exchange} API key; "
+                f"bots.{name} and bots.{owner} use the same {exchange} {venue.account_label}; "
                 "one account may be owned by only one enabled bot"
             )
     return findings
@@ -475,8 +541,8 @@ def deploy_exchange(environment: Mapping[str, str], path: Path | None) -> str:
     """
 
     exchange = environment.get(EXCHANGE_ENV, "").strip().lower()
-    if exchange not in CREDENTIAL_ENVS:
-        supported = ", ".join(sorted(CREDENTIAL_ENVS))
+    if exchange not in DEPLOY_VENUES:
+        supported = ", ".join(sorted(DEPLOY_VENUES))
         state = "is missing or empty" if not exchange else "names an unsupported exchange"
         raise LiveConfigError(
             f"environment file {path} {EXCHANGE_ENV} {state}; it must be one of: {supported}"
@@ -484,13 +550,14 @@ def deploy_exchange(environment: Mapping[str, str], path: Path | None) -> str:
     return exchange
 
 
-def deploy_account(environment: Mapping[str, str], path: Path | None) -> str | None:
+def deploy_account(environment: Mapping[str, str], path: Path | None, exchange: str) -> str | None:
     """The account a bot's environment file declares in ``ACCOUNT``, if any.
 
     ``None`` is the account the file's keys open; ``paper`` is a paper account.
     Anything else is refused rather than read as either: a misspelled
     ``paper`` taken for the keys' account would trade money the operator meant
-    to keep out of it.
+    to keep out of it. So is ``paper`` on a venue the paper book does not
+    simulate, here rather than when the assembled bot first starts.
     """
 
     account = environment.get(ACCOUNT_ENV, "").strip().lower()
@@ -499,6 +566,11 @@ def deploy_account(environment: Mapping[str, str], path: Path | None) -> str | N
     if account != PAPER_ACCOUNT:
         raise LiveConfigError(
             f"environment file {path} {ACCOUNT_ENV} must be {PAPER_ACCOUNT!r} or unset"
+        )
+    if exchange in _PAPER_REFUSED_EXCHANGES:
+        raise LiveConfigError(
+            f"environment file {path} {ACCOUNT_ENV}={PAPER_ACCOUNT} is not available for "
+            f"{exchange}: the paper book does not simulate it"
         )
     return account
 
@@ -586,8 +658,10 @@ def _refuse_serving_collisions(manifest: DeployManifest) -> None:
 __all__ = [
     "DEFAULT_OHLRYN_EXECUTABLE",
     "DEFAULT_ROOT",
+    "DEPLOY_VENUES",
     "BotDeployment",
     "DeployManifest",
+    "DeployVenue",
     "MonitorSettings",
     "ServerSettings",
     "ServingSettings",

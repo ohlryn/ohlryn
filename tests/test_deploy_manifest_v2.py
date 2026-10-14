@@ -884,3 +884,202 @@ def test_an_unbounded_bot_states_only_its_exchange(tmp_path: Path) -> None:
     document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
 
     assert document["data"] == {"exchange": "binance"}
+
+
+# ---- KIS: a cash stock account behind the same deploy -----------------------
+
+_KIS_ENVIRONMENT = {
+    "EXCHANGE": "kis",
+    "KIS_APP_KEY": "kis-app-key",
+    "KIS_APP_SECRET": "kis-app-secret",
+    "KIS_ACCOUNT_NO": "12345678-01",
+    "WEB_USERNAME": "operator",
+    "WEB_PASSWORD": "password",
+    "TELEGRAM_TOKEN": "telegram-token",
+    "TELEGRAM_CHAT_ID": "telegram-chat",
+    "SERVER_NAME": "test-server",
+}
+
+
+def _kis_deployment(tmp_path: Path, environment: dict[str, str] | None = None) -> Path:
+    """The two-strategy deployment, researched on US stocks and placed on KIS."""
+
+    path = _deployment(tmp_path)
+    for name in ("one.json", "two.json"):
+        strategy_path = tmp_path / "repository" / name
+        strategy = json.loads(strategy_path.read_text(encoding="utf-8"))
+        strategy["account"]["settlement_currency"] = "USD"
+        strategy["account"]["margin"] = {"policy": "cash"}
+        strategy["liquidation_policy"] = {"maintenance_margin_rate": 0}
+        strategy["data"]["exchange"] = "us"
+        strategy["strategies"][0]["instruments"] = [
+            {"id": "SPY", "currency": "SPY", "settlement_currency": "USD", "type": "spot"}
+        ]
+        strategy_path.write_text(json.dumps(strategy), encoding="utf-8")
+    _write_environment(
+        tmp_path / "bot.env", _KIS_ENVIRONMENT if environment is None else environment
+    )
+    return path
+
+
+def test_a_kis_bot_assembles_as_a_cash_stock_account_with_kis_credentials(
+    tmp_path: Path,
+) -> None:
+    manifest = load_deploy_manifest(_kis_deployment(tmp_path))
+
+    assert check_deployments(manifest) == []
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert document["venue"] == {
+        "exchange": "kis",
+        "market": "stock",
+        "position_mode": "one-way",
+        "testnet": False,
+        "credentials": {
+            "app_key_env": "KIS_APP_KEY",
+            "app_secret_env": "KIS_APP_SECRET",
+            "account_no_env": "KIS_ACCOUNT_NO",
+        },
+    }
+    assert document["account"]["margin"] == {"policy": "cash"}
+    # US stock history lives in the ``us`` store whichever broker trades it.
+    assert document["data"] == {"exchange": "us"}
+    assembled = tmp_path / "assembled.json"
+    assembled.write_text(json.dumps(document), encoding="utf-8")
+    config = load_live_run_config(assembled)
+    assert config.venue.exchange == "kis"
+    assert dict(config.venue.credential_envs) == document["venue"]["credentials"]
+    # No secret value is ever written into the document.
+    for secret in ("kis-app-key", "kis-app-secret", "12345678-01"):
+        assert secret not in json.dumps(document)
+
+
+def test_a_kis_bot_names_the_hts_id_only_when_its_file_holds_one(tmp_path: Path) -> None:
+    manifest = load_deploy_manifest(
+        _kis_deployment(tmp_path, {**_KIS_ENVIRONMENT, "KIS_HTS_ID": "hts-id"})
+    )
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    assert document["venue"]["credentials"]["hts_id_env"] == "KIS_HTS_ID"
+
+
+def test_the_assembled_kis_venue_composes_into_the_kis_connector(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What deploy assembles is what the connector's constructor accepts."""
+
+    from _bot_configs import with_strategy, write_bot
+
+    from ohlryn.application.live.composition import compose_live_run
+
+    manifest = load_deploy_manifest(
+        _kis_deployment(tmp_path, {**_KIS_ENVIRONMENT, "KIS_HTS_ID": "hts-id"})
+    )
+    assembled = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    for name in ("KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT_NO", "KIS_HTS_ID"):
+        monkeypatch.setenv(name, _KIS_ENVIRONMENT.get(name, "hts-id"))
+    # The demo strategy and its workspace, behind the venue and account deploy built.
+    document = with_strategy()
+    document["venue"] = assembled["venue"]
+    document["account"] = assembled["account"]
+
+    (tmp_path / "run").mkdir()
+    composition = compose_live_run(load_live_run_config(write_bot(tmp_path / "run", document)))
+
+    assert "KisUsStockClient" in composition.venue_reference
+
+
+@pytest.mark.parametrize("missing", ["KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT_NO"])
+def test_deploy_check_requires_every_kis_credential(tmp_path: Path, missing: str) -> None:
+    path = _kis_deployment(
+        tmp_path, {name: value for name, value in _KIS_ENVIRONMENT.items() if name != missing}
+    )
+
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1
+    assert missing in findings[0]
+    assert "for kis" in findings[0]
+    assert "12345678-01" not in findings[0]
+
+
+def test_a_kis_bot_cannot_be_a_paper_bot(tmp_path: Path) -> None:
+    """KIS has its own rehearsal account; the paper book does not simulate it."""
+
+    path = _kis_deployment(tmp_path, {**_KIS_ENVIRONMENT, "ACCOUNT": "paper"})
+    manifest = load_deploy_manifest(path)
+
+    findings = check_deployments(manifest)
+    assert len(findings) == 1
+    assert "ACCOUNT=paper is not available for kis" in findings[0]
+    with pytest.raises(LiveConfigError, match="not available for kis"):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
+def test_two_enabled_kis_bots_on_one_account_number_are_refused(tmp_path: Path) -> None:
+    path = _kis_deployment(tmp_path)
+    # A different app key, the same account: still one account.
+    _write_environment(tmp_path / "other.env", {**_KIS_ENVIRONMENT, "KIS_APP_KEY": "other-key"})
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            """
+[bots.beta]
+server = "local"
+strategies = ["one.json"]
+environment_file = "other.env"
+monitor_port = 8011
+"""
+        )
+
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1
+    assert "same kis account number" in findings[0]
+    assert "12345678-01" not in findings[0]
+
+
+def test_a_kis_bot_refuses_strategies_verified_on_a_margin_account(tmp_path: Path) -> None:
+    path = _kis_deployment(tmp_path)
+    for name in ("one.json", "two.json"):
+        strategy_path = tmp_path / "repository" / name
+        strategy = json.loads(strategy_path.read_text(encoding="utf-8"))
+        strategy["account"]["margin"] = {"policy": "cross", "max_leverage": 1}
+        strategy_path.write_text(json.dumps(strategy), encoding="utf-8")
+    manifest = load_deploy_manifest(path)
+
+    with pytest.raises(LiveConfigError, match="account.margin.policy must be 'cash', not 'cross'"):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
+def test_a_kis_bot_reference_refresh_reports_unavailable_rather_than_succeeding(
+    tmp_path: Path,
+) -> None:
+    """Until KIS history is acquired unattended, the reference timer fails out loud."""
+
+    import hashlib
+
+    from ohlryn.application.reference.producer import refresh_bot
+
+    manifest = load_deploy_manifest(_kis_deployment(tmp_path))
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    payload = {
+        "ohlryn_engine_version": "a" * 64,
+        "reference_runner_version": "b" * 64,
+        "strategy_source_fingerprint": "strategy",
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    producer = {**payload, "fingerprint": hashlib.sha256(encoded).hexdigest()}
+    reference_dir = tmp_path / "reference"
+
+    outcomes = refresh_bot(
+        document,
+        "alpha-bot",
+        reference_dir,
+        config_root=tmp_path / "repository",
+        producers={"one": producer, "two": producer},
+    )
+
+    assert outcomes == {"one": False, "two": False}
+    failure = json.loads((reference_dir / "one.failure.json").read_text(encoding="utf-8"))
+    assert "reference-unavailable: venue 'kis' reads history from 'us'" in failure["reason"]

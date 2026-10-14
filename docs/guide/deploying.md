@@ -175,10 +175,12 @@ A bot's leverage comes from its strategies. A strategy document may also set
 rest of the margin profile it must then match across the bot's documents, and
 the deploy adds none of its own.
 
-The environment file declares the exchange in `EXCHANGE` (`binance` or
-`bybit`). It decides the fixed credential variable names, the venue the bot
+The environment file declares the exchange in `EXCHANGE` (`binance`, `bybit`
+or `kis`). It decides the fixed credential variable names, the venue the bot
 trades on, and the data the assembled bot document reads, so candidate
-verification and references run on the exchange the bot trades. A strategy
+verification and references run on the exchange the bot trades. A US stock
+broker publishes no history of its own to verify against: a `kis` bot reads the
+`us` store, the same one its strategies were researched on. A strategy
 document's `data.exchange` applies only when that document is backtested on its
 own, and bots on different exchanges can share one strategy document. A
 missing, empty or unsupported `EXCHANGE` is refused; the refusal names only the
@@ -197,10 +199,12 @@ login and, unless notifications are off, the Telegram settings:
 
 | Variable | Required | Used for |
 |---|---|---|
-| `EXCHANGE` | always | `binance` or `bybit`: the venue, the credential names below, and the data the candidate is verified on |
+| `EXCHANGE` | always | `binance`, `bybit` or `kis`: the venue, the credential names below, and the data the candidate is verified on |
 | `ACCOUNT` | optional | `paper` for a paper account the bot keeps itself; unset for the account the keys open |
 | `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | when `EXCHANGE=binance`, unless `ACCOUNT=paper` | exchange credentials |
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | when `EXCHANGE=bybit`, unless `ACCOUNT=paper` | exchange credentials |
+| `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | when `EXCHANGE=kis` | app key, app secret and account number (`12345678-01`) |
+| `KIS_HTS_ID` | optional, `EXCHANGE=kis` | HTS ID for the execution-notice stream; without it fills are learned by polling |
 | `WEB_USERNAME`, `WEB_PASSWORD` | always | Basic login of the bot's monitor |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | unless `notifications = "none"` | where the bot sends its messages |
 | `SERVER_NAME` | unless `notifications = "none"` | the label every Telegram message starts with |
@@ -233,10 +237,36 @@ name, and any variable not in the table, are not read by the deploy; the whole
 file is still installed on the server as the unit's environment, so keep it to
 what the bot needs.
 
+A KIS bot trades a cash US stock account:
+
+```bash
+EXCHANGE=kis
+KIS_APP_KEY=...
+KIS_APP_SECRET=...
+KIS_ACCOUNT_NO=12345678-01
+KIS_HTS_ID=...
+WEB_USERNAME=operator
+WEB_PASSWORD=...
+TELEGRAM_TOKEN=...
+TELEGRAM_CHAT_ID=...
+SERVER_NAME=trading1
+```
+
+The assembled document states `venue.market: "stock"` and the KIS credential
+names, and names `KIS_HTS_ID` only when the file holds it. The account is the
+connector's to declare: KIS has no margin, so a KIS bot's strategy documents
+must state `account.margin.policy: "cash"` -- which also holds them to leverage
+1 and no shorts in the backtest that verifies them -- and assembly refuses any
+other policy. `ACCOUNT=paper` is refused for `kis`; KIS has its own rehearsal
+account, which the paper book does not simulate. Until KIS history is acquired
+unattended, a KIS bot's reference refresh fails with `reference-unavailable`
+rather than publishing whatever history the host holds
+([Keep references fresh](#keep-references-fresh)).
+
 Use mode `0600`. Set `notifications = "none"` for a bot that should not require
-the three Telegram variables. Ohlryn hashes the API key only to reject two
-enabled bots that would own the same exchange account; it never prints or stores
-the key.
+the three Telegram variables. Ohlryn hashes the API key (for `kis`, the
+account number) only to reject two enabled bots that would own the same
+exchange account; it never prints or stores the value.
 
 With `ACCOUNT=paper` the assembled document keeps `runtime.orders: "enabled"`
 and states `venue.paper` in place of credentials, so the bot decides on the
@@ -538,7 +568,10 @@ journalctl -u ohlryn-reference-<runtime-id>
 systemctl list-timers 'ohlryn-reference-*'
 ```
 
-A failed strategy makes the run exit 1 and the unit fail. Alerting is up to the
+A failed strategy makes the run exit 1 and the unit fail. Only `binance` and
+`bybit` history is acquired unattended; a `kis` bot's refresh fails every
+strategy with `reference-unavailable` until KIS acquisition exists, so its unit
+stays failed rather than reporting a stale reference as fresh. Alerting is up to the
 operator; one way is an `OnFailure=` drop-in that starts a unit running your
 own alerting command.
 

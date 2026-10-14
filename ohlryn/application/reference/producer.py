@@ -815,6 +815,16 @@ def _refresh_strategy(
         native["strategies"] = [deepcopy(strategy)]
         venue = document["venue"]["exchange"]
         if native["data"]["exchange"] != venue:
+            if venue not in _AUTOMATIC_ACQUISITION_SOURCES:
+                # A broker reads another source's history (KIS: the ``us``
+                # store). Nothing here acquires it unattended yet, and a
+                # refresh that went on would publish whatever stale history
+                # the host happens to hold.
+                raise ValueError(
+                    f"reference-unavailable: venue {venue!r} reads history from "
+                    f"{native['data']['exchange']!r}, which has no unattended "
+                    "acquisition"
+                )
             raise ValueError("bot-data-venue-mismatch")
         candle_download = (
             candles

@@ -153,9 +153,11 @@ strategy-project/
 `account.margin.max_leverage`를 선택적으로 쓸 수 있다. 이 값도 다른 마진 설정처럼
 봇의 전략 문서끼리 같아야 하며, 배포가 따로 넣는 값은 없다.
 
-Environment 파일은 `EXCHANGE`(`binance` 또는 `bybit`)로 거래소를 선언한다. 이
+Environment 파일은 `EXCHANGE`(`binance`, `bybit`, `kis`)로 거래소를 선언한다. 이
 값이 고정된 자격증명 환경변수 이름, 봇이 거래하는 거래소, 조립된 bot 문서가 읽는
 데이터를 정하므로 candidate 검증 백테스트와 레퍼런스는 실제 거래소 데이터로 돈다.
+미국 주식 증권사는 검증에 쓸 자체 이력을 내지 않으므로 `kis` 봇은 전략을 연구한 것과
+같은 `us` 저장소를 읽는다.
 전략 문서의 `data.exchange`는 그 문서를 단독으로 연구할 때만 쓰이며, 같은 전략
 문서를 거래소가 다른 봇들이 함께 쓸 수 있다. `EXCHANGE`가 없거나 비었거나 지원하지
 않는 값이면 거절하며, 거절 메시지에는 파일과 변수 이름만 나오고 파일의 값은 나오지
@@ -172,10 +174,12 @@ Environment 파일은 거래소, 그 자격증명 값, monitor 로그인, 그리
 
 | 변수 | 필수 조건 | 용도 |
 |---|---|---|
-| `EXCHANGE` | 항상 | `binance` 또는 `bybit`. 거래할 거래소, 아래 자격증명 이름, candidate 검증 데이터를 정한다 |
+| `EXCHANGE` | 항상 | `binance`, `bybit`, `kis`. 거래할 거래소, 아래 자격증명 이름, candidate 검증 데이터를 정한다 |
 | `ACCOUNT` | 선택 | `paper`이면 봇이 스스로 두는 paper 계좌, 비우면 키가 여는 계좌 |
 | `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | `EXCHANGE=binance`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | `EXCHANGE=bybit`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
+| `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | `EXCHANGE=kis`일 때 | 앱 키, 앱 시크릿, 계좌번호(`12345678-01`) |
+| `KIS_HTS_ID` | 선택, `EXCHANGE=kis` | 체결통보 스트림용 HTS ID. 없으면 체결을 폴링으로 안다 |
 | `WEB_USERNAME`, `WEB_PASSWORD` | 항상 | 봇 monitor의 Basic 로그인 |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | `notifications = "none"`이 아닐 때 | 봇 메시지를 보낼 곳 |
 | `SERVER_NAME` | `notifications = "none"`이 아닐 때 | 모든 Telegram 메시지 앞에 붙는 서버 이름 |
@@ -206,9 +210,34 @@ Bybit 봇은 `EXCHANGE=bybit`와 함께 `BYBIT_API_KEY`, `BYBIT_SECRET_KEY`를 �
 `EXCHANGE`가 가리키지 않는 거래소의 자격증명과 표에 없는 변수는 배포가 읽지
 않는다. 다만 파일 전체가 서버에 unit 환경으로 설치되므로 봇에 필요한 값만 둔다.
 
+KIS 봇은 미국 주식 현금 계좌를 거래한다.
+
+```bash
+EXCHANGE=kis
+KIS_APP_KEY=...
+KIS_APP_SECRET=...
+KIS_ACCOUNT_NO=12345678-01
+KIS_HTS_ID=...
+WEB_USERNAME=operator
+WEB_PASSWORD=...
+TELEGRAM_TOKEN=...
+TELEGRAM_CHAT_ID=...
+SERVER_NAME=trading1
+```
+
+조립 문서는 `venue.market: "stock"`과 KIS 자격증명 이름을 적고, `KIS_HTS_ID`는
+파일에 값이 있을 때만 적는다. 계좌가 무엇을 허용하는지는 커넥터가 선언한다. KIS에는
+마진이 없으므로 KIS 봇의 전략 문서는 `account.margin.policy: "cash"`를 적어야 하며 —
+그래서 이들을 검증하는 백테스트도 레버리지 1·숏 금지로 돈다 — 다른 정책은 조립이
+거부한다. `kis`의 `ACCOUNT=paper`는 거부한다. KIS에는 자체 모의투자 계좌가 있고 paper
+장부는 그것을 흉내 내지 않는다. KIS 이력의 무인 획득이 생기기 전까지 KIS 봇의 레퍼런스
+갱신은 호스트에 있던 이력으로 게시하지 않고 `reference-unavailable`로 실패한다
+([Reference 갱신](#reference-갱신)).
+
 권한은 `0600`으로 둔다. Telegram 변수 세 개가 필요 없는 봇은
 `notifications = "none"`으로 설정한다. Ohlryn은 활성 봇 둘이 같은 거래소
-계좌를 소유하는지 확인할 때만 API 키를 해시하며 키를 출력하거나 저장하지 않는다.
+계좌를 소유하는지 확인할 때만 API 키(`kis`는 계좌번호)를 해시하며 그 값을 출력하거나
+저장하지 않는다.
 
 `ACCOUNT=paper`이면 조립 문서는 `runtime.orders: "enabled"`를 그대로 두고 자격증명
 대신 `venue.paper`를 적는다. 그래서 봇은 거래소의 실제 시장으로 판단하고, 주문은
@@ -463,7 +492,10 @@ journalctl -u ohlryn-reference-<runtime-id>
 systemctl list-timers 'ohlryn-reference-*'
 ```
 
-실패한 전략이 하나라도 있으면 실행이 exit 1로 끝나고 unit이 failed가 된다. 알림은
+실패한 전략이 하나라도 있으면 실행이 exit 1로 끝나고 unit이 failed가 된다. 무인 획득은
+`binance`·`bybit` 이력만 한다. `kis` 봇의 갱신은 KIS 획득이 생기기 전까지 모든 전략이
+`reference-unavailable`로 실패하므로, unit은 오래된 레퍼런스를 새것처럼 보고하지 않고
+failed로 남는다. 알림은
 운영자가 정한다. 예를 들어 `OnFailure=` drop-in으로 자신의 알림 명령을 실행하는
 unit을 띄울 수 있다.
 
