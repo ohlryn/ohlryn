@@ -1939,6 +1939,61 @@ async def test_a_resting_order_is_polled_on_the_safety_net_while_the_stream_is_h
 
 
 @pytest.mark.asyncio
+async def test_a_routine_poll_on_a_healthy_stream_applies_what_it_finds_and_says_so() -> None:
+    """A difference the routine poll finds is an update the stream did not push.
+
+    Applied, as every observation is -- left alone it would stay wrong until
+    the next reconnection -- and recorded for the runner to announce, so the
+    stream's miss is never corrected quietly. A poll that finds the order as
+    known says nothing.
+    """
+
+    clock = MutableClock()
+    coordinator, exchange = await _resting(clock)
+    coordinator.poll_resting_every(timedelta(minutes=5))
+    # The first poll after submission is not routine yet; it confirms the
+    # order as resting and puts it on the cadence.
+    await _poll_once(coordinator, exchange, clock)
+    assert coordinator.take_observed_mismatches() == ()
+
+    # Routine, and as known: nothing to say.
+    clock.current = coordinator.get_order("client-1").deadline
+    exchange.observations.append(exchange_order(status=OrderStatus.PENDING, executed_quantity=0.0))
+    await coordinator.tick(clock.current, announce_resting_polls=True)
+    assert coordinator.take_observed_mismatches() == ()
+    assert coordinator.get_order("client-1").status is ExecutionStatus.PENDING
+
+    # Routine, and filled at the venue without a push: applied, and said once.
+    clock.current = coordinator.get_order("client-1").deadline
+    exchange.observations.append(exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0))
+    await coordinator.tick(clock.current, announce_resting_polls=True)
+    order = coordinator.get_order("client-1")
+    assert order.status is ExecutionStatus.FILLED
+    assert order.cumulative_filled_quantity == 10.0
+    (mismatch,) = coordinator.take_observed_mismatches()
+    assert mismatch.client_order_id == "client-1"
+    assert mismatch.known_status is ExecutionStatus.PENDING
+    assert mismatch.known_filled == 0.0
+    assert mismatch.seen_status is ExecutionStatus.FILLED
+    assert mismatch.seen_filled == 10.0
+    assert coordinator.take_observed_mismatches() == ()
+
+
+@pytest.mark.asyncio
+async def test_a_routine_poll_with_the_stream_down_applies_and_says_nothing() -> None:
+    """Without the stream the poll is how the run learns, and a fill it finds is no surprise."""
+
+    clock = MutableClock()
+    coordinator, exchange = await _resting(clock)
+    await _poll_once(coordinator, exchange, clock)
+    clock.current = coordinator.get_order("client-1").deadline
+    exchange.observations.append(exchange_order(status=OrderStatus.FILLED, executed_quantity=10.0))
+    await coordinator.tick(clock.current)
+    assert coordinator.get_order("client-1").status is ExecutionStatus.FILLED
+    assert coordinator.take_observed_mismatches() == ()
+
+
+@pytest.mark.asyncio
 async def test_losing_the_stream_brings_every_resting_order_back_to_the_fast_poll() -> None:
     clock = MutableClock()
     coordinator, exchange = await _resting(clock)

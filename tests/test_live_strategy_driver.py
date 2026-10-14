@@ -6455,6 +6455,176 @@ async def test_a_decrease_the_venue_refused_is_asked_for_again_in_the_same_candl
     )
 
 
+class _TimedTrimmingStrategy(_TrimmingStrategy):
+    """Trims every candle and records the clock each ask came with."""
+
+    asked_at: list[str] = []
+
+    async def adjust_trade_position(
+        self, current_time, trade, current_rate, current_profit, min_stake=None, max_stake=None
+    ):
+        type(self).asked_at.append(current_time.isoformat())
+        return -50.0
+
+
+async def test_a_decrease_asked_again_is_asked_at_the_clock_the_first_ask_had() -> None:
+    """The retry is the same question: the next bar's open of the candle that asked, not now."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    _TimedTrimmingStrategy.asked_at = []
+    driver = await _started(venue, frame, book, strategy_type=_TimedTrimmingStrategy)
+    _size_against(driver, 10_000.0)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (trim,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((SubmitOrder(trim.intent),))
+    book.terminal(trim.intent.client_order_id, ExecutionStatus.REJECTED)
+
+    (again,) = await driver.on_order_settled(
+        _context(venue, book, now + timedelta(seconds=7), ledger=ledger),
+        _settled(trim.intent, status=ExecutionStatus.REJECTED),
+    )
+
+    assert again.intent.logical_risk is StrategyRisk.DECREASE
+    first, retried = _TimedTrimmingStrategy.asked_at
+    assert first == frame.index[_EXIT_CANDLE].to_pydatetime().isoformat()
+    assert retried == first
+
+
+class _FlipFlopStrategy(_TrimmingStrategy):
+    """Trims when first asked, and wants to add when asked again."""
+
+    asks = 0
+
+    async def adjust_trade_position(
+        self, current_time, trade, current_rate, current_profit, min_stake=None, max_stake=None
+    ):
+        type(self).asks += 1
+        return -50.0 if type(self).asks == 1 else 50.0
+
+
+async def test_a_decrease_asked_again_does_not_send_the_increase_it_answers_with() -> None:
+    """A retry is for the decrease the venue did not take; an increase waits for the next candle."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    _FlipFlopStrategy.asks = 0
+    driver = await _started(venue, frame, book, strategy_type=_FlipFlopStrategy)
+    _size_against(driver, 10_000.0)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (trim,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    assert trim.intent.logical_risk is StrategyRisk.DECREASE
+    book.rest((SubmitOrder(trim.intent),))
+    book.terminal(trim.intent.client_order_id, ExecutionStatus.REJECTED)
+
+    commands = await driver.on_order_settled(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger),
+        _settled(trim.intent, status=ExecutionStatus.REJECTED),
+    )
+
+    assert _FlipFlopStrategy.asks == 2, "the callback was asked again"
+    assert not any(
+        isinstance(command, SubmitOrder) and command.intent.logical_risk is StrategyRisk.INCREASE
+        for command in commands
+    )
+
+
+async def test_a_decrease_that_rested_and_expired_unfilled_waits_for_the_next_candle() -> None:
+    """A resting decrease that expired untouched is left to the next close.
+
+    Refused, filled in part, or a market decrease that ended with nothing
+    filled is asked again; one that rested at its price and was never reached
+    is not -- the next close asks afresh with its own bar.
+    """
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(venue, frame, book, strategy_type=_TrimmingStrategy)
+    _size_against(driver, 10_000.0)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (trim,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((SubmitOrder(trim.intent),))
+    book.terminal(trim.intent.client_order_id, ExecutionStatus.EXPIRED)
+
+    rested = replace(_settled(trim.intent, status=ExecutionStatus.EXPIRED), rests=True)
+    assert (
+        await driver.on_order_settled(
+            _context(venue, book, now + timedelta(seconds=1), ledger=ledger), rested
+        )
+        == ()
+    )
+
+
+async def test_a_market_decrease_that_ended_unfilled_is_asked_for_again() -> None:
+    """A market decrease the venue let expire with nothing filled is one it did not take."""
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(venue, frame, book, strategy_type=_TrimmingStrategy)
+    _size_against(driver, 10_000.0)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (trim,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((SubmitOrder(trim.intent),))
+    book.terminal(trim.intent.client_order_id, ExecutionStatus.EXPIRED)
+
+    (again,) = await driver.on_order_settled(
+        _context(venue, book, now + timedelta(seconds=1), ledger=ledger),
+        _settled(trim.intent, status=ExecutionStatus.EXPIRED),
+    )
+    assert again.intent.logical_risk is StrategyRisk.DECREASE
+    assert again.intent.client_order_id != trim.intent.client_order_id
+
+
+async def test_a_portfolio_protection_pass_is_not_halted_by_a_stop_that_only_moved() -> None:
+    """Only an order that leaves the position interrupts a portfolio target.
+
+    The portfolio path had the same shape as the candle close before #397: any
+    answer from the stop -- the old venue order withdrawn, a new one sized --
+    halted the target and returned, so a break-even move read as a close.
+    """
+
+    from unittest.mock import AsyncMock
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    _ExitingStoppedStrategy.stop_at = 90.0
+    driver = await _started(
+        venue, frame, book, strategy_type=_ExitingStoppedStrategy, stop_loss_placement="venue"
+    )
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (placed,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((placed,))
+    halted = AsyncMock()
+    driver._portfolio.halt = halted
+    try:
+        _ExitingStoppedStrategy.stop_at = 95.0
+        now = venue.now = now + STEP
+        driver._now = now
+
+        commands = await driver._portfolio_protection(
+            _context(venue, book, now, ledger=ledger), target=object()
+        )
+
+        assert [type(command).__name__ for command in commands] == ["CancelOrder"]
+        halted.assert_not_awaited()
+    finally:
+        _ExitingStoppedStrategy.stop_at = 90.0
+
+
 async def test_an_increase_the_venue_refused_waits_for_the_next_candle() -> None:
     frame = candles()
     venue = ReplayVenue(frame)

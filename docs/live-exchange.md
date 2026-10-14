@@ -522,7 +522,7 @@ before it can be built at all. **The enforcement point differs on purpose** — 
 ceiling that sizes every order cannot wait until the first order, and a refusal
 that depends on what an intent actually is cannot happen at assembly. What does not
 differ is how a declaration is *read*: `VenueDeclarations.of(venue)` reads all
-six, from wherever the connector declares them, and refuses a malformed one
+seven, from wherever the connector declares them, and refuses a malformed one
 rather than letting it become the permissive default.
 
 | Declaration | Kind | Enforced at | Why there |
@@ -533,6 +533,7 @@ rather than letting it become the permissive default.
 | `MARGIN_SUPPORTED` | constraint | before the runner binds margin | A one-time account binding. `False` means the call does not exist here, not that it may be skipped |
 | `SHORT_SELLING_SUPPORTED` | constraint | order submission | `can_short` defaults true on a strategy, so refusing on the declaration would reject every strategy that never shorts |
 | `CLIENT_ORDER_ID_SUPPORTED` | facility | order submission and cancellation | Both, or the coordinator can open a position it cannot close |
+| `CONDITIONAL_ORDERS_SUPPORTED` | facility | when a strategy's `venue` placement is resolved | A venue with no stop or target order type keeps the level local: the engine watches the price and closes at market, and a `venue` placement is honoured as `local` with the reason in the placement summary |
 
 A connector declares these as `ClassVar`s, and an instance-level declaration is
 honoured too — the reader does not care where they are, which is the point.

@@ -455,7 +455,7 @@ residual `Q_external = Q_exchange - ΣQ_strategy - Q_manual`, where `Q_manual`
 is what the operator holds as their own under the reserved owner `manual`. A
 non-zero residual never
 adopts, cancels, replaces, or flattens an external/manual order or position and
-never halts ticks or routing by itself.
+never halts decisions or routing by itself.
 
 `reconcile_position()` classifies without mutating a consumer's trade book. It
 returns `MATCHED`,

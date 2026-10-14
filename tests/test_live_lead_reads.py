@@ -206,7 +206,7 @@ class _Coordinator:
     def poll_resting_every(self, interval) -> None:
         return None
 
-    async def tick(self, now: datetime, *, hold_resting_polls: bool = False):
+    async def tick(self, now: datetime, *, hold_resting_polls: bool = False, **_keywords):
         self.holds.append(hold_resting_polls)
         return ()
 

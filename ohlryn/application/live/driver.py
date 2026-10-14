@@ -1422,9 +1422,17 @@ class LiveStrategyDriver:
         if (
             decrease is not None
             and held is not None
-            and (order.refused_on_submission or order.cumulative_filled_quantity < order.amount)
+            and (
+                order.refused_on_submission
+                or 0 < order.cumulative_filled_quantity < order.amount
+                or (order.cumulative_filled_quantity == 0 and not order.rests)
+            )
             and is_order_eligible(self._calendar, self._now)
         ):
+            # Refused, filled in part, or a market decrease that ended with
+            # nothing filled: the callback is asked again for what the venue
+            # did not take. One that rested and expired unfilled is left to
+            # the next close, which asks afresh with its own bar.
             commands.extend(await self._retry_decrease(context, decrease, held))
         if _declares_grid(type(self._strategy)) and (
             is_compact_grid_order_id(order.client_order_id)
@@ -1489,15 +1497,27 @@ class LiveStrategyDriver:
         wait = min(_REFUSAL_RETRY_FIRST * 2 ** (refusals - 1), _REFUSAL_RETRY_LONGEST)
         due = self._now + wait
         self._protective_refusals[key] = (refusals, due)
-        logger.warning(
-            "strategy %s: the venue refused %s's %s order (%d in a row); the engine holds the "
-            "level against the price and asks the venue again at %s",
-            self.strategy_id,
-            symbol,
-            order.tag,
-            refusals,
-            due.isoformat(),
-        )
+        if order.tag == _VENUE_STOP:
+            logger.warning(
+                "strategy %s: the venue refused %s's %s order (%d in a row); the engine holds "
+                "the level against the price and asks the venue again at %s",
+                self.strategy_id,
+                symbol,
+                order.tag,
+                refusals,
+                due.isoformat(),
+            )
+        else:
+            logger.warning(
+                "strategy %s: the venue refused %s's %s order (%d in a row); a target has no "
+                "engine fallback, so the position has no target until the venue takes one "
+                "again, asked at %s",
+                self.strategy_id,
+                symbol,
+                order.tag,
+                refusals,
+                due.isoformat(),
+            )
 
     def _protective_refusal_holds(self, symbol: str, decision: str) -> bool:
         refused = self._protective_refusals.get((symbol, decision))
@@ -1879,6 +1899,7 @@ class LiveStrategyDriver:
             from ohlryn.strategy.portfolio import PortfolioTarget
 
             target = PortfolioTarget.parse(self._portfolio.state["target"])
+        commands: list[OrderCommand] = []
         for symbol in self._instrument_ids:
             self._strategy = self._strategy_by_instrument[symbol]
             for closed in context.ledger.take_closed(symbol, self.strategy_id):
@@ -1891,20 +1912,25 @@ class LiveStrategyDriver:
                 rate = await self._management_rate(context, symbol)
                 price = float(await context.market.get_current_price(symbol))
                 stopped = await self._stop_loss(context, symbol, held, rate=rate, price=price)
-                if stopped:
+                # A stop that only moved -- its venue order withdrawn, sized
+                # again -- is not a position closing, and does not halt the
+                # target. Only what leaves the position interrupts it.
+                if _leaves_the_position(stopped):
                     if target is not None:
                         await self._portfolio.halt(
                             context, target, "protective stop interrupted target"
                         )
-                    return stopped
+                    return (*commands, *stopped)
+                commands.extend(stopped)
                 taken = await self._take_profit(context, symbol, held, rate=rate, price=price)
-                if taken:
+                if _leaves_the_position(taken):
                     if target is not None:
                         await self._portfolio.halt(
                             context, target, "protective profit interrupted target"
                         )
-                    return taken
-        return ()
+                    return (*commands, *taken)
+                commands.extend(taken)
+        return tuple(commands)
 
     async def _mark_open_positions(self, context: LiveContext) -> None:
         """Snapshot this tick's price for every pair this strategy holds.
@@ -3644,31 +3670,69 @@ class LiveStrategyDriver:
         view = self._view
         if view is None:  # pragma: no cover - start binds it
             return ()
-        if decrease.kind == _ADJUST:
-            commands = await self._adjust(
-                context,
+        # Asked again at the clock the first ask had -- the next bar's open of
+        # the candle that asked -- and at its price, so the callback sees the
+        # same moment it answered before, not the wall clock of the refusal.
+        previous_time = self._callback_time
+        working_before = self._working.get(decrease.symbol)
+        self._callback_time = decrease.closed_at + self._candle
+        try:
+            if decrease.kind == _ADJUST:
+                commands = await self._adjust(
+                    context,
+                    decrease.symbol,
+                    position,
+                    decrease.rate,
+                    decrease.closed_at,
+                    attempt=attempt,
+                )
+            else:
+                row = view.get_latest_bar(
+                    decrease.symbol, self._requirements.primary_timeframe, self._data_as_of()
+                )
+                if row is None:  # pragma: no cover - a published prefix always has a last row
+                    return ()
+                commands = await self._exit(
+                    context,
+                    decrease.symbol,
+                    row,
+                    position,
+                    decrease.rate,
+                    decrease.closed_at,
+                    stages=("custom",),
+                    attempt=attempt,
+                )
+        finally:
+            self._callback_time = previous_time
+        if any(
+            isinstance(command, SubmitOrder)
+            and command.intent.logical_risk is StrategyRisk.INCREASE
+            for command in commands
+        ):
+            # A retry is for the decrease the venue did not take. An answer
+            # that now wants to add waits for the next management candle, as
+            # every increase does; it is not sent on a refusal's turn.
+            logger.info(
+                "strategy %s: %s answered an increase when asked again for its decrease on "
+                "%s; an increase waits for the next candle",
+                self.strategy_id,
+                decrease.kind,
                 decrease.symbol,
-                position,
-                decrease.rate,
-                decrease.closed_at,
-                attempt=attempt,
             )
-        else:
-            row = view.get_latest_bar(
-                decrease.symbol, self._requirements.primary_timeframe, self._data_as_of()
+            commands = tuple(
+                command
+                for command in commands
+                if not (
+                    isinstance(command, SubmitOrder)
+                    and command.intent.logical_risk is StrategyRisk.INCREASE
+                )
             )
-            if row is None:  # pragma: no cover - a published prefix always has a last row
-                return ()
-            commands = await self._exit(
-                context,
-                decrease.symbol,
-                row,
-                position,
-                decrease.rate,
-                decrease.closed_at,
-                stages=("custom",),
-                attempt=attempt,
-            )
+            # Nor is it kept as this instrument's working decision, where a
+            # later close would place its next attempt.
+            if self._working.get(decrease.symbol) is not working_before:
+                self._working.pop(decrease.symbol, None)
+                if working_before is not None:
+                    self._working[decrease.symbol] = working_before
         if commands:
             logger.info(
                 "strategy %s: asking %s again for the decrease on %s the venue did not take "
@@ -3882,12 +3946,15 @@ class LiveStrategyDriver:
         market -- the backtest's rule over a candle of one price.
 
         ``venue``: the stop rests at the venue and the venue fires it. The
-        engine keeps that order in place, and watches only the quantity the
-        venue has not confirmed as protected -- while the stop is being moved,
-        after a refusal, before the first acknowledgement -- and closes that
-        much at market when the price reaches the level. A quantity the venue
-        holds a live stop for is never closed from here as well: two paths
-        racing for one quantity is how a position is closed twice.
+        engine keeps that order in place, and watches only the quantity no
+        venue stop covers -- while the stop is being moved and its old order
+        is gone, and after the venue has refused one -- and closes that much
+        at market when the price reaches the level. A stop still being
+        submitted counts as cover until the venue answers: a refusal that is
+        confirmed uncovers the quantity, a submission that is merely pending
+        does not. A quantity the venue holds a live stop for is never closed
+        from here as well: two paths racing for one quantity is how a
+        position is closed twice.
         """
 
         stop = position.stop_loss
@@ -4615,7 +4682,7 @@ class LiveStrategyDriver:
                 return ()
         resolved = self._resolved(
             await self._strategy.get_adjust_order(
-                current_time=self._now,
+                current_time=self._callback_now(),
                 trade=position,
                 price=price,
                 side=position.side,

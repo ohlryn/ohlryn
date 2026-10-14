@@ -1165,6 +1165,46 @@ def _bot(control, inbox, context):
     return app
 
 
+async def test_a_safety_halt_command_is_queued_ahead_of_decisions(tmp_path):
+    """A halt takes risk off: it goes ahead of a decision due at the same moment."""
+
+    from ohlryn.application.live.schedule import Priority
+
+    store, _, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        app = _bot(control, inbox, context)
+        queued: list = []
+
+        async def run_now(key, task, *, priority, label):
+            queued.append((key, priority))
+
+        app._scheduler.run_now = run_now
+        inbox.accept(
+            parse_command(
+                {"request_id": "halt", "action": "safety_halt", "reason": "operator drill"}
+            )
+        )
+        await app.operator_command("halt")
+        inbox.accept(
+            parse_command(
+                {
+                    "request_id": "add",
+                    "action": "manual_add",
+                    "instrument_id": PAIR,
+                    "stake_amount": 25,
+                }
+            )
+        )
+        await app.operator_command("add")
+
+        assert queued == [
+            (("operator", "halt"), Priority.PROTECT),
+            (("operator", "add"), Priority.EVENT),
+        ]
+    finally:
+        store.close()
+
+
 async def test_a_bot_that_is_not_running_refuses_an_order_command(tmp_path):
     store, _, venue, _, _, context, inbox, control = await setup_control(tmp_path)
     try:

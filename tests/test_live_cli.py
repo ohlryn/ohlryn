@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -1005,6 +1006,201 @@ def test_live_safety_halt_without_operator_credentials_writes_the_ledger_anyway(
             == 2
         )
     assert "TEST_WEB_USERNAME" in capsys.readouterr().err
+    assert safety_state(tmp_path / "runtime")["state"] == "entry-halted"
+
+
+def _api_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    (tmp_path / "runtime" / "api.json").write_text(
+        json.dumps(
+            {
+                "host": "127.0.0.1",
+                "port": 8765,
+                "username_env": "TEST_WEB_USERNAME",
+                "password_env": "TEST_WEB_PASSWORD",
+                "operator_writes": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TEST_WEB_USERNAME", "operator")
+    monkeypatch.setenv("TEST_WEB_PASSWORD", "secret")
+
+
+def _unreachable_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    def unreachable(url, **kwargs):
+        raise httpx.ConnectError("connection refused", request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", unreachable)
+
+
+def _ledger_answers(monkeypatch: pytest.MonkeyPatch, *states) -> None:
+    """Have the safety ledger answer `status()` with these states, in order, then the last."""
+
+    from ohlryn.application.live.safety import LedgerSafetyRepository
+
+    answers = list(states)
+
+    async def status(self):
+        return answers.pop(0) if len(answers) > 1 else answers[0]
+
+    monkeypatch.setattr(LedgerSafetyRepository, "status", status)
+
+
+def test_live_safety_halt_reports_a_halt_the_bot_landed_before_its_answer_was_lost(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A halt the bot carried out, its answer lost, is reported as landed and not written again."""
+
+    from ohlryn.application.live.safety import SafetyArtifactStatus, SafetyStateName, SafetyStatus
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    _api_record(tmp_path, monkeypatch)
+    _unreachable_api(monkeypatch)
+    open_before = SafetyStatus(
+        artifact_status=SafetyArtifactStatus.AVAILABLE,
+        revision=1,
+        state=SafetyStateName.RUNNING,
+        incident_id=None,
+        occurred_at=None,
+        trigger=None,
+        source=None,
+        reason=None,
+    )
+    closed_by_bot = replace(
+        open_before,
+        revision=2,
+        state=SafetyStateName.ENTRY_HALTED,
+        incident_id="bot-latched",
+        trigger="manual",
+        source="operator-api",
+        reason="operator drill",
+    )
+    _ledger_answers(monkeypatch, open_before, closed_by_bot)
+
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "halt", "--config", str(config), "--reason", "operator drill"])
+            == 0
+        )
+
+    captured = capsys.readouterr()
+    assert "the ledger shows the halt landed" in captured.err
+    assert "written directly" not in captured.err
+    assert "incident-id: bot-latched" in captured.out
+    # Reported, not written: the real ledger is untouched.
+    assert safety_state(tmp_path / "runtime")["state"] == "running"
+
+
+def test_live_safety_halt_on_a_latch_already_closed_still_records_this_halt(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A latch closed under an earlier incident says nothing about this halt: it is written."""
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    assert main(["live", "safety", "halt", "--config", str(config), "--reason", "earlier"]) == 0
+    before = safety_state(tmp_path / "runtime")
+    capsys.readouterr()
+    _api_record(tmp_path, monkeypatch)
+    _unreachable_api(monkeypatch)
+
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "halt", "--config", str(config), "--reason", "operator drill"])
+            == 0
+        )
+
+    captured = capsys.readouterr()
+    assert "the ledger shows the halt landed" not in captured.err
+    assert "written directly" in captured.err
+    after = safety_state(tmp_path / "runtime")
+    assert after["state"] == "entry-halted"
+    assert after["incident_id"] != before["incident_id"]
+    assert after["reason"] == "operator drill"
+
+
+def test_live_safety_rearm_is_not_a_false_failure_when_the_bot_already_rearmed(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A re-arm whose answer was lost is read off the ledger before it is called a failure."""
+
+    from ohlryn.application.live.safety import SafetyArtifactStatus, SafetyStateName, SafetyStatus
+
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    assert main(["live", "safety", "halt", "--config", str(config), "--reason", "earlier"]) == 0
+    capsys.readouterr()
+    _api_record(tmp_path, monkeypatch)
+    _unreachable_api(monkeypatch)
+    closed_before = SafetyStatus(
+        artifact_status=SafetyArtifactStatus.AVAILABLE,
+        revision=2,
+        state=SafetyStateName.ENTRY_HALTED,
+        incident_id="abc",
+        occurred_at=None,
+        trigger="manual",
+        source="operator-cli",
+        reason="earlier",
+    )
+    reopened_by_bot = replace(
+        closed_before, revision=3, state=SafetyStateName.RUNNING, incident_id=None, reason=None
+    )
+    _ledger_answers(monkeypatch, closed_before, reopened_by_bot)
+
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "re-arm", "--config", str(config), "--incident-id", "abc"]) == 0
+        )
+
+    captured = capsys.readouterr()
+    assert "the ledger shows the re-arm landed" in captured.err
+    assert "state: running" in captured.out
+
+
+def test_live_safety_rearm_whose_answer_was_lost_and_did_not_land_is_a_failure(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = _offline_run(tmp_path)
+    assert (
+        main(
+            ["live", "safety", "re-arm", "--config", str(config), "--incident-id", "uninitialized"]
+        )
+        == 0
+    )
+    assert main(["live", "safety", "halt", "--config", str(config), "--reason", "earlier"]) == 0
+    incident = safety_state(tmp_path / "runtime")["incident_id"]
+    capsys.readouterr()
+    _api_record(tmp_path, monkeypatch)
+    _unreachable_api(monkeypatch)
+
+    with _running(tmp_path):
+        assert (
+            main(["live", "safety", "re-arm", "--config", str(config), "--incident-id", incident])
+            == 2
+        )
+
+    assert "did not answer" in capsys.readouterr().err
     assert safety_state(tmp_path / "runtime")["state"] == "entry-halted"
 
 

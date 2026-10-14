@@ -3422,7 +3422,7 @@ async def test_tick_result_resumes_decreases_on_the_runner_seam(
         def poll_resting_every(self, interval) -> None:
             pass
 
-        async def tick(self, now: datetime):
+        async def tick(self, now: datetime, **_keywords):
             return (SimpleNamespace(symbol="BTC/USDT:USDT"),)
 
     class Admission:
@@ -3778,7 +3778,7 @@ async def test_a_tick_between_audits_still_admits_operator_action(
         def poll_resting_every(self, interval) -> None:
             pass
 
-        async def tick(self, now: datetime):
+        async def tick(self, now: datetime, **_keywords):
             return ()
 
     class Control:
@@ -3834,7 +3834,7 @@ async def test_a_congested_tick_parks_the_operator_queue(
         def poll_resting_every(self, interval) -> None:
             pass
 
-        async def tick(self, now: datetime):
+        async def tick(self, now: datetime, **_keywords):
             return ()
 
     class Control:
@@ -3901,7 +3901,7 @@ async def test_a_deferred_account_read_blocks_strategy_increases_at_the_runner_g
         def poll_resting_every(self, interval) -> None:
             pass
 
-        async def tick(self, now: datetime):
+        async def tick(self, now: datetime, **_keywords):
             return ()
 
     class Strategy:
@@ -5667,7 +5667,7 @@ async def test_the_tick_polls_resting_orders_on_the_stream_s_cadence(
         def poll_resting_every(self, interval) -> None:
             cadences.append(interval)
 
-        async def tick(self, now: datetime):
+        async def tick(self, now: datetime, **_keywords):
             return ()
 
     async def no_op(*args, **kwargs) -> None:

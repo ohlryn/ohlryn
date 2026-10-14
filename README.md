@@ -176,7 +176,7 @@ itself. See the [live exchange contract](docs/live-exchange.md) and
 `ohlryn live` is the process around those seams, so nothing else has to be
 written to run one. It reads a config, binds an account profile's environment
 references to secret values, loads external strategies and adapters, owns
-startup, the tick, shutdown and restart recovery. Its runtime directory holds
+startup, decisions, shutdown and restart recovery. Its runtime directory holds
 checkpoints, event logs and SQLite strategy trade/state and cost ledgers.
 
 ```bash

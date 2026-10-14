@@ -163,6 +163,50 @@ async def test_a_settlement_pulls_a_cut_short_close_forward_but_never_puts_one_o
     assert run.app._scheduler.timer_at(key) == run.now + COORDINATOR_FLOOR
 
 
+async def test_account_audit_failures_only_alert_while_the_order_stream_is_healthy(
+    tmp_path, monkeypatch
+):
+    """The audit is observation only while the stream is what the run learns from.
+
+    A run that cannot audit its account has lost nothing it acts on while the
+    stream pushes its fills: the threshold is said, not acted on. With the
+    stream down the audit is the run's eyes, and the threshold trips the latch
+    as it always did.
+    """
+
+    from unittest.mock import AsyncMock
+
+    run = _Run(tmp_path, monkeypatch, defer_fills=False)
+    config = run.app._composition.config
+    run.app._composition = replace(
+        run.app._composition,
+        config=replace(
+            config, runtime=replace(config.runtime, account_observation_failure_threshold=2)
+        ),
+    )
+    tripped = AsyncMock()
+    alerted = AsyncMock()
+    monkeypatch.setattr(run.app, "_trip_safety", tripped)
+    monkeypatch.setattr(run.app, "_alert", alerted)
+
+    monkeypatch.setattr(run.app, "_order_stream_healthy", lambda: True)
+    for _ in range(3):
+        await run.app._count_account_observation_failure(run.safety)
+    tripped.assert_not_awaited()
+    # Said once, not on every failure past the threshold.
+    alerted.assert_awaited_once()
+    assert "stream is healthy" in alerted.await_args.args[0]
+
+    # The streak is past the threshold already; the stream going down is
+    # what trips the latch -- the next failure, not one that happens to land
+    # exactly on the threshold again.
+    monkeypatch.setattr(run.app, "_order_stream_healthy", lambda: False)
+    await run.app._count_account_observation_failure(run.safety)
+    tripped.assert_awaited_once()
+    await run.app._count_account_observation_failure(run.safety)
+    tripped.assert_awaited_once()
+
+
 async def test_an_order_settling_reads_the_drivers_next_decision(tmp_path, monkeypatch):
     """The settlement path is where a cut-short close is brought back."""
 

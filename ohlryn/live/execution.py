@@ -530,6 +530,25 @@ def _positive_finite(value: object) -> bool:
     )
 
 
+@dataclass(frozen=True)
+class ObservedOrderMismatch:
+    """What a routine poll saw of a resting order that is not what this run held.
+
+    The poll applies what it saw, as every observation does; this record is
+    what the runner says out loud, because a difference found while the order
+    stream is healthy is an update the stream did not push, and that is never
+    corrected quietly. ``seen_status`` and ``seen_filled`` are ``None`` when
+    the venue listed nothing under the order at all.
+    """
+
+    client_order_id: str
+    symbol: str
+    known_status: ExecutionStatus
+    known_filled: float
+    seen_status: ExecutionStatus | None
+    seen_filled: float | None
+
+
 def _execution_status(status: OrderStatus) -> ExecutionStatus:
     return {
         OrderStatus.PENDING: ExecutionStatus.PENDING,
@@ -633,6 +652,9 @@ class LiveExecutionCoordinator:
         # after a restart nothing is known to be routine, so nothing is held
         # back -- see `tick(hold_resting_polls=...)`.
         self._routine_deadlines: dict[str, datetime] = {}
+        # What routine polls saw while the stream was healthy that the run did
+        # not hold, by order; applied, and the runner takes these to say so.
+        self._observed_mismatches: dict[str, ObservedOrderMismatch] = {}
 
     def poll_resting_every(self, interval: timedelta | None) -> None:
         """Set how often an order placed to rest is asked about.
@@ -977,7 +999,11 @@ class LiveExecutionCoordinator:
         return min(due, default=None)
 
     async def tick(
-        self, now: datetime, *, hold_resting_polls: bool = False
+        self,
+        now: datetime,
+        *,
+        hold_resting_polls: bool = False,
+        announce_resting_polls: bool = False,
     ) -> tuple[ExecutionOrderSnapshot, ...]:
         """Retry pending fill delivery, then reconcile due orders.
 
@@ -991,6 +1017,14 @@ class LiveExecutionCoordinator:
         acknowledged, still simply open, last seen on that poll. Its deadline
         is left where it is, so the next tick asks. A submission or a cancel
         still owed its confirmation is never held.
+
+        ``announce_resting_polls`` has that routine poll say what it found:
+        while the venue's order stream is healthy it is what the run acts on,
+        so a difference the poll finds between what the venue reports and what
+        the run holds is an update the stream did not push. It is applied, as
+        every observation is -- left alone it would stay wrong until the next
+        reconnection or restart -- and recorded (`take_observed_mismatches`)
+        for the runner to announce, so it is never corrected quietly.
         """
 
         current = require_utc_datetime(now, "live execution tick now")
@@ -1044,6 +1078,9 @@ class LiveExecutionCoordinator:
                 order = self._orders.get(client_order_id)
                 if order is None or order.status.is_terminal or order.deadline > current:
                     continue
+                routine = self._routine_deadlines.get(
+                    client_order_id
+                ) == order.deadline and self._listable(order)
                 try:
                     observation = await self._exchange.get_order(
                         symbol=order.intent.symbol,
@@ -1065,6 +1102,8 @@ class LiveExecutionCoordinator:
                     await self._save_and_flush()
                     changed[client_order_id] = order.snapshot()
                     continue
+                if announce_resting_polls and routine:
+                    self._note_resting_difference(order, observation)
                 if observation is None:
                     order.denied_since = order.denied_since or current
                     if self._never_placed(order, current):
@@ -1123,6 +1162,51 @@ class LiveExecutionCoordinator:
                 await self._request_cancel_unlocked(order, current)
                 changed[client_order_id] = order.snapshot()
         return tuple(changed.values())
+
+    def _note_resting_difference(
+        self, order: _ManagedOrder, observation: ExchangeOrder | None
+    ) -> None:
+        """Record what a routine poll found that the stream had not pushed, before it is applied.
+
+        An order seen exactly as this run last knew it is nothing to say.
+        Anything else -- a fill the stream has not pushed, a status that
+        moved, nothing listed under the order at all -- is what the runner
+        announces: the poll goes on to apply it, so the ledger is right again
+        now rather than at the next reconnection, and the operator hears that
+        the stream missed something.
+        """
+
+        client_order_id = order.intent.client_order_id
+        seen = None if observation is None else self._canonical_order(observation)
+        if seen is not None and self._listed_as_known(order, seen):
+            return
+        mismatch = ObservedOrderMismatch(
+            client_order_id=client_order_id,
+            symbol=order.intent.symbol,
+            known_status=order.status,
+            known_filled=order.cumulative_filled_quantity,
+            seen_status=None if seen is None else _execution_status(seen.status),
+            seen_filled=None if seen is None else float(seen.exec_qty),
+        )
+        self._observed_mismatches[client_order_id] = mismatch
+        logger.warning(
+            "routine poll: the venue reports order %s on %s as %s (filled %g) while this run "
+            "held it as %s (filled %g); the order stream is healthy, so this is an update it "
+            "did not push -- applied now, and said",
+            client_order_id,
+            order.intent.symbol,
+            "nothing" if mismatch.seen_status is None else mismatch.seen_status.value,
+            mismatch.seen_filled or 0.0,
+            mismatch.known_status.value,
+            mismatch.known_filled,
+        )
+
+    def take_observed_mismatches(self) -> tuple[ObservedOrderMismatch, ...]:
+        """What routine polls found that the run had not held, once each; the runner says it."""
+
+        taken = tuple(self._observed_mismatches.values())
+        self._observed_mismatches.clear()
+        return taken
 
     async def recover(
         self,

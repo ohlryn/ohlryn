@@ -1248,13 +1248,28 @@ def run_live_safety_command(args: argparse.Namespace) -> int:
         # and cancels the entry orders it has resting in the same moment. A
         # bot that is not running has nothing resting to converge on, and the
         # ledger is written directly, as before; it converges when it starts.
-        through_api = _running_bot_api(runtime.directory)
+        through_api = _running_bot_api(runtime.directory, args.safety_command)
         if through_api is not None:
             from ohlryn.application.live.errors import LiveApplicationError
 
+            before = await _safety_state_or_none(repository)
             try:
                 return _safety_through_api(through_api, args)
             except LiveApplicationError as exc:
+                # The bot may have carried the command out and only its answer
+                # was lost -- a timed-out request, a receipt that could not be
+                # read. The ledger says what the bot did; it is read before
+                # anything is written or reported as failed, and compared with
+                # what it said before the command, so a latch that was already
+                # closed does not pass for this halt having landed.
+                landed = await _already_landed(repository, args, before)
+                if landed is not None:
+                    print(
+                        f"the running bot's answer could not be read ({exc}), but the ledger "
+                        f"shows the {args.safety_command} landed",
+                        file=sys.stderr,
+                    )
+                    return landed
                 if args.safety_command != "halt":
                     raise
                 # A halt is never refused for want of a channel: the latch is
@@ -1285,13 +1300,47 @@ def run_live_safety_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def _running_bot_api(runtime_directory: Path) -> dict[str, Any] | None:
+async def _safety_state_or_none(repository: Any) -> Any:
+    try:
+        return await repository.status()
+    except Exception:
+        return None
+
+
+async def _already_landed(repository: Any, args: argparse.Namespace, before: Any) -> Any:
+    """The ledger's safety state if it shows this command carried out since ``before``.
+
+    A halt landed when the latch is closed now and was open before, or is
+    closed under a new incident; a re-arm landed when exposure is allowed now
+    and was not before. Read, never written: a command the bot did carry out
+    is reported as what it is rather than written a second time or called a
+    failure. A latch that was already closed, or already open, says nothing
+    about this command, and ``None`` is answered.
+    """
+
+    status = await _safety_state_or_none(repository)
+    if status is None or before is None:
+        return None
+    if args.safety_command == "halt":
+        closed_now = not status.exposure_allowed
+        if closed_now and (before.exposure_allowed or status.incident_id != before.incident_id):
+            return status
+        return None
+    if args.safety_command == "re-arm":
+        if status.exposure_allowed and not before.exposure_allowed:
+            return status
+        return None
+    return None
+
+
+def _running_bot_api(runtime_directory: Path, command: str = "halt") -> dict[str, Any] | None:
     """Where the bot running on this runtime directory answers, or ``None``.
 
     ``None`` when no bot holds the directory. A bot that holds it and serves
     no API, or one whose record cannot be read, is said out loud: the ledger
-    is written directly then, and the running bot converges on the latch at
-    its next internal sweep rather than at once.
+    is written directly then, and the running bot converges on it at its next
+    internal sweep rather than at once -- a halt by cancelling its resting
+    entries, a re-arm by reading the latch open again.
     """
 
     import json
@@ -1304,22 +1353,27 @@ def _running_bot_api(runtime_directory: Path) -> dict[str, Any] | None:
             return None
     except LiveRuntimeLockError:
         pass
+    written = (
+        "the latch is written directly and the running bot converges on it at its next "
+        "internal sweep (within 30s)"
+        if command == "halt"
+        else "the ledger is re-armed directly and the running bot reads it open again at its "
+        "next internal sweep (within 30s)"
+    )
     record_path = runtime_directory / "api.json"
     try:
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         print(
             "a bot is running on this runtime directory and serves no API this command can "
-            "reach; the latch is written directly and the running bot converges on it at "
-            "its next internal sweep (within 30s)",
+            f"reach; {written}",
             file=sys.stderr,
         )
         return None
     if not isinstance(record, dict) or not record.get("operator_writes"):
         print(
             "a bot is running on this runtime directory and its API accepts no operator "
-            "commands; the latch is written directly and the running bot converges on it at "
-            "its next internal sweep (within 30s)",
+            f"commands; {written}",
             file=sys.stderr,
         )
         return None

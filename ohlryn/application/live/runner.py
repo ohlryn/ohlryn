@@ -225,8 +225,11 @@ PRICE_WATCH_SPACING = timedelta(milliseconds=250)
 #: How many one-second re-deliveries a settled order whose fill is still in the
 #: outbox is given before its strategy is no longer told.
 SETTLE_REDELIVERY_LIMIT = 60
-#: How often the registered levels are held against a fetched price on a venue
-#: that pushes none. The one cadence left that is a poll, and only there.
+#: How often the registered levels are held against a fetched price, whether
+#: or not the venue pushes one. On a healthy price stream the fetch reads the
+#: cache the stream fills and costs no request; without a stream, or with one
+#: whose last price is older than the cache allows, it reads the venue. The
+#: one cadence left that is a poll, and the safety net under the stream.
 PRICE_POLL_INTERVAL = timedelta(seconds=5)
 #: The least time before the coordinator is asked again about what is due. An
 #: order whose look cannot settle it is due again at once, and this is what
@@ -538,6 +541,10 @@ class LiveApplication:
         self._unmanaged_orders = 0
         self._passive_recovered_orders = 0
         self._account_observation_failure_streak = 0
+        # Whether the streak past the threshold has been said (stream healthy)
+        # or acted on (stream down); each once, until an audit succeeds.
+        self._audit_failures_announced = False
+        self._audit_failures_tripped = False
         # When the account observation may be attempted again, on the monotonic
         # clock, after the venue refused it for asking too often. `None` is
         # "now"; it is never set by anything but a rate-limit refusal.
@@ -577,6 +584,9 @@ class LiveApplication:
         self._listed_external_orders: dict[tuple[str, str, str], ExchangeOrder] = {}
         self._announced_external_orders: frozenset[tuple[str, str, str]] = frozenset()
         self._position_mismatch_symbols: set[str] = set()
+        # What routine order polls have been announced as differing from the
+        # run, by order: the same difference is said once.
+        self._announced_order_mismatches: dict[str, tuple[Any, float | None]] = {}
         # The account's positions as the latest audit read them, by canonical
         # symbol, and when. What the operator screen measures a difference
         # against; never what an order is sized from.
@@ -772,7 +782,7 @@ class LiveApplication:
                 # placing orders; a run with orders disabled is structurally
                 # outside that set, every write on it raising instead. Locking
                 # it too would buy nothing and would refuse the monitoring run,
-                # the read-only observer and the `--max-ticks 1` smoke test
+                # the read-only observer and the `--rounds 1` smoke test
                 # against a production config -- paths an operator has reason to
                 # start beside a live driver.
                 #
@@ -2819,15 +2829,20 @@ class LiveApplication:
             return
         try:
             if self._composition.gate.orders_enabled:
-                coordinator.poll_resting_every(
-                    self._safety_net() if self._order_stream_healthy() else None
+                healthy = self._order_stream_healthy()
+                coordinator.poll_resting_every(self._safety_net() if healthy else None)
+                # While the stream is healthy a difference the routine poll
+                # of a resting order finds is an update the stream did not
+                # push. It is applied -- the ledger is right again now, not at
+                # the next reconnection -- and announced, so it is never
+                # corrected quietly. With the stream down the poll is what the
+                # run learns from, and it applies as it always has.
+                changed = await coordinator.tick(
+                    now,
+                    hold_resting_polls=self._lead_window_open(now) and healthy,
+                    announce_resting_polls=healthy,
                 )
-                hold = self._lead_window_open(now) and self._order_stream_healthy()
-                changed = await (
-                    coordinator.tick(now, hold_resting_polls=True)
-                    if hold
-                    else coordinator.tick(now)
-                )
+                await self._announce_order_mismatches(coordinator)
                 for order in changed:
                     await self._after_order_change(order.symbol, order)
                 context = self._live_context
@@ -2845,6 +2860,34 @@ class LiveApplication:
         finally:
             self._schedule_coordinator(self._clock.now())
             self._revision += 1
+
+    async def _announce_order_mismatches(self, coordinator: LiveExecutionCoordinator) -> None:
+        """Say what a routine poll found of a resting order that the stream had not pushed."""
+
+        taken = getattr(coordinator, "take_observed_mismatches", None)
+        if not callable(taken):
+            return
+        for mismatch in taken():
+            seen = (mismatch.seen_status, mismatch.seen_filled)
+            if self._announced_order_mismatches.get(mismatch.client_order_id) == seen:
+                continue
+            self._announced_order_mismatches[mismatch.client_order_id] = seen
+            held = f"{mismatch.known_status.value} with {mismatch.known_filled:g} filled"
+            if mismatch.seen_status is None:
+                await self._alert(
+                    f"⚠️ {mismatch.symbol}: a routine poll found the venue listing nothing under "
+                    f"order {mismatch.client_order_id}, which this run holds as {held}. "
+                    "Nothing is applied from that: the order is asked about again before "
+                    "anything is decided on it"
+                )
+                continue
+            await self._alert(
+                f"⚠️ {mismatch.symbol}: a routine poll found the venue reporting order "
+                f"{mismatch.client_order_id} as {mismatch.seen_status.value} with "
+                f"{mismatch.seen_filled or 0.0:g} filled, while this run held it as {held}. "
+                "The order stream is healthy, so this is an update it did not push. "
+                "What the venue reports is applied to the ledger now"
+            )
 
     async def _run_reconnected(self, now: datetime, payloads: tuple[Any, ...]) -> None:
         """Reconcile every open order and the account after the stream came back."""
@@ -3791,6 +3834,8 @@ class LiveApplication:
             return AccountObservation.FAILED
 
         self._account_observation_failure_streak = 0
+        self._audit_failures_announced = False
+        self._audit_failures_tripped = False
         self._account_observation_stand_downs = 0
         self._account_audited_at = time.monotonic()
         if not healthy:
@@ -3916,7 +3961,34 @@ class LiveApplication:
 
         self._account_observation_failure_streak += 1
         threshold = self._composition.config.runtime.account_observation_failure_threshold
-        if threshold == self._account_observation_failure_streak:
+        # At or past the threshold, not only at it: a streak that was only said
+        # while the stream was healthy keeps counting, and must still trip the
+        # latch the moment the stream is down.
+        if threshold is not None and self._account_observation_failure_streak >= threshold:
+            if self._order_stream_healthy():
+                if self._audit_failures_announced:
+                    return
+                self._audit_failures_announced = True
+                # The audit is observation only while the stream is healthy:
+                # the run learns its fills from the stream, and an audit that
+                # cannot be made takes nothing from that. Said, not acted on.
+                logger.warning(
+                    "account observation failed %d consecutive time%s; the order stream is "
+                    "healthy, so the run keeps trading on what it pushes and the safety "
+                    "latch is not tripped",
+                    threshold,
+                    "s" if threshold != 1 else "",
+                )
+                await self._alert(
+                    f"⚠️ account observation failed {threshold} consecutive "
+                    f"time{'s' if threshold != 1 else ''}. The order stream is healthy, so "
+                    "this run keeps trading on what the stream pushes; the audit is "
+                    "observation only and trips the safety latch only while the stream is down"
+                )
+                return
+            if self._audit_failures_tripped:
+                return
+            self._audit_failures_tripped = True
             await self._trip_safety(
                 safety,
                 trigger="account-observation-failures",
@@ -4725,9 +4797,14 @@ class LiveApplication:
             self._revision += 1
 
         # Through the queue, so it never runs beside a decision; it is still
-        # carried out in this request, at most one running task away.
+        # carried out in this request, at most one running task away. A halt
+        # takes risk off and goes ahead of a decision due at the same moment,
+        # as a stop that the price reached does.
+        record = store.get(request_id)
+        action = record.get("action") if isinstance(record, dict) else None
+        priority = Priority.PROTECT if action == "safety_halt" else Priority.EVENT
         await self._scheduler.run_now(
-            ("operator", request_id), run, priority=Priority.EVENT, label="operator command"
+            ("operator", request_id), run, priority=priority, label="operator command"
         )
 
     async def _resume_operator_commands(self, context: LiveContext, now: datetime) -> None:

@@ -104,7 +104,7 @@ Execution proceeds through CLOSE, REDUCE, SYNC, OPEN, INCREASE, RECONCILE.
 Every eligible order in one phase is planned and returned in the first dispatch
 round. The runner submits them sequentially through the existing safety, risk,
 ownership and leverage admission; it does not wait for each final fill or the
-next periodic tick before submitting the next order. A refusal, uncertain
+next scheduled decision before submitting the next order. A refusal, uncertain
 submission or blocked admission holds the remaining unsent commands.
 
 A phase advances only after all terminal fills, durable ledger projection and
@@ -132,10 +132,11 @@ ledger transaction and retain one cumulative order total for cost reconciliation
 Successful fill/terminal projection queues a coalesced portfolio-only wakeup.
 The owning runner consumes it after coordinator locks release, rechecks admission
 and advances only while state changes. It neither reenters event delivery nor
-reevaluates ordinary/ranking strategies ahead of their periodic tick. Signals queued
+reevaluates ordinary/ranking strategies ahead of their candle close. Signals queued
 while storage/transport is awaited belong to the next resume pass, even when the
-current progress token is unchanged; an empty queue clears its wake event. Periodic
-ticks remain the recovery path for missed events and fresh REST observations.
+current progress token is unchanged; an empty queue clears its wake event. The
+stream reconnection audit and the restart recovery remain the path for missed
+events; the periodic account audit only observes.
 
 Normal ACK/partial-fill waits remain RUNNING and send no Telegram progress alert.
 Confirmed rejections, terminal partial cancellation/expiry, missing slots,
