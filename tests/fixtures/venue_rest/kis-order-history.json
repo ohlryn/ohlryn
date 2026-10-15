@@ -2,7 +2,7 @@
   "_meta": {
     "source": "built from the documented output columns of examples_llm/overseas_stock/inquire_ccnl in koreainvestment/open-trading-api, read 2026-09-17",
     "captured": false,
-    "note": "field names and shape are the vendor's; the numbers are not a real account"
+    "note": "field names and shape are the vendor's; the numbers are not a real account. ord_tmd equals thco_ord_tmd (Korean time), as a live account returned them on 2026-10-15"
   },
   "rt_cd": "0",
   "msg_cd": "MCA00000",
@@ -30,7 +30,7 @@
       "prcs_stat_name": "완료",
       "rjct_rson": "",
       "rjct_rson_name": "",
-      "ord_tmd": "100500",
+      "ord_tmd": "230500",
       "tr_mket_name": "나스닥",
       "tr_crcy_cd": "USD",
       "ovrs_excg_cd": "NASD",
@@ -58,7 +58,7 @@
       "prcs_stat_name": "취소완료",
       "rjct_rson": "",
       "rjct_rson_name": "",
-      "ord_tmd": "101500",
+      "ord_tmd": "231500",
       "tr_mket_name": "나스닥",
       "tr_crcy_cd": "USD",
       "ovrs_excg_cd": "NASD",
@@ -86,7 +86,7 @@
       "prcs_stat_name": "접수",
       "rjct_rson": "",
       "rjct_rson_name": "",
-      "ord_tmd": "103000",
+      "ord_tmd": "233000",
       "tr_mket_name": "나스닥",
       "tr_crcy_cd": "USD",
       "ovrs_excg_cd": "NASD",

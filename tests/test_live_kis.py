@@ -1168,14 +1168,14 @@ async def test_open_orders_separate_a_partial_fill_from_an_untouched_order() -> 
     assert order.status is OrderStatus.PARTIALLY_FILLED
 
 
-async def test_open_order_timestamps_are_read_as_exchange_local_time() -> None:
+async def test_open_order_timestamps_are_read_in_korean_time() -> None:
     connector, _ = await initialized_client(account_session())
 
     order = (await connector.get_open_orders())[0]
 
-    # 09:35 on a July session is five minutes into New York, not an hour
-    # before Seoul opens. 2026-07-20 is inside EDT, so UTC is four hours on.
-    assert order.updated_at == datetime(2026, 7, 20, 13, 35, tzinfo=UTC)
+    # The open-order inquiry carries the same ord_dt/ord_tmd the fill history
+    # does, measured in Korean time; 09:35 in Seoul is 00:35 UTC.
+    assert order.updated_at == datetime(2026, 7, 20, 0, 35, tzinfo=UTC)
 
 
 async def test_open_orders_filter_to_the_requested_symbol() -> None:
@@ -1217,8 +1217,25 @@ async def test_order_history_derives_a_completed_order_from_its_quantities() -> 
     assert orders[0].order_id == "0000000002"
     assert orders[0].status is OrderStatus.FILLED
     assert orders[0].exec_qty == 4.0
-    # The fill history states its dates in exchange-local time too.
+    # 23:05 in Seoul, which is 10:05 in an EDT New York session.
     assert orders[0].updated_at == datetime(2026, 7, 20, 14, 5, tzinfo=UTC)
+
+
+async def test_a_fill_is_stamped_in_korean_time_as_measured_on_a_live_account() -> None:
+    # The SPY row reshaped to what a live account returned on 2026-10-15 for a
+    # fill at 09:35:39 in New York: ord_* and the Korean dmst_*/thco_* agree.
+    payload = copy.deepcopy(load("kis-order-history.json"))
+    payload["output"][0].update(
+        ord_dt="20261015", ord_tmd="223539", dmst_ord_dt="20261015", thco_ord_tmd="223539"
+    )
+    session = account_session()
+    session.queue(HISTORY, FakeResponse(payload))
+    connector, _ = await initialized_client(session)
+
+    (order,) = await connector.get_orders("SPY")
+
+    # Read as New York time this was 2026-10-16 02:35:39 UTC, thirteen hours late.
+    assert order.updated_at == datetime(2026, 10, 15, 13, 35, 39, tzinfo=UTC)
 
 
 async def test_a_partly_filled_order_is_not_reported_as_complete() -> None:

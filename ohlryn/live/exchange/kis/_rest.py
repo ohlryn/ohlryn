@@ -92,6 +92,8 @@ logger = logging.getLogger(__name__)
 #: Every candle timestamp KIS reports for a US instrument is local exchange
 #: time, and every window this connector sends is converted into it.
 ET = ZoneInfo("America/New_York")
+#: The clock KIS stamps an order's ``ord_dt``/``ord_tmd`` in; see `_order_time`.
+KST = ZoneInfo("Asia/Seoul")
 
 _REAL_URL: Final = "https://openapi.koreainvestment.com:9443"
 _DEMO_URL: Final = "https://openapivts.koreainvestment.com:29443"
@@ -296,13 +298,14 @@ def _order_side(row: Mapping[str, Any]) -> OrderSide:
         raise ValueError(f"unknown KIS buy/sell code: {code!r}") from exc
 
 
-def _exchange_local_time(row: Mapping[str, Any], *, order_id: str) -> datetime:
+def _order_time(row: Mapping[str, Any], *, order_id: str) -> datetime:
     """``ord_dt`` and ``ord_tmd`` as an aware UTC instant.
 
-    KIS states these in the market's own local time — the ``dmst_ord_dt`` and
-    ``thco_ord_tmd`` beside them in the fill history are the Korean-time
-    counterparts, and an overseas order stamped ``093500`` is five minutes into
-    a New York session rather than an hour before a Seoul one.
+    KIS states these in Korean time, not the market's. Measured on a live
+    account on 2026-10-15: a fill at 09:35:39 in New York came back as
+    ``ord_dt`` 20261015, ``ord_tmd`` 223539 -- the same values as the
+    ``dmst_ord_dt`` and ``thco_ord_tmd`` beside it. Read as New York time it
+    landed thirteen hours late, on the next day.
 
     A row that carries no timestamp raises. Substituting the host clock would
     report the moment this process looked as the moment the venue acted, and
@@ -312,7 +315,7 @@ def _exchange_local_time(row: Mapping[str, Any], *, order_id: str) -> datetime:
     stamp = f"{str(row.get('ord_dt') or '').strip()}{str(row.get('ord_tmd') or '').strip()}"
     if len(stamp) != 14 or not stamp.isdigit():
         raise ValueError(f"KIS order {order_id} carries no usable order timestamp")
-    return datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=ET).astimezone(UTC)
+    return datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=KST).astimezone(UTC)
 
 
 class KisUsStockClient(IExchange):
@@ -1371,7 +1374,7 @@ class KisUsStockClient(IExchange):
             # for one. GTC is the nearest value and it overstates the order's
             # life; nothing in this read-only stage consumes it.
             time_in_force=TimeInForce.GTC,
-            updated_at=_exchange_local_time(row, order_id=order_id),
+            updated_at=_order_time(row, order_id=order_id),
         )
 
     async def _open_order_rows(
@@ -1454,8 +1457,8 @@ class KisUsStockClient(IExchange):
             "CANO": self._cano,
             "ACNT_PRDT_CD": self._product_code,
             "PDNO": everything,
-            # Both dates are the exchange's own, which is also how the
-            # timestamps in the rows that come back are stated.
+            # Both dates are the exchange's own. The rows' timestamps are not:
+            # they come back in Korean time (see `_order_time`).
             "ORD_STRT_DT": start.strftime("%Y%m%d"),
             "ORD_END_DT": end.strftime("%Y%m%d"),
             "SLL_BUY_DVSN": "00",
@@ -1497,7 +1500,7 @@ class KisUsStockClient(IExchange):
             exec_qty=executed,
             exec_quote=_float(row.get("ft_ccld_amt3")),
             time_in_force=TimeInForce.GTC,
-            updated_at=_exchange_local_time(row, order_id=order_id),
+            updated_at=_order_time(row, order_id=order_id),
         )
 
     # ---- streams ---------------------------------------------------------
