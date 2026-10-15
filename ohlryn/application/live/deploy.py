@@ -14,7 +14,7 @@ import re
 import stat
 import subprocess
 import tomllib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -365,6 +365,16 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
                 raise LiveConfigError(
                     f"environment file requires {', '.join(missing)} for {exchange}"
                 )
+            # The keyed data sources the strategies name: their reference
+            # refresh reads them with the bot's own environment.
+            vendor_keys = [
+                name for name in declared_source_keys(bot.strategies) if not environment.get(name)
+            ]
+            if vendor_keys:
+                raise LiveConfigError(
+                    f"environment file requires {', '.join(vendor_keys)} for the data sources "
+                    "its strategies name"
+                )
             if paper:
                 continue
             account = environment.get(venue.account_env)
@@ -592,6 +602,27 @@ def reference_signs(bot: BotDeployment) -> bool:
     exchange = read_deploy_environment(bot.environment_file).get(EXCHANGE_ENV, "")
     venue = DEPLOY_VENUES.get(exchange.strip().lower())
     return venue is not None and venue.reference_signs
+
+
+def declared_source_keys(documents: Sequence[Path]) -> list[str]:
+    """The key variables of the keyed data sources these strategy documents name.
+
+    A document that cannot be read is left to the checks that read it for what
+    it is.
+    """
+
+    from ohlryn.acquisition.credentials import SOURCE_KEY_VARIABLES, declared_sources
+    from ohlryn.config import parse_jsonc
+
+    named: set[str] = set()
+    for path in documents:
+        try:
+            document = parse_jsonc(Path(path).read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, ValueError):
+            continue
+        if isinstance(document, dict):
+            named |= declared_sources(document.get("data"), document.get("strategies") or [])
+    return [SOURCE_KEY_VARIABLES[source] for source in sorted(named & set(SOURCE_KEY_VARIABLES))]
 
 
 def read_deploy_environment(path: Path | None) -> dict[str, str]:

@@ -189,7 +189,7 @@ def _candle_store(
         return None
     if not isinstance(declared, dict):
         raise LiveConfigError("bot config data must be an object")
-    unknown = sorted(set(declared) - {"exchange", "start", "end"})
+    unknown = sorted(set(declared) - {"exchange", "start", "end", "sources"})
     if unknown:
         raise LiveConfigError(f"unknown bot config data field: {unknown[0]}")
     exchange = declared.get("exchange")
@@ -198,10 +198,19 @@ def _candle_store(
     exchange = exchange.strip()
     market_type = MarketType.STOCK if exchange == "us" else MarketType.CRYPTO
     directory = (data_dir or root / "data").resolve()
+    sources = None
+    if "sources" in declared:
+        from ohlryn.data.equity_store import parse_data_sources
+
+        try:
+            sources = parse_data_sources(declared["sources"], label="bot config data sources")
+        except ValueError as exc:
+            raise LiveConfigError(str(exc)) from exc
     return LocalCandleStore(
         directory=directory,
         exchange=exchange,
         market_type=market_type,
+        sources=sources,
     )
 
 

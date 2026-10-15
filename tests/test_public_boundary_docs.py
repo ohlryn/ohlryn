@@ -320,9 +320,9 @@ def test_public_docs_include_the_market_data_acquisition_contract():
         "HTTP client is included in a normal Ohlryn install",
         "AcquisitionDependencyError",
         "Every exchange source uses public, unauthenticated endpoints and reads no API key",
-        # FRED is the one credentialed source, and how the key travels is a boundary.
+        # How a keyed source's key is found and travels is a boundary.
         "There is no flag that takes the key itself",
-        "`--api-key-env` names the environment variable",
+        "It is read under its fixed name, `FRED_API_KEY`",
         # Macro series keep a second time axis; losing it would import lookahead.
         "`released_date` is a required column",
         "`output_type=4` (Initial Release Only)",

@@ -47,6 +47,13 @@ python -m pip install -e .
 실행 설정에도 그 거래소의 폴더 이름을 쓰세요. 공개 주소만 사용하므로 API 키를
 읽거나 요구하거나 입력받지 않습니다.
 
+미국 주식은 `--source eodhd --pair SPY`처럼 받습니다. 이때는 키가 필요하며
+`EODHD_API_KEY` 환경변수나 `~/.config/ohlryn/.env`에서 읽습니다. 원가격 일봉과
+분할·배당을 [원천 자신의 층](#출처별-저장과-하나로-합친-읽기)에 씁니다. 자세한 규칙은
+[시장 데이터 수집](../market-data-acquisition.md)을
+보세요. 원천마다 키 발급, 플랜 제약, 명령, 대조 실패 대처는 [데이터 원천](data-sources.md)에
+정리되어 있습니다.
+
 다운로드한 데이터를 쓰기 전에 다음을 확인하세요.
 
 - **Ohlryn을 의존성과 함께 설치하세요.** HTTP 클라이언트는 기본 설치에 포함됩니다.
@@ -142,7 +149,9 @@ pd.DataFrame({
 
 실행 설정의 `data.sources`가 데이터 종류마다 **main 출처**를 정합니다. 종류는
 `bars`(봉), `splits`, `dividends`입니다. `symbols` 아래에서 종목마다 다른 main 출처를
-지정할 수 있고, 종목 지정이 기본값보다 우선합니다.
+지정할 수 있고, 종목 지정이 기본값보다 우선합니다. 봉은 timeframe마다 출처를 따로 정할 수도
+있습니다. 예를 들어 `"bars": {"1d": "eodhd", "1m": "massive"}`라고 적으면 긴 일봉 이력은
+EODHD에서, 분봉은 Massive에서 받습니다. 지정하지 않은 timeframe은 기본값을 따릅니다.
 
 ```jsonc
 "data": {
@@ -187,6 +196,11 @@ f(t) = Π(1 / split ratio | split ex-date > t) × Π(1 − dividend / previous c
 원장이 없는데 일부 행에만 `adjusted_close`가 있어도 거부합니다. 조정 가격과 원가격이
 한 열에 섞이기 때문입니다. 1일보다 짧은 봉은 같은 날짜의 일봉 계수를 씁니다.
 
+live 실행의 캔들 store는 같은 층 view를 **원가격으로** 읽습니다. 그 뒤에 venue가 붙이는 봉도
+원가격이라, 실행 중에 배당락일이 지나도 단차가 생기지 않습니다. 단일 파일을 읽던 기존 live와
+같은 기준입니다. 조정은 백테스트와 레퍼런스가 합니다. 따라서 조정 가격으로 계산하는 지표는
+live와 백테스트의 값이 정확히 같다고 보장되지 않습니다.
+
 ### 실행 기록
 
 `data.sources`를 쓴 실행은 run manifest의 `input_sources`에 무엇을 읽었는지 남깁니다.
@@ -201,7 +215,10 @@ sha256, 그 층이 view에 넣은 행 수가 들어갑니다. 대조 결과와 �
 분할·배당 행은 `observed_at`을 가집니다. Ohlryn이 **그 값을 처음 본 시각**입니다.
 정정은 기존 행을 바꾸지 않고, 더 늦은 `observed_at`을 가진 새 행으로 남습니다. 시점
 기준으로 읽으면 사건마다 그 시점까지 관측된 가장 늦은 행을 씁니다. 금액이 있는 배당은
-같은 배당락일의 `pending` 공지를 대신합니다.
+같은 배당락일의 `pending` 공지를 대신합니다. 전체 이력을 다시 받았는데 원천이 더는 말하지
+않는 사건에는 `withdrawn` 행이 쌓이고, 최신 행이 철회인 사건은 읽지 않습니다. 원천이 같은
+배당의 종류를 바꿔 말해도 원장에 두 번 들어가지 않습니다. 빈 응답은 아무것도 철회하지
+않습니다.
 
 나중에 한꺼번에 받은 과거 이력은 그 이전에 관측했다는 증거가 없습니다. 그래서 기본
 읽기에서는 보이지 않습니다. 몇 년 치 벤더 이력으로 백테스트하려면
@@ -222,6 +239,32 @@ history.visible_through(t)   # each dividend as known at moment t
 history.current()            # as known at the candle being decided (refused outside one)
 ```
 
+### 기존 데이터에서 옮기기
+
+이전 경로의 파일은 옮기지 않아도 계속 읽힙니다. 출처 층으로 옮기는 절차는 다음과 같습니다.
+
+1. 전략 config에 `data.sources`를 정합니다. 필요하면 `macro`도 선언합니다.
+2. `ohlryn download --config <config> --full`로 main 출처의 층과 macro 시리즈를 처음부터 받습니다.
+3. `ohlryn data legacy`로 이전 경로의 파일이 어떻게 됐는지 확인합니다. 판정은 넷 중 하나입니다.
+
+| 판정 | 뜻 |
+|---|---|
+| `covered` | 출처 층이 모든 날짜를 가지고 있어, `data.sources`를 정한 실행은 이 파일에서 아무것도 읽지 않습니다. `data.sources`가 없는 실행에는 여전히 유일한 입력입니다 |
+| `shadowed` | 이전 경로의 macro 파일입니다. 같은 시리즈의 원천 디렉터리 파일이 있어 지금의 reader는 그쪽을 엽니다 |
+| `in-use` | 출처 층에 없는 날짜를 아직 채웁니다 |
+| `unread` | Ohlryn reader가 열지 않는 파일입니다. 다른 도구의 부속 파일이나, reader가 해석하지 않는 이름의 macro 파일입니다. 전략이 경로로 직접 열 수 있습니다 |
+
+```sh
+ohlryn data legacy --data ~/.local/share/ohlryn/data
+```
+
+이 명령은 아무것도 바꾸지 않습니다. 파일을 지워도 되는지는 그 root를 읽는 모든 쪽에 달려 있기
+때문입니다. 다른 config, 이전 엔진으로 만든 봇, 다른 도구가 그런 쪽입니다. 그것은 root의 목록만으로는
+알 수 없으므로, 삭제는 그 소비자들을 확인한 사람이 정합니다. 다른 이름 규칙으로 저장된 macro 파일은
+형식을 변환하지 않습니다. 발표일(`released_date`)을 지어내야 하기 때문입니다. 대신 `macro`로 선언해
+FRED에서 다시 받습니다. 이전 경로의 FRED 파일만 있는 시리즈는 다음 갱신이 그 내용을 원천 디렉터리의
+parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새 파일의 경로와 지문을 남깁니다.
+
 ### 형식: parquet 우선
 
 새 원천은 parquet(zstd)으로 씁니다. reader는 parquet과 feather를 모두 읽습니다. 같은
@@ -232,6 +275,14 @@ history.current()            # as known at the candle being decided (refused out
 거래소 다운로드는 feather를 씁니다.
 
 ## KIS 봇이 잇는 미국 주식 이력
+
+> `data.sources`를 정한 KIS 봇은 아래 방식 대신 출처별 층을 씁니다. 레퍼런스 갱신은 먼저
+> main 출처(EODHD 등)의 층과 선언된 macro를 같은 다운로드 규칙으로 갱신합니다. 키는 봇
+> 환경 파일의 고정 이름을 씁니다. 그다음 KIS 이력을 `kis/us/1d/`에 원가격으로,
+> `kis/us/dividends/`에 배당으로 잇습니다. main 출처가 아직 올리지 않은 최근 세션만
+> KIS 층에서 채워지고, 조정은 main 출처의 원장에서 다시 계산합니다. vendor 갱신이
+> 실패하면 갱신 전체가 실패하고 이전 레퍼런스가 유지됩니다. 아래는 `data.sources`가 없는
+> 봇의 방식입니다.
 
 KIS 봇의 레퍼런스 갱신은 봇의 키로 서명해 KIS 데이터로 연구 저장소를 잇습니다. 종목마다
 연구 봉 옆에 파일 두 개가 있습니다.
@@ -349,6 +400,39 @@ ohlryn download --config configs/sampletrend.json --all --start 2019-09-01
 해당 설정값을 덮어씁니다. 기본 저장 경로는 config의 project/Ohlryn root입니다.
 `data.start/end`를 생략하면 시작은 2017-01-01, 종료는 현재입니다. 준비할 이력 범위는
 `--start`로 지정할 수 있습니다.
+
+### 주식 전략과 macro 시리즈
+
+주식 전략(`data.exchange: us`)이 든 config는 `data.sources`가 정한 main 출처에서 받습니다.
+종목별 재지정(`symbols`)도 따릅니다. 받는 것은 다음과 같습니다.
+
+- 거래 종목과 `dividends`로 선언한 종목의 원가격 일봉
+- 그 일봉을 조정하는 분할·배당
+- 전략이 `macro`로 선언한 FRED 시리즈
+
+```jsonc
+{"id": "income", "timeframe": "1d", "instruments": ["TQQQ"],
+ "dividends": ["SPY"], "macro": ["FRED:UNRATE:1mo"]}
+```
+
+```sh
+ohlryn download --config configs/income.json
+ohlryn download --config configs/income.json --full
+```
+
+모든 종목과 시리즈를 받아 확인한 뒤에야 씁니다. 하나라도 실패하면 아무것도 쓰지 않고
+`2`로 끝납니다. 한 전략이 읽는 입력이 반만 갱신되지 않게 하기 위해서입니다. 이 점은
+받은 것은 쓰고 `1`로 끝나는 거래소 캔들 다운로드와 다릅니다. 한 config에 거래소 전략도
+있으면 그쪽은 거래소 캔들 다운로드 규칙을 따릅니다. 키는 원천마다 고정 이름
+(`EODHD_API_KEY`·`MASSIVE_API_KEY`·`FRED_API_KEY`)으로 찾습니다. 하나라도 없으면 아무
+요청도 보내기 전에 멈춥니다. main 출처를 정하지 않은 종목, 받을 수 없는 종류가 main인
+경우(봇 reference가 맡는 `kis`, EODHD의 분봉 등), main 출처가 말하지 않는 timeframe은
+요청 전에 거부합니다. 분봉을 읽는 전략은 그 분봉을 조정할 일봉도 함께 받습니다.
+
+전략은 백테스트와 live 모두 `self.dp.load_macro_series("FRED:UNRATE:1mo")`로 선언한
+시리즈를 읽습니다. 결과는 `MacroSeriesFrame`입니다. 시점은 `visible_through(t)`로 정해
+읽으세요. 선언하지 않은 시리즈는 읽을 수 없습니다. `ohlryn doctor`는 선언된 원천마다 키를
+찾았는지와 어디서 찾았는지만 보여 줍니다.
 
 ## sampletrend용 전종목 다운로드
 

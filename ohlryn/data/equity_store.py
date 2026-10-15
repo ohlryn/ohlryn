@@ -80,6 +80,7 @@ LEGACY_ROOT: Final = "stocks"
 _NOT_SOURCES: Final = frozenset({LEGACY_ROOT, "macro", UNLABELED})
 _SOURCE_NAME: Final = re.compile(r"[a-z][a-z0-9_-]*\Z")
 _SYMBOL: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*\Z")
+_TIMEFRAME: Final = re.compile(r"[1-9][0-9]*[mhdw]\Z")
 
 #: How far two sources' closes for one session may sit apart before the
 #: difference is reported: a print's rounding, not a different price.
@@ -103,19 +104,30 @@ class DataSources:
     kinds it names a different main source for. A symbol's own statement wins
     over the default; a kind named by neither has no main source, and its view
     is read from whatever layers hold it.
+
+    Bars may name a source per timeframe -- ``{"1d": "eodhd", "1m": "massive"}``
+    -- since one vendor's long daily history and another's minute bars are
+    both worth having; a timeframe the mapping does not name falls back to the
+    default's.
     """
 
-    defaults: Mapping[str, str] = field(default_factory=dict)
-    symbols: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
+    defaults: Mapping[str, str | Mapping[str, str]] = field(default_factory=dict)
+    symbols: Mapping[str, Mapping[str, str | Mapping[str, str]]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "defaults", MappingProxyType(dict(self.defaults)))
+        def frozen(kinds: Mapping[str, Any]) -> Mapping[str, Any]:
+            return MappingProxyType(
+                {
+                    kind: MappingProxyType(dict(value)) if isinstance(value, Mapping) else value
+                    for kind, value in kinds.items()
+                }
+            )
+
+        object.__setattr__(self, "defaults", frozen(self.defaults))
         object.__setattr__(
             self,
             "symbols",
-            MappingProxyType(
-                {symbol: MappingProxyType(dict(kinds)) for symbol, kinds in self.symbols.items()}
-            ),
+            MappingProxyType({symbol: frozen(kinds) for symbol, kinds in self.symbols.items()}),
         )
 
     def __deepcopy__(self, memo: dict[int, Any]) -> DataSources:
@@ -125,18 +137,30 @@ class DataSources:
     def to_payload(self) -> dict[str, Any]:
         """The declaration as ``data.sources`` spells it."""
 
-        payload: dict[str, Any] = dict(self.defaults)
+        def plain(kinds: Mapping[str, Any]) -> dict[str, Any]:
+            return {
+                kind: dict(value) if isinstance(value, Mapping) else value
+                for kind, value in kinds.items()
+            }
+
+        payload: dict[str, Any] = plain(self.defaults)
         if self.symbols:
-            payload["symbols"] = {symbol: dict(kinds) for symbol, kinds in self.symbols.items()}
+            payload["symbols"] = {symbol: plain(kinds) for symbol, kinds in self.symbols.items()}
         return payload
 
-    def main(self, symbol: str, kind: str) -> str | None:
-        """The main source of ``kind`` for ``symbol``."""
+    def main(self, symbol: str, kind: str, timeframe: str = "1d") -> str | None:
+        """The main source of ``kind`` for ``symbol``; for bars, of ``timeframe``'s bars."""
 
         if kind not in SOURCE_KINDS:
             raise ValueError(f"unknown data kind {kind!r}")
-        own = self.symbols.get(symbol, {})
-        return own.get(kind, self.defaults.get(kind))
+
+        def resolved(value: Any) -> str | None:
+            if isinstance(value, Mapping):
+                return value.get(timeframe)
+            return value
+
+        own = resolved(self.symbols.get(symbol, {}).get(kind))
+        return own if own is not None else resolved(self.defaults.get(kind))
 
 
 def parse_data_sources(value: object, *, label: str = "data sources") -> DataSources:
@@ -145,11 +169,24 @@ def parse_data_sources(value: object, *, label: str = "data sources") -> DataSou
     if not isinstance(value, Mapping):
         raise ValueError(f"{label} must be an object")
 
-    def kinds(entries: Mapping[str, Any], where: str) -> dict[str, str]:
-        parsed: dict[str, str] = {}
+    def kinds(entries: Mapping[str, Any], where: str) -> dict[str, Any]:
+        parsed: dict[str, Any] = {}
         for kind, source in entries.items():
             if kind not in SOURCE_KINDS:
                 raise ValueError(f"{where} names unknown kind {kind!r}; use one of {SOURCE_KINDS}")
+            if kind == BARS and isinstance(source, Mapping):
+                if not source:
+                    raise ValueError(f"{where} bars must name at least one timeframe")
+                for timeframe in source:
+                    if type(timeframe) is not str or not _TIMEFRAME.fullmatch(timeframe):
+                        raise ValueError(
+                            f"{where} bars names {timeframe!r}; spell timeframes like '1d' or '1m'"
+                        )
+                parsed[kind] = {
+                    timeframe: source_name(name, label=f"{where} bars {timeframe}")
+                    for timeframe, name in source.items()
+                }
+                continue
             parsed[kind] = source_name(source, label=f"{where} {kind}")
         return parsed
 
@@ -165,6 +202,12 @@ def parse_data_sources(value: object, *, label: str = "data sources") -> DataSou
         symbols[symbol] = kinds(entries, f"{label} symbols {symbol}")
     defaults = kinds({k: v for k, v in value.items() if k != "symbols"}, label)
     return DataSources(defaults, symbols)
+
+
+def is_ticker(value: object) -> bool:
+    """Whether ``value`` spells a ticker as the store files it, such as ``SPY`` or ``BRK.B``."""
+
+    return type(value) is str and bool(_SYMBOL.fullmatch(value))
 
 
 def source_name(value: object, *, label: str = "source") -> str:
@@ -307,26 +350,45 @@ def _read_layer(path: Path, required: Iterable[str]) -> pd.DataFrame:
     return frame
 
 
+def session_days(stamps: pd.Series, market: str = "us") -> pd.Series:
+    """The session each bar belongs to, as its UTC midnight.
+
+    A US bar's session is its New York date: a post-market minute of a winter
+    evening is past UTC midnight and still the day that traded. Daily bars,
+    stamped at their session's UTC midnight, are their own UTC date either way.
+    """
+
+    if market != "us":
+        return stamps.dt.normalize()
+    local = stamps.dt.tz_convert("America/New_York").dt.normalize().dt.tz_localize(None)
+    return local.dt.tz_localize("UTC").astype("datetime64[ns, UTC]")
+
+
 def _merge_by_day(
     layers: list[tuple[str, pd.DataFrame]],
     key: str,
     compare: Any,
+    day: Any = None,
 ) -> tuple[pd.DataFrame, list[OverlapReceipt], dict[str, int]]:
     """Take the first layer's days, then each later layer's days not yet taken.
 
-    ``compare(taken, offered)`` returns the relative difference per shared day
-    as a Series indexed by day; it is how a disagreement gets reported.
+    ``compare(taken, offered)`` returns the relative difference per shared row
+    as a Series; it is how a disagreement gets reported. ``day`` maps a stamp to
+    the day it belongs to (by default its UTC date).
     """
+
+    def days_of(frame: pd.DataFrame) -> pd.Series:
+        return frame[key].dt.normalize() if day is None else day(frame[key])
 
     taken: pd.DataFrame | None = None
     overlaps: list[OverlapReceipt] = []
     contributed: dict[str, int] = {}
     for source, frame in layers:
-        days = frame[key].dt.normalize()
+        days = days_of(frame)
         if taken is None:
             fresh = frame
         else:
-            held = taken[key].dt.normalize()
+            held = days_of(taken)
             shared = days.isin(set(held))
             if shared.any():
                 difference = compare(taken, frame.loc[shared])
@@ -359,17 +421,30 @@ def _merge_by_day(
 
 
 def _close_difference(taken: pd.DataFrame, offered: pd.DataFrame) -> pd.Series:
-    held = taken.set_index(taken["date"].dt.normalize())["close"]
-    other = offered.set_index(offered["date"].dt.normalize())["close"]
-    held = held.loc[other.index]
-    return _relative_difference(held, other)
+    """Closes of the bars both layers state, matched by when they opened.
+
+    A day the later layer shares holds many bars at an intraday timeframe, and
+    only the ones stamped the same can be said to disagree.
+    """
+
+    held = taken.set_index("date")["close"]
+    other = offered.set_index("date")["close"]
+    shared = other.index.intersection(held.index)
+    return _relative_difference(held.loc[shared], other.loc[shared])
 
 
 def _relative_difference(held: pd.Series, other: pd.Series) -> pd.Series:
-    """Per shared day, how far ``other`` sits from ``held``; days with no base are left out."""
+    """Per shared day, how far ``other`` sits from ``held``.
+
+    A held value of zero -- an event the earlier layer withdrew -- against
+    anything else is a whole disagreement; two zeros agree. Days with no
+    value on either side are left out.
+    """
 
     with np.errstate(divide="ignore", invalid="ignore"):
         difference = (other - held).abs() / held.abs()
+    whole = pd.Series(np.where(other != 0, 1.0, 0.0), index=other.index).where(other.notna())
+    difference = difference.where(held != 0, whole)
     return difference.replace([np.inf, -np.inf], np.nan).dropna()
 
 
@@ -380,7 +455,14 @@ def _stated_difference(column: str, combine: str) -> Any:
         current = latest_versions(frame)
         if "kind" in current.columns:
             current = current.loc[current["kind"] != PENDING]
-        return current.groupby(current["ex_date"].dt.normalize())[column].agg(combine)
+        values = current.groupby(current["ex_date"].dt.normalize())[column].agg(combine)
+        # A date the layer holds only withdrawn versions for still states
+        # something -- that nothing happened -- and is compared as zero.
+        # A pending announcement states no amount, so it is not a statement
+        # of nothing either.
+        stating = frame.loc[frame["kind"] != PENDING] if "kind" in frame.columns else frame
+        held_days = pd.Index(stating["ex_date"].dt.normalize().unique())
+        return values.reindex(held_days.union(values.index), fill_value=0.0)
 
     def compare(taken: pd.DataFrame, offered: pd.DataFrame) -> pd.Series:
         held, other = stated(taken), stated(offered)
@@ -416,7 +498,7 @@ def read_bar_view(
     """The raw bars a run reads for ``symbol``, one row per date, each with its ``source``."""
 
     root = Path(data_dir)
-    main = sources.main(symbol, BARS)
+    main = sources.main(symbol, BARS, timeframe)
     found = layer_files(root, market, timeframe, symbol, main=main)
     if not found:
         return pd.DataFrame(columns=[*_BAR_COLUMNS, "source"]), ViewReceipt(
@@ -431,7 +513,12 @@ def read_bar_view(
             ", ".join(source for source, _path in found),
         )
     layers = [(source, _bars_layer(source, path, timeframe)) for source, path in found]
-    merged, overlaps, contributed = _merge_by_day(layers, "date", _close_difference)
+    merged, overlaps, contributed = _merge_by_day(
+        layers,
+        "date",
+        _close_difference,
+        None if timeframe == "1d" else (lambda stamps: session_days(stamps, market)),
+    )
     receipt = ViewReceipt(
         symbol,
         timeframe,
@@ -465,6 +552,9 @@ def _actions_layer(source: str, path: Path, kind: str) -> pd.DataFrame:
             frame[column] = _utc(frame[column])
     if frame["observed_at"].isna().any():
         raise EquityStoreError(f"{path} has a row with no observed_at")
+    frame["withdrawn"] = (
+        frame["withdrawn"].fillna(False).astype("bool") if "withdrawn" in frame.columns else False
+    )
     frame["source"] = source
     return frame.sort_values(["ex_date", "observed_at"], kind="stable").reset_index(drop=True)
 
@@ -474,6 +564,7 @@ def _empty_actions(kind: str) -> pd.DataFrame:
         "ex_date": pd.Series(dtype="datetime64[ns, UTC]"),
         "observed_at": pd.Series(dtype="datetime64[ns, UTC]"),
         "source": pd.Series(dtype="object"),
+        "withdrawn": pd.Series(dtype="bool"),
     }
     if kind == SPLITS:
         columns["ratio"] = pd.Series(dtype="float64")
@@ -556,8 +647,8 @@ def latest_versions(
     """Each corporate action as most recently stated, optionally as of a moment.
 
     Visibility is ``known_at``'s. Per event the latest visible version wins,
-    and a dividend stated with an amount supersedes a pending announcement of
-    the same ex-date.
+    an event whose latest version withdraws it is gone, and a dividend stated
+    with an amount supersedes a pending announcement of the same ex-date.
     """
 
     if actions.empty:
@@ -570,6 +661,8 @@ def latest_versions(
     latest = visible.sort_values([*keys, "observed_at"], kind="stable").drop_duplicates(
         keys, keep="last"
     )
+    if "withdrawn" in latest.columns:
+        latest = latest.loc[~latest["withdrawn"].astype("bool")]
     if "kind" in latest.columns:
         stated = set(latest.loc[latest["kind"] != PENDING, "ex_date"])
         latest = latest.loc[(latest["kind"] != PENDING) | ~latest["ex_date"].isin(stated)]
@@ -706,7 +799,7 @@ def _refuse_actions_past_daily(
     read = intraday.loc[intraday["date"] <= pd.Timestamp(end), "date"]
     if read.empty:
         return
-    last_intraday = read.dt.normalize().max()
+    last_intraday = session_days(read, market).max()
     if last_intraday <= last_daily:
         return
     for kind in (SPLITS, DIVIDENDS):
@@ -763,7 +856,7 @@ def load_adjusted_bars(
                 _refuse_actions_past_daily(root, market, symbol, sources, daily, view, end)
             lookup = pd.Series(by_day, index=daily["date"].dt.normalize().to_numpy())
             factors = (
-                pd.Series(view["date"].dt.normalize().map(lookup), index=view.index)
+                pd.Series(session_days(view["date"], market).map(lookup), index=view.index)
                 .ffill()
                 .bfill()
                 .to_numpy(dtype="float64")
@@ -790,7 +883,7 @@ def bar_date_bounds(
 ) -> tuple[datetime, datetime] | None:
     """The first and last date any layer of the view holds, or None when none does."""
 
-    main = sources.main(symbol, BARS)
+    main = sources.main(symbol, BARS, timeframe)
     firsts, lasts = [], []
     for _source, path in layer_files(Path(data_dir), market, timeframe, symbol, main=main):
         dates = _utc(pd.read_parquet(path, columns=["date"])["date"])
@@ -902,6 +995,7 @@ __all__ = [
     "adjustment_factors",
     "bar_date_bounds",
     "daily_factors",
+    "is_ticker",
     "known_at",
     "latest_versions",
     "layer_files",

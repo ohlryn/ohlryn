@@ -1,4 +1,4 @@
-"""Publishing macro series into the layout their readers already own.
+"""Merging macro series into the layout their readers already own.
 
 The sibling of ``acquisition.series``, and deliberately shorter. That module
 spends most of itself naming what is missing -- leading, interior and trailing
@@ -24,10 +24,10 @@ from pathlib import Path
 import pandas as pd
 
 from ohlryn._validation import SpecValidationError
-from ohlryn.acquisition._publish import atomic_write_frame, resume_point
+from ohlryn.acquisition._publish import resume_point
 from ohlryn.acquisition.errors import AcquisitionError
-from ohlryn.acquisition.result import SeriesAcquisitionResult, UnavailableSegment
-from ohlryn.backtest.engine.data import resolve_macro_series_file
+from ohlryn.backtest.data_paths import read_table
+from ohlryn.backtest.engine.data import locate_macro_series_file, source_macro_series_file
 from ohlryn.data import MacroSeries, empty_macro_series_frame, validate_macro_series_frame
 
 
@@ -70,7 +70,7 @@ def read_stored_macro_series(path: Path) -> pd.DataFrame:
     if not path.exists():
         return empty_macro_series_frame().reset_index(drop=True)
     try:
-        frame = pd.read_feather(path)
+        frame = read_table(path)
     except (OSError, ValueError) as exc:
         raise AcquisitionError(f"cannot read stored macro series {path}: {exc}") from exc
     return canonical_macro_frame(frame)
@@ -90,12 +90,6 @@ def merge_macro_series(frames: Iterable[pd.DataFrame]) -> pd.DataFrame:
     return canonical_macro_frame(pd.concat(populated, ignore_index=True))
 
 
-def write_macro_series(frame: pd.DataFrame, path: Path) -> None:
-    """Validate and atomically publish a macro series, including empties."""
-
-    atomic_write_frame(canonical_macro_frame(frame), path)
-
-
 def macro_resume_point(
     stored: pd.DataFrame,
     requested_start: datetime,
@@ -107,40 +101,29 @@ def macro_resume_point(
     return resume_point(stored, requested_start, incremental=incremental)
 
 
-def publish_macro_series(
-    *,
-    series: MacroSeries,
-    data_dir: Path,
-    frames: Iterable[pd.DataFrame],
-    unavailable_segments: tuple[UnavailableSegment, ...] = (),
-) -> SeriesAcquisitionResult:
-    """Merge fetched observations with disk and publish the truthful result."""
+def macro_destination(series: MacroSeries, *, data_dir: Path) -> Path:
+    """Where a refresh writes a macro series: its source's own directory, as parquet.
 
-    destination = resolve_macro_series_file(series, data_dir=Path(data_dir))
-    existed = destination.exists()
-    stored = read_stored_macro_series(destination)
-    acquired = merge_macro_series([stored, merge_macro_series(frames)])
+    A series held only in the older ``macro/{SOURCE}_{CODE}-{cadence}.feather``
+    layout is read from there, merged, and written here; readers then find
+    this copy first, and the older one is left for ``ohlryn data legacy`` to
+    report.
+    """
 
-    # A zero-row file attests a successful empty answer. Publishing those same
-    # bytes after a failed run would make a later reader mistake the failure
-    # for that legitimate answer.
-    publishable = not acquired.empty or not unavailable_segments
-    written = publishable and (not existed or not acquired.equals(stored))
-    if written:
-        write_macro_series(acquired, destination)
-    return SeriesAcquisitionResult(
-        path=destination,
-        frame=acquired,
-        written=written,
-        unavailable_segments=unavailable_segments,
-    )
+    return source_macro_series_file(series, data_dir=Path(data_dir))
+
+
+def read_stored_series(series: MacroSeries, *, data_dir: Path) -> pd.DataFrame:
+    """What is stored of a series, from wherever a reader would find it."""
+
+    return read_stored_macro_series(locate_macro_series_file(series, data_dir=Path(data_dir)))
 
 
 __all__ = [
     "canonical_macro_frame",
+    "macro_destination",
+    "read_stored_series",
     "macro_resume_point",
     "merge_macro_series",
-    "publish_macro_series",
     "read_stored_macro_series",
-    "write_macro_series",
 ]

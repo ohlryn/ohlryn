@@ -25,22 +25,100 @@ URL 계획, 아카이브 디코딩, 프레임 검증은 순수합니다 — 네�
 `doctor`는 이것을 검사하지 않는데, 로컬 캔들만 읽는 런에는 결코 필요하지 않기
 때문입니다.
 
-모든 거래소 소스는 공개된 비인증 엔드포인트를 쓰고 API 키를 읽지 않습니다. FRED
-하나만 예외이며, 그것은 시장 데이터가 아니라 발표된 매크로 시리즈의 소스입니다.
-무엇이 왜 필요한지는 [아래](#발표된-매크로-시리즈는-모든-venue-밖에서-온다)에 있습니다.
+모든 거래소 소스는 공개된 비인증 엔드포인트를 쓰고 API 키를 읽지 않습니다. 예외는
+미국 주식 벤더([아래](#미국-주식은-키가-필요한-벤더에서-온다))와 FRED입니다. FRED는
+시장 데이터가 아니라 발표된 매크로 시리즈의 소스입니다
+([아래](#발표된-매크로-시리즈는-모든-venue-밖에서-온다)).
+
+## 미국 주식은 키가 필요한 벤더에서 온다
+
+미국 주식 이력은 [저장 계약](guide/data.md#출처별-저장과-하나로-합친-읽기)에 따라
+원천 자신의 층에 씁니다. 원가격 일봉은 `eodhd/us/1d/SPY.parquet`, 기업행동은
+`eodhd/us/splits/`와 `eodhd/us/dividends/`입니다. 한 벤더가 쓰는 파일은 다른
+원천의 파일을 건드리지 않습니다. 키 발급·플랜 제약·사용 순서는
+[데이터 원천](guide/data-sources.md) 가이드에 있습니다.
+
+```bash
+ohlryn download --source eodhd --pair SPY AAPL --data ./data
+ohlryn download --source eodhd --pair SPY --full --data ./data
+```
+
+**키 이름은 정해져 있습니다.** 키가 필요한 원천은 변수 하나씩을 읽습니다.
+`EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY`이며, 서버에서 봇 환경 파일이 쓰는
+이름과 같습니다. 그래서 설정에 비밀값의 이름을 적을 필요가 없습니다. 값은 환경변수에서
+먼저 찾고, 없으면 `$XDG_CONFIG_HOME/ohlryn/.env`(기본 `~/.config/ohlryn/.env`,
+`KEY=VALUE` 줄)에서 찾습니다. 이 파일은 소유자만 읽을 수 있어야 하며(`chmod 600`),
+아니면 거부합니다. 키는 query parameter로 보내므로 전송 계층이 오류에 적는 URL에 들어가지
+않습니다. 오류는 변수 이름과 찾아본 파일만 말하고 값은 말하지 않습니다.
+
+**봉은 이어 붙이고, 기업행동은 버전으로 쌓습니다.** 갱신은 저장된 마지막 다섯 세션과
+그 뒤를 다시 받습니다. 그 세션들은 벤더의 답으로 바꾸고, 값이 바뀐 세션은 모두
+보고합니다. `--full`은 전체 이력을 받아 그것을 이력으로 삼습니다. 분할과 배당은 매번
+전체를 받습니다. 요청이 하나씩이고, 오래된 사건의 정정을 볼 수 있는 유일한 방법입니다.
+최신 저장 버전과 다르게 말한 사건은 관측 시각과 함께 새 버전이 되며, 지우는 것은
+없습니다.
+
+**조정가는 다시 계산해 대조합니다.** `adjusted_close`는 분할·배당에서 다시 계산한 값으로
+쓰고, 벤더가 답한 모든 봉에서 EODHD 자신의 조정 종가와 대조합니다. 소수 넷째 자리
+반올림을 뺀 차이는 최대 0.05%까지 허용하고, 벤더가 999999.9999로 잘라 둔 행은 뺍니다.
+차이가 더 크면 분할이나 배당이 빠졌거나 틀린 것이므로 그 종목은 아무것도 쓰지 않습니다.
+종목마다 세 파일을 먼저 모두 만든 뒤에야 제자리로 옮깁니다.
+
+**말한 그대로 두는 것.** 가격은 거래된 그대로입니다. EODHD는 거래량을 이후 분할로 이미
+환산해 주며, 그대로 둡니다. 배당 금액은 `unadjustedValue`, 즉 그때 주당 지급액을
+씁니다. 금액이 없는 배당은 빼고 보고합니다. 한 가격에 거래량이 0인 봉은 보고만 하고
+고치지 않습니다.
+
+모든 종목을 썼으면 `0`, 일부만 썼으면 `1`, 하나도 못 썼으면 `2`로 끝납니다. 실패한
+종목의 저장된 층은 그대로 남습니다.
+
+**Massive는 기업행동을 주고, 요청하면 봉도 줍니다.** `--source massive`는
+`massive/us/dividends/`와 `massive/us/splits/`를 씁니다. 매번 `next_url`을 따라 전체를
+받습니다. `cash_amount`는 그때 주당 지급액이며 이후 분할로 환산되지 않은 값입니다.
+`distribution_type`은 종류로 남깁니다. `recurring`은 `regular`로 적고, `special`·
+`supplemental`·`irregular`·`unknown`(종류가 비어 있을 때 포함)은 말한 그대로 둡니다.
+Massive는 같은 지급의 종류를 바꿔 말하기도 합니다. 그러면 옛 종류는 철회되고 새 종류가
+남습니다. 한 응답이 같은 날짜에 같은 금액을 두 종류로 말하면 거부합니다. 분할에는 역분할과
+주식배당도 들어갑니다. 두 엔드포인트가 모두 아무것도 답하지 않은 종목은 티커 참조로 확인합니다.
+그래서 Massive가 모르는 종목은, 한 번도 배당하지 않은 종목으로 기록되지 않고 거부됩니다.
+
+`--timeframe`을 주면 원가격 봉도 `massive/us/{timeframe}/SYM.parquet`에 씁니다. 분·시간·일
+단위 timeframe(`1d`, `1h`, `15m`, `1m` 등)을 모두 받습니다.
+
+- 일봉은 세션의 UTC 자정으로 찍습니다. Massive는 뉴욕 자정으로 찍습니다. 일봉에는 원장에서
+  다시 계산한 `adjusted_close`가 들어가며, 그 값을 Massive 자신의 조정 종가와 대조합니다.
+  Massive의 조정은 분할만 반영하므로 계수의 분할 부분을 대조합니다. 어긋나면 그 종목은 쓰지
+  않습니다.
+- 그보다 짧은 봉은 열린 UTC 시각으로 찍고, 장 전·장 후 거래를 포함합니다. 주식 실행은 거래소
+  달력으로 읽으므로 정규장만 남습니다. 조정은 같은 날짜의 일봉 계수를 씁니다. 그래서 분봉을
+  읽는 실행에는 일봉도 필요하며, `download --config`가 함께 계획합니다.
+- 마감된 봉만 저장합니다. 일봉은 마지막으로 마감된 세션까지, 짧은 봉은 형성 중인 구간을
+  빼고 씁니다. 갱신은 저장된 마지막 다섯 세션부터 다시 받고, 분봉 이력은 요청 한 번이 담을 수
+  있는 구간으로 나눠 받습니다.
+- 플랜마다 이력이 제한됩니다(무료 플랜 2년). 그보다 이전을 요청하면 Massive가 거부하며, 더 늦은
+  `--start`를 주라고 안내합니다.
+
+요청은 무료 플랜의 분당 5회를 지키므로, 긴 분봉 이력은 시간이 걸립니다.
+
+```bash
+ohlryn download --source massive --pair SPY --data ./data
+ohlryn download --source massive --pair SPY --timeframe 1d 1m --start 2024-10-16 --data ./data
+```
 
 ## 발표된 매크로 시리즈는 모든 venue 밖에서 온다
 
 금리 스프레드에는 pair 도 exchange 도 없으므로 시장 시리즈가 쓰이는 곳에 쓰지
-않습니다. `resolve_macro_series_file`이 `data/macro/<series>-<cadence>.feather`
-를 답합니다. `resolve_series_file`의 모드가 아니라 형제입니다. 그래서 어느
-해석기도 "어떤 종류의 시리즈를 받았는가"를 먼저 묻지 않아도 되고, 시장
-레이아웃은 이전과 완전히 같은 코드로 도달합니다.
+않습니다. 갱신은 원천 자신의 디렉터리인
+`data/<source>/macro/<CODE>-<cadence>.parquet`(`fred/macro/UNRATE-1mo.parquet`)에 쓰고,
+reader도 그곳을 먼저 봅니다. `resolve_macro_series_file`이 답하는 이전 경로
+`data/macro/<SOURCE>_<CODE>-<cadence>.feather`는 원천 디렉터리에 파일이 없을 때 계속
+읽으며, 갱신이 그 내용을 새 파일로 이어 씁니다. 둘 다 `resolve_series_file`의 모드가
+아니라 형제입니다. 그래서 어느 해석기도 "어떤 종류의 시리즈를 받았는가"를 먼저 묻지 않아도
+되고, 시장 레이아웃은 이전과 완전히 같은 코드로 도달합니다.
 
 ```bash
-export FRED_KEY=...
-ohlryn download-macro --series unemployment T10Y2Y ECBASSETSW \
-  --start 2000-01-01 --api-key-env FRED_KEY --data ./data
+ohlryn download --source fred --pair unemployment T10Y2Y ECBASSETSW \
+  --start 2000-01-01 --data ./data
 ```
 
 **cadence 는 라벨입니다.** 파일 이름을 짓고 소스가 자신을 어떻게 설명하는지
@@ -120,11 +198,18 @@ vintage 입니다. 그래서 `visible_through` 는 호출자가 요구하지 않
 읽으면 전체 역사가 오늘 아침 공개됐다고 말하게 되고, 그것은 모든 형태 검사를
 통과하면서 그보다 이른 as-of 읽기를 전부 빈 값으로 만듭니다.
 
-**키는 credential 입니다.** `--api-key-env`가 그것을 담은 환경변수 이름을
-말합니다. Ohlryn 은 운영자가 자기 비밀을 무엇이라 부르는지 정하지 않습니다.
-키 자체를 받는 플래그는 없습니다 — `argv`의 비밀은 그 기계의 모든 process
-listing 에 남습니다. 키는 URL 이 아니라 요청 파라미터로 가므로, 전송 계층이
-내는 에러에 들어가지 않습니다.
+**키는 credential 입니다.** 키가 필요한 다른 원천과 같이
+([위](#미국-주식은-키가-필요한-벤더에서-온다)) 정해진 이름 `FRED_API_KEY`로 읽습니다.
+그래서 명령줄에서 지정한 시리즈, 전략이 선언한 시리즈, 봇의 reference 갱신이 지키는
+시리즈가 모두 같은 키를 찾습니다. 키 자체를 받는 플래그는 없습니다 — `argv`의 비밀은
+그 기계의 모든 process listing 에 남습니다. 키는 URL 이 아니라 요청 파라미터로 가므로,
+전송 계층이 내는 에러에 들어가지 않습니다.
+
+**직접 지정하든 선언하든 같은 갱신입니다.** `--source fred`는 `--pair`로 지정한
+시리즈를, `download --config`가 전략이 선언한 시리즈를 갱신하는 것과 같은 경로로
+갱신합니다. 모든 시리즈를 받아 합친 뒤에야 쓰고, 하나라도 실패하면 아무것도 쓰지
+않습니다. 갱신은 저장된 가장 최근 관측부터 다시 받습니다. `--full`은 저장된 이력보다
+이른 `--start`를 따르고, `--start`가 없으면 전체 이력을 요청합니다.
 
 **개정이 이기고, gap 은 추론하지 않습니다.** 재진술된 관측은 같은 date 와 더
 늦은 released_date 로 도착해 저장된 행을 대체합니다 — 두 컬럼이 함께.
@@ -675,6 +760,19 @@ funding 근거도 그 시각까지 덮으므로 같은 UTC 날짜의 다음 빌�
 - <https://www.okx.com/docs-v5/en/#public-data-rest-api-get-funding-rate-history>와
   공식 <https://www.okx.com/docs-v5/log_en/> — 실제 `realizedRate`, 3개월 이력,
   반대 방향 `after` 페이지네이션, 2025-06-19 적용 400행 상한, 가변 funding 주기.
+
+미국 주식 벤더는 2026-10-15에 라이브 엔드포인트와 공식 문서로 확인했습니다.
+
+- <https://eodhd.com/financial-apis/api-for-historical-data-and-volumes> -- 원가격
+  `close`와 `adjusted_close`, 분할로 환산된 거래량, `from`/`to` 범위, 요청당 비용.
+- <https://eodhd.com/financial-apis/api-splits-dividends> -- `new/old` 분할 문자열,
+  `unadjustedValue`와 `value`의 차이, 비어 있을 수 있는 공시·기준·지급일, `period` 값.
+
+- <https://massive.com/docs/rest/stocks/corporate-actions/dividends>,
+  <https://massive.com/docs/rest/stocks/corporate-actions/splits> --
+  `/stocks/v1/dividends`·`/stocks/v1/splits`: `cash_amount`와 `split_adjusted_cash_amount`,
+  `distribution_type`, `adjustment_type`, 5000행 한도, `next_url` 페이지 넘김. 2026-10-15 실측: `cash_amount`는 그때 지급액이며
+  (AAPL 2020-08-07: 4:1 분할 전 0.82), 무료 플랜에서 2년보다 오래된 일봉은 거부(403)됩니다.
 
 라이브 엔드포인트가 문서와 어긋난 지점은 위에 실측으로 기록했고,
 `tests/fixtures/binance_archive`와 `tests/fixtures/binance_rest`의 포착된 응답이

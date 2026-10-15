@@ -50,6 +50,13 @@ means a USD-margined future. Choose the exchange with `--source`: `binance`,
 config. The download uses public endpoints and does not read, require, or
 accept an API key.
 
+US equities are downloaded with `--source eodhd --pair SPY`. That source needs a
+key, read from `EODHD_API_KEY` in the environment or `~/.config/ohlryn/.env`, and
+writes raw daily bars, splits and dividends to
+[its own layer](#storage-by-source-and-the-one-view-a-run-reads). See
+[Market data acquisition](../market-data-acquisition.md). Getting each source's key, its plan
+limits, its commands and what to do when a check fails are in [Data sources](data-sources.md).
+
 Check these points before relying on the downloaded data:
 
 - **Use a complete Ohlryn install.** The HTTP client is included by default.
@@ -153,7 +160,9 @@ read from the older path (`macro/FRED_UNRATE-1mo.feather`).
 
 `data.sources` in the run config names a **main source** per kind -- `bars`, `splits`,
 `dividends`. Under `symbols` a symbol can name its own main source; a symbol's own entry
-wins over the default.
+wins over the default. Bars may name one per timeframe --
+`"bars": {"1d": "eodhd", "1m": "massive"}` reads the long daily history from EODHD and the
+minute bars from Massive -- and a timeframe the mapping leaves out takes the default's.
 
 ```jsonc
 "data": {
@@ -202,6 +211,12 @@ dividends. A read is also refused when there is no ledger and only some rows car
 `adjusted_close`, since adjusted and raw prices would share one column. Bars shorter than a
 day take the factor of their date's daily bar.
 
+A live run's candle store reads the same layered view **as traded**. The bars the venue
+appends after it are as traded too, so no step appears when an ex-date passes while the run
+is up -- the same basis the single-file live store always had. The adjustment is the
+backtest's and the reference's; an indicator computed on adjusted prices is therefore not
+guaranteed to agree exactly between live and backtest.
+
 ### What a run records
 
 A run that names `data.sources` records what it read under `input_sources` in its run
@@ -216,7 +231,10 @@ neither writes no such key.
 Split and dividend rows carry `observed_at`, the moment Ohlryn **first saw that value**. A
 correction does not change a row; it is a new row with a later `observed_at`. A
 point-in-time read takes, per event, the latest row observed by then, and a dividend
-stated with an amount supersedes a `pending` announcement of the same ex-date.
+stated with an amount supersedes a `pending` announcement of the same ex-date. An event a
+whole-history refresh no longer states gets a `withdrawn` row, and an event whose latest
+row withdraws it is not read -- so a source that restates a dividend under another kind
+does not leave it in the ledger twice. An empty answer withdraws nothing.
 
 History fetched in bulk after the fact carries no evidence that anyone observed it earlier,
 so it is not visible by default. A backtest over years of vendor history asks for it with
@@ -237,6 +255,35 @@ history.visible_through(t)   # each dividend as known at moment t
 history.current()            # as known at the candle being decided (refused outside one)
 ```
 
+### Moving existing data over
+
+Files in the older layout are still read; nothing has to move for a run to keep working. To
+move onto source layers:
+
+1. Name `data.sources` in the strategy config, and declare `macro` where needed.
+2. Run `ohlryn download --config <config> --full` to fetch the main sources' layers and the
+   macro series from the start.
+3. Run `ohlryn data legacy` to see what became of each older file. It reports one of four:
+
+| Status | Meaning |
+|---|---|
+| `covered` | a source layer holds every date of it, so a run naming `data.sources` takes nothing from it; a run naming none still reads it as its only input |
+| `shadowed` | an older-layout macro file whose series now has a file in its source directory, which current readers open instead |
+| `in-use` | it still fills a date no source layer has |
+| `unread` | no Ohlryn reader opens it -- another tool's companion file, or a macro file under a name no reader resolves; a strategy may still open it by path |
+
+```sh
+ohlryn data legacy --data ~/.local/share/ohlryn/data
+```
+
+The command changes nothing. Whether a file can go depends on every reader of the root --
+other configs, bots built from an older engine, other tools -- which no listing of the root
+can see, so removing one is left to whoever can check them. A macro file under another
+naming is not converted, because that would mean inventing its release dates
+(`released_date`); declare it in `macro` and fetch it again from FRED instead. A series held
+only in the older FRED path is continued into its source directory's parquet by the next
+refresh, after which run receipts and deploy candidates name the new file and its digest.
+
 ### Format: parquet first
 
 New sources are written as parquet (zstd). Readers read both parquet and feather; where
@@ -247,6 +294,15 @@ two different statements never sit side by side. That rule applies once exchange
 downloads write parquet; until then they write feather.
 
 ## US equity history a KIS bot keeps
+
+> A KIS bot whose config names `data.sources` keeps source layers instead of what follows.
+> Its reference refresh first refreshes the main sources' layers (EODHD, say) and the
+> declared macro series by the same download rules, with the keys under their fixed names
+> in the bot's environment file. Then it continues the KIS history raw into `kis/us/1d/` and
+> its dividends into `kis/us/dividends/`. The KIS layer fills only the recent sessions the
+> main source has not published yet, and the adjustment is rebuilt from the main source's
+> ledger. A failed vendor refresh fails the whole refresh, and the previous reference
+> stands. What follows is how a bot without `data.sources` keeps its history.
 
 A KIS bot's reference refresh continues the research store with KIS's own data,
 signed with the bot's key. Two files per symbol, both beside the research
@@ -379,6 +435,40 @@ requests merged. Explicit CLI pair/timeframe/source/venue/dates/data override
 matching config fields. Default storage follows the config's project/Ohlryn
 root. Without `data.start/end`, the request spans 2017-01-01 through now. Use
 `--start` to choose the history you need to prepare.
+
+### Stock strategies and macro series
+
+A config with stock strategies (`data.exchange: us`) is downloaded from the main sources its
+`data.sources` names, per symbol where `symbols` says so. What is downloaded:
+
+- the raw daily bars of every instrument and of every symbol declared in `dividends`
+- the splits and dividends that adjust those bars
+- the FRED series the strategies declare in `macro`
+
+```jsonc
+{"id": "income", "timeframe": "1d", "instruments": ["TQQQ"],
+ "dividends": ["SPY"], "macro": ["FRED:UNRATE:1mo"]}
+```
+
+```sh
+ohlryn download --config configs/income.json
+ohlryn download --config configs/income.json --full
+```
+
+Every symbol and series is read and checked before anything is written, and one failure
+writes nothing and exits `2`, so the inputs one strategy reads are never half refreshed.
+This differs from the exchange candle download, which writes what it got and exits `1`. A
+config that also holds exchange strategies keeps that rule for them. Keys are read under
+each source's fixed name (`EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY`); a missing one
+stops the download before any request. The following are refused before any request: a
+symbol with no main source, a main source that cannot state that kind (`kis`, which its
+bot's reference refresh keeps), and a timeframe its main source does not state (EODHD's
+minute bars, say). A strategy reading minute bars also gets the daily bars that adjust them.
+
+A strategy reads a declared series with `self.dp.load_macro_series("FRED:UNRATE:1mo")`, in a
+backtest and live alike. The result is a `MacroSeriesFrame`; read it as of a moment with
+`visible_through(t)`. An undeclared series cannot be read. `ohlryn doctor` says, for each
+declared source, whether its key was found and where -- never the key.
 
 ## All symbols for sampletrend
 

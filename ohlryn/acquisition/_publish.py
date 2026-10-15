@@ -38,7 +38,12 @@ def atomic_write_frame(canonical: pd.DataFrame, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(f"{path.name}.{os.getpid()}.{uuid4().hex}.partial")
     try:
-        canonical.to_feather(partial)
+        # The destination's suffix names the format: new data is written as
+        # parquet, an older feather destination stays feather.
+        if path.suffix == ".parquet":
+            canonical.to_parquet(partial, index=False, compression="zstd")
+        else:
+            canonical.to_feather(partial)
         partial.replace(path)
     except BaseException:
         partial.unlink(missing_ok=True)

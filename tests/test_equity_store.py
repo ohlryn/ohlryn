@@ -588,3 +588,143 @@ def test_a_macro_series_is_read_from_its_source_directory_before_the_older_layou
     assert load_macro_series(series, *window, data_dir=tmp_path).observations["value"].tolist() == [
         4.1
     ]
+
+
+def test_an_event_whose_latest_version_withdraws_it_is_gone() -> None:
+    versions = _dividends(
+        [
+            ("2026-03-20", "regular", 1.797, "2026-03-01"),
+            ("2026-03-20", "regular", 1.797, "2026-04-01"),
+        ]
+    )
+    versions["withdrawn"] = [False, True]
+
+    assert latest_versions(versions).empty
+    before = latest_versions(versions, as_of=datetime(2026, 3, 15, tzinfo=UTC))
+    assert before["amount"].tolist() == [1.797]
+    factor = adjustment_factors(
+        pd.Series(pd.to_datetime(["2026-03-19", "2026-03-20"], utc=True)),
+        pd.Series([100.0, 100.0]),
+        _splits([]),
+        versions,
+    )
+    assert factor == pytest.approx([1.0, 1.0])
+
+
+def test_a_pending_announcement_is_not_a_disagreement_with_a_stated_amount(
+    tmp_path: Path,
+) -> None:
+    _write(
+        _dividends([("2026-01-09", "regular", 1.0, "2026-01-01")]),
+        source_file(tmp_path, "eodhd", "us", "dividends", "SPY"),
+    )
+    _write(
+        _dividends([("2026-01-09", "pending", np.nan, "2026-01-01")]),
+        unlabeled_file(tmp_path, "us", "dividends", "SPY"),
+    )
+
+    _history, receipt = load_dividend_history(tmp_path, "us", "SPY", EODHD)
+
+    assert all(overlap.differing == 0 for overlap in receipt.overlaps)
+
+
+def test_bars_may_name_a_main_source_per_timeframe() -> None:
+    sources = parse_data_sources(
+        {
+            "bars": {"1d": "eodhd", "1m": "massive"},
+            "dividends": "eodhd",
+            "symbols": {"QQQ": {"bars": "kis"}, "SPY": {"bars": {"1m": "databento"}}},
+        }
+    )
+
+    assert sources.main("AAPL", "bars", "1d") == "eodhd"
+    assert sources.main("AAPL", "bars", "1m") == "massive"
+    assert sources.main("AAPL", "bars", "1h") is None
+    assert sources.main("AAPL", "bars") == "eodhd"  # daily unless a timeframe is named
+    assert sources.main("QQQ", "bars", "1m") == "kis"
+    # A symbol's own timeframe wins; the default answers the timeframes it leaves out.
+    assert sources.main("SPY", "bars", "1m") == "databento"
+    assert sources.main("SPY", "bars", "1d") == "eodhd"
+    assert parse_data_sources(sources.to_payload()) == sources
+    with pytest.raises(ValueError, match="spell timeframes"):
+        parse_data_sources({"bars": {"daily": "eodhd"}})
+    with pytest.raises(ValueError, match="dividends"):
+        parse_data_sources({"dividends": {"1d": "eodhd"}})
+
+
+def test_minute_bars_from_one_source_are_adjusted_by_another_sources_daily_ledger(
+    tmp_path: Path,
+) -> None:
+    sources = parse_data_sources(
+        {"bars": {"1d": "eodhd", "1m": "massive"}, "splits": "eodhd", "dividends": "eodhd"}
+    )
+    _write(
+        _bars(["2026-01-05", "2026-01-06"], [100.0, 50.0]),
+        source_file(tmp_path, "eodhd", "us", "1d", "SPY"),
+    )
+    _write(
+        _splits([("2026-01-06", 2.0, "2026-01-01")]),
+        source_file(tmp_path, "eodhd", "us", "splits", "SPY"),
+    )
+    _write(_dividends([]), source_file(tmp_path, "eodhd", "us", "dividends", "SPY"))
+    _write(
+        _bars(["2026-01-05T15:00:00Z", "2026-01-06T15:00:00Z"], [100.0, 50.0]),
+        source_file(tmp_path, "massive", "us", "1m", "SPY"),
+    )
+    # A minute layer of the daily source's is not the minute main and only fills.
+    _write(
+        _bars(["2026-01-05T15:00:00Z"], [99.0]), source_file(tmp_path, "eodhd", "us", "1m", "SPY")
+    )
+
+    adjusted, receipt = load_adjusted_bars(
+        tmp_path, "us", "SPY", "1m", sources, start=_START, end=_END
+    )
+
+    assert adjusted["close"].tolist() == [50.0, 50.0]
+    assert receipt.main == "massive"
+    assert receipt.adjustment_inputs[0].main == "eodhd"
+
+
+def test_two_minute_layers_sharing_a_day_merge_and_compare_bar_by_bar(tmp_path: Path) -> None:
+    _write(
+        _bars(
+            ["2026-01-05T14:30Z", "2026-01-05T14:31Z", "2026-01-05T14:32Z"], [100.0, 101.0, 102.0]
+        ),
+        source_file(tmp_path, "massive", "us", "1m", "SPY"),
+    )
+    _write(
+        _bars(
+            ["2026-01-05T14:30Z", "2026-01-05T14:31Z", "2026-01-06T14:30Z"], [100.0, 150.0, 103.0]
+        ),
+        unlabeled_file(tmp_path, "us", "1m", "SPY"),
+    )
+
+    view, receipt = read_bar_view(tmp_path, "us", "SPY", "1m", DataSources({"bars": "massive"}))
+
+    # The main source's day, whole; the other layer only adds the day it lacks.
+    assert view["close"].tolist() == [100.0, 101.0, 102.0, 103.0]
+    (overlap,) = receipt.overlaps
+    assert (overlap.compared, overlap.differing) == (2, 1)
+
+
+def test_a_winter_post_market_minute_takes_its_new_york_sessions_factor(tmp_path: Path) -> None:
+    _write(
+        _bars(["2026-01-05", "2026-01-06"], [100.0, 50.0]),
+        source_file(tmp_path, "eodhd", "us", "1d", "SPY"),
+    )
+    _write(
+        _splits([("2026-01-06", 2.0, "2026-01-01")]),
+        source_file(tmp_path, "eodhd", "us", "splits", "SPY"),
+    )
+    _write(_dividends([]), source_file(tmp_path, "eodhd", "us", "dividends", "SPY"))
+    # 19:30 New York on the 5th is 00:30 UTC on the 6th: still the 5th's session.
+    _write(
+        _bars(["2026-01-06T00:30Z", "2026-01-06T15:00Z"], [100.0, 50.0]),
+        unlabeled_file(tmp_path, "us", "1m", "SPY"),
+    )
+
+    adjusted, _receipt = load_adjusted_bars(
+        tmp_path, "us", "SPY", "1m", EODHD, start=_START, end=_END
+    )
+
+    assert adjusted["close"].tolist() == [50.0, 50.0]

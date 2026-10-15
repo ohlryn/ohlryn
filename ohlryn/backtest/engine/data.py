@@ -407,7 +407,7 @@ def has_candle_file(
     """
 
     if sources is not None and MarketType(market_type) is MarketType.STOCK:
-        main = sources.main(pair, "bars")
+        main = sources.main(pair, "bars", timeframe)
         return bool(layer_files(Path(data_dir), exchange, timeframe, pair, main=main))
     return prefer_parquet(
         resolve_data_file(
@@ -800,6 +800,7 @@ class HistoricalDataSource:
         # for the run manifest to say which sources a run used.
         self.input_receipts: dict[str, dict[str, Any]] = {}
         self._dividends: dict[str, DividendHistory] = {}
+        self._macro: dict[tuple[str, str], Any] = {}
         # A present input with zero visible rows is different from a missing
         # file. Keep that fact after normalization makes both frames empty.
         self._loaded_candle_files: set[tuple[str, str]] = set()
@@ -919,6 +920,37 @@ class HistoricalDataSource:
         self.input_receipts[f"{symbol}:dividends"] = receipt.to_payload()
         self._dividends[symbol] = history
         return history
+
+    def load_macro_series(self, series_id: str) -> MacroSeriesFrame:
+        """One declared macro series (``SOURCE:CODE:CADENCE``) up to the run's end."""
+
+        import hashlib
+
+        from ohlryn.data.macro import MacroSeries
+
+        key = ("macro", series_id)
+        if key in self._macro:
+            return self._macro[key]
+        source, code, cadence = series_id.split(":")
+        series = MacroSeries(source=source, code=code, cadence=cadence)
+        # History before the run starts is what a strategy's signals are
+        # built from; visibility is ``visible_through``'s, not the window's.
+        frame = load_macro_series(
+            series, datetime.min.replace(tzinfo=UTC), self.end_date, data_dir=self._data_dir
+        )
+        path = locate_macro_series_file(series, data_dir=self._data_dir)
+        self.input_receipts[f"{series_id}:macro"] = {
+            "layers": [
+                {
+                    "source": source.casefold(),
+                    "path": path.relative_to(self._data_dir).as_posix(),
+                    "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                    "rows": len(frame.observations),
+                }
+            ]
+        }
+        self._macro[key] = frame
+        return frame
 
     def has_loaded_candle_file(self, pair: str, timeframe: str) -> bool:
         """Whether a real stored candle input was read, even with no visible rows."""
@@ -1047,6 +1079,14 @@ class HistoricalDataSource:
         return float(rates[left:right].sum())
 
 
+def _published_by(frame: MacroSeriesFrame, moment: datetime) -> MacroSeriesFrame:
+    """Only the observations of ``frame`` published by ``moment``, attested or not."""
+
+    from ohlryn.data.macro import MacroSeriesFrame
+
+    return MacroSeriesFrame(frame.series, frame.visible_through(moment, include_unattested=True))
+
+
 class StrategyDataProxy:
     """Strategy-scoped data view plus the optional series a strategy may read."""
 
@@ -1057,9 +1097,11 @@ class StrategyDataProxy:
         source: tuple[MarketType, str] | None = None,
         timeframes: tuple[str, ...] | None = None,
         dividends: tuple[str, ...] = (),
+        macro: tuple[str, ...] = (),
     ) -> None:
         self._delegate = delegate
         self._source = source
+        self._macro = frozenset(macro)
         # The dividends the strategy declared: the ones a live run's reference
         # keeps current, so the only ones a simulation may read.
         self._dividends = frozenset(dividends)
@@ -1170,6 +1212,21 @@ class StrategyDataProxy:
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         self._require_source(pair)
         return self._delegate.load_oi_data(pair, timeframe)
+
+    def load_macro_series(self, series_id: str) -> MacroSeriesFrame:
+        """The declared macro series; read it as of a moment with ``visible_through``.
+
+        While a candle is being decided on, only the observations published by
+        its moment are in the frame, as with dividends.
+        """
+
+        if series_id not in self._macro:
+            raise ValueError(
+                f"macro series {series_id} was not declared; add {series_id!r} to the "
+                "strategy's macro so a download prepares it"
+            )
+        frame = self._delegate.load_macro_series(series_id)
+        return frame if self._market_time is None else _published_by(frame, self._market_time)
 
     def load_dividends(self, symbol: str, *, include_unattested: bool = False) -> DividendHistory:
         """The declared ``symbol``'s dividends as known at the engine's active candle.

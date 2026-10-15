@@ -28,23 +28,109 @@ does not check for it, because a run that only reads local candles never needs
 it.
 
 Every exchange source uses public, unauthenticated endpoints and reads no API
-key. FRED is the one exception, and it is a source of published macro series
-rather than of market data; what it needs and why is
-[below](#published-macro-series-come-from-outside-every-venue).
+key. The US equity vendors ([below](#us-equities-come-from-keyed-vendors)) and
+FRED, a source of published macro series rather than of market data
+([below](#published-macro-series-come-from-outside-every-venue)), are the
+exceptions.
+
+## US equities come from keyed vendors
+
+A US equity's history is written to its source's own layer of the
+[storage contract](guide/data.md#storage-by-source-and-the-one-view-a-run-reads):
+`eodhd/us/1d/SPY.parquet` for the raw daily bars, `eodhd/us/splits/` and
+`eodhd/us/dividends/` for the corporate actions. Nothing a vendor writes touches
+another source's files. Getting a key, plan limits and a walkthrough per source are in the
+[Data sources](guide/data-sources.md) guide.
+
+```bash
+ohlryn download --source eodhd --pair SPY AAPL --data ./data
+ohlryn download --source eodhd --pair SPY --full --data ./data
+```
+
+**The key has a fixed name.** Each keyed source reads one variable --
+`EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` -- the same name a bot's
+environment file uses on a server, so no config has to say what a secret is
+called. The value is taken from the environment, else from
+`$XDG_CONFIG_HOME/ohlryn/.env` (by default `~/.config/ohlryn/.env`, `KEY=VALUE`
+lines), which is refused unless only its owner can read it (`chmod 600`). The key
+travels as a query parameter, never in a URL the transfer layer could name, and
+an error says the variable and the file looked in, never the value.
+
+**Bars continue, actions are versioned.** A refresh asks again for the last five
+stored sessions and everything after them; the vendor's answer for those sessions
+replaces what was stored, and every restated session is reported. `--full` asks for
+the whole history and takes it as the history. Splits and dividends are asked for
+whole on every refresh -- one request each, and the only way a correction to an old
+event is seen. An event the vendor states differently from its latest stored
+version becomes a new version with the moment it was observed; nothing is removed.
+
+**The adjustment is rebuilt and checked.** `adjusted_close` is written as the value
+rebuilt from the splits and dividends, and compared with EODHD's own adjusted close
+on every bar the vendor answered: beyond its four-decimal rounding the two may
+differ by at most 0.05%, and rows the vendor clipped at 999999.9999 are left out. A
+larger gap means a split or a dividend is missing or wrong, and that symbol writes
+nothing. Each symbol's three files are staged first and renamed into place only
+when all three are built.
+
+**What is kept as stated.** Prices are as traded; EODHD states volume already
+restated for later splits, and it is kept that way. A dividend's `unadjustedValue`
+-- the amount paid per share then -- is the amount kept; a dividend with no amount
+is left out and reported. Bars with one price and no volume are reported, not
+repaired.
+
+The command exits `0` when every symbol was written, `1` when some were and `2`
+when none was. A failed symbol's stored layer is left exactly as it was.
+
+**Massive states corporate actions, and bars on request.** `--source massive` writes
+`massive/us/dividends/` and `massive/us/splits/`, read whole through `next_url` on every
+refresh. `cash_amount` is the amount paid per share then, before later splits;
+`distribution_type` is kept as the kind, `recurring` filed as `regular` (`special`,
+`supplemental`, `irregular` and `unknown` -- also when the type is missing -- as stated).
+Massive does restate a payment's type; the old one is then withdrawn and the new one
+stands, and one answer stating the same amount on one date under two types is refused.
+Splits include reverse splits and stock dividends. A symbol for which both endpoints
+answer nothing is checked against the ticker reference, so a symbol Massive does not know
+is refused rather than written as one that never paid.
+
+With `--timeframe` it also writes raw bars, `massive/us/{timeframe}/SYM.parquet`, for any
+minute, hour or day timeframe (`1d`, `1h`, `15m`, `1m`, ...):
+
+- A day is stamped at its session's UTC midnight; Massive stamps it at New York midnight.
+  Daily bars carry `adjusted_close` rebuilt from the ledger, and the rebuild is checked
+  against Massive's own adjusted close -- which adjusts for splits only, so it is the
+  split part of the factor that is compared. A gap writes nothing for the symbol.
+- A shorter bar is stamped at the UTC instant it opened and includes pre- and post-market
+  trading; a stock run reads it through its exchange calendar, which leaves the regular
+  session. It is adjusted by its date's daily factor, so a run reading minute bars needs
+  daily bars too -- `download --config` plans them.
+- Only closed bars are kept: nothing past the last closed session for a day, no forming
+  interval for a shorter bar. A refresh asks again from the last five stored sessions;
+  minute history is asked for in windows one request can hold.
+- A plan holds limited history (two years on the free plan). Asking further back is
+  refused by Massive and reported with the way out: a later `--start`.
+
+Requests keep to the free plan's five a minute, so a long minute history takes a while.
+
+```bash
+ohlryn download --source massive --pair SPY --data ./data
+ohlryn download --source massive --pair SPY --timeframe 1d 1m --start 2024-10-16 --data ./data
+```
 
 ## Published macro series come from outside every venue
 
 A yield spread has no pair and no exchange, so it is not written where market
-series are. `resolve_macro_series_file` answers with
-`data/macro/<series>-<cadence>.feather`, a sibling of `resolve_series_file`
-rather than a mode of it: neither resolver has to ask what sort of series it
-was handed, and the market layout is reached by exactly the code that reached
-it before.
+series are. A refresh writes it to its source's own directory,
+`data/<source>/macro/<CODE>-<cadence>.parquet` (`fred/macro/UNRATE-1mo.parquet`), and
+readers look there first; the older `data/macro/<SOURCE>_<CODE>-<cadence>.feather`
+that `resolve_macro_series_file` names is still read when the source directory holds
+nothing, and a refresh continues it into the new file. Both are siblings of
+`resolve_series_file` rather than modes of it: no resolver has to ask what sort of
+series it was handed, and the market layout is reached by exactly the code that
+reached it before.
 
 ```bash
-export FRED_KEY=...
-ohlryn download-macro --series unemployment T10Y2Y ECBASSETSW \
-  --start 2000-01-01 --api-key-env FRED_KEY --data ./data
+ohlryn download --source fred --pair unemployment T10Y2Y ECBASSETSW \
+  --start 2000-01-01 --data ./data
 ```
 
 **The cadence is a label.** It names the file and says how the source describes
@@ -131,11 +217,20 @@ fetched, which is discarded: read as a release date it would say the entire
 history became public this morning, which passes every shape check and makes
 any earlier as-of read return nothing.
 
-**The key is a credential.** `--api-key-env` names the environment variable
-holding it, because Ohlryn does not get to decide what an operator calls their
-secrets. There is no flag that takes the key itself: a secret in `argv` is in
-every process listing on the machine. It travels as a request parameter rather
-than in the URL, so it stays out of the error the transfer layer raises.
+**The key is a credential.** It is read under its fixed name, `FRED_API_KEY`, the
+way every keyed source reads its key ([above](#us-equities-come-from-keyed-vendors)),
+so a series named on the command line, one a strategy declares and one a bot's
+reference refresh keeps all find the same key. There is no flag that takes the key
+itself: a secret in `argv` is in every process listing on the machine. It travels
+as a request parameter rather than in the URL, so it stays out of the error the
+transfer layer raises.
+
+**Named by hand or declared, one refresh.** `--source fred` refreshes the series
+`--pair` names by the same path `download --config` takes for the series a strategy
+declares: every series is fetched and merged before any is written, and one that
+fails writes none of them. A refresh resumes at the newest stored observation;
+`--full` honours a `--start` earlier than the stored history, and without `--start`
+the whole history is asked for.
 
 **Revisions win, gaps are not inferred.** A restated observation arrives with
 the same date and a later release date and replaces the stored row, both
@@ -741,6 +836,23 @@ The four captured responses behind those rows are in
   and the <https://www.okx.com/docs-v5/log_en/> official changelog — actual
   `realizedRate`, three-month history, reverse `after` pagination, the 400-row
   limit effective 2025-06-19, and variable funding frequency.
+
+Checked the US equity vendor on 2026-10-15 against live endpoints and official
+documentation:
+
+- <https://eodhd.com/financial-apis/api-for-historical-data-and-volumes> -- raw
+  `close` beside `adjusted_close`, split-restated volume, `from`/`to` bounds and the
+  per-request cost.
+- <https://eodhd.com/financial-apis/api-splits-dividends> -- the `new/old` split
+  string, `unadjustedValue` against `value`, the nullable declaration/record/payment
+  dates and the `period` values.
+
+- <https://massive.com/docs/rest/stocks/corporate-actions/dividends> and
+  <https://massive.com/docs/rest/stocks/corporate-actions/splits> -- `/stocks/v1/dividends`
+  and `/stocks/v1/splits`: `cash_amount` against `split_adjusted_cash_amount`,
+  `distribution_type`, `adjustment_type`, the 5000-row limit and `next_url`; measured 2026-10-15 that `cash_amount` is the
+  amount paid then (AAPL 2020-08-07: 0.82, before the 4:1 split) and that daily bars
+  older than two years are refused (403) on the free plan.
 
 Where the live endpoints disagreed with the documentation, the measurement is
 recorded above and pinned by a captured response in

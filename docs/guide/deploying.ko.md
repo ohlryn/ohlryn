@@ -183,6 +183,7 @@ Environment 파일은 거래소, 그 자격증명 값, monitor 로그인, 그리
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | `EXCHANGE=bybit`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
 | `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | `EXCHANGE=kis`일 때 | 앱 키, 앱 시크릿, 계좌번호(`12345678-01`) |
 | `KIS_HTS_ID` | 선택, `EXCHANGE=kis` | 체결통보 스트림용 HTS ID. 없으면 체결을 폴링으로 안다 |
+| `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | 전략의 `data.sources`나 `macro`가 그 원천을 정할 때 | 데이터 벤더 키. 봇의 레퍼런스 갱신이 이 고정 이름으로 읽으며, 없으면 배포 검사가 지적한다 |
 | `WEB_USERNAME`, `WEB_PASSWORD` | 항상 | 봇 monitor의 Basic 로그인 |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | `notifications = "none"`이 아닐 때 | 봇 메시지를 보낼 곳 |
 | `SERVER_NAME` | `notifications = "none"`이 아닐 때 | 모든 Telegram 메시지 앞에 붙는 서버 이름 |

@@ -227,6 +227,8 @@ class StrategyRun:
     required_history_bars: int | dict[str, int] = DEFAULT_WARMUP_BARS
     # The symbols whose dividends the strategy declared it reads.
     dividends: tuple[str, ...] = ()
+    # The macro series it declared it reads, as SOURCE:CODE:CADENCE.
+    macro: tuple[str, ...] = ()
 
 
 def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:
@@ -411,6 +413,7 @@ class Backtester:
                 run_source,
                 timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
                 dividends=strategy_run.dividends,
+                macro=strategy_run.macro,
             )
 
             strategy_instance = strategy_run.strategy_cls(
@@ -443,6 +446,7 @@ class Backtester:
                         run_source,
                         timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
                         dividends=strategy_run.dividends,
+                        macro=strategy_run.macro,
                     )
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,

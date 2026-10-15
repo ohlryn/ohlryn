@@ -15,6 +15,7 @@ from contextlib import ExitStack, contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from threading import Event, Lock, Thread
+from typing import Any
 
 from ohlryn.application.live.candidate_progress import emit_event
 from ohlryn.backtest.data_paths import resolve_data_file, resolve_series_file
@@ -284,6 +285,11 @@ def _prepare_candidate_data(
     venue = spec.data["exchange"]
     market_type = spec.data["market_type"]
     acquire = acquire and market_type == "crypto" and venue in {"binance", "bybit"}
+    sources = None
+    if market_type == "stock" and "sources" in spec.data:
+        from ohlryn.data.equity_store import parse_data_sources
+
+        sources = parse_data_sources(spec.data["sources"], label="data sources")
     candle_downloads: dict[str, object] = {}
     funding_downloads: dict[str, object] = {}
     if acquire and venue == "binance":
@@ -360,9 +366,19 @@ def _prepare_candidate_data(
                 market_type=market_type,
             )
             if not acquire:
-                if not path.is_file():
+                if sources is not None:
+                    # Every layer the view is read from, and the ledger it is
+                    # adjusted by: a candidate attests what its run read.
+                    layered = _layered_inputs(data_dir, venue, pair, timeframe, sources)
+                    if not layered:
+                        raise ValueError(
+                            f"candidate candle data missing: {pair} {timeframe}: no source holds it"
+                        )
+                    pair_paths.update(layered)
+                elif not path.is_file():
                     raise ValueError(f"candidate candle data missing: {pair} {timeframe}: {path}")
-                pair_paths.add(path)
+                else:
+                    pair_paths.add(path)
                 completed.report(
                     f"data {index}/{tasks}: {pair} {timeframe} ready (existing)",
                     location=location,
@@ -527,6 +543,7 @@ def _prepare_candidate_data(
             total=None,
             status="excluded",
         )
+    paths.update(_declared_inputs(document, data_dir=data_dir, venue=venue, sources=sources))
     if selector_only:
         from ohlryn.instrument_classification import universe_metadata_folder
 
@@ -560,6 +577,61 @@ def _prepare_candidate_data(
         "as_of": moment.isoformat(),
         "files": files,
     }
+
+
+def _layered_inputs(
+    data_dir: Path, market: str, symbol: str, timeframe: str, sources: Any
+) -> set[Path]:
+    """The bar layers of one series and the ledger layers that adjust it; empty when none."""
+
+    from ohlryn.data.equity_store import layer_files
+
+    bars = layer_files(
+        data_dir, market, timeframe, symbol, main=sources.main(symbol, "bars", timeframe)
+    )
+    if not bars:
+        return set()
+    found = {path for _source, path in bars}
+    for kind in ("splits", "dividends"):
+        found.update(
+            path
+            for _source, path in layer_files(
+                data_dir, market, kind, symbol, main=sources.main(symbol, kind)
+            )
+        )
+    return found
+
+
+def _declared_inputs(
+    document: Mapping[str, object], *, data_dir: Path, venue: str, sources: Any
+) -> set[Path]:
+    """The declared macro series' files and, with sources, the declared dividends' layers.
+
+    Each must exist. Nothing is added for a candidate that declares neither.
+    """
+
+    found: set[Path] = set()
+    strategies = document.get("strategies") or []
+    assert isinstance(strategies, list)
+    for strategy in strategies:
+        requirements = strategy_data_requirements(strategy)
+        for symbol in requirements.dividends if sources is not None else ():
+            layered = _layered_inputs(data_dir, venue, symbol, "1d", sources)
+            if not any(path.parent.name == "dividends" for path in layered):
+                raise ValueError(f"candidate dividend data missing: {symbol}: no source holds it")
+            found.update(layered)
+        for series_id in requirements.macro:
+            from ohlryn.backtest.engine.data import locate_macro_series_file
+            from ohlryn.data.macro import MacroSeries
+
+            source, code, cadence = series_id.split(":")
+            path = locate_macro_series_file(
+                MacroSeries(source=source, code=code, cadence=cadence), data_dir=data_dir
+            )
+            if not path.is_file():
+                raise ValueError(f"candidate macro data missing: {series_id}: {path}")
+            found.add(path)
+    return found
 
 
 def _sha256_file(path: Path) -> str:

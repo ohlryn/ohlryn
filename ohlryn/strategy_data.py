@@ -16,6 +16,8 @@ CLOSED_CANDLE_ONLY = "closed-candle-only"
 _TIMEFRAME = re.compile(r"[1-9][0-9]*[smhdw]\Z")
 #: A ticker as the store files it, the schema's ``dividends`` item pattern.
 _DIVIDEND_SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
+#: A published macro series as ``SOURCE:CODE:CADENCE``, e.g. ``FRED:UNRATE:1mo``.
+_MACRO_SERIES = re.compile(r"[A-Za-z][A-Za-z0-9_-]*:[^:\s]+:[1-9][0-9]*(?:s|m|h|d|w|mo|q|y)")
 
 
 def strategy_historical_exchange(entry: Mapping[str, Any], *, label: str) -> str | None:
@@ -57,6 +59,10 @@ class StrategyDataRequirements:
     #: publishes them. Declared by the strategy, because only it knows that a
     #: yield it computes needs them -- often of a symbol it does not trade.
     dividends: tuple[str, ...] = ()
+    #: Published macro series the strategy reads, as ``SOURCE:CODE:CADENCE``.
+    #: Declared for the same reason: a download prepares them, a backtest
+    #: refuses a read of one that was not declared.
+    macro: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         parse_timeframe(self.primary_timeframe)
@@ -94,6 +100,14 @@ class StrategyDataRequirements:
             raise ValueError("dividends must name ticker symbols such as 'SPY'")
         if len(set(self.dividends)) != len(self.dividends):
             raise ValueError("dividends must not repeat a symbol")
+        if any(
+            type(series) is not str or not _MACRO_SERIES.fullmatch(series) for series in self.macro
+        ):
+            raise ValueError(
+                "macro must name series as SOURCE:CODE:CADENCE, such as 'FRED:UNRATE:1mo'"
+            )
+        if len(set(self.macro)) != len(self.macro):
+            raise ValueError("macro must not repeat a series")
         if self.event_timing != CLOSED_CANDLE_ONLY:
             raise ValueError(
                 f"this driver runs {CLOSED_CANDLE_ONLY!r} strategies; "
@@ -179,10 +193,14 @@ def strategy_data_requirements(
     dividends = entry.get("dividends", [])
     if not isinstance(dividends, (list, tuple)):
         raise ValueError(f"{label} dividends must be an array of symbols")
+    macro = entry.get("macro", [])
+    if not isinstance(macro, (list, tuple)):
+        raise ValueError(f"{label} macro must be an array of SOURCE:CODE:CADENCE series")
     return StrategyDataRequirements(
         primary_timeframe=primary,
         informative_timeframes=tuple(timeframe(v, "informative_timeframes") for v in informative),
         required_history_bars=entry.get("required_history_bars", DEFAULT_WARMUP_BARS),
         event_timing=entry.get("event_timing", CLOSED_CANDLE_ONLY),
         dividends=tuple(dividends),
+        macro=tuple(macro),
     )

@@ -34,14 +34,18 @@ from ohlryn.acquisition.equity import (
     resolve_daily_file,
     resolve_dividend_file,
 )
-from ohlryn.calendar import CalendarId, get_calendar, session_bounds
+from ohlryn.acquisition.equity_sources import DAILY_PUBLICATION_GRACE as _SHARED_GRACE
+from ohlryn.data.equity_store import DataSources, bar_date_bounds, source_file
+
+#: The layer a broker's own history is kept in once a run names its sources.
+BROKER_LAYER: Final = "kis"
 
 #: The share of an account's per-second budget a refresh takes. The bot
 #: sharing the key keeps the rest (19 a second on a live account).
 REFERENCE_CALLS_PER_SECOND: Final = 2
 #: How long after a session closes its daily bar is expected to be published.
 #: Before then the previous session is the newest one owed.
-DAILY_PUBLICATION_GRACE: Final = timedelta(hours=1)
+DAILY_PUBLICATION_GRACE: Final = _SHARED_GRACE
 #: How far back dividends are read on every refresh: a trailing year with a
 #: quarter's room, since a dividend may be stated only around its payment.
 DIVIDEND_LOOKBACK: Final = timedelta(days=450)
@@ -70,14 +74,12 @@ class DividendCoverage:
 def last_owed_session(moment: datetime) -> date:
     """The newest NYSE session whose daily bar should be published by ``moment``."""
 
-    calendar = get_calendar(CalendarId.NYSE_RTH.value)
-    day = moment.astimezone(UTC).date()
-    for _ in range(15):
-        bounds = session_bounds(calendar, day)
-        if bounds is not None and bounds.closes_at + DAILY_PUBLICATION_GRACE <= moment:
-            return day
-        day -= timedelta(days=1)
-    raise EquityHistoryError(f"no NYSE session closed in the fortnight before {moment}")
+    from ohlryn.acquisition.equity_sources import EquitySourceError, last_closed_session
+
+    try:
+        return last_closed_session(moment)
+    except EquitySourceError as exc:
+        raise EquityHistoryError(str(exc)) from None
 
 
 async def refresh_history(
@@ -88,15 +90,45 @@ async def refresh_history(
     daily: Sequence[str],
     dividends: Sequence[str],
     moment: datetime,
+    sources: DataSources | None = None,
 ) -> tuple[dict[str, DailyCoverage], dict[str, DividendCoverage]]:
     """Bring every named symbol's daily file and dividend file up to ``moment``.
 
     Each file is written only once its read is whole; a symbol whose newest
     owed session the broker has not published yet fails the refresh, and the
     previous reference stands.
+
+    A run that names its ``sources`` keeps the broker's history in a layer of
+    its own (``kis/us/...``), raw bars only: the main sources' layers hold the
+    research history and the ledger that adjusts it, and the broker fills only
+    the sessions they do not have yet. Without sources the research file is
+    continued as before.
     """
 
     owed = last_owed_session(moment)
+    if sources is not None:
+        covered = await _refresh_layered_daily(
+            client, data_dir=data_dir, exchange=exchange, daily=daily, owed=owed, sources=sources
+        )
+    else:
+        covered = await _refresh_research_daily(
+            client, data_dir=data_dir, exchange=exchange, daily=daily, owed=owed
+        )
+    return covered, await _refresh_dividends(
+        client,
+        data_dir=data_dir,
+        exchange=exchange,
+        dividends=dividends,
+        moment=moment,
+        layered=sources is not None,
+    )
+
+
+async def _refresh_research_daily(
+    client: Any, *, data_dir: Path, exchange: str, daily: Sequence[str], owed: date
+) -> dict[str, DailyCoverage]:
+    """Continue each symbol's research file with the broker's sessions (no sources named)."""
+
     covered: dict[str, DailyCoverage] = {}
     for symbol in daily:
         path = resolve_daily_file(symbol, data_dir=data_dir, exchange=exchange)
@@ -131,6 +163,18 @@ async def refresh_history(
             symbol, rebuilt["date"].min().to_pydatetime(), last.to_pydatetime()
         )
 
+    return covered
+
+
+async def _refresh_dividends(
+    client: Any,
+    *,
+    data_dir: Path,
+    exchange: str,
+    dividends: Sequence[str],
+    moment: datetime,
+    layered: bool,
+) -> dict[str, DividendCoverage]:
     start = max(_T_PLUS_ONE, (moment - DIVIDEND_LOOKBACK).astimezone(UTC).date())
     end = moment.astimezone(UTC).date()
     paid: dict[str, DividendCoverage] = {}
@@ -143,7 +187,11 @@ async def refresh_history(
             AnnouncedDividend(item.ex_date, item.record_date, item.pay_date, item.announced_date)
             for item in await client.fetch_dividend_announcements(symbol, start=start, end=end)
         ]
-        path = resolve_dividend_file(symbol, data_dir=data_dir, exchange=exchange)
+        path = (
+            source_file(data_dir, BROKER_LAYER, exchange, "dividends", symbol)
+            if layered
+            else resolve_dividend_file(symbol, data_dir=data_dir, exchange=exchange)
+        )
         stored = read_dividends(path)
         merged = merge_dividends(
             stored,
@@ -155,7 +203,148 @@ async def refresh_history(
         if not stored.equals(merged):
             atomic_write_parquet(merged, path)
         paid[symbol] = _dividend_coverage(symbol, merged)
-    return covered, paid
+    return paid
+
+
+async def _refresh_layered_daily(
+    client: Any,
+    *,
+    data_dir: Path,
+    exchange: str,
+    daily: Sequence[str],
+    owed: date,
+    sources: DataSources,
+) -> dict[str, DailyCoverage]:
+    """Continue each symbol's broker layer and answer the coverage of its merged view.
+
+    The broker's raw bars fill only the sessions after the main source's last
+    one, and they are adjusted by the main source's ledger. A split or dividend
+    the broker has already priced in over those sessions -- its own adjusted
+    and traded closes stop agreeing -- that the main ledger does not hold yet
+    would leave them unadjusted beside an adjusted history, so the refresh is
+    refused until the main source states it.
+    """
+
+    from ohlryn.acquisition.equity_sources import (
+        BAR_COLUMNS,
+        bars_frame,
+        incremental_start,
+        merge_bar_history,
+        read_layer,
+    )
+
+    covered: dict[str, DailyCoverage] = {}
+    for symbol in daily:
+        path = source_file(data_dir, BROKER_LAYER, exchange, "1d", symbol)
+        stored = read_layer(path, BAR_COLUMNS[:-1])
+        boundary = _main_boundary(data_dir, exchange, symbol, sources)
+        since = incremental_start(stored) or FIRST_SESSION
+        if boundary is not None:
+            since = min(since, datetime(boundary.year, boundary.month, boundary.day, tzinfo=UTC))
+        raw = [
+            bar
+            for bar in await client.fetch_daily_history(symbol, since=since, adjusted=False)
+            if _session_of(bar) <= owed
+        ]
+        if boundary is not None and any(_session_of(bar) > boundary for bar in raw):
+            adjusted = await client.fetch_daily_history(symbol, since=since, adjusted=True)
+            _refuse_unledgered_action(
+                symbol,
+                raw,
+                adjusted,
+                boundary,
+                data_dir=data_dir,
+                exchange=exchange,
+                sources=sources,
+            )
+        fetched = bars_frame(
+            [
+                {key: bar[key] for key in ("date", "open", "high", "low", "close", "volume")}
+                for bar in raw
+            ]
+        )
+        if not fetched.empty:
+            merged, _notes = merge_bar_history(stored, fetched, replace=False)
+            if stored is None or not stored[list(merged.columns)].reset_index(drop=True).equals(
+                merged
+            ):
+                atomic_write_parquet(merged, path)
+        bounds = bar_date_bounds(data_dir, exchange, symbol, "1d", sources)
+        if bounds is None:
+            raise EquityHistoryError(f"{symbol} has no daily history in any source")
+        first, last = bounds
+        if last.date() < owed:
+            raise EquityHistoryError(
+                f"{symbol}: no source holds the {owed} session yet (newest is {last.date()})"
+            )
+        covered[symbol] = DailyCoverage(symbol, first, last)
+    return covered
+
+
+def _main_boundary(data_dir: Path, exchange: str, symbol: str, sources: DataSources) -> date | None:
+    """The last session the main bar source holds, or None when it holds none."""
+
+    main = sources.main(symbol, "bars")
+    if main is None or main == BROKER_LAYER:
+        return None
+    path = source_file(data_dir, main, exchange, "1d", symbol)
+    if not path.is_file():
+        return None
+    dates = pd.to_datetime(pd.read_parquet(path, columns=["date"])["date"], utc=True)
+    return None if dates.empty else dates.max().date()
+
+
+def _refuse_unledgered_action(
+    symbol: str,
+    raw: Sequence[Mapping[str, Any]],
+    adjusted: Sequence[Mapping[str, Any]],
+    boundary: date,
+    *,
+    data_dir: Path,
+    exchange: str,
+    sources: DataSources,
+) -> None:
+    from ohlryn.data.equity_store import (
+        DIVIDENDS,
+        PENDING,
+        SPLITS,
+        latest_versions,
+        read_action_view,
+    )
+
+    factor = {
+        _session_of(bar): float(adj["close"]) / float(bar["close"])
+        for bar in raw
+        for adj in adjusted
+        if _session_of(adj) == _session_of(bar) and float(bar["close"]) > 0
+    }
+    if boundary not in factor:
+        raise EquityHistoryError(
+            f"{symbol}: the broker has no bar on the main source's last session {boundary}, "
+            "so the sessions it fills cannot be checked for a corporate action"
+        )
+    moved = [
+        session
+        for session, value in factor.items()
+        # Wider than the broker's rounding of its adjusted closes; any real
+        # dividend or split moves the factor by far more.
+        if session > boundary and abs(value / factor[boundary] - 1) > 1e-4
+    ]
+    if not moved:
+        return
+    last = max(moved)
+    for kind in (SPLITS, DIVIDENDS):
+        actions, _receipt = read_action_view(data_dir, exchange, symbol, kind, sources)
+        current = latest_versions(actions)
+        if kind == DIVIDENDS and not current.empty:
+            current = current.loc[(current["kind"] != PENDING) & (current["amount"] > 0)]
+        days = current["ex_date"].dt.date if not current.empty else []
+        if any(boundary < day <= last for day in days):
+            return
+    raise EquityHistoryError(
+        f"{symbol}: the broker priced a corporate action between {boundary} and {last} that "
+        "no main source's ledger holds yet; the refresh waits for the main source to state it"
+    )
 
 
 def _session_of(bar: Mapping[str, Any]) -> date:
@@ -207,6 +396,7 @@ def refresh_broker_history(
     dividends: Sequence[str],
     moment: datetime,
     client_factory: Callable[..., Any] | None = None,
+    sources: DataSources | None = None,
 ) -> tuple[dict[str, DailyCoverage], dict[str, DividendCoverage]]:
     """One refresh of a KIS bot's history, from a synchronous producer."""
 
@@ -222,6 +412,7 @@ def refresh_broker_history(
                 daily=daily,
                 dividends=dividends,
                 moment=moment,
+                sources=sources,
             )
         finally:
             await client.close()
@@ -230,6 +421,7 @@ def refresh_broker_history(
 
 
 __all__ = [
+    "BROKER_LAYER",
     "DAILY_PUBLICATION_GRACE",
     "DIVIDEND_LOOKBACK",
     "REFERENCE_CALLS_PER_SECOND",

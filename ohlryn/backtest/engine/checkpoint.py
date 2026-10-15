@@ -588,7 +588,8 @@ def _identity(engine) -> str:
             **{
                 f.name: getattr(run, f.name)
                 for f in fields(run)
-                if f.name != "strategy_cls" and not (f.name == "dividends" and not run.dividends)
+                if f.name != "strategy_cls"
+                and not (f.name in {"dividends", "macro"} and not getattr(run, f.name))
             },
             "class": run.strategy_cls.__module__ + "." + run.strategy_cls.__qualname__,
         }
@@ -763,6 +764,7 @@ class CheckpointSession:
                     strategy.dp._source,
                     timeframes=(run.timeframe, *run.informative_timeframes),
                     dividends=run.dividends,
+                    macro=run.macro,
                 )
                 primary_dates = None
                 for timeframe, target in budget.items():

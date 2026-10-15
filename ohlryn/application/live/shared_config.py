@@ -225,6 +225,7 @@ _ENTRY_FIELDS = frozenset(
         "informative_timeframes",
         "event_timing",
         "dividends",
+        "macro",
         "live",
     }
 )

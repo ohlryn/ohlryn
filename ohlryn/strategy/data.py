@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol
 
 import numpy as np
 import pandas as pd
@@ -175,6 +175,20 @@ def _raw_candle_mismatch(frame: pd.DataFrame, raw: pd.DataFrame) -> str | None:
     return None
 
 
+class AuxiliaryReads(Protocol):
+    """What a strategy declared beside its candles, read from a run's store."""
+
+    @property
+    def dividend_symbols(self) -> frozenset[str]: ...
+
+    @property
+    def macro_series(self) -> frozenset[str]: ...
+
+    def dividends(self, symbol: str) -> Any: ...
+
+    def macro(self, series_id: str) -> Any: ...
+
+
 class StrategyDataView:
     """Raw candle reads plus isolated strategy-owned analyzed state."""
 
@@ -185,9 +199,13 @@ class StrategyDataView:
         clock: Callable[[], datetime],
         series_reader: MarketSeriesReader | None = None,
         timeframes: tuple[str, ...] | None = None,
+        auxiliary: AuxiliaryReads | None = None,
     ) -> None:
         self._reader = reader
         self._clock = clock
+        # The dividends and macro series the strategy declared, read from the
+        # run's store. Absent, a strategy that reads them is told so.
+        self._auxiliary = auxiliary
         self._timeframes = None if timeframes is None else frozenset(timeframes)
         # Open interest and taker volume are optional capabilities, so a view
         # composed without a series reader does not have them at all rather
@@ -245,6 +263,42 @@ class StrategyDataView:
         # the caller does to the frame it receives, as it does in publish_raw.
         self._pending_raw[(pair, timeframe)] = result.copy(deep=False)
         return result
+
+    def load_dividends(self, symbol: str, *, include_unattested: bool = False) -> Any:
+        """The declared ``symbol``'s dividends as known at this view's clock.
+
+        The same bound as a backtest's read while it decides a candle: a
+        version not yet known at the moment is not in the history at all.
+        """
+
+        auxiliary = self._require_auxiliary("dividends")
+        if symbol not in auxiliary.dividend_symbols:
+            raise ValueError(
+                f"dividends for {symbol} were not declared; add {symbol!r} to the strategy's "
+                "dividends so the reference refresh keeps them current"
+            )
+        history = auxiliary.dividends(symbol)
+        as_of = require_utc_datetime(self._clock(), "strategy data clock")
+        return history.known_by(as_of, include_unattested=include_unattested)
+
+    def load_macro_series(self, series_id: str) -> Any:
+        """The declared macro series; read it as of a moment with ``visible_through``."""
+
+        auxiliary = self._require_auxiliary("macro series")
+        if series_id not in auxiliary.macro_series:
+            raise ValueError(
+                f"macro series {series_id} was not declared; add {series_id!r} to the "
+                "strategy's macro"
+            )
+        as_of = require_utc_datetime(self._clock(), "strategy data clock")
+        frame = auxiliary.macro(series_id)
+        # Only what was published by the moment, as a backtest reads it.
+        return type(frame)(frame.series, frame.visible_through(as_of, include_unattested=True))
+
+    def _require_auxiliary(self, what: str) -> AuxiliaryReads:
+        if self._auxiliary is None:
+            raise ValueError(f"{what} need a run with a candle store to read them from")
+        return self._auxiliary
 
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         return self._load_series(pair, "open_interest", timeframe, "open-interest")

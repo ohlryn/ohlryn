@@ -28,10 +28,22 @@
       "pattern": "^[a-z][a-z0-9_-]*$",
       "not": {"enum": ["stocks", "macro", "unlabeled"]}
     },
+    "dataSourceBars": {
+      "$comment": "One source for every timeframe's bars, or one per timeframe.",
+      "anyOf": [
+        {"$ref": "#/$defs/dataSourceName"},
+        {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"pattern": "^[1-9][0-9]*(m|h|d|w)$"},
+          "additionalProperties": {"$ref": "#/$defs/dataSourceName"}
+        }
+      ]
+    },
     "dataSourceKinds": {
       "type": "object",
       "properties": {
-        "bars": {"$ref": "#/$defs/dataSourceName"},
+        "bars": {"$ref": "#/$defs/dataSourceBars"},
         "splits": {"$ref": "#/$defs/dataSourceName"},
         "dividends": {"$ref": "#/$defs/dataSourceName"}
       },
@@ -41,7 +53,7 @@
       "$comment": "The main source per kind of stock data, and per symbol under symbols. A run reads the main source's rows and fills only the dates it lacks from the other stored sources.",
       "type": "object",
       "properties": {
-        "bars": {"$ref": "#/$defs/dataSourceName"},
+        "bars": {"$ref": "#/$defs/dataSourceBars"},
         "splits": {"$ref": "#/$defs/dataSourceName"},
         "dividends": {"$ref": "#/$defs/dataSourceName"},
         "symbols": {
@@ -169,6 +181,15 @@
         "dividends": {
           "type": "array",
           "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*$"},
+          "uniqueItems": true
+        },
+        "macro": {
+          "$comment": "Published macro series the strategy reads, as SOURCE:CODE:CADENCE.",
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z][A-Za-z0-9_-]*:[^:\\s]+:[1-9][0-9]*(s|m|h|d|w|mo|q|y)$"
+          },
           "uniqueItems": true
         },
         "data": {

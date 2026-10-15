@@ -35,21 +35,13 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Final
 
 import pandas as pd
 
 from ohlryn.acquisition.errors import AcquisitionError
-from ohlryn.acquisition.macro import (
-    macro_resume_point,
-    publish_macro_series,
-    read_stored_macro_series,
-)
-from ohlryn.acquisition.result import SeriesAcquisitionResult
-from ohlryn.acquisition.transfer import TransferPolicy, fetch, open_client
-from ohlryn.backtest.engine.data import resolve_macro_series_file
+from ohlryn.acquisition.transfer import TransferPolicy, fetch
 from ohlryn.data import MacroSeries
 
 FRED_OBSERVATIONS_URL: Final = "https://api.stlouisfed.org/fred/series/observations"
@@ -497,62 +489,6 @@ def _combine(attested: Sequence[dict[str, Any]], current: Sequence[dict[str, Any
     return frame.drop_duplicates(subset=["date"], keep="first").reset_index(drop=True)
 
 
-def download_fred_macro_series(
-    *,
-    series: MacroSeries,
-    api_key: str,
-    start: datetime,
-    end: datetime | None = None,
-    data_dir: Path,
-    incremental: bool = True,
-    client: Any | None = None,
-    policy: TransferPolicy | None = None,
-    vintage_dates: Sequence[str] | None = None,
-) -> SeriesAcquisitionResult:
-    """Acquire one FRED series into the file its readers already open.
-
-    The resume point is the newest stored observation rather than the day
-    after it, because FRED restates: asking again for the date we already hold
-    is what lets a revision replace it.
-    """
-
-    transfer = TransferPolicy() if policy is None else policy
-    destination = resolve_macro_series_file(series, data_dir=Path(data_dir))
-    stored = read_stored_macro_series(destination)
-    resume = macro_resume_point(stored, start, incremental=incremental)
-
-    if client is not None:
-        fetched = fetch_fred_observations(
-            series,
-            api_key=api_key,
-            start=resume,
-            end=end,
-            client=client,
-            policy=transfer,
-            vintage_dates=vintage_dates,
-        )
-    else:
-        session = open_client(transfer)
-        try:
-            fetched = fetch_fred_observations(
-                series,
-                api_key=api_key,
-                start=resume,
-                end=end,
-                client=session,
-                policy=transfer,
-                vintage_dates=vintage_dates,
-            )
-        finally:
-            session.close()
-
-    return publish_macro_series(
-        series=series,
-        data_dir=Path(data_dir),
-        frames=[fetched],
-    )
-
-
 __all__ = [
     "FRED_OBSERVATIONS_URL",
     "FRED_SERIES_URL",
@@ -564,7 +500,6 @@ __all__ = [
     "YIELD_CURVE_10Y3M",
     "fred_series",
     "resolve_fred_series",
-    "download_fred_macro_series",
     "fetch_fred_cadence",
     "fetch_fred_observations",
     "fetch_fred_vintage_dates",

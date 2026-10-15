@@ -220,3 +220,55 @@ def test_a_layered_stock_with_no_file_in_any_source_is_refused_before_it_runs(
     # AAPL's layers alone would give the run a window; MSFT is what is missing.
     with pytest.raises(Exception, match="instrument 'MSFT'"):
         _build(workspace, document)
+
+
+def test_a_strategy_reads_the_macro_series_it_declared_and_no_others(workspace: Path) -> None:
+    day = pd.to_datetime(["2026-01-01"], utc=True)
+    _write(
+        pd.DataFrame(
+            {"date": day, "value": [4.1], "released_date": day, "release_attested": [True]}
+        ),
+        workspace / "data" / "fred" / "macro" / "UNRATE-1mo.parquet",
+    )
+    document = _stock_document()
+    document["strategies"][0]["macro"] = ["FRED:UNRATE:1mo"]
+    engine = _build(workspace, document)
+    view = engine.strategy_map[("AAPL", "example")].dp
+
+    series = view.load_macro_series("FRED:UNRATE:1mo")
+    assert series.visible_through(datetime(2026, 1, 3, tzinfo=UTC))["value"].tolist() == [4.1]
+    receipt = engine.data_provider.input_receipts["FRED:UNRATE:1mo:macro"]
+    assert receipt["layers"][0]["path"] == "fred/macro/UNRATE-1mo.parquet"
+    with pytest.raises(ValueError, match="was not declared"):
+        view.load_macro_series("FRED:T10Y2Y:1d")
+
+
+def test_a_macro_series_spelled_wrong_is_refused_when_the_config_is_read(workspace: Path) -> None:
+    document = _stock_document()
+    document["strategies"][0]["macro"] = ["UNRATE"]
+
+    with pytest.raises(Exception, match="SOURCE:CODE:CADENCE"):
+        _build(workspace, document)
+
+
+def test_inside_a_candles_decision_a_macro_frame_holds_only_what_was_published(
+    workspace: Path,
+) -> None:
+    days = pd.to_datetime(["2026-01-01", "2026-01-05"], utc=True)
+    _write(
+        pd.DataFrame(
+            {
+                "date": days,
+                "value": [4.1, 4.3],
+                "released_date": pd.to_datetime(["2026-01-01", "2026-01-06"], utc=True),
+                "release_attested": [True, True],
+            }
+        ),
+        workspace / "data" / "fred" / "macro" / "UNRATE-1mo.parquet",
+    )
+    document = _stock_document()
+    document["strategies"][0]["macro"] = ["FRED:UNRATE:1mo"]
+    view = _build(workspace, document).strategy_map[("AAPL", "example")].dp
+
+    view._set_market_time(datetime(2026, 1, 3, tzinfo=UTC))
+    assert view.load_macro_series("FRED:UNRATE:1mo").observations["value"].tolist() == [4.1]

@@ -328,3 +328,166 @@ def test_a_dividend_file_that_changes_changes_the_history_fingerprint(tmp_path):
     frame.to_parquet(path, index=False)
 
     assert fingerprint() != before
+
+
+# --- a bot that names its sources ------------------------------------------------------
+
+
+def _layered_bot() -> dict:
+    document = kis_bot()
+    document["data"] = {
+        "exchange": "us",
+        "sources": {"bars": "eodhd", "splits": "eodhd", "dividends": "eodhd"},
+    }
+    return document
+
+
+def _vendor(tmp_path, monkeypatch, *, fails: bool = False, ledger: bool = True) -> list[str]:
+    """EODHD one session behind the broker: it has not published 2026-07-20 yet.
+
+    The broker's adjusted closes move between 07-17 and 07-20 (a dividend ex
+    07-20); with ``ledger`` the vendor's ledger already states it.
+    """
+
+    from ohlryn.acquisition.equity_sources import (
+        EquitySourceError,
+        EquityUpdate,
+        empty_dividends,
+        empty_splits,
+    )
+
+    asked: list[str] = []
+
+    def prepare(symbol, *, data_dir, key, full, now=None):
+        asked.append(symbol)
+        assert key.value == "e-key"
+        if fails:
+            raise EquitySourceError(f"{symbol}: the vendor refused")
+        bars = pd.DataFrame(
+            {
+                "date": pd.to_datetime(["2026-07-16", "2026-07-17"], utc=True),
+                "open": [500.0, 499.0],
+                "high": [501.0, 500.0],
+                "low": [499.0, 498.0],
+                "close": [500.30, 499.50],
+                "volume": [1.0, 1.0],
+                "adjusted_close": [500.30, 499.50],
+            }
+        )
+        dividends = empty_dividends()
+        if ledger:
+            dividends = pd.DataFrame(
+                {
+                    "ex_date": pd.to_datetime(["2026-07-20"], utc=True),
+                    "kind": ["regular"],
+                    "amount": [4.995],
+                    "currency": ["USD"],
+                    "record_date": pd.to_datetime(["2026-07-20"], utc=True),
+                    "pay_date": pd.to_datetime(["2026-08-31"], utc=True),
+                    "announced_date": pd.to_datetime(["2026-06-01"], utc=True),
+                    "confirmed": [True],
+                    "withdrawn": [False],
+                    "observed_at": pd.to_datetime(["2026-06-02"], utc=True),
+                }
+            )
+        return EquityUpdate("eodhd", "us", symbol, bars, empty_splits(), dividends)
+
+    monkeypatch.setenv("EODHD_API_KEY", "e-key")
+    monkeypatch.setattr("ohlryn.application.config_data._preparer", lambda source: prepare)
+    return asked
+
+
+def test_a_bot_naming_its_sources_refreshes_the_vendor_and_keeps_the_broker_in_its_layer(
+    tmp_path, monkeypatch
+):
+    from ohlryn.data.equity_store import source_file
+
+    asked = _vendor(tmp_path, monkeypatch)
+    client = FakeKis()
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, client, _layered_bot())
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["SPY"]
+    data = tmp_path / "data"
+    assert source_file(data, "eodhd", "us", "1d", "SPY").is_file()
+    broker = pd.read_parquet(source_file(data, "kis", "us", "1d", "SPY"))
+    assert "adjusted_close" not in broker.columns  # raw bars only
+    assert source_file(data, "kis", "us", "dividends", "SPY").is_file()
+    # The research layout is not written once sources are named.
+    assert not resolve_daily_file("SPY", data_dir=data, exchange="us").exists()
+    # The broker fills the session the vendor has not published yet.
+    coverage = json.loads(stem.with_suffix(".ref.json").read_text())["coverage"]
+    assert coverage["series"][0]["first_open"].startswith("2026-07-16")
+    assert coverage["series"][0]["last_open"].startswith("2026-07-20")
+    # The broker's adjusted closes are read only to check the sessions it fills.
+    assert ("daily", "SPY", FIRST_SESSION, True) in client.asked
+
+
+def test_a_broker_session_past_an_action_the_vendor_ledger_lacks_fails_the_refresh(
+    tmp_path, monkeypatch
+):
+    _vendor(tmp_path, monkeypatch, ledger=False)
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+
+    assert not succeeded
+    assert "no main source's ledger holds yet" in stem.with_suffix(".failure.json").read_text()
+
+
+def test_a_vendor_refresh_that_fails_fails_the_reference_before_the_broker_is_asked(
+    tmp_path, monkeypatch
+):
+    _vendor(tmp_path, monkeypatch, fails=True)
+    client = FakeKis()
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, client, _layered_bot())
+
+    assert not succeeded
+    assert "vendor refresh failed" in stem.with_suffix(".failure.json").read_text()
+    assert client.asked == []
+    assert not (tmp_path / "data" / "eodhd").exists()
+
+
+def test_a_declared_macro_series_is_refreshed_with_or_without_sources(tmp_path, monkeypatch):
+    from ohlryn.acquisition.macro import macro_destination
+    from ohlryn.data.macro import MacroSeries
+
+    asked: list[str] = []
+
+    def fetch(series, *, key, start):
+        asked.append(series.code)
+        assert key.value == "f-key"
+        day = pd.to_datetime(["2026-06-01"], utc=True)
+        return pd.DataFrame(
+            {"date": day, "value": [4.1], "released_date": day, "release_attested": [True]}
+        )
+
+    monkeypatch.setenv("FRED_API_KEY", "f-key")
+    monkeypatch.setattr("ohlryn.application.config_data._fetch_fred", fetch)
+    document = kis_bot()
+    document["strategies"][0]["macro"] = ["FRED:UNRATE:1mo"]
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), document)
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["UNRATE"]
+    assert macro_destination(
+        MacroSeries("FRED", "UNRATE", "1mo"), data_dir=tmp_path / "data"
+    ).is_file()
+
+
+def test_a_macro_refresh_that_fails_fails_the_reference(tmp_path, monkeypatch):
+    monkeypatch.delenv("FRED_API_KEY", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "nowhere"))
+    document = kis_bot()
+    document["strategies"][0]["macro"] = ["FRED:UNRATE:1mo"]
+    client = FakeKis()
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, client, document)
+
+    assert not succeeded
+    assert "FRED_API_KEY" in stem.with_suffix(".failure.json").read_text()
+    assert client.asked == []

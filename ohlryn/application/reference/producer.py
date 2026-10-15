@@ -65,6 +65,7 @@ from ohlryn.backtest.engine.data import DELISTED_AFTER, trim_settled_tail
 from ohlryn.backtest.spec import CostModelSpec
 from ohlryn.config import load_backtest_spec
 from ohlryn.data import parse_timeframe
+from ohlryn.data.equity_store import DataSources, layer_files, parse_data_sources
 from ohlryn.reference import (
     HISTORICAL_COHORT_BASIS,
     REFERENCE_ARTIFACT_SCHEMA_VERSION,
@@ -353,6 +354,8 @@ def _history_fingerprint(
     through: datetime,
     equity: bool = False,
     dividends: tuple[str, ...] = (),
+    sources: DataSources | None = None,
+    macro: tuple[str, ...] = (),
 ) -> str:
     """Fingerprint every stored candle and funding row opening at or before ``through``.
 
@@ -402,6 +405,34 @@ def _history_fingerprint(
         for pair in funded
     ]
     document = {"candles": candles, "funding": funding}
+    if macro:
+        from ohlryn.backtest.engine.data import locate_macro_series_file
+        from ohlryn.data.macro import MacroSeries
+
+        document["macro"] = [
+            [
+                series_id,
+                # Cut where the run read it: by publication, not observation date.
+                digest(
+                    locate_macro_series_file(MacroSeries(*series_id.split(":")), data_dir=data_dir),
+                    "released_date",
+                ),
+            ]
+            for series_id in macro
+        ]
+    if sources is not None:
+        # Every layer a view is read from: a correction in any of them voids it.
+        layered = []
+        for symbol in sorted({*pairs, *dividends}):
+            for segment, column in (
+                ("1d", "date"),
+                ("splits", "ex_date"),
+                ("dividends", "ex_date"),
+            ):
+                main = sources.main(symbol, "bars" if segment == "1d" else segment, "1d")
+                for source, path in layer_files(data_dir, venue, segment, symbol, main=main):
+                    layered.append([symbol, segment, source, digest(path, column)])
+        return _producer_fingerprint({**document, "candles": [], "layers": layered})
     if dividends:
         document["dividends"] = [
             [
@@ -411,6 +442,43 @@ def _history_fingerprint(
             for symbol in dividends
         ]
     return _producer_fingerprint(document)
+
+
+def _refresh_declared_data(what: dict, *, data_dir: Path, moment: datetime) -> None:
+    """Refresh a bot's vendor layers (``document``) or declared macro series (``macro``).
+
+    The same plan and rules ``ohlryn download --config`` runs, all or none, with
+    the keys the bot's own environment holds under their fixed names. A failure
+    keeps every stored file and fails the refresh, so the previous reference
+    stands.
+    """
+
+    from ohlryn.application.config_data import (
+        ConfigDataError,
+        ConfigDataPlan,
+        apply_config_data,
+        plan_config_data,
+    )
+
+    try:
+        if "document" in what:
+            document = what["document"]
+            plan = plan_config_data(
+                [Path("<bot document>")], data_dir=data_dir, resolve_document=lambda _p: document
+            )
+            # Declared macro series are refreshed on their own, for every venue.
+            plan.macro = []
+        else:
+            plan = ConfigDataPlan(data_dir, macro=list(what["macro"]))
+        apply_config_data(plan, report=lambda _line: None, now=moment)
+    except ConfigDataError as exc:
+        failures = "; ".join(f"{name}: {reason}" for name, reason in exc.failed.items())
+        raise ValueError(
+            f"reference-unavailable: vendor refresh failed: {exc}"
+            + (f" ({failures})" if failures else "")
+        ) from None
+    except OSError as exc:
+        raise ValueError(f"reference-unavailable: vendor refresh could not write: {exc}") from None
 
 
 def _flat_restart(
@@ -849,6 +917,12 @@ def _refresh_strategy(
         )
         if not resolved_data_dir.is_absolute():
             resolved_data_dir = config_root / resolved_data_dir
+        if requirements.macro:
+            # Whatever the venue: the reference reads them from the store, and
+            # one left behind would be read stale without anything failing.
+            _refresh_declared_data(
+                {"macro": list(requirements.macro)}, data_dir=resolved_data_dir, moment=moment
+            )
         universe = None
         if historical_selector(strategy) is not None:
             universe = candidate_cohort(config_root, sid)
@@ -870,11 +944,21 @@ def _refresh_strategy(
         venue_gaps = {}
         dividend_rows: list[dict] = []
         store = native["data"]["exchange"]
+        sources = (
+            parse_data_sources(native["data"]["sources"], label="data sources")
+            if "sources" in native["data"]
+            else None
+        )
         if broker is not None:
             if timeframes != ["1d"]:
                 raise ValueError(
                     f"reference-unavailable: venue {venue!r} keeps daily history only, "
                     f"and this strategy reads {timeframes}"
+                )
+            if sources is not None:
+                # The main sources first: the broker fills only what they lack.
+                _refresh_declared_data(
+                    {"document": native}, data_dir=resolved_data_dir, moment=moment
                 )
             daily, paid = broker(
                 document,
@@ -884,6 +968,7 @@ def _refresh_strategy(
                 daily=sorted({*pairs, *requirements.dividends}),
                 dividends=list(requirements.dividends),
                 moment=moment,
+                sources=sources,
             )
             step = parse_timeframe("1d")
             for pair in pairs:
@@ -1057,6 +1142,8 @@ def _refresh_strategy(
             venue=store if broker is not None else venue,
             equity=broker is not None,
             dividends=requirements.dividends,
+            sources=sources,
+            macro=requirements.macro,
         )
         flat_options: dict = {"flat_restart": None, "flat_fallback": None}
         if (

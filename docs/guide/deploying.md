@@ -209,6 +209,7 @@ login and, unless notifications are off, the Telegram settings:
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | when `EXCHANGE=bybit`, unless `ACCOUNT=paper` | exchange credentials |
 | `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | when `EXCHANGE=kis` | app key, app secret and account number (`12345678-01`) |
 | `KIS_HTS_ID` | optional, `EXCHANGE=kis` | HTS ID for the execution-notice stream; without it fills are learned by polling |
+| `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | when the strategies' `data.sources` or `macro` name that source | the data vendor's key, which the bot's reference refresh reads under this fixed name; a missing one is a deploy check finding |
 | `WEB_USERNAME`, `WEB_PASSWORD` | always | Basic login of the bot's monitor |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | unless `notifications = "none"` | where the bot sends its messages |
 | `SERVER_NAME` | unless `notifications = "none"` | the label every Telegram message starts with |

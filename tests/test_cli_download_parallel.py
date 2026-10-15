@@ -154,6 +154,13 @@ def test_different_windows_serialize_one_destination_but_other_files_overlap(mon
         ),
     ]
     monkeypatch.setattr("ohlryn.application.download.config_batches", lambda *a, **kw: batches)
+    # The config names exchange strategies only, so the stock and macro plan is empty.
+    from ohlryn.application.config_data import ConfigDataPlan
+
+    monkeypatch.setattr(
+        "ohlryn.application.config_data.plan_config_data",
+        lambda *a, **kw: ConfigDataPlan(tmp_path, market_strategies=1),
+    )
     barrier = threading.Barrier(2)
     held = set()
     seen = []

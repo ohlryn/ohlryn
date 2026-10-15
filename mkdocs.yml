@@ -82,6 +82,7 @@ nav:
       - guide/configuration.md
       - guide/writing-a-strategy.md
       - guide/data.md
+      - guide/data-sources.md
       - guide/reading-results.md
       - guide/live-trading.md
       - guide/deploying.md

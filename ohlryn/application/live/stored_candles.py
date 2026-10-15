@@ -20,6 +20,7 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -28,6 +29,7 @@ from ohlryn.backtest.engine.data import resolve_data_file
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.calendar import TradingCalendar
 from ohlryn.data.candles import CandleFrame
+from ohlryn.data.equity_store import DataSources
 from ohlryn.data.sources.tabular import (
     NoCandlesOpen,
     load_local_feather_candle_tail,
@@ -74,6 +76,28 @@ class LocalCandleStore:
     directory: Path
     exchange: str
     market_type: MarketType
+    #: The main sources a stock store is read by. Set, a stock's candles are the
+    #: source-layered view, main source first; unset, the one canonical file.
+    sources: DataSources | None = None
+
+    def _layered(self, instrument_id: str, label: str) -> Any:
+        """The raw rows of every source layer, main source first, or None.
+
+        Raw, as the single file was read before: the live bars a venue appends
+        after the seed are the prices that traded, and a seed adjusted to the
+        store's newest ex-date would meet them with a step at every ex-date
+        that passes while the run is up.
+        """
+
+        from ohlryn.data.equity_store import read_bar_view
+
+        assert self.sources is not None
+        frame, receipt = read_bar_view(
+            self.directory, self.exchange, instrument_id, label, self.sources
+        )
+        if not receipt.layers or frame.empty:
+            return None
+        return frame[["date", "open", "high", "low", "close", "volume"]]
 
     def read(
         self,
@@ -110,6 +134,18 @@ class LocalCandleStore:
         the allocator did not give back.
         """
 
+        if self.sources is not None and self.market_type is MarketType.STOCK:
+            from ohlryn.data.sources.tabular import DataFrameCandleSource
+
+            rows = self._layered(instrument_id, label)
+            if rows is None:
+                return None
+            try:
+                return DataFrameCandleSource(instrument_id, timeframe, rows).load_candles(
+                    last=last, calendar=calendar
+                )
+            except NoCandlesOpen:
+                return None
         path = resolve_data_file(
             instrument_id,
             label,
@@ -166,6 +202,22 @@ class LocalCandleStore:
         cached, and a range read slices that cached frame.
         """
 
+        if self.sources is not None and self.market_type is MarketType.STOCK:
+            from ohlryn.data.sources.tabular import DataFrameCandleSource
+
+            try:
+                rows = self._layered(instrument_id, label)
+                held = (
+                    None
+                    if rows is None
+                    else DataFrameCandleSource(instrument_id, timeframe, rows).load_candles()
+                )
+            except (SpecValidationError, OSError, ValueError) as exc:
+                logger.warning(
+                    "stored candle layers unreadable for %s %s: %s", instrument_id, label, exc
+                )
+                return None
+            return None if held is None else _slice(held, instrument_id, timeframe, start, end)
         path = resolve_data_file(
             instrument_id,
             label,
@@ -215,21 +267,63 @@ class LocalCandleStore:
                 while len(_RANGE_FRAME_CACHE) > _RANGE_FRAME_CACHE_MAX:
                     _RANGE_FRAME_CACHE.popitem(last=False)
             _RANGE_FRAME_CACHE.move_to_end(key)
-        start_us = np.datetime64(start.astimezone(UTC).replace(tzinfo=None), "us")
-        end_us = np.datetime64(end.astimezone(UTC).replace(tzinfo=None), "us")
-        lo = int(np.searchsorted(frame.open_time, start_us, side="left"))
-        hi = int(np.searchsorted(frame.open_time, end_us, side="left"))
-        if hi <= lo:
-            return None
-        return CandleFrame.from_columns(
-            instrument_id,
-            timeframe,
-            frame.open_time[lo:hi],
-            {
-                name: getattr(frame, name)[lo:hi]
-                for name in ("open", "high", "low", "close", "volume")
-            },
+        return _slice(frame, instrument_id, timeframe, start, end)
+
+
+def _slice(
+    frame: CandleFrame, instrument_id: str, timeframe: timedelta, start: datetime, end: datetime
+) -> CandleFrame | None:
+    start_us = np.datetime64(start.astimezone(UTC).replace(tzinfo=None), "us")
+    end_us = np.datetime64(end.astimezone(UTC).replace(tzinfo=None), "us")
+    lo = int(np.searchsorted(frame.open_time, start_us, side="left"))
+    hi = int(np.searchsorted(frame.open_time, end_us, side="left"))
+    if hi <= lo:
+        return None
+    return CandleFrame.from_columns(
+        instrument_id,
+        timeframe,
+        frame.open_time[lo:hi],
+        {name: getattr(frame, name)[lo:hi] for name in ("open", "high", "low", "close", "volume")},
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class StoreAuxiliaryReads:
+    """The dividends and macro series a live strategy declared, read from its store.
+
+    Read afresh on each call: the reference refresh rewrites these files while
+    the bot runs, and a strategy decides on dividends a few times a month.
+    """
+
+    store: LocalCandleStore
+    dividend_symbols: frozenset[str]
+    macro_series: frozenset[str]
+
+    def dividends(self, symbol: str) -> Any:
+        from ohlryn.backtest.engine.data import MissingSeriesError
+        from ohlryn.data.equity_store import load_dividend_history
+
+        history, receipt = load_dividend_history(
+            self.store.directory, self.store.exchange, symbol, self.store.sources
+        )
+        if not receipt.layers:
+            raise MissingSeriesError(
+                f"dividends for {symbol} were asked for and the store has no file for them "
+                f"in any source under {self.store.directory}"
+            )
+        return history
+
+    def macro(self, series_id: str) -> Any:
+        from ohlryn.backtest.engine.data import load_macro_series
+        from ohlryn.data.macro import MacroSeries
+
+        source, code, cadence = series_id.split(":")
+        return load_macro_series(
+            MacroSeries(source=source, code=code, cadence=cadence),
+            datetime.min.replace(tzinfo=UTC),
+            datetime.max.replace(tzinfo=UTC),
+            data_dir=self.store.directory,
         )
 
 
-__all__ = ["LocalCandleStore"]
+__all__ = ["LocalCandleStore", "StoreAuxiliaryReads"]

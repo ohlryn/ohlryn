@@ -1088,3 +1088,25 @@ def test_a_kis_bot_reference_refresh_reads_its_own_history_and_says_what_it_cann
     assert outcomes == {"one": False, "two": False}
     failure = json.loads((reference_dir / "one.failure.json").read_text(encoding="utf-8"))
     assert "reference-unavailable: venue 'kis' keeps daily history only" in failure["reason"]
+
+
+def test_deploy_check_requires_the_key_of_every_data_source_the_strategies_name(
+    tmp_path: Path,
+) -> None:
+    path = _deployment(tmp_path)
+    one = tmp_path / "repository" / "one.json"
+    document = json.loads(one.read_text(encoding="utf-8"))
+    document["data"]["sources"] = {"bars": "eodhd", "symbols": {"SPY": {"dividends": "massive"}}}
+    document["strategies"][0]["macro"] = ["FRED:UNRATE:1mo"]
+    one.write_text(json.dumps(document), encoding="utf-8")
+
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1
+    assert "EODHD_API_KEY, FRED_API_KEY, MASSIVE_API_KEY" in findings[0]
+
+    _write_environment(
+        tmp_path / "bot.env",
+        {**_ENVIRONMENT, "EODHD_API_KEY": "e", "MASSIVE_API_KEY": "m", "FRED_API_KEY": "f"},
+    )
+    assert check_deployments(load_deploy_manifest(path)) == []

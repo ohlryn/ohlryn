@@ -207,49 +207,6 @@ def test_the_api_key_travels_as_a_parameter_and_not_in_the_failure() -> None:
     assert client.requests[0]["params"]["api_key"] == "secret-key"
 
 
-def test_a_refresh_asks_only_for_what_the_stored_series_does_not_cover(tmp_path: Any) -> None:
-    from ohlryn.acquisition.fred import download_fred_macro_series
-
-    first = _FakeClient(
-        _Response(
-            _payload(
-                [
-                    _observation("2026-01-02", "-0.43", "2026-01-02"),
-                    _observation("2026-01-05", "-0.51", "2026-01-05"),
-                ]
-            )
-        ),
-        _empty(),
-    )
-    download_fred_macro_series(
-        series=YIELD_CURVE_10Y2Y,
-        api_key="secret-key",
-        start=datetime(2026, 1, 1, tzinfo=UTC),
-        data_dir=tmp_path,
-        client=first,
-        policy=_POLICY,
-        vintage_dates=("2026-01-02",),
-    )
-
-    second = _FakeClient(
-        _Response(_payload([_observation("2026-01-06", "-0.49", "2026-01-06")])), _empty()
-    )
-    result = download_fred_macro_series(
-        series=YIELD_CURVE_10Y2Y,
-        api_key="secret-key",
-        start=datetime(2026, 1, 1, tzinfo=UTC),
-        data_dir=tmp_path,
-        client=second,
-        policy=_POLICY,
-        vintage_dates=("2026-01-02",),
-    )
-
-    # The scheduler repeats the same stable lower bound; the refresh resumes at
-    # the newest stored observation instead of refetching the history.
-    assert second.requests[0]["params"]["observation_start"] == "2026-01-05"
-    assert result.frame["value"].tolist() == [-0.43, -0.51, -0.49]
-
-
 def test_a_date_seen_in_two_windows_keeps_its_earliest_claimed_release() -> None:
     # The windows do partition the history today, but nothing in the code says
     # so. Resolved the other way, a revision would be stored wearing

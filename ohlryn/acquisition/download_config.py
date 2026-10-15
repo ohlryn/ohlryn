@@ -94,6 +94,10 @@ def config_batches(
                 declared_source = strategy.get("data", data)
                 if not isinstance(declared_source, dict):
                     raise ValueError("strategy data must be an object")
+                if args.source is None and declared_source.get("exchange") == "us":
+                    # A stock strategy's data is the config-data plan's, read from
+                    # the equity vendors its data.sources names.
+                    continue
                 source = args.source or declared_source.get("exchange", "binance")
                 if source not in {"binance", "bybit", "okx", "hyperliquid"}:
                     raise ValueError(f"data.exchange {source!r} has no candle downloader")

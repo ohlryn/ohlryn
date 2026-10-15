@@ -695,6 +695,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     provider_init.set_defaults(func=run_provider_init_command)
 
+    data_command = subcommands.add_parser("data", help="Inspect a data root's stored layouts.")
+    data_commands = data_command.add_subparsers(dest="data_command", required=True)
+    legacy = data_commands.add_parser(
+        "legacy",
+        help="Report what of the older stocks/ and macro/ layouts the source layers took over.",
+        description=(
+            "Say, per file of the older stocks/ and macro/ layouts, whether a source layer "
+            "now holds every date it holds (covered), whether a newer macro file is read "
+            "instead (shadowed), whether it still fills some date (in-use), or whether no "
+            "Ohlryn reader opens it (unread). Nothing is changed: other configs, bots built "
+            "from an older engine and other tools may read the same root."
+        ),
+    )
+    legacy.add_argument("--data", type=Path, help="Data root (default: OHLRYN_ROOT/data).")
+    legacy.set_defaults(func=run_data_legacy_command)
+
     universe_metadata = subcommands.add_parser(
         "download-universe-metadata",
         help="Preserve public Binance product classifications for offline historical selection.",
@@ -710,10 +726,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     download = subcommands.add_parser(
         "download",
-        help="Acquire public exchange candles into the directory a run reads.",
+        help="Acquire candles, US equity history and macro series into the directory a run reads.",
         description=(
-            "Downloads public exchange candles into the same layout the backtest "
-            "loader opens, so a run needs no further conversion. Existing files "
+            "Downloads exchange candles, US equity history and macro series into the "
+            "same layout the backtest loader opens, so a run needs no further "
+            "conversion. Existing files "
             "are merged with rather than replaced, and only candles whose "
             "interval has closed are stored. Download dependencies are included "
             "in a normal Ohlryn install."
@@ -749,7 +766,10 @@ def build_parser() -> argparse.ArgumentParser:
         "--pair",
         nargs="+",
         metavar="PAIR",
-        help="Pairs to acquire. BTC/USDT is spot, BTC/USDT:USDT is a USD-margined future.",
+        help=(
+            "Pairs to acquire. BTC/USDT is spot, BTC/USDT:USDT is a USD-margined future. An "
+            "equity vendor reads tickers (SPY), fred series codes (UNRATE, or CODE:CADENCE)."
+        ),
     )
     download.add_argument(
         "--timeframe",
@@ -773,8 +793,21 @@ def build_parser() -> argparse.ArgumentParser:
     download.add_argument(
         "--source",
         default=None,
-        choices=sorted(_DOWNLOADERS),
-        help="Exchange to read from. Defaults to binance.",
+        choices=sorted([*_DOWNLOADERS, *_EQUITY_SOURCES, _MACRO_SOURCE]),
+        help=(
+            "Source to read from. Defaults to binance. eodhd reads US equities (--pair SPY), "
+            "massive their dividends and splits, and bars with --timeframe, and fred published "
+            "macro series (--pair UNRATE T10Y2Y:1d). Their keys are read from EODHD_API_KEY, "
+            "MASSIVE_API_KEY or FRED_API_KEY, or ~/.config/ohlryn/.env."
+        ),
+    )
+    download.add_argument(
+        "--full",
+        action="store_true",
+        help=(
+            "Equity vendors and fred: fetch each symbol's or series' whole history again, "
+            "not only what is new."
+        ),
     )
     download.add_argument(
         "--venue",
@@ -823,56 +856,6 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     download.set_defaults(func=run_download_command)
-
-    macro = subcommands.add_parser(
-        "download-macro",
-        help="Acquire published macro series from FRED into the macro layout.",
-        description=(
-            "Acquire published macro series. Unlike the exchange sources this "
-            "one needs a credential, and the variable holding it is named by "
-            "the operator rather than by Ohlryn. There is no flag that takes "
-            "the key itself: a secret in argv is in every process listing on "
-            "the machine."
-        ),
-    )
-    macro.add_argument(
-        "--series",
-        nargs="+",
-        required=True,
-        metavar="ID:CADENCE",
-        help=(
-            "Series to acquire, by FRED code or by a name this engine knows, "
-            "such as UNRATE or unemployment. The cadence labelling each file is "
-            "asked of FRED unless it is stated as CODE:CADENCE. It names the "
-            "file and says how the source describes itself; nothing computes "
-            "with it, which is why a monthly series can be spelled at all."
-        ),
-    )
-    macro.add_argument(
-        "--start",
-        required=True,
-        help="First observation date to acquire, as YYYY-MM-DD or an ISO-8601 UTC timestamp.",
-    )
-    macro.add_argument("--end", help="Last observation date to acquire. Defaults to unbounded.")
-    macro.add_argument(
-        "--api-key-env",
-        required=True,
-        help="Name of the environment variable holding the FRED API key.",
-    )
-    macro.add_argument(
-        "--data",
-        type=Path,
-        help="Data directory to write into. Defaults to <OHLRYN_ROOT>/data.",
-    )
-    macro.add_argument(
-        "--backfill",
-        action="store_true",
-        help=(
-            "Honour a start earlier than the stored history instead of "
-            "resuming at the newest stored observation."
-        ),
-    )
-    macro.set_defaults(func=run_download_macro_command)
 
     return parser
 
@@ -1697,7 +1680,7 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
         for instrument in payload.get("instrument_ids") or ():
             for timeframe in requirements.timeframes:
                 if sources is not None and strategy_market_type == "stock":
-                    main = sources.main(str(instrument), "bars")
+                    main = sources.main(str(instrument), "bars", timeframe)
                     layers = layer_files(
                         data_dir, strategy_exchange, timeframe, str(instrument), main=main
                     )
@@ -1723,7 +1706,37 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
                 found = candles.exists()
                 complete = complete and found
                 print(f"    {'ok     ' if found else 'MISSING'} {instrument}  {candles}")
+    _report_source_keys(data, spec.strategies)  # type: ignore[attr-defined]
     return complete
+
+
+def _report_source_keys(data: Mapping[str, Any], strategies: Any) -> None:
+    """Say where each declared keyed source's key would be read from, never the key.
+
+    A backtest reads only stored files, so a missing key does not fail the
+    check; it is what a download or a reference refresh of these inputs needs.
+    """
+
+    from ohlryn.acquisition.credentials import (
+        SOURCE_KEY_VARIABLES,
+        MissingCredentialError,
+        declared_sources,
+        resolve_source_key,
+    )
+    from ohlryn.acquisition.errors import AcquisitionError
+
+    declared = declared_sources(data, [dict(strategy.payload) for strategy in strategies])
+    for source in sorted(declared & set(SOURCE_KEY_VARIABLES)):
+        try:
+            found = resolve_source_key(source)
+        except MissingCredentialError:
+            print(
+                f"  key     {source}: {SOURCE_KEY_VARIABLES[source]} not found (downloads need it)"
+            )
+        except AcquisitionError as exc:
+            print(f"  key     {source}: {exc}")
+        else:
+            print(f"  key     {source}: {found.variable} from {found.origin}")
 
 
 def _stamp(value: object) -> str:
@@ -3174,100 +3187,6 @@ def run_reference_refresh_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def run_download_macro_command(args: argparse.Namespace) -> int:
-    """Acquire every requested macro series, reporting what each one wrote."""
-
-    import ohlryn.acquisition.fred as fred
-
-    key = os.environ.get(args.api_key_env)
-    if not key:
-        print(
-            f"download-macro error: environment variable {args.api_key_env} is unset or empty",
-            file=sys.stderr,
-        )
-        return 2
-
-    from ohlryn.acquisition.transfer import TransferPolicy, open_client
-
-    policy = TransferPolicy()
-    # One client for the whole command: resolving a cadence and reading the
-    # observations talk to the same host.
-    client = open_client(policy)
-    try:
-        return _run_download_macro(args, key=key, client=client, policy=policy, fred=fred)
-    finally:
-        client.close()
-
-
-def _run_download_macro(
-    args: argparse.Namespace,
-    *,
-    key: str,
-    client: object,
-    policy: object,
-    fred: ModuleType,
-) -> int:
-    from ohlryn.acquisition import AcquisitionError
-    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
-
-    try:
-        data_dir = args.data or resolve_ohlryn_root("local").data
-    except OhlrynRootError as exc:
-        print(f"download-macro error: {exc}", file=sys.stderr)
-        return 2
-    requested = []
-    for entry in args.series:
-        code, separator, cadence = entry.partition(":")
-        try:
-            # A known series states its own cadence and an explicit one is
-            # taken at its word; otherwise FRED is asked, because it already
-            # knows and a cadence nobody types cannot disagree with its code.
-            requested.append(
-                fred.resolve_fred_series(
-                    code,
-                    cadence=cadence if separator else None,
-                    api_key=key,
-                    client=client,
-                    policy=policy,
-                )
-            )
-        except AcquisitionError as exc:
-            print(f"download-macro error: {entry}: {exc}", file=sys.stderr)
-            return 2
-
-    try:
-        start = _parse_utc_moment(args.start, label="start")
-        end = None if args.end is None else _parse_utc_moment(args.end, label="end")
-    except ValueError as exc:
-        print(f"download-macro error: {exc}", file=sys.stderr)
-        return 2
-
-    for series in requested:
-        try:
-            result = fred.download_fred_macro_series(
-                series=series,
-                api_key=key,
-                start=start,
-                end=end,
-                data_dir=data_dir,
-                incremental=not args.backfill,
-                client=client,
-                policy=policy,
-            )
-        except AcquisitionError as exc:
-            # The key never reaches this line: it travels as a request
-            # parameter, and the transfer layer reports only the url.
-            print(
-                f"download-macro error: {series.series_id} {series.cadence}: {exc}",
-                file=sys.stderr,
-            )
-            return 2
-        print(
-            f"{series.series_id} {series.cadence}: {result.row_count} observations -> {result.path}"
-        )
-    return 0
-
-
 def run_universe_metadata_command(args: argparse.Namespace) -> int:
     """Explicit preparation only: backtest never calls this network path."""
     import json
@@ -3300,11 +3219,74 @@ def run_universe_metadata_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def run_data_legacy_command(args: argparse.Namespace) -> int:
+    """Classify the older layouts' files; nothing is changed."""
+
+    from ohlryn.application.data_legacy import run_data_legacy
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
+
+    try:
+        data_dir = args.data if args.data is not None else resolve_ohlryn_root("local").data
+    except OhlrynRootError as exc:
+        print(f"data error: {exc}", file=sys.stderr)
+        return 2
+    return run_data_legacy(Path(data_dir))
+
+
 def run_download_command(args: argparse.Namespace) -> int:
     """Plan all batches and execute bounded jobs with one progress renderer."""
+    if args.source in _EQUITY_SOURCES:
+        from ohlryn.application.equity_download import run_equity_download
+
+        return run_equity_download(args)
+    if args.source == _MACRO_SOURCE:
+        from ohlryn.application.macro_download import run_macro_download
+
+        return run_macro_download(args)
+    if args.config and args.source is None:
+        return _run_config_download(args)
+    if args.full:
+        print(
+            "download error: --full is read by an equity vendor's --source and fred only",
+            file=sys.stderr,
+        )
+        return 2
     from ohlryn.application.download import run_download
 
     return run_download(args)
+
+
+def _run_config_download(args: argparse.Namespace) -> int:
+    """Everything the configs declare: stock layers and macro series, then exchange candles."""
+
+    from ohlryn.application.config_data import ConfigDataError, plan_config_data, run_config_data
+    from ohlryn.application.download import run_download
+    from ohlryn.application.root import OhlrynRootError
+
+    try:
+        plan = plan_config_data(args.config, data_dir=args.data)
+        start = None if args.start is None else _parse_utc_moment(args.start, label="--start")
+    except (ConfigDataError, OhlrynRootError, ValueError) as exc:
+        print(f"download error: {exc}", file=sys.stderr)
+        return 2
+    if args.full and plan.empty:
+        print(
+            "download error: --full is read for the equity vendors and macro series a config "
+            "declares, and this one declares none",
+            file=sys.stderr,
+        )
+        return 2
+    vendor = run_config_data(plan, full=bool(args.full), start=start)
+    if not plan.market_strategies:
+        return vendor
+    return max(vendor, run_download(args))
+
+
+# The keyed US equity vendors; kept apart from the candle downloaders above
+# because their symbols are tickers and their layer is the source's own.
+_EQUITY_SOURCES: tuple[str, ...] = ("eodhd", "massive")
+# Published macro series; named by code, written under the source's own macro directory.
+_MACRO_SOURCE = "fred"
 
 
 # Named here rather than imported at module scope so ``--help`` and every other

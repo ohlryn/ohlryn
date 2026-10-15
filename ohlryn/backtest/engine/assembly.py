@@ -112,6 +112,8 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         # The dividends a strategy reads from the store; kept current by a
         # live run's reference refresh and read by the strategy itself.
         "dividends",
+        # The macro series it reads, refused when read undeclared.
+        "macro",
         "margin",
         "safety_limits",
         "verified_run",
@@ -636,6 +638,7 @@ def _strategy_run(
         stop_loss_placement=_placement(payload, "stop_loss"),
         take_profit_placement=_placement(payload, "take_profit"),
         dividends=requirements.dividends,
+        macro=requirements.macro,
     )
 
 

@@ -3,7 +3,8 @@ from pathlib import Path
 
 import pandas as pd
 
-from ohlryn.acquisition.macro import macro_resume_point, publish_macro_series
+from ohlryn.acquisition.macro import macro_resume_point, read_stored_series
+from ohlryn.application.config_data import ConfigDataPlan, apply_config_data
 from ohlryn.backtest.engine.data import resolve_macro_series_file
 from ohlryn.data import MacroSeries, MacroSeriesFrame
 
@@ -21,18 +22,29 @@ def _rows(dates: list[int], values: list[float], released: list[int]) -> pd.Data
     )
 
 
-def _publish(tmp_path: Path, frame: pd.DataFrame) -> object:
-    return publish_macro_series(series=_T10Y2Y, data_dir=tmp_path, frames=[frame])
+_DESTINATION = Path("fred") / "macro" / "T10Y2Y-1d.parquet"
+
+
+def _publish(tmp_path: Path, frame: pd.DataFrame) -> tuple[pd.DataFrame, bool]:
+    """Refresh the series with ``frame`` as FRED's answer; what is stored, and if it was written."""
+
+    lines: list[str] = []
+    apply_config_data(
+        ConfigDataPlan(tmp_path, macro=["FRED:T10Y2Y:1d"]),
+        environ={"FRED_API_KEY": "key"},
+        fetch_macro=lambda series, *, key, start: frame,
+        report=lines.append,
+    )
+    return read_stored_series(_T10Y2Y, data_dir=tmp_path), lines[-1] == "1 macro series written"
 
 
 def test_a_published_macro_series_is_readable_as_one(tmp_path: Path) -> None:
-    result = _publish(tmp_path, _rows([2, 5], [-0.43, -0.51], [2, 5]))
+    _stored, written = _publish(tmp_path, _rows([2, 5], [-0.43, -0.51], [2, 5]))
 
-    assert result.path == resolve_macro_series_file(_T10Y2Y, data_dir=tmp_path)
-    assert result.written is True
+    assert written is True
     # The bytes on disk satisfy the reader contract, rather than merely the
     # writer's idea of it.
-    stored = MacroSeriesFrame(_T10Y2Y, pd.read_feather(result.path))
+    stored = MacroSeriesFrame(_T10Y2Y, pd.read_parquet(tmp_path / _DESTINATION))
     assert stored.observations["value"].tolist() == [-0.43, -0.51]
 
 
@@ -40,7 +52,7 @@ def test_republishing_the_same_observations_does_not_rewrite(tmp_path: Path) -> 
     frame = _rows([2, 5], [-0.43, -0.51], [2, 5])
     _publish(tmp_path, frame)
 
-    assert _publish(tmp_path, frame).written is False
+    assert _publish(tmp_path, frame)[1] is False
 
 
 def test_a_revision_replaces_the_stored_observation(tmp_path: Path) -> None:
@@ -48,14 +60,14 @@ def test_a_revision_replaces_the_stored_observation(tmp_path: Path) -> None:
 
     # The agency restated 2026-01-02 and said so on the 9th. The stored row is
     # the earlier statement; the fresher one wins, release date included.
-    result = _publish(tmp_path, _rows([2], [-0.40], [9]))
+    stored, _written = _publish(tmp_path, _rows([2], [-0.40], [9]))
 
-    assert result.frame["value"].tolist() == [-0.40]
-    assert result.frame["released_date"].tolist() == [pd.Timestamp("2026-01-09", tz="UTC")]
+    assert stored["value"].tolist() == [-0.40]
+    assert stored["released_date"].tolist() == [pd.Timestamp("2026-01-09", tz="UTC")]
 
 
 def test_an_incremental_refresh_resumes_at_the_latest_observation(tmp_path: Path) -> None:
-    stored = _publish(tmp_path, _rows([2, 5], [-0.43, -0.51], [2, 5])).frame
+    stored, _written = _publish(tmp_path, _rows([2, 5], [-0.43, -0.51], [2, 5]))
 
     # A scheduler hands the same stable lower bound every run; resuming at it
     # would refetch the whole history each time.
@@ -66,3 +78,18 @@ def test_an_incremental_refresh_resumes_at_the_latest_observation(tmp_path: Path
     assert macro_resume_point(
         stored, datetime(2025, 6, 1, tzinfo=UTC), incremental=False
     ) == datetime(2025, 6, 1, tzinfo=UTC)
+
+
+def test_a_series_held_only_in_the_older_layout_is_continued_into_the_source_directory(
+    tmp_path: Path,
+) -> None:
+    older = resolve_macro_series_file(_T10Y2Y, data_dir=tmp_path)
+    older.parent.mkdir(parents=True)
+    _rows([2], [-0.43], [2]).to_feather(older)
+
+    stored, written = _publish(tmp_path, _rows([5], [-0.51], [5]))
+
+    assert written is True
+    assert pd.read_parquet(tmp_path / _DESTINATION)["value"].tolist() == [-0.43, -0.51]
+    assert stored["value"].tolist() == [-0.43, -0.51]
+    assert older.is_file()  # left for `ohlryn data legacy` to report

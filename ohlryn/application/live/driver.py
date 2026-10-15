@@ -75,7 +75,7 @@ from ohlryn.application.live.shared_config import (
     InstrumentUniverse,
     StrategyDataRequirements,
 )
-from ohlryn.application.live.stored_candles import LocalCandleStore
+from ohlryn.application.live.stored_candles import LocalCandleStore, StoreAuxiliaryReads
 from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.engine.orders import EntryTarget
@@ -519,6 +519,7 @@ class LiveStrategyDriver:
             },
             store=candle_store,
         )
+        self._candle_store = candle_store
         self._candles.hold(self._instrument_ids)
         overrides = pair_params or {}
         try:
@@ -658,7 +659,16 @@ class LiveStrategyDriver:
         self._now = context.now
         self._candles.bind(context.market)
         self._view = StrategyDataView(
-            self._candles, clock=self._data_as_of, timeframes=self._requirements.timeframes
+            self._candles,
+            clock=self._data_as_of,
+            timeframes=self._requirements.timeframes,
+            auxiliary=None
+            if self._candle_store is None
+            else StoreAuxiliaryReads(
+                self._candle_store,
+                frozenset(self._requirements.dividends),
+                frozenset(self._requirements.macro),
+            ),
         )
         for strategy in self._strategies:
             strategy.dp = self._view  # type: ignore[assignment]
