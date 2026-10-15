@@ -3362,6 +3362,8 @@ class LiveApplication:
                 "submitted_at": None,
             }
             timings[(strategy.strategy_id, trigger)] = timing
+            token = getattr(strategy, "portfolio_resume_token", None)
+            before = token() if portfolio_only is None and callable(token) else None
             try:
                 if portfolio_only is not None:
                     answer = await cast(PortfolioHandler, strategy).resume_portfolio(context)
@@ -3374,6 +3376,17 @@ class LiveApplication:
                 # another's orders, or to drop the round that reconciles them.
                 logger.exception("strategy %s failed to decide (%s)", strategy.strategy_id, trigger)
                 return None
+            if not answer and before is not None and callable(token) and token() != before:
+                # A turn that moved the target on without sending anything has
+                # no fill coming to wake it, and the next candle may be a
+                # session away. It goes on as a fill's turn would.
+                self._portfolio_resume_ids.add(strategy.strategy_id)
+                self._scheduler.post(
+                    ("portfolio",),
+                    self._run_resume_portfolios,
+                    priority=Priority.EVENT,
+                    label="portfolio resume",
+                )
             timing["decided_at"] = self._clock.now()
             logger.info(
                 "decision timing: strategy=%s trigger=%s scheduled=%s started=%s decided=%s "

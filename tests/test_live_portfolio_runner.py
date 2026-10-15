@@ -97,6 +97,34 @@ async def test_all_projected_closes_resume_opens_without_a_tick_or_other_strateg
     assert len(run.venue.orders) == 20
 
 
+async def test_a_candle_that_only_advances_the_phase_resumes_without_the_next_candle(
+    tmp_path, demo_credentials
+):
+    # An empty account: nothing to close or reduce, so the candle's turn moves
+    # the target to SYNC and sends nothing. No fill is coming to wake it, and
+    # on a daily run the next candle is a session away -- a live rehearsal sat
+    # at SYNC from the open until it was restarted.
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver,),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    app._audit_ok = True
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+
+    await _tick(app, run.coordinator, safety, run.context(), run.now)
+    assert run.venue.orders == {}
+    assert run.driver._portfolio.state["phase"] == "SYNC"
+
+    assert app._portfolio_resume_ids == {"portfolio"}
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    assert {o.symbol for o in run.venue.orders.values()} == set(PAIRS)
+
+
 async def test_ack_only_portfolio_entries_respect_reserved_position_slots(
     tmp_path, monkeypatch, demo_credentials
 ):
