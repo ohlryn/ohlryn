@@ -34,6 +34,7 @@ _DECLARATIONS = {
     "client_order_id_supported": "CLIENT_ORDER_ID_SUPPORTED",
     "conditional_orders_supported": "CONDITIONAL_ORDERS_SUPPORTED",
     "market_orders_supported": "MARKET_ORDERS_SUPPORTED",
+    "instrument_id_grammar": "INSTRUMENT_ID_GRAMMAR",
 }
 
 
@@ -319,6 +320,7 @@ def test_the_readers_defaults_are_the_contracts_own_values() -> None:
         ("MAX_ACCOUNT_LEVERAGE", "1"),
         ("MARGIN_SUPPORTED", "yes"),
         ("MARKET_ORDERS_SUPPORTED", 0),
+        ("INSTRUMENT_ID_GRAMMAR", "[A-Z]+"),
     ],
 )
 def test_any_malformed_declaration_is_refused_the_same_way(constant: str, value: object) -> None:

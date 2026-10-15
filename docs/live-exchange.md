@@ -518,8 +518,8 @@ account does.
 
 ### What a venue declares, and where each declaration is enforced
 
-Six declarations, and they are not all constraints. Three forbid something and
-so produce a refusal; two say what the venue offers, which changes what this
+Nine declarations, and they are not all constraints. Four forbid something and
+so produce a refusal; four say what the venue offers, which changes what this
 framework does rather than turning anything away; one is what a connector needs
 before it can be built at all. **The enforcement point differs on purpose** — a
 ceiling that sizes every order cannot wait until the first order, and a refusal
@@ -538,6 +538,7 @@ rather than letting it become the permissive default.
 | `CLIENT_ORDER_ID_SUPPORTED` | facility | order submission and cancellation | Both, or the coordinator can open a position it cannot close |
 | `CONDITIONAL_ORDERS_SUPPORTED` | facility | when a strategy's `venue` placement is resolved | A venue with no stop or target order type keeps the level local: the engine watches the price and closes at market, and a `venue` placement is honoured as `local` with the reason in the placement summary |
 | `MARKET_ORDERS_SUPPORTED` | facility | composition | `False` sends a portfolio rebalance as limits priced through the market instead of market orders ([Portfolio rebalancing](portfolio-rebalance.md)). The engine chooses that price; a connector never quietly turns one order type into another |
+| `INSTRUMENT_ID_GRAMMAR` | constraint | run start, before the runtime directory is acquired | How a configured instrument id is spelled there: `BASE/QUOTE:QUOTE` for a linear perpetual by default, a ticker such as `AAPL` or `BRK/B` for KIS. An id in another venue's grammar is refused at start rather than met as an unknown symbol on the first order |
 
 A connector declares these as `ClassVar`s, and an instance-level declaration is
 honoured too — the reader does not care where they are, which is the point.

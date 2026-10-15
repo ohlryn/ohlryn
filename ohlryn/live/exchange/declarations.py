@@ -1,13 +1,14 @@
 """What a venue declares about itself, read the same way every time.
 
-Seven declarations, and they are not all the same kind of thing -- which is why
+Nine declarations, and they are not all the same kind of thing -- which is why
 what happens downstream of each one differs:
 
 - **A constraint**, which produces a refusal. `MAX_ACCOUNT_LEVERAGE` is the
   venue's own ceiling, `MARGIN_SUPPORTED` says whether the account has a margin
   mode at all, `SHORT_SELLING_SUPPORTED` whether it may sell what it does not
-  hold. Declaring one is declaring that some run, order or binding must be
-  turned away.
+  hold, `INSTRUMENT_ID_GRAMMAR` what a configured instrument id must look like
+  there -- a perpetual's pair or a share's ticker. Declaring one is declaring
+  that some run, order or binding must be turned away.
 - **A facility**, which changes what this framework does rather than forbidding
   anything. `CLIENT_ORDER_ID_SUPPORTED` decides whether an identifier is sent;
   `INSTRUMENT_CATALOG_SUPPORTED` whether a dynamic universe has a source;
@@ -46,6 +47,8 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from typing import Any
+
+from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, InstrumentIdGrammar
 
 
 class VenueDeclarationError(TypeError):
@@ -148,6 +151,9 @@ class VenueDeclarations:
     max_account_leverage: int | float | None
     margin_supported: bool
     short_selling_supported: bool
+    #: How a configured instrument id must be spelled on this venue; a run whose
+    #: ids are in another grammar is refused at start.
+    instrument_id_grammar: InstrumentIdGrammar
 
     @classmethod
     def of(cls, venue: object) -> VenueDeclarations:
@@ -172,6 +178,11 @@ class VenueDeclarations:
                 f"{type(venue).__name__}.MAX_ACCOUNT_LEVERAGE must be None or a number "
                 "of at least 1"
             )
+        grammar = declared(venue, "INSTRUMENT_ID_GRAMMAR", LINEAR_PERPETUAL_ID)
+        if not isinstance(grammar, InstrumentIdGrammar):
+            raise VenueDeclarationError(
+                f"{type(venue).__name__}.INSTRUMENT_ID_GRAMMAR must be an InstrumentIdGrammar"
+            )
         return cls(
             required_credentials=credentials,
             instrument_catalog_supported=_boolean(venue, "INSTRUMENT_CATALOG_SUPPORTED", False),
@@ -181,6 +192,7 @@ class VenueDeclarations:
             client_order_id_supported=_boolean(venue, "CLIENT_ORDER_ID_SUPPORTED", True),
             conditional_orders_supported=_boolean(venue, "CONDITIONAL_ORDERS_SUPPORTED", True),
             market_orders_supported=_boolean(venue, "MARKET_ORDERS_SUPPORTED", True),
+            instrument_id_grammar=grammar,
         )
 
 

@@ -72,6 +72,7 @@ from ohlryn.live.exchange.kis._stream import (
 )
 from ohlryn.live.exchange.rate_limit import SYSTEM_PACING_CLOCK, AsyncRateLimiter, PacingClock
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
+from ohlryn.live.instruments import STOCK_TICKER_ID
 from ohlryn.live.models import (
     AccountBalance,
     ExchangeExecution,
@@ -353,6 +354,8 @@ class KisUsStockClient(IExchange):
     MAX_ACCOUNT_LEVERAGE = _CASH_ACCOUNT_MAX_LEVERAGE
     MARGIN_SUPPORTED = False
     SHORT_SELLING_SUPPORTED = False
+    #: A share is configured by its ticker; it has no quote or settlement leg.
+    INSTRUMENT_ID_GRAMMAR = STOCK_TICKER_ID
 
     #: KIS carries no client order id. The order body names the account, the
     #: venue, the ticker, a quantity and a price, and the only identifier that
@@ -501,35 +504,22 @@ class KisUsStockClient(IExchange):
             self.async_session = None
 
     def clean_symbol(self, symbol: str) -> str:
-        """``AAPL/USD:USD`` -> ``AAPL``.
+        """``AAPL/USD:USD`` -> ``AAPL``, and ``BRK/B`` stays ``BRK/B``.
 
         The inherited normalization concatenates base and quote, which is the
-        right answer for a perpetual and the wrong one for a share: a US ticker
-        has no quote leg to fold in, so the base is the whole symbol.
+        right answer for a perpetual and the wrong one for a share. A US share
+        has no quote leg of its own, so only a settlement leg and a ``/USD``
+        quote are dropped. Anything else after a slash is a share class, which
+        the venue lists with the slash (``BRK/B``), and is kept: cutting it
+        would name ``BRK/A`` and ``BRK/B`` the same.
         """
 
-        base = symbol.split(":")[0] if ":" in symbol else symbol
-        return base.split("/")[0].strip().upper()
-
-    def _spellings(self, symbol: str) -> tuple[str, ...]:
-        """How this symbol might be listed, most literal first.
-
-        ``clean_symbol`` strips a quote leg, which is right for ``AAPL/USD``
-        and wrong for a class share the venue itself lists with a slash. Trying
-        the venue's own spelling before the stripped one lets both work without
-        this connector having to know which US tickers contain a slash.
-        """
-
-        literal = (symbol.split(":")[0] if ":" in symbol else symbol).strip().upper()
-        stripped = self.clean_symbol(symbol)
-        return (literal,) if literal == stripped else (literal, stripped)
+        ticker = (symbol.split(":")[0] if ":" in symbol else symbol).strip().upper()
+        base, slash, quote = ticker.rpartition("/")
+        return base if slash and quote == self.balance_currency else ticker
 
     def _find(self, symbol: str) -> KisInstrument | None:
-        for spelling in self._spellings(symbol):
-            instrument = self._master.get(spelling)
-            if instrument is not None:
-                return instrument
-        return None
+        return self._master.get(self.clean_symbol(symbol))
 
     def _instrument(self, symbol: str) -> KisInstrument:
         instrument = self._find(symbol)

@@ -183,6 +183,10 @@ def test_clean_symbol_keeps_the_ticker_rather_than_folding_in_a_quote() -> None:
 
     assert connector.clean_symbol("AAPL/USD:USD") == "AAPL"
     assert connector.clean_symbol("aapl") == "AAPL"
+    # A share class is part of the ticker, not a quote leg.
+    assert connector.clean_symbol("BRK/B") == "BRK/B"
+    assert connector.clean_symbol("BRK/B:USD") == "BRK/B"
+    assert connector.clean_symbol("BRK/B/USD:USD") == "BRK/B"
 
 
 # ---- the cash account refuses what it cannot do ------------------------
@@ -219,6 +223,26 @@ def test_the_cash_account_declares_its_three_constraints() -> None:
     assert KisUsStockClient.MAX_ACCOUNT_LEVERAGE == 1
     assert KisUsStockClient.MARGIN_SUPPORTED is False
     assert KisUsStockClient.SHORT_SELLING_SUPPORTED is False
+
+
+def test_shares_are_configured_by_their_tickers() -> None:
+    """KIS 봇 문서의 종목은 티커다. 기동 시 바인딩이 그 형식을 받아야 한다."""
+
+    from ohlryn.live.exchange.declarations import VenueDeclarations
+    from ohlryn.live.instruments import STOCK_TICKER_ID, InstrumentSymbols
+
+    connector, _ = client()
+    grammar = VenueDeclarations.of(connector).instrument_id_grammar
+    assert grammar is STOCK_TICKER_ID
+    symbols = InstrumentSymbols.bind(("TQQQ",), connector.clean_symbol, grammar)
+    assert symbols.venue("TQQQ") == "TQQQ"
+    # A catalog refresh extends the same registry in the same grammar, and two
+    # classes of one company stay two instruments under the venue's listing.
+    symbols.add(("BRK/A", "BRK/B"), connector.clean_symbol)
+    assert symbols.venue("BRK/B") == "BRK/B"
+    assert symbols.venue("BRK/A") == "BRK/A"
+    with pytest.raises(ValueError, match="stock ticker"):
+        InstrumentSymbols.bind(("TQQQ/USD:USD",), connector.clean_symbol, grammar)
 
 
 def test_the_crypto_venues_declare_none_of_them() -> None:

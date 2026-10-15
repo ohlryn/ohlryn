@@ -763,7 +763,9 @@ class LiveApplication:
             # immutable instance then crosses both application ingress seams.
             try:
                 instrument_symbols = InstrumentSymbols.bind(
-                    instruments, self._composition.venue.clean_symbol
+                    instruments,
+                    self._composition.venue.clean_symbol,
+                    self._composition.declarations.instrument_id_grammar,
                 )
             except ValueError as exc:
                 raise LiveConfigError(str(exc)) from exc
@@ -951,7 +953,11 @@ class LiveApplication:
                     }
                 )
                 try:
-                    instrument_symbols = InstrumentSymbols.bind(instruments, venue.clean_symbol)
+                    instrument_symbols = InstrumentSymbols.bind(
+                        instruments,
+                        venue.clean_symbol,
+                        self._composition.declarations.instrument_id_grammar,
+                    )
                 except ValueError as exc:
                     raise LiveConfigError(str(exc)) from exc
                 self._instrument_symbols = instrument_symbols

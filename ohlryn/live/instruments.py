@@ -7,11 +7,30 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
+
+@dataclass(frozen=True, slots=True)
+class InstrumentIdGrammar:
+    """The shape a configured instrument id must have on one kind of venue."""
+
+    pattern: re.Pattern[str]
+    description: str
+
+
 #: BASE is unconstrained beyond the separators themselves -- a real exchange
 #: lists tickers outside A-Z0-9, such as Binance's CJK-named perpetuals (e.g.
 #: 币安人生/USDT:USDT). QUOTE stays uppercase alphanumeric because it is a
 #: currency code, not a ticker.
-_CANONICAL_ID = re.compile(r"[^/:\s]+/(?P<quote>[A-Z0-9]+):(?P=quote)")
+LINEAR_PERPETUAL_ID = InstrumentIdGrammar(
+    re.compile(r"[^/:\s]+/(?P<quote>[A-Z0-9]+):(?P=quote)"),
+    "BASE/QUOTE:QUOTE for a linear perpetual, with QUOTE an uppercase alphanumeric currency code",
+)
+
+#: A share is named by its ticker alone. A class share keeps the separator its
+#: listing uses (``BRK/B`` on KIS); a settlement leg has no place.
+STOCK_TICKER_ID = InstrumentIdGrammar(
+    re.compile(r"[A-Z0-9]+(?:[./-][A-Z0-9]+)*"),
+    "TICKER for a share, an uppercase stock ticker such as AAPL or BRK/B",
+)
 
 
 @dataclass(slots=True)
@@ -26,21 +45,28 @@ class InstrumentSymbols:
 
     _canonical_by_alias: Mapping[str, str]
     _venue_by_canonical: Mapping[str, str]
+    _grammar: InstrumentIdGrammar = LINEAR_PERPETUAL_ID
 
     @classmethod
     def bind(
         cls,
         canonical_ids: Sequence[str],
         venue_symbol: Callable[[str], str],
+        grammar: InstrumentIdGrammar = LINEAR_PERPETUAL_ID,
     ) -> InstrumentSymbols:
+        """Map each configured id to its venue spelling, in the venue's grammar.
+
+        ``grammar`` is the one the venue declares (``INSTRUMENT_ID_GRAMMAR``):
+        the same id that names a perpetual on one venue is malformed on another.
+        """
+
         aliases: dict[str, str] = {}
         venues: dict[str, str] = {}
         for canonical in canonical_ids:
-            if _CANONICAL_ID.fullmatch(canonical) is None:
+            if grammar.pattern.fullmatch(canonical) is None:
                 raise ValueError(
                     "configured instrument id must use Ohlryn canonical naming "
-                    "BASE/QUOTE:QUOTE for a linear perpetual, with QUOTE an "
-                    f"uppercase alphanumeric currency code: {canonical!r}"
+                    f"{grammar.description}: {canonical!r}"
                 )
             wire = venue_symbol(canonical)
             for alias in (canonical, wire):
@@ -52,7 +78,7 @@ class InstrumentSymbols:
                     )
                 aliases[alias] = canonical
             venues[canonical] = wire
-        return cls(MappingProxyType(aliases), MappingProxyType(venues))
+        return cls(MappingProxyType(aliases), MappingProxyType(venues), grammar)
 
     @classmethod
     def passthrough(cls) -> InstrumentSymbols:
@@ -63,7 +89,7 @@ class InstrumentSymbols:
     def add(self, canonical_ids: Sequence[str], venue_symbol: Callable[[str], str]) -> None:
         """Extend the registry after an exchange-authoritative catalog refresh."""
 
-        extension = self.bind(canonical_ids, venue_symbol)
+        extension = self.bind(canonical_ids, venue_symbol, self._grammar)
         aliases = dict(self._canonical_by_alias)
         venues = dict(self._venue_by_canonical)
         for alias, canonical in extension._canonical_by_alias.items():
@@ -102,4 +128,9 @@ class InstrumentSymbols:
         return base_symbol.replace("/", "").upper()
 
 
-__all__ = ["InstrumentSymbols"]
+__all__ = [
+    "LINEAR_PERPETUAL_ID",
+    "STOCK_TICKER_ID",
+    "InstrumentIdGrammar",
+    "InstrumentSymbols",
+]

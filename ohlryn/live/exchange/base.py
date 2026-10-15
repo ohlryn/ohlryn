@@ -37,6 +37,7 @@ import pandas as pd
 from ohlryn.live.catalog import InstrumentCatalogSnapshot
 from ohlryn.live.errors import LiveError
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
+from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, InstrumentIdGrammar
 from ohlryn.live.models import (
     AccountBalance,
     AccountCashFlow,
@@ -155,6 +156,12 @@ class IExchange(ABC):
     #: than one a connector quietly chose. Nothing else reads it yet: a
     #: candle strategy's market order still goes out and the venue refuses it.
     MARKET_ORDERS_SUPPORTED: ClassVar[bool] = True
+
+    #: How this venue's instruments are named in a configuration. A run binds
+    #: every configured id against it before it opens anything, so an id a
+    #: venue does not use is refused at start rather than met as an unknown
+    #: symbol on the first order.
+    INSTRUMENT_ID_GRAMMAR: ClassVar[InstrumentIdGrammar] = LINEAR_PERPETUAL_ID
 
     CLIENT_ORDER_ID_SUPPORTED: ClassVar[bool] = True
     #: Whether the venue keeps a conditional order (``STOP_MARKET``,

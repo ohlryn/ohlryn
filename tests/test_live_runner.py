@@ -1730,6 +1730,75 @@ def test_noncanonical_configured_symbol_refuses_before_venue_initialization(
     assert not (tmp_path / "runtime" / "trades.db").exists()
 
 
+_TICKER_VENUE = '''
+"""A venue whose instruments are shares, named by their tickers."""
+
+import os
+import sys
+
+sys.path.insert(0, os.environ["OHLRYN_TEST_EXAMPLE_WORKSPACE"])
+from demo_venue import DemoVenue
+
+from ohlryn.live.instruments import STOCK_TICKER_ID
+
+
+class TickerVenue(DemoVenue):
+    INSTRUMENT_ID_GRAMMAR = STOCK_TICKER_ID
+
+    def clean_symbol(self, symbol):
+        return symbol
+
+
+def make_connector(**credentials):
+    return TickerVenue(**credentials)
+'''
+
+
+@pytest.mark.parametrize("ticker", ["AAPL", "BRK/B"])
+def test_a_venue_naming_shares_by_ticker_starts_on_its_tickers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+    ticker: str,
+) -> None:
+    # The run is read-only, so the venue it holds is the read-only view: the
+    # grammar has to come from the connector's declarations, not the wrapper.
+    config = _fixture_config(
+        tmp_path,
+        monkeypatch,
+        strategy=_QUIET_STRATEGY,
+        venue={"connector": "ticker_venue:make_connector"},
+    )
+    (tmp_path / "workspace" / "ticker_venue.py").write_text(_TICKER_VENUE, encoding="utf-8")
+    document = json.loads(config.read_text(encoding="utf-8"))
+    document["strategies"][0]["instruments"] = [
+        {"id": ticker, "currency": ticker, "settlement_currency": "USDT", "type": "spot"}
+    ]
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 0
+    assert "Ohlryn canonical naming" not in capsys.readouterr().err
+
+
+def test_a_ticker_venue_still_refuses_a_perpetual_pair(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys,
+) -> None:
+    config = _fixture_config(
+        tmp_path,
+        monkeypatch,
+        strategy=_QUIET_STRATEGY,
+        venue={"connector": "ticker_venue:make_connector"},
+    )
+    (tmp_path / "workspace" / "ticker_venue.py").write_text(_TICKER_VENUE, encoding="utf-8")
+    monkeypatch.setenv("OHLRYN_TEST_PRIVATE_READ_REFUSES", "1")
+
+    assert main(["live", "run", "--config", str(config), "--rounds", "1"]) == 2
+
+    assert "an uppercase stock ticker" in capsys.readouterr().err
+
+
 def test_unknown_external_position_stays_unmanaged_and_does_not_stop_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
