@@ -1052,10 +1052,15 @@ def test_a_kis_bot_refuses_strategies_verified_on_a_margin_account(tmp_path: Pat
         assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
 
 
-def test_a_kis_bot_reference_refresh_reports_unavailable_rather_than_succeeding(
+def test_a_kis_bot_reference_refresh_reads_its_own_history_and_says_what_it_cannot(
     tmp_path: Path,
 ) -> None:
-    """Until KIS history is acquired unattended, the reference timer fails out loud."""
+    """A deployed KIS bot's refresh takes the broker path, which keeps daily history.
+
+    This deployment's strategies read hourly candles, which KIS does not keep
+    for a reference, so the timer fails out loud rather than publishing from
+    whatever the host holds. (The daily path itself: ``test_reference_broker``.)
+    """
 
     import hashlib
 
@@ -1082,4 +1087,4 @@ def test_a_kis_bot_reference_refresh_reports_unavailable_rather_than_succeeding(
 
     assert outcomes == {"one": False, "two": False}
     failure = json.loads((reference_dir / "one.failure.json").read_text(encoding="utf-8"))
-    assert "reference-unavailable: venue 'kis' reads history from 'us'" in failure["reason"]
+    assert "reference-unavailable: venue 'kis' keeps daily history only" in failure["reason"]

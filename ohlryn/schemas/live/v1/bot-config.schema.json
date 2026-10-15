@@ -141,6 +141,7 @@
         },
         "informative_timeframes": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/informative_timeframes"},
         "event_timing": {"const": "closed-candle-only"},
+        "dividends": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/dividends"},
         "timeframe": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/timeframe"},
         "strategy_params": {"type": "object"},
         "pair_params": {"type": "object", "additionalProperties": {"type": "object"}},

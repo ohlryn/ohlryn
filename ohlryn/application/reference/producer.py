@@ -46,9 +46,11 @@ from ohlryn.acquisition.binance import (
 )
 from ohlryn.acquisition.bybit import trading_bybit_pairs
 from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_coverage
+from ohlryn.acquisition.equity import resolve_daily_file, resolve_dividend_file
 from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
 from ohlryn.application.live.candidate_data import UNIVERSE_MEMBERSHIP_DOCUMENT
+from ohlryn.application.reference.broker import refresh_broker_history
 from ohlryn.application.reference.checkpoint import (
     FlatRestart,
     ReferenceExecution,
@@ -89,6 +91,11 @@ _FLAT_RESTART_REASONS = frozenset({"FULL_DUE", "FULL_INPUT_CHANGED", "AUDIT_DUE"
 # acquisition contract is implemented here may be contacted without a person
 # approving cost and credentials first.
 _AUTOMATIC_ACQUISITION_SOURCES = frozenset({"binance", "bybit"})
+#: Brokers whose bot's own key keeps its history current: no public source
+#: exists, so the refresh signs with the credentials the bot trades with. Each
+#: keeps daily equity history and the dividends a strategy declares, in the
+#: store its document's ``data.exchange`` names.
+_BROKER_HISTORIES = {"kis": refresh_broker_history}
 
 __all__ = [
     "FLAT_RESTART_MAX_AGE",
@@ -358,6 +365,8 @@ def _history_fingerprint(
     data_dir: Path,
     venue: str,
     through: datetime,
+    equity: bool = False,
+    dividends: tuple[str, ...] = (),
 ) -> str:
     """Fingerprint every stored candle and funding row opening at or before ``through``.
 
@@ -371,11 +380,11 @@ def _history_fingerprint(
     on a wide universe validating them again costs more than the hashing.
     """
 
-    def digest(path: Path) -> dict | None:
+    def digest(path: Path, column: str = "date") -> dict | None:
         if not path.exists():
             return None
-        frame = pd.read_feather(path)
-        prefix = frame.loc[pd.to_datetime(frame["date"], utc=True) <= through]
+        frame = pd.read_parquet(path) if path.suffix == ".parquet" else pd.read_feather(path)
+        prefix = frame.loc[pd.to_datetime(frame[column], utc=True) <= through]
         prefix = prefix.reset_index(drop=True)
         return {
             "columns": list(prefix.columns),
@@ -385,12 +394,13 @@ def _history_fingerprint(
             ).hexdigest(),
         }
 
+    def candle_file(pair: str, timeframe: str) -> Path:
+        if equity:
+            return resolve_daily_file(pair, data_dir=data_dir, exchange=venue)
+        return resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)
+
     candles = [
-        [
-            pair,
-            timeframe,
-            digest(resolve_candle_destination(pair, timeframe, data_dir=data_dir, venue=venue)),
-        ]
+        [pair, timeframe, digest(candle_file(pair, timeframe))]
         for pair in pairs
         for timeframe in timeframes
     ]
@@ -405,7 +415,16 @@ def _history_fingerprint(
         ]
         for pair in funded
     ]
-    return _producer_fingerprint({"candles": candles, "funding": funding})
+    document = {"candles": candles, "funding": funding}
+    if dividends:
+        document["dividends"] = [
+            [
+                symbol,
+                digest(resolve_dividend_file(symbol, data_dir=data_dir, exchange=venue), "ex_date"),
+            ]
+            for symbol in dividends
+        ]
+    return _producer_fingerprint(document)
 
 
 def _flat_restart(
@@ -814,7 +833,8 @@ def _refresh_strategy(
         native = deepcopy(document)
         native["strategies"] = [deepcopy(strategy)]
         venue = document["venue"]["exchange"]
-        if native["data"]["exchange"] != venue:
+        broker = _BROKER_HISTORIES.get(venue)
+        if native["data"]["exchange"] != venue and broker is None:
             if venue not in _AUTOMATIC_ACQUISITION_SOURCES:
                 # A broker reads another source's history (KIS: the ``us``
                 # store). Nothing here acquires it unattended yet, and a
@@ -857,13 +877,52 @@ def _refresh_strategy(
                 item if isinstance(item, str) else item["id"] for item in strategy["instruments"]
             )
         timeframes = sorted(requirements.timeframes)
-        delisted = _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
         rows, starts, closes, funding_rows = [], {}, [], []
         pair_ends = {}
         # (pair, timeframe) -> the holes the venue answered for, which the
         # backtest may checkpoint across.
         venue_gaps = {}
-        for pair in pairs:
+        dividend_rows: list[dict] = []
+        store = native["data"]["exchange"]
+        if broker is not None:
+            if timeframes != ["1d"]:
+                raise ValueError(
+                    f"reference-unavailable: venue {venue!r} keeps daily history only, "
+                    f"and this strategy reads {timeframes}"
+                )
+            daily, paid = broker(
+                document,
+                config_root=config_root,
+                data_dir=resolved_data_dir,
+                exchange=store,
+                daily=sorted({*pairs, *requirements.dividends}),
+                dividends=list(requirements.dividends),
+                moment=moment,
+            )
+            step = parse_timeframe("1d")
+            for pair in pairs:
+                coverage_of = daily[pair]
+                rows.append(
+                    {
+                        "pair": pair,
+                        "venue": store,
+                        "timeframe": "1d",
+                        "complete": True,
+                        "first_open": coverage_of.first_open.isoformat(),
+                        "last_open": coverage_of.last_open.isoformat(),
+                        "last_close": (coverage_of.last_open + step).isoformat(),
+                    }
+                )
+                starts[pair] = coverage_of.first_open
+                pair_ends[pair] = coverage_of.last_open + step
+                closes.append(coverage_of.last_open + step)
+            dividend_rows = [asdict(paid[symbol]) for symbol in requirements.dividends]
+        delisted = (
+            set()
+            if broker is not None
+            else _delisted(pairs, primary, data_dir=resolved_data_dir, venue=venue)
+        )
+        for pair in pairs if broker is None else ():
             for timeframe in timeframes:
                 step = parse_timeframe(timeframe)
                 retired = pair in delisted
@@ -960,6 +1019,8 @@ def _refresh_strategy(
             "series": rows,
             "funding": funding_rows,
         }
+        if dividend_rows:
+            coverage["dividends"] = dividend_rows
         if universe:
             coverage["universe"] = universe
         input_fingerprint = _reference_input_fingerprint(coverage, end)
@@ -1008,7 +1069,9 @@ def _refresh_strategy(
             timeframes,
             funded,
             data_dir=resolved_data_dir,
-            venue=venue,
+            venue=store if broker is not None else venue,
+            equity=broker is not None,
+            dividends=requirements.dividends,
         )
         flat_options: dict = {"flat_restart": None, "flat_fallback": None}
         if (

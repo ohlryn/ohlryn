@@ -391,6 +391,16 @@ def _venue_reference(config: LiveRunConfig) -> str:
 _TOKEN_CACHE_NAME: Final = "venue-token.json"
 
 
+def token_cache_path(runtime_directory: Path) -> Path:
+    """Where a token-caching connector keeps its token for the run in this directory.
+
+    Public because a run's own reference refresh signs with the same key and
+    must read the same token rather than mint one beside it.
+    """
+
+    return Path(runtime_directory) / _TOKEN_CACHE_NAME
+
+
 def _token_cache_path(config: LiveRunConfig) -> Path:
     """The file a token-caching connector is offered.
 
@@ -402,7 +412,7 @@ def _token_cache_path(config: LiveRunConfig) -> Path:
     minute.
     """
 
-    return config.runtime.directory / _TOKEN_CACHE_NAME
+    return token_cache_path(config.runtime.directory)
 
 
 def _accepts_token_cache(factory: object) -> bool:
@@ -675,4 +685,4 @@ def _strategy(
     )
 
 
-__all__ = ["LiveComposition", "compose_live_run"]
+__all__ = ["LiveComposition", "compose_live_run", "token_cache_path"]

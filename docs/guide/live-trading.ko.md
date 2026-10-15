@@ -322,6 +322,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `calendar` | 어떤 세션에서 거래할 수 있는가. 기본값 `always_open` |
 | `timeframe` | backtest와 live 실행이 함께 결정 근거로 쓰는 캔들 |
 | `informative_timeframes` | 라이브·Python/Rust 백테스트·후보 검증·Reference가 함께 읽는 보조 봉. 각 frame의 선언된 history budget으로 갱신된다 |
+| `dividends` | 전략이 읽을 현금배당의 종목(거래하지 않아도 됨). 이력을 봇의 키로 읽는 거래소(KIS)의 레퍼런스 갱신이 `stocks/us/dividends/`에 보관한다([KIS 봇이 잇는 미국 주식 이력](data.md#kis-봇이-잇는-미국-주식-이력)) |
 | `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 이만큼 보유하고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
 | `capital_weight` | 계정 지갑 잔고(미실현 손익 제외) 중 이 전략이 진입 크기 기준으로 쓰는 비율. run이 계정을 읽을 때마다(`stream_safety_net_seconds`, 기본 5분) 다시 반영된다 |
 | `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |

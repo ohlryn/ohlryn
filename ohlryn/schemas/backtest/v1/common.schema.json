@@ -136,6 +136,11 @@
           "uniqueItems": true
         },
         "event_timing": {"const": "closed-candle-only"},
+        "dividends": {
+          "type": "array",
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*$"},
+          "uniqueItems": true
+        },
         "data": {
           "type": "object",
           "required": ["exchange"],

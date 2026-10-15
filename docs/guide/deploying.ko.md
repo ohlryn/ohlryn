@@ -230,8 +230,8 @@ SERVER_NAME=trading1
 마진이 없으므로 KIS 봇의 전략 문서는 `account.margin.policy: "cash"`를 적어야 하며 —
 그래서 이들을 검증하는 백테스트도 레버리지 1·숏 금지로 돈다 — 다른 정책은 조립이
 거부한다. `kis`의 `ACCOUNT=paper`는 거부한다. KIS에는 자체 모의투자 계좌가 있고 paper
-장부는 그것을 흉내 내지 않는다. KIS 이력의 무인 획득이 생기기 전까지 KIS 봇의 레퍼런스
-갱신은 호스트에 있던 이력으로 게시하지 않고 `reference-unavailable`로 실패한다
+장부는 그것을 흉내 내지 않는다. KIS 봇의 레퍼런스 갱신은 봇의 키로 자기 이력을 갱신한다.
+레퍼런스 unit이 봇과 같은 환경 파일을 읽고, 봇의 토큰으로 초당 2회 이하만 요청한다
 ([Reference 갱신](#reference-갱신)).
 
 권한은 `0600`으로 둔다. Telegram 변수 세 개가 필요 없는 봇은
@@ -492,10 +492,13 @@ journalctl -u ohlryn-reference-<runtime-id>
 systemctl list-timers 'ohlryn-reference-*'
 ```
 
-실패한 전략이 하나라도 있으면 실행이 exit 1로 끝나고 unit이 failed가 된다. 무인 획득은
-`binance`·`bybit` 이력만 한다. `kis` 봇의 갱신은 KIS 획득이 생기기 전까지 모든 전략이
-`reference-unavailable`로 실패하므로, unit은 오래된 레퍼런스를 새것처럼 보고하지 않고
-failed로 남는다. 알림은
+실패한 전략이 하나라도 있으면 실행이 exit 1로 끝나고 unit이 failed가 된다. `binance`·
+`bybit` 이력은 공개·무인증 원천에서 받는다. `kis` 봇의 이력은 봇의 키로 서명해 KIS에서
+받는다 — 모든 종목의 일봉과, 전략이 `dividends`로 선언한 종목의 현금배당이다
+([KIS 봇이 잇는 미국 주식 이력](data.md#kis-봇이-잇는-미국-주식-이력)). KIS는 일봉만 이으므로
+다른 주기를 읽는 전략은 `reference-unavailable`로 실패하고, 마감 후 한 시간이 지난 최신
+NYSE 세션을 KIS가 아직 게시하지 않았으면 한 세션 모자란 레퍼런스를 게시하지 않고
+실패한다. 알림은
 운영자가 정한다. 예를 들어 `OnFailure=` drop-in으로 자신의 알림 명령을 실행하는
 unit을 띄울 수 있다.
 

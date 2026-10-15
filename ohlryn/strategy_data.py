@@ -13,6 +13,8 @@ from ohlryn.timeframes import parse_timeframe
 
 CLOSED_CANDLE_ONLY = "closed-candle-only"
 _TIMEFRAME = re.compile(r"[1-9][0-9]*[smhdw]\Z")
+#: A ticker as the store files it, the schema's ``dividends`` item pattern.
+_DIVIDEND_SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
 
 
 def strategy_historical_exchange(entry: Mapping[str, Any], *, label: str) -> str | None:
@@ -48,6 +50,11 @@ class StrategyDataRequirements:
     informative_timeframes: tuple[str, ...] = ()
     required_history_bars: Mapping[str, int] | int = 0
     event_timing: str = CLOSED_CANDLE_ONLY
+    #: Symbols whose cash dividends the strategy reads, kept beside their
+    #: daily candles (``stocks/{exchange}/dividends/``) by a run whose venue
+    #: publishes them. Declared by the strategy, because only it knows that a
+    #: yield it computes needs them -- often of a symbol it does not trade.
+    dividends: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         parse_timeframe(self.primary_timeframe)
@@ -78,6 +85,13 @@ class StrategyDataRequirements:
                 "required_history_bars",
             ),
         )
+        if any(
+            type(symbol) is not str or not _DIVIDEND_SYMBOL.fullmatch(symbol)
+            for symbol in self.dividends
+        ):
+            raise ValueError("dividends must name ticker symbols such as 'SPY'")
+        if len(set(self.dividends)) != len(self.dividends):
+            raise ValueError("dividends must not repeat a symbol")
         if self.event_timing != CLOSED_CANDLE_ONLY:
             raise ValueError(
                 f"this driver runs {CLOSED_CANDLE_ONLY!r} strategies; "
@@ -160,9 +174,13 @@ def strategy_data_requirements(
     # Resolved StrategyConfig freezes JSON arrays into tuples.
     if not isinstance(informative, (list, tuple)):
         raise ValueError(f"{label} informative_timeframes must be an array")
+    dividends = entry.get("dividends", [])
+    if not isinstance(dividends, (list, tuple)):
+        raise ValueError(f"{label} dividends must be an array of symbols")
     return StrategyDataRequirements(
         primary_timeframe=primary,
         informative_timeframes=tuple(timeframe(v, "informative_timeframes") for v in informative),
         required_history_bars=entry.get("required_history_bars", 0),
         event_timing=entry.get("event_timing", CLOSED_CANDLE_ONLY),
+        dividends=tuple(dividends),
     )

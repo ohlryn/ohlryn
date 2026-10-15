@@ -40,7 +40,12 @@ from ohlryn.application.live.config import (
     UNOWNED_VENUE_ORDERS_MARK,
     VERIFIED_RUN_ENV,
 )
-from ohlryn.application.live.deploy import BotDeployment, DeployManifest, ServerSettings
+from ohlryn.application.live.deploy import (
+    BotDeployment,
+    DeployManifest,
+    ServerSettings,
+    reference_signs,
+)
 from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.root import OHLRYN_ROOT_ENV, runtime_id
 
@@ -826,7 +831,9 @@ def render_reference_unit(
     produced by exactly that engine and strategy. ``flock`` waits for the host
     lock before the interpreter starts, which is what lets every bot on a host
     share one queue without each keeping a loaded interpreter waiting. It reads
-    only the bot document: a candidate release holds one merged document.
+    only the bot document: a candidate release holds one merged document --
+    and, on a venue whose history is read with the bot's keys (KIS), the bot's
+    environment files, as the bot's own unit loads them.
     """
 
     launcher = release / "bin" / "ohlryn"
@@ -850,7 +857,12 @@ def render_reference_unit(
         runtime_id=runtime_id(bot.name),
         user=f"User={server.service_user}\n",
         release=release.as_posix(),
-        environment=_unit_environment(OHLRYN_ROOT_ENV, server.root.as_posix()),
+        environment=_unit_environment(OHLRYN_ROOT_ENV, server.root.as_posix())
+        + (
+            "".join(f"EnvironmentFile={path.as_posix()}\n" for path in bot.env_files)
+            if reference_signs(bot)
+            else ""
+        ),
         command=command,
     )
 

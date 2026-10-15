@@ -224,6 +224,7 @@ _ENTRY_FIELDS = frozenset(
         "required_history_bars",
         "informative_timeframes",
         "event_timing",
+        "dividends",
         "live",
     }
 )

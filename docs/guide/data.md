@@ -128,6 +128,46 @@ pd.DataFrame({
 Equity files may also include `adjusted_close`. When present, Ohlryn adjusts
 OHLC prices for splits and dividends.
 
+## US equity history a KIS bot keeps
+
+A KIS bot's reference refresh continues the research store with KIS's own data,
+signed with the bot's key. Two files per symbol, both beside the research
+candles:
+
+- `stocks/us/1d/{SYMBOL}.parquet` -- the daily bars. Rows the research download
+  wrote keep their prices and every column they carry; only `adjusted_close` is
+  rewritten. The sessions after them are appended **as traded**
+  (`source` is `kis`), never as adjusted: an adjusted series moves backwards
+  every time a dividend is paid, so appending one would stitch prices adjusted
+  as of different days into one column. `adjusted_close` is rebuilt on every
+  refresh from KIS's own adjustment -- its adjusted close divided by the price
+  that traded, as of that refresh. The research rows' original
+  `adjusted_close` is kept once in `base_adjusted_close` and scaled by that ratio
+  on the last research session, so a refresh repeated never compounds it. That
+  carry is refused where the two sources do not meet cleanly: the last research
+  row already adjusted, or its close and KIS's more than 0.2% apart. A session
+  is appended only once it closed an hour ago, never while it trades.
+- `stocks/us/dividends/{SYMBOL}.parquet` -- the cash dividends of every symbol a
+  strategy declares under `dividends` (it need not trade them; a ticker with a
+  `/` cannot be declared). One row per
+  `ex_date` and `kind` (`regular`, `special`), with `amount` per share in
+  `currency`, `record_date`, `pay_date`, `announced_date`, `confirmed` and
+  `observed_at`.
+
+KIS states a dividend's amount only around its payment, weeks after it went ex.
+Until then the dividend is a row of kind `pending`: its dates, no `amount`, not
+`confirmed`. A strategy summing a trailing year of dividends can therefore tell
+"no dividend" from "a dividend whose amount is not known yet", and decide what
+to do about the second. A confirmed dividend is never removed by a later read;
+a restated amount replaces it. `observed_at` is when the row's current amount was
+first seen, which is what a point-in-time reader keys on. Dividends are read
+from T+1 settlement (2024-05-28) on, when the record date KIS states became the
+ex-date.
+
+```jsonc
+{"id": "income", "timeframe": "1d", "instruments": ["AAPL"], "dividends": ["AAPL"]}
+```
+
 ## The run window
 
 Set `data.start` and `data.end` if you want a smaller date range. If omitted,

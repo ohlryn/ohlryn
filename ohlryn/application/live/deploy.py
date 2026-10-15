@@ -75,6 +75,11 @@ class DeployVenue:
     account_label: str
     #: Carried into the document only when the file states a value.
     optional_credentials: tuple[tuple[str, str], ...] = ()
+    #: Whether this bot's reference refresh signs with its keys. A crypto
+    #: venue's history is public and its refresh never sees them; a broker's is
+    #: not (``ohlryn.application.reference.broker``), so its refresh unit
+    #: loads the bot's environment file as the bot's own unit does.
+    reference_signs: bool = False
 
     @property
     def credential_envs(self) -> tuple[str, ...]:
@@ -118,6 +123,7 @@ DEPLOY_VENUES: Mapping[str, DeployVenue] = {
         # The execution-notice stream's login. An accelerator: without it the
         # bot learns fills by polling, so a file that leaves it out still deploys.
         optional_credentials=(("hts_id_env", "KIS_HTS_ID"),),
+        reference_signs=True,
     ),
 }
 
@@ -573,6 +579,19 @@ def deploy_account(environment: Mapping[str, str], path: Path | None, exchange: 
             f"{exchange}: the paper book does not simulate it"
         )
     return account
+
+
+def reference_signs(bot: BotDeployment) -> bool:
+    """Whether this bot's reference refresh needs the keys its environment file holds."""
+
+    if bot.environment_file is None:
+        return False
+    # Read, not validated: whether ``EXCHANGE`` is stated and supported is the
+    # plan's check (``deploy_exchange``), and rendering a unit must not become
+    # a second place that refuses a file.
+    exchange = read_deploy_environment(bot.environment_file).get(EXCHANGE_ENV, "")
+    venue = DEPLOY_VENUES.get(exchange.strip().lower())
+    return venue is not None and venue.reference_signs
 
 
 def read_deploy_environment(path: Path | None) -> dict[str, str]:

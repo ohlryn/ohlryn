@@ -108,6 +108,9 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         # send the author back to keeping two of them.
         "informative_timeframes",
         "event_timing",
+        # The dividends a strategy reads from the store; kept current by a
+        # live run's reference refresh and read by the strategy itself.
+        "dividends",
         "margin",
         "safety_limits",
         "verified_run",

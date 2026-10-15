@@ -1226,6 +1226,34 @@ def test_reference_service_runs_the_release_under_the_host_lock(tmp_path: Path) 
     assert "WantedBy=timers.target" in timer
 
 
+@pytest.mark.parametrize(
+    ("exchange", "signs"), [("kis", True), ("KIS", True), ("binance", False), (None, False)]
+)
+def test_a_reference_service_loads_the_bots_keys_only_where_its_history_needs_them(
+    tmp_path: Path, exchange: str | None, signs: bool
+) -> None:
+    """A broker's history is read with the bot's key; a crypto venue's is public."""
+
+    from pathlib import PurePosixPath
+
+    from ohlryn.application.live.rollout import render_reference_unit
+
+    manifest = _manifest(tmp_path, tmp_path / "store")
+    bot = manifest.bot("bot_a")
+    if exchange is not None:
+        bot.environment_file.write_text(f"EXCHANGE={exchange}\nKIS_APP_KEY=x\n", encoding="utf-8")
+
+    service = render_reference_unit(
+        manifest.server("prod"),
+        bot,
+        release=PurePosixPath("/srv/ohlryn/releases/abc"),
+        config_document="bot.json",
+    )
+
+    (env_file,) = bot.env_files
+    assert (f"EnvironmentFile={env_file.as_posix()}\n" in service) is signs
+
+
 def test_reference_service_command_parses_as_the_refresh_command(tmp_path: Path) -> None:
     """Read the service's own command back through the CLI parser: a flag the
     command does not accept would fail on the host, every 15 minutes, unseen."""

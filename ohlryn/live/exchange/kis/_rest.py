@@ -36,6 +36,7 @@ import hashlib
 import json
 import logging
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, ROUND_HALF_UP, Decimal
 from enum import StrEnum
@@ -137,6 +138,20 @@ _LIMIT_ORDER_DIVISION: Final = "00"
 _CANCEL_DIVISION: Final = "02"
 _CURRENT_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/price"
 _DAILY_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/dailyprice"
+_PERIOD_RIGHTS_PATH: Final = "/uapi/overseas-price/v1/quotations/period-rights"
+_PERIOD_RIGHTS_TR_ID: Final = "CTRGT011R"
+_RIGHTS_SUMMARY_PATH: Final = "/uapi/overseas-price/v1/quotations/rights-by-ice"
+_RIGHTS_SUMMARY_TR_ID: Final = "HHDFS78330900"
+#: The rights-summary title of a cash dividend, as the venue spells it.
+_CASH_DIVIDEND_TITLE: Final = "현금배당"
+#: The rights types that pay cash per share: an ordinary dividend and a
+#: special one. The venue's other rights -- splits, mergers, subscriptions --
+#: are not read here.
+_DIVIDEND_RIGHTS: Final = {"03": "regular", "75": "special"}
+#: US settlement moved to T+1 on this day, and from it an ordinary dividend's
+#: ex-date is its record date -- the only date the period-rights read states.
+#: Before it the ex-date was a business day earlier, which this read cannot say.
+_T_PLUS_ONE: Final = date(2024, 5, 28)
 _MINUTE_PRICE_PATH: Final = "/uapi/overseas-price/v1/quotations/inquire-time-itemchartprice"
 
 #: KIS spells a minute timeframe as a count of minutes.
@@ -181,6 +196,38 @@ _SELL_BUY_CODES: Final = {"01": OrderSide.SELL, _BUY_CODE: OrderSide.BUY}
 #: long-listed name keeps the probe from being the thing that breaks, and a
 #: master that no longer lists it falls back to one that exists.
 _BUYING_POWER_PROBE: Final = "AAPL"
+
+
+@dataclass(frozen=True, slots=True)
+class KisDividend:
+    """One confirmed cash distribution per share, as the venue's rights read states it.
+
+    ``ex_date`` is the record date the venue reports, which is the ex-date
+    under T+1 settlement -- the only regime this is read for (see
+    `KisUsStockClient.fetch_dividends`).
+    """
+
+    symbol: str
+    kind: str
+    ex_date: date
+    amount: Decimal
+    currency: str
+
+
+@dataclass(frozen=True, slots=True)
+class KisDividendAnnouncement:
+    """A cash dividend as announced: its dates, before the venue states an amount.
+
+    The period-rights read that carries the amount lists a dividend only around
+    its payment, weeks after it went ex. This is how a reader knows, in that
+    gap, that a dividend exists whose amount it does not have yet.
+    """
+
+    symbol: str
+    ex_date: date
+    record_date: date | None
+    pay_date: date | None
+    announced_date: date | None
 
 
 class KisEnvironment(StrEnum):
@@ -332,6 +379,7 @@ class KisUsStockClient(IExchange):
         testnet: bool = False,
         token_cache_path: Path | None = None,
         clock: PacingClock | None = None,
+        calls_per_second: int | None = None,
     ) -> None:
         for name, value in (
             ("app_key", app_key),
@@ -367,12 +415,20 @@ class KisUsStockClient(IExchange):
         # The per-second budget and the backoff after a rate refusal both wait
         # on this clock, so a test can let a second pass without spending one.
         self._clock = clock or SYSTEM_PACING_CLOCK
+        ceiling = (
+            _REAL_CALLS_PER_SECOND
+            if self.environment is KisEnvironment.REAL
+            else _DEMO_CALLS_PER_SECOND
+        )
+        if calls_per_second is not None and (
+            type(calls_per_second) is not int or calls_per_second < 1
+        ):
+            raise ValueError("calls_per_second must be a positive integer")
+        # Only ever lower: a process sharing an account's key with its live bot
+        # (a reference refresh) takes a slice of the account's budget, never
+        # more than the account has.
         self.rate_limiter = AsyncRateLimiter(
-            max_calls=(
-                _REAL_CALLS_PER_SECOND
-                if self.environment is KisEnvironment.REAL
-                else _DEMO_CALLS_PER_SECOND
-            ),
+            max_calls=ceiling if calls_per_second is None else min(ceiling, calls_per_second),
             period=1.0,
             clock=self._clock,
         )
@@ -1051,8 +1107,126 @@ class KisUsStockClient(IExchange):
         window = [candle for candle in ordered if candle["date"] >= since][:limit]
         return pd.DataFrame(window, columns=columns)
 
+    async def fetch_daily_history(
+        self, symbol: str, *, since: datetime, adjusted: bool
+    ) -> list[dict[str, Any]]:
+        """Every daily bar from the session ``since`` falls in, oldest first.
+
+        ``adjusted=False`` is the price that traded that day; ``True`` is the
+        same bar split- and dividend-adjusted as of today, the series
+        `fetch_ohlcv` serves. A caller that keeps history keeps the first and
+        derives the second from the two together, because the adjusted series
+        moves backwards every time a dividend is paid.
+
+        Empty when the venue holds nothing from ``since``.
+        """
+
+        if since.tzinfo is None or since.utcoffset() is None:
+            raise ValueError("since must be timezone-aware")
+        instrument = self._instrument(symbol)
+        candles = await self._collect_daily(instrument, limit=1, since=since, adjusted=adjusted)
+        return [candles[key] for key in sorted(candles) if key >= since]
+
+    async def fetch_dividends(self, symbol: str, *, start: date, end: date) -> list[KisDividend]:
+        """The confirmed cash dividends whose ex-date falls in ``[start, end]``.
+
+        Read from the period-rights inquiry, which matches its product number
+        as a prefix -- ``SPY`` answers ``SPYI`` and ``SPYD`` too -- so rows are
+        kept by exact symbol. A dividend the venue still marks as expected
+        (``dfnt_yn`` not ``Y``) may change and is left out.
+
+        ``start`` may not precede T+1 settlement (2024-05-28): before it the
+        ex-date was a business day earlier than the record date this read
+        states, and a dividend placed on the wrong side of an ex-date is worse
+        than one not read.
+        """
+
+        if start < _T_PLUS_ONE:
+            raise ValueError(
+                f"kis dividends are read from {_T_PLUS_ONE.isoformat()}, when the record date "
+                "it states became the ex-date"
+            )
+        if end < start:
+            raise ValueError("dividend window ends before it starts")
+        instrument = self._instrument(symbol)
+        dividends: dict[tuple[str, date], KisDividend] = {}
+        for code, kind in _DIVIDEND_RIGHTS.items():
+            params = {
+                "RGHT_TYPE_CD": code,
+                # Local record date: the date a US dividend is stated against.
+                "INQR_DVSN_CD": "02",
+                "INQR_STRT_DT": start.strftime("%Y%m%d"),
+                "INQR_END_DT": end.strftime("%Y%m%d"),
+                "PDNO": instrument.symbol,
+                "PRDT_TYPE_CD": "",
+                "CTX_AREA_NK50": "",
+                "CTX_AREA_FK50": "",
+            }
+            tr_cont = ""
+            for _ in range(_MAX_ACCOUNT_PAGES):
+                data, continuation = await self._request(
+                    _PERIOD_RIGHTS_PATH, _PERIOD_RIGHTS_TR_ID, params=params, tr_cont=tr_cont
+                )
+                for row in _rows(data, "output"):
+                    dividend = _dividend(row, instrument.symbol, kind)
+                    if dividend is not None and start <= dividend.ex_date <= end:
+                        dividends[(kind, dividend.ex_date)] = dividend
+                if continuation not in _CONTINUES:
+                    break
+                params["CTX_AREA_NK50"] = str(data.get("ctx_area_nk50", "")).strip()
+                params["CTX_AREA_FK50"] = str(data.get("ctx_area_fk50", "")).strip()
+                tr_cont = "N"
+            else:
+                raise LiveError(
+                    f"kis kept offering more pages of rights than {_MAX_ACCOUNT_PAGES} allows"
+                )
+        return sorted(dividends.values(), key=lambda item: (item.ex_date, item.kind))
+
+    async def fetch_dividend_announcements(
+        self, symbol: str, *, start: date, end: date
+    ) -> list[KisDividendAnnouncement]:
+        """The cash dividends announced for ``symbol`` whose ex-date falls in ``[start, end]``.
+
+        From the rights summary, which states the dates and no amount. One
+        request: the summary is not paged.
+        """
+
+        if end < start:
+            raise ValueError("dividend window ends before it starts")
+        instrument = self._instrument(symbol)
+        data, _continuation = await self._request(
+            _RIGHTS_SUMMARY_PATH,
+            _RIGHTS_SUMMARY_TR_ID,
+            params={
+                "NCOD": "US",
+                "SYMB": instrument.symbol,
+                "ST_YMD": start.strftime("%Y%m%d"),
+                "ED_YMD": end.strftime("%Y%m%d"),
+            },
+        )
+        announced: dict[date, KisDividendAnnouncement] = {}
+        for row in _rows(data, "output1"):
+            if str(row.get("ca_title", "")).strip() != _CASH_DIVIDEND_TITLE:
+                continue
+            ex_date = _venue_date(row.get("div_lock_dt"))
+            if ex_date is None or not start <= ex_date <= end:
+                continue
+            announced[ex_date] = KisDividendAnnouncement(
+                symbol=instrument.symbol,
+                ex_date=ex_date,
+                record_date=_venue_date(row.get("record_dt")),
+                pay_date=_venue_date(row.get("pay_dt")),
+                announced_date=_venue_date(row.get("anno_dt")),
+            )
+        return [announced[key] for key in sorted(announced)]
+
     async def _collect_daily(
-        self, instrument: KisInstrument, *, limit: int, since: datetime | None
+        self,
+        instrument: KisInstrument,
+        *,
+        limit: int,
+        since: datetime | None,
+        adjusted: bool = True,
     ) -> dict[datetime, dict[str, Any]]:
         """Walk daily pages backwards from the latest, oldest cursor first."""
 
@@ -1070,10 +1244,11 @@ class KisUsStockClient(IExchange):
                     # too but are not timeframes Ohlryn spells.
                     "GUBN": "0",
                     "BYMD": cursor.strftime("%Y%m%d") if cursor else "",
-                    # Split- and dividend-adjusted, so a live read and a stored
-                    # history describe the same instrument across a corporate
-                    # action instead of disagreeing by the split factor.
-                    "MODP": "1",
+                    # Split- and dividend-adjusted by default, so a live read
+                    # and a stored history describe the same instrument across
+                    # a corporate action instead of disagreeing by the split
+                    # factor. ``0`` is the price that traded.
+                    "MODP": "1" if adjusted else "0",
                     "KEYB": "",
                 },
             )
@@ -1676,6 +1851,44 @@ class KisUsStockClient(IExchange):
         raise UnsupportedOperation("kis publishes order-level fill totals, not an execution ledger")
 
 
+def _venue_date(value: Any) -> date | None:
+    """A ``YYYYMMDD`` the venue states, or None where it states none."""
+
+    text = str(value or "").strip()
+    if len(text) != 8 or not text.isdigit():
+        return None
+    return datetime.strptime(text, "%Y%m%d").date()
+
+
+def _dividend(row: Mapping[str, Any], symbol: str, kind: str) -> KisDividend | None:
+    """One period-rights row as a confirmed dividend of exactly ``symbol``, or None."""
+
+    if str(row.get("pdno", "")).strip() != symbol:
+        return None
+    if str(row.get("dfnt_yn", "")).strip().upper() != "Y":
+        return None
+    # A confirmed dividend of this symbol that cannot be read is a failure, not
+    # an absence: dropped, it would read as "no dividend" to the strategy.
+    ex_date = _venue_date(row.get("acpl_bass_dt"))
+    try:
+        # Per share in the trading currency; ``cash_alct_rt`` is the same
+        # figure as a percentage of one unit.
+        amount = Decimal(str(row.get("alct_frcr_unpr", "")).strip())
+    except ArithmeticError:
+        amount = Decimal("NaN")
+    if ex_date is None or not amount.is_finite() or amount <= 0:
+        raise LiveError(
+            f"kis stated a confirmed {kind} dividend of {symbol} it did not date or price"
+        )
+    return KisDividend(
+        symbol=symbol,
+        kind=kind,
+        ex_date=ex_date,
+        amount=amount,
+        currency=str(row.get("crcy_cd") or "").strip() or "USD",
+    )
+
+
 def _window_is_covered(
     candles: Mapping[datetime, Any], *, since: datetime | None, limit: int
 ) -> bool:
@@ -1898,4 +2111,10 @@ def _history_status(
     return OrderStatus.PENDING
 
 
-__all__ = ["KisEnvironment", "KisUsStockClient", "require_aiohttp"]
+__all__ = [
+    "KisDividend",
+    "KisDividendAnnouncement",
+    "KisEnvironment",
+    "KisUsStockClient",
+    "require_aiohttp",
+]

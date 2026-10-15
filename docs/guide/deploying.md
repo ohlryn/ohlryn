@@ -258,10 +258,10 @@ connector's to declare: KIS has no margin, so a KIS bot's strategy documents
 must state `account.margin.policy: "cash"` -- which also holds them to leverage
 1 and no shorts in the backtest that verifies them -- and assembly refuses any
 other policy. `ACCOUNT=paper` is refused for `kis`; KIS has its own rehearsal
-account, which the paper book does not simulate. Until KIS history is acquired
-unattended, a KIS bot's reference refresh fails with `reference-unavailable`
-rather than publishing whatever history the host holds
-([Keep references fresh](#keep-references-fresh)).
+account, which the paper book does not simulate. A KIS bot's reference refresh
+keeps its own history current with the bot's key: its reference unit loads the
+same environment file as the bot, and reads with the bot's token and at most two
+requests a second ([Keep references fresh](#keep-references-fresh)).
 
 Use mode `0600`. Set `notifications = "none"` for a bot that should not require
 the three Telegram variables. Ohlryn hashes the API key (for `kis`, the
@@ -568,10 +568,15 @@ journalctl -u ohlryn-reference-<runtime-id>
 systemctl list-timers 'ohlryn-reference-*'
 ```
 
-A failed strategy makes the run exit 1 and the unit fail. Only `binance` and
-`bybit` history is acquired unattended; a `kis` bot's refresh fails every
-strategy with `reference-unavailable` until KIS acquisition exists, so its unit
-stays failed rather than reporting a stale reference as fresh. Alerting is up to the
+A failed strategy makes the run exit 1 and the unit fail. `binance` and `bybit`
+history comes from their public, unauthenticated sources. A `kis` bot's comes
+from KIS itself, signed with the bot's key: the daily bars of every instrument,
+and the cash dividends of every symbol a strategy declares under `dividends`
+([US equity history a KIS bot keeps](data.md#us-equity-history-a-kis-bot-keeps)).
+KIS keeps daily history only, so a strategy reading any other timeframe fails
+with `reference-unavailable`; and until KIS has published the newest NYSE
+session closed an hour ago, the refresh fails rather than publishing a reference
+a session short. Alerting is up to the
 operator; one way is an `OnFailure=` drop-in that starts a unit running your
 own alerting command.
 

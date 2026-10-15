@@ -334,6 +334,7 @@ Both modes read it. The following is one entry, not a standalone config:
 | `timeframe` | The candles both backtest and live execution decide on |
 | `required_history_bars` | Closed candles the strategy reads before it decides. Live execution keeps this many; a backtest that starts after its data begins loads at least this many first. A scalar applies to every declared timeframe; a map states the primary and each informative timeframe exactly once |
 | `informative_timeframes` | Informative candles shared by live, Python/Rust backtests, candidate verification and Reference. Each is refreshed at its declared history budget |
+| `dividends` | Symbols whose cash dividends the strategy reads (it need not trade them). Kept under `stocks/us/dividends/` by the reference refresh of a venue whose history is read with the bot's key (KIS) ([US equity history a KIS bot keeps](data.md#us-equity-history-a-kis-bot-keeps)) |
 | `capital_weight` | Fraction of the account's wallet balance (unrealized profit excluded) this strategy sizes against; re-read with the account every `stream_safety_net_seconds` (5 minutes by default) |
 | `live.safety_limits.max_notional` | Refuse an exposure-increasing order whose notional is over this deployment ceiling |
 | `live.safety_limits.max_open_positions` | Refuse an order that would open another strategy position beyond this deployment ceiling |

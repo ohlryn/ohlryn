@@ -737,6 +737,11 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
             "an empty history map",
             strategy(required_history_bars={}),
         ),
+        ("dividends that are not a list", strategy(dividends="SPY")),
+        ("dividends naming a symbol twice", strategy(dividends=["SPY", "SPY"])),
+        ("dividends naming no symbol", strategy(dividends=[""])),
+        ("dividends naming no ticker", strategy(dividends=["S P Y"])),
+        ("dividends naming a path", strategy(dividends=["A/../x"])),
         *(
             (
                 f"portfolio limit orders stating {stated}",
@@ -1017,3 +1022,17 @@ def test_portfolio_limit_steps_must_widen(tmp_path: Path, steps) -> None:
     path.write_text(json.dumps(document), encoding="utf-8")
     with pytest.raises(LiveConfigError, match="offset_steps_bps must be a non-empty list"):
         load_live_run_config(path)
+
+
+def test_a_strategys_dividends_load_in_both_modes(tmp_path: Path) -> None:
+    from ohlryn.config import load_backtest_spec
+
+    document = _example_document()
+    document["strategies"][0]["dividends"] = ["SPY"]
+    assert _validator("live", "v1", "bot-config.schema.json").is_valid(document)
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    (strategy,) = load_live_run_config(path).strategies
+    assert strategy.requirements.dividends == ("SPY",)
+    load_backtest_spec(json.dumps(document))
