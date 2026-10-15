@@ -8,18 +8,18 @@
     "history_start_ms": 1763625600000
    },
    "informative_timeframes": [],
-   "name": "nothing_stated_takes_the_floor",
+   "name": "nothing_stated_takes_the_default",
    "required_history_bars": 0,
    "start_ms": 1767225600000,
    "timeframe": "1h"
   },
   {
    "expected": {
-    "budget": [["1h",1000]],
-    "history_start_ms": 1763625600000
+    "budget": [["1h",400]],
+    "history_start_ms": 1765785600000
    },
    "informative_timeframes": [],
-   "name": "a_setting_under_the_floor_takes_the_floor",
+   "name": "a_setting_under_the_default_is_the_budget",
    "required_history_bars": 400,
    "start_ms": 1767225600000,
    "timeframe": "1h"
@@ -30,7 +30,7 @@
     "history_start_ms": 1761825600000
    },
    "informative_timeframes": [],
-   "name": "a_setting_over_the_floor_is_the_budget",
+   "name": "a_setting_over_the_default_is_the_budget",
    "required_history_bars": 1500,
    "start_ms": 1767225600000,
    "timeframe": "1h"
@@ -67,7 +67,7 @@
     "history_start_ms": 1752825600000
    },
    "informative_timeframes": ["1h","4h"],
-   "name": "an_informative_floor_reaching_past_the_primary",
+   "name": "an_informative_budget_reaching_past_the_primary",
    "required_history_bars": {
     "15m": 6000,
     "1h": 1000,
@@ -75,6 +75,35 @@
    },
    "start_ms": 1767225600000,
    "timeframe": "15m"
+  },
+  {
+   "expected": {
+    "budget": [["1h",200],["4h",150],["1d",80]],
+    "history_start_ms": 1760313600000
+   },
+   "informative_timeframes": ["4h","1d"],
+   "name": "small_declarations_on_every_timeframe_are_each_budget",
+   "required_history_bars": {
+    "1d": 80,
+    "1h": 200,
+    "4h": 150
+   },
+   "start_ms": 1767225600000,
+   "timeframe": "1h"
+  },
+  {
+   "expected": {
+    "budget": [["1h",80],["4h",1000]],
+    "history_start_ms": 1752825600000
+   },
+   "informative_timeframes": ["4h"],
+   "name": "a_timeframe_stating_nothing_takes_the_default",
+   "required_history_bars": {
+    "1h": 80,
+    "4h": 0
+   },
+   "start_ms": 1767225600000,
+   "timeframe": "1h"
   },
   {
    "expected": {

@@ -395,7 +395,10 @@ def _located(config_root: Path, declared: object, label: str) -> Path:
 
 
 def declared_history_bars(payload: Mapping[str, Any]) -> dict[str, int]:
-    """Declared history targets, before the common 1000-bar floor."""
+    """Declared history targets as stated: 0 where nothing is declared.
+
+    ``resolve_warmup_budget`` turns that 0 into the default it loads.
+    """
     try:
         return dict(strategy_data_requirements(payload).required_history_bars)
     except ValueError as exc:

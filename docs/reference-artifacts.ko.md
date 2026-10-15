@@ -149,7 +149,7 @@ audit projection에는 전체 JSON 문자열 할당이 남아 있다. Native cap
 이 projection을 사용하지 않는다. 불일치 latch는 발행 전에 기록하고, 새로 latch된 결과도
 쓸 수 없는 continuation을 저장하지 않는다.
 
-Resume의 지표 준비는 timeframe별 선언 budget `max(1000, required_history_bars)`와
+Resume의 지표 준비는 timeframe별 선언 budget `required_history_bars`(선언이 없으면 1000)와
 새 봉만 사용한다. 기존 raw 입력 검증은 series별로 따로 scan하고 runtime에 필요한
 window만 보관한다. 저장한 `warmup_boundary_v1` digest로 cursor의 마지막 지표·신호
 행을 검증하고 불일치는 full로 돌아간다. 기존 analyzed 근거는 원래 전체 prefix 검증으로
@@ -264,7 +264,7 @@ Refresh마다 다른 output stem으로 새 발행 디렉터리를 사용해 cade
 
 자체 checkpoint가 없는 전략은 새 데이터가 들어오면 이 지점에서 재시작한다. 새
 엔진과 새 전략 인스턴스가 `timestamp`부터 `equity`를 현금으로 삼아 실행하고, 그 앞의
-warmup(`max(1000, required_history_bars)`)을 먼저 읽는다. 무포지션
+warmup(`required_history_bars`, 선언이 없으면 1000)을 먼저 읽는다. 무포지션
 시점까지 발행한 결과는 그대로 두고 그 뒤에 이번 실행의 거래를 주문 번호를 이어서
 붙이며, drawdown은 이어 붙인 곡선 전체로 다시 계산한다. 로그는
 `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`다. 무포지션 시점이 없거나

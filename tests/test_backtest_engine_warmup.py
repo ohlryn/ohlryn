@@ -32,7 +32,7 @@ def test_the_history_setting_hands_the_strategy_history_from_before_the_run():
     # Indicators need candles the run window does not contain. What matters is
     # that the strategy receives them, not that a field was assigned: the run
     # itself still begins where it says, and still trades from there. Above the
-    # default so the setting, and not the floor, is what reached that far.
+    # default so the setting, and not the default, is what reached that far.
     engine = _build(
         _RecordingStrategy,
         [100.0] * 1510,
@@ -47,6 +47,34 @@ def test_the_history_setting_hands_the_strategy_history_from_before_the_run():
     # The extra history is for computing on, not for trading over: the recorded
     # timeline still opens at the run's own start.
     assert equity.index[0].to_pydatetime() == _EPOCH
+
+
+def test_a_setting_under_the_default_is_the_history_served():
+    # A declaration is the target as stated. The candles reach back past it,
+    # and the default 1000 would reach further still; neither is served.
+    engine = _build(
+        _RecordingStrategy,
+        [100.0] * 1210,
+        frame_start_offset=-1204,
+        strategy_runs=[_run_asking(80)],
+    )
+    engine.run()
+    strategy = engine.strategy_map[(_PAIR, "example")]
+
+    assert min(strategy.seen_first) == _EPOCH - timedelta(hours=80)
+
+
+def test_nothing_declared_is_served_the_default():
+    engine = _build(
+        _RecordingStrategy,
+        [100.0] * 1210,
+        frame_start_offset=-1204,
+        strategy_runs=[_run_asking(0)],
+    )
+    engine.run()
+    strategy = engine.strategy_map[(_PAIR, "example")]
+
+    assert min(strategy.seen_first) == _EPOCH - timedelta(hours=1000)
 
 
 def test_default_warmup_accepts_a_normal_leading_shortfall():

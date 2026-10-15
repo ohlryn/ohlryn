@@ -275,6 +275,29 @@ def test_the_doctor_reports_each_timeframe_history_budget(tmp_path: Path, capsys
     ) in capsys.readouterr().out
 
 
+def test_the_doctor_reports_the_default_for_a_timeframe_declaring_nothing(
+    tmp_path: Path, capsys
+) -> None:
+    """A timeframe stating 0 loads the default, and the report says so."""
+
+    config = _run_config(
+        tmp_path,
+        orders=False,
+        data_requirements={
+            "primary_timeframe": TIMEFRAME,
+            "informative_timeframes": ["4h"],
+            "required_history_bars": {TIMEFRAME: 64, "4h": 0},
+            "event_timing": "closed-candle-only",
+        },
+    )
+
+    assert main(["live", "doctor", "--config", str(config)]) == 0
+
+    assert (
+        "candles 1h, informative 4h, history 1h=64 bars, 4h=1000 bars, closed-candle-only"
+    ) in capsys.readouterr().out
+
+
 def test_the_backtest_and_the_live_run_read_the_same_declaration(tmp_path: Path) -> None:
     """Neither mode restates the other's half of one strategy's meaning."""
 

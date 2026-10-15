@@ -109,6 +109,30 @@ def test_the_guide_run_agrees_with_python_record_for_record(installed, tmp_path)
                 assert json.load(response)["data"]
 
 
+def test_a_declaration_under_the_default_is_the_history_both_engines_read(installed, tmp_path):
+    # 30 daily bars before a March start reach back to January 30th. The
+    # default 1000 would reach before the first candle and read all of them.
+    document = _document()
+    document["data"]["start"] = "2026-03-01T00:00:00Z"
+    for entry in document["strategies"]:
+        entry["required_history_bars"] = 30
+    python = _run(document, tmp_path / "python", "python")
+    native = _run(document, tmp_path / "rust", "rust")
+
+    starts = {
+        datetime.fromisoformat(entry["window"]["history_start"])
+        for entry in native.manifest.price_inputs
+    }
+    assert starts == {datetime(2026, 1, 30, tzinfo=UTC)}
+    for name in ("trades", "equity"):
+        actual = getattr(native, name).records
+        expected = getattr(python, name).records
+        assert len(actual) == len(expected), name
+        for left, right in zip(actual, expected, strict=True):
+            assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8), name
+    assert native.manifest.series_fingerprints == python.manifest.series_fingerprints
+
+
 def test_research_candidates_from_one_input_equal_separate_runs(installed, tmp_path):
     document = _document()
     perp = copy.deepcopy(document["strategies"][1])

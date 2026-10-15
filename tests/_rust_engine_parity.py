@@ -817,9 +817,9 @@ class HistoryCase:
 
 
 HISTORY_CASES: tuple[HistoryCase, ...] = (
-    HistoryCase("nothing_stated_takes_the_floor", "1h", (), 0),
-    HistoryCase("a_setting_under_the_floor_takes_the_floor", "1h", (), 400),
-    HistoryCase("a_setting_over_the_floor_is_the_budget", "1h", (), 1500),
+    HistoryCase("nothing_stated_takes_the_default", "1h", (), 0),
+    HistoryCase("a_setting_under_the_default_is_the_budget", "1h", (), 400),
+    HistoryCase("a_setting_over_the_default_is_the_budget", "1h", (), 1500),
     HistoryCase("counted_in_bars_of_the_primary_timeframe", "15m", (), 6000),
     HistoryCase(
         "the_deepest_primary_over_its_informatives",
@@ -828,10 +828,22 @@ HISTORY_CASES: tuple[HistoryCase, ...] = (
         {"15m": 20000, "1h": 1000, "4h": 1000},
     ),
     HistoryCase(
-        "an_informative_floor_reaching_past_the_primary",
+        "an_informative_budget_reaching_past_the_primary",
         "15m",
         ("1h", "4h"),
         {"15m": 6000, "1h": 1000, "4h": 1000},
+    ),
+    HistoryCase(
+        "small_declarations_on_every_timeframe_are_each_budget",
+        "1h",
+        ("4h", "1d"),
+        {"1h": 200, "4h": 150, "1d": 80},
+    ),
+    HistoryCase(
+        "a_timeframe_stating_nothing_takes_the_default",
+        "1h",
+        ("4h",),
+        {"1h": 80, "4h": 0},
     ),
     HistoryCase("a_scalar_applies_to_every_timeframe_read", "15m", ("1h",), 2000),
 )

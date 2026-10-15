@@ -66,9 +66,14 @@ The source-compatible base class exposes these class attributes:
 
 The history a strategy needs before the requested range is not a class
 attribute. It is the strategy's `required_history_bars` setting, stated beside
-`timeframe` in its config, and the engine loads
-`max(1000, required_history_bars[timeframe])` bars of every timeframe the
-strategy reads. The class attribute `warmup_bars` is retired: it used to be
+`timeframe` in its config, and the engine loads at least
+`required_history_bars[timeframe]` bars of every timeframe the strategy reads
+-- exactly that many live and on resume; a full backtest reads one shared
+source from the deepest start any timeframe or strategy asks for.
+Only a timeframe that declares nothing -- no setting, or 0 -- gets the default
+1000. A small declaration is taken at its word: an exponential average seeded
+on 80 bars is not the one seeded on a thousand, so declare the history the
+indicators actually need. The class attribute `warmup_bars` is retired: it used to be
 read beside the setting, so the same budget was written twice, once in code
 that did not change when the parameters it followed from did. A strategy that
 still declares it -- on the class, a base, or the instance -- is refused by

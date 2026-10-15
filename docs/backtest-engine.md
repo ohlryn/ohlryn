@@ -345,22 +345,38 @@ This is not live-state recovery. V1 also declines checkpoints for undeclared can
 series such as open interest and taker volume. WFA supports only the existing precomputed `parameter_schedule`; its
 selection is recomputed at the cursor without replaying trading callbacks.
 
-`ohlryn.warmup.DEFAULT_WARMUP_BARS` is 1000. `resolve_warmup_budget()` returns
-`max(1000, required_history_bars[timeframe])`: the strategy's setting is the only
-input, and a strategy class declaring the retired `warmup_bars` is refused.
-Scalar requirements apply to all declared timeframes. Full, live, resume, the
-Rust crate's `Backtester::history_start` and the walk-forward window plan use
-this resolver or its value; live retains its extra slot for an unfinished candle. Session-bound
+`resolve_warmup_budget()` returns `required_history_bars[timeframe]` as
+declared. A timeframe that declares nothing -- the setting is absent, or states
+0 for it -- gets `ohlryn.warmup.DEFAULT_WARMUP_BARS`, 1000. A declaration is
+never raised toward the default: a strategy declaring 80 daily bars asks for 80.
+A full backtest loads one shared source from the deepest start any strategy or
+timeframe asks for, so a series can arrive with more history than it declared;
+live fetches and resume prepares the declared count per timeframe.
+The strategy's setting is the only input, and a strategy class declaring the
+retired `warmup_bars` is refused. Scalar requirements apply to all declared
+timeframes. Full, live, resume and the
+Rust crate's `Backtester::history_start` use this resolver; live retains its
+extra slot for an unfinished candle. The walk-forward window plan must reserve
+the declared value itself, so a strategy declaring nothing is planned with 0
+while each window's run asks for the default 1000. Every train and test run
+that starts fewer than 1000 bars after the data begins then opens on a leading
+shortfall -- on a daily timeframe, many windows, each warmed up differently.
+Declare the history to plan it. Session-bound
 backtests request trading bars across closures. A young series with fewer bars is
 valid; evidence reports target/available counts, first/last timestamps and
 `leading_shortfall` rather than refusing the run.
 
 New checkpoints mark analyzed evidence as `warmup_boundary_v1`. Resume prepares
-only the last `max(1000, required_history_bars[timeframe])` observed candles at or
+only the last `required_history_bars[timeframe]` (or 1000 where nothing is declared) observed candles at or
 before the checkpoint, plus appended data, for each declared timeframe and
 strategy calendar. Each strategy gets its own budget even when a source is
 shared. Original row labels and the global event ordinal are retained; warmup
 feeds indicators but only events after the checkpoint execute trading callbacks.
+An indicator whose value depends on where it started -- an exponential average,
+or a rolling sum whose rounding carries its start -- can differ at the cursor
+when its window is shorter than its memory. The boundary check then fails and
+the resume runs full: the result is the full run's, only slower. A short
+declaration makes that more likely, and is not raised to avoid it.
 
 Raw prefix validation is separate: scan one series at a time, validate its
 calendar/holes and the entire old raw digest, then retain only the needed window

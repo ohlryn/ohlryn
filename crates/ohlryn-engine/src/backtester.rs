@@ -3,8 +3,8 @@ use std::collections::HashMap;
 /// Sentinel for cache indices of pairs with no data (skipped in main loop)
 const MISSING_CACHE_IDX: usize = usize::MAX;
 
-/// Canonical `ohlryn.warmup.DEFAULT_WARMUP_BARS`: every run requests at least
-/// this many bars of each timeframe it reads before `start_date`.
+/// Canonical `ohlryn.warmup.DEFAULT_WARMUP_BARS`: the bars a run requests
+/// before `start_date` of each timeframe it reads but declares no history for.
 pub const DEFAULT_WARMUP_BARS: usize = 1000;
 
 use crate::candle_cache::CandleCache;
@@ -47,8 +47,8 @@ impl Default for RequiredHistoryBars {
 }
 
 /// Canonical `ohlryn.warmup.resolve_warmup_budget`: for the primary timeframe
-/// and each informative one, `max(DEFAULT_WARMUP_BARS, required)` bars, in
-/// that order.
+/// and each informative one, in that order, the declared count as stated, or
+/// `DEFAULT_WARMUP_BARS` where it declares 0 (nothing).
 pub fn resolve_warmup_budget(
     primary_timeframe: &str,
     informative_timeframes: &[&str],
@@ -70,7 +70,7 @@ pub fn resolve_warmup_budget(
                 RequiredHistoryBars::Uniform(bars) => *bars,
                 RequiredHistoryBars::PerTimeframe(values) => values[timeframe],
             };
-            (timeframe.to_string(), wanted.max(DEFAULT_WARMUP_BARS))
+            (timeframe.to_string(), if wanted == 0 { DEFAULT_WARMUP_BARS } else { wanted })
         })
         .collect())
 }
@@ -88,7 +88,8 @@ pub struct StrategyConfig {
     /// Per-strategy timeframe (falls back to `BacktestConfig.timeframe` if `None`).
     pub timeframe: Option<String>,
     /// History this strategy loads before `start_date` (canonical
-    /// `required_history_bars`). Defaults to none beyond `DEFAULT_WARMUP_BARS`.
+    /// `required_history_bars`). Defaults to none, which requests
+    /// `DEFAULT_WARMUP_BARS`.
     pub required_history_bars: RequiredHistoryBars,
     /// Resolved `param_schedule` — sorted, non-overlapping `[start_ms, end_ms)` ranges.
     /// Empty means no schedule.
@@ -3097,8 +3098,9 @@ mod tests {
         assert_eq!(pm.count_open_trades_for_strategy(1), 1);
     }
 
-    /// canonical resolve_warmup_budget: max(1000, required_history_bars) bars of
-    /// every timeframe read, and the run reaches back to the deepest of them.
+    /// canonical resolve_warmup_budget: the declared required_history_bars of
+    /// every timeframe read as stated, 1000 where nothing is declared, and the
+    /// run reaches back to the deepest of them.
     #[test]
     fn history_start_follows_the_required_history_setting() {
         use crate::data::DataFrame;
@@ -3139,15 +3141,19 @@ mod tests {
             "reads".to_string(),
         );
 
-        // Nothing stated: the default floor, on the run's timeframe.
+        // Nothing stated: the default, on the run's timeframe.
         assert_eq!(backtester.history_start(&primary_only, &config), Ok(start - 1000 * HOUR));
+        // A statement is the budget as stated, under the default as over it.
+        config.required_history_bars = RequiredHistoryBars::Uniform(80);
+        assert_eq!(backtester.history_start(&primary_only, &config), Ok(start - 80 * HOUR));
         config.required_history_bars = RequiredHistoryBars::Uniform(1500);
         assert_eq!(backtester.history_start(&primary_only, &config), Ok(start - 1500 * HOUR));
         // Counted in bars of the strategy's own timeframe.
         config.timeframe = Some("15m".to_string());
         config.required_history_bars = RequiredHistoryBars::Uniform(0);
         assert_eq!(backtester.history_start(&primary_only, &config), Ok(start - 250 * HOUR));
-        // Each timeframe read asks for its own; the deepest decides.
+        // Each timeframe read asks for its own; the deepest decides, and one
+        // stating 0 asks for the default.
         config.required_history_bars = RequiredHistoryBars::PerTimeframe(HashMap::from([
             ("15m".to_string(), 6000),
             ("4h".to_string(), 0),

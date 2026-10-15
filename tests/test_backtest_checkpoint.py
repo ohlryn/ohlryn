@@ -60,7 +60,7 @@ def test_resume_only_analyzes_required_history_and_new_bars(required):
         checkpoint=first.checkpoint,
         expected_generation_id="prefix",
     )
-    budget = max(1000, required)
+    budget = required or 1000
     assert observed == [(budget + 100, 2400 - budget)]
     assert resumed.mode == "resume"
     assert resumed.active_events == 100
@@ -69,6 +69,82 @@ def test_resume_only_analyzes_required_history_and_new_bars(required):
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
     assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
     assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def _build_declaring(strategy_cls, prices, required):
+    from dataclasses import replace
+
+    from _engine_backtest import _kwargs
+
+    from ohlryn.backtest.engine import Backtester
+
+    arguments = _kwargs(strategy_cls, prices, frame_start_offset=-1200)
+    arguments["strategy_runs"] = [
+        replace(run, required_history_bars=required) for run in arguments["strategy_runs"]
+    ]
+    return Backtester(**arguments)
+
+
+def _resume_and_full(strategy_cls, values, required):
+    first = _build_declaring(strategy_cls, values[:-100], required).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix"
+    )
+    resumed = _build_declaring(strategy_cls, values, required).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full = _build_declaring(strategy_cls, values, required).run_checkpointed(
+        producer_fingerprint="p", generation_id="final"
+    )
+    return resumed, full
+
+
+def test_resume_reads_a_declaration_under_the_default_as_stated():
+    # 80 declared is 80 bars of warm-up on resume too, not the default 1000.
+    # The candles reach 1200 bars back, so a 1000-bar window would show. A
+    # rolling maximum reads only its window; a rolling mean's running sum would
+    # carry where it started into the last bits, and the resume would run full.
+    observed = []
+
+    class WindowBuyer(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            observed.append((len(dataframe), dataframe.index[0]))
+            result = dataframe.copy()
+            result["high_20"] = result.close.rolling(20).max()
+            return result
+
+    values = (100 + 5 * np.sin(np.arange(2500) / 13)).tolist()
+    resumed, full = _resume_and_full(WindowBuyer, values, 80)
+
+    assert resumed.mode == "resume", resumed.reason
+    # The run's frame opens 80 bars before its start, so the cursor closes its
+    # 1280th row; the resume reads the 80 before it and the 100 after.
+    assert observed[1] == (80 + 100, 1280 - 80)
+    assert [w["target_bars"] for w in resumed.warmup] == [80]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+
+
+def test_a_declaration_shorter_than_an_indicator_memory_resumes_by_running_full():
+    # An exponential average never forgets where it started. Seeded 80 bars
+    # before the cursor it does not reach the full run's value at the cursor,
+    # so the boundary evidence differs and the resume runs full -- slower, and
+    # still the full run's result. A declaration is not raised to hide this.
+    class EmaBuyer(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            result = dataframe.copy()
+            result["ema"] = result.close.ewm(span=25, adjust=False).mean()
+            return result
+
+    values = (100 + 5 * np.sin(np.arange(2500) / 13)).tolist()
+    resumed, full = _resume_and_full(EmaBuyer, values, 80)
+
+    assert resumed.mode == "fallback_full"
+    assert "data_or_indicator_revision" in resumed.reason
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
 
 
 def test_revision_before_the_warmup_window_still_forces_full():

@@ -453,14 +453,96 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
     await driver.on_candle_close(context)
     await driver.on_candle_close(context)
 
-    # Both legacy declarations are below the common 1000-bar target. The
-    # venue page limit is 1000; a leading shortfall is reported, not refused.
-    # Startup prefetch is reused by both ticks in the same candle. Refreshes
-    # resume when each timeframe advances, as the cadence tests verify.
+    # Each timeframe asks for what it declares, plus the candle in progress,
+    # and nothing raises a declaration toward the 1000-bar default. A leading
+    # shortfall is reported, not refused. Startup prefetch is reused by both
+    # ticks in the same candle. Refreshes resume when each timeframe advances,
+    # as the cadence tests verify.
     assert venue.requests == [
-        ("BTC/USDT:USDT", "1h", 1000),
-        ("BTC/USDT:USDT", "4h", 1000),
+        ("BTC/USDT:USDT", "1h", 3),
+        ("BTC/USDT:USDT", "4h", 9),
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("declared", "warned_target"),
+    [
+        # A young daily series: 486 candles published, 80 declared. The
+        # declaration is met, so there is nothing to warn about.
+        (80, None),
+        (486, None),
+        (600, 600),
+        # Nothing declared asks for the default, which the venue cannot meet.
+        (0, 1000),
+    ],
+)
+async def test_a_shortfall_is_reported_only_against_the_declared_history(
+    declared: int, warned_target: int | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A venue short of the default but not of the declaration is not short."""
+
+    from ohlryn.application.live import StrategyDataRequirements
+
+    class Quiet(IStrategy):
+        async def calculate_indicators(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            return dataframe
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            return dataframe
+
+    step = timedelta(days=1)
+    # 486 closed daily candles and the one in progress.
+    opened = pd.date_range("2025-06-01", periods=487, freq="1D", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": opened,
+            "open": [100.0] * len(opened),
+            "high": [101.0] * len(opened),
+            "low": [99.0] * len(opened),
+            "close": [100.0] * len(opened),
+            "volume": [1.0] * len(opened),
+        },
+        index=opened,
+    )
+    venue = ReplayVenue(frame, step=step)
+    now = opened[-1].to_pydatetime() + timedelta(seconds=1)
+    venue.now = now
+    repository, sink, store = MemoryRepository(), MemoryEventSink(), MemoryTradeStore()
+    context = LiveContext(
+        now=now,
+        market=venue,
+        order_book=LiveOrderBook(LiveExecutionCoordinator(venue, repository, sink)),
+        orders_enabled=False,
+        store=store,
+        ledger=LivePositionLedger(store),
+    )
+    driver = LiveStrategyDriver(
+        strategy_id="daily",
+        strategy_type=Quiet,
+        params={},
+        instrument_ids=("PAXG/USDT:USDT",),
+        requirements=StrategyDataRequirements(
+            primary_timeframe="1d", required_history_bars=declared
+        ),
+        capital_weight=1.0,
+    )
+
+    with caplog.at_level("WARNING", logger="ohlryn.live"):
+        await driver.start(context)
+
+    warnings = [r.getMessage() for r in caplog.records if "this strategy targets" in r.getMessage()]
+    if warned_target is None:
+        assert warnings == []
+    else:
+        assert warnings == [
+            "daily: this venue has published 486 closed 1d candle(s) for PAXG/USDT:USDT and "
+            f"this strategy targets {warned_target}; indicators requiring more history may "
+            "remain incomplete"
+        ]
 
 
 @pytest.mark.asyncio

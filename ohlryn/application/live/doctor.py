@@ -30,6 +30,7 @@ from ohlryn.application.live.streams import (
     order_stream_binding,
 )
 from ohlryn.application.live.verified import DEFERRED_CHECKS, PERFORMED_CHECKS
+from ohlryn.warmup import resolve_warmup_budget
 
 
 def describe(composition: LiveComposition) -> Iterator[str]:
@@ -169,17 +170,20 @@ def _strategy(shared: SharedStrategyConfig, handler: LiveHandler) -> Iterator[st
 
 
 def _history(requirements: StrategyDataRequirements) -> str:
-    """Spell a scalar-compatible budget briefly and a varied map completely."""
+    """Spell a scalar-compatible budget briefly and a varied map completely.
 
-    budgets = tuple(
-        requirements.history_bars_for(timeframe) for timeframe in requirements.timeframes
+    The targets the run loads, so a timeframe that declares nothing reads as
+    the default it is given rather than as the 0 it normalizes to.
+    """
+
+    budgets = resolve_warmup_budget(
+        requirements.primary_timeframe,
+        requirements.informative_timeframes,
+        requirements.required_history_bars,
     )
-    if len(set(budgets)) == 1:
-        return f"{budgets[0]} bars of history"
-    stated = ", ".join(
-        f"{timeframe}={requirements.history_bars_for(timeframe)} bars"
-        for timeframe in requirements.timeframes
-    )
+    if len(set(budgets.values())) == 1:
+        return f"{budgets[requirements.primary_timeframe]} bars of history"
+    stated = ", ".join(f"{timeframe}={bars} bars" for timeframe, bars in budgets.items())
     return f"history {stated}"
 
 

@@ -323,7 +323,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `timeframe` | backtest와 live 실행이 함께 결정 근거로 쓰는 캔들 |
 | `informative_timeframes` | 라이브·Python/Rust 백테스트·후보 검증·Reference가 함께 읽는 보조 봉. 각 frame의 선언된 history budget으로 갱신된다 |
 | `dividends` | 전략이 읽을 현금배당의 종목(거래하지 않아도 됨). 이력을 봇의 키로 읽는 거래소(KIS)의 레퍼런스 갱신이 `stocks/us/dividends/`에 보관한다([KIS 봇이 잇는 미국 주식 이력](data.md#kis-봇이-잇는-미국-주식-이력)) |
-| `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 이만큼 보유하고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
+| `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 시작할 때 이만큼 받아오고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다(timeframe 중 가장 깊은 시작점 기준). 선언값 그대로 쓰며, 없거나 0이면 그 timeframe은 기본 1000개를 받는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
 | `capital_weight` | 계정 지갑 잔고(미실현 손익 제외) 중 이 전략이 진입 크기 기준으로 쓰는 비율. run이 계정을 읽을 때마다(`stream_safety_net_seconds`, 기본 5분) 다시 반영된다 |
 | `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |
 | `live.safety_limits.max_open_positions` | 이 배포 상한을 넘어 전략 포지션을 하나 더 열 주문을 거부한다 |
@@ -331,7 +331,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `live.take_profit` | target에 대해 같은 것 |
 | `live.entry_target` | 돌파 진입(`long_entry_target`·`short_entry_target`)의 목표가에 시장이 아직 닿지 않았을 때 어디서 기다리는가: `venue`(기본)면 거래소 stop-market 주문으로, `local`이면 엔진이 가격 스트림으로 감시하다 닿으면 시장가로 들어간다. 어느 쪽이든 그 봉이 끝나면 거둔다 |
 
-`timeframe`, `informative_timeframes`, `required_history_bars`는 전략 공통 입력이다. 저장소나 다른 전략의 cache에 데이터가 있어도, 이 전략이 선언하지 않은 candle timeframe 요청은 데이터 제공 전에 오류로 거부한다. 이미 제공받은 봉을 전략 내부에서 재집계하는 계산은 저장 시리즈 요청이 아니다. `data_requirements`와 `live.informative_timeframes`는 migration 오류로 거부하며, 같은 값의 중복 선언도 허용하지 않는다. 기존 `primary_timeframe`은 `timeframe`으로, 나머지 데이터 항목은 그 옆으로 옮긴다. 이벤트 시점을 명시하려면 공통 `event_timing: "closed-candle-only"`만 지원한다. 이력 기본 floor `max(1000, 값)`과 calendar 필터 뒤 봉 수 계산은 그대로다.
+`timeframe`, `informative_timeframes`, `required_history_bars`는 전략 공통 입력이다. 저장소나 다른 전략의 cache에 데이터가 있어도, 이 전략이 선언하지 않은 candle timeframe 요청은 데이터 제공 전에 오류로 거부한다. 이미 제공받은 봉을 전략 내부에서 재집계하는 계산은 저장 시리즈 요청이 아니다. `data_requirements`와 `live.informative_timeframes`는 migration 오류로 거부하며, 같은 값의 중복 선언도 허용하지 않는다. 기존 `primary_timeframe`은 `timeframe`으로, 나머지 데이터 항목은 그 옆으로 옮긴다. 이벤트 시점을 명시하려면 공통 `event_timing: "closed-candle-only"`만 지원한다. 선언한 `required_history_bars`가 그대로 불러오는 이력이다. 설정이 없거나 0을 적어 선언하지 않은 timeframe만 기본 1000개를 받는다. 봉 수는 calendar 필터 뒤에 센다. venue가 공개한 닫힌 봉이 전략 목표보다 적다는 시작 경고도 같은 선언값과 비교한다.
 
 엔진과 설정을 함께 갱신하고, 새 보조 봉을 포함해 백테스트·후보 검증 run을 다시 만든 뒤 배포한다. Rust provider도 새 엔진으로 rebuild한다. 이전 Reference identity와 checkpoint/flat-resume은 재사용하지 않고 full refresh한다. 15m이 최신이어도 1h·4h가 누락되거나 오래됐으면 Reference는 unavailable 또는 stale이다. 코드 검증이 운영 다운로드·배포·실거래 대조를 완료했다는 뜻은 아니다.
 

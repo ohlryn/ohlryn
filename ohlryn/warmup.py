@@ -9,6 +9,14 @@ The only place a run states how much history it wants is the strategy's
 was spelled twice, once next to the parameters it follows from and once in code
 that did not change when they did. The class attribute is retired: the engine
 no longer reads it and refuses a strategy that still declares it.
+
+A declared count is the target as stated. The engine once raised every target
+to ``DEFAULT_WARMUP_BARS``, so a strategy declaring 80 daily bars still asked a
+venue for 1000 and warned when it had published fewer -- the setting named a
+number the engine did not use. ``DEFAULT_WARMUP_BARS`` now stands in only where
+nothing is declared: the setting is absent, or states 0 for that timeframe.
+A strategy cannot ask for no history at all; 0 is how an absent setting is
+spelled once normalized, so it keeps that one meaning.
 """
 
 from collections.abc import Mapping
@@ -23,7 +31,11 @@ def resolve_warmup_budget(
     informative_timeframes: tuple[str, ...] = (),
     required_history_bars: Mapping[str, int] | int = 0,
 ) -> dict[str, int]:
-    """Resolve per-timeframe targets: ``max(DEFAULT_WARMUP_BARS, required)``."""
+    """Resolve per-timeframe targets: the declared count, else ``DEFAULT_WARMUP_BARS``.
+
+    A timeframe declared as 0 -- or a run with no setting at all, which
+    normalizes to 0 -- is undeclared and gets the default.
+    """
     timeframes = (primary_timeframe, *informative_timeframes)
     values = (
         dict(required_history_bars)
@@ -37,4 +49,4 @@ def resolve_warmup_budget(
             raise ValueError("warmup bars must be non-negative integers")
     for timeframe in timeframes:
         parse_timeframe(timeframe)
-    return {timeframe: max(DEFAULT_WARMUP_BARS, values[timeframe]) for timeframe in timeframes}
+    return {timeframe: values[timeframe] or DEFAULT_WARMUP_BARS for timeframe in timeframes}

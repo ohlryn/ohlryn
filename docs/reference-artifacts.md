@@ -167,7 +167,7 @@ string. Native capture and publication do not use that projection. The mismatch 
 and a newly latched result does not save an unusable continuation.
 
 Resume indicator preparation uses each timeframe's declared history budget,
-`max(1000, required_history_bars)`, plus new candles. Old raw-input validation
+`required_history_bars` (1000 where nothing is declared), plus new candles. Old raw-input validation
 scans series separately and retains only each required runtime window. A saved
 `warmup_boundary_v1` digest checks the last indicator/signal row at the cursor;
 a mismatch falls back to full. Older analyzed evidence keeps its original full
@@ -297,7 +297,7 @@ ignore it.
 
 A strategy without its own checkpoint restarts there when new data arrives: a
 fresh engine and strategy run from `timestamp` with `equity` as cash, loading
-the strategy's warmup (`max(1000, required_history_bars)`) before
+the strategy's warmup (`required_history_bars`, 1000 where undeclared) before
 it. What was published up to the flat point is kept, the run's trades follow
 it with their order numbers continued, and drawdown is recomputed over the
 joined curve. The refresh logs `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`.
