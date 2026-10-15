@@ -392,21 +392,6 @@ def _schedule_an_uncontracted_parameter(document: dict) -> None:
     document["strategies"][0]["parameter_schedule"][1]["params"] = {"can_short": True}
 
 
-def _ask_for_cash_liquidation(document: dict) -> None:
-    """cash 마진을 나머지 정책과 정합하게 진술한다.
-
-    레버리지만 낮추면 다른 검사에 먼저 걸려 이 거부에 도달하지 못한다.
-    """
-
-    document["account"]["margin"] = {
-        "policy": "cash",
-        "max_leverage": 1,
-        "short_enabled": False,
-    }
-    document["liquidation_policy"] = {"maintenance_margin_rate": 0}
-    document["mark_policy"] = {"policy": "position_worst"}
-
-
 def _declare_an_unknown_field(document: dict) -> None:
     document["max_open_trades"] = 3
 
@@ -437,10 +422,6 @@ def _use_an_unsupported_callback(document: dict) -> None:
         (
             _misspell_a_parameter,
             "sets fast_ma, which CrossoverStrategy does not declare",
-        ),
-        (
-            _ask_for_cash_liquidation,
-            "this runtime resolves no cash-account liquidation; state cross or isolated margin",
         ),
         (
             _declare_an_unknown_field,

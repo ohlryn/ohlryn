@@ -34,11 +34,10 @@ def test_bundled_manifest_distinguishes_current_and_private_capabilities():
     assert cost_model.state is CapabilityState.SUPPORTED
     assert "Funding under cash margin remains unsupported" in cost_model.notes
     cash_margin = manifest.capabilities["margin.cash"]
-    # The kernel still composes cash settlement; no runtime executes it, and a
-    # manifest that kept saying "supported" would promise a path that refuses.
-    assert cash_margin.state is CapabilityState.UNSUPPORTED
+    assert cash_margin.state is CapabilityState.SUPPORTED
     assert "exact leverage 1" in cash_margin.notes
-    assert "refuses a cash account at construction" in cash_margin.notes
+    assert "No stage resolves a liquidation" in cash_margin.notes
+    assert "Funding is refused at construction" in cash_margin.notes
     cross_margin = manifest.capabilities["margin.cross"]
     assert cross_margin.state is CapabilityState.SUPPORTED
     assert "wipes equity to exactly zero" in cross_margin.notes
@@ -75,7 +74,7 @@ def test_the_public_docs_match_the_capability_states_they_qualify() -> None:
     payload = _bundled_payload()["capabilities"]
     expected_qualifications = {
         "strategy.callback.lifecycle": "`bot_start` only",
-        "margin.cash": "no executable path resolves a cash liquidation",
+        "margin.cash": "leverage 1, no short, no liquidation, no funding",
         "calendar.trading": "five profiles, load-time interval-overlap filtering",
         "cost.model": "market entry and exit fills only",
     }

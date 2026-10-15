@@ -35,8 +35,9 @@ same number; it requires a strictly positive entry price and a leverage of at
 least `1`, and refuses a result that is not finite.
 
 `margin.cash` covers one long cash position, the entry sufficiency check, and
-per-event cash risk evaluation; the event-driven runtime refuses a cash account
-outright, because it resolves no cash-account liquidation. `margin.cross` and
-`margin.isolated` are applied by that runtime, long and short alike, at the
-leverage each strategy declares. Neither implements partial liquidation or ADL,
-and the capability manifest states what each runtime applies of what it offers.
+per-event cash risk evaluation. The event-driven runtime runs a cash account at
+leverage 1 with no short and resolves no liquidation for it, since it owes no
+margin on what it paid for. `margin.cross` and `margin.isolated` are applied
+by that runtime, long and short alike, at the leverage each strategy declares.
+Neither implements partial liquidation or ADL, and the capability manifest
+states what each runtime applies of what it offers.

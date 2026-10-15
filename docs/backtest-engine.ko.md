@@ -195,7 +195,7 @@ async def calculate_entry_trend(self, pair, dataframe):
 | Capability | manifest 상태 | 정확한 공개 단서 |
 |---|---|---|
 | `strategy.callback.lifecycle` | `supported` | `bot_start`만 |
-| `margin.cash` | `unsupported` | 현금 계좌 청산을 해석하는 실행 경로가 없음 |
+| `margin.cash` | `supported` | 레버리지 1, 숏 없음, 청산 없음, 펀딩 없음 |
 | `margin.isolated` | `supported` | 해석된 가격에서 포지션별 청산 |
 | `margin.cross` | `supported` | 담보 공유. breach가 자본을 지우고 런을 멈춤 |
 | `calendar.trading` | `supported` | 프로필 5종, 로드 시점 구간 겹침 필터링 |

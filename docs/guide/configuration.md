@@ -111,10 +111,9 @@ Check each option's exact allowed values and support in the
 
 ## Easy things to get wrong
 
-**Choose `cross` or `isolated` for `account.margin.policy`.** The schema accepts
-`cash`, but this execution path refuses it because it does not handle
-cash-account liquidation. `settlement_currency` is used for both settlement
-and reports.
+**`account.margin.policy` is `cash`, `cross`, or `isolated`.** `cash` is for a
+stock account: leverage 1, no short, no liquidation, and no funding.
+`settlement_currency` is used for both settlement and reports.
 `cross` shares collateral across positions; `isolated` checks collateral for
 each position separately.
 

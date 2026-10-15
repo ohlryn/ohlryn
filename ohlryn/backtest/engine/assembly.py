@@ -56,7 +56,6 @@ from ohlryn.backtest.schedule_contract import EngineAssemblyError, _require_sche
 from ohlryn.backtest.spec import (
     BacktestSpec,
     InstrumentSpec,
-    MarginPolicy,
     MarginSpec,
     MarkPolicy,
 )
@@ -228,10 +227,6 @@ def build_engine(
 
     account = spec.account
     margin = account.margin
-    if margin.policy is MarginPolicy.CASH:
-        raise EngineAssemblyError(
-            "this runtime resolves no cash-account liquidation; state cross or isolated margin"
-        )
 
     for strategy in spec.strategies:
         receipt = spec.universe_sources.get(strategy.payload.get("id"))

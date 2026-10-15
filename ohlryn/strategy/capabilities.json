@@ -81,8 +81,8 @@
       "notes": "Candles load into canonical CandleFrames through the candle adapter for a backtest run, from a venue-partitioned local store holding one file per instrument and timeframe, and a strategy may read coarser informative frames alongside its own. Reaggregating one timeframe into another remains unsupported: a frame that was not stored is not derived."
     },
     "margin.cash": {
-      "state": "unsupported",
-      "notes": "Cash entry sufficiency remains composed for same-currency settlement at exact leverage 1, but no executable path runs it: the event-driven loop resolves no cash-account liquidation and refuses a cash account at construction rather than skipping the check."
+      "state": "supported",
+      "notes": "The event-driven backtest runs a cash account at exact leverage 1 with no naked short, both enforced at each entry fill like any account permission, including on a direct engine caller that states no account. Its book is the unlevered book a margin account keeps, so a long-only strategy at leverage 1 trades and marks the same under cash and margin: an entry is admitted while its notional fits the free cash and its commission is debited after the fill, as under margin. No stage resolves a liquidation, because a cash account owes no margin on what it paid for; an all-in entry's commission can leave its free cash below zero by that commission, which nothing forces closed. Funding is refused at construction. The Rust provider refuses a cash account through its account-leverage refusal."
     },
     "margin.cross": {
       "state": "supported",
@@ -94,7 +94,7 @@
     },
     "backtest.event_driven": {
       "state": "supported",
-      "notes": "The runtime `ohlryn backtest` runs. It walks the union timeline of every instrument's candles and resolves, per candle in a fixed order, funding accrual, liquidation, stop losses, entries, position adjustments, exit signals, grid levels and take profits, over one or more strategies sharing one account. It applies capability preflight to every strategy it builds, so one needing a capability this manifest does not mark supported is refused before the walk. The account's naked-short permission and leverage ceiling are enforced at each entry fill, including leverage a trusted strategy changes at runtime; permission violations fail the run rather than becoming skipped entries. What this runtime does not do is stated here rather than left to be discovered: it refuses a cash account outright, because it resolves no cash-account liquidation and would otherwise skip the check in silence; and it invokes bot_start but never bot_end, so a strategy must not release resources there. Strategies load from canonical physical Python modules or regular packages; namespace, symlinked, and non-source local strategy shapes fail closed."
+      "notes": "The runtime `ohlryn backtest` runs. It walks the union timeline of every instrument's candles and resolves, per candle in a fixed order, funding accrual, liquidation, stop losses, entries, position adjustments, exit signals, grid levels and take profits, over one or more strategies sharing one account. It applies capability preflight to every strategy it builds, so one needing a capability this manifest does not mark supported is refused before the walk. The account's naked-short permission and leverage ceiling are enforced at each entry fill, including leverage a trusted strategy changes at runtime; permission violations fail the run rather than becoming skipped entries. What this runtime does not do is stated here rather than left to be discovered: it invokes bot_start but never bot_end, so a strategy must not release resources there. Strategies load from canonical physical Python modules or regular packages; namespace, symlinked, and non-source local strategy shapes fail closed."
     },
     "report.run_artifact": {
       "state": "supported",

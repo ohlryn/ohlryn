@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import timedelta
 
+import pandas as pd
 import pytest
 from _engine_backtest import (
     _EPOCH,
@@ -11,13 +12,18 @@ from _engine_backtest import (
     _TIMEFRAME,
     _AdjustingStrategy,
     _build,
+    _BuyingStrategy,
     _EnterThenExitStrategy,
+    _frame,
     _redacted_22519de132dfa21e,
+    _LeveredStrategy,
     _RankingStrategy,
     _SellingStrategy,
 )
 
+from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.loop import _declares_own
+from ohlryn.backtest.spec import CostComponentSpec, CostModelSpec, FundingCostSpec, MarginSpec
 from ohlryn.models.trade import OrderSpec, OrderType
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.capabilities import UnavailableCapabilityError
@@ -66,9 +72,106 @@ def test_capability_detection_reads_the_declaring_class_not_one_named_base():
     assert _declares_own(IStrategy, "rank_candidates") is False
 
 
-def test_a_cash_account_is_refused_rather_than_skipping_liquidation():
-    with pytest.raises(ValueError, match="cross or isolated"):
-        _build(_EnterThenExitStrategy, [100.0, 100.0], margin_mode="cash")
+class _AllInStrategy(_BuyingStrategy):
+    """Buy with every unit of the account's cash."""
+
+    stake = 1_000.0
+
+
+def _cash(**overrides):
+    """A cash account as a document states one: no maintenance margin."""
+
+    return {"margin_mode": "cash", "maintenance_margin_rate": 0.0, **overrides}
+
+
+def test_a_long_only_cash_run_is_the_unlevered_margin_run():
+    # Leverage 1 and no short leave cash and margin accounting nothing to
+    # disagree about, so the same strategy trades and marks the same way.
+    closes = [100.0, 100.0, 110.0, 90.0, 120.0]
+    costs = {"commission_rate": 0.001, "slippage_rate": 0.0005}
+    margin = MarginSpec("cross", max_leverage=1, short_enabled=False)
+
+    cash_trades, cash_equity = _build(_EnterThenExitStrategy, closes, **_cash(**costs)).run()
+    cross_trades, cross_equity = _build(
+        _EnterThenExitStrategy, closes, account_margin=margin, **costs
+    ).run()
+
+    assert len(cash_trades) == 1
+    assert [t.to_dict() for t in cash_trades] == [t.to_dict() for t in cross_trades]
+    pd.testing.assert_frame_equal(cash_equity, cross_equity)
+
+
+def test_a_cash_account_holds_through_a_crash_a_margin_account_is_liquidated_on():
+    # All in at 100, then a low of 0.05: what is left is worth less than the
+    # entry commission, which a maintenance margin closes and cash does not.
+    closes = [100.0, 100.0, 100.0, 100.0]
+    crashed = _frame(closes)
+    crashed.iloc[2, crashed.columns.get_loc("low")] = 0.05
+    pair_frames = {_PAIR: crashed}
+
+    costs = {"commission_rate": 0.001}
+    cross_trades, _ = _build(_AllInStrategy, closes, pair_frames=pair_frames, **costs).run()
+    cash_trades, _ = _build(_AllInStrategy, closes, pair_frames=pair_frames, **_cash(**costs)).run()
+
+    assert [t.custom_data.get("exit_tag") for t in cross_trades] == ["liquidation"]
+    (held,) = cash_trades
+    # Held through the crash and closed only because the data ran out.
+    assert held.custom_data.get("exit_tag") == "end_of_data"
+
+
+def test_a_cash_account_skips_an_entry_its_cash_does_not_cover():
+    trades, _ = _build(
+        _AllInStrategy, [100.0, 100.0, 100.0], pairs=[_PAIR, "OTHER/USD"], **_cash()
+    ).run()
+
+    # The first entry spends every unit of cash; the second finds none left.
+    assert len(trades) == 1
+
+
+@pytest.mark.parametrize(
+    ("strategy_cls", "refusal"),
+    [(_SellingStrategy, "short_enabled"), (_LeveredStrategy, "max_leverage")],
+)
+def test_a_cash_account_states_its_own_permissions(strategy_cls, refusal):
+    # Built without a stated account, a cash run still refuses what a cash
+    # account cannot do, rather than inheriting the permissive margin default.
+    engine = _build(strategy_cls, [100.0, 100.0, 100.0], **_cash())
+
+    with pytest.raises(SpecValidationError, match=refusal):
+        engine.run()
+
+
+def _cost_model(*, funding: bool) -> CostModelSpec:
+    return CostModelSpec(
+        commission=CostComponentSpec(enabled=False, model="none", rate=0),
+        slippage=CostComponentSpec(enabled=False, model="none", rate=0),
+        funding=FundingCostSpec(enabled=funding),
+    )
+
+
+@pytest.mark.parametrize(
+    "funding",
+    [
+        {"apply_funding_fee": True},
+        {"strategy_cost_models": {"example": _cost_model(funding=True)}},
+    ],
+    ids=["run-wide", "the strategy's own"],
+)
+def test_a_cash_account_settles_no_funding(funding):
+    with pytest.raises(ValueError, match="settles no funding"):
+        _build(_EnterThenExitStrategy, [100.0, 100.0], **_cash(**funding))
+
+
+def test_a_run_wide_funding_default_no_strategy_uses_is_not_refused():
+    # Every strategy states its own model, so the run-wide flag charges nobody.
+    _build(
+        _EnterThenExitStrategy,
+        [100.0, 100.0],
+        **_cash(
+            apply_funding_fee=True,
+            strategy_cost_models={"example": _cost_model(funding=False)},
+        ),
+    )
 
 
 def test_a_missing_bar_answers_empty_rather_than_absent():

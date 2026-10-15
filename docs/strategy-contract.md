@@ -367,10 +367,10 @@ Current public support includes the source contract, callback values and service
 protocols, capability preflight, trusted workspace loading from a
 canonical non-symlink strategy tree of ordinary modules and regular packages,
 multi-strategy and
-multi-instrument backtests with cross/isolated margin, all five public calendar
+multi-instrument backtests with cash/cross/isolated margin, all five public calendar
 profiles, local RunArtifact publication, and public WFA windows/search with
 `sqn`, `sortino`, `cagr` and `calmar` fitness. The event-driven backtest consumes
-no randomness and records no seed. Cash-account execution remains refused.
+no randomness and records no seed.
 Neighbor selection, legacy migration adapters, production strategy catalogs
 and Rust strategy acceleration remain private extensions. See
 [Backtest engine](backtest-engine.md), [Walk-forward search](wfa-search.md) and

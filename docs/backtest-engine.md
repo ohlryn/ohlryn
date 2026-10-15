@@ -212,7 +212,7 @@ makes.
 | Capability | Manifest state | Exact public qualification |
 |---|---|---|
 | `strategy.callback.lifecycle` | `supported` | `bot_start` only |
-| `margin.cash` | `unsupported` | no executable path resolves a cash liquidation |
+| `margin.cash` | `supported` | leverage 1, no short, no liquidation, no funding |
 | `margin.isolated` | `supported` | per-position liquidation at the resolved price |
 | `margin.cross` | `supported` | shared collateral, breach wipes equity and stops the run |
 | `calendar.trading` | `supported` | five profiles, load-time interval-overlap filtering |

@@ -1129,19 +1129,40 @@ def test_a_strategy_missing_a_field_the_engine_needs_is_refused(workspace: Path)
         _build(workspace, document)
 
 
-def test_cash_margin_is_refused_rather_than_run_without_liquidation(workspace: Path) -> None:
+async def test_a_cash_account_document_runs_and_publishes(workspace: Path) -> None:
+    (workspace / "workspace" / "strategies" / "example.py").write_text(
+        _STRATEGY
+        + """
+class HoldStrategy(ExampleStrategy):
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = [int(i == 1) for i in range(len(rows))]
+        return rows
+""",
+        encoding="utf-8",
+    )
     document = _spec_document()
-    document["account"]["margin"] = {
-        "policy": "cash",
-        "max_leverage": 1,
-        "short_enabled": False,
-    }
-    # The document's own rule for a cash account; the point here is what happens
-    # after it is satisfied.
+    document["account"]["margin"] = {"policy": "cash"}
+    # The document's own rule for a cash account: nothing to maintain.
     document["liquidation_policy"] = {"maintenance_margin_rate": 0}
+    document["strategies"][0]["class_name"] = "HoldStrategy"
 
-    with pytest.raises(EngineAssemblyError, match="cross or isolated"):
-        _build(workspace, document)
+    engine = _build(workspace, document)
+    assert engine.margin_mode is MarginPolicy.CASH
+    await engine.run_async()
+    publication = publish_engine_run(
+        engine,
+        spec=load_backtest_spec(json.dumps(document)),
+        output_root=workspace / "results",
+        run_id="cash-run",
+        created_at=datetime(2026, 1, 3, tzinfo=UTC),
+    )
+
+    assert len(publication.artifact.trades.records) == 1
+    assert publication.report["status"] == "completed"
+    model = ArtifactReader().read(publication.artifact_path)
+    summary = REPORT_DEFINITIONS.build("generic-summary", model)
+    assert summary.metrics["liquidation_count"].value == 0
 
 
 def test_a_run_with_no_candle_file_says_so(workspace: Path) -> None:

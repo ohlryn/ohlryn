@@ -66,7 +66,7 @@ config 하나와 Strategy config 하나 이상을 사용합니다. Strategy conf
 |---|---:|---|---|
 | `account.settlement_currency` | 예 | 공백이 아닌 문자열 | **실행 반영.** Account·ledger·증거금·equity·손익·비용·report의 기준 통화입니다. 정산 통화가 다른 상품에는 명시적인 방향성 FX route가 필요합니다 |
 | `account.initial_cash` | 예 | 유한한 수 `>= 0` | **실행 반영.** 시작 계좌 자본 |
-| `account.margin.policy` | 예 | `cash`, `cross`, `isolated` | `cross`와 `isolated`는 **실행 반영**됩니다. `cash`는 현재 runtime이 **거부**합니다 |
+| `account.margin.policy` | 예 | `cash`, `cross`, `isolated` | **실행 반영.** `cash`는 레버리지 1·숏 없음·청산 없음·펀딩 없음으로 실행합니다. 레버리지 1의 롱 전용 전략은 `cash`와 레버리지 1의 `cross`에서 같은 거래를 냅니다 |
 | `account.margin.max_leverage` | 아니요 | 유한한 수 `> 0` 또는 `null`; cash는 생략하거나 `1`만 허용 | **선택적 허용 상한으로 실행 반영.** 생략/`null`이면 cross·isolated에는 상한이 없습니다. 유한한 값은 assembly에서 설정/default `custom_leverage`와 비교하고 각 fill에서도 다시 검사하며, strategy leverage를 자동 설정하지 않습니다 |
 | `account.margin.short_enabled` | 아니요 | boolean; cash는 생략하거나 `false`만 허용 | **계좌 권한으로 실행 반영.** Cross·isolated에서는 기본 `true`, cash에서는 기본 `false`입니다. Strategy `can_short`는 short candidate 생성을 제한하고 이 계좌 권한은 각 short fill에서 검사하며, 위반하면 ledger 변경 전에 run이 실패합니다 |
 | `account.fx_conversion` | 아니요 | `null` 또는 FX object | Python 백테스트 엔진에서 **실행 반영**됩니다. 모든 상품의 정산 통화가 계좌와 같으면 생략할 수 있습니다 |

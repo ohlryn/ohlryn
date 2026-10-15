@@ -68,7 +68,7 @@ configs retain their own route. See [the browser workflow and input semantics](g
 |---|---:|---|---|
 | `account.settlement_currency` | yes | non-blank string | **Executed.** Account, ledger, margin, equity, PnL, costs, and reporting currency. A differently settled instrument needs an explicit directed FX route |
 | `account.initial_cash` | yes | finite number `>= 0` | **Executed.** Starting account capital |
-| `account.margin.policy` | yes | `cash`, `cross`, or `isolated` | `cross` and `isolated` are **Executed**. `cash` is **Refused** by this runtime |
+| `account.margin.policy` | yes | `cash`, `cross`, or `isolated` | **Executed.** `cash` runs at leverage 1 with no short, no liquidation, and no funding; a long-only strategy at leverage 1 trades the same under `cash` and an unlevered `cross` |
 | `account.margin.max_leverage` | no | finite number `> 0` or `null`; cash permits only omitted or `1` | **Executed as an optional permission ceiling.** Omitted/`null` leaves cross and isolated uncapped. A finite value is checked against configured/default `custom_leverage` during assembly and again at each fill; it does not set strategy leverage |
 | `account.margin.short_enabled` | no | boolean; cash permits only omitted or `false` | **Executed as an account permission.** It defaults to `true` for cross/isolated and `false` for cash. Strategy `can_short` gates short-candidate generation; this account permission is checked at each short fill, and a violation fails the run before ledger mutation |
 | `account.fx_conversion` | no | `null` or FX object | **Executed** by the Python backtest engine. Omit it when every instrument settles in the account currency |

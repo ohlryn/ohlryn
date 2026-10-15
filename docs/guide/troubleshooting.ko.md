@@ -69,7 +69,6 @@ backtest error: invalid backtest config: calendar is stated by each strategy, no
 
 ```
 backtest error: cash margin rejects max_leverage greater than 1
-backtest error: this runtime resolves no cash-account liquidation; state cross or isolated margin
 ```
 
 메시지에 나온 설정의 지원 값을 확인하세요.

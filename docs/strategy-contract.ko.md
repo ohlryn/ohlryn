@@ -338,10 +338,10 @@ causal column을 준비하고 live는 닫힌 prefix를 분석하며, 진입 lead
 
 현재 공개 지원에는 소스 계약, 콜백 값과 service protocol, capability preflight,
 일반 module/package로 된 canonical 비심볼릭 전략 트리의 신뢰 workspace 로더,
-cross/isolated margin의 다중 전략·종목 backtest, 공개
+cash/cross/isolated margin의 다중 전략·종목 backtest, 공개
 캘린더 5종, 로컬 RunArtifact 발행, `sqn`·`sortino`·`cagr`·`calmar` fitness를
 사용하는 public WFA windows/search가 포함됩니다. event-driven backtest는
-난수를 소비하지 않고 seed를 기록하지 않습니다. cash account 실행은 거부합니다.
+난수를 소비하지 않고 seed를 기록하지 않습니다.
 neighbor selection·legacy migration adapter·production strategy catalog·Rust
 전략 가속은 private extension입니다. 모드별 한계는 [백테스트 엔진](backtest-engine.md),
 [Walk-forward search](wfa-search.md), [라이브 거래](guide/live-trading.md)를 참조하세요.

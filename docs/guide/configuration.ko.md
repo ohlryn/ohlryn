@@ -106,8 +106,8 @@ runtime 지원 범위는
 
 ## 읽을 때 걸리기 쉬운 것
 
-**`account.margin.policy`는 `cross`나 `isolated`를 고르세요.** 스키마는 `cash`도
-받지만 이 실행 경로는 현금 계좌의 청산을 처리하지 못해 거부합니다.
+**`account.margin.policy`는 `cash`, `cross`, `isolated` 중 하나입니다.** `cash`는
+주식 계좌용이며 레버리지 1, 숏 없음, 청산 없음, 펀딩 없음으로 실행합니다.
 `settlement_currency`는 정산할 때와 보고서를 표시할 때 모두 사용합니다.
 `cross`는 여러 포지션이 담보를 공유하고, `isolated`는 포지션별로 담보를 검사합니다.
 

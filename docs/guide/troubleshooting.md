@@ -69,7 +69,6 @@ it defaults to `always_open`.
 
 ```
 backtest error: cash margin rejects max_leverage greater than 1
-backtest error: this runtime resolves no cash-account liquidation; state cross or isolated margin
 ```
 
 Check the named setting's supported values. A value can pass the schema and

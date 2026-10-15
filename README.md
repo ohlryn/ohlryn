@@ -108,9 +108,9 @@ for public release with a separate engine boundary, examples, documentation and
 monitoring client.
 
 Pre-alpha. `ohlryn backtest` runs the event-driven engine over one or more
-external strategies, instruments and timeframes with same-currency cross or
-isolated margin. Cash margin is representable in config but refused by this
-runtime. Strategy parameters and per-instrument overrides are injected from the
+external strategies, instruments and timeframes with same-currency cash, cross
+or isolated margin; a cash account runs at leverage 1 with no short and no
+liquidation. Strategy parameters and per-instrument overrides are injected from the
 config; inline parameter schedules can change declared parameters during a run.
 
 Candles come from venue-partitioned local files: feather for crypto and parquet

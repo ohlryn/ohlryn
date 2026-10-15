@@ -275,11 +275,11 @@ class Backtester:
         margin_mode = MarginPolicy(margin_mode)
         if account_margin is not None and account_margin.policy is not margin_mode:
             raise ValueError("account_margin policy must match margin_mode")
-        if margin_mode is MarginPolicy.CASH:
-            raise ValueError(
-                "margin_mode must be cross or isolated; the loop resolves no cash-account "
-                "liquidation and would silently skip the check"
-            )
+        if margin_mode is MarginPolicy.CASH and account_margin is None:
+            # A cash account's permissions are fixed by the policy itself;
+            # without them the executor would fall back to the permissive
+            # margin default and fill a short or a leveraged entry.
+            account_margin = MarginSpec(MarginPolicy.CASH)
         self.margin_mode = margin_mode
         self._cross_liquidation_pending = False
         self._active_market_pairs: set[str] | None = None
@@ -297,6 +297,13 @@ class Backtester:
         self._apply_funding_fee = self._default_apply_funding_fee or any(
             model.funding.enabled for model in self._strategy_cost_models.values()
         )
+        # Asked of each strategy's own model: a run-wide default that every
+        # strategy overrides charges nobody.
+        if margin_mode is MarginPolicy.CASH and any(
+            self.funding_enabled_for(run.strategy_id or f"strategy_{index}")
+            for index, run in enumerate(strategy_runs)
+        ):
+            raise ValueError("a cash account settles no funding; disable funding in its cost model")
         self.repository = InMemoryRepository()
         # Without an explicit override, each pair takes its (asset class, venue)
         # from the strategy that trades it, falling back to the run-level pair.
@@ -1198,6 +1205,10 @@ class Backtester:
         high_prices: dict[str, float],
     ) -> set[tuple[str, str]]:
         liquidated: set[tuple[str, str]] = set()
+        if self.margin_mode is MarginPolicy.CASH:
+            # A cash account has paid for what it holds and owes no margin on
+            # it, so no venue forces it out of a position: nothing to resolve.
+            return liquidated
         tradable_pairs = (
             set(prices) if self._active_market_pairs is None else self._active_market_pairs
         )

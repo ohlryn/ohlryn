@@ -24,7 +24,7 @@ Ohlryn is pre-alpha. Research support and live venue support differ:
 
 | Use | Included support | Boundary |
 |---|---|---|
-| Historical research | Crypto feather and equity parquet inputs; cross/isolated margin | Cash margin is refused by this runtime |
+| Historical research | Crypto feather and equity parquet inputs; cash/cross/isolated margin | A cash account runs at leverage 1 with no short |
 | Market data download | [Binance, Bybit, OKX and Hyperliquid](guide/market-data.md) sources | Markets and history coverage depend on the source |
 | Built-in live trading | Binance USDⓈ-M and Bybit V5 futures; KIS US stocks (cash account, limit orders) | No built-in crypto spot live connector |
 | Rehearsal | Built-in Binance USDⓈ-M testnet | Bybit testnet needs a custom connector |
