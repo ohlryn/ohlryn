@@ -514,7 +514,7 @@ class LiveApplication:
         self._increase_admission = asyncio.Lock()
         self._stopping = asyncio.Event()
         self._portfolio_resume_ids: set[str] = set()
-        # (strategy, instrument) pairs whose position grew since its stop and
+        # (strategy, instrument) pairs whose position changed since its stop and
         # target were last reconciled. Filled from the fill projection, drained
         # by the queue alone -- see `_protect_filled`.
         self._protection_due: set[tuple[str, str]] = set()
@@ -2836,6 +2836,10 @@ class LiveApplication:
         finally:
             self._schedule_coordinator(self._clock.now())
 
+    async def _run_protection_retry(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        self._protection_due.update(payloads)
+        await self._run_protect_filled(now, ())
+
     async def _run_resume_portfolios(self, now: datetime, payloads: tuple[Any, ...]) -> None:
         coordinator, safety = self._coordinator, self._safety
         if coordinator is None or safety is None or self._live_context is None:
@@ -4035,7 +4039,23 @@ class LiveApplication:
                 priority=Priority.EVENT,
                 label="portfolio resume",
             )
-        elif event.logical_risk is StrategyRisk.INCREASE:
+        elif event.logical_risk in {StrategyRisk.INCREASE, StrategyRisk.DECREASE}:
+            # The sink also reports terminal cancellations with no fill.
+            # Those change the order book, not the position lifecycle.
+            if (
+                event.logical_risk is StrategyRisk.DECREASE
+                and event.cumulative_filled_quantity <= 0
+            ):
+                return
+            context = self._live_context
+            if (
+                event.logical_risk is StrategyRisk.DECREASE
+                and context is not None
+                and context.ledger.position(event.symbol, event.strategy_id) is None
+            ):
+                self._protection_due.discard((event.strategy_id, event.symbol))
+                self._scheduler.cancel(("protect-retry", event.strategy_id, event.symbol))
+                return
             self._protection_due.add((event.strategy_id, event.symbol))
             self._scheduler.post(
                 ("protect",),
@@ -4051,7 +4071,7 @@ class LiveApplication:
         *,
         ticked: frozenset[str] | None = None,
     ) -> None:
-        """Reconcile the stop and target of every position that grew, the moment it did.
+        """Reconcile the stop and target after every owned fill, including reductions.
 
         A fill reaches the ledger whenever the venue says so -- in the
         acknowledgement, or pushed a few milliseconds later -- and the position
@@ -4101,9 +4121,18 @@ class LiveApplication:
                         )
                     except Exception:
                         logger.exception(
-                            "strategy %s could not protect %s after its fill; the next close will",
+                            "strategy %s could not protect %s after its fill; retrying in %gs",
                             strategy.strategy_id,
                             symbol,
+                            COORDINATOR_FLOOR.total_seconds(),
+                        )
+                        self._scheduler.at(
+                            ("protect-retry", strategy_id, symbol),
+                            self._clock.now() + COORDINATOR_FLOOR,
+                            self._run_protection_retry,
+                            priority=Priority.PROTECT,
+                            label="protection retry",
+                            payload=(strategy_id, symbol),
                         )
                         continue
                     await self._apply_commands(
@@ -4115,6 +4144,7 @@ class LiveApplication:
                         context,
                         allow_increase=self._exposure_ready,
                     )
+                    self._scheduler.cancel(("protect-retry", strategy_id, symbol))
 
     async def _resume_portfolios(self, coordinator, safety, context) -> None:
         # Called only from the queue, after coordinator locks are released.

@@ -1586,6 +1586,51 @@ async def test_same_candle_resize_refreshes_sl_and_tp_once_on_the_new_holding(fi
     ]
 
 
+@pytest.mark.parametrize(
+    "callback", ["custom_stop_loss", "adjust_trade_position", "custom_exit", "custom_take_profit"]
+)
+async def test_failed_management_callback_is_retried_in_the_same_candle(monkeypatch, callback):
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="entry",
+        client_order_id="entry",
+    )
+    monkeypatch.setattr(_FillLifecycleStrategy, "position_adjustment_enable", True)
+    driver = await _started(venue, frame, book, strategy_type=_FillLifecycleStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    await driver.on_candle_close(_context(venue, book, now, ledger=ledger, store=store))
+    original = getattr(_FillLifecycleStrategy, callback)
+    attempts = 0
+
+    async def failing_once(self, *args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise TimeoutError("temporary management callback failure")
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(_FillLifecycleStrategy, callback, failing_once)
+    venue.now = now = now + STEP
+    await driver.on_candle_close(_context(venue, book, now, ledger=ledger, store=store))
+    assert attempts == 1
+    for seconds in (5, 10):
+        await driver.on_candle_close(
+            _context(venue, book, now + timedelta(seconds=seconds), ledger=ledger, store=store)
+        )
+    assert attempts == 2, "retry the failed callback once, then keep the successful answer"
+
+
 async def test_sl_and_tp_fill_lifecycle_context_survives_restart(tmp_path) -> None:
     from ohlryn.application.live.trade_store import SqliteTradeStore
 

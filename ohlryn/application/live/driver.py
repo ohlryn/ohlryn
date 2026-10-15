@@ -43,7 +43,8 @@ import asyncio
 import logging
 import math
 import numbers
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
@@ -1388,7 +1389,11 @@ class LiveStrategyDriver:
                 if stopped:
                     commands.extend(stopped)
                     continue
-                commands.extend(await self._enforce_target(context, symbol, held, price))
+                # The fill task must refresh a partial target before a price
+                # watch can take it again. Due price timers can run before
+                # the queued protection event at the same priority.
+                if _sl_tp_context(held, "take_profit")[1] is None:
+                    commands.extend(await self._enforce_target(context, symbol, held, price))
             elif watch is not None:
                 commands.extend(await self._enter_watched(context, symbol, watch, price))
         if prices:
@@ -1714,7 +1719,7 @@ class LiveStrategyDriver:
         return await self._portfolio.submission_result(context, command.intent.client_order_id)
 
     async def protect_position(self, context: LiveContext, symbol: str) -> Sequence[OrderCommand]:
-        """The stop and target of a position that has just grown, asked for on its fill.
+        """The stop and target of a changed position, asked for on its fill.
 
         The same reconciliation a candle close runs on a held position --
         ``_stop_loss`` and ``_take_profit`` and the venue orders they keep -- so
@@ -2771,11 +2776,18 @@ class LiveStrategyDriver:
             asked = (managing_at, set())
             self._asked_at_close[symbol] = asked
 
-        def ask(callback: str) -> bool:
-            if managing_at is None or asked is None or callback in asked[1]:
-                return False
-            asked[1].add(callback)
-            return True
+        @contextmanager
+        def asking(callback: str) -> Iterator[bool]:
+            should_ask = managing_at is not None and asked is not None and callback not in asked[1]
+            if should_ask and asked is not None:
+                asked[1].add(callback)
+            try:
+                yield should_ask
+            except Exception:
+                # A failed callback is still owed this candle. Successful
+                # earlier callbacks keep their once-per-candle records.
+                self._unask(symbol, callback)
+                raise
 
         if held is not None and not is_order_eligible(self._calendar, self._now):
             # Outside the strategy's session nothing about a held position is
@@ -2794,9 +2806,10 @@ class LiveStrategyDriver:
                 await self._publish_analysis(symbol, view, raw, _as_utc(raw.index[-1]))
             rate = await self._management_rate(context, symbol)
             price = float(await context.market.get_current_price(symbol))
-            stopped = await self._stop_loss(
-                context, symbol, held, rate=rate, price=price, ask=ask("sl")
-            )
+            with asking("sl") as ask_sl:
+                stopped = await self._stop_loss(
+                    context, symbol, held, rate=rate, price=price, ask=ask_sl
+                )
             if _leaves_the_position(stopped):
                 return (*commands, *stopped)
             # A stop that only moved -- its venue order withdrawn, to be sized
@@ -2804,25 +2817,28 @@ class LiveStrategyDriver:
             # on to the resize and the exits of the same candle. Returning on
             # it skipped them, and with no tick there was nothing to ask again.
             commands.extend(stopped)
-            if ask("adjust"):
-                adjusted = await self._adjust_at_close(context, symbol, view, held, rate)
-                if adjusted:
-                    # What is left of this candle -- the exit signal,
-                    # `custom_exit`, the target -- is asked once the resize has
-                    # settled, of the resized position, as the backtest asks it.
-                    self._defer_close(symbol, _AWAIT_BLOCKING)
-                    return (*commands, *adjusted)
+            with asking("adjust") as ask_adjust:
+                if ask_adjust:
+                    adjusted = await self._adjust_at_close(context, symbol, view, held, rate)
+                    if adjusted:
+                        # What is left of this candle -- the exit signal,
+                        # `custom_exit`, the target -- is asked once the resize has
+                        # settled, of the resized position, as the backtest asks it.
+                        self._defer_close(symbol, _AWAIT_BLOCKING)
+                        return (*commands, *adjusted)
 
         decided = await self._candle_decision(context, symbol, view)
         if decided:
             return (*commands, *decided)
 
         held = context.ledger.position(symbol, self.strategy_id)
-        if held is not None and ask("exit"):
-            rate = await self._management_rate(context, symbol)
-            exited = await self._custom_exit_at_close(context, symbol, view, held, rate)
-            if exited:
-                return (*commands, *exited)
+        if held is not None:
+            with asking("exit") as ask_exit:
+                if ask_exit:
+                    rate = await self._management_rate(context, symbol)
+                    exited = await self._custom_exit_at_close(context, symbol, view, held, rate)
+                    if exited:
+                        return (*commands, *exited)
 
         if _declares_grid(type(self._strategy)):
             completed = self._candles.read_candles(symbol, self._candle, as_of=self._now)
@@ -2842,10 +2858,11 @@ class LiveStrategyDriver:
             return (*commands, *self._abandoned_protection(context, symbol))
         rate = await self._management_rate(context, symbol)
         price = float(await context.market.get_current_price(symbol))
-        return (
-            *commands,
-            *await self._take_profit(context, symbol, held, rate=rate, price=price, ask=ask("tp")),
-        )
+        with asking("tp") as ask_tp:
+            return (
+                *commands,
+                *await self._take_profit(context, symbol, held, rate=rate, price=price, ask=ask_tp),
+            )
 
     def _management_time(self, symbol: str, *, ahead: bool = False) -> datetime:
         """The time a management callback is asked at: the next bar's open.

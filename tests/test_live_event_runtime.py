@@ -24,7 +24,7 @@ from ohlryn.application.live.schedule import Priority
 from ohlryn.live import MarkPrice, OrderSide, OrderStatus
 from ohlryn.live.exchange.stream import BaseStreamManager
 from ohlryn.live.models import StreamType
-from ohlryn.models.trade import OrderType
+from ohlryn.models.trade import OrderType, TakeProfitRequest
 
 pytestmark = pytest.mark.usefixtures("demo_credentials")
 
@@ -280,6 +280,134 @@ async def test_a_stop_the_venue_refuses_reaches_the_driver_and_is_not_asked_agai
     run.app._prices_moved(_price(run, STOP - 1))
     await run.app._scheduler.run_due(run.now)
     assert run.ledger.position(PAIR, run.driver.strategy_id) is None
+
+
+async def test_failed_fill_protection_retries_before_the_next_candle_even_when_paused(
+    tmp_path, monkeypatch
+):
+    run = _Run(tmp_path, monkeypatch, defer_fills=False, placement="venue")
+    original = _EnteringWithStop.custom_stop_loss
+    attempts = 0
+
+    async def failing_stop(self, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 2:
+            raise TimeoutError("temporary stop callback failure")
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(_EnteringWithStop, "custom_stop_loss", failing_stop)
+    await run.driver.start(run.context())
+    await run.tick()
+    await run.app._scheduler.run_due(run.now)
+    assert run.stops() == []
+    assert attempts == 1, "a failed callback must not spin in the queue"
+    run.venue._defer_fills = True  # The replacement stop rests instead of firing at submission.
+    monkeypatch.setattr(run.app, "_read_paused", lambda: True)
+
+    for expected_attempts in (2, 3):
+        run.now += timedelta(seconds=1)
+        run.clock.set(run.now)
+        run.venue.now = run.now
+        await run.app._scheduler.run_due(run.now)
+        assert attempts == expected_attempts
+    assert len(run.stops()) == 1
+    assert run.ledger.position(PAIR, run.driver.strategy_id).stop_loss == STOP
+
+
+class _SteppedPartialTarget(_EnteringWithStop):
+    async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+        return TakeProfitRequest(
+            price=trade.entry_price * (1.2 if trade.nr_of_successful_exits == 0 else 2.0),
+            percent=0.5,
+        )
+
+
+async def test_unfilled_stop_cancellation_does_not_run_fill_callbacks(tmp_path, monkeypatch):
+    run = _Run(tmp_path, monkeypatch, defer_fills=True)
+    await run.driver.start(run.context())
+    await run.tick()
+    (entry,) = run.venue.orders.values()
+    await run.fill(entry)
+    await run.app._scheduler.run_due(run.now)
+    (stop,) = run.stops()
+    protected = AsyncMock(wraps=run.driver.protect_position)
+    monkeypatch.setattr(run.driver, "protect_position", protected)
+
+    await run.coordinator.cancel(stop.client_order_id)
+    await run.coordinator.on_exchange_update(run.venue.orders[stop.client_order_id])
+    assert run.coordinator.get_order(stop.client_order_id).status.is_terminal
+    await run.app._scheduler.run_due(run.now)
+    protected.assert_not_awaited()
+
+
+@pytest.mark.parametrize("target_placement", ["local", "venue"])
+@pytest.mark.parametrize("fail_refresh", [False, True])
+async def test_partial_target_fill_refreshes_the_next_target_before_another_price_watch(
+    tmp_path, monkeypatch, target_placement, fail_refresh
+):
+    run = _Run(
+        tmp_path,
+        monkeypatch,
+        defer_fills=True,
+        placement="local",
+        target_placement=target_placement,
+        strategy_type=_SteppedPartialTarget,
+    )
+    await run.driver.start(run.context())
+    await run.tick()
+    (entry,) = run.venue.orders.values()
+    await run.fill(entry)
+    await run.app._scheduler.run_due(run.now)
+    held = run.ledger.position(PAIR, run.driver.strategy_id)
+    whole, entry_price = held.current_amount, held.entry_price
+    original = _SteppedPartialTarget.custom_take_profit
+    failed = False
+
+    async def refresh(self, **kwargs):
+        nonlocal failed
+        if fail_refresh and kwargs["trade"].nr_of_successful_exits and not failed:
+            failed = True
+            raise TimeoutError("temporary target refresh failure")
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(_SteppedPartialTarget, "custom_take_profit", refresh)
+
+    if target_placement == "local":
+        run.app._prices_moved(_price(run, entry_price * 1.3))
+        await run.app._scheduler.run_due(run.now)
+        (target,) = [o for o in run.venue.orders.values() if o.side is OrderSide.SELL]
+    else:
+        (target,) = run.targets()
+    await run.fill(target)
+    settled = run.coordinator.get_order(target.client_order_id)
+    await run.app._after_order_change(PAIR, settled)
+    # A price timer already due has precedence over the queued fill task.
+    # It must not take the old target again before the callback moves it.
+    run.now += timedelta(seconds=1)
+    run.clock.set(run.now)
+    run.app._prices_moved(_price(run, entry_price * 1.3))
+    await run.app._scheduler.run_due(run.now)
+    if fail_refresh:
+        assert failed
+        assert held.take_profit_request.price == pytest.approx(entry_price * 1.2)
+        # The old level stays in storage, but cannot be used while its fill
+        # callback is outstanding, including by a price watch before the retry.
+        run.now += timedelta(milliseconds=500)
+        run.clock.set(run.now)
+        run.app._prices_moved(_price(run, entry_price * 1.3))
+        await run.app._scheduler.run_due(run.now)
+        assert len([o for o in run.venue.orders.values() if o.side is OrderSide.SELL]) == 1
+        run.now += timedelta(milliseconds=500)
+        run.clock.set(run.now)
+        await run.app._scheduler.run_due(run.now)
+
+    assert held.current_amount == pytest.approx(whole / 2)
+    assert held.take_profit_request.price == pytest.approx(entry_price * 2.0)
+    if target_placement == "local":
+        assert len([o for o in run.venue.orders.values() if o.side is OrderSide.SELL]) == 1
+    else:
+        assert [o.price for o in run.targets()][-1] == pytest.approx(entry_price * 2.0)
 
 
 class _EnteringThenTrimming(_EnteringWithStop):
