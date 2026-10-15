@@ -4,10 +4,10 @@ from datetime import timedelta
 
 import pytest
 from _live_driver_fixtures import MemoryRepository
-from test_live_portfolio import PortfolioVenue, Run
+from test_live_portfolio import PortfolioVenue, Run, sessions  # noqa: F401 -- a fixture
 from test_live_trade_notifications import confirm_fee, notifier
 
-from ohlryn.application.live.position_ledger import LedgerFedSink
+from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import LiveExecutionCoordinator, OrderSide
 
@@ -689,6 +689,66 @@ async def test_late_terminal_fill_changes_confirmed_primary_financials_once(tmp_
         assert "차감 후 14.25 USDT" in messages[-1]
         await adapter.process_pending()
         assert len(messages) == 2
+    finally:
+        adapter._journal.close()
+        store.close()
+
+
+@pytest.mark.usefixtures("sessions")
+async def test_a_target_carried_to_the_next_session_says_so_with_what_is_left(tmp_path):
+    from test_live_portfolio import LimitOnlyVenue, limit_run, quote_rounds
+
+    messages = []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    run.store = store
+    run.ledger = LivePositionLedger(store)
+    adapter = notifier(tmp_path, run.clock, messages)
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(run.ledger, adapter, {"portfolio": 1}),
+        clock=run.clock,
+    )
+    adapter.observe_orders(run.coordinator.orders)
+    try:
+        await run.start()
+        await quote_rounds(run, 3)
+        await adapter.process_pending()
+
+        (message,) = messages
+        assert message.startswith("⏸️ portfolio 리밸런싱 다음 세션으로 이월")
+        assert "limit orders unfilled at the 50 bps ceiling in the S1 session" in message
+        assert "P0/USDT:USDT BUY 9 @ 100.5" in message
+    finally:
+        adapter._journal.close()
+        store.close()
+
+
+async def test_a_skipped_window_is_announced_once_across_restarts(tmp_path, monkeypatch):
+    from test_live_portfolio import LimitOnlyVenue, limit_run, outside_the_start_window
+
+    outside_the_start_window(monkeypatch)
+    messages = []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    run = limit_run(LimitOnlyVenue())
+    run.store = store
+    run.ledger = LivePositionLedger(store)
+    adapter = notifier(tmp_path, run.clock, messages)
+    try:
+        await run.start()
+        await run.tick()
+        await adapter.process_pending()
+        await adapter.process_pending()
+        adapter._journal.close()
+        adapter = notifier(tmp_path, run.clock, messages)
+        await adapter.process_pending()
+
+        assert messages == [
+            "⏭️ portfolio 리밸런싱 건너뜀\n"
+            "사유: the run was not trading while this target could start\n"
+            "이 목표로는 주문하지 않습니다. 필요하면 수동 진입 후 전략 보유로 등록하세요."
+        ]
     finally:
         adapter._journal.close()
         store.close()

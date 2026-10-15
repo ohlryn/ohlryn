@@ -57,7 +57,7 @@ HTTP 응답을 잃은 경우를 포함해 같은 작업을 재시도할 때는 �
 - `bot_not_running` — 이 API 뒤에 실행 중인 봇이 없거나, 봇이 시작·종료 중이다.
   나중에 보내려고 보관하지 않는다.
 - `paused` — 봇이 일시 정지 중이고 명령이 노출을 늘린다(`manual_entry`, `manual_add`,
-  `resolve_leverage`). 위험을 줄이는 명령은 실행한다.
+  `resolve_leverage`, `resume_portfolio`). 위험을 줄이는 명령은 실행한다.
 - `account_not_reconciled` — 봇의 마지막 계좌 감사가 성공하지 못했고 명령이 노출을
   늘린다. 위험을 줄이는 명령은 실행한다.
 
@@ -104,13 +104,14 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 | `cancel_grid_orders` | 선택적 전략·종목 필터. Native managed grid 주문만 취소한다. |
 | `cancel_all_orders` | 선택적 전략·종목 필터. 보호 주문을 포함해 설정된 전략의 managed 주문만 취소한다. |
 | `close_all_positions` | 선택적 전략·종목 필터. 최초 확정한 managed 전략 포지션 집합을 청산한다. `strategy_id`가 없으면 운영자 자신의 보유분(아래)은 건드리지 않고, `strategy_id: "manual"`이면 그 보유분을 청산한다. |
-| `adopt_residual` | `instrument_id`, `side` (`long`/`short`), 양수 `amount`. 설명되지 않는 계좌 차이를 운영자 자신의 보유분으로 기록한다. 주문은 보내지 않는다. 아래 수동 보유분 절 참조. |
+| `adopt_residual` | `instrument_id`, `side` (`long`/`short`), 양수 `amount`, 선택적 `strategy_id`. 설명되지 않는 계좌 차이를 운영자 자신의 보유분으로 -- 전략을 지정하면 그 전략의 보유로 -- 기록한다. 주문은 보내지 않는다. 아래 수동 보유분 절 참조. |
 | `release_manual` | `instrument_id`. 그 종목의 운영자 보유분 기록을 지운다. 주문은 보내지 않는다. |
 | `manual_exit_set` | `instrument_id`, `role`(`tp`/`sl`), `kind`(`limit`/`market`), `price`, 선택적 `size`((0, 1] 비율, 생략하면 보유 전체)와 `exit_id`(그 단계를 옮기거나 크기를 바꿈). 운영자 보유분의 청산 단계다. |
 | `manual_exit_remove` | `instrument_id`, `exit_id`. 청산 단계를 지우고 그 주문을 취소한다. |
 | `manual_watch` | `instrument_id`, `watch`(boolean). 수동 거래 화면의 연결별 관심 종목에 넣거나 뺀다. 주문은 보내지 않는다. |
 | `block_entries` | `scope`(`bot`/`instrument`/`strategy`), `target`(`bot`은 없음), 선택적 `starts_at`, `ends_at` 또는 `duration_seconds`, `cancel_pending`(기본 true), `include_operator`(기본 false), `reason`. 기간 동안 새 진입을 막는다. 진입 금지 절 참조. |
 | `lift_entry_block` | `block_id`, 선택적 `reason`. 금지를 지금 끝내거나, 시작 전이면 취소한다. |
+| `resume_portfolio` | `strategy_id`. 그 포트폴리오 전략의 멈춘 target -- 중단됐거나 다음 세션으로 이월된 -- 을 전략 보유 기준으로 다시 계획하고 지정가 단계를 처음부터 시작한다. 재개한 target은 시작 구간이 지나도 완료될 때까지 세션마다 이월한다. `strategy_missing_or_ambiguous`, `portfolio_not_configured`(포트폴리오 전략이 아님), `portfolio_not_started`, `portfolio_complete`, `portfolio_not_stopped`, `portfolio_orders_pending`으로 거절하며, 다른 증가 명령처럼 일시 정지 중이나 계좌 대조 전에도 거절한다. [포트폴리오 리밸런싱](../portfolio-rebalance.md) 참조. |
 
 전략 수동 주문은 market 주문이다. `stake_amount`는 quote 통화 증거금이며 현재가와 설정된
 전략 leverage로 수량을 계산한다. 전략 수동 주문은 다른 레버리지를 고르지 못한다. 종목에 묶인
@@ -264,6 +265,13 @@ compare-and-set이다: 명령은 화면이 보여 준 부호 있는 차이(`side
   않은 전략 체결일 수 있으니 잠시 뒤 다시 시도한다.
 - `instrument_not_traded_by_this_run` — 이 run의 어떤 전략도, manual도 그 종목을 거래하지
   않는다.
+
+`strategy_id`를 지정하면 그 차이를 그 전략의 보유로 기록한다: 운영자가 그 전략을 위해
+손으로 진입한 것이며, 전략은 이를 보유로 보고 계획한다. 멈춘 포트폴리오 target을 손으로
+마칠 때 다음 재개나 주기가 같은 수량을 다시 사지 않게 하는 경로다. 전략이 그 종목을
+거래해야 한다(`strategy_missing_or_ambiguous`, `instrument_not_traded_by_strategy`).
+run이 계좌 이력으로 이미 운영자 몫으로 기록한 체결은 운영자가 먼저 `release_manual`로 해제해야 한다.
+그러면 다시 설명되지 않는 차이가 되어 전략에 등록할 수 있다.
 
 성공하면 그 종목을 바로 대조하고, 이후에 새로 생긴 차이는 다시 불일치가 된다.
 `release_manual`은 그 반대로 주문 없이 보유분 기록만 지운다(보유분이 없으면

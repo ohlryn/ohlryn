@@ -245,6 +245,48 @@ def next_open(
     raise RuntimeError(f"calendar {calendar.id.value} has no opening within one week")
 
 
+@dataclass(frozen=True)
+class OrderSession:
+    """The stretch of order-eligible time one instant counts towards.
+
+    ``key`` names it: the local date it opened on. ``closes_at`` is when it
+    stops taking orders, where the profile has a close -- an exchange session
+    does, ``always_open`` does not. A profile without one counts each local
+    date as a session of its own, so ``next_opens_at`` is then the first
+    eligible instant of the next local date.
+    """
+
+    key: str
+    closes_at: datetime | None
+    next_opens_at: datetime
+
+
+def order_session(calendar: TradingCalendar, at: datetime) -> OrderSession:
+    """The session an aware instant belongs to, or the next one if it is outside every session."""
+
+    _require_aware(at)
+    opens = next_open(calendar, at)
+    local = opens.astimezone(calendar.timezone)
+    closes_at: datetime | None
+    if calendar.id is CalendarId.NYSE_RTH:
+        bounds = session_bounds(calendar, local.date())
+        assert bounds is not None  # an opening instant always has its session's bounds
+        closes_at = bounds.closes_at.astimezone(at.tzinfo)
+        following = next_open(calendar, closes_at)
+    elif calendar.id is CalendarId.US_RTH:
+        closes_at = datetime.combine(local.date(), time(16), tzinfo=calendar.timezone).astimezone(
+            at.tzinfo
+        )
+        following = next_open(calendar, closes_at)
+    else:
+        closes_at = None
+        midnight = datetime.combine(
+            local.date() + timedelta(days=1), time(0), tzinfo=calendar.timezone
+        )
+        following = next_open(calendar, midnight.astimezone(at.tzinfo))
+    return OrderSession(key=local.date().isoformat(), closes_at=closes_at, next_opens_at=following)
+
+
 def intervals_overlap_open(
     calendar: TradingCalendar,
     starts: pd.DatetimeIndex,
@@ -389,11 +431,13 @@ def _minutes_to_next_open(calendar_id: CalendarId) -> np.ndarray:
 
 __all__ = [
     "CalendarId",
+    "OrderSession",
     "SessionBounds",
     "TradingCalendar",
     "get_calendar",
     "intervals_overlap_open",
     "is_order_eligible",
     "next_open",
+    "order_session",
     "session_bounds",
 ]

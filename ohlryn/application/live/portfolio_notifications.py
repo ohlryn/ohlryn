@@ -77,10 +77,14 @@ def _render(
         return _money(value, currency)
 
     complete = state["status"] == "COMPLETE"
-    title = (
-        "리밸런싱 수수료 확인" if followup else ("리밸런싱 완료" if complete else "리밸런싱 미완료")
-    )
-    icon = "✅" if complete or followup else "⚠️"
+    if followup:
+        title, icon = "리밸런싱 수수료 확인", "✅"
+    elif complete:
+        title, icon = "리밸런싱 완료", "✅"
+    elif state.get("carried"):
+        title, icon = "리밸런싱 다음 세션으로 이월", "⏸️"
+    else:
+        title, icon = "리밸런싱 미완료", "⚠️"
     changed = state.get("composition_changed", False)
     if changed and complete and not followup:
         title += " · 이후 구성 변경"
@@ -152,6 +156,16 @@ def _render(
     return "\n".join(lines)
 
 
+def _render_skip(state, name):
+    return "\n".join(
+        [
+            f"⏭️ {escape(name)} 리밸런싱 건너뜀",
+            "사유: " + escape(state.get("reason") or "확인 중"),
+            "이 목표로는 주문하지 않습니다. 필요하면 수동 진입 후 전략 보유로 등록하세요.",
+        ]
+    )
+
+
 async def process_results(
     store,
     journal,
@@ -174,6 +188,14 @@ async def process_results(
         if state["status"] == "COMPLETE" and not state.get("orders"):
             continue  # cash/no-change targets still remain observable
         record = await _record(journal, key)
+        if state.get("skipped"):
+            # A window that passed without its cycle: no order, nothing to settle.
+            if "skipped" not in record.get("sent", []):
+                record.setdefault("sent", []).append("skipped")
+                strategy_id = state.get("strategy_id", "")
+                message = _render_skip(state, names.get(strategy_id, strategy_id))
+                await _dispatch(journal, key, key + ":skipped", message, record, send)
+            continue
         result_id = state["status"] + ":" + (state.get("reason") or "")
         if (
             result_id in record.get("sent", [])

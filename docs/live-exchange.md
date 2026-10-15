@@ -552,9 +552,10 @@ what is unfilled at the close and reporting that as `GTC` would say "until
 cancelled" about something that disappears at the bell. Orders read back from
 the open-order and history reads still report `GTC`.
 The connector declares `MARKET_ORDERS_SUPPORTED = False` and the engine is the
-one that picks a price: a portfolio rebalance goes out as a limit priced the
-`runtime.portfolio_limit_orders` offset through the current price, and is quoted
-again when its deadline passes unfilled.
+one that picks a price: a portfolio rebalance goes out as a limit priced a
+`runtime.portfolio_limit_orders` step through the current price, and is quoted
+again a step wider when its deadline passes unfilled, up to the last step; then
+the target waits for the next session.
 
 **There is no client order id.** The order body names the account, the venue,
 the ticker, a quantity and a price, and nothing else comes back out. A

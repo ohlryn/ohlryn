@@ -66,9 +66,10 @@ _ACTION_FIELDS = {
     "cancel_all_orders": {"strategy_id", "instrument_id"},
     "cancel_grid_orders": {"strategy_id", "instrument_id"},
     "close_all_positions": {"strategy_id", "instrument_id"},
-    # The operator's own holdings: book an unexplained difference as theirs, or
-    # forget one. Neither sends an order.
-    "adopt_residual": {"instrument_id", "side", "amount"},
+    # The operator's own holdings: book an unexplained difference as theirs --
+    # or, naming a strategy, as that strategy's -- or forget one. Neither sends
+    # an order.
+    "adopt_residual": {"instrument_id", "side", "amount", "strategy_id"},
     "release_manual": {"instrument_id"},
     # A closing level of the operator's holding: added, or moved or resized by id.
     "manual_exit_set": {"instrument_id", "exit_id", "role", "kind", "price", "size"},
@@ -85,6 +86,9 @@ _ACTION_FIELDS = {
         "reason",
     },
     "lift_entry_block": {"block_id", "reason"},
+    # A portfolio target stopped short -- its session's attempt ended, or its
+    # start window passed -- planned again from what the strategy holds.
+    "resume_portfolio": {"strategy_id"},
     "manual_watch": {"instrument_id", "watch"},
 }
 
@@ -139,6 +143,8 @@ def parse_command(body: object) -> dict[str, Any]:
     }:
         if "instrument_id" not in command:
             raise ValueError("instrument_id is required")
+    if action == "resume_portfolio" and "strategy_id" not in command:
+        raise ValueError("strategy_id is required")
     if (
         action == "resolve_leverage"
         and not {

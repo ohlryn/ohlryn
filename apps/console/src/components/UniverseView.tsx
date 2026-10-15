@@ -1,7 +1,9 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import { RefreshCw, TrendingUp, TrendingDown } from 'lucide-react';
 import { AxiosError } from 'axios';
-import { getUniverse, type UniverseResponse, type UniverseEntry } from '../services/api';
+import { getUniverse, resumePortfolio, type PortfolioRebalance, type UniverseResponse, type UniverseEntry } from '../services/api';
+import { getErrorMessage } from '../utils/errors';
+import { useConfirm } from '../manual/feedback';
 import type { BotConnection } from '../store/connectionStore';
 import { usePolling } from '../hooks/usePolling';
 
@@ -18,11 +20,43 @@ function formatVolume(vol: number | null): string {
     return `$${vol.toFixed(0)}`;
 }
 
+/**
+ * A rebalance that stopped short: waiting for the next session, or halted
+ * until the operator resumes it. Nothing for one that is running or done.
+ */
+const StoppedRebalance = ({ rebalance, onResume, sending, failure }: {
+    rebalance: PortfolioRebalance;
+    onResume: () => void;
+    sending: boolean;
+    failure: string | null;
+}) => {
+    if (!rebalance.halted && !rebalance.carried) return null;
+    const carried = !rebalance.halted;
+    return (
+        <div role="status" className="mt-3 rounded-lg border border-amber-500/25 bg-amber-500/5 px-3 py-2 text-xs">
+            <div className="flex items-center justify-between gap-3 flex-wrap">
+                <span className="font-semibold text-amber-400">
+                    {carried ? 'Rebalance carried to the next session' : 'Rebalance stopped'}
+                </span>
+                <button type="button" onClick={onResume} disabled={sending}
+                    className="px-3 py-1 rounded-lg bg-blue-500/15 text-blue-300 border border-blue-500/30 hover:bg-blue-500/25 disabled:opacity-50">
+                    {sending ? 'Resuming…' : 'Resume rebalance'}
+                </button>
+            </div>
+            {rebalance.reason && <p className="mt-1 text-amber-200/70 break-words">{rebalance.reason}</p>}
+            {failure && <p role="alert" className="mt-1 text-red-300">{failure}</p>}
+        </div>
+    );
+};
+
 export const UniverseView = ({ connection, isBotRunning = true }: UniverseViewProps) => {
     const [selectedStrategy, setSelectedStrategy] = useState<string | undefined>(undefined);
     const [data, setData] = useState<UniverseResponse | null>(null);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
+    // Keyed by strategy: switching strategies does not carry another's refusal along.
+    const [resume, setResume] = useState<{ strategy: string; sending: boolean; failure: string | null } | null>(null);
+    const confirm = useConfirm();
 
     const fetchData = useCallback(async (signal?: AbortSignal) => {
         try {
@@ -54,6 +88,18 @@ export const UniverseView = ({ connection, isBotRunning = true }: UniverseViewPr
     }, [fetchData]);
     usePolling(poll, 30000, true, true);
     useEffect(() => () => { pollAbortRef.current?.abort(); }, []);
+
+    const resumeRebalance = useCallback(async (strategy: string) => {
+        setResume({ strategy, sending: true, failure: null });
+        try {
+            await resumePortfolio(connection, strategy);
+            setResume(null);
+        } catch (err) {
+            setResume({ strategy, sending: false, failure: getErrorMessage(err, 'Resume failed.') });
+        } finally {
+            await poll();
+        }
+    }, [connection, poll]);
 
     if (loading) {
         return (
@@ -114,6 +160,23 @@ export const UniverseView = ({ connection, isBotRunning = true }: UniverseViewPr
                         </span>
                     )}
                 </div>
+                {data.last_rebalance && data.strategy_id && (
+                    <StoppedRebalance
+                        rebalance={data.last_rebalance}
+                        sending={resume?.strategy === data.strategy_id && resume.sending}
+                        failure={resume?.strategy === data.strategy_id ? resume.failure : null}
+                        onResume={() => {
+                            const strategy = data.strategy_id!;
+                            // It sends orders: asked first, as every order is.
+                            confirm.ask(
+                                <>Resume {strategy}'s rebalance? Its remaining orders are quoted again from the first step.</>,
+                                () => { void resumeRebalance(strategy); },
+                                'Resume',
+                            );
+                        }}
+                    />
+                )}
+                {confirm.element}
             </div>
 
             {/* Table */}

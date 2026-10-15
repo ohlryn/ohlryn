@@ -79,9 +79,12 @@
         "portfolio_limit_orders": {
           "type": "object",
           "properties": {
-            "offset_bps": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10000},
-            "requote_seconds": {"type": "integer", "minimum": 1},
-            "max_quotes": {"type": "integer", "minimum": 1}
+            "offset_steps_bps": {
+              "type": "array",
+              "minItems": 1,
+              "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10000}
+            },
+            "requote_seconds": {"type": "integer", "minimum": 1}
           },
           "additionalProperties": false
         },

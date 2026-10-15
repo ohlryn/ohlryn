@@ -1713,23 +1713,25 @@ async def test_a_limit_only_venue_is_quoted_through_the_price_and_sized_at_the_l
     from ohlryn.strategy.quantity import slot_quantity
 
     run = limit_run(LimitOnlyVenue())
-    # A slot of 1000.5: ten shares at the price, nine at the limit.
-    run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
+    # A slot of 1002: ten shares at the first step's limit, nine at the ceiling's.
+    run.venue.equity = run.venue.margin_ceiling = 2004 / 0.95
     await run.seed("OLD/USDT:USDT", 2)
     await run.start()
     for _ in range(10):
         await run.tick()
 
     assert run.driver._portfolio.state["status"] == "COMPLETE"
-    # The close is sold first, below the price; the opens are bought above it.
+    # The close is sold first, below the price; the opens are bought above it,
+    # each at the first step.
     assert [(c.symbol, c.side, c.order_type, c.price) for c in run.commands] == [
-        ("OLD/USDT:USDT", OrderSide.SELL, OrderType.LIMIT, 99.7),
-        (PAIRS[0], OrderSide.BUY, OrderType.LIMIT, 100.3),
-        (PAIRS[1], OrderSide.BUY, OrderType.LIMIT, 100.3),
+        ("OLD/USDT:USDT", OrderSide.SELL, OrderType.LIMIT, 99.9),
+        (PAIRS[0], OrderSide.BUY, OrderType.LIMIT, 100.1),
+        (PAIRS[1], OrderSide.BUY, OrderType.LIMIT, 100.1),
     ]
     assert {c.timeout for c in run.commands} == {timedelta(seconds=60)}
-    # Sized at the limit a cash account is asked for, not at the price.
-    assert slot_quantity(2001, 0.5, 1, 100.3) < 10 <= slot_quantity(2001, 0.5, 1, 100)
+    # Sized at the ceiling's limit, which a later quote may be asked for, not
+    # at the price or at the first step.
+    assert slot_quantity(2004, 0.5, 1, 100.5) < 10 <= slot_quantity(2004, 0.5, 1, 100.1)
     assert [c.amount for c in run.commands] == [2, 9, 9]
 
 
@@ -1751,11 +1753,12 @@ async def test_an_unfilled_quote_is_withdrawn_and_quoted_again_from_the_new_pric
     run = limit_run(LimitOnlyVenue(0, 0))
     await run.start()
     first = await ticks_until_orders(run, 2)
-    assert [c.price for c in first] == [100.3, 100.3]
+    assert [c.price for c in first] == [100.1, 100.1]
 
     await withdraw_at_deadline(run, price=101)
     second = await ticks_until_orders(run, 2)
 
+    # From the price then, one step wider.
     assert [(c.symbol, c.price, c.amount) for c in second] == [
         (c.symbol, 101.3, c.amount) for c in first
     ]
@@ -1786,27 +1789,583 @@ async def test_a_part_filled_quote_is_quoted_again_for_what_it_did_not_fill():
     assert run.ledger.position(PAIRS[0], "portfolio").current_amount == pytest.approx(target)
 
 
+class Sessions:
+    """The strategy's sessions, turned by hand: the one the run is in, its close, the next open."""
+
+    def __init__(self, now):
+        self.key = "S1"
+        self.closes_at = None
+        self.next_opens_at = now + timedelta(minutes=30)
+
+    def __call__(self, calendar, at):
+        from ohlryn.calendar import OrderSession
+
+        return OrderSession(self.key, self.closes_at, self.next_opens_at)
+
+    def open_next(self, run):
+        self.key = f"S{int(self.key[1:]) + 1}"
+        run.now = self.next_opens_at
+        run.clock.set(run.now)
+        run.venue.now = run.now
+        self.next_opens_at = run.now + timedelta(minutes=30)
+
+
+@pytest.fixture
+def sessions(monkeypatch):
+    clock = Sessions(candles().index[-1].to_pydatetime())
+    monkeypatch.setattr("ohlryn.application.live.driver.order_session", clock)
+    return clock
+
+
+def outside_the_start_window(monkeypatch):
+    monkeypatch.setattr(LongPortfolio, "portfolio_rebalance_due", lambda self, now: False)
+
+
+async def quote_rounds(run, rounds):
+    """Let ``rounds`` rounds of both slots' quotes go out and be withdrawn unfilled."""
+
+    prices = []
+    for _ in range(rounds):
+        quotes = await ticks_until_orders(run, 2)
+        prices.append([c.price for c in quotes])
+        await withdraw_at_deadline(run)
+    for _ in range(5):
+        await run.tick()
+    return prices
+
+
 @pytest.mark.parametrize("restart", [False, True])
-async def test_quotes_that_never_fill_stop_the_rebalance_and_say_so(restart):
-    run = limit_run(LimitOnlyVenue(*[0] * 20))
+async def test_quotes_widen_to_the_ceiling_and_one_unfilled_there_carries_to_the_next_session(
+    sessions, restart
+):
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
     await run.start()
-    for round_ in range(5):
-        assert len(await ticks_until_orders(run, 2)) == 2
-        await withdraw_at_deadline(run, price=100 + round_)
-        if restart and round_ == 1:
+    prices = []
+    for round_ in range(3):
+        quotes = await ticks_until_orders(run, 2)
+        prices.append([c.price for c in quotes])
+        await withdraw_at_deadline(run)
+        if restart and round_ == 0:
+            # The ladder is counted off the checkpoint, so it resumes where it was.
             await run.start()
     for _ in range(5):
         await run.tick()
-    await withdraw_at_deadline(run)
+
+    assert prices == [[100.1, 100.1], [100.3, 100.3], [100.5, 100.5]]
+    state = run.driver._portfolio.state
+    assert state["status"] == "INCOMPLETE"
+    assert not state.get("halted")
+    assert state["reason"] == (
+        "limit orders unfilled at the 50 bps ceiling in the S1 session: "
+        f"{PAIRS[0]} BUY 9 @ 100.5, {PAIRS[1]} BUY 9 @ 100.5; "
+        "quoted again from 10 bps at the next session"
+    )
+    assert state["retry_at"] == sessions.next_opens_at.isoformat()
+    # Not chased past the ceiling for the rest of the session.
+    assert len(run.commands) == 6
+    assert state["progress"]["failed"] == 0
+
+    sessions.open_next(run)
+    reopened = await ticks_until_orders(run, 2)
+    for _ in range(5):
+        await run.tick()
+
+    # The same target, from the first step again.
+    assert [(c.symbol, c.price, c.amount) for c in reopened] == [
+        (PAIRS[0], 100.1, 9),
+        (PAIRS[1], 100.1, 9),
+    ]
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert "carried" not in state
+    assert [run.ledger.position(pair, "portfolio").current_amount for pair in PAIRS[:2]] == [9, 9]
+
+
+@pytest.mark.parametrize(
+    ("left", "price", "rests"),
+    [
+        # A quote that would still be resting at the close goes at the ceiling,
+        # and rests only until the close.
+        (timedelta(seconds=40), 100.5, None),
+        # One that ends before it is quoted at the first step for its full time.
+        (timedelta(hours=2), 100.1, timedelta(seconds=60)),
+    ],
+)
+async def test_a_quote_that_would_rest_past_the_close_goes_at_the_ceiling_until_the_close(
+    sessions, left, price, rests
+):
+    run = limit_run(LimitOnlyVenue(0, 0))
+    sessions.closes_at = run.now + left
+    await run.start()
+    quotes = await ticks_until_orders(run, 2)
+
+    assert [c.price for c in quotes] == [price, price]
+    until_close = timedelta(seconds=math.floor((sessions.closes_at - run.now).total_seconds()))
+    assert {c.timeout for c in quotes} == {rests or until_close}
+
+
+async def test_a_ceiling_quote_withdrawn_at_the_close_and_seen_at_the_next_open_starts_its_ladder(
+    sessions,
+):
+    run = limit_run(LimitOnlyVenue(0, 0))
+    sessions.closes_at = run.now + timedelta(seconds=40)
+    await run.start()
+    assert [c.price for c in await ticks_until_orders(run, 2)] == [100.5, 100.5]
+    # Withdrawn at the close, while no decision is asked for: the session is shut.
+    for _ in range(3):
+        run.now += timedelta(seconds=30)
+        run.clock.set(run.now)
+        run.venue.now = run.now
+        await run.coordinator.tick(run.now)
+    assert not run.coordinator.pending_orders()
+
+    sessions.closes_at = None
+    sessions.open_next(run)
+    reopened = await ticks_until_orders(run, 2)
+
+    # The new session quotes from the first step rather than ending at once.
+    assert [c.price for c in reopened] == [100.1, 100.1]
+    assert "carried" not in run.driver._portfolio.state
+
+
+async def test_a_target_carried_past_its_start_window_stops_and_waits_for_the_operator(
+    sessions, monkeypatch
+):
+    # The first quote of the first slot fills four of its nine. The rest of it
+    # waits for the increase phase, behind the open of the second slot.
+    run = limit_run(LimitOnlyVenue(0.5, 0, 0, 0))
+    await run.start()
+    await quote_rounds(run, 3)
+    assert run.driver._portfolio.state["carried"]["orders"] == [f"{PAIRS[1]} BUY 9 @ 100.5"]
+
+    outside_the_start_window(monkeypatch)
+    sessions.open_next(run)
     for _ in range(5):
         await run.tick()
 
     state = run.driver._portfolio.state
-    assert len(run.commands) == 10
     assert state["halted"]
-    assert state["status"] == "INCOMPLETE"
-    assert state["reason"] == f"limit orders unfilled after 5 quotes: {PAIRS[0]}, {PAIRS[1]}"
-    assert not run.ledger.positions_of("portfolio")
+    assert state["reason"] == (
+        f"start window ended with the target unfinished ({PAIRS[0]}, {PAIRS[1]}); "
+        "enter by hand and adopt it to the strategy, or resume the rebalance"
+    )
+    # Nothing more is sent, in this session or the next.
+    sessions.open_next(run)
+    for _ in range(5):
+        await run.tick()
+    assert len(run.commands) == 4
+    assert run.ledger.position(PAIRS[0], "portfolio").current_amount == 4
+
+
+async def test_a_target_completed_by_a_fill_booked_after_the_close_completes_in_the_next_session(
+    sessions, monkeypatch
+):
+    """Nothing is left of it, so the end of its window does not stop it."""
+
+    run = limit_run(LimitOnlyVenue(1, 1))
+    await run.start()
+    await ticks_until_orders(run, 2)
+    assert run.driver._portfolio.state["status"] == "RUNNING"
+
+    outside_the_start_window(monkeypatch)
+    sessions.open_next(run)
+    for _ in range(5):
+        await run.tick()
+
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert not state.get("halted")
+
+
+async def test_a_window_that_closes_inside_the_session_a_cycle_started_in_does_not_stop_it(
+    sessions, monkeypatch
+):
+    """A window as short as one candle: the cycle it started climbs its ladder all the same."""
+
+    opened = candles().index[-1].to_pydatetime()
+    monkeypatch.setattr(
+        LongPortfolio,
+        "portfolio_rebalance_due",
+        lambda self, now: now < opened + timedelta(minutes=2),
+    )
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    prices = await quote_rounds(run, 3)
+
+    assert prices == [[100.1, 100.1], [100.3, 100.3], [100.5, 100.5]]
+
+
+async def test_a_fill_at_the_close_not_yet_seen_at_the_next_open_is_waited_for_not_stopped(
+    sessions, monkeypatch
+):
+    """The venue filled both quotes at the close; the run hears of it only after it reopens."""
+
+    from ohlryn.live import OrderStatus
+
+    run = limit_run(LimitOnlyVenue(0, 0))
+    await run.start()
+    await ticks_until_orders(run, 2)
+    for key, order in list(run.venue.orders.items()):
+        run.venue.orders[key] = replace(
+            order,
+            status=OrderStatus.FILLED,
+            exec_qty=order.orig_qty,
+            avg_price=order.price,
+            exec_quote=order.orig_qty * order.price,
+        )
+        run.venue._apply_fill(order.symbol, OrderSide(order.side), order.orig_qty, order.price)
+
+    outside_the_start_window(monkeypatch)
+    sessions.open_next(run)
+    await run.tick()
+    assert not run.driver._portfolio.state.get("halted")
+    for _ in range(3):
+        await run.coordinator.tick(run.now)
+        await run.tick()
+
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert not state.get("halted")
+
+
+async def test_a_fill_still_on_its_way_to_the_ledger_is_waited_for_before_the_window_ends_it(
+    sessions, monkeypatch
+):
+    from ohlryn.application.live.handler import LiveOrderBook
+
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    await quote_rounds(run, 3)
+    outside_the_start_window(monkeypatch)
+    sessions.open_next(run)
+
+    with monkeypatch.context() as booking:
+        booking.setattr(LiveOrderBook, "has_pending_fill_projection", lambda self, identity: True)
+        await run.tick()
+        assert not run.driver._portfolio.state.get("halted")
+        # Nor does it start the new session's ladder meanwhile, which would
+        # put it past the judgement.
+        assert len(run.commands) == 6
+
+    # Booked, and nothing came of it: the target is unfinished, and stops.
+    await run.tick()
+    assert run.driver._portfolio.state["halted"]
+
+
+async def test_a_ceiling_quote_unfilled_in_the_last_session_of_its_window_stops_it_there(
+    sessions, monkeypatch
+):
+    """Not announced as carried to a session that would only stop it."""
+
+    monkeypatch.setattr(
+        LongPortfolio, "portfolio_rebalance_due", lambda self, now: now < sessions.next_opens_at
+    )
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    await quote_rounds(run, 3)
+
+    state = run.driver._portfolio.state
+    assert state["halted"]
+    assert "carried" not in state
+    assert state["reason"].endswith(
+        "; the start window ends with this session; "
+        "enter by hand and adopt it to the strategy, or resume the rebalance"
+    )
+
+
+async def test_a_resumed_target_is_carried_past_its_window_until_it_completes(
+    sessions, monkeypatch
+):
+    run = limit_run(LimitOnlyVenue(*[0] * 12))
+    await run.start()
+    await quote_rounds(run, 3)
+    outside_the_start_window(monkeypatch)
+    sessions.open_next(run)
+    await run.tick()
+    assert run.driver._portfolio.state["halted"]
+
+    await run.driver.resume_stopped_portfolio(run.context())
+    await quote_rounds(run, 3)
+    assert run.driver._portfolio.state["carried"]["session"] == "S2"
+
+    # The operator asked for it: the next session quotes it again, window or not.
+    sessions.open_next(run)
+    reopened = await ticks_until_orders(run, 2)
+    for _ in range(5):
+        await run.tick()
+    assert [c.price for c in reopened] == [100.1, 100.1]
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
+async def test_the_operator_resumes_a_stopped_target_from_what_the_strategy_holds(
+    sessions, monkeypatch
+):
+    run = limit_run(LimitOnlyVenue(0.5, 0, 0, 0))
+    await run.start()
+    await quote_rounds(run, 3)
+    outside_the_start_window(monkeypatch)
+    sessions.open_next(run)
+    for _ in range(5):
+        await run.tick()
+    assert run.driver._portfolio.state["halted"]
+
+    # The operator buys the second slot by hand and books it to the strategy.
+    run.venue._apply_fill(PAIRS[1], OrderSide.BUY, 9, 100)
+    await run.ledger.adopt(
+        PAIRS[1], 9, price=100, at=run.now, client_order_id="manual-adopt:op", owner="portfolio"
+    )
+    resumed = await run.driver.resume_stopped_portfolio(run.context())
+    assert resumed["unfinished"] == [PAIRS[0]]
+    quotes = await ticks_until_orders(run, 1)
+    for _ in range(5):
+        await run.tick()
+
+    # Only what the strategy does not hold yet, from the first step; the
+    # adopted slot is not bought again.
+    assert [(c.symbol, c.amount, c.price) for c in quotes] == [(PAIRS[0], 5, 100.1)]
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert [run.ledger.position(pair, "portfolio").current_amount for pair in PAIRS[:2]] == [9, 9]
+    assert [run.venue.positions[pair].position_amount for pair in PAIRS[:2]] == [9, 9]
+
+
+async def test_only_a_stopped_target_is_resumed(sessions, monkeypatch):
+    from ohlryn.application.live.portfolio import PortfolioResumeRefused
+
+    async def refusal(run):
+        with pytest.raises(PortfolioResumeRefused) as refused:
+            await run.driver.resume_stopped_portfolio(run.context())
+        return refused.value.code
+
+    run = limit_run(LimitOnlyVenue(0, 0))
+    await run.start()
+    assert await refusal(run) == "portfolio_not_started"
+    await ticks_until_orders(run, 2)
+    assert await refusal(run) == "portfolio_not_stopped"
+
+    done = limit_run(LimitOnlyVenue())
+    await done.start()
+    for _ in range(10):
+        await done.tick()
+    assert done.driver._portfolio.state["status"] == "COMPLETE"
+    assert await refusal(done) == "portfolio_complete"
+
+    # Halted with its orders still out: what they fill is not known yet.
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    working = limit_run(LimitOnlyVenue(0, 0))
+    await working.start()
+    await ticks_until_orders(working, 2)
+    target = PortfolioTarget.parse(working.driver._portfolio.state["target"])
+    await working.driver._portfolio.halt(working.context(), target, "protective stop")
+    assert await refusal(working) == "portfolio_orders_pending"
+
+
+async def test_a_session_ends_only_once_every_order_of_the_phase_has_answered(sessions):
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    for _ in range(2):
+        await ticks_until_orders(run, 2)
+        await withdraw_at_deadline(run)
+    first, second = await ticks_until_orders(run, 2)
+
+    # The first ceiling quote is withdrawn early; the second is still resting.
+    await run.coordinator.cancel(first.client_order_id)
+    for _ in range(3):
+        await run.coordinator.tick(run.now)
+        await run.tick()
+    assert "carried" not in run.driver._portfolio.state
+    assert [o.client_order_id for o in run.coordinator.pending_orders()] == [second.client_order_id]
+
+    await withdraw_at_deadline(run)
+    for _ in range(3):
+        await run.tick()
+    assert run.driver._portfolio.state["carried"]["orders"] == [
+        f"{PAIRS[0]} BUY 9 @ 100.5",
+        f"{PAIRS[1]} BUY 9 @ 100.5",
+    ]
+
+
+async def test_a_ceiling_quote_cancelled_by_a_halt_does_not_end_the_resumed_ladder(sessions):
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    for _ in range(2):
+        await ticks_until_orders(run, 2)
+        await withdraw_at_deadline(run)
+    assert [c.price for c in await ticks_until_orders(run, 2)] == [100.5, 100.5]
+    rebalancer = run.driver._portfolio
+    target = PortfolioTarget.parse(rebalancer.state["target"])
+    await rebalancer.halt(run.context(), target, "protective stop interrupted target")
+    await run.tick()  # the halt withdraws the resting entries
+    await withdraw_at_deadline(run)
+
+    await run.driver.resume_stopped_portfolio(run.context())
+    resumed = await ticks_until_orders(run, 2)
+
+    # Withdrawn before the resume, at the ceiling of the ladder the resume
+    # replaced: it ends nothing, and the new ladder starts at the first step.
+    assert [c.price for c in resumed] == [100.1, 100.1]
+    assert "carried" not in rebalancer.state
+
+
+async def test_a_carried_target_is_resumed_now_from_the_first_step(sessions):
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    await quote_rounds(run, 3)
+    assert run.driver._portfolio.state["carried"]
+
+    await run.driver.resume_stopped_portfolio(run.context())
+    quotes = await ticks_until_orders(run, 2)
+
+    # Inside the same session, without waiting for the next one.
+    assert [c.price for c in quotes] == [100.1, 100.1]
+
+
+async def test_a_new_target_replaces_one_carried_to_the_next_session(sessions):
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    await quote_rounds(run, 3)
+    rebalancer = run.driver._portfolio
+    carried = PortfolioTarget.parse(rebalancer.state["target"])
+    following = replace(
+        carried,
+        request=replace(
+            carried.request,
+            signal_at=carried.request.signal_at + timedelta(days=30),
+            data_through=carried.request.data_through + timedelta(days=30),
+            data_fingerprint="next-cycle",
+        ),
+    )
+
+    commands = await rebalancer.tick(run.context(), following, allow_start=True)
+    assert rebalancer.state["target_id"] == following.identity
+    if not commands:
+        commands = await rebalancer.tick(run.context(), following, allow_start=True)
+
+    assert "carried" not in rebalancer.state
+    assert [c.intent.price for c in commands] == [100.1, 100.1]
+
+
+def skips(run):
+    return {
+        key: value
+        for key, value in run.store.values.items()
+        if key.startswith("portfolio.result:portfolio:skipped:")
+    }
+
+
+async def test_a_window_that_passes_without_its_target_is_announced_once(monkeypatch):
+    from ohlryn.strategy.portfolio import PortfolioTargetError
+
+    class Unprepared(LongPortfolio):
+        async def portfolio_weights(self, request, instrument_ids):
+            raise PortfolioTargetError("dividend history missing for P0")
+
+    run = Run(LimitOnlyVenue(), strategy_type=Unprepared)
+    await run.start()
+    for _ in range(3):
+        await run.tick()
+    assert skips(run) == {}
+
+    monkeypatch.setattr(Unprepared, "portfolio_rebalance_due", lambda self, now: False)
+    for _ in range(3):
+        await run.tick()
+    await run.start()
+    for _ in range(3):
+        await run.tick()
+
+    (skipped,) = skips(run).values()
+    assert skipped["reason"] == "dividend history missing for P0"
+    assert skipped["skipped"] and skipped["status"] == "INCOMPLETE"
+    assert run.commands == []
+
+
+async def test_a_target_prepared_only_after_its_window_was_announced_is_not_announced_again(
+    monkeypatch,
+):
+    from ohlryn.strategy.portfolio import PortfolioTargetError
+
+    class LateData(LongPortfolio):
+        ready = False
+
+        async def portfolio_weights(self, request, instrument_ids):
+            if not type(self).ready:
+                raise PortfolioTargetError("dividend history missing for P0")
+            return await super().portfolio_weights(request, instrument_ids)
+
+    run = Run(LimitOnlyVenue(), strategy_type=LateData)
+    await run.start()
+    for _ in range(3):
+        await run.tick()
+    monkeypatch.setattr(LateData, "portfolio_rebalance_due", lambda self, now: False)
+    await run.tick()
+    LateData.ready = True
+    for _ in range(3):
+        await run.tick()
+
+    (skipped,) = skips(run).values()
+    assert skipped["reason"] == "dividend history missing for P0"
+    assert run.commands == []
+
+
+async def test_a_target_first_met_outside_its_window_is_announced_once_across_restarts(
+    monkeypatch,
+):
+    outside_the_start_window(monkeypatch)
+    run = limit_run(LimitOnlyVenue())
+    await run.start()
+    await run.tick()
+    announced = run.now
+    for _ in range(3):
+        await run.tick()
+    await run.start()
+    for _ in range(3):
+        await run.tick()
+
+    (skipped,) = skips(run).values()
+    assert skipped["reason"] == "the run was not trading while this target could start"
+    # Written when it was first met, not again at every later decision.
+    assert skipped["captured_at"] == announced.isoformat()
+    assert run.commands == []
+
+
+async def test_a_window_whose_cycle_started_announces_nothing(monkeypatch):
+    run = limit_run(LimitOnlyVenue())
+    await run.start()
+    for _ in range(10):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    outside_the_start_window(monkeypatch)
+    for _ in range(3):
+        await run.tick()
+    await run.start()
+    await run.tick()
+
+    assert skips(run) == {}
+
+
+async def test_a_portfolio_decided_while_its_session_is_shut_is_asked_again_when_it_opens(
+    monkeypatch,
+):
+    """A daily candle closes at midnight UTC, when no US session is open: its
+    decision is held for the open rather than for the next close."""
+
+    from ohlryn.calendar import get_calendar
+
+    run = limit_run(LimitOnlyVenue())
+    await run.start()
+    # 2026-03-01 is a Sunday. The opening is put before this hourly candle's
+    # close, as a daily candle's close is after the next opening.
+    run.driver._calendar = get_calendar("nyse_rth")
+    opens = run.now + timedelta(minutes=10)
+    monkeypatch.setattr("ohlryn.application.live.driver.next_open", lambda calendar, at: opens)
+    assert await run.driver.on_candle_close(run.context()) == ()
+
+    assert run.commands == []
+    assert run.driver.next_decision_at(run.context(), run.now) == opens
 
 
 async def test_a_refused_quote_is_not_quoted_again():
@@ -1874,7 +2433,11 @@ def make_connector(**credentials):
     ("connector", "stated", "quoted"),
     [
         ("limit_venue:make_connector", None, {}),
-        ("limit_venue:make_connector", {"max_quotes": 3}, {"max_quotes": 3}),
+        (
+            "limit_venue:make_connector",
+            {"offset_steps_bps": [20, 40]},
+            {"offset_steps_bps": (20.0, 40.0)},
+        ),
         ("demo_venue:make_connector", None, None),
     ],
 )
@@ -1948,7 +2511,7 @@ def test_a_quote_is_rounded_to_the_tick_on_the_side_of_the_offset(side, price, l
     )
     context = SimpleNamespace(market=LimitOnlyVenue())
 
-    assert rebalancer._limit_price(context, PAIRS[0], side, price) == limit
+    assert rebalancer._limit_price(context, PAIRS[0], side, price, 30) == limit
 
 
 async def test_remaining_target_is_funded_at_the_limit_before_any_open_is_sent():
@@ -1998,11 +2561,12 @@ async def test_a_quote_whose_acknowledgement_was_lost_is_never_placed_twice():
     for _ in range(10):
         await run.tick()
 
-    # The order held behind it is planned again with the remainder, at the price then.
+    # The order held behind it is planned again with the remainder, at the
+    # price then: the withdrawn one a step wider, the never-sent one at the first.
     assert [(c.symbol, c.price) for c in run.commands] == [
-        (PAIRS[0], 100.3),
+        (PAIRS[0], 100.1),
         (PAIRS[0], 101.3),
-        (PAIRS[1], 101.3),
+        (PAIRS[1], 101.1),
     ]
     assert run.driver._portfolio.state["status"] == "COMPLETE"
 
@@ -2013,7 +2577,7 @@ async def test_a_requote_is_held_to_the_budget_at_its_limit_not_at_the_price():
     await run.start()
     assert [c.amount for c in await ticks_until_orders(run, 2)] == [9, 9]
 
-    # 9 at 111.23 leaves 999.93 of the 2001 budget: 8.99 shares at the limit,
+    # 9 at the ceiling's 111.45 leaves 997.95 of the 2001 budget: 8.95 shares,
     # where the price alone (110.90) would have left room for a ninth.
     await withdraw_at_deadline(run, price=110.9)
     second = await ticks_until_orders(run, 2)
@@ -2050,11 +2614,12 @@ async def test_a_held_quote_is_planned_again_at_the_size_its_price_then_funds():
     await withdraw_at_deadline(run, price=110.9)
     await ticks_until_orders(run, 2)
 
-    # Planned at 100.30 for nine; at 111.23 the budget funds nine and then eight.
+    # Planned at 100.10 for nine; at 110.90 the budget funds nine and then
+    # eight, the withdrawn one quoted a step wider and the never-sent one at the first.
     assert [(c.symbol, c.price, c.amount) for c in run.commands] == [
-        (PAIRS[0], 100.3, 9),
+        (PAIRS[0], 100.1, 9),
         (PAIRS[0], 111.23, 9),
-        (PAIRS[1], 111.23, 8),
+        (PAIRS[1], 111.01, 8),
     ]
 
 
@@ -2133,3 +2698,22 @@ async def test_an_instrument_refused_once_is_not_held_behind_one_refused_for_goo
                 pass
 
     assert [p.pair for p in run.ledger.positions_of("portfolio")] == ["OLD/USDT:USDT"]
+
+
+async def test_a_holding_on_the_other_side_is_not_the_target_however_large():
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = Run(strategy_type=LongPortfolio)
+    await run.start()
+    for _ in range(10):
+        await run.tick()
+    rebalancer = run.driver._portfolio
+    assert rebalancer._unfinished(run.context()) == []
+    held = PortfolioTarget.parse(rebalancer.state["target"])
+    rebalancer.state["target"] = replace(
+        held,
+        request=replace(held.request, long_count=0, short_count=2),
+        weights=tuple(replace(w, side=PositionSide.SHORT) for w in held.weights),
+    ).document()
+
+    assert rebalancer._unfinished(run.context()) == sorted(PAIRS[:2])

@@ -8,6 +8,7 @@ import {
     cancelManualOrder,
     releaseManual,
     removeManualExit,
+    searchManualInstruments,
     sendManualOrder,
     setManualExit,
     watchInstrument,
@@ -166,6 +167,21 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         return resend(price, amount);
     };
 
+    /** A difference entered by hand for the strategy that trades the instrument, booked to it. */
+    const adoptToStrategy = async (symbol: string, residual: number) => {
+        const rows = await searchManualInstruments(connection, symbol).catch(() => []);
+        const owner = rows.find(row => row.instrument_id === symbol)?.strategy_id;
+        if (!owner) {
+            toast.show(`No strategy of this run trades ${symbol}`, [], 'bad');
+            return;
+        }
+        confirm.ask(
+            <>Record {symbol} {signed(residual)} as strategy {owner}'s position? No order is sent; the strategy plans from it.</>,
+            () => { void commands.run(`adopt:${symbol}`, () => adoptResidual(connection, symbol, residual, owner)); },
+            'Record',
+        );
+    };
+
     const saveLevels = async (target: ManualHolding, draft: EditedLevel[]): Promise<string | null> => {
         const steps = levelSteps(target.exits, draft, target.amount);
         let done = 0;
@@ -283,10 +299,11 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                     onSaveLevels={saveLevels}
                     onCancelOrder={order => { void commands.run(`cancel:${order.client_order_id}`, () => cancelManualOrder(connection, order.client_order_id)); }}
                     onAdopt={(symbol, residual) => confirm.ask(
-                        <>Record {symbol} <b className={residual > 0 ? 'text-green-400' : 'text-red-400'}>{residual > 0 ? 'LONG' : 'SHORT'}</b> {qty(Math.abs(residual))} as your manual position? No order is sent.</>,
+                        <>Record {symbol} {signed(residual)} as your manual position? No order is sent.</>,
                         () => { void commands.run(`adopt:${symbol}`, () => adoptResidual(connection, symbol, residual)).then(ok => { if (ok) setTab('positions'); }); },
                         'Record',
                     )}
+                    onAdoptToStrategy={(symbol, residual) => { void adoptToStrategy(symbol, residual); }}
                 />
             </div>
             {confirm.element}
@@ -294,6 +311,11 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         </div>
     );
 };
+
+/** A signed difference as the confirmation names it: its side, then its size. */
+const signed = (residual: number) => (
+    <><b className={residual > 0 ? 'text-green-400' : 'text-red-400'}>{residual > 0 ? 'LONG' : 'SHORT'}</b> {qty(Math.abs(residual))}</>
+);
 
 /** The latest refusal of a command sent from a list or a dialog that has gone, until dismissed. */
 const CommandErrors = ({ failures, onDismiss }: { failures: { key: string; message: string }[]; onDismiss: (key: string) => void }) => {

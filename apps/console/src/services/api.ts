@@ -430,17 +430,28 @@ export const watchInstrument = async (connection: BotConnection, pair: string, w
     sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'manual_watch', instrument_id: pair, watch });
 
 /**
- * Book an unexplained difference as the operator's own. `residual` is the
+ * Book an unexplained difference as the operator's own -- or, naming a
+ * strategy, as that strategy's, which then plans from it. `residual` is the
  * signed quantity the screen showed; the run reads the account again and
  * refuses if it is no longer that (compare-and-set). No order is sent.
  */
-export const adoptResidual = async (connection: BotConnection, pair: string, residual: number): Promise<unknown> =>
+export const adoptResidual = async (
+    connection: BotConnection, pair: string, residual: number, strategyId?: string,
+): Promise<unknown> =>
     sendOperatorCommand(getApi(connection, 'engine'), connection, {
         action: 'adopt_residual',
         instrument_id: pair,
         side: residual > 0 ? 'long' : 'short',
         amount: Math.abs(residual),
+        ...(strategyId ? { strategy_id: strategyId } : {}),
     });
+
+/**
+ * Resume a portfolio strategy's target that stopped short -- halted, or
+ * waiting for the next session -- planned again from what the strategy holds.
+ */
+export const resumePortfolio = async (connection: BotConnection, strategyId: string): Promise<unknown> =>
+    sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'resume_portfolio', strategy_id: strategyId });
 
 /** Forget the operator's holding of one instrument. No order is sent. */
 export const releaseManual = async (connection: BotConnection, pair: string): Promise<unknown> =>
@@ -514,11 +525,23 @@ export interface UniverseEntry {
     avg_dollar_volume: number | null;
 }
 
+/** A portfolio strategy's current rebalance, as its checkpoint holds it. */
+export interface PortfolioRebalance {
+    status?: 'RUNNING' | 'INCOMPLETE' | 'COMPLETE';
+    reason?: string | null;
+    /** Stopped until the operator resumes it (see the portfolio rebalance guide). */
+    halted?: boolean;
+    /** Waiting for the next session, after a quote at the ceiling went unfilled. */
+    carried?: { session: string; orders: string[] };
+    retry_at?: string | null;
+    progress?: { unfinished_symbols?: string[] };
+}
+
 export interface UniverseResponse {
     strategy_id?: string;
     strategies?: string[];
     entries: UniverseEntry[];
-    last_rebalance: string | null;
+    last_rebalance: PortfolioRebalance | null;
     cached_pairs: number;
     open_positions: number;
     availability?: { selection?: string };

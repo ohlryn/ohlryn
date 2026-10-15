@@ -97,7 +97,13 @@ from ohlryn.backtest.execution import (
 )
 from ohlryn.backtest.schedule import ParameterSchedule, ParameterScheduleCursor
 from ohlryn.backtest.spec import InstrumentSpec
-from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible, next_open
+from ohlryn.calendar import (
+    TradingCalendar,
+    get_calendar,
+    is_order_eligible,
+    next_open,
+    order_session,
+)
 from ohlryn.data import parse_timeframe
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
@@ -597,6 +603,8 @@ class LiveStrategyDriver:
             self._capital_weight,
             self.sizing_leverage_for,
             limit_orders=portfolio_limit_orders,
+            sessions=lambda at: order_session(self._calendar, at),
+            due_at=lambda at: self._default_strategy.portfolio_rebalance_due(at),
         )
 
     @property
@@ -1219,6 +1227,13 @@ class LiveStrategyDriver:
                     logger.exception("strategy %s universe analysis incomplete", self.strategy_id)
                     if self._default_strategy.portfolio_rebalance_enable:
                         await self._portfolio.incomplete(context, "universe analysis incomplete")
+                        if is_order_eligible(self._calendar, self._now):
+                            await self._portfolio.observe_window(
+                                context,
+                                due=self._default_strategy.portfolio_rebalance_due(self._now),
+                                target=None,
+                                error="universe analysis incomplete",
+                            )
                         await self._mark_open_positions(context)
                         return await self._portfolio_protection(context)
                     entries_blocked = True
@@ -1677,6 +1692,19 @@ class LiveStrategyDriver:
         commands = await self._portfolio.tick(context, target, allow_start=False)
         return (*self._portfolio_halt_cancellations(context), *commands)
 
+    async def resume_stopped_portfolio(self, context: LiveContext) -> dict[str, Any]:
+        """Resume this strategy's stopped target on the operator's word.
+
+        Raises `PortfolioResumeRefused` with the reason it cannot. Its orders
+        go when the run next resumes the portfolio, inside a session.
+        """
+
+        from ohlryn.application.live.portfolio import PortfolioResumeRefused
+
+        if not self._default_strategy.portfolio_rebalance_enable:
+            raise PortfolioResumeRefused("portfolio_not_configured")
+        return await self._portfolio.resume(context)
+
     async def prepare_portfolio_order(self, context: LiveContext, command) -> bool | None:
         if not isinstance(command, SubmitOrder):
             return None
@@ -1842,7 +1870,11 @@ class LiveStrategyDriver:
         from ohlryn.strategy.target import holding_inputs
 
         if not is_order_eligible(self._calendar, self._now):
+            # Held for the session rather than answered: the target is decided
+            # again when it opens, which is when its orders can go.
+            self._session_closed = True
             return ()
+        due = self._default_strategy.portfolio_rebalance_due(self._now)
         try:
             target = await prepare_portfolio_target(
                 self._default_strategy,
@@ -1853,11 +1885,13 @@ class LiveStrategyDriver:
             )
         except PortfolioTargetError as exc:
             await self._portfolio.incomplete(context, str(exc))
+            await self._portfolio.observe_window(context, due=due, target=None, error=str(exc))
             return await self._portfolio_protection(context)
         kept = target is None and bool(getattr(self._default_strategy, "_portfolio_kept", False))
         if kept:
             target = self._default_strategy.portfolio_snapshot
         if target is None:
+            await self._portfolio.observe_window(context, due=due, target=None)
             return await self._portfolio_protection(context)
         self._selection_at = target.request.data_through
         self._ranked_candidates = [
@@ -1876,11 +1910,8 @@ class LiveStrategyDriver:
         protection = await self._portfolio_protection(context, target)
         if protection:
             return (*self._portfolio_halt_cancellations(context), *protection)
-        commands = await self._portfolio.tick(
-            context,
-            target,
-            allow_start=not kept and self._default_strategy.portfolio_rebalance_due(self._now),
-        )
+        commands = await self._portfolio.tick(context, target, allow_start=not kept and due)
+        await self._portfolio.observe_window(context, due=due, target=target)
         return (*self._portfolio_halt_cancellations(context), *commands)
 
     def _portfolio_halt_cancellations(self, context: LiveContext) -> tuple[CancelOrder, ...]:

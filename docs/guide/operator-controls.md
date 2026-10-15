@@ -64,7 +64,8 @@ refused now, with the reason in `error.code`:
 - `bot_not_running` — no bot is running behind this API, or it is starting or
   stopping. Nothing is held to be sent later.
 - `paused` — the bot is paused, and the command adds exposure (`manual_entry`,
-  `manual_add`, `resolve_leverage`). Commands that take risk off are carried out.
+  `manual_add`, `resolve_leverage`, `resume_portfolio`). Commands that take risk
+  off are carried out.
 - `account_not_reconciled` — the bot's last account audit did not succeed, and
   the command adds exposure. Commands that take risk off are carried out.
 
@@ -115,13 +116,14 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 | `cancel_grid_orders` | Optional strategy/instrument filters; only native managed grid orders. |
 | `cancel_all_orders` | Optional strategy/instrument filters; only configured strategies' managed orders, including protectors. |
 | `close_all_positions` | Optional strategy/instrument filters; close the frozen set of managed strategy positions. Without `strategy_id` it leaves the operator's own holdings (below) alone; `strategy_id: "manual"` closes those. |
-| `adopt_residual` | `instrument_id`, `side` (`long`/`short`), positive `amount`. Books an unexplained account difference as the operator's own holding. Sends no order. See Manual holdings below. |
+| `adopt_residual` | `instrument_id`, `side` (`long`/`short`), positive `amount`, optional `strategy_id`. Books an unexplained account difference as the operator's own holding -- or, naming a strategy, as that strategy's. Sends no order. See Manual holdings below. |
 | `release_manual` | `instrument_id`. Forgets the operator's own holding of that instrument. Sends no order. |
 | `manual_exit_set` | `instrument_id`, `role` (`tp`/`sl`), `kind` (`limit`/`market`), `price`, optional `size` (share in (0, 1]; omitted is the whole holding) and `exit_id` (move or resize that level). A closing level of the operator's own holding. |
 | `manual_exit_remove` | `instrument_id`, `exit_id`. Removes a closing level and cancels its order. |
 | `manual_watch` | `instrument_id`, `watch` (boolean). Adds or removes an instrument from the connection's watchlist on the manual screen. Sends no order. |
 | `block_entries` | `scope` (`bot`/`instrument`/`strategy`), `target` (none for `bot`), optional `starts_at`, `ends_at` or `duration_seconds`, `cancel_pending` (default true), `include_operator` (default false), `reason`. Holds back new entries for a period. See Entry blocks. |
 | `lift_entry_block` | `block_id`, optional `reason`. Ends a block now, or cancels one that has not started. |
+| `resume_portfolio` | `strategy_id`. Resumes that portfolio strategy's stopped target -- halted, or carried to the next session -- planned again from what the strategy holds, its limit ladder from the first step. A resumed target is carried from session to session until it completes, past its start window. Refused with `strategy_missing_or_ambiguous`, `portfolio_not_configured` (not a portfolio strategy), `portfolio_not_started`, `portfolio_complete`, `portfolio_not_stopped` or `portfolio_orders_pending`, and like any increase while paused or before the account is reconciled. See [portfolio rebalancing](../portfolio-rebalance.md). |
 
 A strategy's manual orders are market orders. `stake_amount` is quote-currency margin, converted
 using the current price and the strategy's leverage. A strategy's manual order
@@ -320,6 +322,15 @@ reads the account again, and anything else is refused. Refusals:
   reported yet. Try again shortly.
 - `instrument_not_traded_by_this_run` — neither a strategy in this run nor the
   manual owner trades it.
+
+Naming a `strategy_id` books the difference to that strategy instead: what the
+operator entered by hand on its behalf, which it then holds and plans from. This
+is how a portfolio target that stopped short is completed by hand without the
+next resume or cycle buying the same quantity again. The strategy must trade the
+instrument (`strategy_missing_or_ambiguous`, `instrument_not_traded_by_strategy`).
+A fill the run already booked as the operator's from the account history has to
+be released with `release_manual` first; it is then unexplained again and can be
+registered to the strategy.
 
 On success the instrument is reconciled at once, and a difference that appears
 later is a disagreement again. `release_manual` is the reverse: it drops the

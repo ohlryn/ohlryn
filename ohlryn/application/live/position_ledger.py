@@ -446,9 +446,12 @@ class LivePositionLedger:
         at: datetime,
         client_order_id: str,
         leverage: int = 1,
+        owner: str = MANUAL_OWNER,
     ) -> Trade:
         """Book a signed quantity the operator says is theirs to their manual holding.
 
+        Or, naming a strategy as ``owner``, to that strategy's holding: what
+        the operator entered by hand for it, which it then counts as its own.
         Only an operator's explicit registration calls this; it never sends an
         order. Registered against an opposite holding, it reduces that first and
         opens the rest on the other side -- what the account itself would hold.
@@ -464,6 +467,7 @@ class LivePositionLedger:
             client_order_id=client_order_id,
             tag="manual_adopt",
             leverage=leverage,
+            owner=owner,
         )
 
     async def attribute_external(
@@ -532,8 +536,9 @@ class LivePositionLedger:
         tag: str,
         leverage: int,
         order_id: str = "",
+        owner: str = MANUAL_OWNER,
     ) -> Trade:
-        """Book a signed quantity to the manual holding as the account would hold it.
+        """Book a signed quantity to ``owner``'s holding as the account would hold it.
 
         Against an opposite holding it reduces that first and opens the rest on
         the other side.
@@ -541,20 +546,22 @@ class LivePositionLedger:
 
         side = OrderSide.BUY if quantity > 0 else OrderSide.SELL
         remaining = abs(quantity)
-        held = self.position(pair, MANUAL_OWNER)
+        held = self.position(pair, owner)
         if held is not None and (held.side is PositionSide.LONG) != (quantity > 0):
             taken = min(remaining, held.current_amount)
-            await self._book(pair, side, taken, price, at, client_order_id, tag, leverage, order_id)
+            await self._book(
+                pair, side, taken, price, at, client_order_id, tag, leverage, order_id, owner
+            )
             remaining = quantity_difference(remaining, taken)
             client_order_id += ":rest"
         if remaining > NET_TOLERANCE:
             await self._book(
-                pair, side, remaining, price, at, client_order_id, tag, leverage, order_id
+                pair, side, remaining, price, at, client_order_id, tag, leverage, order_id, owner
             )
-        trade = self.position(pair, MANUAL_OWNER)
+        trade = self.position(pair, owner)
         if trade is None:
             # Exactly offset: the holding closed and nothing is left on either side.
-            return self._closed[(pair, MANUAL_OWNER)][-1]
+            return self._closed[(pair, owner)][-1]
         return trade
 
     async def release(
@@ -592,11 +599,12 @@ class LivePositionLedger:
         tag: str,
         leverage: int,
         order_id: str = "",
+        owner: str = MANUAL_OWNER,
     ) -> Trade | None:
         previous_last_fill = self._last_fill.get(pair)
         trade = await self.apply_fill(
             pair=pair,
-            strategy_id=MANUAL_OWNER,
+            strategy_id=owner,
             side=side,
             quantity=quantity,
             price=price,

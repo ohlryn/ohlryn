@@ -1646,3 +1646,80 @@ async def test_a_close_that_fails_part_way_does_not_hold_back_the_strategy_for_g
         assert not control.blocks_increase(strategy.strategy_id, PAIR)
     finally:
         store.close()
+
+
+def _resume(request_id: str, strategy_id: str) -> dict:
+    return parse_command(
+        {"request_id": request_id, "action": "resume_portfolio", "strategy_id": strategy_id}
+    )
+
+
+def test_a_resume_names_the_portfolio_strategy():
+    with pytest.raises(ValueError, match="strategy_id is required"):
+        parse_command({"request_id": "r", "action": "resume_portfolio"})
+    with pytest.raises(ValueError, match="fields not supported"):
+        parse_command(
+            {
+                "request_id": "r",
+                "action": "resume_portfolio",
+                "strategy_id": "p",
+                "instrument_id": PAIR,
+            }
+        )
+
+
+async def test_a_resume_wakes_the_stopped_portfolio_and_refuses_one_that_is_not(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from ohlryn.application.live.portfolio import PortfolioResumeRefused
+
+    store, _, _, _, _, context, inbox, control = await setup_control(tmp_path)
+    try:
+        app = _bot(control, inbox, context)
+        stopped = SimpleNamespace(
+            strategy_id="portfolio",
+            resume_stopped_portfolio=AsyncMock(
+                return_value={"target_id": "t", "phase": "OPEN", "unfinished": ["P0"]}
+            ),
+        )
+        running = SimpleNamespace(
+            strategy_id="running",
+            resume_stopped_portfolio=AsyncMock(
+                side_effect=PortfolioResumeRefused("portfolio_not_stopped")
+            ),
+        )
+        app._composition.strategies = (*app._composition.strategies, stopped, running)
+        control.handlers["resume_portfolio"] = app._resume_portfolio_command
+        informed: list[str] = []
+        app._inform = AsyncMock(side_effect=informed.append)
+        for request_id, strategy_id in (
+            ("stopped", "portfolio"),
+            ("running", "running"),
+            ("not-a-portfolio", "strategy-a"),
+            ("unknown", "nobody"),
+        ):
+            inbox.accept(_resume(request_id, strategy_id))
+            await app.operator_command(request_id)
+
+        assert inbox.get("stopped")["status"] == "completed"
+        assert inbox.get("stopped")["result"]["portfolio"]["unfinished"] == ["P0"]
+        # Its orders go through the run's portfolio resume, not from the command.
+        assert app._portfolio_resume_ids == {"portfolio"}
+        assert informed == [
+            "▶️ portfolio: portfolio rebalance resumed by the operator "
+            "(unfinished: P0); quoted again from the first step"
+        ]
+        assert inbox.get("running")["error"]["code"] == "portfolio_not_stopped"
+        assert inbox.get("not-a-portfolio")["error"]["code"] == "portfolio_not_configured"
+        assert inbox.get("unknown")["error"]["code"] == "strategy_missing_or_ambiguous"
+        running.resume_stopped_portfolio.assert_awaited_once()
+
+        # Resuming adds exposure: a paused bot refuses it.
+        inbox.set_paused(True)
+        inbox.accept(_resume("paused", "portfolio"))
+        await app.operator_command("paused")
+        assert inbox.get("paused")["error"]["code"] == "paused"
+        stopped.resume_stopped_portfolio.assert_awaited_once()
+    finally:
+        store.close()

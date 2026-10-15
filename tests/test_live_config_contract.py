@@ -745,11 +745,16 @@ def _mutations() -> list[tuple[str, dict[str, Any]]]:
                 ),
             )
             for stated in (
-                {"offset_bps": 0},
-                {"offset_bps": 10_000},
+                {"offset_steps_bps": []},
+                {"offset_steps_bps": [0]},
+                {"offset_steps_bps": [10, 10_000]},
+                {"offset_steps_bps": ["10"]},
+                {"offset_steps_bps": 30},
                 {"requote_seconds": 0},
                 {"requote_seconds": 1.5},
-                {"max_quotes": 0},
+                # The single offset and the quote count the steps replaced.
+                {"offset_bps": 30},
+                {"max_quotes": 3},
                 {"retry": True},
             )
         ),
@@ -982,9 +987,33 @@ def test_portfolio_limit_orders_take_their_defaults_field_by_field(tmp_path: Pat
     # Not stated is not the default: whether a venue needs quoting is the venue's to say.
     assert load_live_run_config(path).runtime.portfolio_limit_orders is None
 
-    document["runtime"] = {**document["runtime"], "portfolio_limit_orders": {"max_quotes": 3}}
+    document["runtime"] = {**document["runtime"], "portfolio_limit_orders": {"requote_seconds": 30}}
     assert _validator("live", "v1", "bot-config.schema.json").is_valid(document)
     path.write_text(json.dumps(document), encoding="utf-8")
     assert load_live_run_config(path).runtime.portfolio_limit_orders == PortfolioLimitOrders(
-        offset_bps=30.0, requote_seconds=60, max_quotes=3
+        offset_steps_bps=(10.0, 30.0, 50.0), requote_seconds=30
     )
+
+    document["runtime"] = {
+        **document["runtime"],
+        "portfolio_limit_orders": {"offset_steps_bps": [15, 45]},
+    }
+    path.write_text(json.dumps(document), encoding="utf-8")
+    stated = load_live_run_config(path).runtime.portfolio_limit_orders
+    assert stated == PortfolioLimitOrders(offset_steps_bps=(15.0, 45.0), requote_seconds=60)
+    assert stated.ceiling_bps == 45.0
+
+
+@pytest.mark.parametrize("steps", [[30, 10], [10, 30, 30], [10, True]])
+def test_portfolio_limit_steps_must_widen(tmp_path: Path, steps) -> None:
+    """What the schema cannot say: a ladder that does not widen is not a ladder."""
+
+    document = _example_document()
+    document["runtime"] = {
+        **document["runtime"],
+        "portfolio_limit_orders": {"offset_steps_bps": steps},
+    }
+    path = tmp_path / "bot.jsonc"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(LiveConfigError, match="offset_steps_bps must be a non-empty list"):
+        load_live_run_config(path)

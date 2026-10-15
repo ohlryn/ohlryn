@@ -48,6 +48,21 @@ transaction. An existing transaction for that target can resume, and completed o
 halted targets remain protected from automatic refills. The schedule gate does
 not authorize an operator order; manual entry uses the existing explicit controls.
 
+The same predicate bounds how long a target is tried. On a venue quoted in limits
+(below), a target left unfinished at a session's end is carried to the next
+session only while the strategy would still start it; carried into a session
+where it is no longer due, it stops. A start window that passes with no cycle of
+its target started -- no target could be prepared (missing candles or reference
+data), the start failed, the run stopped partway -- sends one `리밸런싱 건너뜀`
+notification with the last reason seen. So does a target first met outside its
+window and never started: the run was down for the whole window, or was deployed
+after it. Each is announced once, restarts included, and nothing is ordered for it.
+
+Outside the strategy's `calendar` a portfolio decision is held rather than
+answered, and asked again when the next session opens. A daily candle closes at
+midnight UTC, when no US session is open, so a US-equity portfolio decides at the
+open.
+
 Live snapshots `account.total_equity * capital_weight` once, then uniformly
 scales all slots to available margin. Unrealized PnL is
 already in total equity. Exchange quantity rounding and minimums are checked for
@@ -147,14 +162,18 @@ next diff uses actual holdings. Final completion compares instruments, direction
 normalized quantity and permitted dust, not ACK/submission counts.
 
 On a venue that takes no market order (`MARKET_ORDERS_SUPPORTED = False`, for
-example KIS) every phase order is a limit priced through the current price: a buy
-`runtime.portfolio_limit_orders.offset_bps` (30 bps by default) above it, a sell
-the same below it, with the price tick rounded on the side that never carries a
-fill past that offset (down to buy, up to sell) — except on a low price where the
-offset is less than a tick and would round away, which is quoted one tick through
-the price instead. A cash account checks buying
-power at the order's price, so target, SYNC and increase quantities are sized at
-that limit rather than at the current price. An order held while an earlier one
+example KIS) every phase order is a limit priced through the current price, on a
+ladder of offsets, `runtime.portfolio_limit_orders.offset_steps_bps` (10, 30 and
+50 bps by default): an instrument's first quote in a session is a buy the first
+step above the price or a sell the same below it, with the price tick rounded on
+the side that never carries a fill past that offset (down to buy, up to sell) —
+except on a low price where the offset is less than a tick and would round away,
+which is quoted one tick through the price instead. The offset is measured from
+the price at each quote, not from the session's open, so it bounds a fill against
+the price it was quoted at and not against the open. A cash account checks buying
+power at the order's price and a later quote may be the widest, so target, SYNC
+and increase quantities are sized at the last step's limit rather than at the
+current price. An order held while an earlier one
 was answered has a stale price and a size funded at that price, so it is never
 sent: it is let go, and once the rest has settled the phase is planned again from
 the account and the price then, with whatever was refused or blocked most recently
@@ -162,13 +181,24 @@ last, so an instrument the venue keeps refusing (a halted ticker) cannot hold th
 rest of its phase, a close included. An order's deadline is
 `requote_seconds` (60 by default); one cancelled or expired unfilled at it is
 retired rather than INCOMPLETE, and once the phase's other orders have finished
-what the ledger still lacks is planned again from the price then. A partial fill
-stays in the ledger and only the remainder is quoted again. An instrument and side
-still unfilled after `max_quotes` quotes (5 by default) halts the rebalance and
-sends the reason as an INCOMPLETE alert. The count is read off the checkpoint, so
-it carries across a restart. A rejection is never quoted again and follows the
-confirmed-failure rule above. There is no fallback to a market order. An order an
-operator cancels before its deadline also counts as one quote.
+what the ledger still lacks is planned again from the price then, one step wider.
+A partial fill stays in the ledger and only the remainder is quoted again. The
+last step is the ceiling: a quote at it that ends unfilled ends the session's
+attempt. Once the phase's other orders have answered, the rebalance is INCOMPLETE
+with what was left (instrument, side, quantity and the last limit) -- the
+`리밸런싱 다음 세션으로 이월` alert -- and waits for the next session's open, where
+the same target is quoted again from the first step, planned from what the account
+then holds. A quote that would still be resting at the session's close goes at the
+ceiling at once and rests only until the close. The ladder is read off the
+checkpoint, so it carries across a restart. A target carried into a session where
+the strategy no longer starts it (`portfolio_rebalance_due`) halts with a final
+INCOMPLETE alert, and is not tried again unasked; one whose last attempt is the
+session that reached the ceiling stops there, rather than being announced as
+carried. A target with nothing left to do -- its last fill booked after the
+close -- completes instead. A rejection is never quoted
+again and follows the confirmed-failure rule above. There is no fallback to a
+market order. An order an operator cancels before its deadline also counts as one
+step.
 
 A matching completed target issues no orders on restart. Protective exits,
 risk interruptions and completed-target drift halt the target. Pending owned
@@ -177,6 +207,15 @@ automatic refills. Halt/retry state applies to that target only. A later validat
 cycle can start a different target after existing pending orders finish and fresh
 account admission succeeds, including after restart. Recovery of the halted target
 itself requires explicit operator investigation; changing checkpoint data by hand is not an automatic recovery procedure.
+Once the cause is understood, the `resume_portfolio` operator command resumes a
+stopped target -- halted, or waiting for the next session -- with no order of its
+own still working. It is planned again from what the strategy holds, its ladder
+from the first step, and from then on it is carried from session to session until
+it completes, past its start window: the operator asked for it. Pausing the bot
+stops it again, and the next cycle's target replaces it. To enter by hand instead, buy in the venue's own app and book
+the difference to the strategy with `adopt_residual` naming its `strategy_id`;
+the next resume or cycle then plans from that holding rather than buying it again
+(see the operator controls guide).
 `selection.last_rebalance` exposes phase, order states, `progress` counts and
 unfinished symbols. No fixed slot count or investment fraction is engine-wide.
 

@@ -1448,3 +1448,52 @@ async def test_the_manual_timer_holds_every_operator_level_against_the_venue(tmp
         assert app._scheduler.timer_at(("manual",)) is not None
     finally:
         store.close()
+
+
+async def test_a_difference_registered_to_a_strategy_is_what_that_strategy_holds(tmp_path):
+    """Entered by hand for a strategy and booked to it: it plans from it, not buying it again."""
+
+    account = [_venue_long(1.5)]
+    store, ledger, _, coordinator, context, inbox, control, app = await _manual_setup(
+        tmp_path, account
+    )
+    try:
+        await app._reconcile_positions(coordinator, ledger, account)
+        command = _adopt("adopt-strategy", "long", 0.5)
+        inbox.accept({**command, "strategy_id": "strategy-a"})
+        await execute_accepted(control, context)
+
+        assert inbox.get("adopt-strategy")["status"] == "completed"
+        assert ledger.position(PAIR, "strategy-a").current_amount == pytest.approx(1.5)
+        assert ledger.manual_positions() == ()
+        assert PAIR not in app._position_mismatch_symbols
+        assert app._state_notifier.sent[-1][1] == (
+            "📝 BTC/USDT:USDT: registered 0.5 as strategy strategy-a's holding (now 1.5). "
+            "No order was sent; the strategy plans from it"
+        )
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("strategy_id", "instruments", "code"),
+    [
+        ("nobody", (PAIR,), "strategy_missing_or_ambiguous"),
+        ("strategy-a", ("ETH/USDT:USDT",), "instrument_not_traded_by_strategy"),
+    ],
+)
+async def test_a_difference_is_registered_only_to_a_strategy_that_trades_it(
+    tmp_path, strategy_id, instruments, code
+):
+    account = [_venue_long(1.5)]
+    store, ledger, _, _, context, inbox, control, app = await _manual_setup(tmp_path, account)
+    try:
+        app._composition.strategies[0].instrument_ids = instruments
+        inbox.accept({**_adopt("adopt", "long", 0.5), "strategy_id": strategy_id})
+        await execute_accepted(control, context)
+
+        assert inbox.get("adopt")["error"]["code"] == code
+        assert ledger.position(PAIR, "strategy-a").current_amount == pytest.approx(1.0)
+        assert ledger.manual_positions() == ()
+    finally:
+        store.close()

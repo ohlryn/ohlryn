@@ -285,7 +285,7 @@ async def test_a_quote_withdrawn_unfilled_wakes_the_portfolio_to_quote_again(
     safety = LedgerSafetyRepository(tmp_path / "safety")
     for _ in range(3):
         await _tick(app, run.coordinator, safety, run.context(), run.now)
-    assert [o.price for o in run.venue.orders.values()] == [100.3, 100.3]
+    assert [o.price for o in run.venue.orders.values()] == [100.1, 100.1]
 
     run.venue.price_override = 101
     for _ in range(3):
@@ -296,4 +296,4 @@ async def test_a_quote_withdrawn_unfilled_wakes_the_portfolio_to_quote_again(
     assert app._portfolio_resume_ids == {"portfolio"}
 
     await app._resume_portfolios(run.coordinator, safety, run.context())
-    assert [o.price for o in run.venue.orders.values()] == [100.3, 100.3, 101.3, 101.3]
+    assert [o.price for o in run.venue.orders.values()] == [100.1, 100.1, 101.3, 101.3]

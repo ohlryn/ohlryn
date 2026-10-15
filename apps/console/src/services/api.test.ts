@@ -1,7 +1,7 @@
 import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, deleteManualCashFlowWindow, getCandlesPeriod, adoptResidual, releaseManual, sendManualOrder, getManual, getManualQuote, getManualCandles, getEntryBlocks, setManualExit, removeManualExit, watchInstrument, cancelManualOrder, blockEntries, liftEntryBlock } from './api';
+import { getAllGridOrders, getAllPositions, getBots, getRiskStatus, invalidateApiCache, controlTrader, deleteManualCashFlowWindow, getCandlesPeriod, adoptResidual, resumePortfolio, releaseManual, sendManualOrder, getManual, getManualQuote, getManualCandles, getEntryBlocks, setManualExit, removeManualExit, watchInstrument, cancelManualOrder, blockEntries, liftEntryBlock } from './api';
 
 const connection = { id: 'surface-test', name: 'Bot A', url: 'http://localhost:18010', username: 'operator', password: 'fixture' };
 const adapter = axios.defaults.adapter;
@@ -177,6 +177,9 @@ it('수동 보유분은 콘솔 표면에서 읽고, 명령은 manual owner 이�
     // 2026-10-13 PAXG: 화면이 본 부호 있는 차이를 그대로 등록한다.
     await adoptResidual(connection, 'PAXG/USDT:USDT', 0.002);
     await adoptResidual(connection, 'BTC/USDT:USDT', -0.5);
+    // Entered by hand for a strategy: booked to that strategy.
+    await adoptResidual(connection, 'SPY', 3, 'lt');
+    await resumePortfolio(connection, 'lt');
     await releaseManual(connection, 'PAXG/USDT:USDT');
     await sendManualOrder(connection, 'PAXG/USDT:USDT', { action: 'manual_entry', side: 'long', amount: 0.01 });
 
@@ -185,6 +188,8 @@ it('수동 보유분은 콘솔 표면에서 읽고, 명령은 manual owner 이�
     expect(writes).toEqual([
         { action: 'adopt_residual', instrument_id: 'PAXG/USDT:USDT', side: 'long', amount: 0.002 },
         { action: 'adopt_residual', instrument_id: 'BTC/USDT:USDT', side: 'short', amount: 0.5 },
+        { action: 'adopt_residual', instrument_id: 'SPY', side: 'long', amount: 3, strategy_id: 'lt' },
+        { action: 'resume_portfolio', strategy_id: 'lt' },
         { action: 'release_manual', instrument_id: 'PAXG/USDT:USDT' },
         { action: 'manual_entry', instrument_id: 'PAXG/USDT:USDT', side: 'long', amount: 0.01, strategy_id: 'manual' },
     ]);

@@ -219,6 +219,38 @@ describe('ManualTrading', () => {
         expect(api.adoptResidual).toHaveBeenCalledWith(expect.anything(), 'XRP/USDT:USDT', -30);
     });
 
+    it('전략을 위해 손으로 산 차이는 그 종목의 전략을 찾아 확인 뒤 전략 보유로 기록한다', async () => {
+        api.getManual.mockResolvedValue(section({
+            residuals: [{ instrument_id: 'XRP/USDT:USDT', venue: 30, strategies: 0, manual: 0, residual: 30, entries_held: true } as ManualSection['residuals'][number]],
+        }));
+        api.searchManualInstruments.mockResolvedValue([
+            { instrument_id: 'XRP/USDT:USDT', strategy_id: 'lt', strategy_leverage: 1, held: false, watched: false },
+        ]);
+        renderAt();
+        await userEvent.click(await screen.findByRole('tab', { name: /Needs Review/ }));
+        await userEvent.click(screen.getByRole('button', { name: /Entered for the strategy/ }));
+        const dialog = await screen.findByRole('dialog', { name: 'Confirm' });
+        expect(dialog).toHaveTextContent("Record XRP/USDT:USDT LONG 30 as strategy lt's position? No order is sent; the strategy plans from it.");
+        expect(api.adoptResidual).not.toHaveBeenCalled();
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Record' }));
+        expect(api.adoptResidual).toHaveBeenCalledWith(expect.anything(), 'XRP/USDT:USDT', 30, 'lt');
+    });
+
+    it('그 종목을 거래하는 전략이 없으면 전략 보유로 기록하지 않고 알린다', async () => {
+        api.getManual.mockResolvedValue(section({
+            residuals: [{ instrument_id: 'XRP/USDT:USDT', venue: 30, strategies: 0, manual: 0, residual: 30, entries_held: false } as ManualSection['residuals'][number]],
+        }));
+        api.searchManualInstruments.mockResolvedValue([
+            { instrument_id: 'XRP/USDT:USDT', strategy_id: null, strategy_leverage: null, held: false, watched: false },
+        ]);
+        renderAt();
+        await userEvent.click(await screen.findByRole('tab', { name: /Needs Review/ }));
+        await userEvent.click(screen.getByRole('button', { name: /Entered for the strategy/ }));
+        expect(await screen.findByRole('status')).toHaveTextContent('No strategy of this run trades XRP/USDT:USDT');
+        expect(screen.queryByRole('dialog', { name: 'Confirm' })).not.toBeInTheDocument();
+        expect(api.adoptResidual).not.toHaveBeenCalled();
+    });
+
     it('사이드바에서 낸 주문 취소가 거절되면 그 사유를 보인다', async () => {
         api.cancelManualOrder.mockRejectedValue(new Error('order_not_found'));
         renderAt();

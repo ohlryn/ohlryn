@@ -49,7 +49,7 @@ _CLEANUP_ACTIONS = frozenset({"close_position", "manual_reduce"})
 
 #: Commands that add exposure, or settle one that did. Refused while the run is
 #: paused or has not reconciled its account; everything else is carried out.
-INCREASE_ACTIONS = frozenset({"manual_entry", "manual_add", "resolve_leverage"})
+INCREASE_ACTIONS = frozenset({"manual_entry", "manual_add", "resolve_leverage", "resume_portfolio"})
 
 
 class CommandOwner(Protocol):

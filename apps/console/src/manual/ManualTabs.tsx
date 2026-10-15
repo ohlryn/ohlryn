@@ -62,6 +62,8 @@ interface Props {
     onSaveLevels: (holding: ManualHolding, levels: EditedLevel[]) => Promise<string | null>;
     onCancelOrder: (order: ManualOrder) => void;
     onAdopt: (instrument: string, residual: number) => void;
+    /** Book it to the strategy trading the instrument: entered by hand on the strategy's behalf. */
+    onAdoptToStrategy: (instrument: string, residual: number) => void;
 }
 
 export type { EditedLevel } from './model';
@@ -219,9 +221,14 @@ export const ManualTabs = (props: Props) => {
                         The account's order history does not explain this. Orders from the exchange app become manual positions on their own, so only differences with no known source land here — a liquidation, for one.{residual.entries_held ? ' New strategy entries on this symbol are held until it is resolved.' : ''}
                     </div>
                 </div>
-                <button type="button" onClick={() => props.onAdopt(residual.instrument_id, residual.residual)} className="px-3 py-1.5 text-xs bg-violet-500/15 text-violet-300 border border-violet-500/30 hover:bg-violet-500/25 rounded-lg">
-                    It was mine → manual position
-                </button>
+                <div className="flex gap-2 flex-wrap">
+                    <button type="button" onClick={() => props.onAdopt(residual.instrument_id, residual.residual)} className="px-3 py-1.5 text-xs bg-violet-500/15 text-violet-300 border border-violet-500/30 hover:bg-violet-500/25 rounded-lg">
+                        It was mine → manual position
+                    </button>
+                    <button type="button" onClick={() => props.onAdoptToStrategy(residual.instrument_id, residual.residual)} className="px-3 py-1.5 text-xs bg-blue-500/15 text-blue-300 border border-blue-500/30 hover:bg-blue-500/25 rounded-lg">
+                        Entered for the strategy → strategy position
+                    </button>
+                </div>
             </div>
         )) : <div className="px-4 py-10 text-center text-gray-600 text-sm">Nothing to review</div>;
     }

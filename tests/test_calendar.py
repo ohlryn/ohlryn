@@ -458,3 +458,37 @@ def test_calendar_runtime_and_candle_adapter_are_direct_module_imports_only() ->
             "filter_calendar_overlaps",
         ):
             assert not hasattr(module, name)
+
+
+@pytest.mark.parametrize(
+    ("at", "key", "closes_at", "next_opens_at"),
+    [
+        # Inside a session: that session, its close, the next weekday's open.
+        ("2026-10-15T14:00", "2026-10-15", "2026-10-15T20:00", "2026-10-16T13:30"),
+        # After a Friday close: Monday's session.
+        ("2026-10-16T21:30", "2026-10-19", "2026-10-19T20:00", "2026-10-20T13:30"),
+        # Thanksgiving is shut; the Friday after it closes early.
+        ("2026-11-26T15:00", "2026-11-27", "2026-11-27T18:00", "2026-11-30T14:30"),
+    ],
+)
+def test_an_instant_belongs_to_the_session_it_is_in_or_the_next(at, key, closes_at, next_opens_at):
+    from ohlryn.calendar import order_session
+
+    def utc(text):
+        return datetime.fromisoformat(text).replace(tzinfo=UTC)
+
+    session = order_session(get_calendar("nyse_rth"), utc(at))
+
+    assert session.key == key
+    assert session.closes_at == utc(closes_at)
+    assert session.next_opens_at == utc(next_opens_at)
+
+
+def test_a_profile_without_a_close_counts_each_local_date_as_a_session():
+    from ohlryn.calendar import order_session
+
+    session = order_session(get_calendar("always_open"), datetime(2026, 10, 15, 23, 59, tzinfo=UTC))
+
+    assert session.key == "2026-10-15"
+    assert session.closes_at is None
+    assert session.next_opens_at == datetime(2026, 10, 16, tzinfo=UTC)

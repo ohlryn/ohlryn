@@ -1189,6 +1189,7 @@ class LiveApplication:
                         "manual_watch": self._manual_watch,
                         "block_entries": self._block_entries,
                         "lift_entry_block": self._lift_entry_block,
+                        "resume_portfolio": self._resume_portfolio_command,
                         "safety_halt": self._safety_halt_command,
                         "safety_rearm": self._safety_rearm_command,
                     },
@@ -4312,7 +4313,15 @@ class LiveApplication:
         if control is None:
             raise ControlRejection("bot_not_running")
         symbol = self._instrument_symbols.canonical(request["instrument_id"])
-        if symbol not in control.manual.instrument_ids:
+        owner = request.get("strategy_id")
+        strategy = None
+        if owner is not None:
+            # Booked to a strategy, it is what that strategy holds and plans
+            # from -- so it must be one of the strategy's own instruments.
+            strategy = self._declared_strategy(owner)
+            if symbol not in strategy.instrument_ids:
+                raise ControlRejection("instrument_not_traded_by_strategy")
+        elif symbol not in control.manual.instrument_ids:
             raise ControlRejection("instrument_not_traded_by_this_run")
         coordinator, ledger = control.coordinator, context.ledger
         await self._settle_open_orders(coordinator, symbol)
@@ -4335,6 +4344,10 @@ class LiveApplication:
         price = position.mark_price if position is not None else 0.0
         if not math.isfinite(price) or price <= 0:
             price = float(await context.market.get_current_price(symbol))
+        sizing = getattr(strategy, "sizing_leverage_for", None)
+        leverage = (
+            sizing(symbol) if callable(sizing) else control.manual.sizing_leverage_for(symbol)
+        )
         try:
             held = await ledger.adopt(
                 symbol,
@@ -4342,7 +4355,8 @@ class LiveApplication:
                 price=price,
                 at=context.now,
                 client_order_id=f"manual-adopt:{request['request_id']}",
-                leverage=max(int(control.manual.sizing_leverage_for(symbol)), 1),
+                leverage=max(int(leverage), 1),
+                owner=MANUAL_OWNER if owner is None else owner,
             )
         except Exception:
             # Turning a holding to the other side books twice; a failure after
@@ -4350,10 +4364,15 @@ class LiveApplication:
             logger.exception("%s: registering a manual holding failed part-way", symbol)
             return "uncertain", {"reason": "manual_booking_incomplete"}
         await self._reconcile_after_manual_change(coordinator, ledger, observed, symbol)
+        whose, effect = (
+            ("the operator's manual holding", "it no longer counts as a disagreement")
+            if owner is None
+            else (f"strategy {owner}'s holding", "the strategy plans from it")
+        )
         await self._inform(
-            f"📝 {symbol}: registered {residual:g} as the operator's manual holding "
-            f"(now {_signed_amount(ledger.position(symbol, MANUAL_OWNER)):g}). "
-            "No order was sent; it no longer counts as a disagreement"
+            f"📝 {symbol}: registered {residual:g} as {whose} "
+            f"(now {_signed_amount(ledger.position(symbol, owner or MANUAL_OWNER)):g}). "
+            f"No order was sent; {effect}"
         )
         return "completed", {"manual": _manual_row(held)}
 
@@ -4607,6 +4626,53 @@ class LiveApplication:
             raise ControlRejection(exc.code) from None
         await self._inform(f"✅ entry block {block.block_id} lifted; entries resume")
         return "completed", {"block": block.to_dict(self._clock.now())}
+
+    async def _resume_portfolio_command(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Resume a portfolio target that stopped short, on the operator's word.
+
+        It is planned again from what the strategy holds -- so a holding the
+        operator entered by hand and adopted to the strategy is not bought
+        twice -- and its quotes start again from the first step. Its orders go
+        through the same portfolio resume a fill asks for, inside a session.
+        """
+
+        from ohlryn.application.live.portfolio import PortfolioResumeRefused
+
+        if self._operator_control is None:
+            raise ControlRejection("bot_not_running")
+        strategy_id = request["strategy_id"]
+        resume = getattr(self._declared_strategy(strategy_id), "resume_stopped_portfolio", None)
+        if not callable(resume):
+            raise ControlRejection("portfolio_not_configured")
+        try:
+            resumed = await resume(context)
+        except PortfolioResumeRefused as exc:
+            raise ControlRejection(exc.code) from None
+        self._portfolio_resume_ids.add(strategy_id)
+        self._scheduler.post(
+            ("portfolio",),
+            self._run_resume_portfolios,
+            priority=Priority.EVENT,
+            label="portfolio resume",
+        )
+        unfinished = ", ".join(resumed["unfinished"]) or "none"
+        await self._inform(
+            f"▶️ {strategy_id}: portfolio rebalance resumed by the operator "
+            f"(unfinished: {unfinished}); quoted again from the first step"
+        )
+        return "completed", {"portfolio": resumed}
+
+    def _declared_strategy(self, strategy_id: str) -> LiveHandler:
+        """The strategy this run declares under that id, or the command is refused."""
+
+        strategy = next(
+            (s for s in self._composition.strategies if s.strategy_id == strategy_id), None
+        )
+        if strategy is None:
+            raise ControlRejection("strategy_missing_or_ambiguous")
+        return strategy
 
     def _operator_entry_block(self, strategy_id: str, symbol: str) -> str | None:
         blocks = self._entry_blocks

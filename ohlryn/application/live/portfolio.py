@@ -19,6 +19,7 @@ from typing import Any
 
 from ohlryn.application.live.bot_config import PortfolioLimitOrders
 from ohlryn.application.live.handler import LiveContext, SubmitOrder
+from ohlryn.calendar import OrderSession, get_calendar, order_session
 from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, StrategyRisk
 from ohlryn.live.errors import LiveError
 from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade
@@ -26,6 +27,32 @@ from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError
 from ohlryn.strategy.quantity import admit_quantity, dust_record, quantity_delta, slot_quantity
 
 logger = logging.getLogger("ohlryn.live")
+
+#: How many skipped targets a strategy remembers having announced. Enough for
+#: a run that restarts across a few missed windows; a target older than that
+#: is never offered again, because a newer one has replaced it.
+_SKIPS_REMEMBERED = 12
+
+_BY_HAND = "enter by hand and adopt it to the strategy, or resume the rebalance"
+
+
+def _always_open_session(at: datetime) -> OrderSession:
+    return order_session(get_calendar("always_open"), at)
+
+
+async def _store_many(context: LiveContext, values: dict[str, Any]) -> None:
+    save = getattr(context.store, "set_kv_many", None)
+    if not callable(save):
+        raise PortfolioTargetError("portfolio execution requires atomic checkpoint storage")
+    await save(values)
+
+
+class PortfolioResumeRefused(Exception):
+    """The operator asked to resume a rebalance that is not stopped; ``code`` says why."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
 
 
 class PortfolioRebalancer:
@@ -36,6 +63,8 @@ class PortfolioRebalancer:
         leverage_for: Callable[[str], float],
         *,
         limit_orders: PortfolioLimitOrders | None = None,
+        sessions: Callable[[datetime], OrderSession] | None = None,
+        due_at: Callable[[datetime], bool] | None = None,
     ) -> None:
         self.strategy_id = strategy_id
         self.capital_weight = capital_weight
@@ -43,6 +72,14 @@ class PortfolioRebalancer:
         #: How orders are quoted on a venue that takes no market order, or
         #: ``None`` where they go at market.
         self.limit_orders = limit_orders
+        #: The trading session an instant belongs to, which is what a quote
+        #: ladder counts in and what an unfinished target is carried across.
+        self.sessions = sessions or _always_open_session
+        #: Whether the strategy would start a cycle at an instant
+        #: (``portfolio_rebalance_due``): how long an unfinished target is
+        #: carried from session to session. ``None`` carries it for as long as
+        #: it takes.
+        self.due_at = due_at
         self.state: dict[str, Any] | None = None
         self._loaded = False
         self._verified_at: datetime | None = None
@@ -194,12 +231,11 @@ class PortfolioRebalancer:
                     "phase_id": entry["phase_id"],
                     "summary": bool(self.state.get("notifications_enabled")),
                 }
-        save = getattr(context.store, "set_kv_many", None)
-        if not callable(save):
-            raise PortfolioTargetError("portfolio execution requires atomic checkpoint storage")
-        await save(values)
+        await _store_many(context, values)
 
-    async def incomplete(self, context: LiveContext, reason: str) -> tuple:
+    async def incomplete(
+        self, context: LiveContext, reason: str, *, retry_at: datetime | None = None
+    ) -> tuple:
         if self.state is None:
             self.state = {
                 "target_id": None,
@@ -211,7 +247,7 @@ class PortfolioRebalancer:
         self.state.update(
             status="INCOMPLETE",
             reason=reason,
-            retry_at=(context.now + timedelta(seconds=60)).isoformat(),
+            retry_at=(retry_at or context.now + timedelta(seconds=60)).isoformat(),
         )
         await self._result_snapshot(context)
         await self._save(context)
@@ -422,6 +458,21 @@ class PortfolioRebalancer:
         if not allow_start and (state is None or state.get("target_id") != target.identity):
             return ()
         same_target = state is not None and state.get("target_id") == target.identity
+        unfinished = self._past_its_window(context) if state and same_target else []
+        if unfinished is None:
+            # Judged once what the venue answered has reached the ledger --
+            # and nothing is quoted meanwhile, which would start a new ladder.
+            return ()
+        if state and unfinished:
+            # Not tried again unasked: what is held is part-way to the target,
+            # and the operator decides -- by hand, or by resuming.
+            state["halted"] = True
+            state.pop("carried", None)
+            return await self.incomplete(
+                context,
+                f"start window ended with the target unfinished ({', '.join(unfinished)}); "
+                + _BY_HAND,
+            )
         if (
             state
             and same_target
@@ -516,6 +567,8 @@ class PortfolioRebalancer:
                     "notifications_enabled": True,
                 }
                 self.state = state
+                if self.limit_orders is not None:
+                    self._begin_ladder(self.sessions(context.now))
                 await self._save(context)
             if state.get("halted"):
                 return ()
@@ -536,6 +589,7 @@ class PortfolioRebalancer:
                     await self._save(context)
                 return ()
             state.update(status="RUNNING", retry_at=None, reason=None)
+            state.pop("carried", None)
             weights = {w.instrument_id: w for w in target.weights}
             amounts = state["amounts"]
             held = {p.pair: p for p in context.ledger.positions_of(self.strategy_id)}
@@ -721,6 +775,10 @@ class PortfolioRebalancer:
         marked = await self._marked_margin(context)
         headroom = max(Decimal(0), Decimal(str(self.state["budget"])) - marked)
         phase_id = f"{self.state['phase']}:{self.state['attempt'] + 1}"
+        session = self.sessions(context.now) if self.limit_orders is not None else None
+        if session is not None and self.state.get("session") != session.key:
+            # A new session starts its ladder again from the first step.
+            self._begin_ladder(session)
         if self.limit_orders is not None:
             # A held order is let go and planned again (`_settle`), and what
             # holds it is the refusal in front of it. Planned in the same order,
@@ -739,7 +797,12 @@ class PortfolioRebalancer:
             price = float(await context.market.get_current_price(pair))
             leverage = self.leverage_for(pair)
             order_side = OrderSide.BUY if (side is PositionSide.LONG) == adding else OrderSide.SELL
-            limit = self._limit_price(context, pair, order_side, price)
+            quoting: dict[str, Any] = {}
+            if session is not None:
+                quoting = self._quote(context, pair, order_side, session)
+                quoting["price"] = self._limit_price(
+                    context, pair, order_side, price, quoting["offset_bps"]
+                )
             if adding:
                 price = self._cost_price(context, pair, side, price)
                 amount = min(
@@ -757,24 +820,6 @@ class PortfolioRebalancer:
             identity = hashlib.sha256(
                 f"{self.strategy_id}:{self.state['target_id']}:{self.state['attempt']}".encode()
             ).hexdigest()[:28]
-            quoting: dict[str, Any] = {}
-            if limit is not None:
-                assert self.limit_orders is not None
-                quoting = {
-                    "order_type": OrderType.LIMIT.value,
-                    "price": limit,
-                    "timeout_seconds": self.limit_orders.requote_seconds,
-                    # Which quote of this instrument's side this is. Counted off
-                    # the checkpoint, so a restart resumes the count.
-                    "quote": 1
-                    + sum(
-                        1
-                        for e in self.state.get("orders", [])
-                        if e["symbol"] == pair
-                        and e["side"] == order_side.value
-                        and e.get("requoted")
-                    ),
-                }
             entries.append(
                 {
                     "client_order_id": f"ohp_{identity}",
@@ -813,6 +858,112 @@ class PortfolioRebalancer:
         await self._save(context)
         return tuple(SubmitOrder(self._intent(e)) for e in entries)
 
+    def _quote(
+        self, context: LiveContext, pair: str, side: OrderSide, session: OrderSession
+    ) -> dict[str, Any]:
+        """Where on its ladder this instrument's next quote is, and how long it rests.
+
+        Counted off the checkpoint, so a restart resumes the ladder: the
+        quotes of this instrument and side that were withdrawn unfilled on the
+        current ladder, which a new session and an operator's resume begin
+        again. A quote that would still be resting at the session's close goes
+        at the ceiling at once, and rests only until the close.
+        """
+
+        assert self.limit_orders is not None and self.state is not None
+        steps = self.limit_orders.offset_steps_bps
+        ladder = self.state.get("ladder")
+        withdrawn = sum(
+            1
+            for e in self.state.get("orders", [])
+            if e["symbol"] == pair
+            and e["side"] == side.value
+            and e.get("requoted")
+            and e.get("ladder") == ladder
+        )
+        offset = steps[min(withdrawn, len(steps) - 1)]
+        seconds = self.limit_orders.requote_seconds
+        if session.closes_at is not None:
+            left = math.floor((session.closes_at - context.now).total_seconds())
+            if left <= seconds:
+                offset, seconds = steps[-1], max(1, left)
+        return {
+            "order_type": OrderType.LIMIT.value,
+            "timeout_seconds": seconds,
+            "offset_bps": offset,
+            "quote": withdrawn + 1,
+            "ladder": ladder,
+            "session": session.key,
+        }
+
+    def _begin_ladder(self, session: OrderSession, epoch: int = 0) -> None:
+        """Start a ladder of quotes in ``session``; ``epoch`` marks one an operator restarted."""
+
+        assert self.state is not None
+        self.state.update(session=session.key, ladder=f"{session.key}:{epoch}")
+
+    def _on_this_ladder(self, entry: dict[str, Any], context: LiveContext) -> bool:
+        """Whether a quote belongs to the ladder being climbed now.
+
+        One withdrawn at a close and first seen at the next open, or left over
+        from before an operator's resume, does not: it ends nothing.
+        """
+
+        assert self.state is not None
+        return (
+            entry.get("ladder") == self.state.get("ladder")
+            and entry.get("session") == self.sessions(context.now).key
+        )
+
+    def _past_its_window(self, context: LiveContext) -> list[str] | None:
+        """What is unfinished of a target carried into a session that would not start it.
+
+        Empty while it may still be carried: on a venue quoted at market, for
+        a strategy that states no window, inside the session it was last
+        quoted in, inside its window, once an operator has resumed it, or with
+        nothing left to do -- a last fill booked after the close completes it.
+        ``None`` while it cannot be judged yet: an order of it is still to be
+        answered, or its fill is still on its way to the ledger. What it filled
+        at the close may not be booked yet.
+        """
+
+        state = self.state
+        if (
+            state is None
+            or self.limit_orders is None
+            or self.due_at is None
+            or state.get("halted")
+            or state.get("completed_at")
+            or state.get("resumes")
+            or state.get("session") in (None, self.sessions(context.now).key)
+            or self.due_at(context.now)
+        ):
+            return []
+        if context.order_book.pending(strategy_id=self.strategy_id) or any(
+            context.order_book.has_pending_fill_projection(e["client_order_id"])
+            for e in state.get("orders", [])
+        ):
+            return None
+        return self._unfinished(context)
+
+    def _unfinished(self, context: LiveContext) -> list[str]:
+        """The instruments whose holding is not yet the target's, by the ledger."""
+
+        assert self.state is not None
+        amounts = self.state.get("amounts", {})
+        sides = {
+            w.instrument_id: w.side for w in PortfolioTarget.parse(self.state["target"]).weights
+        }
+        held = {p.pair: p for p in context.ledger.positions_of(self.strategy_id)}
+        return sorted(
+            pair
+            for pair in set(amounts) | set(held)
+            if pair not in amounts
+            or pair not in held
+            or held[pair].side != sides[pair]
+            or self._delta(amounts[pair], self._held_amount(held[pair])) != 0
+        )
+
     def _active_orders(self):
         assert self.state is not None
         return [
@@ -826,7 +977,7 @@ class PortfolioRebalancer:
         assert self.state is not None
         waiting = False
         failed = None
-        exhausted: list[dict[str, Any]] = []
+        at_ceiling: list[dict[str, Any]] = []
         for entry in self._active_orders():
             order = context.order_book.get(entry["client_order_id"])
             if order is not None:
@@ -843,11 +994,16 @@ class PortfolioRebalancer:
                 entry["status"] = order.status.value
                 if self._unfilled_quote(entry, order.status):
                     # Withdrawn at its deadline with the book not reached: what
-                    # it did not fill is planned again, from the price then, once
-                    # this phase's other orders have settled.
+                    # it did not fill is planned again, from the price then and
+                    # one step wider, once this phase's other orders have settled.
+                    # One at the ceiling of the ladder being climbed ends this
+                    # session's attempt.
                     assert self.limit_orders is not None
-                    if entry["quote"] >= self.limit_orders.max_quotes:
-                        exhausted.append(entry)
+                    if (
+                        self._on_this_ladder(entry, context)
+                        and entry["offset_bps"] >= self.limit_orders.ceiling_bps
+                    ):
+                        at_ceiling.append(entry)
                     else:
                         entry.update(retired=True, requoted=True, reserved_margin=0.0)
                 elif order.status is not ExecutionStatus.FILLED:
@@ -878,16 +1034,14 @@ class PortfolioRebalancer:
                 # Never replace or resend an ambiguous identity from the plan.
                 failed = "missing order identity requires reconciliation"
         await self._save(context)
-        if exhausted:
-            # A price that keeps leaving is not chased further. Stopped rather
-            # than retried at the next candle: what is held is now part-way to
-            # the target, and an operator decides what comes next.
-            self.state["halted"] = True
-            return await self.incomplete(
-                context,
-                f"limit orders unfilled after {exhausted[0]['quote']} quotes: "
-                + ", ".join(sorted(e["symbol"] for e in exhausted)),
-            )
+        if at_ceiling:
+            if waiting or any(
+                e["status"] in ("ambiguous", "submitting") for e in self._active_orders()
+            ):
+                # The phase's other orders are still working; the session's
+                # attempt ends once they have answered.
+                return ()
+            return await self._carry(context)
         if failed:
             failures = [
                 e
@@ -928,6 +1082,164 @@ class PortfolioRebalancer:
         self.state.pop("phase_id", None)
         await self._save(context)
         return None
+
+    async def observe_window(
+        self,
+        context: LiveContext,
+        *,
+        due: bool,
+        target: PortfolioTarget | None,
+        error: str | None = None,
+    ) -> None:
+        """Say once when a start window passed without its cycle starting.
+
+        A window is the stretch in which the strategy would start a cycle
+        (``due``). One that closes with no cycle of its target started --
+        the target could not be prepared, the start failed, the run stopped
+        partway -- is announced with the last reason seen. A target first met
+        outside its window, never started -- the run was down for all of it,
+        or was deployed after it -- is announced too. Each once: what was
+        announced is remembered, so a restart does not say it again.
+        """
+
+        key = f"portfolio.window.v1:{self.strategy_id}"
+        window = dict(await context.store.get_kv(key) or {})
+        before = copy.deepcopy(window)
+        identity = None if target is None else target.identity
+        started = (
+            identity is not None
+            and self.state is not None
+            and self.state.get("target_id") == identity
+        )
+        announce: tuple[str, str] | None = None
+        if due:
+            if not window.get("open"):
+                window.update(
+                    open=True, since=context.now.isoformat(), target=None, started=False, error=None
+                )
+            if identity is not None:
+                window["target"] = identity
+            if started:
+                window["started"] = True
+            elif error is not None or (self.state and self.state.get("status") == "INCOMPLETE"):
+                window["error"] = error or (self.state or {}).get("reason")
+        elif window.get("open"):
+            window["open"] = False
+            if not window.get("started"):
+                announce = (
+                    window.get("target") or window["since"],
+                    window.get("error") or "no cycle started inside the start window",
+                )
+        elif identity is not None and not started:
+            assert target is not None
+            if (
+                not window.get("target")
+                and window.get("since")
+                and (target.request.signal_at <= datetime.fromisoformat(window["since"]))
+            ):
+                # The target of a window already announced for having none,
+                # prepared only once the window had closed: the same skip.
+                window["skipped"] = [*window.get("skipped", []), identity][-_SKIPS_REMEMBERED:]
+            else:
+                announce = (identity, "the run was not trading while this target could start")
+        values: dict[str, Any] = {}
+        if announce is not None and announce[0] not in window.get("skipped", []):
+            skipped, reason = announce
+            logger.warning("portfolio %s skipped %s: %s", self.strategy_id, skipped, reason)
+            window["skipped"] = [*window.get("skipped", []), skipped][-_SKIPS_REMEMBERED:]
+            # Announced from where every result is: once, by its own key.
+            values[f"portfolio.result:{self.strategy_id}:skipped:{skipped}"] = {
+                "strategy_id": self.strategy_id,
+                "status": "INCOMPLETE",
+                "skipped": True,
+                "notifications_enabled": True,
+                "target_id": window.get("target"),
+                "reason": reason,
+                "captured_at": context.now.isoformat(),
+                "orders": [],
+            }
+        if values or window != before:
+            await _store_many(context, {key: window, **values})
+
+    async def _carry(self, context: LiveContext) -> tuple:
+        """End this session's attempt: a quote at the ceiling went unfilled.
+
+        A price that keeps leaving is not chased past the ceiling. What the
+        phase did not fill is let go with the price it was last quoted at, and
+        the same target is quoted again from the first step at the next
+        session's open -- if the strategy would still start it then. If it
+        would not, this is the last attempt, and the target stops here.
+        """
+
+        assert self.state is not None and self.limit_orders is not None
+        session = self.sessions(context.now)
+        left = []
+        for entry in self._active_orders():
+            remaining = self._delta(entry["amount"], entry["filled_quantity"])
+            if entry["status"] == "filled" or remaining <= 0:
+                continue
+            left.append(f"{entry['symbol']} {entry['side']} {remaining:g} @ {entry['price']:g}")
+            entry.update(retired=True, requoted=True, reserved_margin=0.0)
+        steps = self.limit_orders.offset_steps_bps
+        unfilled = (
+            f"limit orders unfilled at the {steps[-1]:g} bps ceiling in the {session.key} "
+            f"session: {', '.join(left)}"
+        )
+        if (
+            self.due_at is not None
+            and not self.state.get("resumes")
+            and not self.due_at(session.next_opens_at)
+        ):
+            self.state["halted"] = True
+            return await self.incomplete(
+                context, f"{unfilled}; the start window ends with this session; {_BY_HAND}"
+            )
+        self.state["carried"] = {"session": session.key, "orders": left}
+        return await self.incomplete(
+            context,
+            f"{unfilled}; quoted again from {steps[0]:g} bps at the next session",
+            retry_at=session.next_opens_at,
+        )
+
+    async def resume(self, context: LiveContext) -> dict[str, Any]:
+        """Resume a stopped target on the operator's word, its ladder from the first step.
+
+        Planned again from what the strategy holds, so what was entered by hand
+        and adopted to the strategy is not bought twice. A stopped target is
+        one carried to the next session, or one halted (see the portfolio
+        rebalance guide). Once resumed it is carried from session to session
+        until it completes, past its start window: the operator asked for it.
+        """
+
+        await self.restore(context)
+        state = self.state
+        if not state or not state.get("target_id"):
+            raise PortfolioResumeRefused("portfolio_not_started")
+        if state.get("completed_at"):
+            raise PortfolioResumeRefused("portfolio_complete")
+        if not state.get("halted") and not state.get("carried"):
+            raise PortfolioResumeRefused("portfolio_not_stopped")
+        if context.order_book.pending(strategy_id=self.strategy_id):
+            raise PortfolioResumeRefused("portfolio_orders_pending")
+        resumes = int(state.get("resumes", 0)) + 1
+        state.pop("halted", None)
+        state.pop("carried", None)
+        state.update(
+            status="RUNNING",
+            reason=None,
+            retry_at=None,
+            resumes=resumes,
+            resumed_at=context.now.isoformat(),
+        )
+        if self.limit_orders is not None:
+            self._begin_ladder(self.sessions(context.now), resumes)
+        await self._save(context)
+        logger.warning("portfolio %s resumed by the operator", self.strategy_id)
+        return {
+            "target_id": state["target_id"],
+            "phase": state["phase"],
+            "unfinished": self._unfinished(context),
+        }
 
     async def prepare_submission(self, context: LiveContext, identity: str) -> bool | None:
         if self.state is None:
@@ -1062,9 +1374,9 @@ class PortfolioRebalancer:
         return True
 
     def _limit_price(
-        self, context: LiveContext, symbol: str, side: OrderSide, price: float
-    ) -> float | None:
-        """The limit that takes the book at this price, or ``None`` where it goes at market.
+        self, context: LiveContext, symbol: str, side: OrderSide, price: float, offset_bps: float
+    ) -> float:
+        """The limit that takes the book at this price, ``offset_bps`` through it.
 
         Rounded to the venue's tick inward -- down to buy, up to sell -- so the
         tick never carries a fill past the offset it was quoted at. Except where
@@ -1073,9 +1385,7 @@ class PortfolioRebalancer:
         the book, so it is one tick through the price instead.
         """
 
-        if self.limit_orders is None:
-            return None
-        offset = Decimal(str(self.limit_orders.offset_bps)) / Decimal(10_000)
+        offset = Decimal(str(offset_bps)) / Decimal(10_000)
         buying = side is OrderSide.BUY
         current = Decimal(str(price))
         quoted = current * (1 + offset if buying else 1 - offset)
@@ -1097,15 +1407,22 @@ class PortfolioRebalancer:
     ) -> float:
         """What one unit of an increase on this side can cost: its limit where it has one.
 
-        Sized at the limit rather than the price, because a cash account is
-        asked for the limit: sized at the price, a full allocation would be
+        Sized at the ceiling's limit rather than the price, because a cash
+        account is asked for the limit and a later quote may be the widest:
+        sized at the price, or at a narrower step, a full allocation would be
         refused for the offset it is short.
         """
 
+        if self.limit_orders is None:
+            return price
         limit = self._limit_price(
-            context, symbol, OrderSide.BUY if side is PositionSide.LONG else OrderSide.SELL, price
+            context,
+            symbol,
+            OrderSide.BUY if side is PositionSide.LONG else OrderSide.SELL,
+            price,
+            self.limit_orders.ceiling_bps,
         )
-        return price if limit is None else max(price, limit)
+        return max(price, limit)
 
     def _unfilled_quote(self, entry: dict[str, Any], status: ExecutionStatus) -> bool:
         """Whether this order is a quote that ended without filling all it asked for."""

@@ -20,6 +20,7 @@ reads them.
 
 from __future__ import annotations
 
+import itertools
 import math
 import re
 from collections.abc import Mapping
@@ -124,7 +125,7 @@ _RUNTIME_FIELDS = frozenset(
         "portfolio_limit_orders",
     }
 )
-_PORTFOLIO_LIMIT_FIELDS = frozenset({"offset_bps", "requote_seconds", "max_quotes"})
+_PORTFOLIO_LIMIT_FIELDS = frozenset({"offset_steps_bps", "requote_seconds"})
 _PAPER_FIELDS = frozenset({"starting_balance", "maker_fee", "taker_fee", "slippage_bps"})
 _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
 _SAFETY_FIELDS = frozenset(
@@ -218,18 +219,24 @@ class TelegramSettings:
 class PortfolioLimitOrders:
     """How a portfolio rebalance is quoted on a venue that takes no market order.
 
-    Each order is a limit priced ``offset_bps`` through the current price --
-    above it to buy, below it to sell -- so it takes the book the way a market
-    order would while never filling worse than that. One left unfilled is
-    withdrawn after ``requote_seconds`` and what it did not fill is quoted
-    again from the price then. An instrument still unfilled after
-    ``max_quotes`` quotes stops the rebalance and says so, rather than chasing
-    a price that keeps leaving.
+    Each order is a limit priced through the current price -- above it to
+    buy, below it to sell -- so it takes the book the way a market order
+    would while never filling worse than its offset. The first quote of an
+    instrument in a session is ``offset_steps_bps[0]`` through; one left
+    unfilled is withdrawn after ``requote_seconds`` and quoted again from the
+    price then, one step wider. The last step is the ceiling: a quote at it
+    that does not fill ends the session's attempt, and the next session starts
+    again from the first step, for as long as the strategy's start window
+    lasts. A quote that would still be resting at the session's close is
+    placed at the ceiling straight away, and withdrawn at the close.
     """
 
-    offset_bps: float = 30.0
+    offset_steps_bps: tuple[float, ...] = (10.0, 30.0, 50.0)
     requote_seconds: int = 60
-    max_quotes: int = 5
+
+    @property
+    def ceiling_bps(self) -> float:
+        return self.offset_steps_bps[-1]
 
 
 @dataclass(frozen=True, slots=True)
@@ -515,23 +522,29 @@ def _portfolio_limit_orders(runtime: Mapping[str, Any]) -> PortfolioLimitOrders 
     stated = _object(runtime["portfolio_limit_orders"], label)
     _closed(stated, _PORTFOLIO_LIMIT_FIELDS, label)
     default = PortfolioLimitOrders()
-    offset = stated.get("offset_bps", default.offset_bps)
-    # Under 100%: a sell priced at or below zero is not an order.
+    steps = stated.get("offset_steps_bps", list(default.offset_steps_bps))
+    # Widening, and under 100%: a sell priced at or below zero is not an order.
     if (
-        type(offset) is bool
-        or not isinstance(offset, (int, float))
-        or not math.isfinite(offset)
-        or not 0 < offset < 10_000
+        not isinstance(steps, list)
+        or not steps
+        or any(
+            type(step) is bool
+            or not isinstance(step, (int, float))
+            or not math.isfinite(step)
+            or not 0 < step < 10_000
+            for step in steps
+        )
+        or any(later <= earlier for earlier, later in itertools.pairwise(steps))
     ):
-        raise LiveConfigError(f"{label} offset_bps must be a number above 0 and below 10000")
+        raise LiveConfigError(
+            f"{label} offset_steps_bps must be a non-empty list of increasing numbers "
+            "above 0 and below 10000"
+        )
     seconds = stated.get("requote_seconds", default.requote_seconds)
     if type(seconds) is not int or seconds < 1:
         raise LiveConfigError(f"{label} requote_seconds must be a positive integer")
-    quotes = stated.get("max_quotes", default.max_quotes)
-    if type(quotes) is not int or quotes < 1:
-        raise LiveConfigError(f"{label} max_quotes must be a positive integer")
     return PortfolioLimitOrders(
-        offset_bps=float(offset), requote_seconds=seconds, max_quotes=quotes
+        offset_steps_bps=tuple(float(step) for step in steps), requote_seconds=seconds
     )
 
 
