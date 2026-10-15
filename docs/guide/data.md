@@ -5,7 +5,9 @@ Ohlryn keeps market data under the selected storage root. A project with
 local workflows default to `~/.local/share/ohlryn/data`, and servers to
 `/var/lib/ohlryn/data`. The absolute `OHLRYN_ROOT` environment variable
 overrides the root, while `--data` overrides data for one command. Use one
-file per instrument and timeframe: **feather for crypto, parquet for equities**.
+file per instrument and timeframe: **feather for crypto, parquet for equities**. Readers prefer
+a parquet copy wherever one exists, and sources such as equity vendors keep their own
+directories ([Storage by source](#storage-by-source-and-the-one-view-a-run-reads)).
 
 The full local directory map is in [Project paths](project-layout.md#project-paths).
 The current server layout derives `runtime/`, `reference/`, and shared `data/`
@@ -127,6 +129,122 @@ pd.DataFrame({
 
 Equity files may also include `adjusted_close`. When present, Ohlryn adjusts
 OHLC prices for splits and dividends.
+
+## Storage by source, and the one view a run reads
+
+Data that several sources state -- US equities above all -- is stored **per source**.
+No source overwrites another's values, so what remains is where each value came from
+and what the other sources said about the same day. Paths start with the source's name,
+the same rule as crypto paths, which start with the venue.
+
+| Data | Path under the data root |
+|---|---|
+| Raw daily bars (OHLCV) | `{source}/us/1d/{SYMBOL}.parquet` -- e.g. `eodhd/us/1d/SPY.parquet` |
+| Splits | `{source}/us/splits/{SYMBOL}.parquet` |
+| Cash dividends | `{source}/us/dividends/{SYMBOL}.parquet` -- e.g. `massive/us/dividends/SPY.parquet` |
+| Macro series | `{source}/macro/{CODE}-{cadence}.parquet` -- e.g. `fred/macro/UNRATE-1mo.parquet` |
+
+A source is a lowercase directory name (`eodhd`, `kis`, `massive`, `fred`, ...); `stocks`
+and `macro` are reserved. The older `stocks/us/...` layout is still read, as the
+**unlabeled layer** (`unlabeled`). A macro series whose source directory has no file is
+read from the older path (`macro/FRED_UNRATE-1mo.feather`).
+
+### Main source, and filling the days it lacks
+
+`data.sources` in the run config names a **main source** per kind -- `bars`, `splits`,
+`dividends`. Under `symbols` a symbol can name its own main source; a symbol's own entry
+wins over the default.
+
+```jsonc
+"data": {
+  "exchange": "us",
+  "sources": {
+    "bars": "eodhd", "splits": "eodhd", "dividends": "massive",
+    "symbols": {"SPY": {"dividends": "eodhd"}}
+  }
+}
+```
+
+A backtest reads one view per symbol. The main source's rows govern, and only the dates
+it lacks are filled from the other sources: the remaining sources in name order, the
+unlabeled layer last. A recent session a KIS bot received before EODHD published it, for
+example, comes from the `kis` layer and nothing else does. Every row of the view says which
+source it came from. When the main source has no file for the symbol, a warning is logged
+and the view is read from the other layers.
+
+Where a filling source also holds a date the view already took, the two are compared:
+closes more than 0.2% apart are reported (for dividends, the amounts; for splits, the
+ratios). Differences are reported, never quietly reconciled; the view keeps the earlier
+layer's value.
+
+A run without `data.sources` reads the single `stocks/{exchange}/{tf}/{SYMBOL}.parquet`
+file exactly as before.
+
+### Adjustment is rebuilt from corporate actions
+
+The record of truth is the raw prices and the corporate-action ledger (splits and
+dividends). `adjusted_close` is a derived value, rebuilt over the whole merged view on
+every read:
+
+```
+f(t) = Π(1 / split ratio | split ex-date > t) × Π(1 − dividend / previous close | ex-date > t)
+```
+
+The previous close is the raw close of the last bar before the ex-date, so an ex-date on a
+closed day still applies. A dividend with no amount yet (`pending`), or one before the first
+bar, adjusts nothing. Because no source's adjusted column is continued, appending a recent
+session can never leave a step in the factor at the point it was appended.
+
+The ledger is used when the main sources of `splits` and `dividends` **both** hold a file
+for the symbol. With neither, the bars' own stored `adjusted_close` is used as before. With
+only one, the read is refused: half a ledger adjusts for the splits and silently not for the
+dividends. A read is also refused when there is no ledger and only some rows carry an
+`adjusted_close`, since adjusted and raw prices would share one column. Bars shorter than a
+day take the factor of their date's daily bar.
+
+### What a run records
+
+A run that names `data.sources` records what it read under `input_sources` in its run
+manifest, keyed by `SYMBOL:segment` (`AAPL:1d`, `SPY:dividends`): per layer the source, the
+path, the file's sha256 and the rows it contributed to the view; the comparisons; the
+adjustment (`ledger`, `stored` or `none`) and the ledger files it used. A run that reads
+dividends records a `SPY:dividends` entry even without `data.sources`; a run that does
+neither writes no such key.
+
+### When a corporate action became known
+
+Split and dividend rows carry `observed_at`, the moment Ohlryn **first saw that value**. A
+correction does not change a row; it is a new row with a later `observed_at`. A
+point-in-time read takes, per event, the latest row observed by then, and a dividend
+stated with an amount supersedes a `pending` announcement of the same ex-date.
+
+History fetched in bulk after the fact carries no evidence that anyone observed it earlier,
+so it is not visible by default. A backtest over years of vendor history asks for it with
+`include_unattested=True`: a dividend no one observed until after its ex-day has its first row
+read as known from that ex-date, while a later correction is still known only once it was
+observed -- the same opt-in the macro series contract uses for unattested releases.
+
+A strategy reads the dividends of the symbols it declared in `dividends`, and no others:
+those are the ones a live reference refresh keeps current. Read while the engine decides a
+candle, the history holds only the rows known by that candle's moment, each with the moment it
+became known in `known_at`. Read where no candle is being decided -- a whole-frame analysis
+pass -- it holds every row, and `current()` is refused: name each row's moment with
+`visible_through(t)`, or earlier rows would see later dividends.
+
+```python
+history = self.dp.load_dividends("SPY", include_unattested=True)
+history.visible_through(t)   # each dividend as known at moment t
+history.current()            # as known at the candle being decided (refused outside one)
+```
+
+### Format: parquet first
+
+New sources are written as parquet (zstd). Readers read both parquet and feather; where
+the same data exists in both, parquet is read and a disagreement is reported. Existing
+feather files are not converted. When an incremental update touches a feather file, the
+merged result is published atomically as parquet and the feather file is then removed, so
+two different statements never sit side by side. That rule applies once exchange candle
+downloads write parquet; until then they write feather.
 
 ## US equity history a KIS bot keeps
 

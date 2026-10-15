@@ -43,6 +43,7 @@ from ohlryn.backtest.engine.data import (
     DELISTED_AFTER,
     get_data_end_date,
     get_data_start_date,
+    has_candle_file,
     resolve_data_file,
 )
 from ohlryn.backtest.engine.loop import Backtester, StrategyRun
@@ -61,6 +62,7 @@ from ohlryn.backtest.spec import (
 )
 from ohlryn.backtest.universe import resolve_historical_universe as _resolve_historical_universe
 from ohlryn.calendar import get_calendar
+from ohlryn.data.equity_store import DataSources, parse_data_sources
 from ohlryn.strategy import (
     DiagnosticStatus,
     IStrategy,
@@ -73,7 +75,7 @@ from ohlryn.strategy_data import strategy_data_requirements
 # What a `data` profile may say on this path. `dir` and the run window are
 # optional because both have an honest answer without the caller: the config's
 # own directory, and the extent of the files themselves.
-_DATA_FIELDS = frozenset({"dir", "exchange", "market_type", "start", "end"})
+_DATA_FIELDS = frozenset({"dir", "exchange", "market_type", "start", "end", "sources"})
 _WORKSPACE_FIELDS = frozenset({"source", "path", "layout"})
 # The one strategy source this runtime knows how to read: a directory the caller
 # points at. A document naming another would be describing a load that does not
@@ -294,7 +296,15 @@ def build_engine(
                     f"instrument {pair!r} has conflicting data sources: {previous} and {source}"
                 )
 
-    start, end = _run_window(data, strategy_runs, resolved_data_dir, exchange, market_type)
+    try:
+        data_sources = (
+            parse_data_sources(data["sources"], label="data sources") if "sources" in data else None
+        )
+    except ValueError as exc:
+        raise EngineAssemblyError(str(exc)) from exc
+    start, end = _run_window(
+        data, strategy_runs, resolved_data_dir, exchange, market_type, data_sources
+    )
     resolved_runs: list[StrategyRun] = []
     for declaration, run in zip(payloads, strategy_runs, strict=True):
         try:
@@ -346,6 +356,7 @@ def build_engine(
             # collateral would mark every position against itself and publish a
             # manifest saying otherwise.
             portfolio_margin=spec.mark_policy.policy is MarkPolicy.UNDERLYING_NETTING,
+            data_sources=data_sources,
         )
     except (ValueError, TypeError, LookupError) as exc:
         raise EngineAssemblyError(
@@ -624,6 +635,7 @@ def _strategy_run(
         else None,
         stop_loss_placement=_placement(payload, "stop_loss"),
         take_profit_placement=_placement(payload, "take_profit"),
+        dividends=requirements.dividends,
     )
 
 
@@ -714,6 +726,7 @@ def _run_window(
     data_dir: Path,
     exchange: str,
     market_type: MarketType,
+    sources: DataSources | None = None,
 ) -> tuple[datetime, datetime]:
     """Decide the window this run walks.
 
@@ -736,8 +749,18 @@ def _run_window(
                     market_type=source_market_type,
                 )
                 legacy_stock_file = data_dir / "stocks" / f"{pair}-{run.timeframe}.csv"
-                if not candle_file.is_file() and not (
-                    source_market_type is MarketType.STOCK and legacy_stock_file.is_file()
+                stored = has_candle_file(
+                    pair,
+                    run.timeframe,
+                    data_dir=data_dir,
+                    exchange=source_exchange,
+                    market_type=source_market_type,
+                    sources=sources,
+                )
+                if not stored and not (
+                    sources is None
+                    and source_market_type is MarketType.STOCK
+                    and legacy_stock_file.is_file()
                 ):
                     raise EngineAssemblyError(
                         f"no candle file for strategy {run.strategy_id!r}, instrument {pair!r}: "
@@ -761,6 +784,7 @@ def _run_window(
             "data_dir": data_dir,
             "exchange": source_exchange,
             "market_type": source_market_type,
+            "sources": sources,
         }
         first = get_data_start_date(sorted(pairs), timeframe, **located)
         last = get_data_end_date(sorted(pairs), timeframe, delisted_after=DELISTED_AFTER, **located)

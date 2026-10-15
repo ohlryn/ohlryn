@@ -18,6 +18,7 @@ from ohlryn.backtest.engine.assembly import load_workspace_catalog
 from ohlryn.backtest.engine.data import get_data_end_date, get_data_start_date
 from ohlryn.backtest.inputs import resolve_location
 from ohlryn.data import parse_timeframe
+from ohlryn.data.equity_store import parse_data_sources
 from ohlryn.strategy.loader import SOURCE_PATH_ATTRIBUTE
 from ohlryn.wfa.research import ResearchConfig, load_research_config
 from ohlryn.wfa.research_policy import load_window_policy, validate_policy_selector
@@ -56,6 +57,7 @@ def resolve_research_data_range(
         "data_dir": data_dir,
         "exchange": exchange,
         "market_type": market_type,
+        "sources": parse_data_sources(data["sources"]) if "sources" in data else None,
     }
     declared = datetime.strptime(config.wfa.get("data_start", "2020-01-01"), "%Y-%m-%d").replace(
         tzinfo=UTC

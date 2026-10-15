@@ -166,6 +166,11 @@ class RunManifest:
     # Native input declarations needed to reconstruct the producer digest without
     # importing strategy code. Omitted for historical and Python artifacts.
     price_inputs: Sequence[Mapping[str, Any]] = field(default_factory=tuple, kw_only=True)
+    # Which source layers a source-layered view was read from, keyed by
+    # "SYMBOL:segment": each layer's path, sha256 and the rows it contributed,
+    # what filling layers disagreed about, and how the bars were adjusted.
+    # Omitted for a run that named no sources, which keeps it byte-identical.
+    input_sources: Mapping[str, Any] = field(default_factory=dict, kw_only=True)
     # Absence preserves the v1 built-in Python representation byte for byte.
     # External producers must name themselves; this field is content-hashed.
     backend: BackendIdentity | None = None
@@ -231,6 +236,9 @@ class RunManifest:
             "run manifest series_fingerprints",
         )
         price_inputs = _freeze_price_inputs(self.price_inputs)
+        input_sources = _freeze_json(self.input_sources, "run manifest input_sources")
+        if not isinstance(input_sources, Mapping):
+            raise SpecValidationError("run manifest input_sources must be an object")
         _validate_provenance_coverage(
             spec,
             strategy_fingerprints,
@@ -247,6 +255,7 @@ class RunManifest:
         object.__setattr__(self, "schedule_sources", schedule_sources)
         object.__setattr__(self, "series_fingerprints", series_fingerprints)
         object.__setattr__(self, "price_inputs", price_inputs)
+        object.__setattr__(self, "input_sources", input_sources)
         object.__setattr__(self, "spec_fingerprint", spec.fingerprint())
         # Asked of the spec once, here, and written into the artifact. The
         # reader used to reach into `spec.account.settlement_currency` for it,
@@ -414,6 +423,11 @@ class RunArtifact:
                 else {}
             ),
             **(
+                {"input_sources": _thaw_json(self.manifest.input_sources)}
+                if self.manifest.input_sources
+                else {}
+            ),
+            **(
                 {
                     "build_attestation": {
                         "capsule_digest": self.manifest.build_attestation.capsule_digest,
@@ -542,6 +556,7 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
         schedule_sources=value.schedule_sources,
         series_fingerprints=value.series_fingerprints,
         price_inputs=value.price_inputs,
+        input_sources=value.input_sources,
         backend=value.backend,
         build_attestation=value.build_attestation,
     )

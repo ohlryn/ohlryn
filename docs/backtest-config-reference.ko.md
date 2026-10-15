@@ -159,6 +159,7 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 | `data.exchange` | 실제 실행에서는 예 | 공백이 아닌 문자열 | **실행 반영.** Candle file을 찾는 venue 경로 조각 |
 | `data.start` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 시작점. 생략하면 파일 범위에서 유도합니다 |
 | `data.end` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 종료점. 생략하면 파일 범위에서 유도하며 `start`보다 뒤여야 합니다 |
+| `data.sources` | 아니요 | `bars`·`splits`·`dividends`별 소문자 원천 이름, 종목별 재지정은 `symbols` | **실행 반영.** 주식의 main 출처. 있으면 출처별 층을 합친 view를 읽고 manifest `input_sources`에 기록합니다. [출처별 저장](guide/data.md#출처별-저장과-하나로-합친-읽기) |
 
 `strategies[].data.exchange`가 있으면 해당 전략의 candle venue로 사용하고,
 없으면 최상위 `data.exchange`를 상속합니다. 같은 run의 동일 instrument ID가

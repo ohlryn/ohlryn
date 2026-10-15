@@ -1674,11 +1674,14 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
     what turns that into a comparison the caller can make.
     """
 
+    from ohlryn.backtest.data_paths import prefer_parquet
     from ohlryn.backtest.engine.data import resolve_data_file
+    from ohlryn.data.equity_store import layer_files, parse_data_sources
     from ohlryn.strategy_data import strategy_data_requirements
 
     data = dict(spec.data)  # type: ignore[attr-defined]
     exchange = str(data.get("exchange", ""))
+    sources = parse_data_sources(data["sources"]) if "sources" in data else None
 
     complete = True
     for strategy in spec.strategies:  # type: ignore[attr-defined]
@@ -1693,6 +1696,17 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
         print(f"  strategy {payload.get('id')!r} -> {payload.get('class_name')} @ {timeframe}")
         for instrument in payload.get("instrument_ids") or ():
             for timeframe in requirements.timeframes:
+                if sources is not None and strategy_market_type == "stock":
+                    main = sources.main(str(instrument), "bars")
+                    layers = layer_files(
+                        data_dir, strategy_exchange, timeframe, str(instrument), main=main
+                    )
+                    complete = complete and bool(layers)
+                    if not layers:
+                        print(f"    MISSING {instrument} {timeframe} in every source (main {main})")
+                    for layer, path in layers:
+                        print(f"    ok      {instrument}  {path}  ({layer})")
+                    continue
                 try:
                     candles = resolve_data_file(
                         str(instrument),
@@ -1705,6 +1719,7 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
                     print(f"    {instrument}: cannot resolve a candle path -- {exc}")
                     complete = False
                     continue
+                candles = prefer_parquet(candles)
                 found = candles.exists()
                 complete = complete and found
                 print(f"    {'ok     ' if found else 'MISSING'} {instrument}  {candles}")

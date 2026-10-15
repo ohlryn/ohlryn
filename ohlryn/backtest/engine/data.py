@@ -22,6 +22,8 @@ from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
 from ohlryn.backtest.data_paths import (
     _DERIVATIVE_SERIES_DIR,
     _pair_to_filename,
+    prefer_parquet,
+    read_table,
 )
 from ohlryn.backtest.data_paths import (
     resolve_data_file as _resolve_data_file,
@@ -39,6 +41,14 @@ from ohlryn.data import (
     empty_strategy_frame,
     parse_timeframe,
     validate_strategy_frame,
+)
+from ohlryn.data.equity_store import (
+    DataSources,
+    DividendHistory,
+    bar_date_bounds,
+    layer_files,
+    load_adjusted_bars,
+    load_dividend_history,
 )
 from ohlryn.strategy import StrategyDataView
 from ohlryn.strategy.services import DataProvider as StrategyDataReads
@@ -324,8 +334,10 @@ def load_ohlcv_data(
     exchange: str,
 ) -> pd.DataFrame:
     """Read a crypto spot or futures candle file bounded to the run window."""
-    file_path = resolve_data_file(
-        pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=MarketType.CRYPTO
+    file_path = prefer_parquet(
+        resolve_data_file(
+            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=MarketType.CRYPTO
+        )
     )
 
     if not file_path.exists():
@@ -334,7 +346,7 @@ def load_ohlcv_data(
 
     # Trimmed before the window: a window ending inside the flat tail would
     # otherwise hide how long it runs.
-    df = trim_settled_tail(pd.read_feather(file_path))
+    df = trim_settled_tail(read_table(file_path))
 
     df = df[(df["date"] >= start_date) & (df["date"] <= end_date)]
     if df.empty:
@@ -376,9 +388,32 @@ def resolve_data_file(
 
 def _read_date_column(file_path: Path) -> pd.DataFrame:
     """Read only the open-time column, whichever tabular format the file uses."""
-    if file_path.suffix == ".parquet":
-        return pd.read_parquet(file_path, columns=["date"])
-    return pd.read_feather(file_path, columns=["date"])
+    return read_table(file_path, columns=["date"])
+
+
+def has_candle_file(
+    pair: str,
+    timeframe: str,
+    *,
+    data_dir: Path,
+    exchange: str,
+    market_type: MarketType | str,
+    sources: DataSources | None = None,
+) -> bool:
+    """Whether any stored file holds this pair's candles, as the loader would read them.
+
+    A run that names main sources reads a stock's view from every layer; one
+    that does not reads the one canonical file, in either tabular format.
+    """
+
+    if sources is not None and MarketType(market_type) is MarketType.STOCK:
+        main = sources.main(pair, "bars")
+        return bool(layer_files(Path(data_dir), exchange, timeframe, pair, main=main))
+    return prefer_parquet(
+        resolve_data_file(
+            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+        )
+    ).is_file()
 
 
 def get_data_start_date(
@@ -388,6 +423,7 @@ def get_data_start_date(
     data_dir: Path,
     exchange: str,
     market_type: MarketType | str,
+    sources: DataSources | None = None,
 ) -> datetime | None:
     """Earliest instant any of these pairs has a candle for, or None if no file.
 
@@ -395,8 +431,15 @@ def get_data_start_date(
     """
     earliest_start: datetime | None = None
     for pair in pairs:
-        file_path = resolve_data_file(
-            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+        if sources is not None and MarketType(market_type) is MarketType.STOCK:
+            bounds = bar_date_bounds(data_dir, exchange, pair, timeframe, sources)
+            if bounds is not None and (earliest_start is None or bounds[0] < earliest_start):
+                earliest_start = bounds[0]
+            continue
+        file_path = prefer_parquet(
+            resolve_data_file(
+                pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+            )
         )
 
         if not file_path.exists():
@@ -422,6 +465,7 @@ def get_data_end_date(
     exchange: str,
     market_type: MarketType | str,
     delisted_after: timedelta | None = None,
+    sources: DataSources | None = None,
 ) -> datetime | None:
     """Latest instant every one of these pairs still has a candle for.
 
@@ -442,15 +486,22 @@ def get_data_end_date(
     crypto = MarketType(market_type) is MarketType.CRYPTO
     last_dates: list[datetime] = []
     for pair in pairs:
-        file_path = resolve_data_file(
-            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+        if sources is not None and MarketType(market_type) is MarketType.STOCK:
+            bounds = bar_date_bounds(data_dir, exchange, pair, timeframe, sources)
+            if bounds is not None:
+                last_dates.append(bounds[1])
+            continue
+        file_path = prefer_parquet(
+            resolve_data_file(
+                pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+            )
         )
 
         if not file_path.exists():
             continue
 
         df = (
-            trim_settled_tail(pd.read_feather(file_path, columns=_TRIM_COLUMNS))
+            trim_settled_tail(read_table(file_path, columns=_TRIM_COLUMNS))
             if crypto
             else _read_date_column(file_path)
         )
@@ -588,6 +639,26 @@ def resolve_macro_series_file(series: MacroSeries, *, data_dir: Path) -> Path:
     return data_dir / _MACRO_SERIES_DIR / name
 
 
+def source_macro_series_file(series: MacroSeries, *, data_dir: Path) -> Path:
+    """Where one macro series lives in its source's own directory.
+
+    The storage contract's spelling: the source first, as every other source
+    is laid out, then ``macro/`` and the code with its cadence.
+    """
+
+    name = f"{_pair_to_filename(series.code)}-{series.cadence}.parquet"
+    return data_dir / series.source.casefold() / _MACRO_SERIES_DIR / name
+
+
+def locate_macro_series_file(series: MacroSeries, *, data_dir: Path) -> Path:
+    """The file a reader opens for a macro series: the source's own, else the older layout."""
+
+    own = source_macro_series_file(series, data_dir=data_dir)
+    if own.is_file():
+        return own
+    return prefer_parquet(resolve_macro_series_file(series, data_dir=data_dir))
+
+
 def load_macro_series(
     series: MacroSeries,
     start_date: datetime,
@@ -614,14 +685,14 @@ def load_macro_series(
 
     start = require_utc_datetime(start_date, "macro series window start")
     end = require_utc_datetime(end_date, "macro series window end")
-    file_path = resolve_macro_series_file(series, data_dir=data_dir)
+    file_path = locate_macro_series_file(series, data_dir=data_dir)
     if not file_path.exists():
         raise MissingSeriesError(
             f"macro series {series.series_id} at {series.cadence} was asked for and "
             f"this run has no file for it: {file_path}"
         )
 
-    df = pd.read_feather(file_path)
+    df = read_table(file_path)
     windowed = df[(df["date"] >= start) & (df["date"] <= end)].reset_index(drop=True)
     return MacroSeriesFrame(series, windowed)
 
@@ -653,14 +724,16 @@ def load_series_data(
     exchange: str,
 ) -> pd.DataFrame:
     """Read one non-price series bounded to the run window, or fail loudly."""
-    file_path = resolve_series_file(pair, timeframe, kind, data_dir=data_dir, exchange=exchange)
+    file_path = prefer_parquet(
+        resolve_series_file(pair, timeframe, kind, data_dir=data_dir, exchange=exchange)
+    )
     if not file_path.exists():
         raise MissingSeriesError(
             f"{kind} series for {pair} {timeframe} was asked for and this run has "
             f"no file for it: {file_path}"
         )
 
-    df = pd.read_feather(file_path)
+    df = read_table(file_path)
     return df[(df["date"] >= start_date) & (df["date"] <= end_date)].reset_index(drop=True)
 
 
@@ -712,6 +785,7 @@ class HistoricalDataSource:
         exchange: str,
         pair_session_map: dict[str, str],
         pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
+        data_sources: DataSources | None = None,
     ):
         self.start_date = _as_utc(start_date)
         self.end_date = _as_utc(end_date)
@@ -719,6 +793,13 @@ class HistoricalDataSource:
         self.market_type = market_type
         self.exchange = exchange
         self.dataframes: dict[tuple, pd.DataFrame] = {}
+        # Which source is main for a stock's bars and corporate actions. Unset,
+        # a stock is read from its one canonical file exactly as before.
+        self.data_sources = data_sources
+        # What each source-layered view was read from, by "SYMBOL:segment",
+        # for the run manifest to say which sources a run used.
+        self.input_receipts: dict[str, dict[str, Any]] = {}
+        self._dividends: dict[str, DividendHistory] = {}
         # A present input with zero visible rows is different from a missing
         # file. Keep that fact after normalization makes both frames empty.
         self._loaded_candle_files: set[tuple[str, str]] = set()
@@ -769,6 +850,22 @@ class HistoricalDataSource:
                 data_dir=self._data_dir,
                 exchange=pair_ex,
             )
+        elif self.data_sources is not None:
+            dataframe, receipt = load_adjusted_bars(
+                self._data_dir,
+                pair_ex,
+                pair,
+                timeframe,
+                self.data_sources,
+                start=start,
+                end=self.end_date,
+            )
+            if receipt.layers:
+                self.input_receipts[f"{pair}:{timeframe}"] = receipt.to_payload()
+            else:
+                logger.warning(
+                    "Stock data file not found in any source layer: %s %s", pair, timeframe
+                )
         else:
             dataframe = load_stock_data(
                 pair,
@@ -778,13 +875,14 @@ class HistoricalDataSource:
                 data_dir=self._data_dir,
                 exchange=pair_ex,
             )
-        if resolve_data_file(
+        if has_candle_file(
             pair,
             timeframe,
             data_dir=self._data_dir,
             exchange=pair_ex,
             market_type=pair_mt,
-        ).is_file():
+            sources=self.data_sources,
+        ):
             self._loaded_candle_files.add(key)
         # Apply the pair's calendar profile. A bar spanning [t, t+timeframe) is
         # kept when it overlaps a session at all, so a daily informative bar
@@ -801,6 +899,26 @@ class HistoricalDataSource:
         self.dataframes[key] = dataframe
         self._canonical_ohlcv_frames[key] = weakref.ref(dataframe)
         return dataframe
+
+    def load_dividends(self, symbol: str, *, exchange: str | None = None) -> DividendHistory:
+        """Every stored version of ``symbol``'s cash dividends, merged across sources.
+
+        A symbol no layer holds is refused rather than answered empty: an empty
+        history is a symbol that paid nothing, which is a different fact.
+        """
+
+        if symbol in self._dividends:
+            return self._dividends[symbol]
+        market = exchange or self.pair_market_map.get(symbol, (self.market_type, self.exchange))[1]
+        history, receipt = load_dividend_history(self._data_dir, market, symbol, self.data_sources)
+        if not receipt.layers:
+            raise MissingSeriesError(
+                f"dividends for {symbol} were asked for and this run has no file for them "
+                f"in any source under {self._data_dir}"
+            )
+        self.input_receipts[f"{symbol}:dividends"] = receipt.to_payload()
+        self._dividends[symbol] = history
+        return history
 
     def has_loaded_candle_file(self, pair: str, timeframe: str) -> bool:
         """Whether a real stored candle input was read, even with no visible rows."""
@@ -938,9 +1056,13 @@ class StrategyDataProxy:
         calendar: str | None = None,
         source: tuple[MarketType, str] | None = None,
         timeframes: tuple[str, ...] | None = None,
+        dividends: tuple[str, ...] = (),
     ) -> None:
         self._delegate = delegate
         self._source = source
+        # The dividends the strategy declared: the ones a live run's reference
+        # keeps current, so the only ones a simulation may read.
+        self._dividends = frozenset(dividends)
         # The sessions this strategy reads. The shared source serves what every
         # strategy on a pair agrees on, so this can only narrow it -- which is
         # what lets two strategies work one instrument's day differently.
@@ -1002,9 +1124,19 @@ class StrategyDataProxy:
                 market_type=market_type,
             )
             legacy_stock = Path(self._delegate._data_dir) / "stocks" / f"{pair}-{timeframe}.csv"
-            if not path.is_file() and not (
-                market_type is MarketType.STOCK and legacy_stock.is_file()
-            ):
+            stored = has_candle_file(
+                pair,
+                timeframe,
+                data_dir=Path(self._delegate._data_dir),
+                exchange=exchange,
+                market_type=market_type,
+                sources=getattr(self._delegate, "data_sources", None),
+            )
+            legacy = market_type is MarketType.STOCK and legacy_stock.is_file()
+            # The layered reader reads parquet layers only; a delimited-text
+            # stock file is the unlayered loader's fallback.
+            layered = getattr(self._delegate, "data_sources", None) is not None
+            if not stored and not (legacy and not layered):
                 raise MissingSeriesError(
                     f"auxiliary candle series for {pair} {timeframe} is missing: {path}"
                 )
@@ -1038,6 +1170,27 @@ class StrategyDataProxy:
     def load_oi_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         self._require_source(pair)
         return self._delegate.load_oi_data(pair, timeframe)
+
+    def load_dividends(self, symbol: str, *, include_unattested: bool = False) -> DividendHistory:
+        """The declared ``symbol``'s dividends as known at the engine's active candle.
+
+        While a candle is being decided on, a version not yet known at its
+        moment is not in the history at all. Outside one -- a whole-frame
+        analysis pass -- every version is kept with its ``known_at`` and the
+        history answers only reads that name their moment (``visible_through``).
+        A backtest over vendor history fetched after the fact states
+        ``include_unattested`` to read that history from its ex-dates.
+        """
+
+        if symbol not in self._dividends:
+            raise ValueError(
+                f"dividends for {symbol} were not declared; add {symbol!r} to the strategy's "
+                "dividends so a live run keeps them current too"
+            )
+        if self.market_type is not MarketType.STOCK:
+            raise ValueError("dividends are read for a stock strategy's market")
+        history = self._delegate.load_dividends(symbol, exchange=self.exchange)
+        return history.known_by(self._market_time, include_unattested=include_unattested)
 
     def load_taker_volume_data(self, pair: str, timeframe: str) -> pd.DataFrame:
         self._require_source(pair)
@@ -1129,7 +1282,10 @@ __all__ = [
     "get_data_start_date",
     "normalize_ohlcv_dates_for_calendar",
     "resolve_data_file",
+    "has_candle_file",
     "load_macro_series",
+    "locate_macro_series_file",
     "resolve_macro_series_file",
+    "source_macro_series_file",
     "resolve_series_file",
 ]

@@ -17,10 +17,40 @@
         "exchange": {"$ref": "#/$defs/nonBlankString"},
         "start": {"type": "string", "format": "date-time"},
         "end": {"type": "string", "format": "date-time"},
+        "sources": {"$ref": "#/$defs/dataSources"},
         "dir": false,
         "market_type": false
       },
       "additionalProperties": true
+    },
+    "dataSourceName": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "not": {"enum": ["stocks", "macro", "unlabeled"]}
+    },
+    "dataSourceKinds": {
+      "type": "object",
+      "properties": {
+        "bars": {"$ref": "#/$defs/dataSourceName"},
+        "splits": {"$ref": "#/$defs/dataSourceName"},
+        "dividends": {"$ref": "#/$defs/dataSourceName"}
+      },
+      "additionalProperties": false
+    },
+    "dataSources": {
+      "$comment": "The main source per kind of stock data, and per symbol under symbols. A run reads the main source's rows and fills only the dates it lacks from the other stored sources.",
+      "type": "object",
+      "properties": {
+        "bars": {"$ref": "#/$defs/dataSourceName"},
+        "splits": {"$ref": "#/$defs/dataSourceName"},
+        "dividends": {"$ref": "#/$defs/dataSourceName"},
+        "symbols": {
+          "type": "object",
+          "propertyNames": {"pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*$"},
+          "additionalProperties": {"allOf": [{"$ref": "#/$defs/dataSourceKinds"}, {"minProperties": 1}]}
+        }
+      },
+      "additionalProperties": false
     },
     "timeframe": {
       "type": "string",

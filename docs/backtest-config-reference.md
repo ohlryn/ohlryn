@@ -170,6 +170,7 @@ location and market type instead of accepting duplicate settings.
 |---|---:|---|---|
 | `data.exchange` | yes in practice | non-blank string | **Executed.** Venue segment used to locate candle files |
 | `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, derived from available files |
+| `data.sources` | no | lowercase source name per `bars`, `splits`, `dividends`; per-symbol overrides under `symbols` | **Executed.** Main sources for stocks. When present the run reads the merged source-layered view and records it under `input_sources` in the manifest. See [Storage by source](guide/data.md#storage-by-source-and-the-one-view-a-run-reads) |
 | `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, the last candle every still-listed instrument has, so a refreshed store runs to its newest candle. An instrument whose candles stop more than a day before the newest is taken as delisted: it does not shorten the run and is closed out at its last price. It must be after `start` |
 
 `strategies[].data.exchange` selects that strategy's candle venue; when absent,

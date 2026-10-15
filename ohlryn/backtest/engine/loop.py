@@ -54,6 +54,7 @@ from ohlryn.backtest.spec import (
 )
 from ohlryn.calendar import TradingCalendar, get_calendar, is_order_eligible, session_bounds
 from ohlryn.data import parse_timeframe
+from ohlryn.data.equity_store import DataSources
 from ohlryn.models.trade import (
     EntryCandidate,
     EntryTargetContext,
@@ -224,6 +225,8 @@ class StrategyRun:
     take_profit_placement: str = "local"
     informative_timeframes: tuple[str, ...] = ()
     required_history_bars: int | dict[str, int] = DEFAULT_WARMUP_BARS
+    # The symbols whose dividends the strategy declared it reads.
+    dividends: tuple[str, ...] = ()
 
 
 def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:
@@ -265,6 +268,7 @@ class Backtester:
         data_provider: HistoricalDataSource | None = None,
         pair_market_map: dict[str, tuple[MarketType, str]] | None = None,
         strategy_cost_models: Mapping[str, CostModelSpec] | None = None,
+        data_sources: DataSources | None = None,
     ):
         self._constructor_arguments = {
             key: value for key, value in locals().items() if key != "self"
@@ -372,6 +376,7 @@ class Backtester:
             exchange=exchange,
             pair_market_map=pair_market_map,
             pair_session_map=shared_session_map,
+            data_sources=data_sources,
         )
         # Injected in-memory providers need the run's traded-pair identity too;
         # their source map may start empty even while candles are already loaded.
@@ -405,6 +410,7 @@ class Backtester:
                 strategy_run.calendar,
                 run_source,
                 timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
+                dividends=strategy_run.dividends,
             )
 
             strategy_instance = strategy_run.strategy_cls(
@@ -436,6 +442,7 @@ class Backtester:
                         strategy_run.calendar,
                         run_source,
                         timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
+                        dividends=strategy_run.dividends,
                     )
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,

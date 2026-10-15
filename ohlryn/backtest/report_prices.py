@@ -21,6 +21,7 @@ from ohlryn.backtest.engine.data import (
 from ohlryn.backtest.engine.sessions import normalize_session_name, strategy_history_start
 from ohlryn.calendar import get_calendar
 from ohlryn.data import format_timeframe, parse_timeframe
+from ohlryn.data.equity_store import load_adjusted_bars, parse_data_sources
 from ohlryn.data.pipeline import filter_calendar_overlaps
 from ohlryn.data.sources.tabular import DataFrameCandleSource
 from ohlryn.strategy_data import strategy_data_requirements
@@ -85,6 +86,8 @@ def verified_prices(
     }
     frames = {}
     fingerprints = {}
+    declared_sources = spec["data"].get("sources")
+    sources = None if declared_sources is None else parse_data_sources(declared_sources)
     for spelling in sorted(timeframes):
         path = resolve_data_file(
             pair, spelling, data_dir=data_dir, exchange=exchange, market_type=market
@@ -98,8 +101,17 @@ def verified_prices(
                 raise ValueError(
                     "Price chart unavailable: adjustment input escapes the approved root."
                 )
-        loader = load_stock_data if market == "stock" else load_ohlcv_data
-        frame = loader(pair, spelling, history_start, run_end, data_dir=data_dir, exchange=exchange)
+        if market == "stock" and sources is not None:
+            # Every layer lives under the data root by construction: a source is
+            # a plain directory name, never a path.
+            frame, _receipt = load_adjusted_bars(
+                data_dir, exchange, pair, spelling, sources, start=history_start, end=run_end
+            )
+        else:
+            loader = load_stock_data if market == "stock" else load_ohlcv_data
+            frame = loader(
+                pair, spelling, history_start, run_end, data_dir=data_dir, exchange=exchange
+            )
         if frame.empty:
             raise ValueError(f"Price chart unavailable: original {spelling} OHLCV is missing.")
         frame["date"] = pd.to_datetime(frame["date"], utc=True)

@@ -784,6 +784,13 @@ def _data_payload(value: object) -> dict[str, object]:
     forbidden = sorted(set(declared) & {"dir", "market_type"})
     if forbidden:
         raise SpecValidationError(f"unknown data field: {forbidden[0]}")
+    if "sources" in declared:
+        from ohlryn.data.equity_store import parse_data_sources
+
+        try:
+            parse_data_sources(declared["sources"], label="data sources")
+        except ValueError as exc:
+            raise SpecValidationError(str(exc)) from exc
     exchange = declared.get("exchange")
     if exchange is None:
         return declared

@@ -270,6 +270,7 @@ def _build_manifest(
             schedule_fingerprints=_schedule_fingerprints(engine),
             schedule_sources=_schedule_sources(spec),
             series_fingerprints=_series_fingerprints(engine),
+            input_sources=dict(getattr(engine.data_provider, "input_receipts", {})),
             build_attestation=current_build_attestation(),
         )
     except SpecValidationError as exc:

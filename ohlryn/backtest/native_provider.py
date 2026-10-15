@@ -280,6 +280,7 @@ class NativeBackend:
                 schedule_fingerprints=_schedule_fingerprints(native.assembled),
                 series_fingerprints=native.series_fingerprints,
                 price_inputs=native.price_inputs,
+                input_sources=dict(getattr(native.assembled.data_provider, "input_receipts", {})),
             ),
             trades=ArtifactDataset.present(_trades(request.run_id, trades)),
             equity=_artifact_equity(raw["equity"]),

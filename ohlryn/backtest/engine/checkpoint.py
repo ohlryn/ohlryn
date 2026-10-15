@@ -577,10 +577,19 @@ def _identity(engine) -> str:
         # model".  Keep that existing execution identity stable while still
         # fingerprinting real per-strategy overrides.
         and not (key == "strategy_cost_models" and not value)
+        # Unset sources read each stock from its one file, as every run did
+        # before sources could be named; that identity stays what it was.
+        and key != "data_sources"
     }
+    if arguments.get("data_sources") is not None:
+        values["data_sources"] = arguments["data_sources"].to_payload()
     values["runs"] = [
         {
-            **{f.name: getattr(run, f.name) for f in fields(run) if f.name != "strategy_cls"},
+            **{
+                f.name: getattr(run, f.name)
+                for f in fields(run)
+                if f.name != "strategy_cls" and not (f.name == "dividends" and not run.dividends)
+            },
             "class": run.strategy_cls.__module__ + "." + run.strategy_cls.__qualname__,
         }
         for run in engine.strategy_runs
@@ -753,6 +762,7 @@ class CheckpointSession:
                     engine.strategy_session_map[(pair, sid)],
                     strategy.dp._source,
                     timeframes=(run.timeframe, *run.informative_timeframes),
+                    dividends=run.dividends,
                 )
                 primary_dates = None
                 for timeframe, target in budget.items():

@@ -29,6 +29,13 @@ run with funding disabled opens no file and emits no entry. The config snapshot
 records only whether funding was enabled; it has no `fixed_rate` and does not
 duplicate the observed rates the series fingerprint covers.
 
+A run that reads source-layered stock data or declared dividends records the
+optional `input_sources` map, keyed by `SYMBOL:segment` (`AAPL:1d`,
+`SPY:dividends`): the main source, each stored layer's path, sha256 and the rows
+it contributed, what filling layers disagreed about, and how bars were adjusted.
+A run that reads neither writes no such key. See
+[Storage by source](guide/data.md#storage-by-source-and-the-one-view-a-run-reads).
+
 Fingerprint-map keys are exact trimmed UTF-8 strings of at most 4096 encoded
 bytes; values are lowercase 64-character SHA-256 hex strings. Stable keys reject
 every Unicode `Cc` control, including C0, DEL, and C1. Surrogates are rejected as `SpecValidationError` rather than failing

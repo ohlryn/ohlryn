@@ -5,7 +5,8 @@ Ohlryn은 선택한 저장 루트에서 시장 데이터를 읽습니다. `[path
 기본값은 `~/.local/share/ohlryn/data`, 서버 기본값은 `/var/lib/ohlryn/data`입니다.
 절대 경로인 `OHLRYN_ROOT`는 루트를, `--data`는 한 명령의 데이터 경로를
 덮어씁니다. 종목과 시간 단위마다 파일 하나를 사용합니다. 암호화폐는
-**feather**, 주식은 **parquet** 형식입니다.
+**feather**, 주식은 **parquet** 형식입니다. parquet 사본이 있으면 reader는 그것을 먼저
+읽고, 주식 벤더 같은 원천은 자기 디렉터리를 가집니다([출처별 저장](#출처별-저장과-하나로-합친-읽기)).
 
 전체 로컬 디렉터리 구조는 [프로젝트 경로](project-layout.md#프로젝트-경로)에
 정리되어 있습니다. 현재 서버 구조는 서버 루트에서 `runtime/`, `reference/`,
@@ -117,6 +118,118 @@ pd.DataFrame({
 
 주식 파일에는 `adjusted_close`도 넣을 수 있습니다.
 이 열이 있으면 Ohlryn은 분할과 배당을 반영해 OHLC 가격을 조정합니다.
+
+## 출처별 저장과 하나로 합친 읽기
+
+미국 주식처럼 같은 이력을 여러 원천이 말하는 데이터는 **원천마다 따로** 저장합니다.
+한 원천이 다른 원천의 값을 덮어쓰지 않으므로, 어느 값이 어디서 왔는지와 같은 날을
+다른 원천이 어떻게 말했는지가 남습니다. 경로는 원천 이름으로 시작합니다. 거래소
+이름으로 시작하는 암호화폐 경로와 같은 규칙입니다.
+
+| 데이터 | data root 아래의 경로 |
+|---|---|
+| 원가격 일봉(OHLCV) | `{source}/us/1d/{SYMBOL}.parquet` — 예: `eodhd/us/1d/SPY.parquet` |
+| 분할 | `{source}/us/splits/{SYMBOL}.parquet` |
+| 현금배당 | `{source}/us/dividends/{SYMBOL}.parquet` — 예: `massive/us/dividends/SPY.parquet` |
+| macro 시리즈 | `{source}/macro/{CODE}-{cadence}.parquet` — 예: `fred/macro/UNRATE-1mo.parquet` |
+
+원천 이름은 소문자 디렉터리 이름(`eodhd`, `kis`, `massive`, `fred` 등)이며 `stocks`와
+`macro`는 쓸 수 없습니다. 이전 경로인 `stocks/us/...`도 계속 읽습니다. 이 경로는
+**출처 미표시 층**(`unlabeled`)으로 취급합니다. macro 시리즈는 원천 경로에 파일이 없으면
+이전 경로(`macro/FRED_UNRATE-1mo.feather`)를 읽습니다.
+
+### main 출처와 빈 날짜 채우기
+
+실행 설정의 `data.sources`가 데이터 종류마다 **main 출처**를 정합니다. 종류는
+`bars`(봉), `splits`, `dividends`입니다. `symbols` 아래에서 종목마다 다른 main 출처를
+지정할 수 있고, 종목 지정이 기본값보다 우선합니다.
+
+```jsonc
+"data": {
+  "exchange": "us",
+  "sources": {
+    "bars": "eodhd", "splits": "eodhd", "dividends": "massive",
+    "symbols": {"SPY": {"dividends": "eodhd"}}
+  }
+}
+```
+
+백테스트는 종목마다 합친 하나의 view를 읽습니다. main 출처의 행이 기준이고, main에
+없는 날짜만 다른 원천에서 채웁니다. 채우는 순서는 나머지 원천의 이름순이고, 출처 미표시
+층이 마지막입니다. 예를 들어 EODHD가 아직 올리지 않은 최근 세션을 KIS 봇이 받았다면
+그 세션만 `kis` 층에서 옵니다. 합친 view의 행마다 출처가 남습니다. main 출처에 그
+종목 파일이 없으면 경고를 남기고 다른 층으로 읽습니다.
+
+채우는 원천이 이미 view에 있는 날짜도 가지고 있으면 두 값을 대조합니다. 종가가 0.2%
+넘게 다르면 경고합니다. 배당은 금액을, 분할은 비율을 대조합니다. 차이는 조용히
+보정하지 않고 보고만 합니다. view는 앞 층의 값을 유지합니다.
+
+`data.sources`가 없는 실행은 이전과 똑같이 `stocks/{exchange}/{tf}/{SYMBOL}.parquet`
+파일 하나만 읽습니다.
+
+### 조정 가격은 기업행동에서 다시 계산합니다
+
+정본은 원가격과 기업행동 원장(분할·배당)입니다. `adjusted_close`는 읽을 때마다
+합친 view 전체에서 다시 계산하는 파생값입니다.
+
+```
+f(t) = Π(1 / split ratio | split ex-date > t) × Π(1 − dividend / previous close | ex-date > t)
+```
+
+직전 종가는 배당락일 전 마지막 봉의 원가격 종가입니다. 따라서 배당락일이 휴장일이어도
+적용됩니다. 금액이 아직 없는 배당(`pending`)과 첫 봉보다 앞선 배당은 조정하지 않습니다.
+원천의 조정 열을 이어 붙이지 않으므로, 최근 세션을 붙여도 붙인 지점에서 조정 계수가
+꺾이지 않습니다.
+
+이 원장은 `splits`와 `dividends`의 main 출처가 **둘 다** 그 종목 파일을 가질 때
+씁니다. 둘 다 없으면 이전처럼 봉 파일에 저장된 `adjusted_close`를 씁니다. 하나만 있으면
+읽기를 거부합니다. 반쪽 원장으로는 분할만 반영되고 배당은 조용히 빠지기 때문입니다.
+원장이 없는데 일부 행에만 `adjusted_close`가 있어도 거부합니다. 조정 가격과 원가격이
+한 열에 섞이기 때문입니다. 1일보다 짧은 봉은 같은 날짜의 일봉 계수를 씁니다.
+
+### 실행 기록
+
+`data.sources`를 쓴 실행은 run manifest의 `input_sources`에 무엇을 읽었는지 남깁니다.
+키는 `SYMBOL:segment`(`AAPL:1d`, `SPY:dividends`)입니다. 층마다 출처, 경로, 파일
+sha256, 그 층이 view에 넣은 행 수가 들어갑니다. 대조 결과와 조정 방식(`ledger`,
+`stored`, `none`), 조정에 쓴 원장 파일도 함께 남습니다. 배당을 읽은 실행은
+`data.sources`가 없어도 `SPY:dividends` 항목을 남깁니다. 둘 다 없는 실행의 manifest에는
+이 키가 없습니다.
+
+### 기업행동의 관측 시점
+
+분할·배당 행은 `observed_at`을 가집니다. Ohlryn이 **그 값을 처음 본 시각**입니다.
+정정은 기존 행을 바꾸지 않고, 더 늦은 `observed_at`을 가진 새 행으로 남습니다. 시점
+기준으로 읽으면 사건마다 그 시점까지 관측된 가장 늦은 행을 씁니다. 금액이 있는 배당은
+같은 배당락일의 `pending` 공지를 대신합니다.
+
+나중에 한꺼번에 받은 과거 이력은 그 이전에 관측했다는 증거가 없습니다. 그래서 기본
+읽기에서는 보이지 않습니다. 몇 년 치 벤더 이력으로 백테스트하려면
+`include_unattested=True`를 지정하세요. 그러면 배당락일이 지나도록 아무도 관측하지
+못한 배당은 첫 행을 그 배당락일부터 알려진 것으로 읽습니다. 그 뒤의 정정은 여전히
+관측된 시각부터 알려집니다. macro 시리즈의 미검증 발표일과 같은 방식입니다.
+
+전략은 `dividends`로 선언한 종목의 배당을 읽습니다. 선언하지 않은 종목은 읽을 수
+없습니다. 선언한 종목만 live 레퍼런스 갱신이 최신으로 유지하기 때문입니다. 엔진이 봉
+하나를 판단하는 중에 읽으면, 그 봉의 시각까지 알려진 행만 받습니다. 행마다 알려진 시각은
+`known_at`에 있습니다. 전체 프레임을 한 번에 계산하는 분석 단계처럼 판단 중인 봉이 없을
+때는 모든 행을 받습니다. 이때 `current()`는 거부되므로, 행마다 그 시점을 지정해
+`visible_through(t)`로 읽어야 합니다. 그렇지 않으면 과거 행이 미래 배당을 보게 됩니다.
+
+```python
+history = self.dp.load_dividends("SPY", include_unattested=True)
+history.visible_through(t)   # each dividend as known at moment t
+history.current()            # as known at the candle being decided (refused outside one)
+```
+
+### 형식: parquet 우선
+
+새 원천은 parquet(zstd)으로 씁니다. reader는 parquet과 feather를 모두 읽습니다. 같은
+데이터가 두 형식으로 있으면 parquet을 읽고, 내용이 다르면 경고합니다. 기존 feather는
+강제로 변환하지 않습니다. 증분 갱신이 기존 feather 파일에 닿으면, 합친 결과를 parquet으로
+원자적으로 쓴 뒤 feather를 지웁니다. 두 파일을 남겨 두면 다른 내용이 영구히 공존하기
+때문입니다. 이 규칙은 거래소 캔들 다운로드가 parquet으로 바뀔 때 적용됩니다. 그 전까지
+거래소 다운로드는 feather를 씁니다.
 
 ## KIS 봇이 잇는 미국 주식 이력
 
