@@ -56,15 +56,11 @@ hand a window to the wrong values. Search one strategy at a time.
 per candle and wins over the values a run was configured with, so the search
 would be measuring the schedule instead of the candidate.
 
-**A window plan on a different timeframe than the strategy runs on.** The
-warm-up budget is a count of bars, so a plan counting hours against a strategy
-running on days reserves a twenty-fourth of what it says it does.
-
-**A window plan whose warm-up is not the strategy's.** How much history a
-strategy needs is its `required_history_bars` setting, and nowhere else. A plan
-whose `warmup_bars` differs from it for the strategy's timeframe would open the
-first window on less history than the strategy says it needs, or spend data on
-a number nothing else reads; the refusal names the number to state.
+**A range that cannot hold the strategy's warm-up.** The first window opens
+after the history the strategy's `required_history_bars` asks for -- the
+deepest of its timeframes, 1000 bars where the setting is absent -- which the
+search reads from the strategy rather than from the plan. A range too short for
+that plus one whole window is refused.
 
 Within a window, the training interval and the measurement never read the same
 candle. The engine's data window keeps the candle at its end and a walk-forward

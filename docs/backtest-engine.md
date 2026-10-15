@@ -346,9 +346,10 @@ series such as open interest and taker volume. WFA supports only the existing pr
 selection is recomputed at the cursor without replaying trading callbacks.
 
 `resolve_warmup_budget()` returns `required_history_bars[timeframe]` as
-declared. A timeframe that declares nothing -- the setting is absent, or states
-0 for it -- gets `ohlryn.warmup.DEFAULT_WARMUP_BARS`, 1000. A declaration is
-never raised toward the default: a strategy declaring 80 daily bars asks for 80.
+declared. A strategy whose config has no `required_history_bars` is given
+`ohlryn.warmup.DEFAULT_WARMUP_BARS`, 1000, where the setting is read, so every
+consumer sees the same number. A stated count is taken as stated: 80 daily bars
+asks for 80, and 0 asks for no history before the start.
 A full backtest loads one shared source from the deepest start any strategy or
 timeframe asks for, so a series can arrive with more history than it declared;
 live fetches and resume prepares the declared count per timeframe.
@@ -356,12 +357,8 @@ The strategy's setting is the only input, and a strategy class declaring the
 retired `warmup_bars` is refused. Scalar requirements apply to all declared
 timeframes. Full, live, resume and the
 Rust crate's `Backtester::history_start` use this resolver; live retains its
-extra slot for an unfinished candle. The walk-forward window plan must reserve
-the declared value itself, so a strategy declaring nothing is planned with 0
-while each window's run asks for the default 1000. Every train and test run
-that starts fewer than 1000 bars after the data begins then opens on a leading
-shortfall -- on a daily timeframe, many windows, each warmed up differently.
-Declare the history to plan it. Session-bound
+extra slot for an unfinished candle. A walk-forward search plans its first
+window after the same history, read from the strategy. Session-bound
 backtests request trading bars across closures. A young series with fewer bars is
 valid; evidence reports target/available counts, first/last timestamps and
 `leading_shortfall` rather than refusing the run.

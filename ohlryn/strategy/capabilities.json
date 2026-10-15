@@ -106,7 +106,7 @@
     },
     "wfa.windows": {
       "state": "supported",
-      "notes": "Walk-forward window boundaries are a deterministic function of a declared data range, warm-up budget and train/test lengths, published as WalkForwardWindowSpec with a shared v1 schema. The first window opens past the warm-up budget and every boundary is midnight-aligned; a range too short for warm-up plus one whole train and test window is refused. Searching a parameter space over these windows, scoring it, and writing the result out as a schedule are separate capabilities."
+      "notes": "Walk-forward window boundaries are a deterministic function of a declared data range, the strategy's warm-up budget (read from its required_history_bars, not restated in the plan) and train/test lengths, published as WalkForwardWindowSpec with a shared v1 schema. The first window opens past the warm-up budget and every boundary is midnight-aligned; a range too short for warm-up plus one whole train and test window is refused. Searching a parameter space over these windows, scoring it, and writing the result out as a schedule are separate capabilities."
     },
     "wfa.orchestration": {
       "state": "supported",

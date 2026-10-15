@@ -4,7 +4,7 @@
 측정한 뒤, 앞으로 밀며 반복합니다. 그 구간이 어디인지를 정하는 것이 이 계약입니다.
 윈도우를 이름 붙일 뿐, 탐색하거나 점수를 매기거나 고르지 않습니다.
 
-`WalkForwardWindowSpec`이 입력을 선언하고 `generate_windows`가 윈도우를 돌려주며,
+`WalkForwardWindowSpec`이 입력을 선언하고 `generate_windows`가 전략의 warm-up 뒤 윈도우를 돌려주며,
 [`schemas/shared/v1/walk-forward-windows.schema.json`](https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json)
 이 공개된 문서 형태입니다. 런타임은 JSON Schema 의존성을 갖지 않으므로 같은 규칙이
 코드에서도 강제되며, 둘은 반드시 일치해야 합니다.
@@ -13,8 +13,6 @@
 {
   "data_start": "2024-01-01T07:00:00Z",
   "data_end": "2026-01-01T00:00:00Z",
-  "timeframe": "15m",
-  "warmup_bars": 200,
   "train_days": 180,
   "test_days": 30
 }
@@ -49,14 +47,17 @@
 없습니다. 그 윈도우만 NaN 지표 위에서, 다른 어떤 윈도우도 겪지 않는 조건에서 맞춰집니다.
 그리고 이 편향이 실리는 도구는 하필 어떤 파라미터가 이길지를 정하는 도구입니다.
 
-그래서 예산은 입력이고, 첫 윈도우는 그만큼 들어와서 시작합니다.
+그래서 warm-up은 입력이고, 첫 윈도우는 그만큼 들어와서 시작합니다.
 
-예산은 **실행 타임프레임의 봉 수**로 셉니다. 엔진이 곱하는 것과 같은 두 숫자입니다.
-대신 일수로 선언하면 계획이 확보한 길이와 엔진이 당겨 오는 길이가 어긋날 수 있고, 그
-차이는 지표가 준비되지 않았다는 형태로만 드러납니다. 그 수는 전략의 것입니다.
-[search](wfa-search.md)는 `warmup_bars`가 그 timeframe의 전략 `required_history_bars`와
-다른 계획을 거부합니다. 그래서 계획은 전략이 필요하다고 말한 것보다 적게 확보할 수도,
-아무도 읽지 않는 수만큼 데이터를 쓸 수도 없습니다.
+warm-up은 계획이 아니라 전략의 것입니다. [search](wfa-search.md)는 전략의
+`required_history_bars`에서 warm-up을 계산합니다(`strategy_warmup`). timeframe별 봉 수에
+그 timeframe 길이를 곱한 값 중 가장 깊은 것을 쓰며, 설정이 없으면 1000봉입니다. 항상 열린
+캘린더에서는 엔진의 이력 시작점과 정확히 같습니다. 장 시간 캘린더에서는 엔진이 거래 봉만
+세어 이 기간보다 더 거슬러 올라가므로, 첫 창이 실행이 불러오는 것보다 적은 이력으로 열릴 수
+있습니다. 예전에는 계획이 그 수와 셀 timeframe을 다시 적고, 다르면
+search가 거부했습니다. 이제 계획은 둘 다 갖지 않으며, 아직 `timeframe`이나
+`warmup_bars`를 적은 문서는 그 이유와 함께 거부합니다. `generate_windows`를 직접
+부를 때는 warm-up을 기간(timedelta)으로 넘깁니다.
 
 여러 lookback을 한꺼번에 탐색하는 그리드는 그중 가장 깊은 값을 예산으로 삼아야 합니다.
 모든 후보가 공유하는 전략의 `required_history_bars`로 적습니다.
@@ -75,8 +76,8 @@ warm-up 예산의 일부를 써 버리기 때문입니다. 학습과 시험 길�
 
 ## 거부하는 것과 표시하는 것
 
-warm-up에 온전한 학습·시험 윈도우 하나를 더한 길이를 담지 못하는 범위는 spec을 만드는
-시점에 거부됩니다.
+warm-up에 온전한 학습·시험 윈도우 하나를 더한 길이를 담지 못하는 범위는 윈도우를
+만드는 시점에 거부됩니다.
 
 ```
 walk-forward data range is too short for warmup plus one train and test window

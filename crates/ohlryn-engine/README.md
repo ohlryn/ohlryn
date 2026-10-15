@@ -43,7 +43,9 @@ gives the earliest bar the canonical warm-up budget asks for. The budget is the
 strategy's `required_history_bars` setting, carried on `StrategyConfig`
 (`RequiredHistoryBars::Uniform` or `::PerTimeframe`), resolved by
 `resolve_warmup_budget` to the declared bars of the primary and every stored
-informative timeframe as stated, or `DEFAULT_WARMUP_BARS` where it declares 0. `IStrategy` has no `warmup_bars`: a
+informative timeframe as stated -- 0 included, which asks for none. A
+`StrategyConfig` whose settings state nothing carries the default,
+`DEFAULT_WARMUP_BARS`. `IStrategy` has no `warmup_bars`: a
 strategy states its history in its settings, as in the Python engine.
 
 ## Staying in step with the Python engine

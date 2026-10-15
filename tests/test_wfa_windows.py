@@ -13,7 +13,6 @@ from referencing import Registry
 from referencing.jsonschema import DRAFT202012
 
 from ohlryn._validation import SpecValidationError
-from ohlryn.data import parse_timeframe
 from ohlryn.wfa import (
     WalkForwardWindowSpec,
     generate_windows,
@@ -27,8 +26,6 @@ def _spec(**overrides) -> WalkForwardWindowSpec:
     fields = {
         "data_start": _MIDNIGHT,
         "data_end": _MIDNIGHT + timedelta(days=365),
-        "timeframe": "1h",
-        "warmup_bars": 0,
         "train_days": 60,
         "test_days": 30,
     }
@@ -40,13 +37,15 @@ def _document(**overrides) -> str:
     payload = {
         "data_start": "2024-01-01T00:00:00Z",
         "data_end": "2024-12-31T00:00:00Z",  # 365 days after a leap-year start
-        "timeframe": "1h",
-        "warmup_bars": 0,
         "train_days": 60,
         "test_days": 30,
     }
     payload.update(overrides)
     return json.dumps(payload)
+
+
+def _windows(spec: WalkForwardWindowSpec, warmup: timedelta = timedelta(0)):
+    return generate_windows(spec, warmup=warmup)
 
 
 class TestBoundaries:
@@ -58,7 +57,7 @@ class TestBoundaries:
         window measured; a shorter one would score the same stretch twice.
         """
 
-        windows = generate_windows(_spec())
+        windows = _windows(_spec())
 
         for earlier, later in zip(windows, windows[1:], strict=False):
             assert earlier.planned_test_end == later.test_start
@@ -66,7 +65,7 @@ class TestBoundaries:
     def test_training_rolls_forward_with_the_test_interval(self) -> None:
         # Rolling rather than anchored: the fit sees a fixed span of recent
         # history, not everything since the beginning.
-        windows = generate_windows(_spec())
+        windows = _windows(_spec())
 
         for window in windows:
             assert window.train_end - window.train_start == timedelta(days=60)
@@ -75,7 +74,7 @@ class TestBoundaries:
     def test_the_fit_ends_exactly_where_the_measurement_begins(self) -> None:
         # Half-open intervals meeting at one moment is what keeps the candle
         # that closed the fit out of the measurement.
-        for window in generate_windows(_spec()):
+        for window in _windows(_spec()):
             assert window.train_end == window.test_start
 
     def test_every_boundary_lands_on_midnight_even_when_the_data_does_not(self) -> None:
@@ -86,7 +85,7 @@ class TestBoundaries:
         origin is rounded up to midnight and the whole-day step keeps it there.
         """
 
-        windows = generate_windows(_spec(data_start=_MIDNIGHT + timedelta(hours=7)))
+        windows = _windows(_spec(data_start=_MIDNIGHT + timedelta(hours=7)))
 
         assert windows
         for window in windows:
@@ -106,18 +105,14 @@ class TestBoundaries:
         that pays for them, which is the one thing the budget exists to prevent.
         """
 
-        for warmup_bars in (0, 200):
-            spec = _spec(
-                data_start=_MIDNIGHT + timedelta(hours=7),
-                timeframe="1d",
-                warmup_bars=warmup_bars,
-            )
-            assert generate_windows(spec)[0].train_start >= spec.data_start + spec.warmup_span
+        spec = _spec(data_start=_MIDNIGHT + timedelta(hours=7))
+        for warmup in (timedelta(0), timedelta(days=200)):
+            assert _windows(spec, warmup)[0].train_start >= spec.data_start + warmup
 
     def test_the_same_spec_always_names_the_same_windows(self) -> None:
         # Nothing here reads a clock or a store, so a plan is reproducible from
         # its document alone.
-        assert generate_windows(_spec()) == generate_windows(_spec())
+        assert _windows(_spec()) == _windows(_spec())
 
 
 class TestWarmup:
@@ -130,31 +125,25 @@ class TestWarmup:
         decides which parameters win.
         """
 
-        warm = _spec(timeframe="1d", warmup_bars=200)
+        warm = _spec()
 
-        assert generate_windows(warm)[0].train_start >= warm.data_start + timedelta(days=200)
+        assert _windows(warm, timedelta(days=200))[0].train_start >= warm.data_start + timedelta(
+            days=200
+        )
 
     def test_no_warmup_opens_the_first_window_at_the_data(self) -> None:
-        assert generate_windows(_spec())[0].train_start == _MIDNIGHT
+        assert _windows(_spec())[0].train_start == _MIDNIGHT
 
-    def test_the_budget_is_bars_of_the_timeframe_the_run_uses(self) -> None:
-        """The same two numbers the engine multiplies.
-
-        Stating the budget in days instead would let the plan reserve one
-        duration while the engine pulls another, and the gap would show up only
-        as indicators that were not ready.
-        """
-
-        for timeframe, bars in (("15m", 200), ("1h", 200), ("1d", 30)):
-            spec = _spec(timeframe=timeframe, warmup_bars=bars)
-            assert spec.warmup_span == bars * parse_timeframe(timeframe)
+    def test_a_negative_warmup_is_refused(self) -> None:
+        with pytest.raises(SpecValidationError, match="must not be negative"):
+            _windows(_spec(), -timedelta(days=1))
 
     def test_a_deeper_warmup_costs_windows(self) -> None:
         # The budget comes out of the same range the windows do; a plan that
         # kept the window count while reserving more history would be reserving
         # nothing.
-        shallow = generate_windows(_spec(timeframe="1d", warmup_bars=1))
-        deep = generate_windows(_spec(timeframe="1d", warmup_bars=120))
+        shallow = _windows(_spec(), timedelta(days=1))
+        deep = _windows(_spec(), timedelta(days=120))
 
         assert len(deep) < len(shallow)
         assert deep[0].train_start > shallow[0].train_start
@@ -167,19 +156,15 @@ class TestWarmup:
         """
 
         with pytest.raises(SpecValidationError, match="too short for warmup"):
-            _spec(
-                timeframe="1d",
-                warmup_bars=300,
-                data_end=_MIDNIGHT + timedelta(days=365),
-            )
+            _windows(_spec(data_end=_MIDNIGHT + timedelta(days=365)), timedelta(days=300))
 
     def test_a_range_too_short_for_one_window_is_refused_without_any_warmup(self) -> None:
         with pytest.raises(SpecValidationError, match="too short for warmup"):
-            _spec(data_end=_MIDNIGHT + timedelta(days=89))
+            _windows(_spec(data_end=_MIDNIGHT + timedelta(days=89)))
 
     def test_a_range_holding_exactly_one_window_is_accepted(self) -> None:
         # The boundary case the refusal is written against: 60 + 30 fits in 90.
-        assert len(generate_windows(_spec(data_end=_MIDNIGHT + timedelta(days=90)))) == 1
+        assert len(_windows(_spec(data_end=_MIDNIGHT + timedelta(days=90)))) == 1
 
 
 class TestTail:
@@ -191,7 +176,7 @@ class TestTail:
         a window length from a truncated one.
         """
 
-        windows = generate_windows(_spec(data_end=_MIDNIGHT + timedelta(days=100)))
+        windows = _windows(_spec(data_end=_MIDNIGHT + timedelta(days=100)))
         last = windows[-1]
 
         assert last.test_end == _MIDNIGHT + timedelta(days=100)
@@ -201,21 +186,28 @@ class TestTail:
     def test_a_truncated_tail_still_carries_a_whole_training_interval(self) -> None:
         # Only the measurement is cut. A fit on less history than the others had
         # would not be comparable with them.
-        last = generate_windows(_spec(data_end=_MIDNIGHT + timedelta(days=100)))[-1]
+        last = _windows(_spec(data_end=_MIDNIGHT + timedelta(days=100)))[-1]
 
         assert last.train_end - last.train_start == timedelta(days=60)
 
     def test_windows_that_reach_the_planned_end_are_marked_complete(self) -> None:
-        windows = generate_windows(_spec(data_end=_MIDNIGHT + timedelta(days=120)))
+        windows = _windows(_spec(data_end=_MIDNIGHT + timedelta(days=120)))
 
         assert [window.oos_complete for window in windows] == [True, True]
 
 
 class TestDocument:
     def test_a_valid_document_loads_to_the_spec_it_states(self) -> None:
-        loaded = load_walk_forward_window_spec(_document(warmup_bars=200, timeframe="15m"))
+        loaded = load_walk_forward_window_spec(_document(train_days=90))
 
-        assert loaded == _spec(warmup_bars=200, timeframe="15m")
+        assert loaded == _spec(train_days=90)
+
+    @pytest.mark.parametrize(("field", "value"), [("warmup_bars", 200), ("timeframe", "1h")])
+    def test_a_plan_still_stating_the_strategy_history_is_refused(self, field, value) -> None:
+        """The warm-up is the strategy's; a plan stating it again is told so."""
+
+        with pytest.raises(SpecValidationError, match=f"{field} is no longer a plan field"):
+            load_walk_forward_window_spec(_document(**{field: value}))
 
     @pytest.mark.parametrize("version", [1, 2, True])
     def test_a_plan_written_with_the_old_version_field_loads_the_same(self, version) -> None:
@@ -228,8 +220,6 @@ class TestDocument:
         [
             ({"data_start": "2024-01-01"}, "data_start must be an RFC 3339 UTC instant"),
             ({"data_end": "2024-12-31T00:00:00+09:00"}, "data_end must be an RFC 3339 UTC"),
-            ({"timeframe": "1 hour"}, "timeframe must use a positive integer"),
-            ({"warmup_bars": -1}, "warmup_bars must be an integer of at least 0"),
             ({"train_days": 0}, "train_days must be an integer of at least 1"),
             ({"test_days": True}, "test_days must be an integer"),
             ({"train_days": 60.0}, "train_days must be an integer"),
@@ -255,9 +245,9 @@ class TestDocument:
 
     def test_a_missing_field_is_named(self) -> None:
         payload = json.loads(_document())
-        del payload["warmup_bars"]
+        del payload["train_days"]
 
-        with pytest.raises(SpecValidationError, match="requires warmup_bars"):
+        with pytest.raises(SpecValidationError, match="requires train_days"):
             load_walk_forward_window_spec(json.dumps(payload))
 
     def test_text_that_is_not_an_object_is_refused(self) -> None:
@@ -299,7 +289,7 @@ class TestPublishedSchema:
         )
 
     def test_the_schema_accepts_what_the_runtime_accepts(self) -> None:
-        payload = json.loads(_document(warmup_bars=200, timeframe="15m"))
+        payload = json.loads(_document(train_days=90))
 
         assert not list(self._validator().iter_errors(payload))
         assert load_walk_forward_window_spec(json.dumps(payload))
@@ -314,10 +304,10 @@ class TestPublishedSchema:
         "overrides",
         [
             {"data_start": "2024-01-01"},
-            {"warmup_bars": -1},
             {"train_days": 0},
             {"test_days": 0},
-            {"timeframe": "1 hour"},
+            {"warmup_bars": 200},
+            {"timeframe": "1h"},
             {"step_days": 30},
         ],
     )

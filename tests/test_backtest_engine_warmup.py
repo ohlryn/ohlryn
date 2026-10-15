@@ -14,6 +14,8 @@ from _engine_backtest import (
     _RecordingStrategy,
 )
 
+from ohlryn.backtest.engine.sessions import warmup_start
+from ohlryn.calendar import CalendarId
 from ohlryn.strategy.capabilities import RetiredDeclarationError
 
 
@@ -65,6 +67,22 @@ def test_a_setting_under_the_default_is_the_history_served():
 
 
 def test_nothing_declared_is_served_the_default():
+    run = StrategyRun(
+        timeframe=_TIMEFRAME, pairs=[_PAIR], strategy_cls=_RecordingStrategy, strategy_id="example"
+    )
+    engine = _build(
+        _RecordingStrategy,
+        [100.0] * 1210,
+        frame_start_offset=-1204,
+        strategy_runs=[run],
+    )
+    engine.run()
+    strategy = engine.strategy_map[(_PAIR, "example")]
+
+    assert min(strategy.seen_first) == _EPOCH - timedelta(hours=1000)
+
+
+def test_a_stated_zero_is_served_no_history_before_the_run():
     engine = _build(
         _RecordingStrategy,
         [100.0] * 1210,
@@ -74,7 +92,7 @@ def test_nothing_declared_is_served_the_default():
     engine.run()
     strategy = engine.strategy_map[(_PAIR, "example")]
 
-    assert min(strategy.seen_first) == _EPOCH - timedelta(hours=1000)
+    assert min(strategy.seen_first) == _EPOCH
 
 
 def test_default_warmup_accepts_a_normal_leading_shortfall():
@@ -147,3 +165,11 @@ def test_a_warmup_bars_assigned_on_the_instance_is_refused_too():
 
     with pytest.raises(RetiredDeclarationError, match="warmup_bars = 2500"):
         _build(AssignsItInItsConstructor, [100.0] * 16)
+
+
+@pytest.mark.parametrize("calendar_id", [calendar.value for calendar in CalendarId])
+@pytest.mark.parametrize("timeframe", ["1h", "1d"])
+def test_no_history_starts_at_the_run_start_on_every_calendar(calendar_id, timeframe):
+    # A session calendar counts trading bars back from the start; asking for
+    # none of them is the start itself, not a count it never reaches.
+    assert warmup_start(_EPOCH, timeframe, 0, calendar_id) == _EPOCH

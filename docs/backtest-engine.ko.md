@@ -308,17 +308,15 @@ checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 
 과거 trading callback을 재실행하지 않고 online WFA와 live state 복원은 지원하지 않는다.
 
 `resolve_warmup_budget()`를 full/live/resume이 공유한다. 목표는 timeframe별로 선언한
-`required_history_bars` 그대로다. 설정이 없거나 그 timeframe에 0을 적어 선언하지 않은
-경우에만 `ohlryn.warmup.DEFAULT_WARMUP_BARS = 1000`을 쓴다. 선언값을 기본값 쪽으로
-끌어올리지 않으므로 일봉 80개를 선언한 전략은 80개를 요청한다. full backtest는
+`required_history_bars` 그대로다. 설정에 `required_history_bars`가 없는 전략은 설정을
+읽는 시점에 `ohlryn.warmup.DEFAULT_WARMUP_BARS = 1000`을 받으므로 모든 소비처가 같은
+값을 본다. 적은 값은 그대로 쓴다. 일봉 80개를 선언한 전략은 80개를 요청하고, 0은 시작
+전 이력을 요청하지 않는다. full backtest는
 전략·timeframe 중 가장 깊은 시작점부터 공유 source 하나를 읽으므로 series가 선언보다
 많은 이력을 받을 수 있다. live 조회와 resume 준비는 timeframe별 선언값만큼이다. 입력은
 전략 설정 하나뿐이다. 퇴역한 `warmup_bars`를 선언한 전략 클래스는 거부한다. Rust crate의
-`Backtester::history_start`도 같은 resolver를 쓴다. walk-forward 창 계획은 선언값 자체를
-적어야 하므로, 아무것도 선언하지 않은 전략은 계획에 0을 적고 각 창의 실행은 기본 1000을
-요청한다. 그러면 데이터 시작 후 1000봉이 지나기 전에 시작하는 모든 학습·검증 실행이
-leading shortfall로 열린다. 일봉이면 여러 창이 서로 다른 warm-up으로 시작한다. 이력을
-선언해 계획에 넣는다. scalar 요구량은
+`Backtester::history_start`도 같은 resolver를 쓴다. walk-forward search도 첫 창을 전략에서
+읽은 같은 이력 뒤에 둔다. scalar 요구량은
 모든 선언 timeframe에 적용한다. live는 미완료
 봉 슬롯을 하나 더 유지한다. 세션 기반 backtest는 휴장 구간을 넘어 실제 거래 봉을 요청한다.
 정상적인 series 시작점의 부족은 허용하고 target/available·첫/마지막 봉·`leading_shortfall`을

@@ -76,7 +76,7 @@ FIXTURE_PATH = (
     / "fixtures"
     / "python_parity.json"
 )
-FIXTURE_VERSION = 6
+FIXTURE_VERSION = 7
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _TIMEFRAME = "1h"
@@ -813,11 +813,13 @@ class HistoryCase:
     name: str
     timeframe: str
     informative_timeframes: tuple[str, ...]
-    required_history_bars: int | dict[str, int]
+    #: ``None`` where the settings carry no ``required_history_bars`` at all.
+    required_history_bars: int | dict[str, int] | None
 
 
 HISTORY_CASES: tuple[HistoryCase, ...] = (
-    HistoryCase("nothing_stated_takes_the_default", "1h", (), 0),
+    HistoryCase("nothing_stated_takes_the_default", "1h", (), None),
+    HistoryCase("a_stated_zero_asks_for_no_history", "1h", (), 0),
     HistoryCase("a_setting_under_the_default_is_the_budget", "1h", (), 400),
     HistoryCase("a_setting_over_the_default_is_the_budget", "1h", (), 1500),
     HistoryCase("counted_in_bars_of_the_primary_timeframe", "15m", (), 6000),
@@ -840,7 +842,7 @@ HISTORY_CASES: tuple[HistoryCase, ...] = (
         {"1h": 200, "4h": 150, "1d": 80},
     ),
     HistoryCase(
-        "a_timeframe_stating_nothing_takes_the_default",
+        "a_timeframe_stating_zero_adds_nothing",
         "1h",
         ("4h",),
         {"1h": 80, "4h": 0},
@@ -864,6 +866,11 @@ def run_history_case(case: HistoryCase) -> dict[str, Any]:
     """The budget and the earliest candle the Python engine loads for one case."""
 
     pair = "AAA/USDT:USDT"
+    stated = (
+        {}
+        if case.required_history_bars is None
+        else {"required_history_bars": case.required_history_bars}
+    )
     backtester = Backtester(
         start_date=_EPOCH,
         end_date=_EPOCH + timedelta(days=1),
@@ -874,7 +881,7 @@ def run_history_case(case: HistoryCase) -> dict[str, Any]:
                 strategy_cls=_ReadsHistoryOnly,
                 strategy_id=_STRATEGY_ID,
                 informative_timeframes=case.informative_timeframes,
-                required_history_bars=case.required_history_bars,
+                **stated,
             )
         ],
         data_dir="/nonexistent",
@@ -888,9 +895,7 @@ def run_history_case(case: HistoryCase) -> dict[str, Any]:
         apply_funding_fee=False,
         pair_session_map={pair: "always_open"},
     )
-    budget = resolve_warmup_budget(
-        case.timeframe, case.informative_timeframes, case.required_history_bars
-    )
+    budget = resolve_warmup_budget(case.timeframe, case.informative_timeframes, **stated)
     return {
         "name": case.name,
         "timeframe": case.timeframe,

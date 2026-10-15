@@ -275,10 +275,23 @@ def test_the_doctor_reports_each_timeframe_history_budget(tmp_path: Path, capsys
     ) in capsys.readouterr().out
 
 
-def test_the_doctor_reports_the_default_for_a_timeframe_declaring_nothing(
-    tmp_path: Path, capsys
-) -> None:
-    """A timeframe stating 0 loads the default, and the report says so."""
+def test_the_doctor_reports_the_default_where_nothing_is_declared(tmp_path: Path, capsys) -> None:
+    """An absent setting loads the default, and the report says so."""
+
+    config = _run_config(tmp_path, orders=False, informative_timeframes=["4h"])
+    document = json.loads(config.read_text(encoding="utf-8"))
+    del document["strategies"][0]["required_history_bars"]
+    config.write_text(json.dumps(document), encoding="utf-8")
+
+    assert main(["live", "doctor", "--config", str(config)]) == 0
+
+    assert (
+        "candles 1h, informative 4h, 1000 bars of history, closed-candle-only"
+    ) in capsys.readouterr().out
+
+
+def test_the_doctor_reports_a_stated_zero_as_zero(tmp_path: Path, capsys) -> None:
+    """0 is a statement -- no history before the start -- not a request for the default."""
 
     config = _run_config(
         tmp_path,
@@ -294,7 +307,7 @@ def test_the_doctor_reports_the_default_for_a_timeframe_declaring_nothing(
     assert main(["live", "doctor", "--config", str(config)]) == 0
 
     assert (
-        "candles 1h, informative 4h, history 1h=64 bars, 4h=1000 bars, closed-candle-only"
+        "candles 1h, informative 4h, history 1h=64 bars, 4h=0 bars, closed-candle-only"
     ) in capsys.readouterr().out
 
 

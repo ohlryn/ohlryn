@@ -10,6 +10,7 @@ from types import MappingProxyType
 from typing import Any
 
 from ohlryn.timeframes import parse_timeframe
+from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
 CLOSED_CANDLE_ONLY = "closed-candle-only"
 _TIMEFRAME = re.compile(r"[1-9][0-9]*[smhdw]\Z")
@@ -48,7 +49,8 @@ class StrategyDataRequirements:
 
     primary_timeframe: str
     informative_timeframes: tuple[str, ...] = ()
-    required_history_bars: Mapping[str, int] | int = 0
+    #: Absent from the config, the default; a stated count, including 0, as stated.
+    required_history_bars: Mapping[str, int] | int = DEFAULT_WARMUP_BARS
     event_timing: str = CLOSED_CANDLE_ONLY
     #: Symbols whose cash dividends the strategy reads, kept beside their
     #: daily candles (``stocks/{exchange}/dividends/``) by a run whose venue
@@ -180,7 +182,7 @@ def strategy_data_requirements(
     return StrategyDataRequirements(
         primary_timeframe=primary,
         informative_timeframes=tuple(timeframe(v, "informative_timeframes") for v in informative),
-        required_history_bars=entry.get("required_history_bars", 0),
+        required_history_bars=entry.get("required_history_bars", DEFAULT_WARMUP_BARS),
         event_timing=entry.get("event_timing", CLOSED_CANDLE_ONLY),
         dividends=tuple(dividends),
     )

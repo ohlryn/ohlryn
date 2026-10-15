@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -11,7 +11,7 @@ import pytest
 from ohlryn._validation import SpecValidationError
 from ohlryn.config import parse_jsonc
 from ohlryn.wfa.fitness import scored, unscorable
-from ohlryn.wfa.search import WalkForwardSearchSpec, search
+from ohlryn.wfa.search import WalkForwardSearchSpec, search, strategy_warmup
 from ohlryn.wfa.space import ParameterSpaceSpec
 from ohlryn.wfa.windows import WalkForwardWindowSpec, generate_windows
 
@@ -32,19 +32,18 @@ def _config_text(*, drop_schedule: bool = True, only_spot: bool = True) -> str:
             continue
         if drop_schedule:
             entry.pop("parameter_schedule", None)
+        # The walkthrough states no history, which serves it the engine's
+        # default of a thousand days -- more than this range holds -- so these
+        # searches state none.
+        entry.setdefault("required_history_bars", 0)
         strategies.append(entry)
     document["strategies"] = strategies
     return json.dumps(document)
 
 
-def _windows(*, warmup_bars: int = 0, timeframe: str = "1d") -> WalkForwardWindowSpec:
+def _windows() -> WalkForwardWindowSpec:
     return WalkForwardWindowSpec(
-        data_start=_DATA_START,
-        data_end=_DATA_END,
-        timeframe=timeframe,
-        warmup_bars=warmup_bars,
-        train_days=90,
-        test_days=45,
+        data_start=_DATA_START, data_end=_DATA_END, train_days=90, test_days=45
     )
 
 
@@ -84,7 +83,7 @@ class TestSearch:
         strategy = document["strategies"][0]
         strategy["required_history_bars"] = 10
         result = search(
-            _spec(windows=_windows(warmup_bars=10)),
+            _spec(),
             config_text=json.dumps(document),
             config_root=_EXAMPLE,
         )
@@ -94,7 +93,7 @@ class TestSearch:
     def test_the_first_window_opens_past_the_history_the_strategy_states(self) -> None:
         document = json.loads(_config_text())
         document["strategies"][0]["required_history_bars"] = 40
-        spec = _spec(windows=_windows(warmup_bars=40))
+        spec = _spec()
 
         result = search(spec, config_text=json.dumps(document), config_root=_EXAMPLE)
 
@@ -139,10 +138,11 @@ class TestSearch:
         """Whether a search is a coffee break or an afternoon, answered up front."""
 
         spec = _spec()
-        windows = len(generate_windows(spec.windows))
+        warmup = strategy_warmup(json.loads(_config_text())["strategies"][0])
+        windows = len(generate_windows(spec.windows, warmup=warmup))
 
         # Four candidates fitted on each window, plus one measurement per window.
-        assert spec.run_count == 4 * windows + windows
+        assert spec.run_count(warmup) == 4 * windows + windows
 
     @pytest.mark.usefixtures("importable_main")
     def test_candidates_evaluated_in_worker_processes_reach_the_same_answer(self) -> None:
@@ -314,39 +314,44 @@ class TestConfiguration:
                 config_root=_EXAMPLE,
             )
 
-    def test_a_window_plan_on_another_timeframe_is_refused(self) -> None:
-        # The warm-up budget is a count of bars, so a plan counting hours while
-        # the strategy runs on days reserves a twenty-fourth of what it says.
-        hourly = _windows(timeframe="1h", warmup_bars=24)
-
-        with pytest.raises(SpecValidationError, match="the same timeframe"):
-            search(_spec(windows=hourly), config_text=_config_text(), config_root=_EXAMPLE)
-
     @pytest.mark.parametrize(
-        ("declared", "planned"),
+        ("declared", "warmup"),
         [
-            # A strategy stating nothing needs nothing beyond the engine's default.
-            (None, 40),
-            ({"required_history_bars": 40}, 0),
-            ({"required_history_bars": 40}, 45),
-            ({"required_history_bars": {"1d": 40}}, 0),
+            # Nothing stated: the engine's default, a thousand of the strategy's days.
+            (None, timedelta(days=1000)),
+            ({"required_history_bars": 0}, timedelta(0)),
+            ({"required_history_bars": 40}, timedelta(days=40)),
+            ({"required_history_bars": {"1d": 40}}, timedelta(days=40)),
         ],
     )
-    def test_a_window_warmup_other_than_the_strategy_setting_is_refused(
-        self, declared, planned
-    ) -> None:
-        # The setting is the one budget. A plan reserving less opens its first
-        # window on less history than the strategy says it needs; a plan
-        # reserving more spends data on a number nothing else reads.
-        document = json.loads(_config_text())
-        document["strategies"][0].update(declared or {})
+    def test_the_warmup_is_the_strategy_setting(self, declared, warmup) -> None:
+        strategy = json.loads(_config_text())["strategies"][0]
+        if declared is None:
+            del strategy["required_history_bars"]
+        else:
+            strategy.update(declared)
 
-        with pytest.raises(SpecValidationError, match="set the plan's warmup_bars to"):
-            search(
-                _spec(windows=_windows(warmup_bars=planned)),
-                config_text=json.dumps(document),
-                config_root=_EXAMPLE,
-            )
+        assert strategy_warmup(strategy) == warmup
+
+    def test_the_deepest_timeframe_decides_the_warmup(self) -> None:
+        # The engine reaches back to the deepest start any timeframe asks for;
+        # planning after the primary's alone would open the first window on an
+        # informative series that has not warmed up.
+        strategy = {
+            "timeframe": "1h",
+            "informative_timeframes": ["1d"],
+            "required_history_bars": {"1h": 200, "1d": 30},
+        }
+
+        assert strategy_warmup(strategy) == timedelta(days=30)
+
+    def test_a_strategy_whose_history_the_range_cannot_hold_is_refused(self) -> None:
+        # Nothing stated asks for a thousand days, and the range holds about 180.
+        document = json.loads(_config_text())
+        del document["strategies"][0]["required_history_bars"]
+
+        with pytest.raises(SpecValidationError, match="too short for warmup"):
+            search(_spec(), config_text=json.dumps(document), config_root=_EXAMPLE)
 
     def test_a_strategy_still_declaring_warmup_bars_is_refused_as_everywhere_else(
         self, tmp_path: Path

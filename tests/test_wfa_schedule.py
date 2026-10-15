@@ -50,8 +50,6 @@ def _spec() -> WalkForwardSearchSpec:
         windows=WalkForwardWindowSpec(
             data_start=_START,
             data_end=_START + timedelta(days=200),
-            timeframe="1d",
-            warmup_bars=0,
             train_days=60,
             test_days=30,
         ),

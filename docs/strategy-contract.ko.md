@@ -66,7 +66,7 @@ import를 갱신할 때는 `ohlryn.models.trade`를 직접 가리켜야 하고 �
 timeframe에 대해 적어도 `required_history_bars[timeframe]`개 봉을 읽습니다. live와
 resume은 정확히 그만큼이고, full backtest는 timeframe·전략 중 가장 깊은 시작점부터 공유
 source 하나를 읽습니다. 설정이
-없거나 0을 적어 선언하지 않은 timeframe만 기본 1000개를 받습니다. 작은 선언도 그대로
+없는 전략만 기본 1000개를 받고, 0을 적으면 시작 전 이력을 요청하지 않습니다. 작은 선언도 그대로
 따르므로, 80개 봉에서 시작한 지수이동평균은 1000개에서 시작한 것과 같지 않습니다.
 지표가 실제로 필요한 이력을 선언하세요.
 클래스 속성 `warmup_bars`는 퇴역했습니다. 예전에는 설정과 함께 읽혀서 같은 예산이

@@ -22,7 +22,7 @@ from ohlryn.application.live.config import load_live_run_config
 from ohlryn.application.live.verified import require_verified
 from ohlryn.backtest import ArtifactReader
 from ohlryn.backtest.engine import publish_engine_run
-from ohlryn.backtest.engine.assembly import build_engine, declared_history_bars
+from ohlryn.backtest.engine.assembly import build_engine
 from ohlryn.config import load_backtest_spec, parse_jsonc
 from ohlryn.validation import run_monte_carlo
 from ohlryn.wfa.search import WalkForwardSearchSpec, search
@@ -94,16 +94,10 @@ def research(output: Path, config_path: Path | None = None) -> Path:
     strategy = document["strategies"][0]
     if strategy["class_name"] != "MomentumStrategy":
         raise ValueError("adapt the grid before using another strategy class")
-    # The warm-up a window reserves is the history the strategy's own setting
-    # asks for; the search refuses a plan that states any other number.
-    warmup_bars = declared_history_bars(strategy)[strategy["timeframe"]]
-
     plan = WalkForwardSearchSpec(
         windows=WalkForwardWindowSpec(
             data_start=start,
             data_end=end,
-            timeframe="1h",
-            warmup_bars=warmup_bars,
             train_days=30,
             test_days=14,
         ),

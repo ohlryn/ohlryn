@@ -70,8 +70,8 @@ attribute. It is the strategy's `required_history_bars` setting, stated beside
 `required_history_bars[timeframe]` bars of every timeframe the strategy reads
 -- exactly that many live and on resume; a full backtest reads one shared
 source from the deepest start any timeframe or strategy asks for.
-Only a timeframe that declares nothing -- no setting, or 0 -- gets the default
-1000. A small declaration is taken at its word: an exponential average seeded
+Only a strategy with no setting gets the default 1000; a stated 0 asks for no
+history before the start. A small declaration is taken at its word: an exponential average seeded
 on 80 bars is not the one seeded on a thousand, so declare the history the
 indicators actually need. The class attribute `warmup_bars` is retired: it used to be
 read beside the setting, so the same budget was written twice, once in code

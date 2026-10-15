@@ -30,7 +30,7 @@ def warmup_start(start: datetime, timeframe: str, bars: int, calendar_id: str) -
     end = pd.Timestamp(start)
     if end.tzinfo is None:
         end = end.tz_localize("UTC")
-    if calendar_id == "always_open":
+    if calendar_id == "always_open" or bars == 0:
         return (end - bars * step).to_pydatetime()
     calendar = get_calendar(calendar_id)
     span = bars

@@ -69,7 +69,7 @@ from ohlryn.strategy.schedule_metadata import (
     resolve_parameter_contracts,
     runtime_only_schedule_keys,
 )
-from ohlryn.warmup import resolve_warmup_budget
+from ohlryn.warmup import DEFAULT_WARMUP_BARS, resolve_warmup_budget
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +223,7 @@ class StrategyRun:
     stop_loss_placement: str = "local"
     take_profit_placement: str = "local"
     informative_timeframes: tuple[str, ...] = ()
-    required_history_bars: int | dict[str, int] = 0
+    required_history_bars: int | dict[str, int] = DEFAULT_WARMUP_BARS
 
 
 def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:

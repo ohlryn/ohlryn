@@ -15,8 +15,11 @@ def test_budget_is_the_declared_count_per_timeframe():
     }
 
 
-def test_an_undeclared_timeframe_takes_the_default():
+def test_an_absent_setting_takes_the_default():
     assert DEFAULT_WARMUP_BARS == 1000
     assert resolve_warmup_budget("1h", ("4h",)) == {"1h": 1000, "4h": 1000}
-    assert resolve_warmup_budget("1h", ("4h",), 0) == {"1h": 1000, "4h": 1000}
-    assert resolve_warmup_budget("1h", ("4h",), {"1h": 80, "4h": 0}) == {"1h": 80, "4h": 1000}
+
+
+def test_a_stated_zero_is_zero():
+    assert resolve_warmup_budget("1h", ("4h",), 0) == {"1h": 0, "4h": 0}
+    assert resolve_warmup_budget("1h", ("4h",), {"1h": 80, "4h": 0}) == {"1h": 80, "4h": 0}

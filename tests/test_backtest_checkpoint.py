@@ -15,7 +15,7 @@ class ResumableBuyer(_BuyingStrategy):
     """Owns nothing it changes while running, so the engine checkpoints it."""
 
 
-@pytest.mark.parametrize("required", [0, 1500])
+@pytest.mark.parametrize("required", [None, 1500])
 def test_resume_only_analyzes_required_history_and_new_bars(required):
     observed = []
 
@@ -46,9 +46,10 @@ def test_resume_only_analyzes_required_history_and_new_bars(required):
         from ohlryn.backtest.engine import Backtester
 
         arguments = _kwargs(WindowBuyer, prices)
-        arguments["strategy_runs"] = [
-            replace(run, required_history_bars=required) for run in arguments["strategy_runs"]
-        ]
+        if required is not None:
+            arguments["strategy_runs"] = [
+                replace(run, required_history_bars=required) for run in arguments["strategy_runs"]
+            ]
         return Backtester(**arguments)
 
     first = build(values[:2400]).run_checkpointed(producer_fingerprint="p", generation_id="prefix")
@@ -66,6 +67,48 @@ def test_resume_only_analyzes_required_history_and_new_bars(required):
     assert resumed.active_events == 100
     assert len(engine.data_provider.dataframes[("EXAMPLE/USDT", "1h")]) == budget + 100
     full = build(values).run_checkpointed(producer_fingerprint="p", generation_id="final")
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def test_a_stated_zero_resumes_on_the_new_bars_alone():
+    """No history asked for: the window holds the cursor's own bar and the new ones."""
+
+    observed = []
+
+    class Memoryless(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            observed.append((len(dataframe), dataframe.index[0]))
+            return dataframe.copy()
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            result["enter_long"] = (result.index % 25 == 1).astype(int)
+            return result
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            result["exit_long"] = (result.index % 25 == 6).astype(int)
+            return result
+
+    values = (100 + 5 * np.sin(np.arange(2500) / 13)).tolist()
+    first = _build_declaring(Memoryless, values[:2400], 0).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix"
+    )
+    observed.clear()
+    resumed = _build_declaring(Memoryless, values, 0).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+
+    assert observed == [(101, 1199)]
+    assert resumed.mode == "resume", resumed.reason
+    full = _build_declaring(Memoryless, values, 0).run_checkpointed(
+        producer_fingerprint="p", generation_id="final"
+    )
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
     assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
     assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
@@ -181,7 +224,7 @@ def test_shared_source_retains_the_largest_budget_but_each_strategy_gets_its_own
         arguments = _kwargs(SharedBuyer, [100.0] * size)
         base = arguments["strategy_runs"][0]
         arguments["strategy_runs"] = [
-            replace(base, strategy_id="small", required_history_bars=0, capital_weight=0.5),
+            replace(base, strategy_id="small", required_history_bars=1000, capital_weight=0.5),
             replace(base, strategy_id="large", required_history_bars=1500, capital_weight=0.5),
         ]
         return Backtester(**arguments)

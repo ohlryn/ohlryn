@@ -9,6 +9,17 @@
    },
    "informative_timeframes": [],
    "name": "nothing_stated_takes_the_default",
+   "required_history_bars": null,
+   "start_ms": 1767225600000,
+   "timeframe": "1h"
+  },
+  {
+   "expected": {
+    "budget": [["1h",0]],
+    "history_start_ms": 1767225600000
+   },
+   "informative_timeframes": [],
+   "name": "a_stated_zero_asks_for_no_history",
    "required_history_bars": 0,
    "start_ms": 1767225600000,
    "timeframe": "1h"
@@ -93,11 +104,11 @@
   },
   {
    "expected": {
-    "budget": [["1h",80],["4h",1000]],
-    "history_start_ms": 1752825600000
+    "budget": [["1h",80],["4h",0]],
+    "history_start_ms": 1766937600000
    },
    "informative_timeframes": ["4h"],
-   "name": "a_timeframe_stating_nothing_takes_the_default",
+   "name": "a_timeframe_stating_zero_adds_nothing",
    "required_history_bars": {
     "1h": 80,
     "4h": 0
@@ -13030,5 +13041,5 @@
   }
  ],
  "trade_fields": ["pair","strategy_id","side","entry_date","exit_date","entry_price","exit_price","stake_amount","amount","current_amount","current_stake_amount","current_average_price","initial_stop_loss","pnl","pnl_pct","fees","slippage","funding_fee","is_open","nr_of_successful_entries","exit_tag"],
- "version": 6
+ "version": 7
 }

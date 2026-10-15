@@ -700,7 +700,7 @@ fn strings(value: &Value) -> Vec<String> {
 #[test]
 fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 6, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 7, "the fixture format changed; update this test with it");
     let trade_fields = strings(&fixture["trade_fields"]);
     let open_only = strings(&fixture["open_only_trade_fields"]);
     let equity_fields = strings(&fixture["equity_fields"]);
@@ -790,7 +790,7 @@ impl IStrategy for ReadsHistoryOnly {
 #[test]
 fn history_start_is_the_python_engines_for_every_budget_case() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 6, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 7, "the fixture format changed; update this test with it");
     let cases = fixture["history_cases"].as_array().unwrap();
     assert!(!cases.is_empty());
 
@@ -803,6 +803,8 @@ fn history_start_is_the_python_engines_for_every_budget_case() {
             Value::Object(values) => RequiredHistoryBars::PerTimeframe(
                 values.iter().map(|(key, bars)| (key.clone(), bars.as_u64().unwrap() as usize)).collect(),
             ),
+            // The settings carry none.
+            Value::Null => RequiredHistoryBars::default(),
             bars => RequiredHistoryBars::Uniform(bars.as_u64().unwrap() as usize),
         };
         let start = case["start_ms"].as_i64().unwrap();

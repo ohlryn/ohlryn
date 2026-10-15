@@ -771,7 +771,9 @@ class CheckpointSession:
                     self._prefix_evidence[key] = evidence
                     self._prefix_hashers[key] = hasher
                     history = dates[dates <= covered]
-                    offset = max(0, len(history) - target)
+                    # A resume finds its cursor on the last candle it processed,
+                    # so even a strategy asking for no history keeps that one.
+                    offset = max(0, len(history) - max(target, 1))
                     start = history.iloc[offset] if len(history) else covered
                     strategy.dp._resume_windows[(pair, timeframe)] = (start, offset)
                     source_key = (pair, timeframe)

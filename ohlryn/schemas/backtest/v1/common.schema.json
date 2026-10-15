@@ -94,7 +94,7 @@
       "additionalProperties": false
     },
     "requiredHistoryBars": {
-      "$comment": "Closed candles a strategy reads before it decides: a backtest loads at least this many before its start, a live run retains them. A per-timeframe object names the primary and every informative timeframe; the common parser enforces that, since JSON Schema cannot compare it with sibling values.",
+      "$comment": "Closed candles a strategy reads before it decides: a backtest loads at least this many before its start, a live run retains them. Absent, every timeframe gets 1000; a stated count, 0 included, is taken as stated. A per-timeframe object names the primary and every informative timeframe; the common parser enforces that, since JSON Schema cannot compare it with sibling values.",
       "anyOf": [
         {"type": "integer", "minimum": 0},
         {

@@ -14,14 +14,17 @@ A declared count is the target as stated. The engine once raised every target
 to ``DEFAULT_WARMUP_BARS``, so a strategy declaring 80 daily bars still asked a
 venue for 1000 and warned when it had published fewer -- the setting named a
 number the engine did not use. ``DEFAULT_WARMUP_BARS`` now stands in only where
-nothing is declared: the setting is absent, or states 0 for that timeframe.
-A strategy cannot ask for no history at all; 0 is how an absent setting is
-spelled once normalized, so it keeps that one meaning.
+the setting is absent, and it does so where the setting is read
+(``ohlryn.strategy_data``): every consumer then sees the same number. Supplying
+it here instead -- reading 0 as "nothing declared" -- left each consumer to
+remember the substitution, and the one that forgot (walk-forward planning)
+compared a plan with 0 while the run loaded 1000. A stated 0 is a request for
+no history before the start, the same as any other stated count.
 """
 
 from collections.abc import Mapping
 
-from ohlryn.data import parse_timeframe
+from ohlryn.timeframes import parse_timeframe
 
 DEFAULT_WARMUP_BARS = 1000
 
@@ -29,12 +32,11 @@ DEFAULT_WARMUP_BARS = 1000
 def resolve_warmup_budget(
     primary_timeframe: str,
     informative_timeframes: tuple[str, ...] = (),
-    required_history_bars: Mapping[str, int] | int = 0,
+    required_history_bars: Mapping[str, int] | int = DEFAULT_WARMUP_BARS,
 ) -> dict[str, int]:
-    """Resolve per-timeframe targets: the declared count, else ``DEFAULT_WARMUP_BARS``.
+    """Resolve per-timeframe targets: each timeframe's count as stated.
 
-    A timeframe declared as 0 -- or a run with no setting at all, which
-    normalizes to 0 -- is undeclared and gets the default.
+    A scalar applies to every timeframe; a map must name exactly the ones read.
     """
     timeframes = (primary_timeframe, *informative_timeframes)
     values = (
@@ -49,4 +51,4 @@ def resolve_warmup_budget(
             raise ValueError("warmup bars must be non-negative integers")
     for timeframe in timeframes:
         parse_timeframe(timeframe)
-    return {timeframe: values[timeframe] or DEFAULT_WARMUP_BARS for timeframe in timeframes}
+    return {timeframe: values[timeframe] for timeframe in timeframes}

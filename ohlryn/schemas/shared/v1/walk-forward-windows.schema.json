@@ -3,7 +3,8 @@
   "$id": "https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json",
   "title": "Ohlryn WalkForwardWindowSpec v1",
   "type": "object",
-  "required": ["data_start", "data_end", "timeframe", "warmup_bars", "train_days", "test_days"],
+  "$comment": "The warm-up before the first window is the strategy's required_history_bars, read by the search; a plan no longer states timeframe or warmup_bars.",
+  "required": ["data_start", "data_end", "train_days", "test_days"],
   "properties": {
     "schema_version": {"description": "Ignored. Earlier plans carried 1; readers accept it and new plans omit it."},
     "data_start": {
@@ -16,8 +17,6 @@
       "format": "date-time",
       "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?(Z|\\+00:00)$"
     },
-    "timeframe": {"$ref": "shared-contracts.schema.json#/$defs/timeframe"},
-    "warmup_bars": {"type": "integer", "minimum": 0},
     "train_days": {"type": "integer", "minimum": 1},
     "test_days": {"type": "integer", "minimum": 1}
   },

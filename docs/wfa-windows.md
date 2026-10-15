@@ -6,7 +6,7 @@ stretches those are is this contract. It names windows; it does not search,
 score or select.
 
 `WalkForwardWindowSpec` states the inputs, `generate_windows` returns the
-windows, and
+windows after the strategy's warm-up, and
 [`schemas/shared/v1/walk-forward-windows.schema.json`](https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json)
 is the published document shape. The runtime carries no JSON Schema dependency,
 so the same rules are enforced in code and the two must agree.
@@ -15,8 +15,6 @@ so the same rules are enforced in code and the two must agree.
 {
   "data_start": "2024-01-01T07:00:00Z",
   "data_end": "2026-01-01T00:00:00Z",
-  "timeframe": "15m",
-  "warmup_bars": 200,
   "train_days": 180,
   "test_days": 30
 }
@@ -55,15 +53,18 @@ interval begins at the first candle has nothing to pull. That window alone would
 be fitted on NaN indicators, under conditions no other window faces — and the
 tool this biases is the one deciding which parameters win.
 
-So the budget is an input, and the first window begins that far in.
+So the warm-up is an input, and the first window begins that far in.
 
-The budget is counted **in bars of the run's timeframe**, the same two numbers
-the engine multiplies. Stating it in days instead would let the plan reserve one
-duration while the engine pulled another, and the gap would show up only as
-indicators that were not ready. The count is the strategy's own: a
-[search](wfa-search.md) refuses a plan whose `warmup_bars` is not the strategy's
-`required_history_bars` for its timeframe, so the plan cannot reserve less than
-the strategy says it needs or spend data on a number nothing else reads.
+The warm-up is the strategy's, not the plan's. A [search](wfa-search.md)
+derives it from the strategy's `required_history_bars` (`strategy_warmup`):
+each timeframe's count in bars of that timeframe, the deepest deciding -- 1000
+bars where the setting is absent. On an always-open calendar that is exactly
+the engine's own history start. On a session calendar the engine counts trading
+bars, which reach further back than this duration, so the first window can
+still open on less history than a run loads. A plan once stated the count again with the timeframe to count it in,
+and a search refused one that disagreed; the plan carries neither now, and a
+document that still states `timeframe` or `warmup_bars` is refused with that
+reason. Calling `generate_windows` directly takes the warm-up as a duration.
 
 A grid searching several lookbacks at once needs the deepest of them as its
 budget -- stated as the strategy's `required_history_bars`, which every candidate
@@ -83,7 +84,7 @@ whole-day train and test lengths keep every later boundary there.
 ## What it refuses, and what it labels
 
 A range too short to hold the warm-up plus one whole train and test window is
-refused when the spec is built.
+refused when the windows are generated.
 
 ```
 walk-forward data range is too short for warmup plus one train and test window

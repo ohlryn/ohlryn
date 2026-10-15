@@ -38,12 +38,32 @@ def test_same_strategy_name_in_different_bots_or_venues_cannot_share_reference()
 
 
 def test_a_fixed_list_identity_is_unchanged_by_the_released_cohort():
-    """Pinned at fa4cb41, before selector-only cohorts came from the release."""
+    """Pinned at fa4cb41, before selector-only cohorts came from the release.
 
-    identity = build_reference_identity(bot_document(), "bot-a", "strategy-a")
+    The document states 0: when that fingerprint was taken an absent setting
+    was recorded as 0, and it now records the default it loads.
+    """
+
+    document = bot_document()
+    document["strategies"][0]["required_history_bars"] = 0
+    identity = build_reference_identity(document, "bot-a", "strategy-a")
     assert identity["fingerprint"] == (
         "98765acc8c00d38b986b3c420463a1248699213275cefa4d424cd0cb4f077fd6"
     )
+
+
+def test_an_absent_history_setting_is_identified_by_the_default_it_loads():
+    """A Reference loads different candles for nothing stated and for a stated 0."""
+
+    absent = bot_document()
+    stated = bot_document()
+    stated["strategies"][0]["required_history_bars"] = 0
+    default = bot_document()
+    default["strategies"][0]["required_history_bars"] = 1000
+
+    identity = build_reference_identity(absent, "bot-a", "strategy-a")
+    assert identity == build_reference_identity(default, "bot-a", "strategy-a")
+    assert identity != build_reference_identity(stated, "bot-a", "strategy-a")
 
 
 def test_settings_change_invalidates_but_paths_do_not():

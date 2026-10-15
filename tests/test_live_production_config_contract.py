@@ -474,11 +474,13 @@ async def test_runtime_loads_each_timeframe_at_its_declared_history_budget(
         (486, None),
         (600, 600),
         # Nothing declared asks for the default, which the venue cannot meet.
-        (0, 1000),
+        (None, 1000),
+        # A stated 0 asks for no history before the start.
+        (0, None),
     ],
 )
 async def test_a_shortfall_is_reported_only_against_the_declared_history(
-    declared: int, warned_target: int | None, caplog: pytest.LogCaptureFixture
+    declared: int | None, warned_target: int | None, caplog: pytest.LogCaptureFixture
 ) -> None:
     """A venue short of the default but not of the declaration is not short."""
 
@@ -525,8 +527,10 @@ async def test_a_shortfall_is_reported_only_against_the_declared_history(
         strategy_type=Quiet,
         params={},
         instrument_ids=("PAXG/USDT:USDT",),
-        requirements=StrategyDataRequirements(
-            primary_timeframe="1d", required_history_bars=declared
+        requirements=(
+            StrategyDataRequirements(primary_timeframe="1d")
+            if declared is None
+            else StrategyDataRequirements(primary_timeframe="1d", required_history_bars=declared)
         ),
         capital_weight=1.0,
     )
