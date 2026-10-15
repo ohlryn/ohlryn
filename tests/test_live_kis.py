@@ -1856,6 +1856,29 @@ def test_the_price_is_read_by_name_not_by_position() -> None:
     assert mark.symbol == "AAPL"
 
 
+async def test_a_pushed_price_reaches_the_handler_of_the_stream_it_was_subscribed_as() -> None:
+    manager = _manager()
+    heard: list[StreamData] = []
+
+    async def hear(event: StreamData) -> None:
+        heard.append(event)
+
+    # Subscribed by the master's realtime name, as the connector's binding does.
+    stream = _stream.price_stream_name("NASTQQQ")
+    manager.subscription_manager.add_stream_data_handler(stream, hear)
+    fields = dict.fromkeys(_stream._PRICE_COLUMNS, "1")
+    # A live frame carries the subscription key and the plain ticker apart;
+    # routing by the ticker dropped every push of a 2026-10-15 premarket as
+    # "data with no subscription", and the run fell back to polling silently.
+    fields.update(RSYM="DNASTQQQ", SYMB="TQQQ")
+    frame = manager._parse_message(f"0|{_stream.PRICE_TR_ID}|001|{'^'.join(fields.values())}")
+    assert frame is not None
+
+    await manager._handle_exchange_message(frame)
+
+    assert [event.stream for event in heard] == [stream]
+
+
 def test_the_pushed_timestamp_is_the_exchanges_own() -> None:
     row = {"SYMB": "DNASAAPL", "LAST": "150.70", "XYMD": "20260720", "XHMS": "093500"}
     mark = _manager().parse_mark_price_stream(StreamData(stream="x", timestamp=1, data=row))

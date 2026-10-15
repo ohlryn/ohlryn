@@ -285,7 +285,9 @@ class KisStreamManager(BaseStreamManager):
         row = dict(zip(_PRICE_COLUMNS, fields, strict=False))
         await self.subscription_manager.handle_stream_message(
             StreamData(
-                stream=f"{PRICE_TR_ID}:{row['SYMB']}",
+                # Routed by the key it was subscribed under, not the ticker:
+                # handlers sit on ``DNASTQQQ``, and ``TQQQ`` reaches none.
+                stream=f"{PRICE_TR_ID}:{row['RSYM']}",
                 timestamp=int(time.time() * 1000),
                 data=row,
             )
