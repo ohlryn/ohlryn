@@ -3908,8 +3908,9 @@ class LiveStrategyDriver:
         """
 
         callback_context, lifecycle_token = _sl_tp_context(position, "stop_loss")
-        # Asked once per closed candle; a second look inside the same candle
-        # keeps the stop it has and only reconciles and enforces it.
+        # Ordinary updates are asked once per candle. A new fill must still
+        # deliver its lifecycle callback on a second look in that candle,
+        # before its token is recorded as handled.
         answered = (
             await self._strategy.custom_stop_loss(
                 current_time=self._callback_now(),
@@ -3918,7 +3919,7 @@ class LiveStrategyDriver:
                 side=position.side,
                 context=callback_context,
             )
-            if ask
+            if ask or lifecycle_token is not None
             else None
         )
         changed = False
@@ -4442,6 +4443,8 @@ class LiveStrategyDriver:
         """
 
         callback_context, lifecycle_token = _sl_tp_context(position, "take_profit")
+        # A fill changes the holding even when this candle already asked for
+        # its target. Deliver that change before consuming the fill token.
         answered = (
             await self._strategy.custom_take_profit(
                 current_time=self._callback_now(),
@@ -4450,7 +4453,7 @@ class LiveStrategyDriver:
                 side=position.side,
                 context=callback_context,
             )
-            if ask
+            if ask or lifecycle_token is not None
             else None
         )
         request = (

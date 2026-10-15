@@ -1530,6 +1530,62 @@ async def test_sl_and_tp_initial_values_follow_fill_lifecycle_contexts() -> None
     assert trade.initial_take_profit == 120.0
 
 
+@pytest.mark.parametrize("fill_side", [OrderSide.BUY, OrderSide.SELL])
+async def test_same_candle_resize_refreshes_sl_and_tp_once_on_the_new_holding(fill_side) -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=OrderSide.BUY,
+        quantity=1.0,
+        price=100.0,
+        at=frame.index[0].to_pydatetime(),
+        order_id="entry",
+        client_order_id="entry",
+    )
+    driver = await _started(venue, frame, book, strategy_type=_FillLifecycleStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    _FillLifecycleStrategy.contexts = []
+    await driver.on_candle_close(_context(venue, book, now, ledger=ledger, store=store))
+    _FillLifecycleStrategy.contexts = []
+
+    await ledger.apply_fill(
+        pair=PAIR,
+        strategy_id=STRATEGY_ID,
+        side=fill_side,
+        quantity=0.25,
+        price=100.0,
+        at=now + timedelta(seconds=1),
+        order_id="resize",
+        client_order_id="resize",
+    )
+    for seconds in (2, 3):
+        await driver.on_candle_close(
+            _context(venue, book, now + timedelta(seconds=seconds), ledger=ledger, store=store)
+        )
+
+    assert _FillLifecycleStrategy.contexts == [
+        ("sl", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
+        ("tp", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
+    ]
+    trade = ledger.position(PAIR, STRATEGY_ID)
+    assert trade is not None
+    assert trade.stop_loss == 95.0
+    assert trade.take_profit == 125.0
+
+    venue.now = now + STEP
+    await driver.on_candle_close(_context(venue, book, venue.now, ledger=ledger, store=store))
+    assert _FillLifecycleStrategy.contexts[2:] == [
+        ("sl", StopLossTakeProfitContext.UPDATE),
+        ("tp", StopLossTakeProfitContext.UPDATE),
+    ]
+
+
 async def test_sl_and_tp_fill_lifecycle_context_survives_restart(tmp_path) -> None:
     from ohlryn.application.live.trade_store import SqliteTradeStore
 
