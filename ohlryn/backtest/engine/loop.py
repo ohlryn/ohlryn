@@ -32,7 +32,7 @@ from ohlryn.backtest.engine.parameters import auto_convert_strategy_params
 from ohlryn.backtest.engine.positions import EnsemblePositionManager, PositionManager
 from ohlryn.backtest.engine.repository import InMemoryRepository
 from ohlryn.backtest.engine.schedule_params import build_parameter_schedule
-from ohlryn.backtest.engine.sessions import normalize_session_name, warmup_start
+from ohlryn.backtest.engine.sessions import normalize_session_name, strategy_history_start
 from ohlryn.backtest.execution import (
     resolve_grid_entry_fill_price,
     resolve_limit_order_fill_price,
@@ -69,7 +69,7 @@ from ohlryn.strategy.schedule_metadata import (
     resolve_parameter_contracts,
     runtime_only_schedule_keys,
 )
-from ohlryn.warmup import DEFAULT_WARMUP_BARS, resolve_warmup_budget
+from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
 logger = logging.getLogger(__name__)
 
@@ -1359,15 +1359,16 @@ class Backtester:
         history_start = _as_utc(self.start_date)
         for index, run in enumerate(self.strategy_runs):
             sid = run.strategy_id or f"strategy_{index}"
-            budget = resolve_warmup_budget(
-                run.timeframe, run.informative_timeframes, run.required_history_bars
+            history_start = min(
+                history_start,
+                strategy_history_start(
+                    self.start_date,
+                    run.timeframe,
+                    run.informative_timeframes,
+                    run.required_history_bars,
+                    {self.strategy_session_map[(pair, sid)] for pair in run.pairs},
+                ),
             )
-            calendars = {self.strategy_session_map[(pair, sid)] for pair in run.pairs}
-            for timeframe, bars in budget.items():
-                for calendar in calendars:
-                    history_start = min(
-                        history_start, warmup_start(self.start_date, timeframe, bars, calendar)
-                    )
         return history_start
 
     @elapsed_time

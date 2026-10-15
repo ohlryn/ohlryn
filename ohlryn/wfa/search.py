@@ -22,7 +22,7 @@ is text, and text goes anywhere.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -30,7 +30,6 @@ from pathlib import Path
 from typing import Any
 
 from ohlryn._validation import SpecValidationError, _require_stable_key
-from ohlryn.timeframes import parse_timeframe
 from ohlryn.wfa.fitness import (
     FitnessFunction,
     FitnessObservation,
@@ -69,16 +68,16 @@ class WalkForwardSearchSpec:
         )
         resolve_standard_fitness(self.fitness)
 
-    def run_count(self, warmup: timedelta) -> int:
-        """How many engine runs the search will perform after ``warmup``.
+    @property
+    def run_count(self) -> int:
+        """How many engine runs the search will perform.
 
         One per candidate per window to fit, plus one per window to measure the
         winner out of sample. This is the number that says whether a search is
-        an afternoon or a coffee break. ``warmup`` is the strategy's
-        (``strategy_warmup``), the one the search plans with.
+        an afternoon or a coffee break.
         """
 
-        windows = len(generate_windows(self.windows, warmup=warmup))
+        windows = len(generate_windows(self.windows))
         return self.space.combination_count * windows + windows
 
 
@@ -181,10 +180,10 @@ def search(
         raise SpecValidationError("walk-forward search needs at least one worker")
     if evaluate is None:
         _require_importable_caller(workers)
-    warmup = _preflight(config_text, spec, config_path=config_path)
+    _preflight(config_text, spec, config_path=config_path)
     candidates = expand(spec.space)
     outcomes: list[WindowOutcome] = []
-    for window in generate_windows(spec.windows, warmup=warmup):
+    for window in generate_windows(spec.windows):
         payloads = [
             _Evaluation(
                 config_text=config_text,
@@ -227,29 +226,10 @@ def search(
     return SearchResult(outcomes=tuple(outcomes))
 
 
-def strategy_warmup(strategy: Mapping[str, Any]) -> timedelta:
-    """The history one strategy entry reads before a run starts, as a duration.
-
-    Each timeframe's ``required_history_bars`` -- the default where the setting
-    is absent -- counted in bars of that timeframe; the deepest decides. That is
-    the engine's own history start on an always-open calendar. On a session
-    calendar the engine counts trading bars, which reach further back than this
-    duration, so the first window there can open on less history than a run
-    loads -- as it could when the plan stated the count.
-    """
-
-    from ohlryn.backtest.engine.assembly import declared_history_bars
-
-    return max(
-        bars * parse_timeframe(timeframe)
-        for timeframe, bars in declared_history_bars(strategy).items()
-    )
-
-
 def _preflight(
     config_text: str, spec: WalkForwardSearchSpec, *, config_path: Path | None = None
-) -> timedelta:
-    """Refuse a configuration the search cannot answer for, and return its warm-up.
+) -> None:
+    """Refuse a configuration the search cannot answer for, before any run.
 
     **One strategy.** A run settles every strategy through one account, and a
     finished run is read whole: the trades are every strategy's and the equity
@@ -257,9 +237,6 @@ def _preflight(
     account did, not what the candidate did, and a second strategy's good month
     can hand a window to the wrong values. The result looks ordinary, which is
     what makes it worth refusing rather than warning about.
-
-    The warm-up the windows are planned after is the strategy's
-    ``required_history_bars``, read here rather than stated again in the plan.
     """
 
     from ohlryn.config import parse_jsonc, resolve_backtest_document
@@ -287,7 +264,6 @@ def _preflight(
             f"strategy would score {spec.strategy_id!r} on the account's results; "
             f"remove {others[0]!r} or search it separately"
         )
-    return strategy_warmup(strategies[0])
 
 
 def _select(scores: Sequence[CandidateScore]) -> ParameterCombination | None:

@@ -44,8 +44,8 @@ def _document(**overrides) -> str:
     return json.dumps(payload)
 
 
-def _windows(spec: WalkForwardWindowSpec, warmup: timedelta = timedelta(0)):
-    return generate_windows(spec, warmup=warmup)
+def _windows(spec: WalkForwardWindowSpec):
+    return generate_windows(spec)
 
 
 class TestBoundaries:
@@ -101,13 +101,11 @@ class TestBoundaries:
         """Rounding down would plan over candles that do not exist.
 
         A first candle at 07:00 rounded *down* lands at the preceding midnight —
-        seven hours no store can serve. With a budget declared it is the warm-up
-        that pays for them, which is the one thing the budget exists to prevent.
+        seven hours no store can serve.
         """
 
         spec = _spec(data_start=_MIDNIGHT + timedelta(hours=7))
-        for warmup in (timedelta(0), timedelta(days=200)):
-            assert _windows(spec, warmup)[0].train_start >= spec.data_start + warmup
+        assert _windows(spec)[0].train_start == _MIDNIGHT + timedelta(days=1)
 
     def test_the_same_spec_always_names_the_same_windows(self) -> None:
         # Nothing here reads a clock or a store, so a plan is reproducible from
@@ -115,52 +113,21 @@ class TestBoundaries:
         assert _windows(_spec()) == _windows(_spec())
 
 
-class TestWarmup:
-    def test_the_first_window_opens_past_the_warmup_budget(self) -> None:
-        """Otherwise the first window alone begins on NaN indicators.
+class TestFirstWindow:
+    def test_the_first_window_opens_at_the_first_midnight_of_the_data(self) -> None:
+        """A window is a backtest's start and end; history is the run's business.
 
-        The engine pulls warm-up candles from before a run's start. A window
-        starting at the first candle has nothing to pull, so it would be fit
-        under conditions no other window faces -- silently, and in the tool that
-        decides which parameters win.
+        Each window's run loads the strategy's history from before its start
+        out of whatever the data holds, so the plan reserves none of it.
         """
 
-        warm = _spec()
-
-        assert _windows(warm, timedelta(days=200))[0].train_start >= warm.data_start + timedelta(
-            days=200
-        )
-
-    def test_no_warmup_opens_the_first_window_at_the_data(self) -> None:
         assert _windows(_spec())[0].train_start == _MIDNIGHT
 
-    def test_a_negative_warmup_is_refused(self) -> None:
-        with pytest.raises(SpecValidationError, match="must not be negative"):
-            _windows(_spec(), -timedelta(days=1))
+    def test_a_range_too_short_for_one_window_is_refused(self) -> None:
+        """Refusing beats planning around it: no windows would read as an answer."""
 
-    def test_a_deeper_warmup_costs_windows(self) -> None:
-        # The budget comes out of the same range the windows do; a plan that
-        # kept the window count while reserving more history would be reserving
-        # nothing.
-        shallow = _windows(_spec(), timedelta(days=1))
-        deep = _windows(_spec(), timedelta(days=120))
-
-        assert len(deep) < len(shallow)
-        assert deep[0].train_start > shallow[0].train_start
-
-    def test_a_range_that_cannot_hold_warmup_plus_one_window_is_refused(self) -> None:
-        """Refusing beats planning around it.
-
-        A plan that quietly dropped the warm-up, or came back with no windows at
-        all, would read as an answer.
-        """
-
-        with pytest.raises(SpecValidationError, match="too short for warmup"):
-            _windows(_spec(data_end=_MIDNIGHT + timedelta(days=365)), timedelta(days=300))
-
-    def test_a_range_too_short_for_one_window_is_refused_without_any_warmup(self) -> None:
-        with pytest.raises(SpecValidationError, match="too short for warmup"):
-            _windows(_spec(data_end=_MIDNIGHT + timedelta(days=89)))
+        with pytest.raises(SpecValidationError, match="too short for one train and test"):
+            _spec(data_end=_MIDNIGHT + timedelta(days=89))
 
     def test_a_range_holding_exactly_one_window_is_accepted(self) -> None:
         # The boundary case the refusal is written against: 60 + 30 fits in 90.
@@ -344,7 +311,7 @@ class TestDeclaredContract:
         assert windows.state is CapabilityState.SUPPORTED
         for statement in (
             "deterministic function",
-            "warm-up budget",
+            "no warm-up budget",
             "midnight-aligned",
             "is refused",
             "separate capabilities",

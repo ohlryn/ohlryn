@@ -14,7 +14,7 @@ from _engine_backtest import (
     _RecordingStrategy,
 )
 
-from ohlryn.backtest.engine.sessions import warmup_start
+from ohlryn.backtest.engine.sessions import strategy_history_start, warmup_start
 from ohlryn.calendar import CalendarId
 from ohlryn.strategy.capabilities import RetiredDeclarationError
 
@@ -173,3 +173,33 @@ def test_no_history_starts_at_the_run_start_on_every_calendar(calendar_id, timef
     # A session calendar counts trading bars back from the start; asking for
     # none of them is the start itself, not a count it never reaches.
     assert warmup_start(_EPOCH, timeframe, 0, calendar_id) == _EPOCH
+
+
+def test_one_function_says_where_a_strategy_history_begins():
+    # Each timeframe counted back in trading bars of each calendar the
+    # strategy trades; the deepest decides.
+    start = _EPOCH
+    assert strategy_history_start(start, "1h", (), 1000, {"always_open"}) == start - timedelta(
+        hours=1000
+    )
+    regular_hours = strategy_history_start(start, "1h", (), 1000, {"us_rth"})
+    assert regular_hours == warmup_start(start, "1h", 1000, "us_rth")
+    assert regular_hours < start - timedelta(days=100)
+    assert strategy_history_start(
+        start, "1h", ("1d",), {"1h": 10, "1d": 30}, {"always_open"}
+    ) == start - timedelta(days=30)
+    assert strategy_history_start(start, "1h", (), 1000, {"always_open", "us_rth"}) == regular_hours
+
+
+def test_a_session_run_reaches_back_in_trading_bars():
+    run = StrategyRun(
+        timeframe=_TIMEFRAME,
+        pairs=[_PAIR],
+        strategy_cls=_RecordingStrategy,
+        strategy_id="example",
+        required_history_bars=1000,
+    )
+    engine = _build(_RecordingStrategy, [100.0] * 10, session="us_rth", strategy_runs=[run])
+
+    assert engine.history_start() == warmup_start(_EPOCH, _TIMEFRAME, 1000, "us_rth")
+    assert engine.history_start() < _EPOCH - timedelta(hours=1000)

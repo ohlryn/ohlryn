@@ -18,13 +18,12 @@ from ohlryn.backtest.engine.data import (
     load_stock_data,
     resolve_series_file,
 )
-from ohlryn.backtest.engine.sessions import normalize_session_name, warmup_start
+from ohlryn.backtest.engine.sessions import normalize_session_name, strategy_history_start
 from ohlryn.calendar import get_calendar
 from ohlryn.data import format_timeframe, parse_timeframe
 from ohlryn.data.pipeline import filter_calendar_overlaps
 from ohlryn.data.sources.tabular import DataFrameCandleSource
 from ohlryn.strategy_data import strategy_data_requirements
-from ohlryn.warmup import resolve_warmup_budget
 
 
 def verified_prices(
@@ -46,13 +45,16 @@ def verified_prices(
     history_start = run_start
     for strategy in strategies:
         requirements = strategy_data_requirements(strategy)
-        calendar = normalize_session_name(strategy.get("calendar", "always_open"))
-        for spelling, bars in resolve_warmup_budget(
-            requirements.primary_timeframe,
-            requirements.informative_timeframes,
-            requirements.required_history_bars,
-        ).items():
-            history_start = min(history_start, warmup_start(run_start, spelling, bars, calendar))
+        history_start = min(
+            history_start,
+            strategy_history_start(
+                run_start,
+                requirements.primary_timeframe,
+                requirements.informative_timeframes,
+                requirements.required_history_bars,
+                {normalize_session_name(strategy.get("calendar", "always_open"))},
+            ),
+        )
     if price_inputs:
         windows = [r["window"] for r in price_inputs if "window" in r]
         if windows:

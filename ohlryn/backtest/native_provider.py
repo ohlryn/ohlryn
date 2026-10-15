@@ -48,7 +48,7 @@ from ohlryn.backtest.engine.assembly import (
     load_workspace_catalog,
 )
 from ohlryn.backtest.engine.schedule_params import ScheduleContractError, build_parameter_schedule
-from ohlryn.backtest.engine.sessions import warmup_start
+from ohlryn.backtest.engine.sessions import strategy_history_start
 from ohlryn.backtest.spec import (
     AccountSpec,
     CostModelSpec,
@@ -63,7 +63,6 @@ from ohlryn.calendar import get_calendar, is_order_eligible
 from ohlryn.data import format_timeframe, parse_timeframe
 from ohlryn.data.series import MarketSeriesFrame
 from ohlryn.strategy import DiagnosticStatus
-from ohlryn.warmup import resolve_warmup_budget
 
 # Attest the adapter loaded into this interpreter as well as the compiled code.
 _ADAPTER_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -538,15 +537,17 @@ class NativeBackend:
             _validate_timeframe(run.timeframe)
             for timeframe in run.informative_timeframes:
                 _validate_timeframe(timeframe)
-            # The canonical loop's history start: the strategy's required_history_bars alone.
-            budget = resolve_warmup_budget(
-                run.timeframe, run.informative_timeframes, run.required_history_bars
+            # The canonical loop's history start, from the same function.
+            history_start = min(
+                history_start,
+                strategy_history_start(
+                    assembled.start_date,
+                    run.timeframe,
+                    run.informative_timeframes,
+                    run.required_history_bars,
+                    {cast(str, run.calendar)},
+                ),
             )
-            for timeframe, bars in budget.items():
-                history_start = min(
-                    history_start,
-                    warmup_start(assembled.start_date, timeframe, bars, cast(str, run.calendar)),
-                )
         assembled.data_provider.start_date = history_start
         entries: list[dict[str, Any]] = []
         calendars: dict[str, str] = {}

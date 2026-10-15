@@ -319,8 +319,9 @@ checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 
 전략·timeframe 중 가장 깊은 시작점부터 공유 source 하나를 읽으므로 series가 선언보다
 많은 이력을 받을 수 있다. live 조회와 resume 준비는 timeframe별 선언값만큼이다. 입력은
 전략 설정 하나뿐이다. 퇴역한 `warmup_bars`를 선언한 전략 클래스는 거부한다. Rust crate의
-`Backtester::history_start`도 같은 resolver를 쓴다. walk-forward search도 첫 창을 전략에서
-읽은 같은 이력 뒤에 둔다. scalar 요구량은
+`Backtester::history_start`도 같은 resolver를 쓴다. 실행의 이력 시작점은
+`ohlryn.backtest.engine.sessions.strategy_history_start` 하나가 정하며, loop·native
+provider·report prices가 모두 이것을 쓴다. walk-forward 윈도우도 평범한 실행이라 같은 방식으로 이력을 불러온다. scalar 요구량은
 모든 선언 timeframe에 적용한다. live는 미완료
 봉 슬롯을 하나 더 유지한다. 세션 기반 backtest는 휴장 구간을 넘어 실제 거래 봉을 요청한다.
 정상적인 series 시작점의 부족은 허용하고 target/available·첫/마지막 봉·`leading_shortfall`을

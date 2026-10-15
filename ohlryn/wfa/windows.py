@@ -3,10 +3,10 @@
 A walk-forward search fits parameters on one stretch of history and measures
 them on the stretch that follows, then slides forward and repeats. Which
 stretches those are is this module: a ``WalkForwardWindowSpec`` states the data
-range and the two lengths, and ``generate_windows`` turns that and the
-strategy's warm-up into the list of ``(train, test)`` intervals the search
-walks. Nothing here runs a backtest or scores one; the boundaries are a pure
-function of those inputs, so the same inputs always name the same windows.
+range and the two lengths, and ``generate_windows`` turns that into the list of
+``(train, test)`` intervals the search walks. Nothing here runs a backtest or
+scores one; the boundaries are a pure function of the spec, so the same spec
+always names the same windows.
 
 ``schemas/shared/v1/walk-forward-windows.schema.json`` is the published contract
 and these checks are its executable half: the runtime carries no JSON Schema
@@ -15,26 +15,28 @@ dependency, so the shape is enforced here and the two must agree.
 Three decisions are worth stating because getting any of them wrong is silent
 rather than loud.
 
-**The first window starts after the warm-up, not at the data.** The engine reads
-a strategy's ``required_history_bars`` setting and pulls candles from before the
-run start so indicators are warm when the run opens. A window whose training start *is* the
-first candle has nothing to pull, so that window alone begins on NaN indicators
-and is scored under conditions the others never face. The first window therefore
-begins the strategy's warm-up in. A range too short to hold warm-up plus one
-full train and test is refused rather than quietly planned around.
+**A window is a backtest's start and end, and nothing about history.** Each
+window's run is an ordinary backtest: it starts at the window's start, ends at
+its end, and the engine loads the strategy's ``required_history_bars`` before
+the start from whatever the data holds, counted in trading bars of the
+strategy's calendar. The plan restates none of that. A plan once carried the
+count again as ``warmup_bars``, with a ``timeframe`` to multiply it by, and
+opened the first window that far in; the same budget was then spelled twice,
+and on a session calendar counted differently from the engine. The plan
+carries neither now, and refuses a document that still does.
 
-**The warm-up is the strategy's, not the plan's.** How much history a strategy
-reads is its ``required_history_bars`` setting, and the search derives the
-warm-up from it (``strategy_warmup``). A plan once stated the count again, with
-the timeframe to count it in, and a search refused one that disagreed: the same
-budget spelled twice, in two documents, kept equal by a check. The plan no
-longer carries either, and refuses a document that still does.
+A window near the start of the data reads only the history that exists, so its
+indicators may not be warm for its whole training interval, and a candidate
+with a long lookback starts there at a disadvantage. That is the data, not the
+plan: to give the first window its full history, state a ``data_start`` the
+store already holds that much history before -- the same choice the research
+path (``wfa update``) leaves to its ``data_start``.
 
 **Boundaries land on midnight.** Data does not: an instrument's first candle can
 sit at 07:00, and boundaries measured from it are 07:00 boundaries. A parameter
 schedule built on those boundaries carries a sub-day interval at every step. The
 window origin is therefore rounded up to the next midnight -- up rather than
-down, because rounding down would spend part of the warm-up budget.
+down, because rounding down would plan over hours the data does not hold.
 """
 
 from __future__ import annotations
@@ -116,15 +118,23 @@ class WalkForwardWindowSpec:
             raise SpecValidationError("walk-forward data_start must precede data_end")
         _require_count(self.train_days, "walk-forward train_days", minimum=1)
         _require_count(self.test_days, "walk-forward test_days", minimum=1)
-        # The arithmetic is where a count large enough to leave the calendar
+        # Feasibility belongs here rather than in the planner: every term is
+        # already stated, so a range that cannot hold one whole window is a
+        # broken document and not a plan that happens to come back empty. The
+        # arithmetic is also where a count large enough to leave the calendar
         # stops being a number and becomes a broken document; the planner's
         # last step lands one test span past `data_end`.
         try:
-            _ = self.data_end + self.train_span + self.test_span
+            first_window_end = self.first_train_start + self.train_span + self.test_span
+            _ = self.data_end + self.test_span
         except (OverflowError, OSError) as exc:
             raise SpecValidationError(
                 "walk-forward window plan spans a range the calendar cannot represent"
             ) from exc
+        if first_window_end > self.data_end:
+            raise SpecValidationError(
+                "walk-forward data range is too short for one train and test window"
+            )
 
     @property
     def train_span(self) -> timedelta:
@@ -134,21 +144,15 @@ class WalkForwardWindowSpec:
     def test_span(self) -> timedelta:
         return timedelta(days=self.test_days)
 
-    def first_train_start(self, warmup: timedelta) -> datetime:
-        """Where the first window opens: past the warm-up, on a midnight."""
+    @property
+    def first_train_start(self) -> datetime:
+        """Where the first window opens: the first midnight of the data."""
 
-        try:
-            return _ceil_to_midnight(self.data_start + warmup)
-        except (OverflowError, OSError) as exc:
-            raise SpecValidationError(
-                "walk-forward warm-up reaches past what the calendar can represent"
-            ) from exc
+        return _ceil_to_midnight(self.data_start)
 
 
-def generate_windows(
-    spec: WalkForwardWindowSpec, *, warmup: timedelta
-) -> tuple[WalkForwardWindow, ...]:
-    """Return the windows a spec names after ``warmup``, oldest first.
+def generate_windows(spec: WalkForwardWindowSpec) -> tuple[WalkForwardWindow, ...]:
+    """Return the windows a spec names, oldest first.
 
     Windows roll rather than anchor -- each one's training interval slides
     forward with its test interval -- and they step by exactly the test length,
@@ -157,23 +161,13 @@ def generate_windows(
     one continuous parameter schedule, which is why the step is the test length
     rather than something a document may choose.
 
-    ``warmup`` is the history the strategy reads before a run starts
-    (``strategy_warmup``); the first window opens that far into the data.
-
-    The result is never empty: a range that cannot hold the warm-up and one
-    whole window is refused rather than planned as nothing.
+    The result is never empty: a spec whose range cannot hold one whole window
+    is refused when it is built.
     """
 
-    if warmup < timedelta(0):
-        raise SpecValidationError("walk-forward warm-up must not be negative")
     windows: list[WalkForwardWindow] = []
     train_span, test_span = spec.train_span, spec.test_span
-    first_train_start = spec.first_train_start(warmup)
-    if first_train_start + train_span + test_span > spec.data_end:
-        raise SpecValidationError(
-            "walk-forward data range is too short for warmup plus one train and test window"
-        )
-    boundary = first_train_start + train_span
+    boundary = spec.first_train_start + train_span
     while boundary < spec.data_end:
         planned_test_end = boundary + test_span
         windows.append(
@@ -204,7 +198,7 @@ def load_walk_forward_window_spec(text: str) -> WalkForwardWindowSpec:
     if retired:
         raise SpecValidationError(
             f"walk-forward window plan {' and '.join(retired)} is no longer a plan field: "
-            "the search reads the strategy's timeframe and required_history_bars; "
+            "each window's run loads the strategy's required_history_bars itself; "
             "remove it from the plan"
         )
     _validate_mapping_fields(

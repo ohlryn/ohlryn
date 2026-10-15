@@ -6,6 +6,7 @@ that the named calendar exists.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from datetime import datetime
 
 import pandas as pd
@@ -21,7 +22,33 @@ def normalize_session_name(name: str) -> str:
     return get_calendar(normalized).id.value
 
 
-__all__ = ["normalize_session_name"]
+__all__ = ["normalize_session_name", "strategy_history_start"]
+
+
+def strategy_history_start(
+    start: datetime,
+    timeframe: str,
+    informative_timeframes: Iterable[str],
+    required_history_bars: Mapping[str, int] | int,
+    calendars: Iterable[str],
+) -> datetime:
+    """The earliest candle a run starting at ``start`` loads for one strategy.
+
+    Each timeframe's ``required_history_bars`` counted back in that
+    timeframe's trading bars of each calendar the strategy trades; the deepest
+    decides. Every question about where a run's history begins -- the
+    backtest loop, the native provider, report prices and walk-forward
+    planning -- is answered here, so none of them counts it differently.
+    """
+
+    from ohlryn.warmup import resolve_warmup_budget
+
+    budget = resolve_warmup_budget(timeframe, tuple(informative_timeframes), required_history_bars)
+    return min(
+        warmup_start(start, spelling, bars, calendar)
+        for spelling, bars in budget.items()
+        for calendar in set(calendars)
+    )
 
 
 def warmup_start(start: datetime, timeframe: str, bars: int, calendar_id: str) -> datetime:

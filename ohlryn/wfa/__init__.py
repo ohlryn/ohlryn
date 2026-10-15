@@ -38,7 +38,6 @@ from ohlryn.wfa.search import (
     WalkForwardSearchSpec,
     WindowOutcome,
     search,
-    strategy_warmup,
 )
 from ohlryn.wfa.space import (
     ParameterCombination,
@@ -87,7 +86,6 @@ __all__ = [
     "net_trade_returns",
     "resolve_standard_fitness",
     "search",
-    "strategy_warmup",
     "witness_fingerprint",
     "scored",
     "score_window",

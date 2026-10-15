@@ -56,12 +56,6 @@ hand a window to the wrong values. Search one strategy at a time.
 per candle and wins over the values a run was configured with, so the search
 would be measuring the schedule instead of the candidate.
 
-**A range that cannot hold the strategy's warm-up.** The first window opens
-after the history the strategy's `required_history_bars` asks for -- the
-deepest of its timeframes, 1000 bars where the setting is absent -- which the
-search reads from the strategy rather than from the plan. A range too short for
-that plus one whole window is refused.
-
 Within a window, the training interval and the measurement never read the same
 candle. The engine's data window keeps the candle at its end and a walk-forward
 interval does not, so the boundary is backed off before it is handed over —

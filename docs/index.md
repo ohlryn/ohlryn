@@ -110,7 +110,7 @@ methods. Read them as needed while following the [guide](guide/index.md).
 ## Choosing parameters
 
 - [Walk-forward windows](wfa-windows.md) — the declared inputs a window plan is
-  a function of, the warm-up budget the first window opens past, midnight
+  a function of, why each window's run loads its own history, midnight
   boundaries, and what a truncated tail is labelled rather than refused for.
 
 - [Walk-forward search](wfa-search.md) — what a search may try, how a winner

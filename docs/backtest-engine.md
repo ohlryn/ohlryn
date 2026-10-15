@@ -363,8 +363,11 @@ The strategy's setting is the only input, and a strategy class declaring the
 retired `warmup_bars` is refused. Scalar requirements apply to all declared
 timeframes. Full, live, resume and the
 Rust crate's `Backtester::history_start` use this resolver; live retains its
-extra slot for an unfinished candle. A walk-forward search plans its first
-window after the same history, read from the strategy. Session-bound
+extra slot for an unfinished candle. Where a run's history begins is one
+function, `ohlryn.backtest.engine.sessions.strategy_history_start`, which the
+loop, the native provider and report prices all ask; a walk-forward window is
+an ordinary run, so it loads its history the same way.
+Session-bound
 backtests request trading bars across closures. A young series with fewer bars is
 valid; evidence reports target/available counts, first/last timestamps and
 `leading_shortfall` rather than refusing the run.
