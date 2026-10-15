@@ -195,7 +195,7 @@ def test_invalid_refresh_metadata_rebuilds_instead_of_skipping_or_failing(
     assert (plan.mode, plan.reason) == ("full", "FULL_REFRESH_METADATA_INVALID")
 
 
-def test_planner_resumes_when_a_checkpoint_is_available_and_audits_when_due() -> None:
+def test_planner_resumes_when_a_checkpoint_is_available() -> None:
     artifact = {
         "identity": {"fingerprint": "identity"},
         "producer": {"fingerprint": "producer"},
@@ -219,10 +219,13 @@ def test_planner_resumes_when_a_checkpoint_is_available_and_audits_when_due() ->
     }
 
     resumed = plan_reference_refresh(ReferenceRefreshContext(**base))
-    audited = plan_reference_refresh(ReferenceRefreshContext(**{**base, "audit_required": True}))
+    unavailable = {**artifact, "refresh": {**artifact["refresh"], "checkpoint_available": False}}
+    replayed = plan_reference_refresh(
+        ReferenceRefreshContext(**{**base, "current_artifact": unavailable})
+    )
 
     assert (resumed.mode, resumed.reason) == ("resume", "RESUME_DUE")
-    assert (audited.mode, audited.reason) == ("full", "AUDIT_DUE")
+    assert (replayed.mode, replayed.reason) == ("full", "FULL_DUE")
 
 
 def test_resumes_on_same_data_end_with_a_changed_input_fingerprint() -> None:
@@ -253,7 +256,7 @@ def test_resumes_on_same_data_end_with_a_changed_input_fingerprint() -> None:
     assert (plan.mode, plan.reason) == ("resume", "RESUME_INPUT_CHANGED")
 
 
-def test_unchanged_input_skips_unless_an_audit_is_due() -> None:
+def test_unchanged_input_skips() -> None:
     artifact = {
         "identity": {"fingerprint": "identity"},
         "producer": {"fingerprint": "producer"},
@@ -273,10 +276,8 @@ def test_unchanged_input_skips_unless_an_audit_is_due() -> None:
     }
 
     skipped = plan_reference_refresh(ReferenceRefreshContext(**base))
-    audited = plan_reference_refresh(ReferenceRefreshContext(**{**base, "audit_required": True}))
 
     assert (skipped.mode, skipped.reason) == ("skip", "SKIP_UNCHANGED")
-    assert (audited.mode, audited.reason) == ("full", "AUDIT_DUE")
 
 
 def test_assess_reference_producer_rejects_absent_malformed_or_stale_evidence() -> None:

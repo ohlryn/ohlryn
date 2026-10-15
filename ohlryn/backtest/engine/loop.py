@@ -1512,12 +1512,6 @@ class Backtester:
                 capture_chart_data(sid, pair, strategy.timeframe, strategy.charts, frame, scheduled)
             )
 
-        if session:
-            session.analyzed_frames = {
-                **{str(key): frame for key, frame in dataframes.items()},
-                **{str(key): frame for key, frame in _indicator_dfs.items()},
-            }
-
         # Price events follow the market calendar even when a strategy's own
         # calendar skips a candle. Submitted stops and take profits can still
         # trigger on those market events.
@@ -1731,6 +1725,7 @@ class Backtester:
             except Exception as exc:
                 raise CheckpointError(f"restore_failed:{exc}") from exc
 
+        intermediate_index = session.intermediate_index(common_timestamps) if session else None
         calendar_profiles: dict[str, TradingCalendar] = {}
         calendar_eligible: dict[str, bool] = {}
 
@@ -2418,6 +2413,8 @@ class Backtester:
             )
             if _flat_points is not None:
                 _flat_points.observe(self, current_time, ci, cache.valid)
+            if ci == intermediate_index:
+                session.capture_intermediate(common_timestamps, ci, _installed_params)
 
         if session:
             session.capture(common_timestamps, _installed_params)

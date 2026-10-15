@@ -224,10 +224,13 @@ def test_a_daily_refresh_resumes_across_the_venues_holes(refresh):
     assert _published(resumed) == _published(replayed)
     assert resumed["refresh"]["checkpoint_available"] is True
 
-    # A week after the full run, the resume is checked against one again.
-    weekly, audited = refresh(208)
-    assert (weekly.state, weekly.reason) == ("AUDIT_SUCCESS", "weekly_parity_match")
-    assert audited["refresh"]["checkpoint_available"] is True
+    # A week on it still resumes, from the last refresh's checkpoint, and still
+    # publishes what a replay would.
+    later, resumed = refresh(208)
+    full, replayed = refresh(208, reference="replayed-later")
+    assert full.state == "FULL_SUCCESS"
+    assert (later.state, later.reason) == ("RESUME_SUCCESS", "compatible_checkpoint")
+    assert _published(resumed) == _published(replayed)
 
 
 def test_refresh_releases_previous_performance_before_running_engine(refresh, monkeypatch):
@@ -267,7 +270,7 @@ def test_refresh_releases_previous_performance_before_running_engine(refresh, mo
     assert _published(artifact) == _published(full)
 
 
-def test_a_portfolio_strategy_refresh_resumes_and_passes_its_weekly_audit(portfolio_refresh):
+def test_a_portfolio_strategy_refresh_resumes_as_a_replay_would(portfolio_refresh):
     first, artifact = portfolio_refresh(200)
     assert first.state == "FULL_SUCCESS", first.reason
     assert artifact["refresh"]["checkpoint_available"] is True, artifact["refresh"]
@@ -280,6 +283,8 @@ def test_a_portfolio_strategy_refresh_resumes_and_passes_its_weekly_audit(portfo
     assert len(resumed["trades"]) > 3, "the fixture must rotate for the comparison to mean anything"
     assert _published(resumed) == _published(replayed)
 
-    weekly, audited = portfolio_refresh(208)
-    assert (weekly.state, weekly.reason) == ("AUDIT_SUCCESS", "weekly_parity_match")
-    assert audited["refresh"]["checkpoint_available"] is True
+    later, resumed = portfolio_refresh(208)
+    full, replayed = portfolio_refresh(208, reference="replayed-later")
+    assert full.state == "FULL_SUCCESS"
+    assert (later.state, later.reason) == ("RESUME_SUCCESS", "compatible_checkpoint")
+    assert _published(resumed) == _published(replayed)

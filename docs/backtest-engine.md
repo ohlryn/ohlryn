@@ -286,7 +286,13 @@ writes bounded chunks directly from engine state and computes SHA-256 while
 writing, without a complete encoded tree, JSON checksum string or binary buffer. Public JSON constructors,
 `payload_json`, `to_dict()` and `from_dict()` remain compatible and project only
 when requested. `capture_checkpoint=False` omits a new snapshot while retaining
-trades, equity and execution metrics; the default is `True`. Reference publication
+trades, equity and execution metrics; the default is `True`.
+`intermediate_checkpoint_lead`, a positive `timedelta`, has a full run (a
+fallback included) also checkpoint its last event at or before that long ahead
+of its end, returned as `intermediate_checkpoint`. A resume from it over the
+same inputs should end exactly where the full run did; the candidate build
+compares the two (see below). A resume makes none, nor does a run too short to
+have such an event. Reference publication
 uses `msgpack_v2` binary files and can read older binary/JSON checkpoints.
 Copies share the temporary file until its last owner is released. Public JSON
 projection still computes the original logical checksum on request.
@@ -326,7 +332,7 @@ falls back to full when they differ (`strategy_start_revision:...`). State that
 must carry from bar to bar therefore belongs in the repository (`set_kv`),
 which the checkpoint carries, or in a portfolio decision's `state`. State kept
 outside the strategy object, such as a module global, is not seen; the
-reference's weekly full audit is what catches a continuation it changed. A
+candidate build's resume check is what catches a continuation it changed. A
 strategy still declaring the retired `checkpoint_state_version`,
 `export_backtest_state()` or `restore_backtest_state()` is refused at preflight.
 Indicator and trend computation must be deterministic, causal and free of
@@ -363,33 +369,41 @@ backtests request trading bars across closures. A young series with fewer bars i
 valid; evidence reports target/available counts, first/last timestamps and
 `leading_shortfall` rather than refusing the run.
 
-New checkpoints mark analyzed evidence as `warmup_boundary_v1`. Resume prepares
+Resume prepares
 only the last `required_history_bars[timeframe]` (or 1000 where nothing is declared) observed candles at or
-before the checkpoint, plus appended data, for each declared timeframe and
+before the checkpoint -- at least the one at the checkpoint, even for 0 -- plus
+appended data, for each declared timeframe and
 strategy calendar. Each strategy gets its own budget even when a source is
 shared. Original row labels and the global event ordinal are retained; warmup
 feeds indicators but only events after the checkpoint execute trading callbacks.
 An indicator whose value depends on where it started -- an exponential average,
-or a rolling sum whose rounding carries its start -- can differ at the cursor
-when its window is shorter than its memory. The boundary check then fails and
-the resume runs full: the result is the full run's, only slower. A short
-declaration makes that more likely, and is not raised to avoid it.
+or a rolling sum whose rounding carries its start -- differs from the full run's
+at the cursor when its window is shorter than its memory: in its last bits for
+a rolling sum, by more for an average the declared history does not reach.
+Resume does not compare what the strategies computed, so the first kind never
+sends a run full, and the second continues too and can trade differently. A
+declared history long enough for the indicators is the strategy's to state;
+`ohlryn build-candidate` checks it for every strategy before a candidate
+deploys (`ohlryn candidate-resume-check`): each runs full on the candidate's
+frozen data, also checkpointing a day before the end, and a resume from there
+must reproduce its trades, equity and continuation exactly, or the build fails.
+A strategy that makes no checkpoint is reported as skipped.
 
-Raw prefix validation is separate: scan one series at a time, validate its
-calendar/holes and the entire old raw digest, then retain only the needed window
-for runtime reads. Reuse that window instead of loading the source again. Funding
+Raw prefix validation is separate: scan one series at a time, validate the
+entire old raw digest, then retain only the needed window for runtime reads.
+Calendar and hole checks cover only the window the resume reads, which opens at
+or before the prefix's last candle: a matching digest is the prefix the run that
+made the checkpoint had validated, and a hole that appears in it is a revision
+of that digest. Reuse that window instead of loading the source again. Funding
 keeps its original validation range. Native source loaders may still read a whole
 Feather/Parquet file while scanning; this is not a storage partition catalog.
 The verified raw hash state is extended with new rows during capture, preserving
 the same complete raw digest as full execution without retaining old raw frames.
 
-The last analyzed row at the stored cursor, including indicators and signals, is
-recalculated and compared exactly with its saved boundary digest. A mismatch
-falls back to full; no recursive indicator state API is required. A match does
-not prove every later trade will match a full run: the declared budget must be
-sufficient, and Reference's weekly exact full audit remains the independent
-check. Older checkpoints without the boundary marker use the original full
-indicator-prefix validation once, then capture the new evidence on success.
+Only inputs are evidence: the raw candles, funding and strategy start state
+described here. Analyzed frames are neither kept nor digested. A checkpoint
+made when they were (its evidence names `analyzed`) runs full once
+(`analyzed_evidence_retired`) and captures the current evidence.
 A series missing a candle between its
 first and last still runs, without a checkpoint
 (`checkpoint_declined:internal_candle_gap`; a resume falls back to full), unless

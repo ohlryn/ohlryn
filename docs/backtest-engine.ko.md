@@ -260,7 +260,11 @@ chunk 단위로 직접 기록하며 SHA-256을 계산해 전체 encoded tree·JS
 메모리 바이너리 buffer를 만들지 않는다. 공개 JSON constructor,
 `payload_json`, `to_dict()`·`from_dict()`는 호환하며 요청할 때만 projection한다.
 `capture_checkpoint=False`는 새 snapshot을 생략하고 거래·equity·실행 metrics는
-유지한다. 기본은 `True`다. Reference 발행은 versioned binary `msgpack_v2`를
+유지한다. 기본은 `True`다. 양수 `timedelta`인 `intermediate_checkpoint_lead`를 주면
+full 실행(fallback 포함)이 끝에서 그만큼 앞선 마지막 event의 checkpoint도 만들어
+`intermediate_checkpoint`로 돌려준다. 같은 입력에서 그 지점부터 resume하면 full
+실행과 정확히 같은 곳에서 끝나야 하며, 후보 빌드가 둘을 비교한다(아래 참고).
+resume이나 그런 event가 없을 만큼 짧은 실행은 만들지 않는다. Reference 발행은 versioned binary `msgpack_v2`를
 사용하며 기존 binary/JSON checkpoint도 읽는다. 복사본은 마지막
 owner가 해제될 때까지 임시 파일을 공유한다. 공개 JSON projection을 요청하면
 기존 logical checksum을 계산한다.
@@ -291,7 +295,7 @@ data-view clock, portfolio target cache)은 제외한다. cursor에서 다시 di
 직후 digest를 checkpoint의 것과 비교해 다르면 full로 돌아간다
 (`strategy_start_revision:...`). 따라서 봉에서 봉으로 이어져야 하는 상태는 checkpoint가
 담는 repository(`set_kv`)나 portfolio decision의 `state`에 둔다. module global처럼 전략
-객체 밖의 상태는 보지 못하며, 그것이 바꾼 continuation은 reference의 주간 full audit이
+객체 밖의 상태는 보지 못하며, 그것이 바꾼 continuation은 후보 빌드의 resume 검사가
 잡는다. 퇴역한 `checkpoint_state_version`, `export_backtest_state()`,
 `restore_backtest_state()`를 아직 선언한 전략은 preflight에서 거부한다. indicator/trend
 계산은 결정적이며 미래 데이터·외부 부작용에 의존하지 않아야 하고, resume 준비 중
@@ -322,29 +326,34 @@ checkpoint를 만들지 않는다. WFA는 사전 계산 `parameter_schedule`만 
 정상적인 series 시작점의 부족은 허용하고 target/available·첫/마지막 봉·`leading_shortfall`을
 증거로 남긴다.
 
-새 checkpoint는 analyzed 근거를 `warmup_boundary_v1`로 명시한다. Resume은
-checkpoint까지의 timeframe별 `required_history_bars`(선언이 없으면 1000) 실제 관측 봉과
-이후 새 데이터만 전략 calendar에 맞춰 준비한다. Source를 공유해도 전략별로 자신의
+Resume은
+checkpoint까지의 timeframe별 `required_history_bars`(선언이 없으면 1000) 실제 관측 봉
+(0이어도 checkpoint 시점 봉 하나는 남긴다)과 이후 새 데이터만 전략 calendar에 맞춰 준비한다. Source를 공유해도 전략별로 자신의
 budget을 받는다. 기존 row label과 전역 event ordinal을 유지하며 warmup은 지표에만
 쓰고 매매 callback은 checkpoint 이후 event만 실행한다. 지수이동평균이나 반올림 오차가
 시작점을 따라가는 rolling 합처럼 시작 위치에 따라 값이 달라지는 지표는, 창이 지표의
-기억보다 짧으면 cursor에서 값이 달라질 수 있다. 그러면 경계 검증이 실패하고 resume은
-full로 돌아간다. 결과는 full 실행과 같고 느려질 뿐이다. 선언이 짧을수록 이런 일이
-잦아지지만, 이를 피하려고 선언값을 끌어올리지 않는다.
+기억보다 짧으면 cursor에서 full 실행과 값이 달라진다. rolling 합은 끝자리만, 선언한
+이력이 닿지 않는 평균은 그보다 크게 달라진다. Resume은 전략이 계산한 값을 비교하지
+않으므로 앞의 경우는 full로 떨어지지 않고, 뒤의 경우도 그대로 이어 가 거래가 달라질 수
+있다. 지표가 읽는 만큼의 이력을 선언하는 것은 전략의 몫이다. `ohlryn build-candidate`는
+후보를 배포하기 전에 모든 전략에서 이를 검사한다(`ohlryn candidate-resume-check`).
+전략마다 후보의 고정 데이터로 full 실행하며 하루 전 checkpoint를 남기고, 거기서
+resume한 거래·equity·continuation이 정확히 같아야 하며 다르면 빌드가 실패한다.
+checkpoint를 만들지 않는 전략은 건너뛴 것으로 보고한다.
 
-Raw prefix 검증은 별도다. Series를 하나씩 읽어 calendar·공백·기존 raw 전체 digest를
-검증한 뒤 runtime에 필요한 window만 남긴다. 검증 때 읽은 window를 재사용해
+Raw prefix 검증은 별도다. Series를 하나씩 읽어 기존 raw 전체 digest를 검증한 뒤
+runtime에 필요한 window만 남긴다. calendar·공백 검사는 resume이 읽는 window에만
+한다. 이 window는 prefix 마지막 봉 이전에서 시작한다. digest가 맞으면 checkpoint를
+만든 실행이 검증한 prefix 그대로이고, 그 안에 생긴 공백은 digest 변경으로 잡힌다. 검증 때 읽은 window를 재사용해
 source 재로드를 피한다. Funding은 기존 검증 범위를 유지한다. Native source loader는
 검증 scan 중 Feather/Parquet 파일 전체를 읽을 수 있으며 storage partition catalog는
 아니다. 검증한 raw hash state에 새 행만 더해 capture하므로 과거 raw frame을 보관하지
 않아도 full과 같은 전체 raw digest를 유지한다.
 
-저장한 cursor의 마지막 analyzed 행(지표·신호 포함)을 warmup으로 다시 계산해 경계
-digest와 정확히 비교한다. 다르면 full로 돌아가며 별도 재귀 지표 상태 API는 요구하지
-않는다. 경계 일치가 이후 모든 거래의 full 일치를 증명하지는 않는다. 선언한 budget이
-충분해야 하며 Reference의 주간 exact full audit를 독립 검증으로 유지한다. 경계 marker가
-없는 기존 checkpoint는 원래 전체 지표 prefix 검증으로 한 번 호환 재개하고 성공하면
-새 근거를 캡처한다.
+근거는 입력뿐이다. 여기서 설명한 raw 봉·funding·전략 시작 상태만 비교한다. Analyzed
+frame은 보관하지도 digest하지도 않는다. 이를 digest하던 때 만든 checkpoint(근거에
+`analyzed`가 있는 것)는 한 번 full로 실행하고(`analyzed_evidence_retired`) 현재 근거를
+캡처한다.
 첫 봉과 마지막 봉 사이에 빠진 봉이 있는 series는 실행은
 되지만 checkpoint를 만들지 않는다(`checkpoint_declined:internal_candle_gap`, 재개는 full로
 fallback). 예외는 caller가 `source_gaps`로 밝힌 공백이다. 형식은

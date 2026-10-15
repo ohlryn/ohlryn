@@ -54,7 +54,6 @@ from ohlryn.application.reference.broker import refresh_broker_history
 from ohlryn.application.reference.checkpoint import (
     FlatRestart,
     ReferenceExecution,
-    audit_due,
     checkpoint_available,
     execute_reference,
     publish_generation,
@@ -80,13 +79,12 @@ from ohlryn.strategy_data import strategy_data_requirements
 REFERENCE_REFRESH_GRACE = timedelta(minutes=5)
 #: How old a flat point may be and still be restarted from. Past it a refresh
 #: replays the whole history: a restart that would replay most of it saves
-#: little, and the published history it keeps has gone that long unaudited by
-#: anything but the weekly full run.
+#: little.
 FLAT_RESTART_MAX_AGE = timedelta(days=30)
 #: Plans that replay because data moved on, which a flat point can shorten.
 #: Every other full plan -- the first, or after identity, producer or metadata
 #: changed -- replays from the start.
-_FLAT_RESTART_REASONS = frozenset({"FULL_DUE", "FULL_INPUT_CHANGED", "AUDIT_DUE"})
+_FLAT_RESTART_REASONS = frozenset({"FULL_DUE", "FULL_INPUT_CHANGED"})
 # Automatic host refresh is unattended. Only sources whose public, unauthenticated
 # acquisition contract is implemented here may be contacted without a person
 # approving cost and credentials first.
@@ -124,7 +122,6 @@ class ReferenceRefreshContext:
     current_artifact: dict | None
     target_data_end: datetime | None = None
     input_fingerprint: str | None = None
-    audit_required: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -150,7 +147,6 @@ class ReferenceRefreshResult:
     warmup_events: int = 0
     engine_seconds: float = 0.0
     warmup: tuple = ()
-    audit: dict | None = None
 
 
 def _timestamp(value: str) -> datetime:
@@ -214,28 +210,18 @@ def plan_reference_refresh(context: ReferenceRefreshContext) -> ReferenceRefresh
                             artifact.get("refresh", {}).get("input_fingerprint")
                             == context.input_fingerprint
                         ):
-                            if context.audit_required:
-                                reason = "AUDIT_DUE"
-                            else:
-                                mode, reason = "skip", "SKIP_UNCHANGED"
+                            mode, reason = "skip", "SKIP_UNCHANGED"
                         else:
                             reason = "FULL_INPUT_CHANGED"
                 else:
                     reason = "FULL_DUE"
-    if context.target_data_end is not None and reason in {
-        "FULL_DUE",
-        "FULL_INPUT_CHANGED",
-        "AUDIT_DUE",
-    }:
-        if context.audit_required:
-            mode, reason = "full", "AUDIT_DUE"
-        else:
-            # Reachable only through the branches above that already required
-            # `artifact is not None` to set one of these three reasons.
-            assert artifact is not None  # noqa: S101
-            if artifact["refresh"].get("checkpoint_available") is True:
-                mode = "resume"
-                reason = "RESUME_DUE" if reason == "FULL_DUE" else "RESUME_INPUT_CHANGED"
+    if context.target_data_end is not None and reason in {"FULL_DUE", "FULL_INPUT_CHANGED"}:
+        # Reachable only through the branches above that already required
+        # `artifact is not None` to set one of these two reasons.
+        assert artifact is not None  # noqa: S101
+        if artifact["refresh"].get("checkpoint_available") is True:
+            mode = "resume"
+            reason = "RESUME_DUE" if reason == "FULL_DUE" else "RESUME_INPUT_CHANGED"
     return ReferenceRefreshPlan(
         mode=mode,
         reason=reason,
@@ -1035,7 +1021,6 @@ def _refresh_strategy(
                 current_artifact=current_artifact,
                 target_data_end=end,
                 input_fingerprint=input_fingerprint,
-                audit_required=run is None and audit_due(current_artifact, moment),
             )
         )
         if plan.mode == "skip":
@@ -1091,7 +1076,7 @@ def _refresh_strategy(
             )
         if run is None:
             # Planning and flat-restart selection have finished reading
-            # the old performance history. Only publication/audit metadata
+            # the old performance history. Only publication metadata
             # is needed now; execution consumes any flat prefix it must preserve.
             current_artifact = (
                 {"refresh": refresh_metadata(current_artifact)}
@@ -1106,8 +1091,6 @@ def _refresh_strategy(
                 current=current_artifact,
                 reference_path=reference_path,
                 reason="FALLBACK_COHORT_REVISION" if cohort_changed else plan.reason,
-                moment=moment,
-                write=atomic_json,
                 flat_restart=flat_options.pop("flat_restart"),
                 flat_fallback=flat_options.pop("flat_fallback"),
                 source_gaps=venue_gaps,
@@ -1143,14 +1126,11 @@ def _refresh_strategy(
                 "reason": execution.reason,
                 "generation_id": execution.generation,
                 "checkpoint_available": checkpoint_available(execution),
-                "last_full_audit_at": execution.last_audit_at,
                 "active_events": execution.active_events,
                 "warmup_events": execution.warmup_events,
                 "warmup": execution.warmup,
                 "engine_seconds": execution.engine_seconds,
-                "audit": execution.audit,
                 "flat_point": flat_point,
-                "flat_restart_verified": execution.flat_verified,
             },
             "coverage": coverage,
             "trades": trades,
@@ -1179,7 +1159,7 @@ def _refresh_strategy(
             f"data_end={end.isoformat()} "
             f"active_events={execution.active_events} warmup_events={execution.warmup_events} "
             f"duration={duration:.3f}s engine={execution.engine_seconds:.3f}s "
-            f"warmup={json.dumps(execution.warmup)} audit={json.dumps(execution.audit)}",
+            f"warmup={json.dumps(execution.warmup)}",
             flush=True,
         )
         if result_sink is not None:
@@ -1196,7 +1176,6 @@ def _refresh_strategy(
                     execution.warmup_events,
                     execution.engine_seconds,
                     execution.warmup,
-                    execution.audit,
                 )
             )
         return True
@@ -1230,7 +1209,6 @@ def _refresh_strategy(
                     warmup_events=execution.warmup_events if execution else 0,
                     engine_seconds=execution.engine_seconds if execution else 0.0,
                     warmup=execution.warmup if execution else (),
-                    audit=execution.audit if execution else None,
                 )
             )
         return False

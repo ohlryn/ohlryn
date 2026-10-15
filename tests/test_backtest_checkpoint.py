@@ -170,24 +170,60 @@ def test_resume_reads_a_declaration_under_the_default_as_stated():
     assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
 
 
-def test_a_declaration_shorter_than_an_indicator_memory_resumes_by_running_full():
-    # An exponential average never forgets where it started. Seeded 80 bars
-    # before the cursor it does not reach the full run's value at the cursor,
-    # so the boundary evidence differs and the resume runs full -- slower, and
-    # still the full run's result. A declaration is not raised to hide this.
-    class EmaBuyer(ResumableBuyer):
+def test_an_indicator_that_carries_its_start_in_its_last_bits_still_resumes():
+    # A rolling mean's running sum keeps the rounding of where it began, so the
+    # resume's value at the cursor differs from the full run's in its last
+    # bits. That is no reason to run full: the trades and state are the same.
+    seen = []
+
+    class MeanBuyer(ResumableBuyer):
         async def calculate_indicators(self, pair, dataframe):
             result = dataframe.copy()
-            result["ema"] = result.close.ewm(span=25, adjust=False).mean()
+            result["mean_20"] = result.close.rolling(20).mean()
+            seen.append(result.set_index("date").mean_20)
             return result
 
-    values = (100 + 5 * np.sin(np.arange(2500) / 13)).tolist()
-    resumed, full = _resume_and_full(EmaBuyer, values, 80)
+    # A seed whose cursor row shows the difference; most rows do not.
+    values = np.random.default_rng(4).uniform(1, 10_000, 2500).tolist()
+    resumed, full = _resume_and_full(MeanBuyer, values, 80)
 
-    assert resumed.mode == "fallback_full"
-    assert "data_or_indicator_revision" in resumed.reason
+    prefix_run, resumed_run, full_run = seen
+    cursor = prefix_run.index[-1]
+    assert resumed_run[cursor] != full_run[cursor]
+    assert resumed_run[cursor] == pytest.approx(full_run[cursor], rel=1e-12)
+    assert resumed.mode == "resume", resumed.reason
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
     assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def test_resume_does_not_compare_what_the_strategies_computed():
+    # An exponential average over 5000 bars, seeded 80 bars before the cursor,
+    # sits far closer to the price there than the full run's, and here it
+    # decides the entry. The resume still goes ahead, and enters where the
+    # full run does not: whether a strategy's declared history reaches what
+    # its indicators remember is for a caller's audit to establish, by
+    # comparing a resume with a full run.
+    class SlowEmaBuyer(ResumableBuyer):
+        async def calculate_indicators(self, pair, dataframe):
+            result = dataframe.copy()
+            result["slow"] = result.close.ewm(span=5000, adjust=False).mean()
+            return result
+
+        async def calculate_entry_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            # Row 1200 opens the resume's window; before it the full run's
+            # average has only just started and would buy at once.
+            near = (result.close < result.slow * 1.05) & (result.index >= 1200)
+            result["enter_long"] = near.astype(int)
+            return result
+
+    values = np.linspace(100, 200, 2500).tolist()
+    resumed, full = _resume_and_full(SlowEmaBuyer, values, 80)
+
+    assert resumed.mode == "resume", resumed.reason
+    assert not full.trades
+    assert resumed.trades
 
 
 def test_revision_before_the_warmup_window_still_forces_full():
@@ -246,32 +282,6 @@ def test_shared_source_retains_the_largest_budget_but_each_strategy_gets_its_own
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
 
 
-def test_insufficient_history_is_detected_at_the_checkpoint_boundary():
-    lengths = []
-
-    class SlowEMA(ResumableBuyer):
-        async def calculate_indicators(self, pair, dataframe):
-            lengths.append(len(dataframe))
-            result = dataframe.copy()
-            result["slow"] = result.close.ewm(span=5000, adjust=False).mean()
-            return result
-
-    values = np.linspace(100, 200, 2500).tolist()
-    first = _build(SlowEMA, values[:2400]).run_checkpointed(
-        producer_fingerprint="p", generation_id="prefix"
-    )
-    lengths.clear()
-    result = _build(SlowEMA, values).run_checkpointed(
-        producer_fingerprint="p",
-        generation_id="final",
-        checkpoint=first.checkpoint,
-        expected_generation_id="prefix",
-    )
-    assert result.mode == "fallback_full"
-    assert "data_or_indicator_revision" in result.reason
-    assert lengths == [1100, 2500]
-
-
 def test_indicator_funding_reads_keep_full_validation_bounds():
     from _engine_backtest import _kwargs
 
@@ -316,29 +326,29 @@ def test_indicator_funding_reads_keep_full_validation_bounds():
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
 
 
-def test_legacy_analyzed_evidence_resumes_then_upgrades_to_windowed_validation(monkeypatch):
+def test_a_checkpoint_carrying_analyzed_evidence_runs_full_once_then_resumes():
     from ohlryn.backtest.engine import checkpoint as module
 
     values = [100.0] * 2600
-    with monkeypatch.context() as patch:
-        patch.setattr(module, "_boundary_digest", module._frame_digest)
-        first = _build(ResumableBuyer, values[:2400]).run_checkpointed(
-            producer_fingerprint="p", generation_id="legacy"
-        )
-    legacy = BacktestCheckpoint.from_dict(first.checkpoint.to_dict())
+    first = _build(ResumableBuyer, values[:2400]).run_checkpointed(
+        producer_fingerprint="p", generation_id="earlier"
+    )
+    document = first.checkpoint.to_dict()
+    document.pop("checksum")
+    document["evidence"]["analyzed"] = {"key": {"validation": "warmup_boundary_v1"}}
+    document["checksum"] = module._payload_digest(document)
+    earlier = BacktestCheckpoint.from_dict(document)
+
     upgraded = _build(ResumableBuyer, values[:2500]).run_checkpointed(
         producer_fingerprint="p",
         generation_id="upgraded",
-        checkpoint=legacy,
-        expected_generation_id="legacy",
+        checkpoint=earlier,
+        expected_generation_id="earlier",
     )
-    assert upgraded.mode == "resume"
-    assert all(
-        item["validation"] == "warmup_boundary_v1"
-        for item in upgraded.checkpoint.to_dict()["evidence"]["analyzed"].values()
-    )
-    resumed_engine = _build(ResumableBuyer, values)
-    resumed = resumed_engine.run_checkpointed(
+    assert upgraded.mode == "fallback_full"
+    assert upgraded.reason == "analyzed_evidence_retired"
+    assert "analyzed" not in upgraded.checkpoint.to_dict()["evidence"]
+    resumed = _build(ResumableBuyer, values).run_checkpointed(
         producer_fingerprint="p",
         generation_id="final",
         checkpoint=upgraded.checkpoint,
@@ -347,8 +357,7 @@ def test_legacy_analyzed_evidence_resumes_then_upgrades_to_windowed_validation(m
     full = _build(ResumableBuyer, values).run_checkpointed(
         producer_fingerprint="p", generation_id="final"
     )
-    assert resumed.mode == "resume"
-    assert len(resumed_engine.data_provider.dataframes[("EXAMPLE/USDT", "1h")]) == 1100
+    assert resumed.mode == "resume", resumed.reason
     assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
     pd.testing.assert_frame_equal(resumed.equity, full.equity)
 
@@ -500,7 +509,7 @@ def test_prior_candle_revision_falls_back_but_leading_shortfall_resumes():
 
 
 @pytest.mark.parametrize("asynchronous", [False, True])
-@pytest.mark.parametrize("failure_phase", ["raw", "indicators"])
+@pytest.mark.parametrize("failure_phase", ["raw", "restore"])
 def test_revised_input_releases_failed_run_before_full_fallback(
     monkeypatch, asynchronous, failure_phase
 ):
@@ -510,14 +519,11 @@ def test_revised_input_releases_failed_run_before_full_fallback(
     import weakref
 
     from ohlryn.backtest.engine import Backtester
-
-    revision = 0
+    from ohlryn.backtest.engine.checkpoint import CheckpointError, CheckpointSession
 
     class RevisedBuyer(ResumableBuyer):
         async def calculate_indicators(self, pair, dataframe):
-            result = dataframe.copy()
-            result["revision"] = revision
-            return result
+            return dataframe.copy()
 
     first = _build(RevisedBuyer, [100, 101, 102, 103]).run_checkpointed(
         producer_fingerprint="p", generation_id="g1"
@@ -541,7 +547,6 @@ def test_revised_input_releases_failed_run_before_full_fallback(
                     for value in [
                         session,
                         *session.raw_frames.values(),
-                        *session.analyzed_frames.values(),
                         *self.data_provider.dataframes.values(),
                     ]
                 )
@@ -562,9 +567,16 @@ def test_revised_input_releases_failed_run_before_full_fallback(
     monkeypatch.setattr(Backtester, "run_async", observed_run)
     values = [100, 101, 102, 103, 104]
     if failure_phase == "raw":
+        # Found while scanning the old inputs, before anything is analyzed.
         values[2] = 102.5
+        expected = "restore_failed:data_or_indicator_revision"
     else:
-        revision = 1
+        # Found once indicators, the candle cache and the timeline exist.
+        def unrestorable(self, state):
+            raise CheckpointError("executor_state_fields")
+
+        monkeypatch.setattr(CheckpointSession, "_restore_state", unrestorable)
+        expected = "restore_failed:executor_state_fields"
     engine = _build(RevisedBuyer, values)
     kwargs = {
         "producer_fingerprint": "p",
@@ -579,8 +591,8 @@ def test_revised_input_releases_failed_run_before_full_fallback(
     )
     assert failed_run
     assert result.mode == "fallback_full"
-    assert result.reason == "restore_failed:data_or_indicator_revision"
-    monkeypatch.setattr(Backtester, "run_async", original)
+    assert result.reason == expected
+    monkeypatch.undo()
     full = _build(RevisedBuyer, values).run_checkpointed(
         producer_fingerprint="p", generation_id="g2"
     )
@@ -866,13 +878,56 @@ def test_internal_gap_runs_full_without_a_checkpoint_and_leaves_the_input_alone(
         checkpoint=first.checkpoint,
         expected_generation_id="a",
     )
+    # The hole is in the prefix the checkpoint pinned, so its digest names it.
     assert result.mode == "fallback_full"
-    assert "internal_candle_gap" in result.reason
+    assert "data_or_indicator_revision" in result.reason
     assert result.checkpoint is None
     trades, equity = gapped().run()
     assert [t.to_dict() for t in result.trades] == [t.to_dict() for t in trades]
     pd.testing.assert_frame_equal(result.equity, equity)
     assert first.checkpoint.to_dict() == before
+
+
+def test_a_resume_checks_only_the_candles_after_the_prefix_for_holes(monkeypatch):
+    from ohlryn.backtest.engine.checkpoint import CheckpointSession
+
+    values = [100.0] * 2600
+    first = _build(ResumableBuyer, values[:2400]).run_checkpointed(
+        producer_fingerprint="p", generation_id="a"
+    )
+    checked = []
+    original = CheckpointSession._validate_frame
+
+    def validate(self, frame, *args):
+        if self.saved:
+            checked.append(len(frame))
+        return original(self, frame, *args)
+
+    monkeypatch.setattr(CheckpointSession, "_validate_frame", validate)
+    resumed = _build(ResumableBuyer, values[:2500]).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=first.checkpoint,
+        expected_generation_id="a",
+    )
+    assert resumed.mode == "resume", resumed.reason
+    # Not the 2500-candle series: only the warmup window the run reads, which
+    # opens before the last pinned candle and runs through the 100 after it.
+    assert checked == [1100]
+
+    # A hole among the new candles, and one where they join the prefix.
+    for hole in (2450, 2400):
+        engine = _build(ResumableBuyer, values[:2500])
+        frame = engine.data_provider._frame
+        engine.data_provider._frame = frame.drop(frame.index[hole])
+        result = engine.run_checkpointed(
+            producer_fingerprint="p",
+            generation_id="b",
+            checkpoint=first.checkpoint,
+            expected_generation_id="a",
+        )
+        assert result.mode == "fallback_full", hole
+        assert "internal_candle_gap" in result.reason, hole
 
 
 def test_a_first_run_over_an_exchange_gap_publishes_without_a_checkpoint():
@@ -1473,27 +1528,6 @@ def test_warmup_execution_services_are_blocked_and_cause_full_fallback():
     )
     assert result.mode == "fallback_full"
     assert "warmup_side_effect" in result.reason
-
-
-def test_noncausal_analyzed_prefix_is_not_silently_resumed():
-    class FutureAware(ResumableBuyer):
-        async def calculate_indicators(self, pair, dataframe):
-            result = dataframe.copy()
-            result["future"] = result.close.iloc[-1]
-            return result
-
-    first = _build(FutureAware, [100.0, 101.0, 102.0]).run_checkpointed(
-        producer_fingerprint="p",
-        generation_id="a",
-    )
-    result = _build(FutureAware, [100.0, 101.0, 102.0, 103.0]).run_checkpointed(
-        producer_fingerprint="p",
-        generation_id="b",
-        checkpoint=first.checkpoint,
-        expected_generation_id="a",
-    )
-    assert result.mode == "fallback_full"
-    assert "data_or_indicator_revision" in result.reason
 
 
 def test_disappearing_active_series_cannot_return_successful_empty_resume():
@@ -2161,3 +2195,99 @@ def test_packed_checkpoint_preserves_frozen_dataclass_json_compatibility():
     assert values[:2] == [2**100, -(2**100)]
     assert struct.pack(">d", values[2]) == struct.pack(">d", -0.0)
     assert values[3] == "한글\ud800"
+
+
+def test_a_full_run_also_checkpoints_a_day_before_its_end_and_resuming_there_ends_where_it_did():
+    values = (100 + 5 * np.sin(np.arange(200) / 7)).tolist()
+
+    class CyclingBuyer(ResumableBuyer):
+        async def calculate_entry_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            result["enter_long"] = (result.index % 9 == 1).astype(int)
+            return result
+
+        async def calculate_exit_trend(self, pair, dataframe):
+            result = dataframe.copy()
+            result["exit_long"] = (result.index % 9 == 5).astype(int)
+            return result
+
+    full = _build(CyclingBuyer, values).run_checkpointed(
+        producer_fingerprint="p", generation_id="g", intermediate_checkpoint_lead=timedelta(days=1)
+    )
+    intermediate = full.intermediate_checkpoint
+    assert intermediate is not None
+    end = pd.Timestamp(full.checkpoint.processed_event_cursor.timestamp)
+    cursor = intermediate.processed_event_cursor
+    assert pd.Timestamp(cursor.timestamp) == end - pd.Timedelta(days=1)
+    assert cursor.ordinal == full.checkpoint.processed_event_cursor.ordinal - 24
+    # Trades close on both sides of the intermediate cursor.
+    closes = [pd.Timestamp(t.exit_date) for t in full.trades if t.exit_date]
+    assert any(c <= pd.Timestamp(cursor.timestamp) for c in closes)
+    assert any(c > pd.Timestamp(cursor.timestamp) for c in closes)
+
+    resumed = _build(CyclingBuyer, values).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="g",
+        checkpoint=intermediate,
+        expected_generation_id="g",
+    )
+    assert resumed.mode == "resume", resumed.reason
+    assert resumed.active_events == 24
+    assert resumed.intermediate_checkpoint is None
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def test_an_intermediate_checkpoint_is_made_only_by_a_full_run_that_reaches_it():
+    values = [100.0] * 60
+    lead = timedelta(days=1)
+    plain = _build(ResumableBuyer, values).run_checkpointed(
+        producer_fingerprint="p", generation_id="a"
+    )
+    assert plain.intermediate_checkpoint is None
+    short = _build(ResumableBuyer, values[:20]).run_checkpointed(
+        producer_fingerprint="p", generation_id="a", intermediate_checkpoint_lead=lead
+    )
+    assert short.checkpoint is not None
+    assert short.intermediate_checkpoint is None
+    uncaptured = _build(ResumableBuyer, values).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="a",
+        capture_checkpoint=False,
+        intermediate_checkpoint_lead=lead,
+    )
+    assert uncaptured.intermediate_checkpoint is None
+
+    # The resume replays 40 hourly events, more than a day past its cursor.
+    prefix = _build(ResumableBuyer, values[:20]).run_checkpointed(
+        producer_fingerprint="p", generation_id="a"
+    )
+    resumed = _build(ResumableBuyer, values).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=prefix.checkpoint,
+        expected_generation_id="a",
+        intermediate_checkpoint_lead=lead,
+    )
+    assert resumed.mode == "resume"
+    assert resumed.active_events == 40
+    assert resumed.intermediate_checkpoint is None
+
+    revised = list(values)
+    revised[5] = 101.0
+    fallback = _build(ResumableBuyer, revised).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="b",
+        checkpoint=prefix.checkpoint,
+        expected_generation_id="a",
+        intermediate_checkpoint_lead=lead,
+    )
+    assert fallback.mode == "fallback_full"
+    assert fallback.intermediate_checkpoint is not None
+
+    for wrong in (timedelta(0), -lead, 86400):
+        with pytest.raises(ValueError, match="intermediate_checkpoint_lead"):
+            _build(ResumableBuyer, values).run_checkpointed(
+                producer_fingerprint="p", generation_id="a", intermediate_checkpoint_lead=wrong
+            )

@@ -1,17 +1,18 @@
-"""Generation publication and weekly audits over Ohlryn's own checkpoint contract.
+"""Generation publication over Ohlryn's own checkpoint contract.
 
-Ported from Vector's ``scripts/reference_checkpoint.py``. The only change from
-that source is where the trade-MDD/equity-curve projection comes from: Vector
-imported it from ``vector_backtester.simulator``; here it comes from
-``ohlryn.application.reference.report_projection``, a thin projection over
-Ohlryn's own canonical report machinery with nothing Vector-specific in it.
-Every other rule -- the resume-disable latch, the weekly full-vs-resume parity
-audit, generation retention -- is unchanged.
+Ported from Vector's ``scripts/reference_checkpoint.py``. The trade-MDD and
+equity-curve projection comes from ``ohlryn.application.reference.
+report_projection``, a thin projection over Ohlryn's own canonical report
+machinery with nothing Vector-specific in it.
+
+A refresh resumes from the previous generation's checkpoint and publishes
+what it ran; it does not rerun anything to check itself. Whether a strategy's
+resume reproduces a full run is established when its candidate is built
+(``ohlryn.application.live.build_candidate``), not here.
 
 A strategy without its own checkpoint can still skip most of the replay: a
 refresh restarts from the flat point the previous one recorded and keeps what
-it published before it (``FlatRestart``). The same latch and weekly audit
-govern it, and its first use is audited too.
+it published before it (``FlatRestart``).
 """
 
 from __future__ import annotations
@@ -19,9 +20,8 @@ from __future__ import annotations
 import copy
 import gc
 import json
-import tempfile
 from dataclasses import dataclass, field, fields
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -29,7 +29,6 @@ from uuid import UUID, uuid4
 __all__ = [
     "FlatRestart",
     "ReferenceExecution",
-    "audit_due",
     "checkpoint_path",
     "execute_reference",
     "publish_generation",
@@ -52,11 +51,7 @@ class ReferenceExecution:
     warmup_events: int = 0
     warmup: tuple = ()
     engine_seconds: float = 0.0
-    last_audit_at: str | None = None
-    audit: dict | None = None
     flat_point: dict | None = None
-    # The producer whose flat-point restarts have matched a full run once.
-    flat_verified: str | None = None
 
 
 class _PackedReferenceExecution(ReferenceExecution):
@@ -133,19 +128,6 @@ def checkpoint_path(reference_path: Path, generation: str) -> Path:
 def refresh_metadata(artifact: dict | None) -> dict:
     value = (artifact or {}).get("refresh")
     return value if isinstance(value, dict) else {}
-
-
-def audit_due(artifact: dict | None, moment: datetime) -> bool:
-    if artifact is None:
-        return False
-    value = refresh_metadata(artifact).get("last_full_audit_at")
-    if value is None:
-        return True
-    try:
-        previous = datetime.fromisoformat(value)
-        return previous > moment or moment - previous >= timedelta(days=7)
-    except (ValueError, TypeError):
-        return True
 
 
 def _read_checkpoint(path: Path, checkpoint_format=None):
@@ -245,8 +227,8 @@ def run_flat_restart(
     """Replay from the flat point and append it to what was published before.
 
     The run loads its warmup before the flat point as any late-starting run
-    does; whether that reaches what the indicators read is what the audit
-    checks. The engine's own continuation is not kept -- it describes a run
+    does; whether that reaches what the indicators read is the strategy's
+    declared history to ensure. The engine's own continuation is not kept -- it describes a run
     that began at the flat point, not the published one.
     """
     import pandas as pd
@@ -290,8 +272,6 @@ def execute_reference(
     current,
     reference_path,
     reason,
-    moment,
-    write,
     flat_restart=None,
     flat_fallback=None,
     source_gaps=None,
@@ -300,30 +280,13 @@ def execute_reference(
     checkpoint = None
     expected = None
     fallback = None
-    policy_path = reference_path.with_name(
-        reference_path.name.removesuffix(".ref.json") + ".resume-policy.json"
-    )
-    disabled = False
-    disabled_reason = "resume_disabled:parity_mismatch"
-    if policy_path.exists():
-        try:
-            policy = json.loads(policy_path.read_text())
-            saved_producer = policy["producer_fingerprint"]
-            if type(saved_producer) is not str or len(saved_producer) != 64:
-                raise ValueError("invalid_policy_producer")
-            disabled = saved_producer == producer["fingerprint"]
-        except (OSError, ValueError, KeyError, TypeError):
-            # An unreadable safety latch must not silently enable resume.
-            disabled = True
-            disabled_reason = "resume_disabled:policy_invalid"
     compatible = current is not None and reason in {
         "FULL_DUE",
         "FULL_INPUT_CHANGED",
         "RESUME_DUE",
         "RESUME_INPUT_CHANGED",
-        "AUDIT_DUE",
     }
-    if compatible and not disabled and flat_restart is None:
+    if compatible and flat_restart is None:
         expected = refresh_metadata(current).get("generation_id")
         if refresh_metadata(current).get("checkpoint_available") is not False:
             try:
@@ -333,8 +296,6 @@ def execute_reference(
                 )
             except (OSError, ValueError, TypeError, AttributeError) as error:
                 fallback = f"checkpoint_unavailable:{type(error).__name__}"
-    # Every run below gets the venue's holes: the weekly audit compares the
-    # resumed continuation with the full run's, which must be allowed one too.
     kwargs = {
         "config_root": config_root,
         "data_dir": data_dir,
@@ -342,9 +303,7 @@ def execute_reference(
         "generation": generation,
         "source_gaps": source_gaps,
     }
-    if disabled:
-        kwargs["capture_checkpoint"] = False
-    if flat_restart is not None and not disabled:
+    if flat_restart is not None:
         result = run_flat_restart(flat_restart, **kwargs)
     else:
         result = run_checkpointed(
@@ -355,72 +314,10 @@ def execute_reference(
         fallback = "cohort_revision"
     if fallback:
         result.state, result.reason = "FALLBACK_FULL_SUCCESS", fallback
-    elif disabled:
-        result.reason = disabled_reason
     elif result.state == "FULL_SUCCESS" and flat_fallback:
         result.reason = flat_fallback
     elif result.state == "FULL_SUCCESS" and result.reason == "fresh":
         result.reason = reason
-    if disabled:
-        # Reason/state precedence is independent of whether this producer may
-        # consume a continuation, including a cohort revision under its latch.
-        result.checkpoint = None
-    verified = refresh_metadata(current).get("flat_restart_verified") == producer["fingerprint"]
-    result.flat_verified = producer["fingerprint"] if verified else None
-    flat = result.state == "FLAT_RESUME_SUCCESS"
-    result.last_audit_at = refresh_metadata(current).get("last_full_audit_at")
-    if result.state not in {"RESUME_SUCCESS", "FLAT_RESUME_SUCCESS"}:
-        result.last_audit_at = moment.isoformat()
-    elif audit_due(current, moment) or (flat and not verified):
-        # Preserve the exact canonical JSON on disk before allocating the full
-        # run. Only small audit metrics survive from the resumed result.
-        metrics = {
-            "resume_active_events": result.active_events,
-            "resume_warmup_events": result.warmup_events,
-            "resume_seconds": result.engine_seconds,
-        }
-        flat_verified = result.flat_verified
-        with tempfile.TemporaryFile(mode="w+t", encoding="utf-8") as parity_file:
-            for chunk in _parity_chunks(result, flat):
-                parity_file.write(chunk)
-            result = None
-            flat_restart = None
-            gc.collect()
-            full = run_checkpointed(spec, **kwargs)
-            parity_file.seek(0)
-            matched = _matches_parity(parity_file, full, flat)
-        full.audit = {
-            "matched": matched,
-            **metrics,
-            "full_active_events": full.active_events,
-            "full_warmup_events": full.warmup_events,
-            "full_seconds": full.engine_seconds,
-        }
-        full.engine_seconds += metrics["resume_seconds"]
-        full.last_audit_at = moment.isoformat()
-        full.state = "AUDIT_SUCCESS" if matched else "AUDIT_MISMATCH_FULL"
-        full.reason = "weekly_parity_match" if matched else "weekly_parity_mismatch"
-        full.flat_verified = flat_verified
-        if flat:
-            full.flat_verified = producer["fingerprint"] if matched else None
-            if not verified:
-                full.reason = (
-                    "flat_point_first_parity_match"
-                    if matched
-                    else "flat_point_first_parity_mismatch"
-                )
-        if not matched:
-            # Persist before publishing: a failed/crashed publish must not lose the latch.
-            write(
-                policy_path,
-                {
-                    "producer_fingerprint": producer["fingerprint"],
-                    "disabled_at": moment.isoformat(),
-                    "reason": "parity_mismatch",
-                },
-            )
-            full.checkpoint = None
-        result = full
     return result
 
 
@@ -477,38 +374,3 @@ def publish_generation(reference_path, artifact, result, current, *, write, writ
             except OSError as error:
                 # The reference already committed; retention can be retried next success.
                 print(f"checkpoint retention deferred: {path.name}: {error}", flush=True)
-
-
-def _parity_document(value, flat):
-    from ohlryn.backtest.engine import BacktestCheckpoint
-    from ohlryn.backtest.engine.checkpoint import _PackedBacktestCheckpoint
-
-    checkpoint = _checkpoint_payload(value) if not flat else None
-    if isinstance(checkpoint, _PackedBacktestCheckpoint):
-        checkpoint = checkpoint._document()
-        # Derived integrity bytes are validated when read. The audit compares
-        # all source values exactly, without rebuilding a legacy JSON checksum.
-        checkpoint.pop("checksum", None)
-    elif isinstance(checkpoint, BacktestCheckpoint):
-        checkpoint = checkpoint.to_dict()
-        checkpoint.pop("checksum", None)
-    return [value.trades, value.equity, value.mdd, value.flat_point if flat else checkpoint]
-
-
-def _matches_parity(stream, value, flat) -> bool:
-    # Compare all characters, including continuation state, without hashes or
-    # tolerances. Reading each encoded chunk also handles chunk boundaries.
-    for chunk in _parity_chunks(value, flat):
-        if stream.read(len(chunk)) != chunk:
-            return False
-    return stream.read(1) == ""
-
-
-def _parity_chunks(value, flat):
-    # json.dumps uses the C encoder. Python token generation makes large
-    # audits slower; only the file writes/reads need bounded chunks here.
-    contents = json.dumps(
-        _parity_document(value, flat), sort_keys=True, default=str, allow_nan=False
-    )
-    for offset in range(0, len(contents), 65536):
-        yield contents[offset : offset + 65536]

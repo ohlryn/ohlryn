@@ -124,6 +124,12 @@ def build_candidate_for_bot(
         raise LiveConfigError(f"bots.{bot.name}'s candidate build failed: {reason}") from exc
 
 
+def _declined_because(reason: str) -> str:
+    """``strategy_state_mutated`` or ``internal_candle_gap``, without the details."""
+    parts = reason.split(":")
+    return parts[1] if parts[0] == "checkpoint_declined" and len(parts) > 1 else parts[0]
+
+
 def _build_candidate_for_bot(
     bot: BotDeployment,
     server: ServerSettings | None,
@@ -347,6 +353,41 @@ def _build_candidate_for_bot(
                 subprocess.run(backtest_command, check=True)
             run_directory = _only_run_directory(run_output)
             _require_backend(run_directory, provider)
+            # A reference refresh resumes from checkpoints without rerunning
+            # anything to check them; whether a resume reproduces the full run
+            # is settled here, on the same frozen data, with the Python engine
+            # the reference runs.
+            if progress:
+                progress.event({"activity": "Checking checkpoint resume", "status": "step"})
+            else:
+                print("candidate: checking checkpoint resume", file=sys.stderr, flush=True)
+            checked = subprocess.run(
+                [
+                    str(release / "bin" / "ohlryn"),
+                    "candidate-resume-check",
+                    "--config",
+                    str(release / "payload" / document_name),
+                    "--data",
+                    str(frozen_data),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            # A strategy without a checkpoint here is not checked. Most never
+            # make one; one held back by a hole in this machine's data may still
+            # resume on a host whose venue attests that hole, so name each.
+            unchecked = [
+                f"{outcome['strategy_id']} ({_declined_because(outcome['reason'])})"
+                for outcome in json.loads(checked.stdout)
+                if outcome["status"] == "skipped"
+            ]
+            if unchecked and not progress:
+                print(
+                    f"candidate: resume not checked for {', '.join(unchecked)}",
+                    file=sys.stderr,
+                    flush=True,
+                )
         else:
             if not progress:
                 print(
@@ -359,7 +400,10 @@ def _build_candidate_for_bot(
         if progress:
             progress.done(
                 3,
-                "Reused verified local run" if existing is not None else "Local backtest verified",
+                "Reused verified local run"
+                if existing is not None
+                else "Local backtest verified"
+                + (f"; resume not checked for {', '.join(unchecked)}" if unchecked else ""),
             )
             progress.start(4, "Verify target (no live change)" if server else "Local target")
 

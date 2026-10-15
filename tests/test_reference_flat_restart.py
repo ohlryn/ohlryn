@@ -119,52 +119,25 @@ def _published(artifact) -> str:
     )
 
 
-def test_a_restart_publishes_what_a_full_replay_would_and_is_audited_first(refresh):
+def test_a_restart_publishes_what_a_full_replay_would(refresh):
     _store(refresh.data_dir, 900)
-    first, _ = refresh(500)
+    first, artifact = refresh(500)
     assert first.state == "FULL_SUCCESS"
 
-    # Its first use runs both and publishes the full one.
-    second, artifact = refresh(524)
-    assert (second.state, second.reason) == ("AUDIT_SUCCESS", "flat_point_first_parity_match")
-    assert second.audit["matched"] is True
-    assert second.audit["resume_active_events"] < second.audit["full_active_events"]
-    assert artifact["refresh"]["flat_restart_verified"] == _PRODUCER["fingerprint"]
-
-    third, restarted = refresh(548)
+    restarted_once, _ = refresh(524)
+    restarted, published = refresh(548)
     full, replayed = refresh(548, reference="replayed")
-    assert third.state == "FLAT_RESUME_SUCCESS"
-    assert third.reason == f"flat_point:{artifact['refresh']['flat_point']['timestamp']}"
-    assert third.active_events < full.active_events
-    assert len(restarted["trades"]) > len(artifact["trades"])
-    assert _published(restarted) == _published(replayed)
-    assert restarted["data_start"] == replayed["data_start"]
-
-    # A week after the last full run the restart is checked against one again.
-    weekly, audited = refresh(524 + 7 * 24 + 1)
-    assert (weekly.state, weekly.reason) == ("AUDIT_SUCCESS", "weekly_parity_match")
-    assert audited["refresh"]["flat_restart_verified"] == _PRODUCER["fingerprint"]
-
-
-def test_a_warmup_shorter_than_the_indicators_is_caught_and_latched(refresh):
-    # A 1500-candle average, and a warmup of the engine's 1000-candle default.
-    _store(refresh.data_dir, 2100)
-    params = {"strategy_params": {"lookback": 1500, "stake_amount": 100.0}}
-    refresh(2000, **params)
-
-    caught, _ = refresh(2024, **params)
-    assert (caught.state, caught.reason) == (
-        "AUDIT_MISMATCH_FULL",
-        "flat_point_first_parity_mismatch",
-    )
-    policy = refresh.root / "reference" / "demo-momentum.resume-policy.json"
-    assert json.loads(policy.read_text())["producer_fingerprint"] == _PRODUCER["fingerprint"]
-
-    latched, _ = refresh(2048, **params)
-    assert (latched.state, latched.reason) == ("FULL_SUCCESS", "resume_disabled:parity_mismatch")
+    assert restarted_once.state == restarted.state == "FLAT_RESUME_SUCCESS"
+    assert restarted.active_events < full.active_events
+    assert len(published["trades"]) > len(artifact["trades"])
+    assert _published(published) == _published(replayed)
+    assert published["data_start"] == replayed["data_start"]
 
 
 def test_the_history_a_strategy_states_is_the_warmup_a_restart_loads(refresh):
+    # A 1500-candle average restarts from a flat point with the history the
+    # strategy states, not the engine's 1000-candle default, and so publishes
+    # what a replay would.
     _store(refresh.data_dir, 2100)
     params = {
         "strategy_params": {"lookback": 1500, "stake_amount": 100.0},
@@ -172,10 +145,12 @@ def test_the_history_a_strategy_states_is_the_warmup_a_restart_loads(refresh):
     }
     refresh(2000, **params)
 
-    matched, _ = refresh(2024, **params)
+    restarted, published = refresh(2024, **params)
+    _, replayed = refresh(2024, reference="replayed", **params)
 
-    assert (matched.state, matched.reason) == ("AUDIT_SUCCESS", "flat_point_first_parity_match")
-    assert matched.audit["resume_warmup_events"] >= 1600
+    assert restarted.state == "FLAT_RESUME_SUCCESS"
+    assert restarted.warmup_events >= 1600
+    assert _published(published) == _published(replayed)
 
 
 def _rewrite(refresh, change) -> None:
@@ -201,11 +176,6 @@ def _drop_the_flat_points_equity(artifact) -> None:
         for point in artifact["equity_curve"]
         if datetime.fromisoformat(point["timestamp"]) != datetime.fromisoformat(at)
     ]
-
-
-def _latch(refresh) -> None:
-    path = refresh.root / "reference" / "demo-momentum.resume-policy.json"
-    path.write_text(json.dumps({"producer_fingerprint": _PRODUCER["fingerprint"]}))
 
 
 @pytest.mark.parametrize(
@@ -244,7 +214,6 @@ def _latch(refresh) -> None:
             lambda refresh: _rewrite(refresh, _drop_the_flat_points_equity),
             "flat_point_invalid",
         ),
-        (_latch, "resume_disabled:parity_mismatch"),
     ],
     ids=[
         "history",
@@ -254,7 +223,6 @@ def _latch(refresh) -> None:
         "identity",
         "producer",
         "equity-curve",
-        "latch",
     ],
 )
 def test_a_refresh_that_cannot_restart_replays_everything_and_says_why(refresh, change, reason):

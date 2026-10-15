@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import gc
 import hashlib
+import inspect
 import json
 import sys
 import threading
@@ -56,7 +57,7 @@ def main():
     parser.add_argument("--bars", type=int, default=2400)
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument(
-        "--mode", choices=("full", "resume", "fallback", "audit", "refresh"), default="fallback"
+        "--mode", choices=("full", "resume", "fallback", "refresh"), default="fallback"
     )
     parser.add_argument("--output", type=Path)
     parser.add_argument("--strategies", type=int, default=1)
@@ -180,6 +181,8 @@ def main():
                 "refresh": {
                     "generation_id": generation,
                     "checkpoint_available": True,
+                    # A source root from before audits were removed would
+                    # otherwise rerun full to audit the resume being measured.
                     "last_full_audit_at": start.isoformat(),
                     "checkpoint_generations": [generation],
                 },
@@ -268,11 +271,13 @@ def main():
         except Exception:
             old_refs["session"] = [weakref.ref(session)]
             old_refs["raw"] = [weakref.ref(v) for v in session.raw_frames.values()]
-            old_refs["analyzed"] = [weakref.ref(v) for v in session.analyzed_frames.values()]
+            # Source roots from before the analyzed evidence was retired keep these.
+            analyzed = getattr(session, "analyzed_frames", {})
+            old_refs["analyzed"] = [weakref.ref(v) for v in analyzed.values()]
             old_refs["source"] = [weakref.ref(v) for v in self.data_provider.dataframes.values()]
             for key, frames in (
                 ("raw", session.raw_frames),
-                ("analyzed", session.analyzed_frames),
+                ("analyzed", analyzed),
                 ("source", self.data_provider.dataframes),
             ):
                 old_frame_bytes[key] = sum(
@@ -282,7 +287,10 @@ def main():
             while traceback:
                 if traceback.tb_frame.f_code.co_name == "run_async":
                     local = traceback.tb_frame.f_locals
-                    old_refs["cache"] = [weakref.ref(local["cache"])]
+                    # A revision found while scanning raw inputs fails before
+                    # the candle cache exists.
+                    if "cache" in local:
+                        old_refs["cache"] = [weakref.ref(local["cache"])]
                 traceback = traceback.tb_next
             raise
 
@@ -433,7 +441,11 @@ def main():
     else:
         data_version = args.data_version
         if data_version == "auto":
-            data_version = "original" if args.mode in {"resume", "audit"} else "revised"
+            data_version = "original" if args.mode == "resume" else "revised"
+        legacy = {}
+        if "moment" in inspect.signature(execute_reference).parameters:
+            # A source root from before audits were removed still asks for these.
+            legacy = {"moment": start, "write": atomic_json}
         result = execute_reference(
             load_backtest_spec(json.dumps(config)),
             config_root=root,
@@ -441,9 +453,8 @@ def main():
             producer={"fingerprint": "profile"},
             current=current,
             reference_path=reference,
-            reason="AUDIT_DUE" if args.mode == "audit" else "RESUME_DUE",
-            moment=start + timedelta(days=8) if args.mode == "audit" else start,
-            write=atomic_json,
+            reason="RESUME_DUE",
+            **legacy,
         )
         output_stem = args.output.stem if args.output else f"profile-{args.mode}"
         publish_arguments = {"write": atomic_json}

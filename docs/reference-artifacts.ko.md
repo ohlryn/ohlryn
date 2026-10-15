@@ -136,26 +136,22 @@ retention은 두 확장자를 모두 처리한다. 같은 generation의 형식�
 marker 발행 후 이전 형식을 정리한다. 정리 실패 시에도 marker가 올바른 파일을 선택한다.
 기존 JSON writer callback과 선택적 binary writer를 호환한다.
 
-`capture_checkpoint=True`가 엔진의 기존 기본 동작이다. Resume 금지 producer와
-continuation을 발행할 수 없는 flat suffix는 `False`로 캡처와 저장을 생략한다.
-Flat audit의 **full** 실행은 다음 refresh가 지원되는 resume으로 전환할 수 있으므로
-checkpoint를 캡처한다.
+`capture_checkpoint=True`가 엔진의 기존 기본 동작이다. continuation을 발행할 수 없는
+flat suffix는 `False`로 캡처와 저장을 생략한다.
 
-Weekly/최초 flat audit는 resume의 전체 canonical JSON을 임시 파일에 기록하고 객체를
-해제한 뒤 full을 실행한다. 거래·equity·MDD·continuation(flat은 flat point)의 모든
-문자를 허용 오차 없이 비교한다. 원본 값 전체를 비교하고 파일 integrity도 검증하므로
-파생값인 legacy checksum은 비교에서 제외한다. 빠른 C JSON encoder를 유지하므로
-audit projection에는 전체 JSON 문자열 할당이 남아 있다. Native capture·발행은
-이 projection을 사용하지 않는다. 불일치 latch는 발행 전에 기록하고, 새로 latch된 결과도
-쓸 수 없는 continuation을 저장하지 않는다.
+Refresh는 resume하고 실행한 결과를 발행한다. 스스로를 검증하려고 다시 실행하지
+않는다. 주간 full audit, 첫 재시작 audit, resume 금지 latch가 없다. 이전 버전이 쓴
+`*.resume-policy.json`은 읽지 않는다. 전략의 resume이 full 실행을 재현하는지는 후보를
+빌드할 때 한 번 검사한다([엔진 계약](backtest-engine.md#checkpoint-재개-python-엔진)
+참고). 서버 데이터에서 뒤늦게만 드러나는 차이는 잡지 않는다. reference는 매매 프로세스가
+아니라 대조 기록이므로 이 비용을 받아들인다. 제거한 audit는 Donchian 전략에서 refresh
+프로세스 peak를 약 1.1GiB에서 1.8~2.0GiB로 올렸고, 대부분 비교를 위해 두 결과를
+canonical JSON으로 projection하는 비용이었다. 아래 측정의 weekly audit 행은 제거 전
+그 비용을 기록한 것이다.
 
 Resume의 지표 준비는 timeframe별 선언 budget `required_history_bars`(선언이 없으면 1000)와
 새 봉만 사용한다. 기존 raw 입력 검증은 series별로 따로 scan하고 runtime에 필요한
-window만 보관한다. 저장한 `warmup_boundary_v1` digest로 cursor의 마지막 지표·신호
-행을 검증하고 불일치는 full로 돌아간다. 기존 analyzed 근거는 원래 전체 prefix 검증으로
-한 번 호환 재개한 뒤 업그레이드한다. 경계 검증은 미래 모든 거래의 일치를 증명하지
-않으므로 주간 exact full audit를 유지한다. 상세는
-[엔진 계약](backtest-engine.md#checkpoint-재개-python-엔진)을 따른다.
+window만 보관한다. 그 입력으로 전략이 계산한 값은 비교하지 않는다.
 
 [Warmup 범위 제한 측정](measurements/reference-checkpoint-warmup-2026-10-15.json)은
 파일 capture baseline `0ba32bc`과 범위 제한 resume을 같은 16종목×12,000봉으로
@@ -240,11 +236,12 @@ canonical checksum/audit JSON 비용은 남는다. 큰 traced 두 회차 모두 
 ```bash
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --prepare --bars 4000 --pairs 6
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode refresh --strategies 3 --output /tmp/ohlryn-memory-refresh3.json
-uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode audit --no-tracemalloc --output /tmp/ohlryn-memory-audit-time.json
 ```
 
 Refresh마다 다른 output stem으로 새 발행 디렉터리를 사용해 cadence skip을 막는다.
 같은 harness·frozen fixture의 `--source-root`를 추출한 baseline으로 바꿔 비교한다.
+Audit 시간 측정은 `--mode audit`로 했으며, 이 모드는 audit와 함께 harness에서 빠졌다.
+그 이전 revision의 harness로 다시 실행한다.
 
 ## 무포지션 시점
 
@@ -271,11 +268,6 @@ warmup(`required_history_bars`, 선언이 없으면 1000)을 먼저 읽는다. �
 `null`이거나 형식이 잘못됐거나, 30일보다 오래됐거나, 다른 producer·설정에서
 기록됐거나, 그 시점 또는 그 이전 저장 행이 바뀌었으면 전체를 다시 실행하고 사유를
 남긴다.
-
-producer마다 첫 재시작은 전체 실행도 함께 돌려 그 결과를 발행하고, 둘이 정확히
-같을 때만 `refresh.flat_restart_verified`를 기록한다. 그 뒤로는 기존 주간 감사가
-둘을 비교한다. 어느 쪽에서든 불일치하면 기존 resume-policy 잠금을 쓰고, 그 전략은
-producer가 바뀔 때까지 전체를 다시 실행한다.
 
 ## 동적 역사 유니버스
 

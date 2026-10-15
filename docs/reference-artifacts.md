@@ -152,28 +152,27 @@ Changing a generation's format removes its counterpart only after the reference
 marker commits; the marker still selects the right file if cleanup is deferred.
 The default JSON writer callback and optional binary writer remain compatible.
 
-`capture_checkpoint=True` preserves the engine's default. A disabled producer
-and a flat suffix that cannot publish its continuation use `False`, avoiding
-capture as well as saving. A flat audit's **full** run keeps capture enabled:
-its checkpoint may allow the next refresh to use supported resume.
+`capture_checkpoint=True` preserves the engine's default. A flat suffix, which
+cannot publish its continuation, uses `False`, avoiding capture as well as
+saving.
 
-A weekly/first-flat audit writes the resumed result's complete canonical JSON
-into a temporary file, releases its objects, then calculates full. Comparison
-checks every character of performance and continuation (or flat point), with no
-tolerance. The derived legacy checksum is omitted from this comparison because
-all source values are compared and file integrity was already validated. The
-fast C JSON encoder is retained; audit projection can still allocate a full JSON
-string. Native capture and publication do not use that projection. The mismatch latch still commits before publication,
-and a newly latched result does not save an unusable continuation.
+A refresh resumes and publishes what it ran. It reruns nothing to check
+itself: there is no weekly full audit, no first-restart audit and no
+resume-disable latch. A `*.resume-policy.json` an earlier version wrote is not
+read. Whether a strategy's resume reproduces its full run is checked once, when
+its candidate is built (see the
+[engine contract](backtest-engine.md#checkpoint-continuation-python-engine)); a
+divergence that shows up only later on host data is not caught, which is the
+accepted cost of a reference that is a comparison record, not a trading
+process. Those audits raised a refresh's process peak from about 1.1 GiB to
+1.8–2.0 GiB on the Donchian strategies, mostly from projecting both results to
+canonical JSON for the comparison. The weekly audit rows in the measurements
+below record that cost before the audit was removed.
 
 Resume indicator preparation uses each timeframe's declared history budget,
 `required_history_bars` (1000 where nothing is declared), plus new candles. Old raw-input validation
-scans series separately and retains only each required runtime window. A saved
-`warmup_boundary_v1` digest checks the last indicator/signal row at the cursor;
-a mismatch falls back to full. Older analyzed evidence keeps its original full
-prefix check once before upgrading. The boundary check is not a proof about all
-future trades: the weekly exact full audit remains required. See the
-[engine contract](backtest-engine.md#checkpoint-continuation-python-engine).
+scans series separately and retains only each required runtime window. What
+the strategies computed from those inputs is not compared.
 
 The [bounded warmup measurement](measurements/reference-checkpoint-warmup-2026-10-15.json)
 compares file-capture baseline `0ba32bc` with bounded resume, using the same
@@ -269,12 +268,13 @@ beyond this serialization change.
 ```bash
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --prepare --bars 4000 --pairs 6
 uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode refresh --strategies 3 --output /tmp/ohlryn-memory-refresh3.json
-uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_reference_memory.py --source-root . --fixture /tmp/ohlryn-memory-followup --mode audit --no-tracemalloc --output /tmp/ohlryn-memory-audit-time.json
 ```
 
 Use a new output stem for each refresh run: its publication directory must be
 new to avoid cadence skips. Use the same harness and frozen fixture with
-`--source-root` pointing at an extracted baseline for comparison.
+`--source-root` pointing at an extracted baseline for comparison. The audit
+timing ran `--mode audit`, which left the harness with the audit itself; rerun
+it with the harness from a revision before that.
 
 ## Flat point
 
@@ -304,12 +304,6 @@ joined curve. The refresh logs `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp
 It replays everything instead, and says why, when the flat point is missing,
 `null`, malformed, more than 30 days old, recorded by another producer or under
 other settings, or when any stored row at or before it has changed.
-
-The first restart for a producer also runs the full replay and publishes that,
-recording `refresh.flat_restart_verified` only if the two match exactly. After
-that the existing weekly audit compares them. A mismatch either time writes the
-existing resume-policy latch, and that strategy replays in full until the
-producer changes.
 
 ## Dynamic historical universe
 

@@ -65,7 +65,11 @@ checking existing local data, the local backtest, verifying the target
 environment, and sealing the candidate. The local input check downloads
 nothing, and the remote target's data check and refresh run only after the
 local backtest succeeds. The remote stage neither runs a backtest on the server
-nor changes a live bot. On a TTY, detailed progress and sub-command messages
+nor changes a live bot. The local backtest stage also checks, with the Python
+engine the reference refresh runs, that each strategy resumed from a checkpoint
+a day before the end reproduces its full run; a strategy whose indicators read
+more history than it declares fails the build (`ohlryn candidate-resume-check`).
+On a TTY, detailed progress and sub-command messages
 appear beneath the current stage and are cleared when it finishes; completed
 stages and their durations remain. With output redirected, stage starts and
 completions and a bounded set of progress messages are written as new lines.

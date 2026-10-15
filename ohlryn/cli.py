@@ -586,6 +586,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     candidate_data.set_defaults(func=run_candidate_data_command)
 
+    candidate_resume = subcommands.add_parser(
+        "candidate-resume-check",
+        help="Check that each strategy's checkpoint resume reproduces its full run.",
+    )
+    candidate_resume.add_argument("--config", type=Path, required=True)
+    candidate_resume.add_argument("--data", type=Path, required=True)
+    candidate_resume.set_defaults(func=run_candidate_resume_check_command)
+
     prune_candidates = subcommands.add_parser(
         "prune-candidates",
         help="Delete local run artifacts for candidates no bot currently deploys.",
@@ -2943,6 +2951,26 @@ def run_candidate_data_command(args: argparse.Namespace) -> int:
         print(f"candidate-data error: {exc}", file=sys.stderr)
         return 2
     print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+def run_candidate_resume_check_command(args: argparse.Namespace) -> int:
+    """Each strategy's outcome as JSON on stdout; a mismatch fails the command."""
+
+    import json
+    from contextlib import redirect_stdout
+
+    from ohlryn.application.live.candidate_resume import check_candidate_resume
+
+    _route_diagnostics_to_stderr()
+    try:
+        # A strategy may print; only the outcome is this command's stdout.
+        with redirect_stdout(sys.stderr):
+            outcomes = check_candidate_resume(args.config, data_dir=args.data)
+    except _boundary_errors() + (ValueError, KeyError, TypeError) as exc:
+        print(f"candidate-resume-check error: {exc}", file=sys.stderr)
+        return 2
+    print(json.dumps(outcomes, sort_keys=True))
     return 0
 
 

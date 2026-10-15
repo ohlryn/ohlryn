@@ -16,6 +16,7 @@ import json
 import logging
 import math
 import time
+from bisect import bisect_right
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, dataclass, fields, is_dataclass
 from datetime import datetime, timedelta
@@ -507,6 +508,9 @@ class CheckpointRunResult:
     warmup: tuple[dict[str, Any], ...]
     elapsed_seconds: float
     flat_point: dict[str, Any] | None = None
+    # A full run's checkpoint at its last event ``intermediate_checkpoint_lead``
+    # before its end; see run_checkpointed_async.
+    intermediate_checkpoint: BacktestCheckpoint | None = None
 
 
 class FlatPointObserver:
@@ -619,12 +623,6 @@ def _frame_digest_with_hasher(frame, through):
     }, digest
 
 
-def _boundary_digest(frame, through):
-    stop = frame["date"].searchsorted(through, side="right")
-    prefix = frame.iloc[max(0, stop - 1) : stop]
-    return {**_frame_digest(prefix, through), "validation": "warmup_boundary_v1"}
-
-
 def _covered_through(through, primary, timeframe, primary_dates):
     """The last open time of ``timeframe`` a run had read by the cursor ``through``.
 
@@ -675,9 +673,12 @@ class CheckpointSession:
         expected_generation,
         source_gaps=None,
         capture_checkpoint=True,
+        intermediate_lead=None,
     ):
         self.engine = engine
         self.capture_checkpoint = capture_checkpoint
+        self.intermediate_lead = intermediate_lead
+        self.intermediate = None
         # (pair, timeframe) -> inclusive open-time spans the venue itself never
         # published. Only these may be missing from a series a checkpoint covers.
         self.source_gaps = _attested_gaps(source_gaps)
@@ -690,7 +691,6 @@ class CheckpointSession:
         self.warmup_events = 0
         self.warmup = []
         self.raw_frames = {}
-        self.analyzed_frames = {}
         self.reason = "fresh"
         self.windowed = False
         self.window_start = None
@@ -723,12 +723,13 @@ class CheckpointSession:
                 unsigned = {k: v for k, v in saved.items() if k != "checksum"}
                 if saved.get("checksum") != _payload_digest(unsigned):
                     raise CheckpointError("checkpoint_corrupt")
+            if "analyzed" in saved["evidence"]:
+                # Earlier checkpoints also digested the analyzed frames at the
+                # cursor. That digest is no longer evidence; see restore().
+                raise CheckpointError("analyzed_evidence_retired")
             self.saved = saved
             self.reason = "compatible_checkpoint"
-            self.windowed = all(
-                value.get("validation") == "warmup_boundary_v1"
-                for value in saved["evidence"]["analyzed"].values()
-            )
+            self.windowed = True
 
     def _prepare_resume_window(self):
         """Validate old raw inputs one series at a time, then retain only warmup."""
@@ -757,9 +758,9 @@ class CheckpointSession:
                 for timeframe, target in budget.items():
                     frame = reader.load_ohlcv_data(pair, timeframe)
                     key = _json([pair, sid, timeframe])
-                    dates = self._validate_frame(
-                        frame, key, pair, timeframe, engine.strategy_session_map[(pair, sid)]
-                    )
+                    dates = _utc(frame["date"])
+                    if dates.empty or not dates.is_monotonic_increasing or dates.duplicated().any():
+                        raise CheckpointDataError(f"invalid_candle_series:{key}")
                     if primary_dates is None:
                         # The budget names the primary timeframe first.
                         primary_dates = dates
@@ -768,6 +769,10 @@ class CheckpointSession:
                     evidence, hasher = _frame_digest_with_hasher(frame, covered)
                     if evidence != self.saved["evidence"]["candles"].get(key):
                         raise CheckpointError("restore_failed:data_or_indicator_revision")
+                    # No calendar or hole scan here: the digest just matched the
+                    # prefix the run that made the checkpoint had validated, and
+                    # prepare_frames scans the window this run reads, which opens
+                    # at or before the prefix's last candle and so covers the join.
                     self._prefix_evidence[key] = evidence
                     self._prefix_hashers[key] = hasher
                     history = dates[dates <= covered]
@@ -922,7 +927,7 @@ class CheckpointSession:
         finally:
             strategy.executor, strategy.repository = executor, repository
 
-    def evidence(self, through, *, legacy=False):
+    def evidence(self, through):
         through = pd.Timestamp(through)
         if through.tzinfo is None:
             through = through.tz_localize("UTC")
@@ -949,10 +954,6 @@ class CheckpointSession:
                 if len(appended)
                 else previous["last"],
             }
-        analyzed = {
-            k: _frame_digest(v, through) if legacy else _boundary_digest(v, through)
-            for k, v in self.analyzed_frames.items()
-        }
         funding = {}
         funded_pairs = {
             pair for pair in self.engine.pairs if self.engine.applies_funding_fee and ":" in pair
@@ -967,7 +968,7 @@ class CheckpointSession:
         for pair in sorted(funded_pairs):
             frame = self.engine.data_provider.load_funding_rate(pair)
             funding[pair] = _frame_digest(frame, through)
-        return {"candles": raw, "funding": funding, "analyzed": analyzed}
+        return {"candles": raw, "funding": funding}
 
     def _covered(self, key, through):
         pair, sid, timeframe = json.loads(key)
@@ -1008,25 +1009,30 @@ class CheckpointSession:
         saved = self.saved
         cursor = saved["processed_event_cursor"]
         index = cursor["ordinal"]
-        if self.windowed:
-            local = next(
-                (
-                    i
-                    for i, moment in enumerate(timestamps)
-                    if pd.Timestamp(moment)
-                    == pd.Timestamp(cursor["timestamp"]).tz_convert(pd.Timestamp(moment).tz)
-                ),
-                None,
-            )
-            if local is None or type(index) is not int or index < local:
-                raise CheckpointError("cursor_mismatch")
-            self.timeline_offset = index - local
-            index = local
+        local = next(
+            (
+                i
+                for i, moment in enumerate(timestamps)
+                if pd.Timestamp(moment)
+                == pd.Timestamp(cursor["timestamp"]).tz_convert(pd.Timestamp(moment).tz)
+            ),
+            None,
+        )
+        if local is None or type(index) is not int or index < local:
+            raise CheckpointError("cursor_mismatch")
+        self.timeline_offset = index - local
+        index = local
         if type(index) is not int or not 0 <= index < len(timestamps):
             raise CheckpointError("cursor_mismatch")
         if _json(self.cursor(timestamps, index)) != _json(cursor):
             raise CheckpointError("cursor_mismatch")
-        evidence = self.evidence(cursor["timestamp"], legacy=not self.windowed)
+        # What the strategies computed from those inputs is not compared. An
+        # indicator that carries where it started -- a rolling sum's rounding,
+        # an exponential average seeded within the warmup -- differs from the
+        # full run's in its last bits at the cursor, and that alone would send
+        # every resume full. Whether such a difference reaches a trade is what
+        # the caller's audits establish by comparing a resume with a full run.
+        evidence = self.evidence(cursor["timestamp"])
         if evidence != saved["evidence"]:
             raise CheckpointError("data_or_indicator_revision")
         # A source considered ended before the old cursor may become active in
@@ -1126,6 +1132,32 @@ class CheckpointSession:
         """
         if not self.capture_checkpoint:
             return
+        created, reason = self._checkpoint(timestamps, len(timestamps) - 1, scheduled)
+        if created is None:
+            self.reason = reason
+            logger.warning("backtest checkpoint declined reason=%s", reason)
+        self.created = created
+
+    def intermediate_index(self, timestamps):
+        """The event a full run also checkpoints at, or None.
+
+        It is the last event at or before ``intermediate_lead`` ahead of the
+        run's last, provided the run processes it and it is not the last. A
+        resume from there to the end can then be compared with this run.
+        """
+        if self.intermediate_lead is None or self.saved or not self.capture_checkpoint:
+            return None
+        index = bisect_right(timestamps, timestamps[-1] - self.intermediate_lead) - 1
+        return index if 0 < index < len(timestamps) - 1 else None
+
+    def capture_intermediate(self, timestamps, index, scheduled=None):
+        """Checkpoint the event at ``index`` as capture() would at the end."""
+        self.intermediate, reason = self._checkpoint(timestamps, index, scheduled)
+        if self.intermediate is None:
+            logger.warning("backtest intermediate checkpoint declined reason=%s", reason)
+
+    def _checkpoint(self, timestamps, index, scheduled):
+        """The checkpoint at ``index``, or None and the reason there is none."""
         mutated = []
         for strategy, started in zip(self.engine.strategies, self.started_state, strict=True):
             installed = (scheduled or {}).get(id(strategy), {})
@@ -1138,18 +1170,14 @@ class CheckpointSession:
                 if not _same(getattr(strategy, key), value)
             ]
         if mutated:
-            self.reason = f"strategy_state_mutated:{','.join(sorted(set(mutated)))}"
-            logger.warning("backtest checkpoint declined reason=%s", self.reason)
-            return
+            return None, f"strategy_state_mutated:{','.join(sorted(set(mutated)))}"
         try:
             state = self._state()
         except Exception as exc:
-            self.reason = ":".join(
+            return None, ":".join(
                 filter(None, ("checkpoint_unavailable", type(exc).__name__, str(exc)))
             )
-            logger.warning("backtest checkpoint declined reason=%s", self.reason)
-            return
-        cursor = self.cursor(timestamps, len(timestamps) - 1)
+        cursor = self.cursor(timestamps, index)
         payload = {
             "producer_fingerprint": self.producer,
             "identity": self.identity,
@@ -1185,10 +1213,8 @@ class CheckpointSession:
             raise
         except Exception as exc:
             # Unsupported state still permits a full result without continuation.
-            self.reason = f"checkpoint_unavailable:{type(exc).__name__}:{exc}"
-            logger.warning("backtest checkpoint declined reason=%s", self.reason)
-            return
-        self.created = _PackedBacktestCheckpoint._from_snapshot(snapshot)
+            return None, f"checkpoint_unavailable:{type(exc).__name__}:{exc}"
+        return _PackedBacktestCheckpoint._from_snapshot(snapshot), None
 
 
 def _same(left: Any, right: Any) -> bool:
@@ -1217,6 +1243,7 @@ async def run_checkpointed_async(
     expected_generation_id=None,
     source_gaps=None,
     capture_checkpoint=True,
+    intermediate_checkpoint_lead=None,
 ):
     """Attempt resume, rebuilding a fresh engine on validation/restore failure.
 
@@ -1232,12 +1259,24 @@ async def run_checkpointed_async(
     decide only whether one may be made, and what the run did with the data is
     pinned by the evidence digests, which a filled or revised hole changes.
 
+    ``intermediate_checkpoint_lead``, a positive ``timedelta``, has a full run
+    (a fallback included) also checkpoint its last event at or before that
+    long ahead of its end, returned as ``intermediate_checkpoint``. A resume
+    from it over the same inputs should end exactly where the full run did;
+    comparing the two is the caller's audit. A resume makes none, nor does a
+    run too short to have such an event or one that declines to checkpoint.
+
     Exceptions during active simulation propagate; callers must preserve their
     previous successful publication. No file or external write occurs here.
     """
     for value in (producer_fingerprint, generation_id):
         if type(value) is not str or not value.strip():
             raise ValueError("producer_fingerprint and generation_id must be non-empty strings")
+    if intermediate_checkpoint_lead is not None and (
+        not isinstance(intermediate_checkpoint_lead, timedelta)
+        or intermediate_checkpoint_lead <= timedelta(0)
+    ):
+        raise ValueError("intermediate_checkpoint_lead must be a positive timedelta")
     if getattr(engine, "_has_run", False):
         raise ValueError("checkpoint execution requires a fresh engine")
     started = time.monotonic()
@@ -1254,6 +1293,7 @@ async def run_checkpointed_async(
                 expected_generation_id,
                 source_gaps,
                 capture_checkpoint,
+                intermediate_checkpoint_lead,
             )
         except Exception as exc:
             if checkpoint is None:
@@ -1284,7 +1324,14 @@ async def run_checkpointed_async(
         fresh = None
         gc.collect()
         session = CheckpointSession(
-            engine, producer_fingerprint, generation_id, None, None, source_gaps, capture_checkpoint
+            engine,
+            producer_fingerprint,
+            generation_id,
+            None,
+            None,
+            source_gaps,
+            capture_checkpoint,
+            intermediate_checkpoint_lead,
         )
         flat_points = FlatPointObserver(engine)
         trades, equity = await engine.run_async(
@@ -1309,4 +1356,5 @@ async def run_checkpointed_async(
         tuple(session.warmup),
         time.monotonic() - started,
         flat_points.point(),
+        session.intermediate,
     )
