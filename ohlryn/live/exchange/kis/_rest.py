@@ -553,9 +553,19 @@ class KisUsStockClient(IExchange):
         return instrument.price_decimals if instrument else None
 
     def round_price(self, symbol: str, price: float) -> str:
+        """The order price as KIS accepts it: cents from a dollar up.
+
+        The master's precision is four places for nearly every listing, which
+        is how it quotes, not what it takes: an order at a dollar or more with
+        more than two places is refused (APTR0057). Below a dollar the
+        published places stand.
+        """
+
         decimals = self.get_price_precision(symbol)
         if decimals is None:
             raise ValueError(f"kis publishes no price precision for {symbol}")
+        if price >= 1:
+            decimals = min(decimals, 2)
         exponent = Decimal(1).scaleb(-decimals)
         return str(Decimal(str(price)).quantize(exponent, rounding=ROUND_HALF_UP))
 

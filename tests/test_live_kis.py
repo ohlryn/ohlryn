@@ -171,6 +171,20 @@ async def test_rounding_uses_the_published_constraints() -> None:
     assert connector.round_amount("AAPL", 3.9) == "3"
 
 
+async def test_an_order_price_of_a_dollar_or_more_goes_out_in_cents() -> None:
+    # The master's float_position is 4 for 12,850 of 12,851 US listings
+    # (measured 2026-10-15): a display precision, not the order tick. KIS
+    # refused a TQQQ limit at four places with APTR0057 ("1$이상 소수점
+    # 2자리까지만 가능") at the open of a live rehearsal.
+    session = FakeKisSession(instruments=(("TQQQ", "4", "1"), ("PENNY", "4", "1")))
+    connector, _ = await initialized_client(session)
+
+    assert connector.round_price("TQQQ", 74.18537) == "74.19"
+    assert connector.round_price("TQQQ", 1.0) == "1.00"
+    # Below a dollar the published four places still apply (SEC Rule 612).
+    assert connector.round_price("PENNY", 0.51237) == "0.5124"
+
+
 async def test_rounding_refuses_when_the_venue_published_nothing() -> None:
     connector, _ = await initialized_client()
 
