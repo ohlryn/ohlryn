@@ -36,6 +36,7 @@ from ohlryn.data.sources.tabular import (
     load_local_feather_candle_window,
     load_local_tabular_candle_frame,
 )
+from ohlryn.signal_inputs import SignalCandles
 
 logger = logging.getLogger(__name__)
 
@@ -298,14 +299,22 @@ class StoreAuxiliaryReads:
     store: LocalCandleStore
     dividend_symbols: frozenset[str]
     macro_series: frozenset[str]
+    #: The strategy's signal inputs. A declared dividend symbol among them is
+    #: read from that input's market and source, as a backtest reads it.
+    signal_inputs: tuple[SignalCandles, ...] = ()
 
     def dividends(self, symbol: str) -> Any:
         from ohlryn.backtest.engine.data import MissingSeriesError
         from ohlryn.data.equity_store import load_dividend_history
+        from ohlryn.data.signal_inputs import signal_data_sources
 
-        history, receipt = load_dividend_history(
-            self.store.directory, self.store.exchange, symbol, self.store.sources
+        signal = next((d for d in self.signal_inputs if symbol in d.symbols), None)
+        market, sources = (
+            (self.store.exchange, self.store.sources)
+            if signal is None
+            else (signal.exchange, signal_data_sources(signal))
         )
+        history, receipt = load_dividend_history(self.store.directory, market, symbol, sources)
         if not receipt.layers:
             raise MissingSeriesError(
                 f"dividends for {symbol} were asked for and the store has no file for them "

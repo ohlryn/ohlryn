@@ -50,6 +50,8 @@ from ohlryn.data.equity_store import (
     load_adjusted_bars,
     load_dividend_history,
 )
+from ohlryn.data.signal_inputs import SignalData, StoredSignalCandles, signal_data_sources
+from ohlryn.signal_inputs import SignalCandles
 from ohlryn.strategy import StrategyDataView
 from ohlryn.strategy.services import DataProvider as StrategyDataReads
 
@@ -799,6 +801,9 @@ class HistoricalDataSource:
         # What each source-layered view was read from, by "SYMBOL:segment",
         # for the run manifest to say which sources a run used.
         self.input_receipts: dict[str, dict[str, Any]] = {}
+        # The signal candles every strategy of the run reads, recording what
+        # each was read from beside the other layered views.
+        self.signal_candles = StoredSignalCandles(self._data_dir, receipts=self.input_receipts)
         self._dividends: dict[str, DividendHistory] = {}
         self._macro: dict[tuple[str, str], Any] = {}
         # A present input with zero visible rows is different from a missing
@@ -901,24 +906,43 @@ class HistoricalDataSource:
         self._canonical_ohlcv_frames[key] = weakref.ref(dataframe)
         return dataframe
 
-    def load_dividends(self, symbol: str, *, exchange: str | None = None) -> DividendHistory:
+    def load_dividends(
+        self, symbol: str, *, exchange: str | None = None, signal: SignalCandles | None = None
+    ) -> DividendHistory:
         """Every stored version of ``symbol``'s cash dividends, merged across sources.
 
         A symbol no layer holds is refused rather than answered empty: an empty
         history is a symbol that paid nothing, which is a different fact.
+
+        A symbol the strategy reads as a signal input (``signal``) is read where
+        that input is: its market, and its source as the main one -- not the
+        run's own market and sources, which may be a venue with no dividends.
         """
 
-        if symbol in self._dividends:
-            return self._dividends[symbol]
-        market = exchange or self.pair_market_map.get(symbol, (self.market_type, self.exchange))[1]
-        history, receipt = load_dividend_history(self._data_dir, market, symbol, self.data_sources)
+        key = (
+            symbol
+            if signal is None
+            else f"signal:{signal.exchange}:{signal.source}:{symbol}:dividends"
+        )
+        if key in self._dividends:
+            return self._dividends[key]
+        if signal is None:
+            market = (
+                exchange or self.pair_market_map.get(symbol, (self.market_type, self.exchange))[1]
+            )
+            sources = self.data_sources
+        else:
+            market, sources = signal.exchange, signal_data_sources(signal)
+        history, receipt = load_dividend_history(self._data_dir, market, symbol, sources)
         if not receipt.layers:
             raise MissingSeriesError(
                 f"dividends for {symbol} were asked for and this run has no file for them "
                 f"in any source under {self._data_dir}"
             )
-        self.input_receipts[f"{symbol}:dividends"] = receipt.to_payload()
-        self._dividends[symbol] = history
+        self.input_receipts[key if signal is not None else f"{symbol}:dividends"] = (
+            receipt.to_payload()
+        )
+        self._dividends[key] = history
         return history
 
     def load_macro_series(self, series_id: str) -> MacroSeriesFrame:
@@ -1098,10 +1122,15 @@ class StrategyDataProxy:
         timeframes: tuple[str, ...] | None = None,
         dividends: tuple[str, ...] = (),
         macro: tuple[str, ...] = (),
+        signal_inputs: tuple[SignalCandles, ...] = (),
     ) -> None:
         self._delegate = delegate
         self._source = source
         self._macro = frozenset(macro)
+        # Each signal input symbol's declaration: where its dividends are read.
+        self._signal_inputs = {
+            symbol: declared for declared in signal_inputs for symbol in declared.symbols
+        }
         # The dividends the strategy declared: the ones a live run's reference
         # keeps current, so the only ones a simulation may read.
         self._dividends = frozenset(dividends)
@@ -1115,6 +1144,8 @@ class StrategyDataProxy:
             self._reader,
             clock=lambda: _LATEST_UTC if self._market_time is None else self._market_time,
             timeframes=timeframes,
+            signal_inputs=signal_inputs,
+            signal_reader=getattr(delegate, "signal_candles", None),
         )
         self._raw_keys: set[tuple[str, str]] = set()
         self._resume_windows: dict[tuple[str, str], tuple[datetime, int]] = {}
@@ -1148,6 +1179,12 @@ class StrategyDataProxy:
     @property
     def exchange(self) -> str:
         return self._source[1] if self._source is not None else self._delegate.exchange
+
+    @property
+    def signal_data(self) -> SignalData:
+        """The declared signal inputs, read as of the engine's active candle."""
+
+        return self._view.signal_data
 
     def _set_market_time(self, current_time: datetime) -> None:
         """Bound subsequent strategy reads to the engine's active candle."""
@@ -1213,6 +1250,12 @@ class StrategyDataProxy:
         self._require_source(pair)
         return self._delegate.load_oi_data(pair, timeframe)
 
+    @property
+    def declared_macro(self) -> frozenset[str]:
+        """The macro series this strategy declared, which a decision needs observed."""
+
+        return self._macro
+
     def load_macro_series(self, series_id: str) -> MacroSeriesFrame:
         """The declared macro series; read it as of a moment with ``visible_through``.
 
@@ -1244,8 +1287,15 @@ class StrategyDataProxy:
                 f"dividends for {symbol} were not declared; add {symbol!r} to the strategy's "
                 "dividends so a live run keeps them current too"
             )
+        signal = self._signal_inputs.get(symbol)
+        if signal is not None:
+            history = self._delegate.load_dividends(symbol, signal=signal)
+            return history.known_by(self._market_time, include_unattested=include_unattested)
         if self.market_type is not MarketType.STOCK:
-            raise ValueError("dividends are read for a stock strategy's market")
+            raise ValueError(
+                "dividends are read for a stock strategy's market, or for a symbol it reads "
+                "as a signal input"
+            )
         history = self._delegate.load_dividends(symbol, exchange=self.exchange)
         return history.known_by(self._market_time, include_unattested=include_unattested)
 

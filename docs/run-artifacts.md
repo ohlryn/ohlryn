@@ -33,7 +33,9 @@ A run that reads source-layered stock data or declared dividends records the
 optional `input_sources` map, keyed by `SYMBOL:segment` (`AAPL:1d`,
 `SPY:dividends`): the main source, each stored layer's path, sha256 and the rows
 it contributed, what filling layers disagreed about, and how bars were adjusted.
-A run that reads neither writes no such key. See
+A strategy's signal inputs are recorded the same way under
+`signal:{exchange}:{source}:{SYMBOL}:{timeframe}` (`signal:us:eodhd:SPY:1d`). A run that reads none of
+these writes no such key. See
 [Storage by source](guide/data.md#storage-by-source-and-the-one-view-a-run-reads).
 
 Fingerprint-map keys are exact trimmed UTF-8 strings of at most 4096 encoded

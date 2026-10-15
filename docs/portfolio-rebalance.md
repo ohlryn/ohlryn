@@ -259,6 +259,12 @@ invalidate the original decision. `additional_data=((instrument, timeframe), ...
 exposes declared auxiliary candles in `context.additional_data` and fingerprints
 them too. The runtime provider must supply these inputs; missing auxiliary data fails
 admission. The interface does not silently acquire undeclared external sources.
+Declared signal inputs -- closed candles of symbols the strategy reads and does
+not trade, from another market's store -- arrive as `context.signal_data`, read as
+of `data_through`. The engine checks every declared symbol before
+`compute_target` and decides nothing while one lacks its expected session; a
+weight given to a signal input is refused. See
+[Signal inputs](guide/data.md#signal-inputs-deciding-on-data-the-venue-does-not-quote).
 Return optional diagnostics and business state as finite JSON values; the engine
 owns hashing, caching, persistence and recovery. For example, a variable-count,
 unequal-weight momentum strategy can be written as follows:

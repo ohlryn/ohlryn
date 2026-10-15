@@ -324,6 +324,7 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `informative_timeframes` | 라이브·Python/Rust 백테스트·후보 검증·Reference가 함께 읽는 보조 봉. 각 frame의 선언된 history budget으로 갱신된다 |
 | `dividends` | 전략이 읽을 현금배당의 종목(거래하지 않아도 됨). `self.dp.load_dividends(symbol)`로 읽으며 판단 시점으로 제한된다. 이력을 봇의 키로 읽는 거래소(KIS)의 레퍼런스 갱신이 `stocks/us/dividends/`에 보관하거나([KIS 봇이 잇는 미국 주식 이력](data.md#kis-봇이-잇는-미국-주식-이력)), `data.sources`가 정한 출처 층에 둔다([출처별 저장](data.md#출처별-저장과-하나로-합친-읽기)) |
 | `macro` | 전략이 읽는 발표 매크로 시리즈. `SOURCE:CODE:CADENCE`(`FRED:UNRATE:1mo`)로 적고 `self.dp.load_macro_series(...)`로 읽는다. `ohlryn download --config`와 봇의 레퍼런스 갱신이 최신으로 유지하며, 배포에는 봇 환경 파일에 그 원천의 키(`FRED_API_KEY`)가 있어야 한다 |
+| `signal_inputs` | 다른 시장의 저장소에서 읽어 판단에 쓰는 데이터. 예: 펀드를 추종하는 선물의 판단에 쓰는 그 펀드의 일봉 종가. 데이터 디렉터리에서 읽고, 선언한 캘린더의 세션에 정렬하며, 거래하지 않습니다. 기대 세션이 없으면 판단을 보류합니다([신호 입력](data.md#신호-입력-거래소가-시세를-주지-않는-데이터로-판단하기)) |
 | `required_history_bars` | 전략이 판단 전에 읽는 마감 캔들 수. live 실행은 시작할 때 이만큼 받아오고, 데이터 시작보다 늦게 시작하는 백테스트는 적어도 이만큼 먼저 읽는다(timeframe 중 가장 깊은 시작점 기준). 0을 포함해 선언값 그대로 쓰며, 설정이 없으면 모든 timeframe이 기본 1000개를 받는다. scalar는 모든 선언 timeframe에 적용되고 map은 primary와 각 informative timeframe을 정확히 한 번 서술한다 |
 | `capital_weight` | 계정 지갑 잔고(미실현 손익 제외) 중 이 전략이 진입 크기 기준으로 쓰는 비율. run이 계정을 읽을 때마다(`stream_safety_net_seconds`, 기본 5분) 다시 반영된다 |
 | `live.safety_limits.max_notional` | 이 배포 상한을 넘는 노출 증가 주문을 거부한다 |

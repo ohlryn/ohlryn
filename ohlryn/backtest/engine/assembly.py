@@ -63,6 +63,11 @@ from ohlryn.backtest.spec import (
 from ohlryn.backtest.universe import resolve_historical_universe as _resolve_historical_universe
 from ohlryn.calendar import get_calendar
 from ohlryn.data.equity_store import DataSources, parse_data_sources
+from ohlryn.data.signal_inputs import (
+    SignalInputUnavailable,
+    ending_before,
+    missing_signal_bars,
+)
 from ohlryn.strategy import (
     DiagnosticStatus,
     IStrategy,
@@ -114,6 +119,9 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         "dividends",
         # The macro series it reads, refused when read undeclared.
         "macro",
+        # Closed candles of symbols it reads and does not trade, from a market
+        # store other than its own.
+        "signal_inputs",
         "margin",
         "safety_limits",
         "verified_run",
@@ -307,6 +315,24 @@ def build_engine(
     start, end = _run_window(
         data, strategy_runs, resolved_data_dir, exchange, market_type, data_sources
     )
+    for run in strategy_runs:
+        # Refused here rather than at each decision: a run whose signal inputs
+        # were never stored would otherwise hold every cycle and still succeed.
+        missing = missing_signal_bars(resolved_data_dir, run.signal_inputs)
+        if missing:
+            raise EngineAssemblyError(
+                f"strategy {run.strategy_id!r} declares signal inputs no source layer under "
+                f"{resolved_data_dir} holds bars for: {', '.join(missing)}"
+            )
+        try:
+            behind = ending_before(resolved_data_dir, run.signal_inputs, start)
+        except SignalInputUnavailable as exc:
+            raise EngineAssemblyError(f"strategy {run.strategy_id!r}: {exc}") from exc
+        if behind:
+            raise EngineAssemblyError(
+                f"strategy {run.strategy_id!r} reads signal inputs whose stored sessions end "
+                f"before the run starts at {start.isoformat()}: {', '.join(behind)}"
+            )
     resolved_runs: list[StrategyRun] = []
     for declaration, run in zip(payloads, strategy_runs, strict=True):
         try:
@@ -639,6 +665,7 @@ def _strategy_run(
         take_profit_placement=_placement(payload, "take_profit"),
         dividends=requirements.dividends,
         macro=requirements.macro,
+        signal_inputs=requirements.signal_inputs,
     )
 
 

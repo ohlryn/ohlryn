@@ -826,17 +826,22 @@ def load_adjusted_bars(
     *,
     start: datetime,
     end: datetime,
+    with_raw_close: bool = False,
 ) -> tuple[pd.DataFrame, ViewReceipt]:
     """The adjusted OHLCV a run walks for ``symbol``, and the receipt of what built it.
 
     Intraday bars take the factor of their calendar date from the daily view,
-    which is where the ledger's previous closes come from.
+    which is where the ledger's previous closes come from. ``with_raw_close``
+    keeps the close as traded under ``raw_close``: the factor of a bar folds in
+    every later ex-date the store holds, so a level such as a yield is read
+    from the raw close, not the adjusted one.
     """
 
     root = Path(data_dir)
     view, receipt = read_bar_view(root, market, symbol, timeframe, sources)
+    columns = [*_BAR_COLUMNS, "raw_close"] if with_raw_close else list(_BAR_COLUMNS)
     if view.empty:
-        return pd.DataFrame(columns=list(_BAR_COLUMNS)), receipt
+        return pd.DataFrame(columns=columns), receipt
     inputs: tuple[ViewReceipt, ...]
     if timeframe == "1d":
         factors, mode, inputs = daily_factors(root, market, symbol, sources, view)
@@ -863,10 +868,11 @@ def load_adjusted_bars(
             )
             inputs = (daily_receipt, *ledger)
     adjusted = view.copy()
+    adjusted["raw_close"] = adjusted["close"].to_numpy(dtype="float64")
     for column in ("open", "high", "low", "close"):
         adjusted[column] = adjusted[column].to_numpy(dtype="float64") * factors
     window = (adjusted["date"] >= pd.Timestamp(start)) & (adjusted["date"] <= pd.Timestamp(end))
-    adjusted = adjusted.loc[window, list(_BAR_COLUMNS)].reset_index(drop=True)
+    adjusted = adjusted.loc[window, columns].reset_index(drop=True)
     return adjusted, ViewReceipt(
         receipt.symbol,
         receipt.segment,

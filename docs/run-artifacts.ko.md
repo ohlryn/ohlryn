@@ -28,8 +28,9 @@ manifest는 **build 버전도 seed도 기록하지 않습니다.** 둘 다 이 �
 
 출처별 층 주식 데이터나 선언한 배당을 읽은 런은 선택 키 `input_sources`를 남깁니다.
 키는 `SYMBOL:segment`(`AAPL:1d`, `SPY:dividends`)입니다. main 출처, 층마다 경로·sha256·
-view에 넣은 행 수, 채운 층이 다르게 말한 내용, 조정 방식을 담습니다. 둘 다 읽지 않은
-런에는 이 키가 없습니다. [출처별 저장](guide/data.md#출처별-저장과-하나로-합친-읽기)을
+view에 넣은 행 수, 채운 층이 다르게 말한 내용, 조정 방식을 담습니다. 전략의 신호 입력도
+같은 방식으로 `signal:{exchange}:{source}:{SYMBOL}:{timeframe}`(`signal:us:eodhd:SPY:1d`) 키에 남깁니다.
+이 중 아무것도 읽지 않은 런에는 이 키가 없습니다. [출처별 저장](guide/data.md#출처별-저장과-하나로-합친-읽기)을
 보세요.
 
 지문 맵의 키는 인코딩 4096바이트 이하의 정확히 trim된 UTF-8 문자열이고, 값은

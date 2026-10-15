@@ -293,6 +293,112 @@ merged result is published atomically as parquet and the feather file is then re
 two different statements never sit side by side. That rule applies once exchange candle
 downloads write parquet; until then they write feather.
 
+## Signal inputs: deciding on data the venue does not quote
+
+A strategy trades what its bot's venue quotes, and every order and fill stays
+there. What it decides *on* can come from another market's store: a crypto
+future that tracks a fund can be rebalanced on the fund's daily closes. That
+data is declared on the strategy as `signal_inputs`.
+
+```jsonc
+"signal_inputs": [
+  {"kind": "candles", "exchange": "us", "source": "eodhd", "delivery": "closed",
+   "timeframe": "1d", "calendar": "nyse_rth", "symbols": ["SPY", "TLT", "GLD"]}
+]
+```
+
+| Field | Meaning |
+|---|---|
+| `kind` | `candles`. `series` is reserved and refused until series are delivered |
+| `exchange` | The market store read, named as `data.exchange` names it: `us` |
+| `source` | The input's main source. Its layer is read first and only the dates it lacks are filled from the others ([Storage by source](#storage-by-source-and-the-one-view-a-run-reads)). The run's `data.sources` does not apply to signal inputs |
+| `delivery` | `closed`: values read from the store once their session has closed. `live` (streamed) is reserved and refused |
+| `timeframe` | `1d`: one bar per session |
+| `calendar` | `nyse_rth`: the sessions the bars are aligned to |
+| `symbols` | Tickers read. A ticker appears in one entry only. They are not instruments, and a target weight on one is refused |
+
+A backtest, candidate verification, `live doctor` and a live run read the
+declaration with the same parser, so a declaration outside what is delivered is
+refused with the same message in each.
+
+**Aligned to sessions.** Sources stamp the same daily bar differently -- a
+research vendor at 00:00 UTC of the session date, a broker at 00:00 New York
+time -- and the source-layered view can hold both. Each bar is put on the one
+session its interval overlaps, and a strategy reads frames indexed by the
+session's date at 00:00 UTC with `open`, `high`, `low`, `close`, `volume` and
+`raw_close`. A bar on no session (a weekend placeholder) is left out; a bar
+overlapping two sessions, or two bars on one session, is refused.
+
+**Adjusted prices, and the close as traded.** `open`, `high`, `low` and `close` are
+[adjusted](#adjustment-is-rebuilt-from-corporate-actions) for every split and dividend the
+store holds, those after the decision included. A ratio of two closes is so a total return,
+the same whenever it is read; a close's level is not. A backtest's store holds the dividends
+after its decision and a live one's does not yet, so a level computed from `close` differs
+between them. Read a level -- a dividend yield, a price threshold -- from `raw_close`, the
+session's close as traded.
+
+**What a moment sees.** A closed value is known at its session's close. A read
+at a decision moment sees the sessions closed by then and expects the last one
+the calendar closed. When the store does not hold it, the read is refused with
+`SignalInputUnavailable` rather than answered with an older session.
+
+- A portfolio strategy reads `context.signal_data` in `compute_target`, as of
+  the cycle's `data_through`. Before asking, the engine checks every declared
+  symbol: when one is behind, no target is decided. A backtest logs the cycle
+  as incomplete; a live run reports the reason to the operator and asks again
+  at its next decision, so a refresh that lands late is picked up then. A
+  re-derived live request fingerprints the signal bars it was decided on.
+- Any strategy reads `self.dp.signal_data`. In a backtest's whole-history
+  analysis (`calculate_indicators`, run once over every candle) it returns every
+  stored session and expects none, as the candles are whole there too. To put
+  the values on candles without seeing ahead, use `aligned_to`: each candle gets
+  the session its close could see, and NaN where the store does not hold that
+  session -- the same rows a live run computing one candle at a time gets, once
+  its store holds each session.
+
+```python
+async def calculate_indicators(self, pair, dataframe):
+    spy = self.dp.signal_data.aligned_to(dataframe, "SPY", self.timeframe)
+    frame = dataframe.copy()
+    frame["spy_close"] = spy["close"].to_numpy()
+    return frame
+
+async def compute_target(self, context):  # a PortfolioStrategy
+    closes = context.signal_data.candles(["SPY", "TLT"])
+    momentum = {symbol: frame["close"].iloc[-1] / frame["close"].iloc[-22] - 1
+                for symbol, frame in closes.items()}
+```
+
+**Where they are read from.** The machine's data directory
+(`<OHLRYN_ROOT>/data`), whatever the bot's `data.exchange`. A backtest, a
+candidate or a live run whose declared symbol has no bars in any layer is
+refused before it starts, and a backtest whose stored sessions end before its
+window begins is refused too. Files are read again when they change, so a store
+refreshed while a bot runs is seen at its next decision. Signal inputs are
+read, not downloaded: keep the store current before the decision time.
+
+A backtest has every session from its close. A live store has it only once the
+refresh lands, minutes to hours later, so a strategy that decides right after
+the close -- an hourly candle ending at it, a schedule anchored on it -- waits
+in live: a portfolio cycle is held (and reported as not started if the refresh
+lands after the strategy's rebalance window), and `aligned_to` reads NaN on that
+candle. Decide after the store is refreshed, such as at the next session's
+open, and the two modes agree.
+
+**Dividends of a signal input.** A symbol declared in both `signal_inputs` and `dividends`
+has its dividends read where the input is -- its market and its source as the main one -- with
+the same `self.dp.load_dividends(symbol)` and the same bound to the decision's moment, in a
+backtest and a live run alike. A crypto strategy can so compute a fund's yield from the
+fund's own dividends and its `raw_close`. Its other dividend symbols are read from its own market as
+before, which a crypto venue does not have.
+
+**What is recorded.** A run manifest records each symbol under `input_sources`
+as `signal:{exchange}:{source}:{SYMBOL}:{timeframe}` (main source, layer files, sha256), and a
+signal input's dividends as `signal:{exchange}:{source}:{SYMBOL}:dividends`.
+A candidate freezes the same layer files with its other inputs. The declaration
+is part of the release data fingerprint and of what the verified-run gate
+compares, so changing it asks for a new backtest.
+
 ## US equity history a KIS bot keeps
 
 > A KIS bot whose config names `data.sources` keeps source layers instead of what follows.
@@ -469,6 +575,11 @@ A strategy reads a declared series with `self.dp.load_macro_series("FRED:UNRATE:
 backtest and live alike. The result is a `MacroSeriesFrame`; read it as of a moment with
 `visible_through(t)`. An undeclared series cannot be read. `ohlryn doctor` says, for each
 declared source, whether its key was found and where -- never the key.
+
+A portfolio decision is held while a declared series has no observation published by the
+cycle's `data_through` -- a backtest logs the cycle as incomplete, a live run reports it and
+asks again at its next decision. How old the last observation may be depends on the series'
+release schedule, so that is the strategy's to judge from `visible_through`.
 
 ## All symbols for sampletrend
 

@@ -224,6 +224,7 @@ JSON Schema는 조합 호환성을 위해 strategy payload를 열어 둡니다. 
 | `class_name` | 예 | 공백이 아닌 문자열 | **실행 반영.** Workspace에서 선택할 정확한 `IStrategy` subclass |
 | `instruments` | 고정 cohort | 비어 있지 않은 array. 각 항목은 canonical bare id 문자열이거나 완전한 instrument 객체([Instruments](#instruments) 참고); 중복 id 불가 | **실행 반영.** 이 strategy instance가 거래하는 instrument |
 | `data` | 아니요 | 공백이 아닌 `exchange` 문자열 하나만 담은 object | **실행 반영.** 이 전략의 candle source를 재정의하며 생략 시 최상위 `data.exchange`를 상속합니다 |
+| `signal_inputs` | 아니요 | `{kind: "candles", exchange, source, delivery: "closed", timeframe: "1d", calendar: "nyse_rth", symbols}` 배열 | **실행 반영.** 다른 시장 저장소에서 읽고 거래하지 않는 종목의 마감 봉. `series`와 `live` 전달은 거부합니다. [신호 입력](guide/data.md#신호-입력-거래소가-시세를-주지-않는-데이터로-판단하기) |
 | `timeframe` | 예 | 양의 정수와 `m`, `h`, `d` 중 하나의 조합, 최대 `7d` | **실행 반영.** 배정된 각 instrument에서 요청할 candle frame |
 | `strategy_params` | 아니요 | object 또는 `null`; 생략/`null`이면 class default 사용 | **전략 소유.** 이름은 callable이 아닌 public class attribute여야 하고 값은 default의 넓은 타입과 맞아야 합니다 |
 | `pair_params` | 아니요 | 이 strategy의 instrument ID를 key로 하고 각 값이 object인 object 또는 `null` | **전략 소유.** `strategy_params`와 같은 규칙으로 검사하는 instrument별 override이며 생략/`null`이면 없습니다 |

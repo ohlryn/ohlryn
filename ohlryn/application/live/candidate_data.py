@@ -128,6 +128,38 @@ def _requirements(
     return sorted(candles), funded, universes, fixed
 
 
+def _signal_files(document: dict, data_dir: Path) -> set[Path]:
+    """Every stored layer file the strategies' signal inputs are read from.
+
+    Frozen with the candles: the candidate backtest reads them from the
+    snapshot, and a changed file is a changed candidate input. Nothing is
+    downloaded here -- signal inputs come from stores this preparation does not
+    fill -- so a symbol with no stored bars is refused.
+    """
+
+    declared = [
+        inputs
+        for entry in document["strategies"]
+        for inputs in strategy_data_requirements(entry).signal_inputs
+    ]
+    if not declared:
+        # Imported only when there is something to read: this preparation runs
+        # without the numeric stack for every candidate that declares none.
+        return set()
+    from ohlryn.data.signal_inputs import StoredSignalCandles, missing_signal_bars
+
+    missing = missing_signal_bars(data_dir, declared)
+    if missing:
+        raise ValueError(f"candidate signal input data missing: {', '.join(missing)}")
+    reader = StoredSignalCandles(data_dir)
+    return {
+        path
+        for inputs in declared
+        for symbol in inputs.symbols
+        for path in reader.files(inputs, symbol)
+    }
+
+
 def _timeframe_step(timeframe: str) -> timedelta:
     # Imported here: the module must load without the numeric stack, and the
     # timeframe vocabulary lives beside it.
@@ -544,6 +576,17 @@ def _prepare_candidate_data(
             status="excluded",
         )
     paths.update(_declared_inputs(document, data_dir=data_dir, venue=venue, sources=sources))
+    signal_files = _signal_files(document, data_dir)
+    if signal_files:
+        _progress(
+            f"data: {len(signal_files)} signal input files ready (existing)",
+            location=os.environ.get("OHLRYN_PROGRESS_LOCATION", "local"),
+            activity="Signal inputs",
+            current=None,
+            total=None,
+            status="existing",
+        )
+        paths |= signal_files
     if selector_only:
         from ohlryn.instrument_classification import universe_metadata_folder
 
@@ -615,7 +658,14 @@ def _declared_inputs(
     assert isinstance(strategies, list)
     for strategy in strategies:
         requirements = strategy_data_requirements(strategy)
+        # A signal input's dividends are frozen with its other layers, from
+        # its own market (``_signal_files``).
+        signal_symbols = {
+            symbol for declared in requirements.signal_inputs for symbol in declared.symbols
+        }
         for symbol in requirements.dividends if sources is not None else ():
+            if symbol in signal_symbols:
+                continue
             layered = _layered_inputs(data_dir, venue, symbol, "1d", sources)
             if not any(path.parent.name == "dividends" for path in layered):
                 raise ValueError(f"candidate dividend data missing: {symbol}: no source holds it")

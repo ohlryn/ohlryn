@@ -127,15 +127,19 @@ def resolve_fingerprints(
         None if not declared else _digest("parameter_schedule", {"entries": _plain(declared)})
     )
     requirements = shared.requirements
-    data = _digest(
-        "data",
-        {
-            "primary_timeframe": requirements.primary_timeframe,
-            "informative_timeframes": list(requirements.informative_timeframes),
-            "required_history_bars": _history_budget(requirements),
-            "event_timing": requirements.event_timing,
-        },
-    )
+    data_payload: dict[str, Any] = {
+        "primary_timeframe": requirements.primary_timeframe,
+        "informative_timeframes": list(requirements.informative_timeframes),
+        "required_history_bars": _history_budget(requirements),
+        "event_timing": requirements.event_timing,
+    }
+    if requirements.signal_inputs:
+        # Absent when none are declared, so every existing release keeps its
+        # data fingerprint.
+        data_payload["signal_inputs"] = [
+            declared.to_payload() for declared in requirements.signal_inputs
+        ]
+    data = _digest("data", data_payload)
     execution_payload: dict[str, Any] = {
         "event_order": EVENT_ORDER,
         "calendar": shared.calendar.id.value,

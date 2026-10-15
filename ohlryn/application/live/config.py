@@ -84,6 +84,9 @@ class LiveRunConfig:
     candle_store: LocalCandleStore | None
     strategies: tuple[SharedStrategyConfig, ...]
     workspace_layout: str = "nested"
+    #: The machine's data directory, which the run-level store reads from when
+    #: one is declared and every strategy's signal inputs read from always.
+    data_directory: Path | None = None
 
     @property
     def orders_requested(self) -> bool:
@@ -165,6 +168,7 @@ def load_live_run_config(
             local_root.path,
             data_dir=data_directory,
         ),
+        data_directory=(data_directory or local_root.path / "data").resolve(),
         strategies=_strategies(
             document,
             root=root,

@@ -64,6 +64,7 @@ from ohlryn.models.trade import (
     TakeProfitRequest,
     Trade,
 )
+from ohlryn.signal_inputs import SignalCandles
 from ohlryn.strategy import IStrategy, analyze_signals, entry_signals, wants_signal_exit
 from ohlryn.strategy.capabilities import preflight_strategy
 from ohlryn.strategy.schedule_metadata import (
@@ -229,6 +230,8 @@ class StrategyRun:
     dividends: tuple[str, ...] = ()
     # The macro series it declared it reads, as SOURCE:CODE:CADENCE.
     macro: tuple[str, ...] = ()
+    # Closed candles it reads from another market store and does not trade.
+    signal_inputs: tuple[SignalCandles, ...] = ()
 
 
 def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:
@@ -414,6 +417,7 @@ class Backtester:
                 timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
                 dividends=strategy_run.dividends,
                 macro=strategy_run.macro,
+                signal_inputs=strategy_run.signal_inputs,
             )
 
             strategy_instance = strategy_run.strategy_cls(
@@ -447,6 +451,7 @@ class Backtester:
                         timeframes=(strategy_run.timeframe, *strategy_run.informative_timeframes),
                         dividends=strategy_run.dividends,
                         macro=strategy_run.macro,
+                        signal_inputs=strategy_run.signal_inputs,
                     )
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,

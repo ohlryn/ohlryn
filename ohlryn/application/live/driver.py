@@ -106,6 +106,7 @@ from ohlryn.calendar import (
     order_session,
 )
 from ohlryn.data import parse_timeframe
+from ohlryn.data.signal_inputs import SignalCandleReader
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
     EntryCapital,
@@ -336,6 +337,7 @@ class LiveStrategyDriver:
         parameter_schedule: Sequence[Mapping[str, Any]] | None = None,
         order_policy: LiveOrderPolicy | None = None,
         candle_store: LocalCandleStore | None = None,
+        signal_reader: SignalCandleReader | None = None,
         candle_cache: LiveCandleCache | None = None,
     ) -> None:
         if not isinstance(strategy_type, type) or not issubclass(strategy_type, IStrategy):
@@ -359,6 +361,7 @@ class LiveStrategyDriver:
 
         self.strategy_id = strategy_id
         self._requirements = requirements
+        self._signal_reader = signal_reader
         self._timeframe_labels = MappingProxyType(
             {parse_timeframe(timeframe): timeframe for timeframe in self._requirements.timeframes}
         )
@@ -668,7 +671,10 @@ class LiveStrategyDriver:
                 self._candle_store,
                 frozenset(self._requirements.dividends),
                 frozenset(self._requirements.macro),
+                self._requirements.signal_inputs,
             ),
+            signal_inputs=self._requirements.signal_inputs,
+            signal_reader=self._signal_reader,
         )
         for strategy in self._strategies:
             strategy.dp = self._view  # type: ignore[assignment]

@@ -588,9 +588,16 @@ def _identity(engine) -> str:
             **{
                 f.name: getattr(run, f.name)
                 for f in fields(run)
-                if f.name != "strategy_cls"
+                if f.name not in {"strategy_cls", "signal_inputs"}
                 and not (f.name in {"dividends", "macro"} and not getattr(run, f.name))
             },
+            # Absent when none are declared, so runs without them keep the
+            # identity they had.
+            **(
+                {"signal_inputs": [declared.to_payload() for declared in run.signal_inputs]}
+                if run.signal_inputs
+                else {}
+            ),
             "class": run.strategy_cls.__module__ + "." + run.strategy_cls.__qualname__,
         }
         for run in engine.strategy_runs
@@ -765,6 +772,7 @@ class CheckpointSession:
                     timeframes=(run.timeframe, *run.informative_timeframes),
                     dividends=run.dividends,
                     macro=run.macro,
+                    signal_inputs=run.signal_inputs,
                 )
                 primary_dates = None
                 for timeframe, target in budget.items():

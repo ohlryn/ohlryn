@@ -1706,6 +1706,21 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
                 found = candles.exists()
                 complete = complete and found
                 print(f"    {'ok     ' if found else 'MISSING'} {instrument}  {candles}")
+        for declared in requirements.signal_inputs:
+            # Read, never traded: listed apart from the instruments, each layer
+            # its main source reads first.
+            for symbol in declared.symbols:
+                layers = layer_files(
+                    data_dir, declared.exchange, declared.timeframe, symbol, main=declared.source
+                )
+                complete = complete and bool(layers)
+                if not layers:
+                    print(
+                        f"    MISSING signal {symbol} {declared.timeframe} in every source "
+                        f"(main {declared.source})"
+                    )
+                for layer, path in layers:
+                    print(f"    signal  {symbol}  {path}  ({layer})")
     _report_source_keys(data, spec.strategies)  # type: ignore[attr-defined]
     return complete
 

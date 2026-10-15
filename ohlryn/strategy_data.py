@@ -9,6 +9,7 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import Any
 
+from ohlryn.signal_inputs import SignalCandles, parse_signal_inputs
 from ohlryn.timeframes import parse_timeframe
 from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
@@ -63,6 +64,10 @@ class StrategyDataRequirements:
     #: Declared for the same reason: a download prepares them, a backtest
     #: refuses a read of one that was not declared.
     macro: tuple[str, ...] = ()
+    #: Data the strategy decides on from a market store other than its venue's,
+    #: such as the daily closes of the funds a crypto future tracks. Read, never
+    #: traded: a symbol here is not an instrument unless also declared as one.
+    signal_inputs: tuple[SignalCandles, ...] = ()
 
     def __post_init__(self) -> None:
         parse_timeframe(self.primary_timeframe)
@@ -196,6 +201,7 @@ def strategy_data_requirements(
     macro = entry.get("macro", [])
     if not isinstance(macro, (list, tuple)):
         raise ValueError(f"{label} macro must be an array of SOURCE:CODE:CADENCE series")
+    signal_inputs = parse_signal_inputs(entry.get("signal_inputs", []), label=label)
     return StrategyDataRequirements(
         primary_timeframe=primary,
         informative_timeframes=tuple(timeframe(v, "informative_timeframes") for v in informative),
@@ -203,4 +209,5 @@ def strategy_data_requirements(
         event_timing=entry.get("event_timing", CLOSED_CANDLE_ONLY),
         dividends=tuple(dividends),
         macro=tuple(macro),
+        signal_inputs=signal_inputs,
     )

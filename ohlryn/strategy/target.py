@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, Protocol
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -27,7 +27,11 @@ from ohlryn.strategy.portfolio import (
     PortfolioWeight,
     analyzed_rows,
     candle_portfolio_request,
+    strategy_signal_data,
 )
+
+if TYPE_CHECKING:
+    from ohlryn.data.signal_inputs import SignalData
 
 
 class RebalanceSchedule(Protocol):
@@ -103,6 +107,9 @@ class PortfolioContext(AllocationContext):
     additional_data: Mapping[tuple[str, str], pd.DataFrame] = field(default_factory=dict)
     holdings: Mapping[str, Any] = field(default_factory=dict)
     state: Mapping[str, Any] = field(default_factory=dict)
+    #: The declared signal inputs, read as of ``data_through``: the closed
+    #: sessions the decision may see, already checked to be current.
+    signal_data: SignalData | None = None
 
 
 @dataclass(frozen=True)
@@ -219,6 +226,7 @@ def decision_context(strategy, request, instrument_ids, *, holdings=None, state=
         params=frozen_input(effective_parameters(strategy)),
         holdings=frozen_input(holdings or {}),
         state=frozen_input(state or {}),
+        signal_data=strategy_signal_data(strategy).at(request.data_through),
         additional_data=MappingProxyType(
             {
                 (pair, timeframe): _window(

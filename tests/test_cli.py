@@ -312,6 +312,46 @@ def test_committed_mixed_source_example_runs_and_doctor_names_fx(
     assert set(manifest["data_fingerprints"]) == {"AAPL", "BTC/USDT:USDT"}
 
 
+def test_committed_signal_inputs_example_runs_and_doctor_lists_each_layer(
+    tmp_path: Path, capsys
+) -> None:
+    example = _EXAMPLES / "signal-inputs"
+    config = example / "binance-fund-signals.jsonc"
+    data = example / "data"
+
+    assert main(["doctor", "--config", str(config), "--data", str(data)]) == 0
+    check = capsys.readouterr().out
+    assert "signal  SPY" in check
+    assert "/eodhd/us/1d/SPY.parquet  (eodhd)" in check
+    assert "/kis/us/1d/TLT.parquet  (kis)" in check
+
+    assert (
+        main(
+            [
+                "backtest",
+                "--config",
+                str(config),
+                "--data",
+                str(data),
+                "--output",
+                str(tmp_path),
+                "--run-id",
+                "signals",
+                "--created-at",
+                "2026-04-01T00:00:00Z",
+                "--no-report",
+            ]
+        )
+        == 0
+    )
+    manifest = json.loads((tmp_path / "signals" / "manifest.json").read_text())
+    # The funds are read, never traded: only the contracts carry fingerprints.
+    assert set(manifest["data_fingerprints"]) == {"SPY/USDT:USDT", "TLT/USDT:USDT"}
+    assert set(manifest["input_sources"]) == {"signal:us:eodhd:SPY:1d", "signal:us:eodhd:TLT:1d"}
+    layers = manifest["input_sources"]["signal:us:eodhd:SPY:1d"]["layers"]
+    assert [layer["source"] for layer in layers] == ["eodhd", "kis"]
+
+
 def test_doctor_names_the_candle_file_a_config_points_at_but_does_not_have(
     tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:

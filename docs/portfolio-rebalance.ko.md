@@ -237,6 +237,10 @@ class MomentumPortfolio(PortfolioStrategy):
 - 보조 캔들은 `PortfolioData(additional_data=((pair, timeframe), ...))`에 선언하고
   `context.additional_data[(pair, timeframe)]`에서 읽는다. runtime data provider에 해당
   입력이 준비돼 있어야 하며 없는 입력을 조용히 생략하지 않는다. 보조 데이터도 입력 지문에 포함한다.
+- 전략 설정에 선언한 신호 입력(다른 시장 저장소에서 읽고 거래하지 않는 종목의 마감 봉)은
+  `context.signal_data`로 받는다. 기준 시각은 `data_through`다. 엔진은 `compute_target` 전에
+  선언한 모든 종목을 확인하고, 기대 세션이 없는 종목이 있으면 목표를 정하지 않는다. 신호 입력에
+  비중을 주면 거부한다. [신호 입력](guide/data.md#신호-입력-거래소가-시세를-주지-않는-데이터로-판단하기)을 본다.
 - 전략 고유의 누적 상태는 `context.state`로 받고 `TargetDecision.allocate(..., state=...)`로
   돌려준다. 상태·diagnostics는 유한한 JSON 값이어야 한다. DB·해시·재시작 코드는 엔진이 소유한다.
 - 비리밸런싱 시점 시작은 이전 목표를 표시하고 리스크 관리만 수행한다. 이미 시작한

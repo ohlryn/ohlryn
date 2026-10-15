@@ -43,6 +43,7 @@ from ohlryn.application.live.plugins import load_plugin, plugin_path
 from ohlryn.application.live.shared_config import SharedStrategyConfig
 from ohlryn.application.live.trade_store import ledger_records_history
 from ohlryn.application.live.verified import require_verified
+from ohlryn.data.signal_inputs import StoredSignalCandles, missing_signal_bars
 from ohlryn.live import IExchange, Secret
 from ohlryn.live.exchange.declarations import VenueDeclarationError, VenueDeclarations
 from ohlryn.strategy import IStrategy
@@ -96,6 +97,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
     venue_settings = config.venue
     paper = config.order_mode == "paper"
     _require_runtime_of_this_mode(config)
+    _require_store_for_declared_reads(config)
     # A paper run names no keys, so it resolves none: the connector is built
     # for the public market and has no account to sign for.
     credentials = resolve_credentials(venue_settings.credential_envs)
@@ -128,6 +130,9 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
         # One copy of each candle series for the whole run: strategies reading
         # the same coin at the same timeframe read it from the venue once.
         candles = LiveCandleCache()
+        # One reader of the run's signal inputs: strategies reading the same
+        # fund's closes read its files once until they change.
+        signals = _signal_reader(config)
         strategies = tuple(
             _strategy(
                 declaration,
@@ -135,6 +140,7 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
                 candles,
                 conditional_orders_supported=declarations.conditional_orders_supported,
                 portfolio_limit_orders=portfolio_limit_orders,
+                signal_reader=signals,
             )
             for declaration in config.strategies
         )
@@ -625,6 +631,56 @@ def _sources_that_did_not_import(catalog: StrategyCatalog[IStrategy]) -> str:
     return f" ({reported})"
 
 
+def _require_store_for_declared_reads(config: LiveRunConfig) -> None:
+    """Refuse dividends or macro series a run has no data store to read them from.
+
+    They are read from the store the document's ``data`` block declares. Without
+    one, the first read raises inside a decision -- which the decision cannot
+    hold for -- where a backtest of the same document reads them, so the run is
+    refused before it starts instead.
+    """
+
+    if config.candle_store is not None:
+        return
+    for shared in config.strategies:
+        declared = [
+            name
+            for name, values in (
+                ("dividends", shared.requirements.dividends),
+                ("macro", shared.requirements.macro),
+            )
+            if values
+        ]
+        if declared:
+            raise LiveConfigError(
+                f"strategy {shared.strategy_id!r} declares {' and '.join(declared)}, which a "
+                "live run reads from its data store; declare the bot's data block"
+            )
+
+
+def _signal_reader(config: LiveRunConfig) -> StoredSignalCandles | None:
+    """The run's signal input reader, refusing a declared input nothing has stored.
+
+    A missing file is a declaration naming the wrong market or source, or data
+    never downloaded -- not a refresh running late, which the decision holds
+    for -- so ``live doctor`` and the run refuse it before anything starts.
+    """
+
+    declared = [shared for shared in config.strategies if shared.requirements.signal_inputs]
+    if not declared:
+        return None
+    if config.data_directory is None:
+        raise LiveConfigError("signal inputs need a data directory to read them from")
+    for shared in declared:
+        missing = missing_signal_bars(config.data_directory, shared.requirements.signal_inputs)
+        if missing:
+            raise LiveConfigError(
+                f"strategy {shared.strategy_id!r} declares signal inputs no source layer under "
+                f"{config.data_directory} holds bars for: {', '.join(missing)}"
+            )
+    return StoredSignalCandles(config.data_directory)
+
+
 def _strategy(
     shared: SharedStrategyConfig,
     config: LiveRunConfig,
@@ -632,6 +688,7 @@ def _strategy(
     *,
     conditional_orders_supported: bool = True,
     portfolio_limit_orders: PortfolioLimitOrders | None = None,
+    signal_reader: StoredSignalCandles | None = None,
 ) -> LiveStrategyDriver:
     """Wrap one canonical ``IStrategy`` in the driver that runs it live.
 
@@ -682,6 +739,7 @@ def _strategy(
         order_policy=shared.execution_policy,
         candle_store=config.candle_store,
         candle_cache=candles,
+        signal_reader=signal_reader,
     )
 
 

@@ -199,6 +199,30 @@ def test_each_timeframe_history_budget_participates_in_data_identity(tmp_path: P
     assert first.semantic != moved.semantic
 
 
+def test_signal_inputs_participate_in_data_identity(tmp_path: Path) -> None:
+    def declared(**changes: Any) -> dict[str, Any]:
+        return {
+            "kind": "candles",
+            "exchange": "us",
+            "source": "eodhd",
+            "delivery": "closed",
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "symbols": ["SPY"],
+            **changes,
+        }
+
+    baseline = _resolve(tmp_path)
+    reading = _resolve(tmp_path, signal_inputs=[declared()])
+    elsewhere = _resolve(tmp_path, signal_inputs=[declared(source="kis")])
+    more = _resolve(tmp_path, signal_inputs=[declared(symbols=["SPY", "TLT"])])
+
+    assert len({baseline.data, reading.data, elsewhere.data, more.data}) == 4
+    assert reading.semantic != baseline.semantic
+    # Declaring none is the release it always was.
+    assert _resolve(tmp_path, signal_inputs=[]) == baseline
+
+
 def test_scalar_and_equal_timeframe_map_have_the_same_release_identity(tmp_path: Path) -> None:
     requirements = {
         "primary_timeframe": "1h",

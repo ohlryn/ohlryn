@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 import pandas as pd
@@ -22,6 +22,10 @@ from ohlryn.data.frames import (
 from ohlryn.data.readers import CandleReader
 from ohlryn.data.series import MarketSeriesReader
 from ohlryn.data.timeframes import parse_timeframe
+
+if TYPE_CHECKING:
+    from ohlryn.data.signal_inputs import SignalCandleReader, SignalData
+    from ohlryn.signal_inputs import SignalCandles
 
 
 class _AnalyzedSnapshot:
@@ -200,12 +204,19 @@ class StrategyDataView:
         series_reader: MarketSeriesReader | None = None,
         timeframes: tuple[str, ...] | None = None,
         auxiliary: AuxiliaryReads | None = None,
+        signal_inputs: tuple[SignalCandles, ...] = (),
+        signal_reader: SignalCandleReader | None = None,
     ) -> None:
         self._reader = reader
         self._clock = clock
         # The dividends and macro series the strategy declared, read from the
         # run's store. Absent, a strategy that reads them is told so.
         self._auxiliary = auxiliary
+        # What the strategy decides on from a store other than its venue's,
+        # read at this view's clock. Declared ones without a reader are refused
+        # when read, so a run composed without a data directory says so.
+        self._signal_inputs = signal_inputs
+        self._signal_reader = signal_reader
         self._timeframes = None if timeframes is None else frozenset(timeframes)
         # Open interest and taker volume are optional capabilities, so a view
         # composed without a series reader does not have them at all rather
@@ -218,6 +229,14 @@ class StrategyDataView:
         self._latest_bars: dict[
             tuple[str, str], tuple[_AnalyzedSnapshot, datetime, _AnalyzedRow | None]
         ] = {}
+
+    @property
+    def signal_data(self) -> SignalData:
+        """The declared signal inputs, read as of this view's clock."""
+
+        from ohlryn.data.signal_inputs import SignalData
+
+        return SignalData(self._signal_inputs, self._signal_reader, self._clock)
 
     def require_timeframe(self, timeframe: str) -> None:
         """Refuse reads outside this strategy's authored candle declaration."""
@@ -294,6 +313,12 @@ class StrategyDataView:
         frame = auxiliary.macro(series_id)
         # Only what was published by the moment, as a backtest reads it.
         return type(frame)(frame.series, frame.visible_through(as_of, include_unattested=True))
+
+    @property
+    def declared_macro(self) -> frozenset[str]:
+        """The macro series this strategy declared, which a decision needs observed."""
+
+        return frozenset() if self._auxiliary is None else self._auxiliary.macro_series
 
     def _require_auxiliary(self, what: str) -> AuxiliaryReads:
         if self._auxiliary is None:

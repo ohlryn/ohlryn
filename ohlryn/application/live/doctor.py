@@ -74,6 +74,7 @@ def describe(composition: LiveComposition) -> Iterator[str]:
 
     for shared, handler in zip(config.strategies, composition.strategies, strict=True):
         yield from _strategy(shared, handler)
+        yield from _signal_inputs(shared, config.data_directory)
 
     yield from _verified(composition)
     yield f"orders: {composition.gate.summary}"
@@ -166,6 +167,36 @@ def _strategy(shared: SharedStrategyConfig, handler: LiveHandler) -> Iterator[st
     # driver that refuses nothing, and this line exists to be read.
     refused = ", ".join(sorted(UNDRIVEN_DECLARATIONS))
     yield f"  driver refuses {refused}" if refused else "  driver refuses nothing it is asked"
+
+
+def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) -> Iterator[str]:
+    """Each declared signal input, and the newest session it holds now.
+
+    The newest session is what an operator checks against today's calendar
+    before enabling orders: a decision is held, not made, while it is behind.
+    """
+
+    from ohlryn.data.signal_inputs import SignalInputUnavailable, StoredSignalCandles
+
+    reader = None if data_directory is None else StoredSignalCandles(data_directory)
+    for declared in shared.requirements.signal_inputs:
+        yield (
+            f"  signal candles {declared.exchange}/{declared.source} {declared.timeframe} "
+            f"on {declared.calendar} sessions, {declared.delivery}: "
+            f"{', '.join(declared.symbols)} (read, never traded)"
+        )
+        if reader is None:
+            continue
+        newest: dict[str, list[str]] = {}
+        for symbol in declared.symbols:
+            try:
+                frame = reader.read(declared, symbol)
+                stated = frame.index[-1].date().isoformat() if len(frame) else "none"
+            except SignalInputUnavailable as exc:
+                stated = f"unreadable ({exc})"
+            newest.setdefault(stated, []).append(symbol)
+        for stated, symbols in sorted(newest.items()):
+            yield f"    newest session {stated}: {', '.join(symbols)}"
 
 
 def _history(requirements: StrategyDataRequirements) -> str:

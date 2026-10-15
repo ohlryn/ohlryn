@@ -240,6 +240,7 @@ unknown field rather than silently ignoring it.
 | `class_name` | yes | non-blank string | **Executed.** Exact `IStrategy` subclass selected from the workspace |
 | `instruments` | fixed cohort | non-empty array, each item a bare canonical id string or a full instrument object (see [Instruments](#instruments)); no duplicate ids | **Executed.** Instruments this strategy instance trades |
 | `data` | no | object containing only a non-blank `exchange` string | **Executed.** Overrides the run-level candle source for this strategy; omitted inherits `data.exchange` |
+| `signal_inputs` | no | array of `{kind: "candles", exchange, source, delivery: "closed", timeframe: "1d", calendar: "nyse_rth", symbols}` | **Executed.** Closed candles of symbols the strategy reads and does not trade, from another market store; `series` and `live` delivery are refused. See [Signal inputs](guide/data.md#signal-inputs-deciding-on-data-the-venue-does-not-quote) |
 | `timeframe` | yes | positive integer plus `m`, `h`, or `d`, at most `7d` | **Executed.** Candle frame requested for every assigned instrument |
 | `strategy_params` | no | object or `null`; omitted/`null` uses the class defaults | **Strategy-owned.** A name must be a non-callable public class attribute and the value must match the default's broad type |
 | `pair_params` | no | object keyed by this strategy's instrument IDs, or `null`; each keyed value is an object | **Strategy-owned.** Per-instrument overrides checked by the same rules as `strategy_params`; omitted/`null` means none |

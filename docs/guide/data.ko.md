@@ -274,6 +274,103 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 때문입니다. 이 규칙은 거래소 캔들 다운로드가 parquet으로 바뀔 때 적용됩니다. 그 전까지
 거래소 다운로드는 feather를 씁니다.
 
+## 신호 입력: 거래소가 시세를 주지 않는 데이터로 판단하기
+
+전략은 봇의 거래소가 시세를 주는 종목을 거래하고, 주문과 체결도 모두 그 거래소에서
+일어납니다. 그런데 판단의 근거는 다른 시장의 저장소에서 가져올 수 있습니다. 예를 들어
+펀드를 추종하는 코인 선물을 그 펀드의 일봉 종가로 리밸런싱할 수 있습니다. 이런
+데이터는 전략에 `signal_inputs`로 선언합니다.
+
+```jsonc
+"signal_inputs": [
+  {"kind": "candles", "exchange": "us", "source": "eodhd", "delivery": "closed",
+   "timeframe": "1d", "calendar": "nyse_rth", "symbols": ["SPY", "TLT", "GLD"]}
+]
+```
+
+| 필드 | 뜻 |
+|---|---|
+| `kind` | `candles`. `series`는 예약돼 있으며, 시리즈를 전달하기 전까지 거부합니다 |
+| `exchange` | 읽을 시장 저장소. `data.exchange`와 같은 이름입니다: `us` |
+| `source` | 이 입력의 main 출처. 이 층을 먼저 읽고, 없는 날짜만 다른 층으로 채웁니다([출처별 저장](#출처별-저장과-하나로-합친-읽기)). 런의 `data.sources`는 신호 입력에 적용하지 않습니다 |
+| `delivery` | `closed`: 세션이 끝난 뒤 저장소에서 읽는 값. `live`(실시간 스트림)는 예약돼 있으며 거부합니다 |
+| `timeframe` | `1d`: 세션마다 봉 하나 |
+| `calendar` | `nyse_rth`: 봉을 정렬하는 기준 세션 |
+| `symbols` | 읽을 티커. 한 티커는 한 항목에만 둘 수 있습니다. 거래 종목(instrument)이 아니므로 여기에 목표 비중을 주면 거부합니다 |
+
+백테스트, 후보 검증, `live doctor`, 실거래가 모두 같은 parser로 선언을 읽습니다.
+그래서 지원하지 않는 선언은 어디서든 같은 메시지로 거부됩니다.
+
+**세션 정렬.** 같은 일봉도 출처마다 시각 표기가 다릅니다. 연구용 벤더는 세션 날짜의
+00:00 UTC, 브로커는 뉴욕 시각 00:00으로 적고, 출처별 층을 합친 view에는 둘이 함께
+있을 수 있습니다. 엔진은 각 봉을 그 봉 구간과 겹치는 단 하나의 세션에 붙입니다.
+전략은 세션 날짜의 00:00 UTC를 인덱스로 하는 `open`·`high`·`low`·`close`·`volume`·`raw_close`
+프레임을 받습니다. 어느 세션과도 겹치지 않는 봉(주말 placeholder)은 빼고, 두 세션에
+걸친 봉이나 한 세션에 두 봉이 있으면 거부합니다.
+
+**조정 가격과 원가 종가.** `open`·`high`·`low`·`close`는 저장소에 있는 모든 분할·배당으로
+[조정](#조정-가격은-기업행동에서-다시-계산합니다)한 값이고, 판단 시각 뒤의 배당도 들어갑니다.
+그래서 두 종가의 비율은 언제 읽어도 같은 총수익률이지만, 종가의 수준은 그렇지 않습니다.
+백테스트의 저장소에는 판단 뒤의 배당이 있고 실거래 저장소에는 아직 없으므로, `close`로
+계산한 수준 값은 둘이 서로 다릅니다. 배당수익률이나 가격 임계값 같은 수준 값은 그 세션에
+실제로 거래된 종가인 `raw_close`로 계산하세요.
+
+**판단 시각에 보이는 것.** 마감값은 세션 마감 시각부터 알려진 것으로 봅니다. 판단
+시각의 읽기는 그때까지 닫힌 세션만 보고, 캘린더상 마지막으로 닫힌 세션을 기대합니다.
+저장소에 그 세션이 없으면 더 오래된 세션으로 답하지 않고 `SignalInputUnavailable`로
+거부합니다.
+
+- 포트폴리오 전략은 `compute_target`에서 `context.signal_data`를 읽습니다. 기준
+  시각은 그 주기의 `data_through`입니다. 엔진은 `compute_target`을 부르기 전에
+  선언한 모든 종목을 확인하고, 하나라도 뒤처져 있으면 목표를 정하지 않습니다.
+  백테스트는 그 주기를 미완료로 기록하고, 실거래는 이유를 운영자에게 알린 뒤 다음
+  판단에서 다시 묻습니다. 그래서 늦게 도착한 갱신은 그때 반영됩니다. 실거래가 다시
+  만드는 request의 fingerprint에는 판단에 쓴 신호 봉이 들어갑니다.
+- 모든 전략은 `self.dp.signal_data`로 읽을 수 있습니다. 백테스트의 전체 이력
+  분석(`calculate_indicators`, 모든 봉에 한 번 실행)에서는 봉이 전체이듯 저장된 모든
+  세션을 받고, 기대 세션 검사는 하지 않습니다. 값을 봉에 붙일 때는 미래를 보지 않도록
+  `aligned_to`를 씁니다. 각 봉은 마감 시각에 볼 수 있었던 세션만 받고, 저장소에 그
+  세션이 없으면 NaN을 받습니다. 저장소가 각 세션을 갖고 있다면, 실거래가 봉 하나씩
+  계산할 때와 같은 행이 나옵니다.
+
+```python
+async def calculate_indicators(self, pair, dataframe):
+    spy = self.dp.signal_data.aligned_to(dataframe, "SPY", self.timeframe)
+    frame = dataframe.copy()
+    frame["spy_close"] = spy["close"].to_numpy()
+    return frame
+
+async def compute_target(self, context):  # a PortfolioStrategy
+    closes = context.signal_data.candles(["SPY", "TLT"])
+    momentum = {symbol: frame["close"].iloc[-1] / frame["close"].iloc[-22] - 1
+                for symbol, frame in closes.items()}
+```
+
+**어디서 읽는가.** 봇의 `data.exchange`와 관계없이 이 머신의 데이터 디렉터리
+(`<OHLRYN_ROOT>/data`)에서 읽습니다. 선언한 종목의 봉이 어느 층에도 없으면 백테스트,
+후보, 실거래 모두 시작 전에 거부합니다. 저장된 세션이 백테스트 구간 시작 전에
+끝나도 거부합니다. 파일이 바뀌면 다시 읽으므로, 봇이 도는 중에 갱신된 저장소는 다음
+판단에서 보입니다. 신호 입력은 읽기만 하고 받지는 않습니다. 판단 시각 전에 저장소를
+최신으로 유지해야 합니다.
+
+백테스트는 세션 마감 시각부터 값을 봅니다. 실거래 저장소는 갱신이 도착한 뒤(수십 분~수
+시간 뒤)에야 값을 가집니다. 그래서 마감 직후 판단하는 전략(마감 시각에 끝나는 1시간
+봉, 마감 시각에 맞춘 일정)은 실거래에서 기다립니다. 포트폴리오 주기는 보류되고(갱신이
+전략의 리밸런싱 창이 지난 뒤 도착하면 시작하지 않았다고 알립니다), `aligned_to`는 그
+봉에 NaN을 줍니다. 다음 세션 개장처럼 저장소가 갱신된 뒤에 판단하면 두 모드가 같습니다.
+
+**신호 입력 종목의 배당.** `signal_inputs`와 `dividends`에 함께 선언한 종목의 배당은 그
+입력이 있는 곳, 즉 그 입력의 시장과 main 출처에서 읽습니다. 같은 `self.dp.load_dividends(symbol)`로
+읽고, 판단 시각으로 제한되는 규칙도 같으며, 백테스트와 실거래가 똑같이 동작합니다. 그래서 코인
+전략도 펀드 자신의 배당과 `raw_close`로 배당수익률을 계산할 수 있습니다. 그 밖의 배당 종목은 전처럼
+전략 자신의 시장에서 읽으며, 코인 거래소에는 배당이 없습니다.
+
+**기록되는 것.** run manifest의 `input_sources`에 종목마다
+`signal:{exchange}:{source}:{SYMBOL}:{timeframe}`로 main 출처, 층 파일, sha256을 남깁니다. 신호 입력
+종목의 배당은 `signal:{exchange}:{source}:{SYMBOL}:dividends`로 남깁니다.
+후보는 같은 층 파일을 다른 입력과 함께 얼립니다. 선언은 release data fingerprint와
+verified run 대조에 들어가므로, 선언을 바꾸면 백테스트를 다시 해야 합니다.
+
 ## KIS 봇이 잇는 미국 주식 이력
 
 > `data.sources`를 정한 KIS 봇은 아래 방식 대신 출처별 층을 씁니다. 레퍼런스 갱신은 먼저
@@ -433,6 +530,11 @@ ohlryn download --config configs/income.json --full
 시리즈를 읽습니다. 결과는 `MacroSeriesFrame`입니다. 시점은 `visible_through(t)`로 정해
 읽으세요. 선언하지 않은 시리즈는 읽을 수 없습니다. `ohlryn doctor`는 선언된 원천마다 키를
 찾았는지와 어디서 찾았는지만 보여 줍니다.
+
+포트폴리오 판단은 선언한 시리즈에 그 주기의 `data_through`까지 발표된 관측이 하나도 없으면
+보류됩니다. 백테스트는 그 주기를 미완료로 기록하고, 실거래는 알린 뒤 다음 판단에서 다시
+묻습니다. 마지막 관측이 얼마나 오래돼도 되는지는 시리즈의 발표 일정에 달려 있으므로,
+전략이 `visible_through`로 판단합니다.
 
 ## sampletrend용 전종목 다운로드
 

@@ -12,13 +12,14 @@ import json
 import math
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ohlryn.models.trade import PositionSide
 
 if TYPE_CHECKING:
+    from ohlryn.data.signal_inputs import SignalData
     from ohlryn.strategy.base import IStrategy
 
 
@@ -199,10 +200,31 @@ def _digest(document: Any) -> str:
 
 
 def _require_within_universe(
-    weights: tuple[PortfolioWeight, ...], instrument_ids: tuple[str, ...]
+    weights: tuple[PortfolioWeight, ...],
+    instrument_ids: tuple[str, ...],
+    *,
+    signal_symbols: tuple[str, ...] = (),
 ) -> None:
-    if not {w.instrument_id for w in weights} <= set(instrument_ids):
+    outside = {w.instrument_id for w in weights} - set(instrument_ids)
+    read_only = sorted(outside & set(signal_symbols))
+    if read_only:
+        raise PortfolioTargetError(
+            f"target gives weight to signal input {', '.join(read_only)}, which the strategy "
+            "reads and never trades; give that weight to a configured instrument"
+        )
+    if outside:
         raise PortfolioTargetError("target contains an instrument outside the analyzed universe")
+
+
+def strategy_signal_data(strategy: IStrategy) -> SignalData:
+    """The signal inputs a strategy's data provider reads, or none."""
+
+    from ohlryn.data.signal_inputs import no_signal_data
+
+    declared = getattr(getattr(strategy, "dp", None), "signal_data", None)
+    if declared is not None:
+        return declared
+    return no_signal_data(lambda: datetime.max.replace(tzinfo=UTC))
 
 
 def _before_boundary(current_time: datetime, boundary: datetime | str | None) -> bool:
@@ -331,6 +353,7 @@ def candle_portfolio_request(
             if not key.startswith("_") and isinstance(default, (str, bool, int, float, list, dict))
         }
     )
+    signal = strategy_signal_data(strategy)
     revision = _digest(
         {
             "source": cache.source_revision,
@@ -339,6 +362,11 @@ def candle_portfolio_request(
             "history_bars": history_bars,
             "min_history_bars": min_history_bars,
             **({"additional_data": additional_data} if additional_data else {}),
+            **(
+                {"signal_inputs": [declared.to_payload() for declared in signal.inputs]}
+                if signal.inputs
+                else {}
+            ),
         }
     )
     contract = (
@@ -397,12 +425,25 @@ def candle_portfolio_request(
     # window each time without producing a request.
     if not eligible:
         return None
+    attested = getattr(strategy, _RUN_ATTESTS_INPUTS, False)
+    if not attested and signal.symbols:
+        # A restarted live run re-derives this request, so it has to name the
+        # signal bars the decision is made on as much as the instruments'.
+        from ohlryn.data.signal_inputs import SignalInputUnavailable
+
+        at_through = signal.at(data_through)
+        try:
+            for symbol in sorted(signal.symbols):
+                frame = at_through.visible(symbol)
+                windows.append((f"signal:{symbol}", "1d", frame, len(frame)))
+        except SignalInputUnavailable as exc:
+            raise PortfolioTargetError(f"signal inputs cannot be read: {exc}") from exc
     request = PortfolioRequest(
         signal_at,
         revision,
         (
             RUN_ATTESTED_DATA
-            if getattr(strategy, _RUN_ATTESTS_INPUTS, False)
+            if attested
             else _window_fingerprint(windows, history_bars, additional_data)
         ),
         data_through,
@@ -489,7 +530,10 @@ async def prepare_portfolio_target(
         and current.request != request
     ):
         raise PortfolioTargetError("input or contract changed during an established cycle")
+    signal_symbols = strategy_signal_data(strategy).symbols
     if current is None or current.request != request:
+        _require_current_signal(strategy, request)
+        _require_macro_observed(strategy, request)
         if isinstance(strategy, PortfolioStrategy):
             holdings = holdings if strategy.data.include_holdings else {}
             context = decision_context(
@@ -527,13 +571,58 @@ async def prepare_portfolio_target(
         else:
             weights = tuple(await strategy.portfolio_weights(request, instrument_ids))
             current = PortfolioTarget(str(strategy.strategy_id), request, weights)
-        _require_within_universe(weights, instrument_ids)
+        _require_within_universe(weights, instrument_ids, signal_symbols=signal_symbols)
         # Persistence is part of admission, never best effort. A failed write
         # must not allow a trade whose target a restarted process cannot recover.
         await strategy.repository.set_kv(key, current.document())
     _require_within_universe(current.weights, instrument_ids)
     strategy.portfolio_snapshot = current
     return current
+
+
+def _require_current_signal(strategy: IStrategy, request: PortfolioRequest) -> None:
+    """Refuse a new decision unless every signal input holds its expected session.
+
+    The target is held, not decided on yesterday's data: a backtest logs the
+    cycle as incomplete and a live run reports it to the operator and asks
+    again on its next decision. A refresh landing while the strategy's
+    rebalance is still due is picked up; one landing after it decides a target
+    the run reports as not started. A backtest has every session at its close.
+    """
+
+    from ohlryn.data.signal_inputs import SignalInputUnavailable
+
+    signal = strategy_signal_data(strategy)
+    if not signal.symbols:
+        return
+    try:
+        signal.at(request.data_through).require_current()
+    except SignalInputUnavailable as exc:
+        raise PortfolioTargetError(f"signal inputs are not current: {exc}") from exc
+
+
+def _require_macro_observed(strategy: IStrategy, request: PortfolioRequest) -> None:
+    """Refuse a new decision while a declared macro series has nothing published yet.
+
+    The floor every source shares: a series with no observation by the
+    decision's data has nothing to decide on. How old an observation may be
+    depends on the series' release schedule, which the strategy knows and
+    judges from ``visible_through``.
+    """
+
+    dp = getattr(strategy, "dp", None)
+    for series_id in sorted(getattr(dp, "declared_macro", frozenset())):
+        try:
+            published = dp.load_macro_series(series_id).visible_through(  # type: ignore[union-attr]
+                request.data_through, include_unattested=True
+            )
+        except (ValueError, OSError) as exc:
+            raise PortfolioTargetError(f"macro series {series_id} cannot be read: {exc}") from exc
+        if not len(published):
+            raise PortfolioTargetError(
+                f"macro series {series_id} has no observation published by "
+                f"{request.data_through.isoformat()}"
+            )
 
 
 def freeze_document(value):
