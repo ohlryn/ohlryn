@@ -38,6 +38,7 @@ from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Protocol, cast
 
@@ -1193,6 +1194,7 @@ class LiveApplication:
                         "manual_cash_flow_delete": self._manual_cash_flow_delete,
                         "adopt_residual": self._adopt_residual,
                         "release_manual": self._release_manual,
+                        "restate_split": self._restate_split,
                         "manual_exit_set": self._manual_exit_set,
                         "manual_exit_remove": self._manual_exit_remove,
                         "manual_watch": self._manual_watch,
@@ -2267,7 +2269,16 @@ class LiveApplication:
                 f"reports {reported:g}. Nothing is corrected automatically. "
                 "Exposure-increasing orders on it are held until the two agree; orders "
                 "that reduce what the ledger holds are still sent"
+                f"{_split_hint(held, reported) if self._splits_shares() else ''}"
             )
+
+    def _splits_shares(self) -> bool:
+        """Whether this venue's instruments are shares, which split; contracts do not."""
+
+        from ohlryn.live.instruments import STOCK_TICKER_ID
+
+        declarations = getattr(self._composition, "declarations", None)
+        return getattr(declarations, "instrument_id_grammar", None) == STOCK_TICKER_ID
 
     def _report_undeclared_owners(
         self,
@@ -4475,6 +4486,151 @@ class LiveApplication:
         )
         return "completed", {"manual": None if released is None else _manual_row(released)}
 
+    async def _restate_split(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Restate every holding of an instrument across a split the account already shows.
+
+        A split is not a fill: the account holds the new number of shares the
+        morning after, the ledger still holds the old one, and every strategy
+        holding the instrument stops on the disagreement. Compare-and-set, as a
+        registration is: the account is read again and the command is carried
+        out only if it holds exactly the ledger times the ratio, and exactly
+        what the operator saw. A cash-in-lieu remainder, an order still
+        resting or a fill on its way is refused, never restated around. No
+        order is sent.
+        """
+
+        from ohlryn.application.live.splits import (
+            SplitPortfolio,
+            parse_ratio,
+            ratio_text,
+            restated_trade,
+            scaled,
+        )
+
+        control = self._operator_control
+        if control is None:
+            raise ControlRejection("bot_not_running")
+        symbol = self._instrument_symbols.canonical(request["instrument_id"])
+        ratio = parse_ratio(request["ratio"])
+        coordinator, ledger = control.coordinator, context.ledger
+        if not ledger.positions(symbol):
+            raise ControlRejection("nothing_held")
+        await self._settle_open_orders(coordinator, symbol)
+        if coordinator.pending_orders(symbol, include_protective=True):
+            # A resting order is priced in the old units.
+            raise ControlRejection("orders_pending")
+        if self._manual_exits is not None and self._manual_exits.cached(symbol):
+            # The operator's closing levels are prices in the old units too.
+            raise ControlRejection("manual_exits_set")
+        self._refuse_while_fills_settle(coordinator, ledger, symbol, context.now)
+        observed = await self._composition.venue.get_positions(retry_rate_limit=False)
+        position = next(
+            (
+                item
+                for item in observed
+                if self._instrument_symbols.canonical(item.symbol) == symbol
+            ),
+            None,
+        )
+        held = ledger.net(symbol)
+        account = held + ledger.external_residual(symbol, position)
+        if abs(abs(account) - request["expected_venue_amount"]) > NET_TOLERANCE:
+            raise ControlRejection("venue_amount_changed")
+        if abs(account - scaled(held, ratio)) > NET_TOLERANCE:
+            raise ControlRejection("account_is_not_this_split")
+        # Every portfolio holding the instrument stops sending orders of it now,
+        # before anything below is decided: an order sent while the store is
+        # writing would be sized in the old units. Nothing awaits between this
+        # and the refusal check, so an order being sent is seen there.
+        portfolios = [
+            cast(SplitPortfolio, strategy)
+            for strategy in self._composition.strategies
+            if callable(getattr(strategy, "begin_portfolio_split", None))
+        ]
+        for strategy in portfolios:
+            strategy.begin_portfolio_split(symbol)
+
+        def give_up() -> None:
+            for strategy in portfolios:
+                strategy.end_portfolio_split(symbol)
+
+        def adopt() -> None:
+            # Each on its own: one portfolio failing to take it in must not
+            # leave the next one holding the instrument back.
+            for strategy in portfolios:
+                try:
+                    strategy.adopt_portfolio_split(symbol, ratio)
+                except Exception:
+                    logger.exception("%s: a portfolio could not take in the split", symbol)
+
+        handed_over = False
+        try:
+            writes: dict[str, Any] = {}
+            for strategy in portfolios:
+                refusal = strategy.portfolio_split_refusal(symbol)
+                if refusal is not None:
+                    raise ControlRejection(refusal)
+                restated = strategy.portfolio_split_writes(symbol, ratio)
+                if restated:
+                    writes.update(restated)
+            # The total agreeing is not each owner holding whole shares: one for
+            # ten across 1 + 19 is 2 on the account and 0.1 + 1.9 in the ledger.
+            quantities = [
+                restated_trade(trade, ratio).current_amount for trade in ledger.positions(symbol)
+            ]
+            for state in writes.values():
+                if symbol in (state.get("amounts") or {}):
+                    quantities.append(state["amounts"][symbol])
+                if symbol in (state.get("dust") or {}):
+                    quantities.append(state["dust"][symbol]["quantity"])
+            lot = self._composition.venue.round_amount
+            if any(
+                abs(float(lot(symbol, quantity)) - quantity) > NET_TOLERANCE
+                for quantity in quantities
+            ):
+                raise ControlRejection("owner_split_not_whole")
+            # From here the store's outcome decides: taken in when it commits,
+            # given up when it does not, even if this command is cancelled.
+            handed_over = True
+            trades = await ledger.restate_split(
+                symbol, ratio, state=writes, on_stored=adopt, on_failed=give_up
+            )
+        except ControlRejection:
+            raise
+        except Exception:
+            # One transaction: nothing was rewritten.
+            give_up()
+            logger.exception("%s: restating the holdings across a split failed", symbol)
+            raise ControlRejection("restatement_not_stored") from None
+        finally:
+            if not handed_over:
+                give_up()
+        for strategy in portfolios:
+            # The store holds the copy written with the trades; this one
+            # carries what the strategies decided while it was written.
+            try:
+                await strategy.save_portfolio(context)
+            except Exception:
+                logger.exception("%s: saving a restated portfolio failed", symbol)
+        await self._reconcile_after_manual_change(coordinator, ledger, observed, symbol)
+        await self._inform(
+            f"📝 {symbol}: restated across a {ratio.numerator}-for-{ratio.denominator} split "
+            f"(ratio {ratio_text(ratio)}); the holdings now come to {ledger.net(symbol):g}, "
+            "every price divided by the ratio and the money as it was. No order was sent"
+        )
+        return "completed", {
+            "restated": [
+                {
+                    "strategy_id": trade.strategy_id,
+                    "amount": trade.current_amount,
+                    "average_price": trade.current_average_price,
+                }
+                for trade in trades
+            ]
+        }
+
     async def _manual_watch(
         self, request: dict[str, Any], context: LiveContext
     ) -> tuple[str, dict[str, Any]]:
@@ -5935,6 +6091,25 @@ def _signed_position(position: ExchangePosition | None) -> float:
         return 0.0
     sign = 1.0 if position.direction is ExchangePositionDirection.LONG else -1.0
     return position.position_amount * sign
+
+
+def _split_hint(held: float, reported: float) -> str:
+    """A pointer to ``restate_split`` when the account holds a split of the ledger.
+
+    Only a suggestion: a ratio that happens to be whole is not proof of a
+    split, and nothing is restated unless the operator says so.
+    """
+
+    if held == 0 or reported == 0 or (held > 0) != (reported > 0):
+        return ""
+    ratio = Fraction(str(reported)) / Fraction(str(held))
+    # Splits are small whole ratios -- 2-for-1, 3-for-2, 1-for-10.
+    if ratio == 1 or max(ratio.numerator, ratio.denominator) > 50:
+        return ""
+    return (
+        f". If it split {ratio.numerator}-for-{ratio.denominator}, restate_split with ratio "
+        f"{ratio} and expected_venue_amount {abs(reported):g} restates the holdings"
+    )
 
 
 def _signed_amount(trade: Trade | None) -> float:

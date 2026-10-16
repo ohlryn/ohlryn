@@ -37,11 +37,14 @@ accounting for the excess.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from copy import deepcopy
 from datetime import datetime, timedelta
+from fractions import Fraction
+from typing import Any
 
 from ohlryn.application.live.config import MANUAL_OWNER, POSITION_DISAGREEMENT_MARK
 from ohlryn.application.live.manual_attribution import external_client_id
@@ -618,6 +621,50 @@ class LivePositionLedger:
         # with it, so a gap seen right after one is not excused as lag.
         self._restore_last_fill(pair, previous_last_fill)
         return trade
+
+    async def restate_split(
+        self,
+        pair: str,
+        ratio: Fraction,
+        *,
+        state: Mapping[str, Any] | None = None,
+        on_stored: Callable[[], None] | None = None,
+        on_failed: Callable[[], None] | None = None,
+    ) -> tuple[Trade, ...]:
+        """Every owner's holding of ``pair`` in post-split units, stored together.
+
+        ``state`` is strategy state written in the same transaction -- a
+        portfolio target that counts this holding -- and ``on_stored`` is told
+        once it is, to take that state in; ``on_failed`` once it is known not
+        to have been, whoever is still waiting. The trades are rewritten in place,
+        so whoever holds one sees the restated holding.
+
+        What is held in memory follows the store, not the caller: the write
+        runs on a thread that commits whether or not the command awaiting it
+        is cancelled, so it is taken in when the commit lands. A cancelled
+        caller that skipped it would leave the old units here over a store in
+        the new ones, for the next save of either to write back half of.
+        """
+
+        from ohlryn.application.live.splits import restated_trade
+
+        held = self.positions(pair)
+        restated = [restated_trade(trade, ratio) for trade in held]
+
+        def stored(write: asyncio.Future[None]) -> None:
+            if write.cancelled() or write.exception() is not None:
+                if on_failed is not None:
+                    on_failed()
+                return
+            for trade, after in zip(held, restated, strict=True):
+                trade.__dict__.update(after.__dict__)
+            if on_stored is not None:
+                on_stored()
+
+        write = asyncio.ensure_future(self._store.restate_trades(restated, state or {}))
+        write.add_done_callback(stored)
+        await asyncio.shield(write)
+        return held
 
     def external_residual(self, pair: str, observed: ExchangePosition | None) -> float:
         """The account quantity no managed fill and no manual holding attributes.

@@ -71,6 +71,10 @@ _ACTION_FIELDS = {
     # an order.
     "adopt_residual": {"instrument_id", "side", "amount", "strategy_id"},
     "release_manual": {"instrument_id"},
+    # Every holding of an instrument restated across a split the account
+    # already shows: quantities times the ratio, prices divided by it. No order
+    # is sent; refused unless the account holds exactly that.
+    "restate_split": {"instrument_id", "ratio", "expected_venue_amount"},
     # A closing level of the operator's holding: added, or moved or resized by id.
     "manual_exit_set": {"instrument_id", "exit_id", "role", "kind", "price", "size"},
     "manual_exit_remove": {"instrument_id", "exit_id"},
@@ -123,7 +127,7 @@ def parse_command(body: object) -> dict[str, Any]:
             value = command[key]
             if not isinstance(value, str) or not value.strip() or len(value) > 256:
                 raise ValueError(f"{key} must be a nonempty string of at most 256 characters")
-    for key in ("amount", "stake_amount", "leverage", "price"):
+    for key in ("amount", "stake_amount", "leverage", "price", "expected_venue_amount"):
         if key in command:
             value = command[key]
             try:
@@ -140,6 +144,7 @@ def parse_command(body: object) -> dict[str, Any]:
         "close_position",
         "adopt_residual",
         "release_manual",
+        "restate_split",
     }:
         if "instrument_id" not in command:
             raise ValueError("instrument_id is required")
@@ -201,6 +206,13 @@ def parse_command(body: object) -> dict[str, Any]:
     for key in ("reason",):
         if key in command and (not isinstance(command[key], str) or len(command[key]) > 500):
             raise ValueError("reason must be a string of at most 500 characters")
+    if action == "restate_split":
+        from ohlryn.application.live.splits import parse_ratio, ratio_text
+
+        if "ratio" not in command or "expected_venue_amount" not in command:
+            raise ValueError("restate_split requires ratio and expected_venue_amount")
+        # Kept as the exact fraction it names, so 0.1 stays one tenth.
+        command["ratio"] = ratio_text(parse_ratio(command["ratio"]))
     if action == "adopt_residual" and "amount" not in command:
         raise ValueError("adopt_residual amount is required")
     if action in {"manual_entry", "manual_add"} and {"stake_amount", "amount"} <= command.keys():

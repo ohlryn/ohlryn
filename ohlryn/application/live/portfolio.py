@@ -15,6 +15,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
+from fractions import Fraction
 from typing import Any
 
 from ohlryn.application.live.bot_config import PortfolioLimitOrders
@@ -55,6 +56,12 @@ class PortfolioResumeRefused(Exception):
         self.code = code
 
 
+#: Order statuses a portfolio entry ends in.
+_FINISHED_ORDER_STATUSES = frozenset({"filled", "rejected", "canceled", "expired"})
+#: Statuses of an entry that never left this run: planned, or held back.
+_NEVER_SENT_ORDER_STATUSES = frozenset({"planned", "blocked"})
+
+
 class PortfolioRebalancer:
     def __init__(
         self,
@@ -83,6 +90,15 @@ class PortfolioRebalancer:
         self.state: dict[str, Any] | None = None
         self._loaded = False
         self._verified_at: datetime | None = None
+        # Instruments whose holding is being restated across a split: from
+        # before the restatement is planned until it is taken in or given up,
+        # no order of them is sent -- one sent in between would be sized in
+        # the old units and dropped from the restated target.
+        self._restating: set[str] = set()
+        # The target each restatement was planned against, by instrument. A
+        # different target by the time it is taken in was planned on the
+        # restated account already and is left as it is.
+        self._split_targets: dict[str, Any] = {}
         self._reservation_basis: dict[str, Any] | None = None
 
     async def restore(self, context: LiveContext) -> None:
@@ -185,6 +201,90 @@ class PortfolioRebalancer:
     @property
     def _key(self) -> str:
         return f"portfolio.execution.v2:{self.strategy_id}"
+
+    def split_writes(self, symbol: str, ratio: Fraction) -> dict[str, Any] | None:
+        """The checkpoint rows that restate ``symbol``'s target across a split, or ``None``.
+
+        Written by the caller in the same transaction as the restated holding,
+        so a crash leaves the two agreeing. What this process holds is restated
+        by :meth:`adopt_split` once that transaction is stored.
+        """
+
+        from ohlryn.application.live.splits import restated_portfolio_state
+
+        self._split_targets[symbol] = (self.state or {}).get("target_id")
+        restated = restated_portfolio_state(self.state, symbol, ratio)
+        if restated is None:
+            return None
+        writes = {self._key: restated}
+        if restated.get("target_id"):
+            writes[f"portfolio.result:{self.strategy_id}:{restated['target_id']}"] = restated
+        return writes
+
+    def split_refusal(self, symbol: str) -> str | None:
+        """Why ``symbol`` cannot be restated across a split now, or ``None``.
+
+        An order of this target that may have reached the venue -- being sent,
+        resting, or of unknown outcome -- was sized and priced in the old units
+        and is waited for. One that never left this run is not a reason: the
+        restatement releases it (``restated_portfolio_state``), as a limit
+        ladder releases an unsent order, and the phase is planned again from
+        the restated account. Refusing on those instead would refuse for good,
+        since the split's own disagreement keeps them held back. A status this
+        engine does not know is treated as possibly sent.
+        """
+
+        for entry in (self.state or {}).get("orders", ()):
+            if (
+                entry.get("symbol") == symbol
+                and not entry.get("retired")
+                and entry.get("status") not in _FINISHED_ORDER_STATUSES | _NEVER_SENT_ORDER_STATUSES
+            ):
+                return "portfolio_rebalance_in_progress"
+        return None
+
+    def begin_split(self, symbol: str) -> None:
+        """Hold back every order of ``symbol`` until :meth:`adopt_split` or :meth:`end_split`."""
+
+        self._restating.add(symbol)
+
+    def end_split(self, symbol: str) -> None:
+        """Give up a restatement that was not stored: ``symbol`` trades as before."""
+
+        self._restating.discard(symbol)
+        self._split_targets.pop(symbol, None)
+
+    def adopt_split(self, symbol: str, ratio: Fraction) -> None:
+        """Restate the checkpoint this process holds, once the store holds it restated.
+
+        The same transformation, applied to the state as it is now rather than
+        the copy written: a decision made while the store was writing -- on
+        another instrument, or an order released -- is kept, not reverted.
+        Only orders still unsent are released. A target planned since the
+        restatement was -- its quantities already in the new shares -- is
+        left as it is. The caller saves it after.
+
+        The instrument trades again whatever happens here: a hold that outlived
+        a failed transform would last until the process restarted.
+        """
+
+        from ohlryn.application.live.splits import restated_portfolio_state
+
+        planned_against = self._split_targets.pop(symbol, None)
+        try:
+            if (self.state or {}).get("target_id") != planned_against:
+                return
+            restated = restated_portfolio_state(self.state, symbol, ratio)
+            if restated is not None:
+                self.state = restated
+        finally:
+            self._restating.discard(symbol)
+
+    async def save(self, context: LiveContext) -> None:
+        """Store the checkpoint as this process holds it."""
+
+        if self.state is not None:
+            await self._save(context)
 
     async def _save(self, context: LiveContext) -> None:
         if self.state is not None:
@@ -1249,6 +1349,8 @@ class PortfolioRebalancer:
             return None
         if self.state.get("halted") or entry["status"] not in ("planned", "blocked"):
             return False
+        if entry["symbol"] in self._restating:
+            return False
         try:
             # Re-observe ACK/fill effects before every sequential submission.
             await self._settle_for_admission(context)
@@ -1295,6 +1397,9 @@ class PortfolioRebalancer:
                     str(self.state["budget"])
                 ):
                     raise PortfolioTargetError("margin changed after preflight")
+            if entry["symbol"] in self._restating:
+                # A restatement began while this was being admitted.
+                return False
             entry["status"] = "submitting"
             await self._save(context)
             return True

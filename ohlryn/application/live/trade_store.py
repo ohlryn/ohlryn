@@ -34,7 +34,7 @@ import json
 import math
 import sqlite3
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -519,6 +519,38 @@ class SqliteTradeStore:
 
         async with self._lock:
             await asyncio.to_thread(self._held, self._save_trade_transaction, trade)
+
+    async def restate_trades(self, trades: Sequence[Trade], state: Mapping[str, Any]) -> None:
+        """Rewrite open trades and strategy state together, or not at all.
+
+        For a holding restated by the operator -- a split -- where a crash
+        between rewriting one owner's trade and the next, or the trades and the
+        portfolio target that counts them, would leave a ledger that disagrees
+        with itself. Every trade must already be stored.
+        """
+
+        if any(trade.id is None for trade in trades):
+            raise ValueError("only stored trades can be restated")
+        rows = [(key, json.dumps(value)) for key, value in state.items()]
+
+        def write() -> None:
+            self._connection.execute("BEGIN IMMEDIATE")
+            try:
+                for trade in trades:
+                    self._save_trade_row(trade)
+                    self._save_orders(trade)
+                self._connection.executemany(
+                    "INSERT INTO strategy_state (key, value) VALUES (?, ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    rows,
+                )
+                self._connection.execute("COMMIT")
+            except BaseException:
+                self._connection.execute("ROLLBACK")
+                raise
+
+        async with self._lock:
+            await asyncio.to_thread(self._held, write)
 
     async def fill_projection_applied(
         self,

@@ -47,6 +47,7 @@ from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from fractions import Fraction
 from types import MappingProxyType
 from typing import Any
 
@@ -1675,6 +1676,26 @@ class LiveStrategyDriver:
         """
 
         return bool(self._default_strategy.portfolio_rebalance_enable)
+
+    def portfolio_split_writes(self, symbol: str, ratio: Fraction) -> dict[str, Any] | None:
+        """This strategy's portfolio checkpoint restated across a split of ``symbol``."""
+
+        return self._portfolio.split_writes(symbol, ratio)
+
+    def portfolio_split_refusal(self, symbol: str) -> str | None:
+        return self._portfolio.split_refusal(symbol)
+
+    def begin_portfolio_split(self, symbol: str) -> None:
+        self._portfolio.begin_split(symbol)
+
+    def end_portfolio_split(self, symbol: str) -> None:
+        self._portfolio.end_split(symbol)
+
+    def adopt_portfolio_split(self, symbol: str, ratio: Fraction) -> None:
+        self._portfolio.adopt_split(symbol, ratio)
+
+    async def save_portfolio(self, context: LiveContext) -> None:
+        await self._portfolio.save(context)
 
     def portfolio_resume_token(self):
         state = self._portfolio.state or {}

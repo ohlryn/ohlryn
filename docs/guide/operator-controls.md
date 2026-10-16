@@ -118,6 +118,7 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 | `close_all_positions` | Optional strategy/instrument filters; close the frozen set of managed strategy positions. Without `strategy_id` it leaves the operator's own holdings (below) alone; `strategy_id: "manual"` closes those. |
 | `adopt_residual` | `instrument_id`, `side` (`long`/`short`), positive `amount`, optional `strategy_id`. Books an unexplained account difference as the operator's own holding -- or, naming a strategy, as that strategy's. Sends no order. See Manual holdings below. |
 | `release_manual` | `instrument_id`. Forgets the operator's own holding of that instrument. Sends no order. |
+| `restate_split` | `instrument_id`, `ratio` (new shares per old: `2`, `0.1` or `"1/10"`), positive `expected_venue_amount`. Restates every holding of a share across a split the account already shows. Sends no order. See Splits below. |
 | `manual_exit_set` | `instrument_id`, `role` (`tp`/`sl`), `kind` (`limit`/`market`), `price`, optional `size` (share in (0, 1]; omitted is the whole holding) and `exit_id` (move or resize that level). A closing level of the operator's own holding. |
 | `manual_exit_remove` | `instrument_id`, `exit_id`. Removes a closing level and cancels its order. |
 | `manual_watch` | `instrument_id`, `watch` (boolean). Adds or removes an instrument from the connection's watchlist on the manual screen. Sends no order. |
@@ -339,6 +340,32 @@ holding without an order (`manual_not_held` when there is none,
 still holds that quantity, the next audit reports it as a disagreement again.
 Registering, releasing, booking an outside fill and manual fills are sent as
 informational notifications.
+
+### Splits
+
+A split is not a fill. The morning after one the account holds the new number of
+shares, the ledger still holds the old one, and every strategy holding the share
+stops on the disagreement -- a portfolio target retries every minute and plans
+nothing new. On a venue that trades shares the disagreement alert names the
+ratio it is shaped like and the `restate_split` that would answer it. Registering
+the difference with `adopt_residual` instead would book it as a fill at today's
+price and get the cost and the profit wrong.
+
+`restate_split` rewrites every owner's holding of the instrument -- each
+strategy's and the operator's -- in post-split units: quantities times the
+ratio, prices (average, entry, stop, target, and the fills the holding is made
+of) divided by it, the money paid and made left as it was. A portfolio target
+that counts the holding is restated with it, in the same transaction, so a
+finished rebalance does not read as one that changed. It is compare-and-set: the
+account is read again and the command goes through only when it holds exactly
+the ledger times the ratio (`account_is_not_this_split` otherwise -- a cash-in-lieu
+remainder is refused, not rounded) and exactly `expected_venue_amount`
+(`venue_amount_changed`). It is refused while an order on the instrument is open
+(`orders_pending`), while the operator's closing levels are set on it
+(`manual_exits_set`; their prices are in the old units -- remove and set them
+again), while a fill is landing, and when nothing is held (`nothing_held`). Run
+again after it has gone through, it finds the account agreeing and is refused,
+so it is never applied twice. Nothing restates a holding unasked.
 
 ## Entry blocks
 
