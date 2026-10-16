@@ -375,8 +375,25 @@ async def compute_target(self, context):  # a PortfolioStrategy
 candidate or a live run whose declared symbol has no bars in any layer is
 refused before it starts, and a backtest whose stored sessions end before its
 window begins is refused too. Files are read again when they change, so a store
-refreshed while a bot runs is seen at its next decision. Signal inputs are
-read, not downloaded: keep the store current before the decision time.
+refreshed while a bot runs is seen at its next decision.
+
+**How they are kept current.** Like the rest of a strategy's declared data, from
+each input's own `source`:
+
+- `ohlryn download --config` fetches every input's daily bars, and the splits and
+  dividends that adjust them, whatever market the strategy trades -- a perpetual
+  strategy's fund closes included.
+- A bot's reference refresh asks that source at most once per cadence slot, and
+  an hour after a failure. A KIS bot that names `data.sources` also fills a signal
+  symbol of its own market from its broker, as it does a traded one. One that
+  names none keeps only the symbols it trades or reads dividends of, and fails the
+  refresh for any other signal symbol, naming it, since nothing would keep it.
+  A bot of another venue has no broker to fill it: when the vendor goes without --
+  or answers without the session a decision is owed, which is then asked again an
+  hour later rather than in the next slot -- the stored sessions stand, the refresh
+  says so in a warning, and a decision that needs a later session waits for it.
+- The source's key (`EODHD_API_KEY`) is one `doctor`, `live doctor` and the deploy
+  check ask for.
 
 A backtest has every session from its close. A live store has it only once the
 refresh lands, minutes to hours later, so a strategy that decides right after
@@ -597,6 +614,8 @@ stops the download before any request. The following are refused before any requ
 symbol with no main source, a main source that cannot state that kind (`kis`, which its
 bot's reference refresh keeps), and a timeframe its main source does not state (EODHD's
 minute bars, say). A strategy reading minute bars also gets the daily bars that adjust them.
+Every strategy's signal inputs are planned too, whatever market it trades, from the input's
+own `source`.
 
 A strategy reads a declared series with `self.dp.load_macro_series("FRED:UNRATE:1mo")`, in a
 backtest and live alike. The result is a `MacroSeriesFrame`; read it as of a moment with

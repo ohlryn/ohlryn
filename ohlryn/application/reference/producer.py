@@ -49,6 +49,7 @@ from ohlryn.acquisition.coverage import ensure_candle_coverage, ensure_funding_c
 from ohlryn.acquisition.equity import resolve_daily_file, resolve_dividend_file
 from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
+from ohlryn.application.config_data import STOCK_MARKET, signal_input_sources
 from ohlryn.application.live.candidate_data import UNIVERSE_MEMBERSHIP_DOCUMENT
 from ohlryn.application.reference.broker import (
     UnledgeredActionError,
@@ -80,6 +81,7 @@ from ohlryn.reference import (
     cohort_sha256,
     historical_selector,
 )
+from ohlryn.signal_inputs import SignalCandles
 from ohlryn.strategy import IStrategy, StrategyLoader, WorkspaceStrategySource
 from ohlryn.strategy_data import strategy_data_requirements
 
@@ -350,6 +352,8 @@ def _reference_input_fingerprint(coverage: dict, data_end: datetime) -> str:
             "source": universe.get("source"),
         },
     }
+    if coverage.get("signals"):
+        payload["signals"] = coverage["signals"]
     return _producer_fingerprint(payload)
 
 
@@ -365,6 +369,7 @@ def _history_fingerprint(
     dividends: tuple[str, ...] = (),
     sources: DataSources | None = None,
     macro: tuple[str, ...] = (),
+    signal_inputs: tuple[SignalCandles, ...] = (),
 ) -> str:
     """Fingerprint every stored candle and funding row opening at or before ``through``.
 
@@ -428,6 +433,19 @@ def _history_fingerprint(
                 ),
             ]
             for series_id in macro
+        ]
+    if signal_inputs:
+        # The signal sessions a decision reads, from every layer its view is
+        # read from: a correction in any of them voids the flat point too.
+        document["signals"] = [
+            [symbol, segment, source, digest(path, column)]
+            for declared in signal_inputs
+            if declared.exchange == STOCK_MARKET
+            for symbol in declared.symbols
+            for segment, column in (("1d", "date"), ("splits", "ex_date"), ("dividends", "ex_date"))
+            for source, path in layer_files(
+                data_dir, declared.exchange, segment, symbol, main=declared.source
+            )
         ]
     if sources is not None:
         # Every layer a view is read from: a correction in any of them voids it.
@@ -500,26 +518,14 @@ VENDOR_RETRY_AFTER = timedelta(hours=1)
 VENDOR_FALLBACK_SESSIONS = 5
 
 
-def _refresh_vendor_layers(
-    native: dict,
-    *,
-    data_dir: Path,
-    moment: datetime,
-    slot: datetime,
-    state_path: Path,
-    symbols: list[str],
-    exchange: str,
-    sources: DataSources,
+def _ask_vendor(
+    native: dict, *, data_dir: Path, moment: datetime, slot: datetime, state_path: Path
 ) -> str | None:
-    """Refresh a broker bot's vendor layers at most once a slot; a warning when it went without.
+    """Refresh a bot's vendor layers at most once a slot; why it went without, or None.
 
     A vendor that answered once this cadence slot is not asked again in it,
     and one that failed is not asked again for :data:`VENDOR_RETRY_AFTER`.
-    Without a fresh answer the broker still fills the sessions after the
-    vendor history already stored, adjusted by its ledger -- and refused, as
-    always, where the broker priced an action that ledger lacks. A symbol the
-    vendor has never written fails the refresh: the broker would otherwise lay
-    its whole history down as traded, with nothing to adjust it.
+    A failure keeps every stored file.
     """
 
     state = _read_vendor_state(state_path)
@@ -544,6 +550,32 @@ def _refresh_vendor_layers(
                 {"attempted_at": moment.isoformat(), "succeeded_slot": slot.isoformat()},
             )
             return None
+    return reason
+
+
+def _refresh_vendor_layers(
+    native: dict,
+    *,
+    data_dir: Path,
+    moment: datetime,
+    slot: datetime,
+    state_path: Path,
+    symbols: list[str],
+    exchange: str,
+    sources: DataSources,
+) -> str | None:
+    """Refresh a broker bot's vendor layers (:func:`_ask_vendor`); a warning when it went without.
+
+    Without a fresh answer the broker still fills the sessions after the
+    vendor history already stored, adjusted by its ledger -- and refused, as
+    always, where the broker priced an action that ledger lacks. A symbol the
+    vendor has never written fails the refresh: the broker would otherwise lay
+    its whole history down as traded, with nothing to adjust it.
+    """
+
+    reason = _ask_vendor(native, data_dir=data_dir, moment=moment, slot=slot, state_path=state_path)
+    if reason is None:
+        return None
     owed = last_owed_session(moment)
     behind: dict[str, int | None] = {}
     for symbol in symbols:
@@ -1055,13 +1087,86 @@ def _refresh_strategy(
             if "sources" in native["data"]
             else None
         )
+        # Stock symbols the decision reads as signal inputs, each from its own source.
+        signal_symbols = sorted(
+            {
+                symbol
+                for declared in requirements.signal_inputs
+                if declared.exchange == STOCK_MARKET
+                for symbol in declared.symbols
+            }
+        )
+        signal_sources = signal_input_sources(requirements.signal_inputs)
+        if broker is None and signal_symbols:
+            # No broker fills them here: a vendor that went without leaves the
+            # stored sessions, and a decision that needs a later one waits for
+            # it (the engine's freshness gate) rather than reading it stale.
+            state_path = reference_dir / f"{sid}.vendor.json"
+            warning = _ask_vendor(
+                native,
+                data_dir=resolved_data_dir,
+                moment=moment,
+                slot=plan.cadence_slot,
+                state_path=state_path,
+            )
+            if warning is None:
+                assert signal_sources is not None
+                owed = last_owed_session(moment)
+                lacking = [
+                    symbol
+                    for symbol in signal_symbols
+                    if (
+                        boundary := main_boundary(
+                            resolved_data_dir, STOCK_MARKET, symbol, signal_sources
+                        )
+                    )
+                    is None
+                    or boundary < owed
+                ]
+                if lacking:
+                    # An answer is not the session: with nothing to fill it, the
+                    # vendor is asked again once the retry pause has passed
+                    # rather than only in the next slot.
+                    _await_vendor_ledger(state_path, moment)
+                    warning = (
+                        f"the vendor answered without the {owed} session for "
+                        f"{', '.join(lacking)}; asked again after {VENDOR_RETRY_AFTER}"
+                    )
+            if warning is not None:
+                warning = f"{warning}; signal inputs keep the sessions already stored"
+                warnings.append(f"vendor refresh: {warning}")
+                print(f"{runtime_id}/{sid}: WARNING vendor refresh: {warning}", flush=True)
         if broker is not None:
             if timeframes != ["1d"]:
                 raise ValueError(
                     f"reference-unavailable: venue {venue!r} keeps daily history only, "
                     f"and this strategy reads {timeframes}"
                 )
-            if sources is not None:
+            # A signal symbol of the bot's own market is kept like a traded one:
+            # its vendor layers refreshed, the broker filling what they lack.
+            broker_signals = signal_symbols if sources is not None and store == STOCK_MARKET else []
+            # A signal symbol it trades or reads dividends of is kept with them;
+            # one it only reads as a signal is kept only through data.sources.
+            unkept = (
+                []
+                if broker_signals
+                else sorted(set(signal_symbols) - {*pairs, *requirements.dividends})
+            )
+            if unkept:
+                # Nothing else would keep them: refused where an operator sees
+                # it rather than read ever staler behind the freshness gate.
+                raise ValueError(
+                    "reference-unavailable: this broker bot reads signal inputs "
+                    f"({', '.join(unkept)}) it neither trades nor reads dividends of, and "
+                    f"keeps those only through data.sources over its {STOCK_MARKET!r} store; "
+                    "name data.sources for them"
+                )
+            read_sources = (
+                signal_input_sources(requirements.signal_inputs, sources)
+                if broker_signals
+                else sources
+            )
+            if read_sources is not None:
                 # The main sources first: the broker fills only what they lack.
                 warning = _refresh_vendor_layers(
                     native,
@@ -1069,9 +1174,9 @@ def _refresh_strategy(
                     moment=moment,
                     slot=plan.cadence_slot,
                     state_path=reference_dir / f"{sid}.vendor.json",
-                    symbols=sorted({*pairs, *requirements.dividends}),
+                    symbols=sorted({*pairs, *requirements.dividends, *broker_signals}),
                     exchange=store,
-                    sources=sources,
+                    sources=read_sources,
                 )
                 if warning is not None:
                     warnings.append(f"vendor refresh: {warning}")
@@ -1082,10 +1187,10 @@ def _refresh_strategy(
                     config_root=config_root,
                     data_dir=resolved_data_dir,
                     exchange=store,
-                    daily=sorted({*pairs, *requirements.dividends}),
+                    daily=sorted({*pairs, *requirements.dividends, *broker_signals}),
                     dividends=list(requirements.dividends),
                     moment=moment,
-                    sources=sources,
+                    sources=read_sources,
                 )
             except UnledgeredActionError:
                 # Only the vendor can state the action, so the retry asks it.
@@ -1216,6 +1321,24 @@ def _refresh_strategy(
             coverage["dividends"] = dividend_rows
         if universe:
             coverage["universe"] = universe
+        if signal_symbols:
+            assert signal_sources is not None
+            # The newest session each signal input holds: a session landing
+            # later in a slot is new input for the reference, as a candle is.
+            coverage["signals"] = [
+                {
+                    "symbol": symbol,
+                    "last_session": None
+                    if (
+                        boundary := main_boundary(
+                            resolved_data_dir, STOCK_MARKET, symbol, signal_sources
+                        )
+                    )
+                    is None
+                    else boundary.isoformat(),
+                }
+                for symbol in signal_symbols
+            ]
         input_fingerprint = _reference_input_fingerprint(coverage, end)
         plan = plan_reference_refresh(
             ReferenceRefreshContext(
@@ -1266,6 +1389,7 @@ def _refresh_strategy(
             dividends=requirements.dividends,
             sources=sources,
             macro=requirements.macro,
+            signal_inputs=requirements.signal_inputs,
         )
         flat_options: dict = {"flat_restart": None, "flat_fallback": None}
         if (

@@ -1,10 +1,13 @@
-"""``ohlryn download --config`` for what a stock strategy reads beyond exchange candles.
+"""``ohlryn download --config`` for what a strategy reads beyond exchange candles.
 
 A config states what each strategy reads and, in ``data.sources``, which source
 is main for each kind of data. This turns that into one plan: per symbol and
 source, the layer to refresh -- the daily bars of every instrument and of every
-symbol whose dividends a strategy declares, with the splits and dividends that
-adjust them -- and the published macro series the strategies declare.
+symbol whose dividends a stock strategy declares, with the splits and dividends
+that adjust them; the daily bars, splits and dividends of every symbol any
+strategy declares as a signal input, from that input's own ``source``, whatever
+market the strategy trades; and the published macro series the strategies
+declare.
 
 The plan is run as one unit. Every symbol and every series is read and checked
 before anything is written, and one failure writes nothing: the inputs one
@@ -27,6 +30,7 @@ from ohlryn.acquisition.credentials import SourceKey, resolve_source_key
 from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.data.equity_store import BARS, DIVIDENDS, SPLITS, DataSources, parse_data_sources
+from ohlryn.signal_inputs import SignalCandles
 from ohlryn.strategy_data import StrategyDataRequirements, strategy_data_requirements
 
 #: What each vendor states, by the kind a run names a main source for.
@@ -117,6 +121,9 @@ def plan_config_data(
                 for series in requirements.macro:
                     if series not in plan.macro:
                         plan.macro.append(series)
+                # Whatever market the strategy trades: a perpetual run on US
+                # fund closes needs them downloaded as much as a stock run does.
+                _plan_signal_inputs(plan, strategy, requirements)
                 exchange = (strategy.get("data") or data).get("exchange")
                 if exchange != STOCK_MARKET:
                     plan.market_strategies += 1
@@ -175,6 +182,54 @@ def _plan_stock_strategy(
                 continue
             _require_vendor(label, symbol, main, kind)
             plan.layers.setdefault((main, symbol), set()).add(kind)
+
+
+def _plan_signal_inputs(
+    plan: ConfigDataPlan, strategy: Mapping[str, Any], requirements: StrategyDataRequirements
+) -> None:
+    """Each signal symbol's bars, and the splits and dividends that adjust them, from its source.
+
+    A signal input is read with its own ``source`` as main for all three, so
+    that source's ledger is what adjusts the bars -- the same layers a stock
+    symbol of that source is downloaded into.
+    """
+
+    label = f"strategy {strategy.get('id')!r}"
+    for declared in requirements.signal_inputs:
+        stated = VENDOR_BAR_TIMEFRAMES.get(declared.source)
+        for symbol in declared.symbols:
+            _require_vendor(label, symbol, declared.source, BARS)
+            if stated is not None and declared.timeframe not in stated:
+                raise ConfigDataError(
+                    f"{label}: {declared.source} states no {declared.timeframe} bars for "
+                    f"signal input {symbol}"
+                )
+            layers = plan.layers.setdefault((declared.source, symbol), set())
+            layers.add(f"{BARS}:{declared.timeframe}")
+            layers.update(VENDOR_KINDS[declared.source] & {SPLITS, DIVIDENDS})
+
+
+def signal_input_sources(
+    inputs: Iterable[SignalCandles], base: DataSources | None = None
+) -> DataSources | None:
+    """``base`` with each stock signal symbol read from its input's ``source``, or ``base``.
+
+    Where a symbol is both a signal input and named by ``data.sources`` the
+    two agree (a config that says otherwise is refused at load), so the
+    input's statement can stand for it.
+    """
+
+    symbols = {
+        symbol: {BARS: declared.source, SPLITS: declared.source, DIVIDENDS: declared.source}
+        for declared in inputs
+        if declared.exchange == STOCK_MARKET
+        for symbol in declared.symbols
+    }
+    if not symbols:
+        return base
+    if base is None:
+        return DataSources({}, symbols)
+    return DataSources(base.defaults, {**base.symbols, **symbols})
 
 
 def _require_vendor(label: str, symbol: str, main: str, kind: str) -> None:

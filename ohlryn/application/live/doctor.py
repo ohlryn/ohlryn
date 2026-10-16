@@ -205,25 +205,33 @@ def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) ->
 def _data(config: LiveRunConfig) -> Iterator[str]:
     """The sources the history is read from and where each one's key is found.
 
-    Said only for a run that names sources or declares macro series: those are
-    what its reference refresh downloads with a vendor's key. A missing key is
-    reported, not refused -- the deploy check refuses it in the bot's
-    environment file -- because the run itself reads stored files only.
+    Said only for a run that names sources, declares macro series or reads
+    signal inputs: those are what its reference refresh downloads with a
+    vendor's key. A missing key is reported, not refused -- the deploy check
+    refuses it in the bot's environment file -- because the run itself reads
+    stored files only.
     """
 
     from ohlryn.acquisition.credentials import declared_sources, source_key_lines
 
     store = config.candle_store
     macro = sorted({series for shared in config.strategies for series in shared.requirements.macro})
-    if store is None or (store.sources is None and not macro):
-        return
-    if store.sources is None:
-        yield f"data: {store.exchange} store, no sources named (the unlabeled files)"
-    else:
-        named = json.dumps(store.sources.to_payload(), sort_keys=True)
-        yield f"data: {store.exchange} store, sources {named}"
-    payload = {} if store.sources is None else {"sources": store.sources.to_payload()}
-    for line in source_key_lines(declared_sources(payload, [{"macro": macro}])):
+    signals = [
+        declared.to_payload()
+        for shared in config.strategies
+        for declared in shared.requirements.signal_inputs
+    ]
+    if store is not None and (store.sources is not None or macro):
+        if store.sources is None:
+            yield f"data: {store.exchange} store, no sources named (the unlabeled files)"
+        else:
+            named = json.dumps(store.sources.to_payload(), sort_keys=True)
+            yield f"data: {store.exchange} store, sources {named}"
+    payload = (
+        {} if store is None or store.sources is None else {"sources": store.sources.to_payload()}
+    )
+    strategies = [{"macro": macro, "signal_inputs": signals}]
+    for line in source_key_lines(declared_sources(payload, strategies)):
         yield f"  key {line}"
 
 

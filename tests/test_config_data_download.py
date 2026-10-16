@@ -106,6 +106,77 @@ def test_exchange_strategies_are_left_to_the_candle_download(tmp_path: Path) -> 
     assert plan.empty and plan.market_strategies == 1
 
 
+def _signals(*symbols: str, source: str = "eodhd") -> list[dict]:
+    return [
+        {
+            "kind": "candles",
+            "exchange": "us",
+            "source": source,
+            "delivery": "closed",
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "symbols": list(symbols),
+        }
+    ]
+
+
+def _coin_on_fund_closes(*symbols: str, source: str = "eodhd") -> dict:
+    """A perpetual strategy that decides on US fund closes it does not trade."""
+
+    coin = dict(_spec_document()["strategies"][0], data={"exchange": "example-venue"})
+    coin["signal_inputs"] = _signals(*symbols, source=source)
+    return coin
+
+
+def test_an_exchange_strategys_signal_inputs_are_planned_from_their_own_source(
+    tmp_path: Path,
+) -> None:
+    plan = plan_config_data(
+        [_config(tmp_path, [_coin_on_fund_closes("SPY", "TLT")], None)], data_dir=tmp_path / "data"
+    )
+
+    # The bars and the ledger that adjusts them, from the input's source.
+    assert plan.layers == {
+        ("eodhd", "SPY"): {"bars:1d", "splits", "dividends"},
+        ("eodhd", "TLT"): {"bars:1d", "splits", "dividends"},
+    }
+    assert plan.sources() == {"eodhd"}
+    # Its exchange candles are still the candle download's.
+    assert plan.market_strategies == 1
+
+
+def test_a_stock_strategys_signal_only_symbol_joins_its_traded_ones(tmp_path: Path) -> None:
+    stock = _stock(["TQQQ"], signal_inputs=_signals("TQQQ", "TIP"))
+
+    plan = plan_config_data([_config(tmp_path, [stock], EODHD_ALL)], data_dir=tmp_path / "data")
+
+    assert plan.layers == {
+        ("eodhd", "TQQQ"): {"bars:1d", "splits", "dividends"},
+        ("eodhd", "TIP"): {"bars:1d", "splits", "dividends"},
+    }
+
+
+def test_a_signal_input_no_download_reads_is_refused_before_any_request(tmp_path: Path) -> None:
+    config = _config(tmp_path, [_coin_on_fund_closes("SPY", source="kis")], None)
+
+    with pytest.raises(ConfigDataError, match="reference refresh"):
+        plan_config_data([config], data_dir=tmp_path / "data")
+
+
+def test_an_exchange_config_downloads_its_signal_inputs(tmp_path: Path) -> None:
+    config = _config(tmp_path, [_coin_on_fund_closes("SPY")], None)
+    plan = plan_config_data([config], data_dir=tmp_path)
+    eodhd = _preparer("eodhd")
+
+    status = run_config_data(
+        plan, environ=KEYS, preparers={"eodhd": eodhd}, report=lambda line: None
+    )
+
+    assert status == 0
+    assert eodhd.calls == ["SPY"]  # type: ignore[attr-defined]
+    assert source_file(tmp_path, "eodhd", "us", "1d", "SPY").is_file()
+
+
 # --- running it ------------------------------------------------------------------------------
 
 

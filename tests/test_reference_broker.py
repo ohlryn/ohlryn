@@ -435,6 +435,92 @@ def test_a_bot_naming_its_sources_refreshes_the_vendor_and_keeps_the_broker_in_i
     assert ("daily", "SPY", FIRST_SESSION, True) in client.asked
 
 
+def test_a_signal_only_symbol_is_kept_like_a_traded_one(tmp_path, monkeypatch):
+    """TLT is read as a signal and never traded: the vendor and the broker still keep it."""
+
+    from ohlryn.data.equity_store import source_file
+
+    asked = _vendor(tmp_path, monkeypatch)
+    client = FakeKis()
+    document = _layered_bot()
+    document["strategies"][0]["signal_inputs"] = [
+        {
+            "kind": "candles",
+            "exchange": "us",
+            "source": "eodhd",
+            "delivery": "closed",
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "symbols": ["SPY", "TLT"],
+        }
+    ]
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, client, document)
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert sorted(asked) == ["SPY", "TLT"]
+    data = tmp_path / "data"
+    assert source_file(data, "eodhd", "us", "1d", "TLT").is_file()
+    assert source_file(data, "kis", "us", "1d", "TLT").is_file()
+    assert any(entry[:2] == ("daily", "TLT") for entry in client.asked)
+
+
+def test_a_broker_bot_reading_signal_inputs_without_sources_fails_naming_them(
+    tmp_path, monkeypatch
+):
+    """Nothing would keep them: refused where an operator sees it, not read ever staler."""
+
+    asked = _vendor(tmp_path, monkeypatch)
+    client = FakeKis()
+    document = kis_bot()
+    document["strategies"][0]["signal_inputs"] = [
+        {
+            "kind": "candles",
+            "exchange": "us",
+            "source": "eodhd",
+            "delivery": "closed",
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "symbols": ["TLT"],
+        }
+    ]
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, client, document)
+
+    assert not succeeded
+    reason = stem.with_suffix(".failure.json").read_text()
+    assert "reads signal inputs (TLT)" in reason and "name data.sources" in reason
+    assert asked == [] and client.asked == []
+
+
+def test_a_broker_bot_without_sources_keeps_a_signal_input_it_trades(tmp_path, monkeypatch):
+    """SPY is traded, so the broker keeps it; its signal view reads that layer."""
+
+    document = kis_bot()
+    document["strategies"][0]["signal_inputs"] = [
+        {
+            "kind": "candles",
+            "exchange": "us",
+            "source": "eodhd",
+            "delivery": "closed",
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "symbols": ["SPY"],
+        }
+    ]
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), document)
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    from ohlryn.data.signal_inputs import StoredSignalCandles
+    from ohlryn.signal_inputs import parse_signal_inputs
+
+    (declared,) = parse_signal_inputs(document["strategies"][0]["signal_inputs"])
+    assert not StoredSignalCandles(tmp_path / "data").read(declared, "SPY").empty
+
+
 def test_the_sources_deploy_assembles_are_what_the_reference_refreshes(tmp_path, monkeypatch):
     """The data a deployed bot's reference reads is the assembled document's, not a fixture's."""
 

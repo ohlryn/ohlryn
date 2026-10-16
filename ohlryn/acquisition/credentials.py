@@ -86,7 +86,8 @@ class _Redacting(logging.Filter):
 
 
 def declared_sources(data: object, strategies: Iterable[object]) -> set[str]:
-    """Every source a document names: ``data.sources`` (by default and per symbol) and macro.
+    """Every source a document names: ``data.sources`` (by default and per symbol), macro
+    and each strategy's signal inputs.
 
     Read from the authored shapes without validating them, so a check that only
     asks which keys a document needs can run before the document is loaded.
@@ -108,10 +109,15 @@ def declared_sources(data: object, strategies: Iterable[object]) -> set[str]:
             elif isinstance(value, Mapping):  # bars by timeframe
                 named.update(str(source) for source in value.values())
     for strategy in strategies:
-        macro = strategy.get("macro") if isinstance(strategy, Mapping) else None
-        for series in macro or ():
+        if not isinstance(strategy, Mapping):
+            continue
+        for series in strategy.get("macro") or ():
             if isinstance(series, str) and ":" in series:
                 named.add(series.split(":", 1)[0].casefold())
+        signal_inputs = strategy.get("signal_inputs")
+        for declared in signal_inputs if isinstance(signal_inputs, list) else ():
+            if isinstance(declared, Mapping) and isinstance(declared.get("source"), str):
+                named.add(declared["source"])
     return named
 
 

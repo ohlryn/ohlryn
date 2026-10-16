@@ -315,6 +315,7 @@ def _refresh_trailing_store(
     downloaders: list | None = None,
     selector_only: bool = False,
     membership: dict | None = None,
+    signal_inputs: list | None = None,
 ):
     """Refresh a strategy whose OLD pair stopped 26 days before the others.
 
@@ -387,6 +388,8 @@ def _refresh_trailing_store(
     document = bot()
     document["venue"]["exchange"] = document["data"]["exchange"] = "binance"
     document["strategies"][0]["instruments"] = sorted(_ENDS)
+    if signal_inputs is not None:
+        document["strategies"][0]["signal_inputs"] = signal_inputs
     config_root = tmp_path
     if selector_only:
         del document["strategies"][0]["instruments"]
@@ -887,3 +890,182 @@ def test_refresh_releases_previous_strategy_objects(tmp_path, monkeypatch, first
         second["id"]: first_outcome != "funding_failure",
     }
     assert funding_calls == 1  # Same coverage is reused without retaining its frame.
+
+
+# --- a venue bot that decides on US fund closes -----------------------------------------------
+
+_FUND_CLOSES = [
+    {
+        "kind": "candles",
+        "exchange": "us",
+        "source": "eodhd",
+        "delivery": "closed",
+        "timeframe": "1d",
+        "calendar": "nyse_rth",
+        "symbols": ["SPY"],
+    }
+]
+
+
+def _fund_vendor(
+    monkeypatch, *, fails: bool = False, days: tuple[str, ...] = ("2026-09-24", "2026-09-25")
+) -> list[str]:
+    import pandas as pd
+
+    from ohlryn.acquisition.equity_sources import (
+        EquitySourceError,
+        EquityUpdate,
+        empty_dividends,
+        empty_splits,
+    )
+
+    asked: list[str] = []
+
+    def prepare(symbol, *, data_dir, key, full, now=None, timeframes=(), start=None):
+        asked.append(symbol)
+        assert key.value == "e-key"
+        if fails:
+            raise EquitySourceError(f"{symbol}: the vendor refused")
+        closes = [661.0 + index for index in range(len(days))]
+        bars = pd.DataFrame(
+            {
+                "date": pd.to_datetime(list(days), utc=True),
+                "open": closes,
+                "high": closes,
+                "low": closes,
+                "close": closes,
+                "volume": [1.0] * len(days),
+                "adjusted_close": closes,
+            }
+        )
+        return EquityUpdate("eodhd", "us", symbol, bars, empty_splits(), empty_dividends())
+
+    monkeypatch.setenv("EODHD_API_KEY", "e-key")
+    monkeypatch.setattr("ohlryn.application.config_data._preparer", lambda source: prepare)
+    return asked
+
+
+def test_a_venue_bot_refreshes_its_signal_inputs_from_their_source(tmp_path, monkeypatch) -> None:
+    """No broker keeps them here, so the reference asks the input's vendor itself."""
+
+    from ohlryn.data.equity_store import source_file
+
+    asked = _fund_vendor(monkeypatch)
+
+    succeeded, stem, _, _ = _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+        signal_inputs=_FUND_CLOSES,
+    )
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["SPY"]
+    data = tmp_path / "data"
+    assert source_file(data, "eodhd", "us", "1d", "SPY").is_file()
+    state = json.loads(stem.with_suffix(".vendor.json").read_text())
+    assert "succeeded_slot" in state and "error" not in state
+
+
+def test_a_venue_bot_whose_signal_vendor_fails_keeps_its_reference_and_says_so(
+    tmp_path, monkeypatch
+) -> None:
+    """Nothing fills the sessions here; a decision that needs one waits for it."""
+
+    from ohlryn.data.equity_store import source_file
+
+    # Stored by an earlier refresh; a first deploy with none is refused at assembly.
+    _fund_vendor(monkeypatch, days=("2026-09-23", "2026-09-24"))
+    _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+        signal_inputs=_FUND_CLOSES,
+    )
+    stored = source_file(tmp_path / "data", "eodhd", "us", "1d", "SPY")
+    before = stored.read_bytes()
+    # As in a later slot: neither the reference nor the vendor's answer stands.
+    for name in ("demo-momentum.vendor.json", "demo-momentum.ref.json"):
+        (tmp_path / "reference" / name).unlink()
+    asked = _fund_vendor(monkeypatch, fails=True)
+
+    succeeded, stem, _, _ = _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+        signal_inputs=_FUND_CLOSES,
+    )
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["SPY"]
+    assert stored.read_bytes() == before
+    (warning,) = json.loads(stem.with_suffix(".ref.json").read_text())["refresh"]["warnings"]
+    assert "the vendor refused" in warning
+    assert "signal inputs keep the sessions already stored" in warning
+
+
+def test_a_venue_bot_whose_vendor_answers_without_the_owed_session_asks_again_after_the_pause(
+    tmp_path, monkeypatch
+) -> None:
+    """An answer is not the session: nothing here fills it, so the slot does not close on it."""
+
+    from datetime import timedelta
+
+    asked = _fund_vendor(monkeypatch, days=("2026-09-23", "2026-09-24"))
+
+    succeeded, stem, _, _ = _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+        signal_inputs=_FUND_CLOSES,
+    )
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["SPY"]
+    (warning,) = json.loads(stem.with_suffix(".ref.json").read_text())["refresh"]["warnings"]
+    assert "answered without the 2026-09-25 session for SPY" in warning
+    state = json.loads(stem.with_suffix(".vendor.json").read_text())
+    assert state["ledger_awaited_at"] == _AS_OF.isoformat()
+
+    # Inside the pause the slot stays closed; past it the vendor is asked again.
+    from ohlryn.application.reference import producer as reference_producer
+
+    slot = datetime.fromisoformat(state["succeeded_slot"])
+    vendor_state = stem.with_suffix(".vendor.json")
+    monkeypatch.setattr(
+        reference_producer, "_refresh_declared_data", lambda *a, **k: asked.append("again")
+    )
+    ask = {"native": None, "data_dir": tmp_path / "data", "slot": slot, "state_path": vendor_state}
+    reference_producer._ask_vendor(moment=_AS_OF + timedelta(minutes=30), **ask)
+    assert asked == ["SPY"]
+    reference_producer._ask_vendor(moment=_AS_OF + timedelta(hours=1, minutes=1), **ask)
+    assert asked == ["SPY", "again"]
+
+
+def test_a_signal_session_landing_later_is_new_input_for_the_reference() -> None:
+    from ohlryn.application.reference.producer import _reference_input_fingerprint
+
+    coverage = {"series": [], "funding": []}
+    plain = _reference_input_fingerprint(coverage, _AS_OF)
+    held = {**coverage, "signals": [{"symbol": "SPY", "last_session": "2026-09-24"}]}
+    landed = {**coverage, "signals": [{"symbol": "SPY", "last_session": "2026-09-25"}]}
+
+    assert _reference_input_fingerprint(held, _AS_OF) != plain
+    assert _reference_input_fingerprint(landed, _AS_OF) != _reference_input_fingerprint(
+        held, _AS_OF
+    )
+
+
+def test_a_venue_bot_without_signal_inputs_asks_no_vendor(tmp_path, monkeypatch) -> None:
+    asked = _fund_vendor(monkeypatch)
+
+    succeeded, stem, _, _ = _refresh_trailing_store(
+        tmp_path, monkeypatch, trading={"BTC/USDT:USDT", "ETH/USDT:USDT"}
+    )
+
+    assert succeeded
+    assert asked == []
+    assert not stem.with_suffix(".vendor.json").exists()
