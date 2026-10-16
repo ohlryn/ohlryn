@@ -22,8 +22,10 @@ class TradeExecutor(Protocol):
     #: ledger cash in a backtest, the wallet balance live.
     current_capital: float
 
-    def get_capital(self, strategy_id: str | None = None) -> float:
-        """The strategy's weighted share of realized capital."""
+    def get_capital(
+        self, strategy_id: str | None = None, *, include_unrealized: bool = False
+    ) -> float:
+        """Weighted wallet, or weighted whole-account equity when requested."""
         ...
 
     def get_equity(self, strategy_id: str | None = None) -> float:

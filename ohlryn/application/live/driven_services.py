@@ -11,6 +11,7 @@ and each says plainly where it is narrower.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -486,7 +487,7 @@ class DriverTradeExecutor:
         #: this.
         self.current_capital = capital
         #: The account's unrealized profit at the same reading, or ``None``
-        #: before the run has read one. Recorded on entries, never sized on.
+        #: before the run has read one. Used only when sizing opts into account equity.
         self.account_unrealized_pnl: float | None = None
         self._weight = weight
         self._positions: dict[str, Trade] = {}
@@ -508,9 +509,23 @@ class DriverTradeExecutor:
         else:
             self._positions[pair] = position
 
-    def get_capital(self, strategy_id: str | None = None) -> float:
-        """This strategy's weighted share of the account's realized capital."""
-        return self.current_capital * self._weight
+    def get_capital(
+        self, strategy_id: str | None = None, *, include_unrealized: bool = False
+    ) -> float:
+        """Weighted wallet, or whole-account equity from one account reading.
+
+        Own marked positions are not added again: the account PnL includes
+        every strategy and manual holding. Unobserved equity fails explicitly.
+        """
+        capital = self.current_capital
+        if include_unrealized:
+            pnl = self.account_unrealized_pnl
+            if pnl is None or not all(math.isfinite(v) for v in (capital, pnl)):
+                raise ValueError(
+                    "account equity requires a finite wallet and account PnL observation"
+                )
+            capital += pnl
+        return capital * self._weight
 
     def mark(self, prices: Mapping[str, float]) -> None:
         """Record this tick's prices for `get_equity` to read.

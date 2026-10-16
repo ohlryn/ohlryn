@@ -2883,3 +2883,48 @@ async def test_a_holding_on_the_other_side_is_not_the_target_however_large():
     ).document()
 
     assert rebalancer._unfinished(run.context()) == sorted(PAIRS[:2])
+
+
+@pytest.mark.parametrize("direction", [1, -1])
+@pytest.mark.parametrize("free, expected", [(1000, "COMPLETE"), (999, "INCOMPLETE")])
+async def test_net_zero_owner_close_requires_real_account_margin(direction, free, expected):
+    from ohlryn.application.live.portfolio import PortfolioRebalancer
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = Run(CrossMarginVenue())
+    pair = PAIRS[0]
+    for owner, signed in (("portfolio", 10 * direction), ("other", -10 * direction)):
+        side = OrderSide.BUY if signed > 0 else OrderSide.SELL
+        run.venue._apply_fill(pair, side, abs(signed), 100)
+        await run.ledger.apply_fill(
+            pair=pair,
+            strategy_id=owner,
+            side=side,
+            quantity=abs(signed),
+            price=100,
+            at=run.now,
+            order_id=owner,
+            client_order_id=owner,
+        )
+    run.venue.margin_ceiling = free
+    target = PortfolioTarget(
+        "portfolio",
+        PortfolioRequest(run.now - timedelta(hours=1), "cash", "data", run.now, 0, 0, 0),
+        (),
+        1,
+    )
+    handler = PortfolioRebalancer("portfolio", 1, lambda pair: 1)
+    for _ in range(8):
+        for command in await handler.tick(run.context(), target):
+            if await handler.prepare_submission(run.context(), command.intent.client_order_id):
+                run.commands.append(command.intent)
+                await run.coordinator.submit(command.intent)
+                await handler.submission_result(run.context(), command.intent.client_order_id)
+    assert handler.state["status"] == expected
+    assert run.ledger.position(pair, "other").current_amount == 10
+    if expected == "INCOMPLETE":
+        assert run.commands == []
+        assert run.ledger.position(pair, "portfolio").current_amount == 10
+    else:
+        assert run.ledger.position(pair, "portfolio") is None
+        assert run.venue.positions[pair].position_amount == 10

@@ -325,3 +325,106 @@ async def test_a_quote_withdrawn_unfilled_wakes_the_portfolio_to_quote_again(
 
     await app._resume_portfolios(run.coordinator, safety, run.context())
     assert [o.price for o in run.venue.orders.values()] == [100.1, 100.1, 101.3, 101.3]
+
+
+async def test_concurrent_owner_closes_share_one_account_margin_reservation(
+    tmp_path, demo_credentials
+):
+    from test_live_portfolio import CrossMarginVenue
+
+    from ohlryn.application.live.handler import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    run = Run(CrossMarginVenue(defer_fills=True))
+    pair = PAIRS[0]
+    for owner, signed in (("a", 10), ("b", -20), ("c", 10)):
+        side = OrderSide.BUY if signed > 0 else OrderSide.SELL
+        run.venue._apply_fill(pair, side, abs(signed), 100)
+        await run.ledger.apply_fill(
+            pair=pair,
+            strategy_id=owner,
+            side=side,
+            quantity=abs(signed),
+            price=100,
+            at=run.now,
+            order_id=owner,
+            client_order_id=owner,
+        )
+    run.venue.margin_ceiling = 1000
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    app._live_context = run.context()
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    original_balance = run.venue.get_balance
+
+    async def yielding_balance(**kwargs):
+        value = await original_balance(**kwargs)
+        await asyncio.sleep(0)
+        return value
+
+    run.venue.get_balance = yielding_balance
+    commands = [
+        SubmitOrder(
+            OrderIntent(
+                client_order_id=f"close-{owner}",
+                symbol=pair,
+                side=OrderSide.SELL,
+                order_type=OrderType.MARKET,
+                amount=10,
+                strategy_id=owner,
+                logical_risk=StrategyRisk.DECREASE,
+                sizing_leverage=1,
+            )
+        )
+        for owner in ("a", "c")
+    ]
+    results = await asyncio.wait_for(
+        asyncio.gather(
+            *(app._route(run.coordinator, safety, command, run.now) for command in commands)
+        ),
+        timeout=2,
+    )
+    assert sorted(results) == [False, True]
+    assert len(run.venue.orders) == 1
+    assert run.ledger.position(pair, "b").current_amount == 20
+
+
+async def test_account_locked_dispatch_records_order_gate_reason(tmp_path, demo_credentials):
+    from unittest.mock import Mock
+
+    from ohlryn.application.live.handler import SubmitOrder
+    from ohlryn.live import OrderIntent, OrderSide, StrategyRisk
+    from ohlryn.models.trade import OrderType
+
+    run = Run()
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    strategy = SimpleNamespace(strategy_id="ordinary", note_held=Mock())
+    command = SubmitOrder(
+        OrderIntent(
+            client_order_id="blocked-entry",
+            symbol=PAIRS[0],
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=1,
+            strategy_id="ordinary",
+            logical_risk=StrategyRisk.INCREASE,
+        )
+    )
+    app._route = AsyncMock(return_value=False)
+    await app._apply(
+        run.coordinator, safety, strategy, (command,), run.now, run.context(), allow_increase=True
+    )
+    strategy.note_held.assert_called_once_with("blocked-entry", "order_gate")

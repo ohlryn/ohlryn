@@ -52,6 +52,9 @@ def test_equity_is_realized_capital_plus_unrealized_profit_at_the_marked_price()
         pm.mark({"BTC/USDT": 110.0})
 
         assert pm.get_equity() == pytest.approx(pm.current_capital + 20.0)
+        assert pm.get_capital("A", include_unrealized=True) == pytest.approx(
+            pm.current_capital + 20.0
+        )
 
     asyncio.run(exercise())
 
@@ -70,6 +73,8 @@ def test_equity_omits_a_pair_the_last_mark_did_not_cover() -> None:
         await pm.open_position("BTC/USDT", PositionSide.LONG, 100.0, TS, 200.0)
 
         assert pm.get_equity() == pytest.approx(pm.current_capital)
+        with pytest.raises(ValueError, match="account equity"):
+            pm.get_capital(include_unrealized=True)
 
     asyncio.run(exercise())
 

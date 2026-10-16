@@ -27,6 +27,13 @@ class PortfolioTargetError(ValueError):
     """The full target cannot be established; no position may be mutated."""
 
 
+def _include_unrealized(capital_basis: str) -> bool:
+    """Translate the existing capital_basis setting to get_capital's bool option."""
+    if capital_basis not in ("realized", "account_equity"):
+        raise PortfolioTargetError("capital_basis must be realized or account_equity")
+    return capital_basis == "account_equity"
+
+
 @dataclass(frozen=True)
 class PortfolioRequest:
     signal_at: datetime

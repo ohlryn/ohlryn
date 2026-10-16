@@ -364,6 +364,9 @@ class _Ordering:
 
 
 class _RefusingCoordinator(_Coordinator):
+    def pending_orders(self, symbol=None, *, strategy_id=None, include_protective=False):
+        return ()
+
     def __init__(self) -> None:
         self.submitted: list[str] = []
 
@@ -391,7 +394,7 @@ async def _refused_in_turn(tmp_path, monkeypatch, *, halt_fails: bool):
     context = LiveContext(
         now=now,
         market=object(),
-        order_book=object(),
+        order_book=LiveOrderBook(coordinator),
         orders_enabled=True,
         store=MemoryTradeStore(),
         ledger=LivePositionLedger(MemoryTradeStore()),

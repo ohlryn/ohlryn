@@ -616,6 +616,8 @@ class LiveStrategyDriver:
             self._capital_weight,
             self.sizing_leverage_for,
             limit_orders=execution if isinstance(execution, LimitLadder) else None,
+            capital_executor=self._executor,
+            capital_basis=getattr(self._default_strategy, "capital_basis", "account_equity"),
             sessions=lambda at: order_session(self._calendar, at),
             due_at=lambda at: self._default_strategy.portfolio_rebalance_due(at),
         )
@@ -1755,6 +1757,9 @@ class LiveStrategyDriver:
         protection = await self._portfolio_protection(context, target)
         if protection:
             return (*self._portfolio_halt_cancellations(context), *protection)
+        self._portfolio.capital_basis = getattr(
+            self._default_strategy, "capital_basis", "account_equity"
+        )
         commands = await self._portfolio.tick(context, target, allow_start=False)
         return (*self._portfolio_halt_cancellations(context), *commands)
 
@@ -1976,6 +1981,9 @@ class LiveStrategyDriver:
         protection = await self._portfolio_protection(context, target)
         if protection:
             return (*self._portfolio_halt_cancellations(context), *protection)
+        self._portfolio.capital_basis = getattr(
+            self._default_strategy, "capital_basis", "account_equity"
+        )
         commands = await self._portfolio.tick(context, target, allow_start=not kept and due)
         await self._portfolio.observe_window(context, due=due, target=target)
         return (*self._portfolio_halt_cancellations(context), *commands)

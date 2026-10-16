@@ -266,19 +266,29 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
 
 - 전략은 `self.get_capital()`로 자본을 묻습니다. 계정의 실현 자본(백테스트는
   장부 현금, 라이브는 지갑 잔고)에 그 전략의 `capital_weight`를 곱한 몫이며,
-  두 엔진에서 같습니다. `self.get_capital(include_unrealized=True)`는 여기에
-  전략 자신이 보유한 포지션의 미실현 손익을 weight 없이 더합니다. 엔진이
-  마지막으로 읽은 가격으로 mark합니다. 백테스트 캔들은 모든 페어를 한 번에
-  마크하고, 라이브는 틱 시작에서 어떤 instrument도 판단하기 전에 보유한 모든
-  페어의 가격을 한 번 읽어 마크합니다. 이번 틱에 가격 읽기가 실패한 페어는 직전
-  mark로 답합니다. 판단마다 호출 지점에서 기준을
-  밝히므로, 한 전략이 진입 크기는 실현 자본으로, 방어 판단은 미실현 포함 자본으로
-  할 수 있습니다.
-- `TradeExecutor`는 그 두 질문(`get_capital`, `get_equity`)과 `has_position`,
-  그리고 `current_capital`을 노출합니다. `current_capital`은 두 엔진 모두에서
-  weight를 곱하기 전의 계정 전체 값입니다. 전략 소스는 `current_capital`을 읽거나
-  `executor.get_trades`를 호출하지 않아야 합니다. 구체 executor에만 있는 접근은
-  이관 위험으로 남으므로 새 코드는 프로토콜 표면을 써야 합니다.
+  두 엔진에서 같습니다. `self.get_capital(include_unrealized=True)`는 **전체 계좌
+  평가자산 × 해당 weight**를 반환합니다. 잔고에 모든 전략·수동 보유의 미실현
+  손익을 더하고 weight를 한 번 곱합니다. 배정 기준이며 사용 가능한 증거금은
+  아닙니다. 라이브는 최근 잔고·계좌 손익 관측을, 백테스트는 모든 보유의 현재
+  mark를 사용합니다. 계좌 손익이나 필수 mark가 없으면 명시적으로 실패합니다.
+
+  **호환성 변경:** 종전 True는 자기 전략의 손익만 weight 없이 더했습니다.
+  기존 옵션 사용자(예: sizing·resize)는 이제 다른 소유자의 손익에도 반응합니다.
+  default/False는 기존 실현 자본을 유지합니다. 별도 공개 자산 API는 추가하지 않습니다.
+- native 포트폴리오는 기존 bool 옵션을
+  `strategy_params: {"capital_basis": "realized"}` 또는
+  `strategy_params: {"capital_basis": "account_equity"}`로 선택합니다.
+  `PortfolioStrategy` 기본값은 `account_equity`이며, 하위 전략이 선언한
+  `realized` 기본값은 유지합니다. 구형 포트폴리오 클래스는 설정을 받으려면
+  `capital_basis`를 선언해야 합니다. 일반 callback은 기존 bool을 명시적으로
+  선택하며 `get_capital()`의 실현잔고 기본값은 바뀌지 않습니다. 다른 값은
+  검증에서 실패합니다. 선택은 고정 예산과 함께 저장하므로 변경 시 새 target/사이클이
+  필요하며 기존 목표를 자동으로 다시 채우지 않습니다.
+- `TradeExecutor.get_capital`은 같은 `include_unrealized` 옵션을 지원하고
+  `IStrategy`가 전략 id를 전달합니다. 기존 `get_equity` 진단은 자기 포지션
+  평가를 유지합니다. `has_position`, 그리고 weight 전 계좌 실현잔고인
+  `current_capital`도 유지합니다. 전략은 `current_capital` 직접 읽기나
+  `executor.get_trades` 대신 `get_capital`을 사용해야 합니다.
 - `DataProvider`는 방어적 OHLCV·analyzed DataFrame과, 자족적이고 불변인
   point-in-time 최신 봉 매핑을 노출합니다. `OpenInterestProvider`·
   `TakerVolumeProvider`·`FundingRateProvider`는 별도의 선택적 capability입니다.

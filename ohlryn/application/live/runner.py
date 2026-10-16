@@ -118,6 +118,7 @@ from ohlryn.application.live.persistence import (
     RuntimeDirectory,
 )
 from ohlryn.application.live.plugins import call_plugin, plugin_path
+from ohlryn.application.live.portfolio_margin import AccountSubmission, NetMargin, opposing_owners
 from ohlryn.application.live.position_ledger import (
     NET_TOLERANCE,
     RECENT_FILL_GRACE,
@@ -166,9 +167,11 @@ from ohlryn.live import (
 )
 from ohlryn.live._order_identity import is_compact_grid_order_id
 from ohlryn.live._quantity import quantity_difference, quantity_total
+from ohlryn.live.errors import LiveError
 from ohlryn.live.exchange.declarations import VenueDeclarations
 from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, STOCK_TICKER_ID
 from ohlryn.models.trade import OrderType, PositionEffect, Trade
+from ohlryn.strategy.portfolio import PortfolioTargetError
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -515,6 +518,7 @@ class LiveApplication:
         self._operator_control: OperatorControl | None = None
         # Strategy and operator increases alike: see `_apply_commands`.
         self._increase_admission = asyncio.Lock()
+        self._account_submission = AccountSubmission()
         self._stopping = asyncio.Event()
         self._portfolio_resume_ids: set[str] = set()
         # (strategy, instrument) pairs whose position changed since its stop and
@@ -988,11 +992,24 @@ class LiveApplication:
             # what every read did before there was a cache.
             prices = MarkPriceCache()
             self._mark_prices = prices
+
+            async def submit_decrease(intent: OrderIntent) -> bool:
+                context = LiveContext(
+                    self._clock.now(),
+                    _market_view(self._composition, prices),
+                    LiveOrderBook(coordinator),
+                    self._composition.gate.orders_enabled,
+                    store,
+                    ledger,
+                )
+                return await self._submit_account_order(coordinator, intent, context=context)
+
             admission = StrategyDecreaseAdmission(
                 coordinator,
                 ledger,
                 instrument_symbols,
                 state_store=store,
+                submit_order=submit_decrease,
                 # The view a strategy reads: a decrease is priced from the
                 # stream when it has one, rather than with a request per order.
                 venue=_market_view(self._composition, prices),
@@ -1114,7 +1131,8 @@ class LiveApplication:
                     coordinator, venue, store=store, ledger=ledger, checkpoint_restored=True
                 )
                 if self._composition.gate.orders_enabled:
-                    self._submitted += await admission.recover(venue)
+                    async with self._account_submission.hold():
+                        self._submitted += await admission.recover(venue)
                     self._decrease_admission_ready = True
                     for symbol in instruments:
                         await self._resume_decreases(admission, symbol)
@@ -5227,7 +5245,8 @@ class LiveApplication:
     ) -> None:
         if not self._decrease_admission_ready:
             return
-        self._submitted += await admission.on_projection(symbol)
+        async with self._account_submission.hold():
+            self._submitted += await admission.on_projection(symbol)
 
     async def _converge_safety(
         self,
@@ -5276,23 +5295,35 @@ class LiveApplication:
         prepare = getattr(strategy, "prepare_portfolio_order", None)
         result = getattr(strategy, "portfolio_order_result", None)
         for command in commands:
-            portfolio = await prepare(context, command) if callable(prepare) else None
-            if portfolio is False:
-                break
-            await self._apply_commands(
-                coordinator,
-                safety,
-                strategy,
-                (command,),
-                now,
-                context,
-                allow_increase=allow_increase,
+            increase = (
+                isinstance(command, SubmitOrder)
+                and command.intent.logical_risk is StrategyRisk.INCREASE
             )
-            if portfolio is True:
-                if not callable(result):
-                    raise RuntimeError("portfolio submission result handler is missing")
-                if not await result(context, command):
-                    break
+            if increase:
+                await self._increase_admission.acquire()
+            try:
+                async with self._account_submission.hold():
+                    portfolio = await prepare(context, command) if callable(prepare) else None
+                    if portfolio is False:
+                        break
+                    await self._apply_commands(
+                        coordinator,
+                        safety,
+                        strategy,
+                        (command,),
+                        now,
+                        context,
+                        allow_increase=allow_increase,
+                        admission_locked=True,
+                    )
+                    if portfolio is True:
+                        if not callable(result):
+                            raise RuntimeError("portfolio submission result handler is missing")
+                        if not await result(context, command):
+                            break
+            finally:
+                if increase:
+                    self._increase_admission.release()
 
     async def _apply_commands(
         self,
@@ -5304,6 +5335,7 @@ class LiveApplication:
         context: LiveContext,
         *,
         allow_increase: bool,
+        admission_locked: bool = False,
     ) -> None:
         for command in commands:
             increase = (
@@ -5316,7 +5348,7 @@ class LiveApplication:
             # or pause landing between this check and the send -- the request
             # runs between this tick's awaits -- must find it either already
             # sent, or not yet checked.
-            if increase:
+            if increase and not admission_locked:
                 await self._increase_admission.acquire()
             try:
                 if (
@@ -5473,7 +5505,7 @@ class LiveApplication:
                             _note_held(strategy, command, "order_gate")
                         await self._discard_unsent_grid_attempt(context, command)
             finally:
-                if increase:
+                if increase and not admission_locked:
                     self._increase_admission.release()
 
     def _settle_if_done(self, coordinator: LiveExecutionCoordinator, command: OrderCommand) -> None:
@@ -5810,6 +5842,16 @@ class LiveApplication:
         command: OrderCommand,
         now: datetime,
     ) -> bool:
+        async with self._account_submission.hold():
+            return await self._route_locked(coordinator, safety, command, now)
+
+    async def _route_locked(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        safety: LedgerSafetyRepository,
+        command: OrderCommand,
+        now: datetime,
+    ) -> bool:
         if isinstance(command, CancelOrder) and (
             is_compact_grid_order_id(command.client_order_id) or ":g:" in command.client_order_id
         ):
@@ -5868,14 +5910,16 @@ class LiveApplication:
                             raise ControlRejection(exc.code) from None
                     else:
                         intent = command.intent
-                    await coordinator.submit(intent)
+                    if not await self._submit_account_order(coordinator, intent):
+                        return False
             else:
                 admission = self._decrease_admission
                 if admission is not None and command.intent.logical_risk is StrategyRisk.DECREASE:
                     if not await admission.submit(command.intent):
                         return False
                 else:
-                    await coordinator.submit(command.intent)
+                    if not await self._submit_account_order(coordinator, command.intent):
+                        return False
             self._submitted += 1
             return True
         if isinstance(command, CancelOrder):
@@ -5887,6 +5931,35 @@ class LiveApplication:
             self._cancelled += 1
             return True
         raise TypeError(f"a live strategy returned {type(command).__name__}, not an order command")
+
+    async def _submit_account_order(self, coordinator, intent, *, context=None) -> bool:
+        async with self._account_submission.hold():
+            context = context or self._live_context
+            declarations = getattr(self._composition, "declarations", None)
+            if (
+                context is not None
+                and getattr(declarations, "margin_supported", True)
+                and opposing_owners(
+                    context, (*context.order_book.pending(include_protective=True), intent)
+                )
+            ):
+                leverage = intent.sizing_leverage or next(
+                    (p.leverage for p in context.ledger.positions(intent.symbol)), 1
+                )
+                try:
+                    snapshot = await NetMargin.read(
+                        context, {intent.symbol}, lambda symbol: leverage
+                    )
+                    required = snapshot.additional(((intent.symbol, intent.side, intent.amount),))
+                    if required > snapshot.available:
+                        raise PortfolioTargetError(
+                            "insufficient free margin for the net position change"
+                        )
+                except (PortfolioTargetError, LiveError, OSError, TimeoutError) as exc:
+                    logger.warning("not submitting %s: %s", intent.client_order_id, exc)
+                    return False
+            await coordinator.submit(intent)
+            return True
 
     # ---- stopping --------------------------------------------------------
 

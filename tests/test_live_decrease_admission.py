@@ -1023,3 +1023,32 @@ async def test_a_resting_venue_target_reserves_only_what_was_sent(tmp_path) -> N
         assert admission._capacity(decrease_intent("close", 0.013), PAIR) == 0.007
     finally:
         store.close()
+
+
+async def test_deferred_decrease_keeps_ownership_until_account_margin_admits_it(tmp_path):
+    store, ledger, venue, _, coordinator, _ = await _race(tmp_path)
+    await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
+    allowed = False
+
+    async def checked_submit(intent):
+        if not allowed:
+            return False
+        await coordinator.submit(intent)
+        return True
+
+    admission = StrategyDecreaseAdmission(
+        coordinator,
+        ledger,
+        InstrumentSymbols.bind((PAIR,), lambda _symbol: RAW_PAIR),
+        state_store=store,
+        submit_order=checked_submit,
+    )
+    await admission.restore()
+    assert await admission.on_projection(PAIR) == 0
+    assert admission.deferred_request_id(PAIR, "strategy-a") is not None
+    assert len(venue.created) == 1
+    allowed = True
+    assert await admission.on_projection(PAIR) == 1
+    assert admission.deferred_request_id(PAIR, "strategy-a") is None
+    assert len(venue.created) == 2
+    store.close()

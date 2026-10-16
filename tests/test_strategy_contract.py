@@ -362,8 +362,8 @@ def _capital_strategy(executor):
 def test_get_capital_names_its_basis_and_means_the_same_in_a_backtest_and_live() -> None:
     """A strategy chooses realized or marked capital by asking, in either engine.
 
-    Both answers are its weighted share; the marked one adds the unrealized
-    profit on its own positions, unweighted. `executor.current_capital` stays
+    Both answers are weighted shares; the marked one includes the entire
+    account's unrealized profit before weighting. `executor.current_capital` stays
     the whole account in both engines.
     """
 
@@ -395,9 +395,77 @@ def test_get_capital_names_its_basis_and_means_the_same_in_a_backtest_and_live()
     (held,) = [trade for trade in backtest.current_trades.values() if trade is not None]
     live.observe("BTC/USDT", held)
     live.mark({"BTC/USDT": 110.0})
+    live.account_unrealized_pnl = 20.0
 
     for executor in (backtest, live):
         strategy = _capital_strategy(executor)
         assert executor.current_capital == pytest.approx(2_000.0)
         assert strategy.get_capital() == pytest.approx(1_000.0)
-        assert strategy.get_capital(include_unrealized=True) == pytest.approx(1_000.0 + 20.0)
+        assert strategy.get_capital(include_unrealized=True) == pytest.approx(1_000.0 + 10.0)
+
+
+@pytest.mark.parametrize("other_mark", [70.0, 20.0])
+def test_account_equity_weights_all_owners_profit_in_both_engines(other_mark) -> None:
+    import asyncio
+
+    from ohlryn.application.live.driven_services import DriverTradeExecutor
+    from ohlryn.backtest.engine.market import MarketType
+    from ohlryn.backtest.engine.positions import EnsemblePositionManager
+    from ohlryn.backtest.engine.repository import InMemoryRepository
+    from ohlryn.models.trade import PositionSide
+
+    async def build():
+        manager = EnsemblePositionManager(
+            initial_capital=2000,
+            commission_rate=0,
+            slippage_rate=0,
+            market_type=MarketType.CRYPTO,
+            repository=InMemoryRepository(),
+            strategy_weights={"A": 0.3, "B": 0.7},
+        )
+        await manager.open_position(
+            "BTC/USDT", PositionSide.LONG, 100, datetime(2024, 1, 1), 200, strategy_id="A"
+        )
+        await manager.open_position(
+            "ETH/USDT", PositionSide.LONG, 50, datetime(2024, 1, 1), 300, strategy_id="B"
+        )
+        manager.mark({"BTC/USDT": 110, "ETH/USDT": other_mark})
+        return manager
+
+    backtest = asyncio.run(build())
+    total_pnl = 20 + 6 * (other_mark - 50)
+    live = DriverTradeExecutor(2000, 0.3)
+    live.account_unrealized_pnl = total_pnl  # Includes every strategy and manual holdings.
+    live.observe("BTC/USDT", backtest.get_position("BTC/USDT", strategy_id="A"))
+    live.mark({"BTC/USDT": 110})
+    for executor in (backtest, live):
+        strategy = _capital_strategy(executor)
+        assert strategy.get_capital(include_unrealized=True) == pytest.approx(
+            (2000 + total_pnl) * 0.3
+        )
+        assert strategy.get_capital() == pytest.approx(600)
+        assert executor.get_equity("A") == pytest.approx(620)
+
+
+def test_live_account_equity_requires_a_finite_account_observation() -> None:
+    from ohlryn.application.live.driven_services import DriverTradeExecutor
+
+    executor = DriverTradeExecutor(2000)
+    for pnl in (None, float("nan"), float("inf")):
+        executor.account_unrealized_pnl = pnl
+        with pytest.raises(ValueError, match="account equity"):
+            executor.get_capital(include_unrealized=True)
+    executor.account_unrealized_pnl = -125
+    assert executor.get_capital("A", include_unrealized=True) == 1875
+
+
+@pytest.mark.parametrize("basis", ["realised", "equity", "", True, None])
+def test_portfolio_capital_basis_rejects_unsupported_config_values(basis):
+    from ohlryn.backtest.engine.parameters import (
+        StrategyParameterError,
+        validate_strategy_parameters,
+    )
+    from ohlryn.strategy.target import PortfolioStrategy
+
+    with pytest.raises(StrategyParameterError, match="capital_basis"):
+        validate_strategy_parameters(PortfolioStrategy, {"capital_basis": basis}, label="portfolio")

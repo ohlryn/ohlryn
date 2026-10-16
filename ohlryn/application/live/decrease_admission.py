@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from typing import Any, Protocol
@@ -80,9 +81,11 @@ class StrategyDecreaseAdmission:
         *,
         state_store: _StateStore | None = None,
         venue: Any | None = None,
+        submit_order: Callable[[OrderIntent], Awaitable[bool]] | None = None,
     ) -> None:
         self._coordinator = coordinator
         self._venue = venue
+        self._submit_order = submit_order
         # The last shortfall reported per (instrument, strategy), so one that
         # stays the same is logged once rather than every decision.
         self._reported: dict[tuple[str, str], str] = {}
@@ -115,8 +118,7 @@ class StrategyDecreaseAdmission:
         """Submit one admitted primary decrease, or defer behind protectors."""
 
         if not self._is_strategy_decrease(intent):
-            await self._coordinator.submit(intent)
-            return True
+            return await self._send(intent)
         canonical = self._instrument_symbols.canonical(intent.symbol)
         key = (canonical, intent.strategy_id or "")
         lock = self._locks.setdefault(
@@ -147,8 +149,13 @@ class StrategyDecreaseAdmission:
             sized = await self._sized(intent, canonical)
             if sized is None:
                 return False
-            await self._coordinator.submit(sized)
-            return True
+            return await self._send(sized)
+
+    async def _send(self, intent: OrderIntent) -> bool:
+        if self._submit_order is not None:
+            return await self._submit_order(intent)
+        await self._coordinator.submit(intent)
+        return True
 
     async def restore(self) -> None:
         """Restore deferred closes; a runtime with no state stays compatible."""
@@ -285,7 +292,8 @@ class StrategyDecreaseAdmission:
                 sized = await self._sized(deferred.intent, canonical)
                 if sized is not None:
                     amount = sized.amount
-                    await self._coordinator.submit(sized)
+                    if not await self._send(sized):
+                        continue
                     resumed += 1
                     logger.info(
                         "%s %s: resumed deferred signed decrease %s at latest ownership %g",

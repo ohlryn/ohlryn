@@ -132,12 +132,15 @@ _CASES: dict[str, dict[str, object]] = {
 # strategy state itself). Base e417300 comparison: every data/*.parquet byte is
 # unchanged in all five cases; only manifest.json moves, and in it only
 # strategy_fingerprints.example and the artifact_content_fingerprint over it.
+# 2026-10-16: get_capital True now reads weighted whole-account equity.
+# Base ac1f89c2 archive comparison proves every data/*.parquet byte unchanged;
+# only strategy_fingerprints and artifact_content_fingerprint in manifest.json move.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "bd141853ff2c80feef11404c7916b7623201dc26c27afa38f82b0e266051df2c",
-    "levered_liquidation": "c4f0a50245914fe28d856401662179370338231b6ec1c90c6d191551b2d17900",
-    "scale_in": "4415329066bba67839cf18b5bd99f9da44162396fa2cbbe80366365c69c2ab35",
-    "short_round_trip": "a783a9f39930f31815213b37534e5c50c32ffd0f60a39e1861df66c820ee195f",
-    "signal_entry_and_exit": "b9471f3e91e2df972f3c020931e307eba41f4c0c4b1c30c848aa7b52b7790b07",
+    "contract_multiplier": "fb0b33dc8502cdad2820efb4754d6634497c843d36993614da1040fbaacf4815",
+    "levered_liquidation": "e5446391cc2b5892c0d35854d925a65993956d999bd19a18b52841800e7cea9d",
+    "scale_in": "c1ffa05e8390938a7e8ac82f4552db2a79971a982e21380ad93f77093b8cae91",
+    "short_round_trip": "7ebf415699274f144cdd8c7ac68dcaa5f1d6a3e81388d5bdde5cdb20562f7609",
+    "signal_entry_and_exit": "96866eb6cba634aa4985bb5930eff7113e312f0a5f6f38ac3b93af31d97e5d90",
 }
 
 

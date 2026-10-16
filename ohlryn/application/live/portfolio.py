@@ -18,12 +18,14 @@ from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from fractions import Fraction
 from typing import Any
 
+from ohlryn.application.live.driven_services import DriverTradeExecutor
 from ohlryn.application.live.handler import LiveContext, SubmitOrder
+from ohlryn.application.live.portfolio_margin import NetMargin, opposing_owners
 from ohlryn.calendar import OrderSession, get_calendar, order_session
 from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, StrategyRisk
 from ohlryn.live.errors import LiveError
 from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade
-from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError
+from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError, _include_unrealized
 from ohlryn.strategy.portfolio_execution import LimitLadder
 from ohlryn.strategy.quantity import admit_quantity, dust_record, quantity_delta, slot_quantity
 
@@ -70,11 +72,15 @@ class PortfolioRebalancer:
         leverage_for: Callable[[str], float],
         *,
         limit_orders: LimitLadder | None = None,
+        capital_executor: DriverTradeExecutor | None = None,
+        capital_basis: str = "account_equity",
         sessions: Callable[[datetime], OrderSession] | None = None,
         due_at: Callable[[datetime], bool] | None = None,
     ) -> None:
         self.strategy_id = strategy_id
         self.capital_weight = capital_weight
+        self.capital_basis = capital_basis
+        self._capital_executor = capital_executor or DriverTradeExecutor(0.0, capital_weight)
         self.leverage_for = leverage_for
         #: The strategy's declared ladder, or ``None`` where it sends at market.
         self.limit_orders = limit_orders
@@ -99,6 +105,8 @@ class PortfolioRebalancer:
         # restated account already and is left as it is.
         self._split_targets: dict[str, Any] = {}
         self._reservation_basis: dict[str, Any] | None = None
+        self._net_margin_mode = False
+        self._net_margin: NetMargin | None = None
 
     async def restore(self, context: LiveContext) -> None:
         if self._loaded:
@@ -370,6 +378,15 @@ class PortfolioRebalancer:
             math.isfinite(v) for v in (balance.total_equity, balance.free, balance.used)
         ):
             raise PortfolioTargetError("fresh account equity and margin are required")
+        if not all(math.isfinite(v) for v in (balance.total, balance.unrealized_pnl)):
+            raise PortfolioTargetError("fresh account wallet and PnL are required")
+        self._capital_executor.current_capital = balance.total
+        self._capital_executor.account_unrealized_pnl = balance.unrealized_pnl
+        if self._net_margin_mode:
+            self._net_margin = await NetMargin.read(
+                context, symbols, self.leverage_for, observed=observed, balance=balance
+            )
+            return replace(balance, free=float(self._net_margin.available)), positions
         pending_margin = Decimal(0)
         margins = {}
         other_margin = Decimal(0)
@@ -557,6 +574,13 @@ class PortfolioRebalancer:
         if not allow_start and (state is None or state.get("target_id") != target.identity):
             return ()
         same_target = state is not None and state.get("target_id") == target.identity
+        include_unrealized = _include_unrealized(self.capital_basis)
+        if (
+            state is not None
+            and same_target
+            and state.get("capital_basis", "account_equity") != self.capital_basis
+        ):
+            raise PortfolioTargetError("capital_basis changed for a frozen portfolio target")
         unfinished = self._past_its_window(context) if state and same_target else []
         if unfinished is None:
             # Judged once what the venue answered has reached the ledger --
@@ -583,6 +607,11 @@ class PortfolioRebalancer:
             return ()
         symbols = {w.instrument_id for w in target.weights}
         symbols.update(p.pair for p in context.ledger.positions_of(self.strategy_id))
+        # The mode remains checkpointed even once a fill removes the last
+        # opposing owner. A restart must use the same admission semantics.
+        self._net_margin_mode = bool(state and state.get("net_margin")) or opposing_owners(
+            context, targets=target.weights, strategy_id=self.strategy_id
+        )
         if state and state.get("phase_id") and not state.get("halted"):
             commands = await self._settle(context)
             if commands is not None:
@@ -592,18 +621,15 @@ class PortfolioRebalancer:
         try:
             if state is None or state.get("target_id") != target.identity:
                 balance, positions = await self._account(context, symbols)
-                budget = balance.total_equity * self.capital_weight
+                budget = self._capital_executor.get_capital(
+                    self.strategy_id, include_unrealized=include_unrealized
+                )
                 # Every owned slot can release its margin. Other strategies'
                 # commitments stay unavailable. One scale applies to all slots.
                 released = 0.0
-                for owned_position in context.ledger.positions_of(self.strategy_id):
-                    if any(
-                        p.side != owned_position.side
-                        for p in context.ledger.positions(owned_position.pair)
-                    ):
-                        raise PortfolioTargetError(
-                            "opposing owners cannot share portfolio margin credit"
-                        )
+                for owned_position in (
+                    () if self._net_margin_mode else context.ledger.positions_of(self.strategy_id)
+                ):
                     observed = positions[owned_position.pair]
                     if observed is None or observed.releasable_margin is None:
                         released += owned_position.current_stake_amount
@@ -617,7 +643,9 @@ class PortfolioRebalancer:
                 investment = sum(w.weight for w in target.weights)
                 spendable = min(
                     budget,
-                    max(0.0, balance.free + released) / investment if investment else budget,
+                    budget
+                    if self._net_margin_mode
+                    else (max(0.0, balance.free + released) / investment if investment else budget),
                 )
                 if not math.isfinite(budget) or budget <= 0 or (target.weights and spendable <= 0):
                     raise PortfolioTargetError("no portfolio budget available")
@@ -648,7 +676,19 @@ class PortfolioRebalancer:
                         delta = abs(self._delta(self._held_amount(p), amounts[p.pair]))
                         if delta:
                             self._quantity(context, p.pair, delta, price, allow_dust=True)
+                if self._net_margin_mode:
+                    assert self._net_margin is not None
+                    self._net_margin.preflight(
+                        self.strategy_id,
+                        {
+                            w.instrument_id: Decimal(str(amounts[w.instrument_id]))
+                            * (1 if w.side is PositionSide.LONG else -1)
+                            for w in target.weights
+                        },
+                    )
                 state = {
+                    "capital_basis": self.capital_basis,
+                    "net_margin": self._net_margin_mode,
                     "target_id": target.identity,
                     "target": target.document(),
                     "budget": budget,
@@ -741,7 +781,7 @@ class PortfolioRebalancer:
                             * Decimal(str(price))
                             / Decimal(str(self.leverage_for(pair)))
                         )
-                if required > Decimal(str(balance.free)):
+                if not self._net_margin_mode and required > Decimal(str(balance.free)):
                     return await self.incomplete(
                         context, "fresh margin cannot fund remaining target"
                     )
@@ -869,6 +909,8 @@ class PortfolioRebalancer:
         assert self.state is not None
         if not context.orders_enabled:
             return ()
+        if self._net_margin_mode:
+            balance, _ = await self._account(context, {spec[0] for spec in specs})
         entries = []
         reserve = Decimal(0)
         marked = await self._marked_margin(context)
@@ -939,10 +981,21 @@ class PortfolioRebalancer:
                 }
             )
         marked = await self._marked_margin(context)
-        if reserve and (
-            balance is None
-            or reserve > Decimal(str(balance.free))
-            or marked + reserve > Decimal(str(self.state["budget"]))
+        if self._net_margin_mode:
+            assert self._net_margin is not None and balance is not None
+            reserve = self._net_margin.additional(
+                tuple((e["symbol"], OrderSide(e["side"]), e["amount"]) for e in entries)
+            )
+            if reserve > Decimal(str(balance.free)):
+                return await self.incomplete(context, "net position margin changed after preflight")
+        if (
+            not self._net_margin_mode
+            and reserve
+            and (
+                balance is None
+                or reserve > Decimal(str(balance.free))
+                or marked + reserve > Decimal(str(self.state["budget"]))
+            )
         ):
             return await self.incomplete(context, "margin changed after preflight")
         self.state.update(
@@ -1351,9 +1404,31 @@ class PortfolioRebalancer:
         if entry["symbol"] in self._restating:
             return False
         try:
+            _include_unrealized(self.capital_basis)
+            if self.state.get("capital_basis", "account_equity") != self.capital_basis:
+                raise PortfolioTargetError("capital_basis changed for a frozen portfolio target")
             # Re-observe ACK/fill effects before every sequential submission.
             await self._settle_for_admission(context)
-            if entry["logical_risk"] == StrategyRisk.INCREASE.value:
+            if self._net_margin_mode:
+                balance, _ = await self._account(
+                    context,
+                    set(self.state["amounts"])
+                    | {p.pair for p in context.ledger.positions_of(self.strategy_id)}
+                    | {e["symbol"] for e in self._active_orders()},
+                )
+                assert self._net_margin is not None
+                unsent_specs = tuple(
+                    (
+                        e["symbol"],
+                        OrderSide(e["side"]),
+                        max(0.0, self._delta(e["amount"], e["filled_quantity"])),
+                    )
+                    for e in self._active_orders()
+                    if e["status"] in ("planned", "blocked")
+                )
+                if self._net_margin.additional(unsent_specs) > Decimal(str(balance.free)):
+                    raise PortfolioTargetError("net position margin changed after preflight")
+            elif entry["logical_risk"] == StrategyRisk.INCREASE.value:
                 symbols = set(self.state["amounts"]) | {
                     p.pair for p in context.ledger.positions_of(self.strategy_id)
                 }

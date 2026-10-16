@@ -63,14 +63,36 @@ answered, and asked again when the next session opens. A daily candle closes at
 midnight UTC, when no US session is open, so a US-equity portfolio decides at the
 open.
 
-Live snapshots `account.total_equity * capital_weight` once, then uniformly
-scales all slots to available margin. Unrealized PnL is
-already in total equity. Exchange quantity rounding and minimums are checked for
-all targets and all known close/reduce deltas before the first rebalance order.
-A protective exit can still interrupt an inadmissible rebalance. The backtest
-uses its canonical account admission: retained unrealized gains are not spendable
-cash; projected realized gains and released margin determine its uniform scale.
-Fees/slippage can still leave a target incomplete; the final check is authoritative.
+Both engines obtain portfolio budgets through the existing
+`get_capital(strategy_id, include_unrealized=...)` path used by strategy callbacks.
+`strategy_params.capital_basis` selects `account_equity` (wallet plus all owners'
+unrealized PnL, weighted once) or `realized` (wallet, weighted once).
+`PortfolioStrategy` keeps `account_equity` as its default; a strategy declaring
+`realized` retains that default. Live refreshes the executor from the same fresh
+wallet/PnL observation used for margin preflight. Budget, basis and target
+quantities freeze for the cycle; a new account reading does not cause a refill.
+A basis change on the same frozen target is refused.
+
+Same-direction ownership keeps uniform margin scaling. With opposing virtual
+owners, preflight instead proves that the full target's CLOSE, REDUCE, OPEN and
+INCREASE phases can be funded using the actual account net position. It never
+credits a fraction of offset virtual holdings as released collateral. A logical
+close or reduction can create a new net short/long and require margin; an entry
+can reduce net risk or cross zero and grow it again. Insufficient margin stops
+the rebalance before its first order. Unknown/nonlinear current-margin evidence
+fails explicitly rather than creating buying power.
+
+Submission is serialized across the account, including operator orders and
+resumed deferred closes. Fresh admission includes outstanding primary,
+protective, cancel-requested and uncertain orders. Pending buys and sells are
+considered independently, covering any partial-fill order; reflected reservations
+are not subtracted twice. A later phase may spend a prior phase's observed
+release, while orders in the same phase cannot depend on another slot filling
+first. Quantity precision and minimums are checked before the first rebalance
+order, and every send rechecks current account/ownership evidence. Fees, price
+moves or an uncertain outcome can still leave the frozen target incomplete.
+A protective exit can interrupt an inadmissible rebalance. Backtests retain their
+canonical cash/margin admission and final reconciliation.
 
 Portfolio quantities use `IExchange.round_amount_down`: whole venue lot steps
 at or below each slot's allocated amount, never nearest rounding that can grow
@@ -323,6 +345,12 @@ Rust provider runs market orders only and refuses a strategy that declares a
 ladder. The runtime block `runtime.portfolio_limit_orders` that used to set the
 ladder per bot is gone; a bot document that still states it is refused with a
 pointer here.
+
+Native pending orders wait for the instrument's current candle at the owning
+strategy's timeframe and an open market/strategy session. Another owner's shorter
+candle, a daily close mark, or a funding-only event cannot execute that slot.
+Funding still settles; the frozen target and budget resume at the next eligible
+candle without dropping waiting instruments.
 
 For example, a variable-count,
 unequal-weight momentum strategy can be written as follows:

@@ -293,6 +293,7 @@ class Backtester:
         self.margin_mode = margin_mode
         self._cross_liquidation_pending = False
         self._active_market_pairs: set[str] | None = None
+        self._active_market_timeframes: set[tuple[str, str]] | None = None
         self.maintenance_margin_rate = maintenance_margin_rate
         # Portfolio margin lets collateral in one instrument support margin in
         # another, so a long spot and short perpetual on the same underlying net
@@ -1804,17 +1805,22 @@ class Backtester:
             # absent market candle leaves the last known mark in ``prices`` but
             # creates no tradable event for that instrument.
             active_market_keys: dict[str, tuple[str, str]] = {}
+            active_market_timeframes: set[tuple[str, str]] = set()
             for pair in self.pairs:
                 if not order_eligible(self.pair_session_map[pair], current_utc):
                     continue
                 for market_key in market_keys_by_pair.get(pair, []):
                     if cache.valid[market_key][ci]:
-                        prices[pair] = float(cache.open[market_key][ci])
-                        low_prices[pair] = float(cache.low[market_key][ci])
-                        high_prices[pair] = float(cache.high[market_key][ci])
-                        active_market_keys[pair] = market_key
-                        break
+                        active_market_timeframes.add((pair, market_key[1].split(":", 1)[1]))
+                        # The shortest valid frame remains the common mark;
+                        # portfolio retries also need their own frame's event.
+                        if pair not in active_market_keys:
+                            prices[pair] = float(cache.open[market_key][ci])
+                            low_prices[pair] = float(cache.low[market_key][ci])
+                            high_prices[pair] = float(cache.high[market_key][ci])
+                            active_market_keys[pair] = market_key
             self._active_market_pairs = set(active_market_keys)
+            self._active_market_timeframes = active_market_timeframes
 
             # Daily OHLC exposes the session's range only at its close. A
             # resting protection may then be known to have triggered, but the

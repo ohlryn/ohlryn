@@ -100,15 +100,15 @@ class IStrategy(ABC):
 
         Realized capital by default: the account's cash or wallet balance
         times this strategy's ``capital_weight``, the same in a backtest and
-        live. ``include_unrealized=True`` adds the unrealized profit on this
-        strategy's own open positions -- for a decision that should see what
-        is at stake now rather than what has been banked.
+        live. ``include_unrealized=True`` uses the whole account's equity
+        (wallet plus every owner's unrealized profit or loss) times this
+        strategy's weight. This is an allocation basis, not free margin.
 
         Ask this rather than reading ``executor.current_capital``, which is
         the whole account before any weight.
         """
         if include_unrealized:
-            return self.executor.get_equity(self.strategy_id)
+            return self.executor.get_capital(self.strategy_id, include_unrealized=True)
         return self.executor.get_capital(self.strategy_id)
 
     async def bot_start(self) -> None:

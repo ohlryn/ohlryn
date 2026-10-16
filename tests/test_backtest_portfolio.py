@@ -12,6 +12,7 @@ PAIRS = ("AAA/USDT:USDT", "BBB/USDT:USDT", "CCC/USDT:USDT")
 
 
 class RotatingPortfolio(CrossoverStrategy):
+    capital_basis = "account_equity"
     portfolio_rebalance_enable = True
     can_short = True
     retain = False
@@ -31,6 +32,10 @@ class RotatingPortfolio(CrossoverStrategy):
             PortfolioWeight(PAIRS[0], PositionSide.SHORT, 0.5),
             PortfolioWeight(PAIRS[2], PositionSide.LONG, 0.5),
         )
+
+
+class RealizedPortfolio(RotatingPortfolio):
+    capital_basis = "realized"
 
 
 class Frames(HistoricalDataSource):
@@ -294,3 +299,80 @@ async def test_retained_over_dust_cannot_make_a_new_slot_exceed_portfolio_budget
     assert actual <= state["budget"]
     # C's remaining delta is tradable, so margin exhaustion cannot be called dust.
     assert state["status"] == "INCOMPLETE"
+
+
+@pytest.mark.parametrize("mark", [300, 10])
+@pytest.mark.parametrize("default_basis", ["account_equity", "realized"])
+@pytest.mark.parametrize("capital_basis", [None, "realized", "account_equity"])
+@pytest.mark.parametrize("seam_adjustment", [0, 37])
+async def test_native_portfolio_budget_uses_callback_capital_path(
+    monkeypatch, mark, default_basis, capital_basis, seam_adjustment
+):
+    from ohlryn.backtest.engine.portfolio import rebalance_portfolios
+
+    engine = Backtester(
+        EPOCH,
+        EPOCH + timedelta(hours=6),
+        [
+            StrategyRun(
+                "1h",
+                list(PAIRS),
+                RotatingPortfolio if default_basis == "account_equity" else RealizedPortfolio,
+                strategy_id="portfolio",
+                capital_weight=0.3,
+                strategy_params={} if capital_basis is None else {"capital_basis": capital_basis},
+            ),
+            StrategyRun(
+                "1h", [PAIRS[2]], CrossoverStrategy, strategy_id="other", capital_weight=0.7
+            ),
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="fixture",
+        initial_capital=2000,
+        commission_rate=0,
+        slippage_rate=0,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=dict.fromkeys(PAIRS, "always_open"),
+    )
+    await engine.executor.open_position(
+        PAIRS[2],
+        PositionSide.LONG,
+        100,
+        EPOCH,
+        200,
+        strategy_id="other",
+    )
+    prices = {PAIRS[0]: 100, PAIRS[1]: 100, PAIRS[2]: mark}
+    engine.executor.mark(prices)
+    original = type(engine.executor).get_capital
+    calls = []
+
+    def capital(executor, strategy_id=None, *, include_unrealized=False):
+        value = original(executor, strategy_id, include_unrealized=include_unrealized)
+        calls.append((strategy_id, include_unrealized))
+        return value + seam_adjustment if include_unrealized else value
+
+    monkeypatch.setattr(type(engine.executor), "get_capital", capital)
+    chosen_basis = capital_basis or default_basis
+    include = chosen_basis != "realized"
+    expected = (2000 + (2 * (mark - 100) if include else 0)) * 0.3
+    expected += seam_adjustment if include else 0
+    strategy = engine.strategy_map[(PAIRS[0], "portfolio")]
+    assert strategy.get_capital(include_unrealized=include) == pytest.approx(expected)
+    calls.clear()
+    await rebalance_portfolios(engine, EPOCH + timedelta(hours=1), prices, prices, prices, set())
+    state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
+    assert state["budget"] == pytest.approx(expected)
+    assert ("portfolio", include) in calls
+    assert state["capital_basis"] == chosen_basis
+    # Changing settings cannot resize an already frozen legacy target.
+    strategy.capital_basis = "realized" if include else "account_equity"
+    from ohlryn.strategy.portfolio import PortfolioTargetError
+
+    with pytest.raises(PortfolioTargetError, match="frozen portfolio target"):
+        await rebalance_portfolios(
+            engine, EPOCH + timedelta(hours=1), prices, prices, prices, set()
+        )

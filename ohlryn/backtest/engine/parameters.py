@@ -47,6 +47,13 @@ def validate_strategy_parameters(
             raise StrategyParameterError(
                 f"{label} sets {key}, which {strategy_cls.__name__} does not declare"
             )
+        if key == "capital_basis":
+            from ohlryn.strategy.portfolio import PortfolioTargetError, _include_unrealized
+
+            try:
+                _include_unrealized(params[key])
+            except PortfolioTargetError as exc:
+                raise StrategyParameterError(f"{label}: {exc}") from exc
         default = getattr(strategy_cls, key)
         if callable(default):
             raise StrategyParameterError(f"{label} cannot replace the callable {key}")

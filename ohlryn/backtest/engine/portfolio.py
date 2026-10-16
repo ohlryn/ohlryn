@@ -16,12 +16,15 @@ and is tried again on the next candle while the strategy would still start it.
 from __future__ import annotations
 
 import logging
+from datetime import UTC
 from typing import TYPE_CHECKING
 
 from ohlryn.backtest.spec import MarginPolicy
+from ohlryn.calendar import get_calendar, is_order_eligible
 from ohlryn.models.trade import StopLossTakeProfitContext, TakeProfitRequest
 from ohlryn.strategy.portfolio import (
     PortfolioTargetError,
+    _include_unrealized,
     prepare_portfolio_target,
     run_attests_portfolio_inputs,
 )
@@ -109,6 +112,8 @@ async def rebalance_portfolios(
         strategy = engine.strategy_map[(run.pairs[0], sid)]
         if not strategy.portfolio_rebalance_enable:
             continue
+        capital_basis = getattr(strategy, "capital_basis", "account_equity")
+        include_unrealized = _include_unrealized(capital_basis)
         owned.add(sid)
         run_attests_portfolio_inputs(strategy)
         # A cycle that could not be decided is asked again every candle until
@@ -148,6 +153,12 @@ async def rebalance_portfolios(
         if (
             state
             and state["target_id"] == target.identity
+            and state.get("capital_basis", "account_equity") != capital_basis
+        ):
+            raise PortfolioTargetError("capital_basis changed for a frozen portfolio target")
+        if (
+            state
+            and state["target_id"] == target.identity
             and (state["status"] == "COMPLETE" or state.get("halted"))
         ):
             if state["status"] == "COMPLETE":
@@ -174,6 +185,41 @@ async def rebalance_portfolios(
         if not set(weights) <= prices.keys() or not positions.keys() <= prices.keys():
             logger.warning("portfolio %s INCOMPLETE: target/held prices missing", sid)
             continue
+        # A cached mark values the account on funding-only events; it is not
+        # an executable candle. Carried targets keep every slot while each
+        # instrument waits for its own market event and strategy session.
+        at = now if now.tzinfo is not None else now.replace(tzinfo=UTC)
+        active = engine._active_market_pairs
+        active_timeframes = engine._active_market_timeframes
+        eligible_calendars: dict[str, bool] = {}
+
+        def can_order(
+            pair,
+            *,
+            active=active,
+            active_timeframes=active_timeframes,
+            sid=sid,
+            eligible_calendars=eligible_calendars,
+            at=at,
+        ):
+            if pair not in lows or pair not in highs or (active is not None and pair not in active):
+                return False
+            timeframe = engine.strategy_map[(pair, sid)].timeframe
+            if active_timeframes is not None and (pair, timeframe) not in active_timeframes:
+                return False
+            for calendar in (
+                engine.pair_session_map[pair],
+                engine.strategy_session_map[(pair, sid)],
+            ):
+                if calendar not in eligible_calendars:
+                    eligible_calendars[calendar] = is_order_eligible(get_calendar(calendar), at)
+                if not eligible_calendars[calendar]:
+                    return False
+            return True
+
+        involved = set(weights) | set(positions)
+        if involved and not any(can_order(pair) for pair in involved):
+            continue
         execution = portfolio_execution(strategy)
         if (
             isinstance(execution, LimitLadder)
@@ -190,7 +236,7 @@ async def rebalance_portfolios(
             )
             continue
         if state is None or state["target_id"] != target.identity:
-            budget = executor.get_equity() * run.capital_weight
+            budget = executor.get_capital(sid, include_unrealized=include_unrealized)
             spendable = _affordable_spend(
                 engine,
                 sid,
@@ -226,6 +272,7 @@ async def rebalance_portfolios(
                 continue
             state = {
                 "target_id": target.identity,
+                "capital_basis": capital_basis,
                 "budget": budget,
                 "equity": executor.get_equity(),
                 "dust": {},
@@ -258,6 +305,8 @@ async def rebalance_portfolios(
             return True
 
         for pair, position in positions.items():
+            if not can_order(pair):
+                continue
             if pair not in weights or position.side != weights[pair].side:
                 await engine.close_position(
                     pair=pair,
@@ -271,6 +320,8 @@ async def rebalance_portfolios(
         for adding in (False, True):
             if adding:
                 for pair, w in weights.items():
+                    if not can_order(pair):
+                        continue
                     if executor.get_position(pair, strategy_id=sid) is None:
                         leaf = engine.strategy_map[(pair, sid)]
                         marked = sum(
@@ -315,6 +366,8 @@ async def rebalance_portfolios(
             if engine.margin_mode == MarginPolicy.CROSS and liquidated:
                 break
             for pair, w in weights.items():
+                if not can_order(pair):
+                    continue
                 position = executor.get_position(pair, strategy_id=sid)
                 if position is None or position.side != w.side:
                     continue

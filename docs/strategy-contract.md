@@ -287,20 +287,32 @@ top of this page.
 - A strategy asks for capital with `self.get_capital()`: its share of the
   account's realized capital (ledger cash in a backtest, the wallet balance
   live) times its `capital_weight`, the same in both engines.
-  `self.get_capital(include_unrealized=True)` adds the unrealized profit on
-  the strategy's own open positions, unweighted, marked at the last prices
-  the engine read -- every pair's at once in a backtest candle, and live every
-  held pair's price read once at the start of the candle close, before any
-  instrument is decided; a pair whose price read failed answers from its
-  previous mark. Each decision names its basis at
-  the call, so one strategy can size on realized capital and guard on marked
-  capital.
-- `TradeExecutor` exposes the two questions behind that (`get_capital`,
-  `get_equity`), `has_position`, and `current_capital`, which is the whole
-  account before any weight in both engines. Strategy source should not read
-  `current_capital` or call `executor.get_trades`; concrete executor-only
-  access remains a migration risk and new code should use the protocol
-  surface.
+  `self.get_capital(include_unrealized=True)` returns **whole-account equity
+  times that weight**: wallet plus every strategy's and manual holding's
+  unrealized profit or loss, then weighted once. This is an allocation basis,
+  not available margin. Live uses the latest wallet/account-PnL observation;
+  backtests value every open holding at the current marked prices. Missing
+  account PnL or a required mark fails explicitly.
+
+  **Compatibility change:** previously the True option added only this
+  strategy's unrealized PnL, unweighted. Existing opt-in sizing/resize callers
+  now respond to other owners' profit and loss too; default/False remains
+  realized capital. No additional public asset API is needed.
+- Native portfolio strategies select the existing bool option with
+  `strategy_params: {"capital_basis": "realized"}` or
+  `strategy_params: {"capital_basis": "account_equity"}`. `PortfolioStrategy`
+  defaults to `account_equity`; a subclass's declared `realized` default is
+  preserved. Legacy portfolio classes must declare `capital_basis` to accept
+  it in configuration. Other callbacks keep choosing the bool explicitly;
+  the setting does not change `get_capital()`'s realized default. Unsupported
+  values fail validation. The chosen basis is saved with the frozen portfolio
+  budget; changing it requires a new target/cycle, not refilling the old one.
+- `TradeExecutor.get_capital` accepts the same optional `include_unrealized`
+  flag; `IStrategy` passes its strategy id. The executor's existing
+  `get_equity` diagnostic retains its own-position valuation. `has_position`
+  and `current_capital` remain available; the latter is the whole realized
+  account before weighting. Strategy source should use `get_capital` rather
+  than reading `current_capital` or calling `executor.get_trades`.
 - `DataProvider` exposes defensive OHLCV and analyzed DataFrames plus
   self-contained immutable point-in-time latest-bar mappings.
   `OpenInterestProvider`, `TakerVolumeProvider`, and `FundingRateProvider` are

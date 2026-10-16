@@ -146,6 +146,8 @@ class PortfolioStrategy(IStrategy):
     """
 
     portfolio_rebalance_enable = True
+    #: The existing get_capital bool option; a subclass may keep a realized default.
+    capital_basis: str = "account_equity"
     data: PortfolioData
     schedule: RebalanceSchedule
     #: How the rebalance orders are sent: at market, or ``LimitLadder(...)``.

@@ -565,9 +565,11 @@ class PositionManager:
         model = self.cost_model_for(strategy_id)
         return position_value * (model.commission.rate if model.commission.enabled else 0)
 
-    def get_capital(self, strategy_id: str | None = None) -> float:
+    def get_capital(
+        self, strategy_id: str | None = None, *, include_unrealized: bool = False
+    ) -> float:
         """Available capital. A single-account manager applies no weight."""
-        return self.current_capital
+        return self._marked_account_equity() if include_unrealized else self.current_capital
 
     def get_position(self, pair: str) -> Trade | None:
         return self.current_trades.get(pair, None)
@@ -1132,6 +1134,19 @@ class PositionManager:
         """Realized capital plus unrealized profit at the last marked prices."""
         return self.get_total_equity(self._current_prices)
 
+    def _marked_account_equity(self) -> float:
+        """Whole-account equity; missing marks cannot silently omit a loss."""
+        for pair, _position in self._active_positions():
+            price = self._current_prices.get(pair)
+            if price is None or not math.isfinite(price) or price <= 0:
+                raise SpecValidationError(
+                    "account equity requires a finite mark for every position"
+                )
+        equity = self.get_total_equity(self._current_prices)
+        if not math.isfinite(equity):
+            raise SpecValidationError("account equity valuation is not finite")
+        return equity
+
 
 class EnsemblePositionManager(PositionManager):
     """Hold an independent position per strategy on the same pair."""
@@ -1183,12 +1198,13 @@ class EnsemblePositionManager(PositionManager):
             (pair, position) for (pair, _sid), position in self.current_trades.items() if position
         ]
 
-    def get_capital(self, strategy_id: str | None = None) -> float:
-        """Capital available to a strategy after its weight."""
-        if strategy_id is None:
-            return self.current_capital
-        weight = self.strategy_weights.get(strategy_id, 1.0)
-        return self.current_capital * weight
+    def get_capital(
+        self, strategy_id: str | None = None, *, include_unrealized: bool = False
+    ) -> float:
+        """Weight realized wallet or the entire account's marked equity."""
+        capital = self._marked_account_equity() if include_unrealized else self.current_capital
+        weight = self.strategy_weights.get(strategy_id, 1.0) if strategy_id is not None else 1.0
+        return capital * weight
 
     def get_equity(self, strategy_id: str | None = None) -> float:
         """A strategy's weighted capital plus unrealized profit on its own positions.
