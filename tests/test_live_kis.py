@@ -54,6 +54,7 @@ from ohlryn.live.exchange.kis._auth import KisAuth, KisAuthError
 from ohlryn.live.exchange.kis._master import EXCHANGE_LONG_CODES
 from ohlryn.live.exchange.kis._stream import KisStreamManager, KisSubscriptionLimitReached
 from ohlryn.live.models import OrderType as VenueOrderType
+from ohlryn.models.trade import OrderType
 
 BALANCE = "/uapi/overseas-stock/v1/trading/inquire-balance"
 PSAMOUNT = "/uapi/overseas-stock/v1/trading/inquire-psamount"
@@ -152,6 +153,30 @@ async def test_a_pair_spelling_still_has_its_quote_leg_stripped() -> None:
     connector, _ = await initialized_client(session)
 
     assert connector.get_price_precision("AAPL/USD:USD") == 4
+
+
+async def test_the_catalog_is_every_listed_share_in_the_accounts_currency() -> None:
+    session = FakeKisSession(instruments=(("AAPL", "4", "1"), ("BRK/B", "4", "1")))
+    connector, _ = await initialized_client(session)
+
+    catalog = connector.get_instrument_catalog()
+
+    assert [entry.instrument_id for entry in catalog.entries] == ["AAPL", "BRK/B"]
+    for entry in catalog.entries:
+        assert (entry.contract, entry.status, entry.asset_class) == ("spot", "trading", "equity")
+        assert (entry.quote, entry.settlement_currency) == ("USD", "USD")
+        assert entry.order_types == frozenset({OrderType.LIMIT})
+        spec = entry.instrument_spec()
+        assert spec is not None and spec.instrument_type.value == "spot"
+    # The master is loaded once, so the screen's every search reads one build.
+    assert connector.get_instrument_catalog() is catalog
+
+
+async def test_no_catalog_is_offered_before_the_master_is_loaded() -> None:
+    connector, _ = client()
+
+    with pytest.raises(KisMasterUnavailable):
+        connector.get_instrument_catalog()
 
 
 async def test_constraints_are_unknown_rather_than_guessed_for_an_unlisted_symbol() -> None:

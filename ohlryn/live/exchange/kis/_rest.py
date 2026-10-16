@@ -46,6 +46,8 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 
+from ohlryn.backtest.spec import InstrumentType
+from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapshot
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
@@ -416,6 +418,9 @@ class KisUsStockClient(IExchange):
             token_cache_path=token_cache_path,
         )
         self._master = KisSymbolMaster()
+        # Built once from the master, which is loaded once: a search on the
+        # operator screen would otherwise rebuild twelve thousand rows per key.
+        self._catalog: InstrumentCatalogSnapshot | None = None
         self._stream_approval_key: str | None = None
         self.async_session: Any = None
         # The per-second budget and the backoff after a rate refusal both wait
@@ -537,6 +542,38 @@ class KisUsStockClient(IExchange):
 
         instrument = self._find(symbol)
         return instrument.order_quantity_unit if instrument else None
+
+    def get_instrument_catalog(self) -> InstrumentCatalogSnapshot:
+        """Every share the loaded master lists, as the operator's screen offers them.
+
+        The master is the venue's own list of what it trades and states no halt
+        or suspension, so a listed share is ``trading``. A share is a cash
+        instrument -- ``spot`` in this framework's vocabulary -- priced and
+        settled in the account's currency, and only a limit order reaches it.
+        """
+
+        if self._catalog is not None:
+            return self._catalog
+        currency = self.balance_currency
+        self._catalog = InstrumentCatalogSnapshot.from_entries(
+            [
+                InstrumentCatalogEntry(
+                    instrument_id=instrument.symbol,
+                    venue_symbol=instrument.symbol,
+                    quote=currency,
+                    contract="spot",
+                    status="trading",
+                    order_types=frozenset({OrderType.LIMIT}),
+                    currency=instrument.symbol,
+                    settlement_currency=currency,
+                    instrument_type=InstrumentType.SPOT,
+                    multiplier=1,
+                    asset_class="equity",
+                )
+                for instrument in self._master.listed()
+            ]
+        )
+        return self._catalog
 
     def get_min_notional_value(self, symbol: str) -> float | None:
         """``None``: KIS publishes no minimum order value for US shares."""

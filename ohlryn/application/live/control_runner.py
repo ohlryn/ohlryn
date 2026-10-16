@@ -33,6 +33,7 @@ from ohlryn.live import (
     OrderSide,
     ShortSellingUnsupported,
     StrategyRisk,
+    UnsupportedOperation,
 )
 from ohlryn.live._order_identity import compact_client_order_id, is_compact_grid_order_id
 from ohlryn.models.trade import OrderType, PositionSide
@@ -445,11 +446,13 @@ class OperatorControl:
                         "message": "This venue holds no short position.",
                     },
                 )
-            except OrderNotSent:
+            except (OrderNotSent, UnsupportedOperation):
                 # The same reasoning one step later: the order was registered,
-                # and the connector refused it before any request went out. The
-                # coordinator has already closed it as rejected, so `uncertain`
-                # here would disagree with the order it describes.
+                # and the connector refused it before any request went out -- or
+                # could not make it at all, a market order on a venue that takes
+                # only limits. The coordinator has already closed it as
+                # rejected, so `uncertain` here would disagree with the order it
+                # describes.
                 outcomes[index].update(
                     status="rejected",
                     error={

@@ -429,3 +429,54 @@ async def test_a_manual_order_on_a_free_symbol_sets_the_leverage_asked_and_then_
         admission.manual_leverage(eth, 3, context)
     assert fixed.value.code == "leverage_fixed_by_manual_holding"
     assert admission.manual_leverage(eth, None, context) == 5
+
+
+async def test_a_cash_account_trades_every_order_at_its_one_leverage_and_sets_nothing(setup):
+    """A cash account has no leverage setting: a manual share order is at 1x, asked or not.
+
+    Admission used to ask the venue to bind a free symbol, which a cash
+    account's connector refuses -- so no operator order on a share any strategy
+    did not already trade could ever be sent.
+    """
+
+    from ohlryn.application.live.leverage import LeverageAdmission, LeverageAdmissionError
+    from ohlryn.live import OrderSide
+
+    venue, context, symbols, strategies, _ = setup
+
+    async def refuse(symbol, leverage):
+        raise AssertionError("a cash account has no leverage to set")
+
+    venue.set_leverage_strict = refuse
+    admission = LeverageAdmission(venue, None, strategies, symbols, fixed_leverage=1)
+
+    def share(leverage):
+        return OrderIntent(
+            "aapl-1",
+            "AAPL",
+            OrderSide.BUY,
+            OrderType.LIMIT,
+            2,
+            price=150.0,
+            strategy_id="manual",
+            sizing_leverage=leverage,
+        )
+
+    assert admission.manual_leverage("AAPL", None, context) == 1
+    assert (await admission.admit(share(None), context)).sizing_leverage == 1
+    assert (await admission.admit(share(1), context)).sizing_leverage == 1
+    with pytest.raises(LeverageAdmissionError) as asked:
+        admission.manual_leverage("AAPL", 2, context)
+    assert asked.value.code == "leverage_fixed_by_account"
+    with pytest.raises(LeverageAdmissionError):
+        await admission.admit(share(3), context)
+
+
+def test_only_an_account_with_no_margin_fixes_every_orders_leverage():
+    from ohlryn.application.live.runner import _fixed_leverage
+    from ohlryn.live.exchange.binance import BinanceFuturesClient
+    from ohlryn.live.exchange.declarations import VenueDeclarations
+    from ohlryn.live.exchange.kis import KisUsStockClient
+
+    assert _fixed_leverage(VenueDeclarations.of(KisUsStockClient)) == 1
+    assert _fixed_leverage(VenueDeclarations.of(BinanceFuturesClient)) is None

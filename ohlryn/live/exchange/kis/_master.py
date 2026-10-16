@@ -159,6 +159,13 @@ class KisSymbolMaster:
 
         return self._instruments.get(symbol.upper())
 
+    def listed(self) -> tuple[KisInstrument, ...]:
+        """Every instrument the loaded master lists, or a refusal before it loads."""
+
+        if not self._loaded:
+            raise KisMasterUnavailable("kis instrument master has not been loaded")
+        return tuple(self._instruments.values())
+
     def first(self) -> KisInstrument:
         """The lowest-sorting listed instrument, for a caller that needs any one."""
 

@@ -52,9 +52,17 @@ class LeverageAdmission:
         max_leverage: float | None,
         strategies: Sequence[LiveHandler],
         instrument_symbols: InstrumentSymbols,
+        *,
+        fixed_leverage: int | None = None,
     ) -> None:
+        """``fixed_leverage`` is the one leverage every order trades at on an
+        account with no leverage setting -- a cash account, at 1. Nothing is
+        bound on the venue there, and asking for another is a refusal.
+        """
+
         self._venue = venue
         self._maximum = max_leverage
+        self._fixed = None if fixed_leverage is None else _leverage(fixed_leverage)
         if max_leverage is not None and (
             type(max_leverage) not in (int, float)
             or not math.isfinite(max_leverage)
@@ -167,6 +175,13 @@ class LeverageAdmission:
         dependant of its own.
         """
 
+        if self._fixed is not None:
+            if requested is not None and _leverage(requested) != self._fixed:
+                raise LeverageAdmissionError(
+                    f"this account trades at {self._fixed}x only",
+                    code="leverage_fixed_by_account",
+                )
+            return self._fixed
         bound, fixed_by = self._manual_binding(symbol, context, exclude=exclude)
         desired = requested if requested is not None else bound
         if desired is None:
@@ -265,6 +280,13 @@ class LeverageAdmission:
                 )
             if self._maximum is not None and desired > self._maximum:
                 raise LeverageAdmissionError("requested leverage exceeds the account limit")
+            if self._fixed is not None:
+                if desired != self._fixed:
+                    raise LeverageAdmissionError(
+                        f"this account trades at {self._fixed}x only",
+                        code="leverage_fixed_by_account",
+                    )
+                return replace(intent, sizing_leverage=desired)
             record = self._records.get(symbol)
             if record is not None and record["status"] == "pending":
                 if (

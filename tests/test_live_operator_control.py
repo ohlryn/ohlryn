@@ -741,20 +741,25 @@ async def test_a_short_on_a_venue_that_holds_none_is_rejected_by_name(tmp_path):
         store.close()
 
 
-async def test_an_order_the_connector_refuses_before_sending_is_rejected_by_name(tmp_path):
+@pytest.mark.parametrize("refusal", ["not_sent", "unsupported"])
+async def test_an_order_the_connector_refuses_before_sending_is_rejected_by_name(tmp_path, refusal):
     """거래소가 본 적 없는 주문은 거절이다 — `uncertain` 이 아니다.
 
     한 라이브 계정의 마지막 BTC 한 lot 처럼 수량이 거래소 단위에서 0 으로
     내림되면 커넥터는 요청을 보내기 전에 거절한다. 아무것도 존재하지 않으니
     운영자가 확인할 canonical state 도 없다. `venue_rejected` 도 아니다 —
-    거래소는 이 주문을 받은 적이 없다.
+    거래소는 이 주문을 받은 적이 없다. 지정가만 받는 거래소(KIS)에 시장가를
+    내는 경우처럼 커넥터가 할 수 없는 주문도 같다 — coordinator 가 이미
+    거절로 닫는다.
     """
 
-    from ohlryn.live import ExecutionStatus, OrderNotSent, OrderSide
+    from ohlryn.live import ExecutionStatus, OrderNotSent, OrderSide, UnsupportedOperation
 
     store, ledger, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
 
     async def refuse(*_args, **_kwargs):
+        if refusal == "unsupported":
+            raise UnsupportedOperation("kis takes limit orders only")
         raise OrderNotSent("binance", "not-sent", "order amount 1e-19 rounds to zero")
 
     try:

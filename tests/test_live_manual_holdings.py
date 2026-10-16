@@ -29,6 +29,7 @@ from ohlryn.live import (
     OrderSide,
     OrderStatus,
 )
+from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, STOCK_TICKER_ID
 from ohlryn.models.trade import OrderType, PositionSide
 
 
@@ -740,7 +741,9 @@ async def _anywhere_setup(tmp_path):
     )
     app._composition.venue.clean_symbol = lambda symbol: symbol.split("/")[0] + "USDT"
     app._composition.venue.ensure_margin_mode = margin
-    app._composition.declarations = SimpleNamespace(margin_supported=True)
+    app._composition.declarations = SimpleNamespace(
+        margin_supported=True, instrument_id_grammar=LINEAR_PERPETUAL_ID
+    )
     app._composition.config.account = SimpleNamespace(margin_policy="cross")
     control.manual_instruments = ManualInstruments(
         refusal=app._manual_instrument_refusal,
@@ -1429,6 +1432,47 @@ async def test_the_operator_screen_finds_quotes_and_charts_any_instrument_and_ke
         assert inbox.get("w2")["error"]["code"] == "instrument_not_tradable"
         assert await store.get_kv("manual_watchlist") == [_ETH]
         assert app._manual_observation(context)["watchlist"] == [_ETH]
+    finally:
+        store.close()
+
+
+async def test_a_share_venue_offers_the_operator_every_share_it_lists(tmp_path):
+    from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapshot
+
+    (store, _, _, _, _, _, _, app, _, _) = await _anywhere_setup(tmp_path)
+    try:
+        # A share venue: ids are tickers, and its catalog lists shares, not perpetuals.
+        app._composition.declarations = SimpleNamespace(
+            margin_supported=False, instrument_id_grammar=STOCK_TICKER_ID
+        )
+        app._composition.strategies = ()
+        app._composition.venue.get_instrument_catalog = (
+            lambda: InstrumentCatalogSnapshot.from_entries(
+                [
+                    InstrumentCatalogEntry(
+                        instrument_id=ticker,
+                        venue_symbol=ticker,
+                        quote="USD",
+                        contract="spot",
+                        status="trading",
+                        settlement_currency="USD",
+                        asset_class="equity",
+                    )
+                    for ticker in ("AAPL", "AAPU", "BRK/B", "TQQQ")
+                ]
+            )
+        )
+        market = app.manual_market()
+
+        # 2026-10-15 live rehearsal: only the strategy's own two ETFs came back.
+        assert [row["instrument_id"] for row in await market.search("aap", 10)] == [
+            "AAPL",
+            "AAPU",
+        ]
+        assert [row["instrument_id"] for row in await market.search("brkb", 10)] == ["BRK/B"]
+        assert len(await market.search("", 2)) == 2
+        assert app._manual_instrument_refusal("TQQQ") is None
+        assert app._manual_instrument_refusal("NOPE") == "instrument_unknown_to_venue"
     finally:
         store.close()
 

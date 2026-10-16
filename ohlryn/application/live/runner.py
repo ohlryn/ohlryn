@@ -165,6 +165,8 @@ from ohlryn.live import (
 )
 from ohlryn.live._order_identity import is_compact_grid_order_id
 from ohlryn.live._quantity import quantity_difference, quantity_total
+from ohlryn.live.exchange.declarations import VenueDeclarations
+from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, STOCK_TICKER_ID
 from ohlryn.models.trade import OrderType, PositionEffect, Trade
 
 logger = logging.getLogger("ohlryn.live")
@@ -1100,6 +1102,7 @@ class LiveApplication:
                 self._composition.config.account.max_leverage,
                 self._composition.strategies,
                 instrument_symbols,
+                fixed_leverage=_fixed_leverage(self._composition.declarations),
             )
             await self._leverage_admission.restore(store)
             async with _venue_phase("setting the account's margin and leverage"):
@@ -1915,9 +1918,10 @@ class LiveApplication:
     def _manual_instrument_refusal(self, instrument: str) -> str | None:
         """Why the operator may not trade ``instrument`` here, or ``None``.
 
-        Any instrument the venue lists as a trading perpetual, whether or not a
-        strategy trades it. A venue that publishes no catalog allows only the
-        instruments this run's strategies trade.
+        Any instrument the venue lists as trading in the kind of contract this
+        venue's ids name -- a perpetual, or a share -- whether or not a strategy
+        trades it. A venue that publishes no catalog allows only the instruments
+        this run's strategies trade.
         """
 
         if any(
@@ -1931,12 +1935,17 @@ class LiveApplication:
             return "instrument_not_traded_by_this_run"
         for entry in catalog.entries:
             if entry.instrument_id == instrument:
-                if entry.contract != "perpetual" or entry.status != "trading":
+                if entry.contract != self._manual_contract() or entry.status != "trading":
                     return "instrument_not_tradable"
                 if not self._settles_in_account_currency(entry):
                     return "instrument_settles_in_another_currency"
                 return None
         return "instrument_unknown_to_venue"
+
+    def _manual_contract(self) -> str | None:
+        """The catalog contract the operator trades here, named by the venue's id grammar."""
+
+        return _MANUAL_CONTRACTS.get(self._composition.declarations.instrument_id_grammar)
 
     def _settles_in_account_currency(self, entry: Any) -> bool:
         """Whether a contract is margined in the currency the account settles in.
@@ -4498,10 +4507,11 @@ class LiveApplication:
         except Exception:
             entries = []
         else:
+            contract = self._manual_contract()
             entries = [
                 entry.instrument_id
                 for entry in catalog.entries
-                if entry.contract == "perpetual"
+                if entry.contract == contract
                 and entry.status == "trading"
                 and self._settles_in_account_currency(entry)
             ]
@@ -5885,6 +5895,26 @@ def _venue_value(read: Callable[[str], Any] | None, symbol: str) -> Any:
         return read(symbol)
     except Exception:
         return None
+
+
+def _fixed_leverage(declarations: VenueDeclarations) -> int | None:
+    """The one leverage every order trades at, where the account has none to set.
+
+    An account with no margin has no leverage setting either -- `_bind_margin`
+    finds nothing to bind there -- so its orders trade at its ceiling, and an
+    operator's order on a share no strategy trades must not ask the venue to
+    bind one.
+    """
+
+    if declarations.margin_supported:
+        return None
+    return int(declarations.max_account_leverage or 1)
+
+
+#: What the operator may trade from a catalog, by the grammar the venue's ids
+#: follow: a perpetual where ids name pairs, a share where they name tickers.
+#: A futures catalog also lists dated contracts, and a share venue nothing else.
+_MANUAL_CONTRACTS = {LINEAR_PERPETUAL_ID: "perpetual", STOCK_TICKER_ID: "spot"}
 
 
 #: Store keys naming each instrument only the operator has traded, so its alias
