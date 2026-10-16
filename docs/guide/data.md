@@ -473,18 +473,23 @@ candles:
   is appended only once it closed an hour ago, never while it trades.
 - `stocks/us/dividends/{SYMBOL}.parquet` -- the cash dividends of every symbol a
   strategy declares under `dividends` (it need not trade them; a ticker with a
-  `/` cannot be declared). One row per
-  `ex_date` and `kind` (`regular`, `special`), with `amount` per share in
-  `currency`, `record_date`, `pay_date`, `announced_date`, `confirmed` and
-  `observed_at`.
+  `/` cannot be declared). One row per version of each `ex_date` and `kind`
+  (`regular`, `special`), with `amount` per share in `currency`, `record_date`,
+  `pay_date`, `announced_date`, `confirmed`, `withdrawn` and `observed_at`.
 
 KIS states a dividend's amount only around its payment, weeks after it went ex.
 Until then the dividend is a row of kind `pending`: its dates, no `amount`, not
 `confirmed`. A strategy summing a trailing year of dividends can therefore tell
 "no dividend" from "a dividend whose amount is not known yet", and decide what
-to do about the second. A confirmed dividend is never removed by a later read;
-a restated amount replaces it. `observed_at` is when the row's current amount was
-first seen, which is what a point-in-time reader keys on. Dividends are read
+to do about the second. The file keeps every version it was told, each with the
+`observed_at` it was first seen: a stated amount is a new version beside the
+announcement, a restated amount another, and an announcement a later read no
+longer makes is a `withdrawn` version rather than an erased row. A confirmed
+dividend is never withdrawn by a later read that omits it. A point-in-time
+reader takes the latest version seen by its moment, so a dividend announced
+before its ex-date stays pending there until its amount was actually seen -- an
+overwritten announcement would have made the amount look known from the ex-date.
+Files written before versions were kept read as they are. Dividends are read
 from T+1 settlement (2024-05-28) on, when the record date KIS states became the
 ex-date.
 

@@ -29,6 +29,7 @@ from ohlryn.acquisition.equity import (
     resolve_daily_file,
     resolve_dividend_file,
 )
+from ohlryn.data.equity_store import latest_versions, load_dividend_history
 from ohlryn.live.exchange.kis._rest import _daily_candle
 
 
@@ -203,13 +204,19 @@ def test_an_announced_dividend_without_an_amount_is_pending_until_it_is_stated()
         observed_at=later,
     )
 
-    assert [(r.ex_date.date(), r.kind, r.amount) for r in second.itertuples()] == [
+    current = latest_versions(second)
+    assert [(r.ex_date.date(), r.kind, r.amount) for r in current.itertuples()] == [
         (date(2026, 6, 18), "regular", 1.90352),
         (date(2026, 9, 18), "regular", 1.95),
     ]
     # Seen before and unchanged: still dated when it was first seen.
-    assert second.iloc[0]["observed_at"] == pd.Timestamp(AT)
-    assert second.iloc[1]["observed_at"] == pd.Timestamp(later)
+    assert current.iloc[0]["observed_at"] == pd.Timestamp(AT)
+    assert current.iloc[1]["observed_at"] == pd.Timestamp(later)
+    # The announcement stays as the version it was, beside the one stating it.
+    assert [(r.kind, r.observed_at) for r in second.itertuples() if r.ex_date.month == 9] == [
+        (PENDING, pd.Timestamp(AT)),
+        ("regular", pd.Timestamp(later)),
+    ]
 
 
 def test_a_confirmed_dividend_a_later_read_omits_is_kept_and_a_restatement_is_dated():
@@ -232,11 +239,13 @@ def test_a_confirmed_dividend_a_later_read_omits_is_kept_and_a_restatement_is_da
 
     assert [(r.ex_date.date(), r.amount, r.observed_at) for r in second.itertuples()] == [
         (date(2026, 3, 20), 1.797, pd.Timestamp(AT)),
+        (date(2026, 6, 18), 1.90352, pd.Timestamp(AT)),
         (date(2026, 6, 18), 1.904, pd.Timestamp(later)),
     ]
+    assert latest_versions(second)["amount"].tolist() == [1.797, 1.904]
 
 
-def test_pending_rows_are_the_reads_answer_inside_its_window_and_kept_outside_it():
+def test_pending_rows_a_read_no_longer_answers_inside_its_window_are_withdrawn():
     first = merge_dividends(
         empty_dividends(),
         confirmed=[],
@@ -253,12 +262,61 @@ def test_pending_rows_are_the_reads_answer_inside_its_window_and_kept_outside_it
         confirmed=[],
         announced=[],
         window=(date(2026, 1, 1), date(2026, 10, 15)),
-        observed_at=AT,
+        observed_at=AT + timedelta(hours=1),
     )
 
-    assert [(r.ex_date.date(), r.kind) for r in second.itertuples()] == [
+    assert [(r.ex_date.date(), r.kind) for r in latest_versions(second).itertuples()] == [
         (date(2025, 9, 19), PENDING)
     ]
+    # Withdrawn by a version of its own, not erased: until then it was announced.
+    assert [(r.ex_date.date(), r.withdrawn, r.observed_at) for r in second.itertuples()] == [
+        (date(2025, 9, 19), False, pd.Timestamp(AT)),
+        (date(2026, 9, 18), False, pd.Timestamp(AT)),
+        (date(2026, 9, 18), True, pd.Timestamp(AT + timedelta(hours=1))),
+    ]
+    again = merge_dividends(
+        second,
+        confirmed=[],
+        announced=[],
+        window=(date(2026, 1, 1), date(2026, 10, 15)),
+        observed_at=AT + timedelta(hours=2),
+    )
+    assert again.equals(second)
+
+
+def test_a_dividend_announced_before_its_ex_date_is_not_known_early_once_confirmed(tmp_path):
+    # KIS announces a dividend with no amount and confirms it weeks after the
+    # ex-date. Kept as versions, its first sighting is the announcement, so a
+    # read that counts history fetched after the fact from its ex-date still
+    # does not know the amount until the confirmation was seen.
+    ex_date = date(2026, 9, 18)
+    announced_at = datetime(2026, 9, 1, tzinfo=UTC)
+    confirmed_at = datetime(2026, 10, 20, tzinfo=UTC)
+    first = merge_dividends(
+        empty_dividends(),
+        confirmed=[],
+        announced=[notice(ex_date, date(2026, 10, 30))],
+        window=(date(2026, 6, 1), date(2026, 9, 30)),
+        observed_at=announced_at,
+    )
+    second = merge_dividends(
+        first,
+        confirmed=[regular(ex_date, "1.95000")],
+        announced=[],
+        window=(date(2026, 7, 20), date(2026, 10, 20)),
+        observed_at=confirmed_at,
+    )
+    atomic_write_parquet(second, resolve_dividend_file("SPY", data_dir=tmp_path, exchange="us"))
+    history, _ = load_dividend_history(tmp_path, "us", "SPY", None)
+
+    on_ex_date = history.visible_through(
+        datetime(2026, 9, 18, 20, tzinfo=UTC), include_unattested=True
+    )
+    after = history.visible_through(confirmed_at, include_unattested=True)
+
+    assert on_ex_date["kind"].tolist() == [PENDING]
+    assert on_ex_date["amount"].isna().all()
+    assert after["amount"].tolist() == [1.95]
 
 
 def test_a_dividends_file_round_trips(tmp_path):
@@ -363,3 +421,104 @@ def test_a_dividends_file_without_any_announced_dates_is_not_rewritten(tmp_path,
     )
 
     assert read_dividends(path).equals(again)
+
+
+def test_dates_a_later_announcement_states_are_written_onto_the_version_it_matches():
+    first = merge_dividends(
+        empty_dividends(),
+        confirmed=[regular(date(2026, 6, 18), "1.90352")],
+        announced=[],
+        window=WINDOW,
+        observed_at=AT,
+    )
+    second = merge_dividends(
+        first,
+        confirmed=[regular(date(2026, 6, 18), "1.90352")],
+        announced=[notice(date(2026, 6, 18), date(2026, 7, 31))],
+        window=WINDOW,
+        observed_at=AT + timedelta(days=1),
+    )
+
+    # The same dividend, so no new version -- only the dates it lacked.
+    assert len(second) == 1
+    assert second.iloc[0]["observed_at"] == pd.Timestamp(AT)
+    assert second.iloc[0]["pay_date"].date() == date(2026, 7, 31)
+
+
+def test_the_coverage_of_a_dividends_file_counts_each_dividend_once():
+    from ohlryn.application.reference.broker import _dividend_coverage
+
+    first = merge_dividends(
+        empty_dividends(),
+        confirmed=[],
+        announced=[notice(date(2026, 9, 18), date(2026, 10, 30))],
+        window=WINDOW,
+        observed_at=AT,
+    )
+    second = merge_dividends(
+        first,
+        confirmed=[regular(date(2026, 9, 18), "1.95000")],
+        announced=[],
+        window=WINDOW,
+        observed_at=AT + timedelta(days=20),
+    )
+
+    coverage = _dividend_coverage("SPY", second)
+
+    # Two versions, one dividend: stated, and no longer pending.
+    assert len(second) == 2
+    assert (coverage.confirmed, coverage.pending) == (1, 0)
+
+
+def test_a_dividends_file_written_before_versions_reads_and_stays_unchanged(tmp_path):
+    path = resolve_dividend_file("SPY", data_dir=tmp_path, exchange="us")
+    current = merge_dividends(
+        empty_dividends(),
+        confirmed=[regular(date(2026, 6, 18), "1.90352")],
+        announced=[notice(date(2026, 9, 18), date(2026, 10, 30))],
+        window=WINDOW,
+        observed_at=AT,
+    )
+    path.parent.mkdir(parents=True)
+    current.drop(columns=["withdrawn"]).to_parquet(path, index=False)
+
+    stored = read_dividends(path)
+    again = merge_dividends(
+        stored,
+        confirmed=[regular(date(2026, 6, 18), "1.90352")],
+        announced=[notice(date(2026, 9, 18), date(2026, 10, 30))],
+        window=WINDOW,
+        observed_at=AT + timedelta(hours=1),
+    )
+
+    assert not stored["withdrawn"].any()
+    assert again.equals(stored)
+
+
+def test_a_pending_dividend_announced_again_after_its_withdrawal_is_pending_again():
+    kept: dict = {"window": WINDOW, "confirmed": []}
+    announced = [notice(date(2026, 9, 18), date(2026, 10, 30))]
+    first = merge_dividends(empty_dividends(), announced=announced, observed_at=AT, **kept)
+    withdrawn = merge_dividends(first, announced=[], observed_at=AT + timedelta(hours=1), **kept)
+    again = merge_dividends(
+        withdrawn, announced=announced, observed_at=AT + timedelta(hours=2), **kept
+    )
+
+    assert latest_versions(withdrawn).empty
+    assert [(r.withdrawn, r.observed_at) for r in again.itertuples()] == [
+        (False, pd.Timestamp(AT)),
+        (True, pd.Timestamp(AT + timedelta(hours=1))),
+        (False, pd.Timestamp(AT + timedelta(hours=2))),
+    ]
+    assert latest_versions(again)["kind"].tolist() == [PENDING]
+
+
+def test_a_read_stating_one_dividend_twice_is_refused():
+    with pytest.raises(EquityHistoryError, match="twice"):
+        merge_dividends(
+            empty_dividends(),
+            confirmed=[regular(date(2026, 6, 18), "1.90"), regular(date(2026, 6, 18), "1.95")],
+            announced=[],
+            window=WINDOW,
+            observed_at=AT,
+        )

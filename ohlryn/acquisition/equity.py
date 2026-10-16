@@ -65,6 +65,7 @@ DIVIDEND_COLUMNS = (
     "pay_date",
     "announced_date",
     "confirmed",
+    "withdrawn",
     "observed_at",
 )
 #: The kind of a dividend announced and not yet stated with an amount.
@@ -256,7 +257,12 @@ def _finite_positive(value: Any) -> bool:
 def read_dividends(path: Path) -> pd.DataFrame:
     if not path.is_file():
         return empty_dividends()
-    return _plain_text(pd.read_parquet(path))
+    frame = pd.read_parquet(path)
+    if "withdrawn" not in frame.columns:
+        # Written before withdrawals were kept as versions: nothing in it was.
+        frame.insert(list(frame.columns).index("observed_at"), "withdrawn", False)
+    frame["withdrawn"] = frame["withdrawn"].fillna(False).astype("bool")
+    return _plain_text(frame)
 
 
 def _plain_text(frame: pd.DataFrame) -> pd.DataFrame:
@@ -282,6 +288,7 @@ def empty_dividends() -> pd.DataFrame:
     frame = pd.DataFrame({column: pd.Series(dtype="object") for column in DIVIDEND_COLUMNS})
     frame["amount"] = frame["amount"].astype("float64")
     frame["confirmed"] = frame["confirmed"].astype("bool")
+    frame["withdrawn"] = frame["withdrawn"].astype("bool")
     return frame
 
 
@@ -293,91 +300,114 @@ def merge_dividends(
     window: tuple[date, date],
     observed_at: datetime,
 ) -> pd.DataFrame:
-    """The dividends file after one read of ``window``.
+    """The dividends file after one read of ``window``: every version kept.
 
-    A confirmed dividend is never removed: a read that no longer lists one is
-    a read that failed to, not a dividend that was taken back. Pending rows are
-    the read's own answer inside ``window`` -- an announcement since withdrawn
-    or now stated with an amount stops being pending -- and are kept outside
-    it. A row whose amount, currency or confirmation is unchanged keeps the
-    ``observed_at`` it was first seen with.
+    The file is a ledger of what was seen when, read point in time through
+    ``latest_versions``. A read that states a dividend differently from its
+    latest version adds a version observed now; one that states it the same
+    adds nothing, so a version keeps the moment it was first seen. Nothing is
+    rewritten or removed: a pending announcement stated with an amount stays
+    beside the version that states it, and one the read no longer answers
+    inside ``window`` gets a withdrawn version. Overwriting the announcement
+    instead made a dividend first seen weeks after its ex-date, and a read that
+    counts such history from its ex-date would have known the amount early.
+
+    A confirmed dividend is never withdrawn: a read that no longer lists one is
+    a read that failed to, not a dividend that was taken back. Announcement
+    dates a read states are written onto the version it matches.
     """
 
     if observed_at.tzinfo is None:
         raise ValueError("observed_at must be timezone-aware")
     start, end = window
     now = pd.Timestamp(observed_at).tz_convert(UTC)
-    previous = {
-        (pd.Timestamp(row["ex_date"]).date(), row["kind"]): row for row in stored.to_dict("records")
-    }
+    versions = [dict(row) for row in stored.to_dict("records")]
+    for row in versions:
+        row["withdrawn"] = bool(row.get("withdrawn", False))
     dates = {item.ex_date: item for item in announced}
 
-    def stated(key, amount, currency, confirmed_flag) -> pd.Timestamp:
-        before = previous.get(key)
-        if before is not None and (
-            bool(before["confirmed"]) == confirmed_flag
-            and before["currency"] == currency
-            and (
-                (amount is None and pd.isna(before["amount"]))
-                or (amount is not None and before["amount"] == amount)
-            )
-        ):
-            return pd.Timestamp(before["observed_at"])
-        return now
+    def latest(key: tuple[date, str]) -> dict[str, Any] | None:
+        found = [
+            row for row in versions if (pd.Timestamp(row["ex_date"]).date(), row["kind"]) == key
+        ]
+        return max(found, key=lambda row: pd.Timestamp(row["observed_at"])) if found else None
 
-    rows: dict[tuple[date, str], dict[str, Any]] = {}
-    for key, row in previous.items():
-        ex_date, kind = key
-        if kind == PENDING and start <= ex_date <= end:
-            continue
-        rows[key] = dict(row)
-    for item in confirmed:
-        key = (item.ex_date, item.kind)
-        amount = float(item.amount)
-        announcement = dates.get(item.ex_date)
-        before = rows.get(key, {})
-        rows[key] = {
-            "ex_date": _day(item.ex_date),
-            "kind": item.kind,
-            "amount": amount,
-            "currency": item.currency,
-            "record_date": _optional_day(announcement.record_date)
-            if announcement
-            else before.get("record_date"),
-            "pay_date": _optional_day(announcement.pay_date)
-            if announcement
-            else before.get("pay_date"),
-            "announced_date": _optional_day(announcement.announced_date)
-            if announcement
-            else before.get("announced_date"),
-            "confirmed": True,
-            "observed_at": stated(key, amount, item.currency, True),
-        }
-    stated_dates = {ex_date for ex_date, kind in rows if kind != PENDING}
-    for ex_date, notice in dates.items():
-        if not start <= ex_date <= end or ex_date in stated_dates:
-            continue
-        key = (ex_date, PENDING)
-        rows[key] = {
+    def state(row: Mapping[str, Any]) -> tuple[Any, ...]:
+        amount = None if pd.isna(row["amount"]) else row["amount"]
+        return (amount, row["currency"], bool(row["confirmed"]), bool(row["withdrawn"]))
+
+    def meta(ex_date: date, before: Mapping[str, Any] | None) -> dict[str, Any]:
+        notice = dates.get(ex_date)
+        if notice is not None:
+            return {
+                "record_date": _optional_day(notice.record_date),
+                "pay_date": _optional_day(notice.pay_date),
+                "announced_date": _optional_day(notice.announced_date),
+            }
+        before = before or {}
+        return {name: before.get(name) for name in ("record_date", "pay_date", "announced_date")}
+
+    def state_now(ex_date: date, kind: str, amount, currency, confirmed_flag, withdrawn) -> None:
+        before = latest((ex_date, kind))
+        row = {
             "ex_date": _day(ex_date),
-            "kind": PENDING,
-            "amount": math.nan,
-            "currency": None,
-            "record_date": _optional_day(notice.record_date),
-            "pay_date": _optional_day(notice.pay_date),
-            "announced_date": _optional_day(notice.announced_date),
-            "confirmed": False,
-            "observed_at": stated(key, None, None, False),
+            "kind": kind,
+            "amount": math.nan if amount is None else amount,
+            "currency": currency,
+            **meta(ex_date, before),
+            "confirmed": confirmed_flag,
+            "withdrawn": withdrawn,
+            "observed_at": now,
         }
-    if not rows:
+        if before is not None and state(before) == state(row):
+            before.update(meta(ex_date, before))
+            return
+        versions.append(row)
+
+    confirmed = list(confirmed)
+    if len({(item.ex_date, item.kind) for item in confirmed}) != len(confirmed):
+        # Two amounts for one dividend in one read are not two versions of it:
+        # either would be the latest, and every refresh would add one again.
+        raise EquityHistoryError("a read stated one dividend twice")
+    for item in confirmed:
+        state_now(item.ex_date, item.kind, float(item.amount), item.currency, True, False)
+    stated_keys = {
+        (pd.Timestamp(row["ex_date"]).date(), row["kind"])
+        for row in versions
+        if row["kind"] != PENDING
+    }
+    stated_dates = {
+        ex_date
+        for ex_date, kind in stated_keys
+        if (newest := latest((ex_date, kind))) is not None and not newest["withdrawn"]
+    }
+    for ex_date in sorted(dates):
+        if start <= ex_date <= end and ex_date not in stated_dates:
+            state_now(ex_date, PENDING, None, None, False, False)
+    pending_dates = {
+        pd.Timestamp(row["ex_date"]).date() for row in versions if row["kind"] == PENDING
+    }
+    for ex_date in sorted(pending_dates):
+        newest = latest((ex_date, PENDING))
+        if (
+            start <= ex_date <= end
+            and ex_date not in dates
+            and ex_date not in stated_dates
+            and newest is not None
+            and not newest["withdrawn"]
+        ):
+            state_now(ex_date, PENDING, None, None, False, True)
+    if not versions:
         return empty_dividends()
-    merged = pd.DataFrame(
-        [rows[key] for key in sorted(rows)], columns=list(DIVIDEND_COLUMNS)
-    ).reset_index(drop=True)
+    merged = pd.DataFrame(versions, columns=list(DIVIDEND_COLUMNS))
     for column in ("ex_date", "record_date", "pay_date", "announced_date", "observed_at"):
         merged[column] = pd.to_datetime(merged[column], utc=True)
+    merged = merged.sort_values(["ex_date", "kind", "observed_at"], kind="stable").reset_index(
+        drop=True
+    )
     merged["amount"] = merged["amount"].astype("float64")
     merged["confirmed"] = merged["confirmed"].astype("bool")
+    merged["withdrawn"] = merged["withdrawn"].astype("bool")
     return _plain_text(merged)
 
 

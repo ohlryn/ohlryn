@@ -35,7 +35,7 @@ from ohlryn.acquisition.equity import (
     resolve_dividend_file,
 )
 from ohlryn.acquisition.equity_sources import DAILY_PUBLICATION_GRACE as _SHARED_GRACE
-from ohlryn.data.equity_store import DataSources, bar_date_bounds, source_file
+from ohlryn.data.equity_store import DataSources, bar_date_bounds, latest_versions, source_file
 
 #: The layer a broker's own history is kept in once a run names its sources.
 BROKER_LAYER: Final = "kis"
@@ -391,6 +391,8 @@ def _session_of(bar: Mapping[str, Any]) -> date:
 def _dividend_coverage(symbol: str, frame: pd.DataFrame) -> DividendCoverage:
     import hashlib
 
+    # The file keeps every version; what is held is each dividend's latest.
+    frame = latest_versions(frame)
     pending = int((~frame["confirmed"]).sum()) if not frame.empty else 0
     latest = None if frame.empty else frame["ex_date"].max().date().isoformat()
     digest = hashlib.sha256(
