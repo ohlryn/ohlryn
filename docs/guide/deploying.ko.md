@@ -508,7 +508,9 @@ systemctl list-timers 'ohlryn-reference-*'
 ([KIS 봇이 잇는 미국 주식 이력](data.md#kis-봇이-잇는-미국-주식-이력)). KIS는 일봉만 이으므로
 다른 주기를 읽는 전략은 `reference-unavailable`로 실패하고, 마감 후 한 시간이 지난 최신
 NYSE 세션을 KIS가 아직 게시하지 않았으면 한 세션 모자란 레퍼런스를 게시하지 않고
-실패한다. 알림은
+실패한다. `data.sources`를 정한 KIS 봇은 vendor 갱신이 실패해도 이전 vendor 이력이
+저장돼 있으면 다섯 세션까지 이어 간다. unit은 성공하고 journal에 `WARNING vendor refresh: ...`가 남는다
+([KIS 봇이 잇는 미국 주식 이력](data.md#kis-봇이-잇는-미국-주식-이력)). 알림은
 운영자가 정한다. 예를 들어 `OnFailure=` drop-in으로 자신의 알림 명령을 실행하는
 unit을 띄울 수 있다.
 

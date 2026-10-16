@@ -3162,6 +3162,8 @@ def run_reference_refresh_command(args: argparse.Namespace) -> int:
             result.state,
             f" ({result.reason})" if result.reason else "",
         )
+        for warning in result.warnings:
+            logger.warning("reference %s/%s: %s", args.bot, result.strategy_id, warning)
 
     try:
         refresh_bot(

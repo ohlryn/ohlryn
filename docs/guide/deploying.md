@@ -587,7 +587,11 @@ and the cash dividends of every symbol a strategy declares under `dividends`
 KIS keeps daily history only, so a strategy reading any other timeframe fails
 with `reference-unavailable`; and until KIS has published the newest NYSE
 session closed an hour ago, the refresh fails rather than publishing a reference
-a session short. Alerting is up to the
+a session short. A KIS bot that names `data.sources` goes on past a failed vendor
+refresh when an earlier vendor history is stored, for up to five sessions: the unit
+succeeds and the journal says `WARNING vendor refresh: ...`
+([US equity history a KIS bot keeps](data.md#us-equity-history-a-kis-bot-keeps)).
+Alerting is up to the
 operator; one way is an `OnFailure=` drop-in that starts a unit running your
 own alerting command.
 

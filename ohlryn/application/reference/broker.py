@@ -237,7 +237,7 @@ async def _refresh_layered_daily(
     for symbol in daily:
         path = source_file(data_dir, BROKER_LAYER, exchange, "1d", symbol)
         stored = read_layer(path, BAR_COLUMNS[:-1])
-        boundary = _main_boundary(data_dir, exchange, symbol, sources)
+        boundary = main_boundary(data_dir, exchange, symbol, sources)
         since = incremental_start(stored) or FIRST_SESSION
         if boundary is not None:
             since = min(since, datetime(boundary.year, boundary.month, boundary.day, tzinfo=UTC))
@@ -281,7 +281,24 @@ async def _refresh_layered_daily(
     return covered
 
 
-def _main_boundary(data_dir: Path, exchange: str, symbol: str, sources: DataSources) -> date | None:
+class UnledgeredActionError(EquityHistoryError):
+    """The broker priced a split or dividend the main source's ledger does not hold yet."""
+
+
+def sessions_after(boundary: date, owed: date) -> int:
+    """How many NYSE sessions lie after ``boundary`` up to and including ``owed``."""
+
+    from ohlryn.calendar import get_calendar, session_bounds
+
+    calendar = get_calendar("nyse_rth")
+    count, day = 0, boundary + timedelta(days=1)
+    while day <= owed:
+        count += session_bounds(calendar, day) is not None
+        day += timedelta(days=1)
+    return count
+
+
+def main_boundary(data_dir: Path, exchange: str, symbol: str, sources: DataSources) -> date | None:
     """The last session the main bar source holds, or None when it holds none."""
 
     main = sources.main(symbol, "bars")
@@ -312,39 +329,59 @@ def _refuse_unledgered_action(
         read_action_view,
     )
 
-    factor = {
-        _session_of(bar): float(adj["close"]) / float(bar["close"])
+    closes = {
+        _session_of(bar): (float(bar["close"]), float(adj["close"]))
         for bar in raw
         for adj in adjusted
         if _session_of(adj) == _session_of(bar) and float(bar["close"]) > 0
     }
+    factor = {session: adjusted / traded for session, (traded, adjusted) in closes.items()}
     if boundary not in factor:
         raise EquityHistoryError(
             f"{symbol}: the broker has no bar on the main source's last session {boundary}, "
             "so the sessions it fills cannot be checked for a corporate action"
         )
+    sessions = sorted(session for session in factor if session >= boundary)
+    # Each step of the factor is one action going ex on that session: it has
+    # to be in the ledger between the session before and it. A ledgered action
+    # elsewhere in the span does not account for this one.
     moved = [
-        session
-        for session, value in factor.items()
-        # Wider than the broker's rounding of its adjusted closes; any real
-        # dividend or split moves the factor by far more.
-        if session > boundary and abs(value / factor[boundary] - 1) > 1e-4
+        (before, session)
+        for before, session in zip(sessions, sessions[1:], strict=False)
+        if _stepped(closes[session], factor[before])
     ]
     if not moved:
         return
-    last = max(moved)
+    ledgered: list[date] = []
     for kind in (SPLITS, DIVIDENDS):
         actions, _receipt = read_action_view(data_dir, exchange, symbol, kind, sources)
         current = latest_versions(actions)
         if kind == DIVIDENDS and not current.empty:
             current = current.loc[(current["kind"] != PENDING) & (current["amount"] > 0)]
-        days = current["ex_date"].dt.date if not current.empty else []
-        if any(boundary < day <= last for day in days):
-            return
-    raise EquityHistoryError(
-        f"{symbol}: the broker priced a corporate action between {boundary} and {last} that "
-        "no main source's ledger holds yet; the refresh waits for the main source to state it"
-    )
+        ledgered.extend(current["ex_date"].dt.date if not current.empty else [])
+    for before, session in moved:
+        if not any(before < day <= session for day in ledgered):
+            raise UnledgeredActionError(
+                f"{symbol}: the broker priced a corporate action between {before} and "
+                f"{session} that no main source's ledger holds yet; the refresh waits for the "
+                "main source to state it"
+            )
+
+
+#: The broker states closes to the cent, so the factor read from one close and
+#: applied to another is off by up to about a cent either way: on a $10 stock
+#: that is several times a relative 1e-4. Any real dividend or split moves the
+#: adjusted close by more than both.
+_CENT_TOLERANCE: Final = 0.015
+_RELATIVE_TOLERANCE: Final = 1e-4
+
+
+def _stepped(closes: tuple[float, float], factor_before: float) -> bool:
+    """Whether a session's adjusted close leaves the factor of the session before it."""
+
+    traded, adjusted = closes
+    expected = traded * factor_before
+    return abs(adjusted - expected) > max(_CENT_TOLERANCE, _RELATIVE_TOLERANCE * expected)
 
 
 def _session_of(bar: Mapping[str, Any]) -> date:
@@ -429,6 +466,9 @@ __all__ = [
     "DividendCoverage",
     "kis_client",
     "last_owed_session",
+    "UnledgeredActionError",
+    "main_boundary",
+    "sessions_after",
     "refresh_broker_history",
     "refresh_history",
 ]

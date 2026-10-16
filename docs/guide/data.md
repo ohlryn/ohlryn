@@ -414,8 +414,28 @@ compares, so changing it asks for a new backtest.
 > in the bot's environment file. Then it continues the KIS history raw into `kis/us/1d/` and
 > its dividends into `kis/us/dividends/`. The KIS layer fills only the recent sessions the
 > main source has not published yet, and the adjustment is rebuilt from the main source's
-> ledger. A failed vendor refresh fails the whole refresh, and the previous reference
-> stands. What follows is how a bot without `data.sources` keeps its history.
+> ledger.
+>
+> The vendors are asked at most once per refresh slot (a day, for a daily strategy): once
+> they have answered, a retry in the same slot -- KIS not having published the session yet,
+> say -- does not ask them again. The exception is a refresh refused because KIS priced a
+> split or dividend the stored ledger does not hold: only the vendor can state it, so it is
+> asked again once an hour has passed since that refusal. Each step in KIS's adjustment --
+> more than a cent and a half, or 0.01%, off the factor of the session before -- has to match
+> a ledger action between that session and the one before; an action elsewhere does not
+> account for it. KIS states closes to the cent, so a dividend of a cent and a half a share or
+> less that no source holds is not seen this way; it is adjusted once the vendor states it.
+>
+> When a vendor refresh fails and the main layers already hold an earlier history, the
+> refresh goes on: KIS fills the sessions after that history, adjusted by its ledger. The
+> journal says `WARNING vendor refresh: ...` and the reference records it under
+> `refresh.warnings`. A failed vendor is not asked again for an hour. The refresh still fails
+> -- and so alerts -- where KIS priced an action the ledger lacks, where a symbol's main bar
+> source holds no history yet (or the sources name none), and where that history ends more
+> than five sessions before the newest one owed. The state is kept in
+> `reference/<runtime-id>/<strategy-id>.vendor.json`. Declared macro series have no
+> second source, so a failed one still fails the refresh. What follows is how a bot without
+> `data.sources` keeps its history.
 
 A KIS bot's reference refresh continues the research store with KIS's own data,
 signed with the bot's key. Two files per symbol, both beside the research

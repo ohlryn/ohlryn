@@ -38,8 +38,12 @@ def _document(tmp_path: Path) -> Path:
     return path
 
 
-def _result(strategy_id: str, *, success: bool, state: str, reason: str = ""):
-    return SimpleNamespace(strategy_id=strategy_id, success=success, state=state, reason=reason)
+def _result(strategy_id: str, *, success: bool, state: str, reason: str = "", warnings: tuple = ()):
+    from ohlryn.application.reference.producer import ReferenceRefreshResult
+
+    return ReferenceRefreshResult(
+        "bot-a", strategy_id, state, reason, success, 0.0, warnings=warnings
+    )
 
 
 def _fake_refresh(monkeypatch: pytest.MonkeyPatch, results=(), error: Exception | None = None):
@@ -259,3 +263,19 @@ def test_local_generated_bot_monitor_reads_namespaced_reference_outside_project_
     serving_attachment(serving, config)(application)  # type: ignore[arg-type]
 
     assert captured["reference_directory"] == storage / ".ohlryn/reference/bot-a"
+
+
+def test_a_refresh_that_went_on_without_its_vendor_succeeds_and_warns(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(tmp_path / "root"))
+    warning = "vendor refresh: eodhd refused; the broker filled from the vendor history"
+    _fake_refresh(
+        monkeypatch, [_result("alpha", success=True, state="refreshed", warnings=(warning,))]
+    )
+
+    with caplog.at_level(logging.INFO, logger="ohlryn.reference"):
+        assert _refresh(_document(tmp_path)) == 0
+
+    warned = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warned == [f"reference bot-a/alpha: {warning}"]

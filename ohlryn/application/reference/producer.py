@@ -50,7 +50,13 @@ from ohlryn.acquisition.equity import resolve_daily_file, resolve_dividend_file
 from ohlryn.acquisition.series import resolve_series_destination
 from ohlryn.acquisition.store import read_stored_candles, resolve_candle_destination
 from ohlryn.application.live.candidate_data import UNIVERSE_MEMBERSHIP_DOCUMENT
-from ohlryn.application.reference.broker import refresh_broker_history
+from ohlryn.application.reference.broker import (
+    UnledgeredActionError,
+    last_owed_session,
+    main_boundary,
+    refresh_broker_history,
+    sessions_after,
+)
 from ohlryn.application.reference.checkpoint import (
     FlatRestart,
     ReferenceExecution,
@@ -148,6 +154,9 @@ class ReferenceRefreshResult:
     warmup_events: int = 0
     engine_seconds: float = 0.0
     warmup: tuple = ()
+    #: What the refresh went on without, said so a published reference that
+    #: read older vendor history is not mistaken for a fully current one.
+    warnings: tuple[str, ...] = ()
 
 
 def _timestamp(value: str) -> datetime:
@@ -479,6 +488,102 @@ def _refresh_declared_data(what: dict, *, data_dir: Path, moment: datetime) -> N
         ) from None
     except OSError as exc:
         raise ValueError(f"reference-unavailable: vendor refresh could not write: {exc}") from None
+
+
+#: How soon a vendor refresh that failed is asked again. The 15-minute timer
+#: retries a failed reference; without a pause a vendor outage, an expired key
+#: or a spent quota would be asked again on every tick.
+VENDOR_RETRY_AFTER = timedelta(hours=1)
+#: How many sessions the broker fills alone past the vendor history it adjusts
+#: them by. Beyond it the refresh fails, so a vendor that stays down is an
+#: alert rather than a warning nobody reads.
+VENDOR_FALLBACK_SESSIONS = 5
+
+
+def _refresh_vendor_layers(
+    native: dict,
+    *,
+    data_dir: Path,
+    moment: datetime,
+    slot: datetime,
+    state_path: Path,
+    symbols: list[str],
+    exchange: str,
+    sources: DataSources,
+) -> str | None:
+    """Refresh a broker bot's vendor layers at most once a slot; a warning when it went without.
+
+    A vendor that answered once this cadence slot is not asked again in it,
+    and one that failed is not asked again for :data:`VENDOR_RETRY_AFTER`.
+    Without a fresh answer the broker still fills the sessions after the
+    vendor history already stored, adjusted by its ledger -- and refused, as
+    always, where the broker priced an action that ledger lacks. A symbol the
+    vendor has never written fails the refresh: the broker would otherwise lay
+    its whole history down as traded, with nothing to adjust it.
+    """
+
+    state = _read_vendor_state(state_path)
+    if state.get("succeeded_slot") == slot.isoformat():
+        awaited = state.get("ledger_awaited_at")
+        if awaited is None or moment - _timestamp(awaited) < VENDOR_RETRY_AFTER:
+            return None
+    error = state.get("error")
+    attempted = state.get("attempted_at")
+    if error and attempted and moment - _timestamp(attempted) < VENDOR_RETRY_AFTER:
+        retry = (_timestamp(attempted) + VENDOR_RETRY_AFTER).isoformat()
+        reason = f"{error} (not asked again before {retry})"
+    else:
+        try:
+            _refresh_declared_data({"document": native}, data_dir=data_dir, moment=moment)
+        except ValueError as exc:
+            reason = str(exc)
+            atomic_json(state_path, {**state, "attempted_at": moment.isoformat(), "error": reason})
+        else:
+            atomic_json(
+                state_path,
+                {"attempted_at": moment.isoformat(), "succeeded_slot": slot.isoformat()},
+            )
+            return None
+    owed = last_owed_session(moment)
+    behind: dict[str, int | None] = {}
+    for symbol in symbols:
+        boundary = main_boundary(data_dir, exchange, symbol, sources)
+        behind[symbol] = None if boundary is None else sessions_after(boundary, owed)
+    never = [symbol for symbol, sessions in behind.items() if sessions is None]
+    if never:
+        raise ValueError(f"{reason}; no vendor history is stored for {', '.join(never)} yet")
+    stale = [
+        f"{symbol} ({sessions})"
+        for symbol, sessions in behind.items()
+        if sessions is not None and sessions > VENDOR_FALLBACK_SESSIONS
+    ]
+    if stale:
+        raise ValueError(
+            f"{reason}; the vendor history ends more than {VENDOR_FALLBACK_SESSIONS} sessions "
+            f"before {owed} for {', '.join(stale)}, past what the broker fills alone"
+        )
+    return f"{reason}; the broker filled from the vendor history already stored"
+
+
+def _await_vendor_ledger(state_path: Path, moment: datetime) -> None:
+    """Let a refresh ask the vendor again in this slot, once its retry pause has passed.
+
+    Only the vendor can state the action the broker priced; a vendor that
+    never does is still asked no more often than a failed one.
+    """
+
+    state = _read_vendor_state(state_path)
+    # Since the vendor's last answer: a refusal while the pause runs keeps it.
+    if "ledger_awaited_at" not in state:
+        atomic_json(state_path, {**state, "ledger_awaited_at": moment.isoformat()})
+
+
+def _read_vendor_state(path: Path) -> dict:
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, ValueError):
+        return {}
+    return state if isinstance(state, dict) else {}
 
 
 def _flat_restart(
@@ -856,6 +961,7 @@ def _refresh_strategy(
     reference_path = reference_dir / f"{sid}.ref.json"
     plan = None
     execution = None
+    warnings: list[str] = []
     try:
         if producer_error is not None:
             raise ValueError(producer_error)
@@ -957,19 +1063,35 @@ def _refresh_strategy(
                 )
             if sources is not None:
                 # The main sources first: the broker fills only what they lack.
-                _refresh_declared_data(
-                    {"document": native}, data_dir=resolved_data_dir, moment=moment
+                warning = _refresh_vendor_layers(
+                    native,
+                    data_dir=resolved_data_dir,
+                    moment=moment,
+                    slot=plan.cadence_slot,
+                    state_path=reference_dir / f"{sid}.vendor.json",
+                    symbols=sorted({*pairs, *requirements.dividends}),
+                    exchange=store,
+                    sources=sources,
                 )
-            daily, paid = broker(
-                document,
-                config_root=config_root,
-                data_dir=resolved_data_dir,
-                exchange=store,
-                daily=sorted({*pairs, *requirements.dividends}),
-                dividends=list(requirements.dividends),
-                moment=moment,
-                sources=sources,
-            )
+                if warning is not None:
+                    warnings.append(f"vendor refresh: {warning}")
+                    print(f"{runtime_id}/{sid}: WARNING vendor refresh: {warning}", flush=True)
+            try:
+                daily, paid = broker(
+                    document,
+                    config_root=config_root,
+                    data_dir=resolved_data_dir,
+                    exchange=store,
+                    daily=sorted({*pairs, *requirements.dividends}),
+                    dividends=list(requirements.dividends),
+                    moment=moment,
+                    sources=sources,
+                )
+            except UnledgeredActionError:
+                # Only the vendor can state the action, so the retry asks it.
+                if sources is not None:
+                    _await_vendor_ledger(reference_dir / f"{sid}.vendor.json", moment)
+                raise
             step = parse_timeframe("1d")
             for pair in pairs:
                 coverage_of = daily[pair]
@@ -1218,6 +1340,7 @@ def _refresh_strategy(
                 "warmup": execution.warmup,
                 "engine_seconds": execution.engine_seconds,
                 "flat_point": flat_point,
+                **({"warnings": list(warnings)} if warnings else {}),
             },
             "coverage": coverage,
             "trades": trades,
@@ -1263,6 +1386,7 @@ def _refresh_strategy(
                     execution.warmup_events,
                     execution.engine_seconds,
                     execution.warmup,
+                    tuple(warnings),
                 )
             )
         return True

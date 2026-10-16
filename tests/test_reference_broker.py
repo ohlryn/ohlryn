@@ -109,7 +109,7 @@ class FakeKis:
         ]
 
 
-def refresh(tmp_path, monkeypatch, client, document=None):
+def refresh(tmp_path, monkeypatch, client, document=None, *, as_of=AS_OF, results=None):
     factory = partial(refresh_broker_history, client_factory=lambda document, config_root: client)
     monkeypatch.setitem(reference_producer._BROKER_HISTORIES, "kis", factory)
     document = document or kis_bot()
@@ -121,10 +121,11 @@ def refresh(tmp_path, monkeypatch, client, document=None):
         reference_dir,
         config_root=tmp_path,
         data_directory=tmp_path / "data",
-        as_of=AS_OF,
-        clock=lambda: AS_OF,
+        as_of=as_of,
+        clock=lambda: as_of,
         run=lambda spec, **_: ([], [], 0.0),
         producers={strategy_id: _producer()},
+        result_sink=None if results is None else results.append,
     )
     return outcomes[strategy_id], reference_dir / strategy_id
 
@@ -342,11 +343,19 @@ def _layered_bot() -> dict:
     return document
 
 
-def _vendor(tmp_path, monkeypatch, *, fails: bool = False, ledger: bool = True) -> list[str]:
+def _vendor(
+    tmp_path,
+    monkeypatch,
+    *,
+    fails: bool = False,
+    ledger: bool = True,
+    days: tuple[str, ...] = ("2026-07-16", "2026-07-17"),
+    ex_date: str = "2026-07-20",
+) -> list[str]:
     """EODHD one session behind the broker: it has not published 2026-07-20 yet.
 
     The broker's adjusted closes move between 07-17 and 07-20 (a dividend ex
-    07-20); with ``ledger`` the vendor's ledger already states it.
+    07-20); with ``ledger`` the vendor's ledger states a dividend ex ``ex_date``.
     """
 
     from ohlryn.acquisition.equity_sources import (
@@ -363,26 +372,27 @@ def _vendor(tmp_path, monkeypatch, *, fails: bool = False, ledger: bool = True) 
         assert key.value == "e-key"
         if fails:
             raise EquitySourceError(f"{symbol}: the vendor refused")
+        closes = [500.30 - index * 0.8 for index in range(len(days))]
         bars = pd.DataFrame(
             {
-                "date": pd.to_datetime(["2026-07-16", "2026-07-17"], utc=True),
-                "open": [500.0, 499.0],
-                "high": [501.0, 500.0],
-                "low": [499.0, 498.0],
-                "close": [500.30, 499.50],
-                "volume": [1.0, 1.0],
-                "adjusted_close": [500.30, 499.50],
+                "date": pd.to_datetime(list(days), utc=True),
+                "open": closes,
+                "high": [close + 1 for close in closes],
+                "low": [close - 1 for close in closes],
+                "close": closes,
+                "volume": [1.0] * len(days),
+                "adjusted_close": closes,
             }
         )
         dividends = empty_dividends()
         if ledger:
             dividends = pd.DataFrame(
                 {
-                    "ex_date": pd.to_datetime(["2026-07-20"], utc=True),
+                    "ex_date": pd.to_datetime([ex_date], utc=True),
                     "kind": ["regular"],
                     "amount": [4.995],
                     "currency": ["USD"],
-                    "record_date": pd.to_datetime(["2026-07-20"], utc=True),
+                    "record_date": pd.to_datetime([ex_date], utc=True),
                     "pay_date": pd.to_datetime(["2026-08-31"], utc=True),
                     "announced_date": pd.to_datetime(["2026-06-01"], utc=True),
                     "confirmed": [True],
@@ -464,9 +474,11 @@ def test_a_broker_session_past_an_action_the_vendor_ledger_lacks_fails_the_refre
     assert "no main source's ledger holds yet" in stem.with_suffix(".failure.json").read_text()
 
 
-def test_a_vendor_refresh_that_fails_fails_the_reference_before_the_broker_is_asked(
+def test_a_first_vendor_refresh_that_fails_fails_the_reference_before_the_broker_is_asked(
     tmp_path, monkeypatch
 ):
+    """With no vendor history the broker would lay down its whole history unadjusted."""
+
     _vendor(tmp_path, monkeypatch, fails=True)
     client = FakeKis()
 
@@ -476,6 +488,136 @@ def test_a_vendor_refresh_that_fails_fails_the_reference_before_the_broker_is_as
     assert "vendor refresh failed" in stem.with_suffix(".failure.json").read_text()
     assert client.asked == []
     assert not (tmp_path / "data" / "eodhd").exists()
+
+
+def _again(stem, *names):
+    """Clear what makes the next refresh in this slot a skip: as after a failed one."""
+
+    for name in names:
+        stem.with_suffix(name).unlink(missing_ok=True)
+
+
+def test_a_vendor_refresh_that_fails_after_one_succeeded_lets_the_broker_fill_and_says_so(
+    tmp_path, monkeypatch
+):
+    from ohlryn.data.equity_store import source_file
+
+    _vendor(tmp_path, monkeypatch)
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+    assert succeeded
+    _again(stem, ".ref.json", ".vendor.json")
+    asked = _vendor(tmp_path, monkeypatch, fails=True)
+    results: list = []
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot(), results=results)
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["SPY"]
+    assert source_file(tmp_path / "data", "kis", "us", "1d", "SPY").is_file()
+    (warning,) = results[-1].warnings
+    assert "the vendor refused" in warning
+    assert "filled from the vendor history already stored" in warning
+    published = json.loads(stem.with_suffix(".ref.json").read_text())
+    assert published["refresh"]["warnings"] == [warning]
+    coverage = published["coverage"]
+    assert coverage["series"][0]["last_open"].startswith("2026-07-20")
+
+
+def test_a_failed_vendor_is_asked_again_only_an_hour_later(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    _vendor(tmp_path, monkeypatch)
+    _succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+    _again(stem, ".ref.json", ".vendor.json")
+    asked = _vendor(tmp_path, monkeypatch, fails=True)
+    refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+    assert asked == ["SPY"]
+
+    results: list = []
+    _again(stem, ".ref.json")
+    later = AS_OF + timedelta(minutes=15)
+    succeeded, _stem = refresh(
+        tmp_path, monkeypatch, FakeKis(), _layered_bot(), as_of=later, results=results
+    )
+    assert succeeded
+    assert asked == ["SPY"]  # not asked again
+    assert "not asked again before 2026-07-21T02:00:00+00:00" in results[-1].warnings[0]
+
+    _again(stem, ".ref.json")
+    refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot(), as_of=AS_OF + timedelta(hours=1))
+    assert asked == ["SPY", "SPY"]
+
+
+def test_a_vendor_that_answered_this_slot_is_not_asked_again_in_it(tmp_path, monkeypatch):
+    asked = _vendor(tmp_path, monkeypatch)
+    _succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+    # As when the broker had not published the session yet and the timer retries.
+    _again(stem, ".ref.json")
+
+    succeeded, _stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+
+    assert succeeded
+    assert asked == ["SPY"]
+
+
+def test_a_vendor_is_asked_again_in_the_next_slot(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    asked = _vendor(tmp_path, monkeypatch)
+    refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+
+    refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot(), as_of=AS_OF + timedelta(days=1))
+
+    assert asked == ["SPY", "SPY"]
+
+
+def test_a_refusal_awaiting_the_vendors_ledger_asks_the_vendor_on_the_retry(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    _vendor(tmp_path, monkeypatch, ledger=False)
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+    assert not succeeded
+    # The vendor states the dividend; the timer's next tick still waits out the pause.
+    asked = _vendor(tmp_path, monkeypatch)
+    succeeded, stem = refresh(
+        tmp_path, monkeypatch, FakeKis(), _layered_bot(), as_of=AS_OF + timedelta(minutes=15)
+    )
+    assert not succeeded
+    assert asked == []
+
+    succeeded, stem = refresh(
+        tmp_path, monkeypatch, FakeKis(), _layered_bot(), as_of=AS_OF + timedelta(hours=1)
+    )
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["SPY"]
+
+
+def test_a_ledgered_action_does_not_account_for_another_the_broker_priced(tmp_path, monkeypatch):
+    """The broker's factor steps on 07-20; a dividend ex 07-17 is a different action."""
+
+    _vendor(tmp_path, monkeypatch, days=("2026-07-16",), ex_date="2026-07-17")
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+
+    assert not succeeded
+    assert "between 2026-07-17 and 2026-07-20" in stem.with_suffix(".failure.json").read_text()
+
+
+def test_a_vendor_history_too_far_behind_fails_rather_than_being_filled(tmp_path, monkeypatch):
+    days = ("2026-07-09", "2026-07-10")
+    _vendor(tmp_path, monkeypatch, days=days)
+    _succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+    _again(stem, ".ref.json", ".vendor.json")
+    _vendor(tmp_path, monkeypatch, fails=True, days=days)
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+
+    assert not succeeded
+    reason = stem.with_suffix(".failure.json").read_text()
+    assert "more than 5 sessions before 2026-07-20 for SPY (6)" in reason
 
 
 def test_a_declared_macro_series_is_refreshed_with_or_without_sources(tmp_path, monkeypatch):
@@ -519,3 +661,58 @@ def test_a_macro_refresh_that_fails_fails_the_reference(tmp_path, monkeypatch):
     assert not succeeded
     assert "FRED_API_KEY" in stem.with_suffix(".failure.json").read_text()
     assert client.asked == []
+
+
+@pytest.mark.parametrize("ledgered", [True, False])
+def test_the_brokers_cent_rounding_on_a_cheap_stock_is_not_a_corporate_action(tmp_path, ledgered):
+    """A $10 close rounded to the cent moves the factor by ~5e-4; a dividend moves it by more."""
+
+    from ohlryn.acquisition.equity_sources import empty_splits
+    from ohlryn.application.reference.broker import (
+        UnledgeredActionError,
+        _refuse_unledgered_action,
+    )
+    from ohlryn.data.equity_store import DataSources, source_file
+
+    sessions = ["2026-07-13", "2026-07-14", "2026-07-15", "2026-07-16", "2026-07-17"]
+    traded = [10.00, 10.07, 9.93, 10.11, 10.02]
+    # Ex 07-17 at 0.10 a share: every earlier close is adjusted by 0.99, to the cent.
+    adjusted = [round(close * 0.99, 2) for close in traded[:-1]] + [traded[-1]]
+    raw = [
+        {"date": datetime.fromisoformat(f"{d}T00:00:00+00:00"), "close": c}
+        for d, c in zip(sessions, traded, strict=True)
+    ]
+    adj = [{"date": bar["date"], "close": c} for bar, c in zip(raw, adjusted, strict=True)]
+    data = tmp_path / "data"
+    for kind, frame in (
+        ("splits", empty_splits()),
+        (
+            "dividends",
+            pd.DataFrame(
+                {
+                    "ex_date": pd.to_datetime(
+                        ["2026-07-17" if ledgered else "2026-06-17"], utc=True
+                    ),
+                    "kind": ["regular"],
+                    "amount": [0.10],
+                    "currency": ["USD"],
+                    "observed_at": pd.to_datetime(["2026-06-02"], utc=True),
+                }
+            ),
+        ),
+    ):
+        path = source_file(data, "eodhd", "us", kind, "LOW")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(path, index=False)
+    sources = DataSources({"bars": "eodhd", "splits": "eodhd", "dividends": "eodhd"})
+
+    def check():
+        _refuse_unledgered_action(
+            "LOW", raw, adj, date(2026, 7, 13), data_dir=data, exchange="us", sources=sources
+        )
+
+    if ledgered:
+        check()
+    else:
+        with pytest.raises(UnledgeredActionError, match="between 2026-07-16 and 2026-07-17"):
+            check()
