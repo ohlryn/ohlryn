@@ -640,6 +640,13 @@ def test_apply_shows_and_keeps_the_startup_warnings_and_fails_on_them_only_when_
         < out.index(f"    {lines[2]}")
     )
     assert ("3 startup warning(s)" in captured.err) is strict
+    # The summary after the deploy counts them again, without repeating them.
+    summary = out[out.index("Deployment complete:") :]
+    assert (
+        "  Startup warnings: 3, listed above (Venue orders this run does not own: 1; "
+        "Ledger and venue disagree: 1; Other warnings and errors: 1)"
+    ) in summary
+    assert "  To undo: there is no previous candidate to go back to" in summary
 
 
 def test_apply_without_startup_warnings_says_so_and_succeeds_even_when_strict(
@@ -963,10 +970,6 @@ def _deploy_cli_case(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
     monkeypatch.setattr(
         "ohlryn.application.live.rollout.build_deploy_plan", lambda *_args, **_kwargs: plan
-    )
-    monkeypatch.setattr(
-        "ohlryn.application.live.deploy_receipt.candidate_comparison",
-        lambda _manifest, _plan, **_kwargs: [],
     )
     monkeypatch.setattr(
         "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
@@ -1379,7 +1382,7 @@ def test_deploy_yes_stages_every_unit_on_stdin(
     assert all(value is None for label, value in inputs.items() if label not in staged)
 
 
-def test_local_performance_plan_ships_candidate_evidence_before_doctor(tmp_path):
+def test_local_performance_plan_ships_candidate_evidence_before_doctor(tmp_path, monkeypatch):
     from copy import deepcopy
 
     from test_local_candidate_verification import data_identity, reseal, target_check
@@ -1423,9 +1426,8 @@ def test_local_performance_plan_ships_candidate_evidence_before_doctor(tmp_path)
     )
     local_store.publish_candidate(store, candidate)
     local_store.publish_run_artifact(store, candidate["digest"], run)
-    plan = build_deploy_plan(
-        _manifest(tmp_path, store), "bot_a", candidate_digest=candidate["digest"]
-    )
+    manifest = _manifest(tmp_path, store)
+    plan = build_deploy_plan(manifest, "bot_a", candidate_digest=candidate["digest"])
     labels = [step.label for step in plan.steps]
     shipping = "ship the verified run manifest and local performance evidence (verified by bytes)"
     assert labels.index(shipping) < labels.index("assemble the new release without running it")
@@ -1434,12 +1436,16 @@ def test_local_performance_plan_ships_candidate_evidence_before_doctor(tmp_path)
     )
     assert remote_directory.endswith(f"/verified/{candidate['digest']}")
     assert set(sources) == set(expected) == {"manifest.json", "candidate.json"}
-    from ohlryn.application.live.deploy_receipt import candidate_performance_lines
+    from ohlryn.application.live.deploy_receipt import candidate_review_lines
 
-    text = "\n".join(candidate_performance_lines(store, candidate["digest"]))
+    monkeypatch.setattr(
+        "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
+        lambda *_args: None,
+    )
+    text = "\n".join(candidate_review_lines(manifest, plan, verbose=True))
     assert "local-performance-target-smoke" in text
     assert "local market data:" in text and "server market data:" in text
-    assert "target full backtest: not performed" in text
+    assert "no server backtest" in text
 
 
 def test_a_retry_after_a_damaged_shipment_plans_again_and_completes(

@@ -229,6 +229,7 @@ def verify_capsule_over_ssh(
     universe_membership: str | None = None,
     seeds: Mapping[str, tuple[Path, str]] | None = None,
     progress: CandidateProgress | None = None,
+    outcome: dict[str, object] | None = None,
 ) -> dict:
     """Prepare server data and attest installation/imports, never performance.
 
@@ -246,7 +247,12 @@ def verify_capsule_over_ssh(
 
     The capsule is staged per build under the server root and installed into
     ``verify_runtime_root``, which outlives the build.
+
+    ``outcome``, when given, is filled with what this check reused or did
+    afresh -- the server check environment and the inputs it seeded -- for the
+    build's own record; none of it is evidence, so it stays out of the result.
     """
+    outcome = {} if outcome is None else outcome
     capsule = read_artifact(capsule_directory / "capsule.json")
     if capsule["digest"] != capsule_digest:
         raise ValueError("capsule differs from reviewed identity")
@@ -289,15 +295,13 @@ def verify_capsule_over_ssh(
         installed = parse_materialize_result(run(step.argv).stdout)
         receipt = installed["receipt"]
         require_target_receipt(capsule, receipt)
-        say(
-            "Server check environment reused"
-            if installed.get("dependency_cache_hit")
-            else "Server check environment installed"
-        )
+        outcome["environment"] = "reused" if installed.get("dependency_cache_hit") else "installed"
+        say(f"Server check environment {outcome['environment']}")
         release = managed_root / "releases" / capsule_digest
         config = (release / "payload" / config_document).as_posix()
         if seeds:
             seeded = seed_server_data(server, seeds, token=token)
+            outcome["seeded"] = len(seeded)
             if seeded:
                 say(f"Seeded {len(seeded)} absent server input files from local")
         say("Checking server market data and strategy imports (no backtest)")

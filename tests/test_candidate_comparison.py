@@ -1,8 +1,8 @@
-"""Comparing a candidate deploy against the bot's previously deployed one.
+"""The candidate review ``deploy plan`` and the ``deploy apply`` preview show.
 
-Printed as part of ``ohlryn deploy``'s plan (see cli.py's run_deploy_command),
-so an operator sees what changed and how the new candidate's backtest
-compares before deciding to run the plan.
+An operator sees the new candidate's verification backtest beside the active
+one's, what changed between them, and what was verified, before deciding to
+run the plan.
 
 "Previously deployed" is read live from the target's own release registry
 (over ssh), not a local receipt -- a receipt only ever lived on whichever
@@ -23,8 +23,9 @@ from _bot_configs import write_manifest, write_split_bot
 from _deployment_fixtures import project, reused_capsule, verification_run, wheel
 from test_deployment_contract import attestation_fixture
 
+from ohlryn.application.live import deploy_receipt
 from ohlryn.application.live.deploy import DeployManifest, load_deploy_manifest
-from ohlryn.application.live.deploy_receipt import candidate_comparison
+from ohlryn.application.live.deploy_receipt import candidate_review_lines
 from ohlryn.application.live.rollout import DeployPlan, build_deploy_plan
 from ohlryn.deployment import build_capsule, local_store, read_artifact, runtime_target, seal
 from ohlryn.deployment.builder import EngineWheel
@@ -148,16 +149,56 @@ def _plan(tmp_path: Path, store: Path, candidate: dict) -> tuple[DeployManifest,
     return manifest, build_deploy_plan(manifest, "bot-a", candidate_digest=candidate["digest"])
 
 
-def test_no_comparison_on_a_first_deploy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def _summary(start: str, end: str, *, roi: float, cagr: float, mdd: float, trades: int) -> dict:
+    def present(value: float | int, unit: str) -> dict:
+        return {"state": "present", "value": value, "unit": unit}
+
+    return {
+        "period": {"start": f"{start}T00:00:00+00:00", "end": f"{end}T00:00:00+00:00"},
+        "reports": [
+            {
+                "definition_id": "growth-profile",
+                "definition_version": 1,
+                "metrics": {"cagr": present(cagr, "percent")},
+            },
+            {
+                "definition_id": "generic-summary",
+                "definition_version": 1,
+                "metrics": {
+                    "roi": present(roi, "percent"),
+                    "mtm_mdd": present(mdd, "percent"),
+                    "trade_count": present(trades, "count"),
+                },
+            },
+        ],
+    }
+
+
+_UNVERIFIED = "Verification: local backtest of this capsule; no server check recorded"
+
+
+def test_a_first_deploy_shows_the_new_candidate_alone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     store = tmp_path / "store"
     candidate = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    local_store.publish_run_summary(
+        store,
+        candidate["digest"],
+        _summary("2026-05-15", "2026-10-12", roi=27.19, cagr=79.6309, mdd=-27.4026, trades=518),
+    )
     manifest, plan = _plan(tmp_path, store, candidate)
     _fake_active(monkeypatch, None)
 
-    assert candidate_comparison(manifest, plan) == []
+    assert candidate_review_lines(manifest, plan) == [
+        "Verification backtest (a check of this candidate, not a forecast):",
+        "  Period                    Days  Trades  Return    CAGR      MDD",
+        "  2026-05-15 -> 2026-10-12   150     518  27.19%  79.63%  -27.40%",
+        _UNVERIFIED,
+    ]
 
 
-def test_no_comparison_when_redeploying_the_same_candidate(
+def test_a_redeploy_of_the_active_candidate_has_nothing_to_compare(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = tmp_path / "store"
@@ -165,10 +206,13 @@ def test_no_comparison_when_redeploying_the_same_candidate(
     manifest, plan = _plan(tmp_path, store, candidate)
     _fake_active(monkeypatch, candidate["digest"])
 
-    assert candidate_comparison(manifest, plan) == []
+    lines = candidate_review_lines(manifest, plan)
+
+    assert lines[0] == "Verification backtest (a check of this candidate, not a forecast):"
+    assert not any("Changes from" in line for line in lines)
 
 
-def test_comparison_reports_a_changed_document_and_both_performance_summaries(
+def test_the_comparison_puts_both_runs_in_one_table_and_says_why_they_differ(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store = tmp_path / "store"
@@ -176,74 +220,169 @@ def test_comparison_reports_a_changed_document_and_both_performance_summaries(
     local_store.publish_run_summary(
         store,
         first["digest"],
-        {
-            "period": {"start": "2020-01-01", "end": "2024-01-01"},
-            "reports": [
-                {
-                    "definition_id": "core",
-                    "metrics": {"total_return": {"state": "present", "value": 0.1, "unit": None}},
-                }
-            ],
-        },
+        _summary("2026-05-15", "2026-10-12", roi=27.19, cagr=79.6309, mdd=-27.4026, trades=518),
     )
-
     second = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
     local_store.publish_run_summary(
         store,
         second["digest"],
-        {
-            "period": {"start": "2020-01-01", "end": "2025-01-01"},
-            "reports": [
-                {
-                    "definition_id": "core",
-                    "metrics": {"total_return": {"state": "present", "value": 0.2, "unit": None}},
-                }
-            ],
-        },
+        _summary("2019-09-08", "2026-10-13", roi=2074086.58, cagr=305.884, mdd=-29.98, trades=7944),
     )
     manifest, plan = _plan(tmp_path, store, second)
     _fake_active(monkeypatch, first["digest"])
 
-    lines = candidate_comparison(manifest, plan)
+    lines = candidate_review_lines(manifest, plan)
 
-    assert any(first["digest"][:12] in line for line in lines)
-    assert any("strategy-run.jsonc: changed" in line for line in lines)
-    assert any("changed field: strategies." in line and "stake_amount" in line for line in lines)
-    assert any("backtest periods differ" in line for line in lines)
-    assert any("total_return: 0.1" in line for line in lines)
-    assert any("total_return: 0.2" in line for line in lines)
+    old, new = first["digest"][:12], second["digest"][:12]
+    assert lines[:7] == [
+        "Verification backtests -- periods differ, NOT like-for-like (a check, not a forecast):",
+        "  Candidate  Period                     Days  Trades   Return     CAGR      MDD",
+        "  Active     2026-05-15 -> 2026-10-12    150     518   27.19%   79.63%  -27.40%",
+        "  New        2019-09-08 -> 2026-10-13  2,592   7,944  20,742x  305.88%  -29.98%",
+        "  Return Nx: ending equity is N times the starting equity (at 1,000% or more)",
+        f"Changes from active {old} to new {new}:",
+        "  Engine: unchanged (aaaaaaaaaaaa)",
+    ]
+    # Each fixture build stages its own project, so its source, lock and other
+    # documents may differ too; those lines have tests of their own below.
+    settings = lines.index("  Settings (strategy-run.jsonc): 1 field changed")
+    assert lines[settings + 1] == "    strategies.demo-momentum.strategy_params.stake_amount"
+    assert lines[-4:] == [
+        "  Backtest period changed:",
+        "    start 2026-05-15 -> 2019-09-08 (2,441 days earlier)",
+        "    end   2026-10-12 -> 2026-10-13 (1 day later)",
+        _UNVERIFIED,
+    ]
 
-    compact = candidate_comparison(manifest, plan, compact=True)
-    assert any("Documents: " in line and " changed" in line for line in compact)
-    assert any("Backtest periods differ" in line for line in compact)
-    assert any(line.startswith("Previous candidate ") for line in compact)
-    assert any(line.startswith("New candidate ") for line in compact)
-    assert not any("total_return:" in line for line in compact)
+    verbose = candidate_review_lines(manifest, plan, verbose=True)
+    assert verbose[: len(lines)] == lines
+    assert verbose[len(lines)] == "Details:"
+    assert f"  Active candidate {first['digest']}" in verbose
+    assert f"  New candidate {second['digest']}" in verbose
+    assert "      trade_count: 7944 count" in verbose
 
 
-def test_comparison_reports_a_pruned_previous_candidate_instead_of_silence(
+def test_the_same_period_reads_as_a_like_for_like_comparison(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A pruned or otherwise missing previous candidate is not an error, but
-    it is a real discontinuity -- distinct from "nothing changed", which
-    would look identical if this returned an empty list too."""
+    store = tmp_path / "store"
+    first = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    second = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
+    for candidate, cagr in ((first, 10.0), (second, 12.5)):
+        local_store.publish_run_summary(
+            store,
+            candidate["digest"],
+            _summary("2024-01-01", "2025-01-01", roi=cagr, cagr=cagr, mdd=-5.0, trades=1234),
+        )
+    manifest, plan = _plan(tmp_path, store, second)
+    _fake_active(monkeypatch, first["digest"])
+
+    lines = candidate_review_lines(manifest, plan)
+
+    assert lines[0] == "Verification backtests over the same period (a check, not a forecast):"
+    assert not any("Backtest period changed" in line for line in lines)
+
+
+def test_engine_changes_name_their_commits_newest_first(monkeypatch: pytest.MonkeyPatch) -> None:
+    titles = [f"fix: change {number} (#{number})" for number in range(5, 0, -1)]
+    monkeypatch.setattr(deploy_receipt, "engine_history", lambda _old, _new: (titles, []))
+
+    assert deploy_receipt._engine_change("1" * 40, "2" * 40, verbose=False) == [
+        "  Engine: 111111111111 -> 222222222222, 5 commits, newest first:",
+        "    fix: change 5 (#5)",
+        "    fix: change 4 (#4)",
+        "    fix: change 3 (#3)",
+        "    and 2 more (--verbose lists more)",
+    ]
+    assert len(deploy_receipt._engine_change("1" * 40, "2" * 40, verbose=True)) == 6
+
+    monkeypatch.setattr(deploy_receipt, "engine_history", lambda _old, _new: ([], titles[:2]))
+    assert deploy_receipt._engine_change("1" * 40, "2" * 40, verbose=False) == [
+        "  Engine: 111111111111 -> 222222222222, an older engine (2 commits back)"
+    ]
+
+    # No checkout holds both commits: the revisions alone, never a guess.
+    monkeypatch.setattr(deploy_receipt, "engine_history", lambda _old, _new: None)
+    assert deploy_receipt._engine_change("1" * 40, "2" * 40, verbose=False) == [
+        "  Engine: 111111111111 -> 222222222222"
+    ]
+
+
+def test_source_and_package_changes_name_what_changed() -> None:
+    old_source = {"kind": "git", "git_ref": "1" * 40, "files": {"a.py": "1", "b.py": "1"}}
+    new_source = {"kind": "git", "git_ref": "2" * 40, "files": {"a.py": "2", "c.py": "1"}}
+    assert deploy_receipt._source_change(old_source, new_source, verbose=False) == [
+        "  Strategy source: 3 files changed (111111111111 -> 222222222222)",
+        "    a.py",
+        "    b.py (removed)",
+        "    c.py (added)",
+    ]
+
+    def dependencies(lock: str, **versions: str) -> dict:
+        packages = [{"name": name, "version": f"=={v}"} for name, v in versions.items()]
+        return {"lock": lock, "packages": packages}
+
+    assert deploy_receipt._package_change(
+        dependencies("1", fastapi="0.143.1", pandas="2.2.0", polars="1.0"),
+        dependencies("2", fastapi="0.143.3", numpy="2.0.0", polars="1.1"),
+        verbose=False,
+    ) == [
+        "  Packages: 4 packages changed",
+        "    fastapi 0.143.1 -> 0.143.3",
+        "    numpy 2.0.0 (added)",
+        "    pandas (removed)",
+        "    and 1 more (--verbose lists more)",
+    ]
+    assert deploy_receipt._package_change(
+        dependencies("1", a="1"), dependencies("2", a="1"), verbose=False
+    ) == ["  Packages: same versions (the dependency lock changed)"]
+    marked = {**dependencies("1", a="1"), "bytecode": "compiled"}
+    assert deploy_receipt._package_change(dependencies("1", a="1"), marked, verbose=False) == [
+        "  Packages: unchanged; environment installed once more with bytecode"
+    ]
+
+
+def test_verification_is_said_once_and_data_only_when_it_needs_a_look() -> None:
+    def candidate(server_files: dict) -> dict:
+        return {
+            "verification": {
+                "local_inputs": {"files": {"a": "1", "b": "2"}},
+                "target_check": {"inputs": {"files": server_files}},
+            }
+        }
+
+    normal = deploy_receipt._verification_lines(candidate({"a": "9", "b": "9"}))
+    assert normal == [
+        "Verification: local backtest; server install and imports checked; no server backtest",
+        "  Server data is refreshed on its own, so it normally differs from the local data",
+    ]
+    odd = deploy_receipt._verification_lines(candidate({"a": "1"}))
+    assert odd[2].startswith("  Check: 1 of 2 files exist on only one side")
+
+
+def test_an_active_candidate_this_store_no_longer_holds_cannot_be_compared(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A pruned or otherwise missing active candidate is not an error, but it
+    is a real discontinuity -- distinct from "nothing changed", which would
+    look identical if the review just showed the new candidate."""
 
     store = tmp_path / "store"
     first = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
     local_store.candidate_path(store, first["digest"]).unlink()
-
     second = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
     manifest, plan = _plan(tmp_path, store, second)
     _fake_active(monkeypatch, first["digest"])
 
-    lines = candidate_comparison(manifest, plan)
+    lines = candidate_review_lines(manifest, plan)
 
-    assert len(lines) == 1
-    assert "cannot compare" in lines[0]
-    assert first["digest"][:12] in lines[0]
+    assert lines[0] == (
+        f"cannot compare: active candidate {first['digest'][:12]} is not readable under {store}"
+    )
+    assert lines[1] == "Verification backtest (a check of this candidate, not a forecast):"
 
 
-def test_cannot_compare_when_the_remote_registry_is_unreadable(
+def test_an_unreadable_registry_cannot_be_compared(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """An ssh failure reading the registry is a real discontinuity too, not
@@ -260,22 +399,34 @@ def test_cannot_compare_when_the_remote_registry_is_unreadable(
         "ohlryn.application.live.remote_materialize.read_remote_registry_entry", fake
     )
 
-    lines = candidate_comparison(manifest, plan)
+    lines = candidate_review_lines(manifest, plan)
 
-    assert len(lines) == 1
-    assert "cannot compare" in lines[0]
+    assert lines[0].startswith("cannot compare: bots.bot-a's remote registry could not be read")
+    assert lines[1] == "Verification backtest (a check of this candidate, not a forecast):"
 
 
-def test_a_capsule_that_only_gained_the_bytecode_marker_says_so() -> None:
-    from ohlryn.application.live.deploy_receipt import _change
+def test_a_review_that_cannot_be_rendered_drops_one_step_at_a_time(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A corrupt record never fails the deploy: the comparison falls back to
+    the new candidate alone, and that to one line."""
 
-    dependencies = {"lock": {"sha256": "a" * 64}, "export": {"sha256": "b" * 64}}
-    old = {"dependencies": dependencies}
-    marked = {"dependencies": {**dependencies, "bytecode": "compiled"}}
-    relocked = {"dependencies": {**dependencies, "lock": {"sha256": "c" * 64}}}
+    store = tmp_path / "store"
+    first = _candidate_into(store, tmp_path / "build-1", stake_amount=100.0)
+    second = _candidate_into(store, tmp_path / "build-2", stake_amount=200.0)
+    manifest, plan = _plan(tmp_path, store, second)
+    _fake_active(monkeypatch, first["digest"])
+    local_store.run_summary_path(store, first["digest"]).write_text("{not json")
 
-    assert _change("dependencies", old, old) == "unchanged"
-    assert _change("dependencies", old, marked) == (
-        "unchanged packages; environment installed once more with bytecode"
-    )
-    assert _change("dependencies", old, {**relocked}) == "changed"
+    lines = candidate_review_lines(manifest, plan)
+
+    assert lines[0].startswith("comparison unavailable: ")
+    assert lines[1] == "Verification backtest (a check of this candidate, not a forecast):"
+
+    local_store.run_summary_path(store, second["digest"]).write_text("{not json")
+
+    lines = candidate_review_lines(manifest, plan)
+
+    assert len(lines) == 2
+    assert lines[0].startswith("comparison unavailable: ")
+    assert lines[1].startswith("review unavailable: ")

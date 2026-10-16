@@ -122,7 +122,7 @@ def test_build_candidate_names_an_external_backend_and_offers_its_deploy(
 
     out = capsys.readouterr().out
     assert requested["backend"] == "rust"
-    assert "Local backtest (test.rust 0.1.0):" in out
+    assert "Verification backtest (local, test.rust 0.1.0; a check, not a forecast):" in out
     assert "--bot demo --candidate candidate-digest" in out
 
 

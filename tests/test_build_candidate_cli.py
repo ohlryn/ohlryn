@@ -89,9 +89,10 @@ def test_resolve_project_engine_builds_the_exact_git_revision_from_uv_lock(
         encoding="utf-8",
     )
 
-    engine = _resolve_project_engine(project_root, tmp_path / "built", tmp_path / "store")
+    engine, how = _resolve_project_engine(project_root, tmp_path / "built", tmp_path / "store")
 
     assert engine.git_ref == revision
+    assert how == "built"
     assert engine.path.name.startswith("ohlryn-0.0.1a0-")
 
 
@@ -132,12 +133,13 @@ def test_a_second_build_of_the_same_engine_commit_reuses_its_wheel(
 ) -> None:
     project_root, revision = _locked_engine_project(tmp_path)
     store = tmp_path / "store"
-    first = _resolve_project_engine(project_root, tmp_path / "first" / "engine", store)
+    first, first_how = _resolve_project_engine(project_root, tmp_path / "first" / "engine", store)
 
     _refuse_to_build(monkeypatch)
-    second = _resolve_project_engine(project_root, tmp_path / "second" / "engine", store)
+    second, how = _resolve_project_engine(project_root, tmp_path / "second" / "engine", store)
 
     assert (second.git_ref, second.sha256) == (revision, first.sha256)
+    assert (first_how, how) == ("built", "reused")
     assert second.path.read_bytes() == first.path.read_bytes()
 
 
@@ -147,7 +149,7 @@ def test_a_kept_engine_wheel_the_store_cannot_vouch_for_is_built_again(
 ) -> None:
     project_root, revision = _locked_engine_project(tmp_path)
     store = tmp_path / "store"
-    first = _resolve_project_engine(project_root, tmp_path / "first" / "engine", store)
+    first, _ = _resolve_project_engine(project_root, tmp_path / "first" / "engine", store)
     (entry,) = (store / "engine-builds").iterdir()
     if damage == "bytes":
         wheel = entry / first.path.name
@@ -158,9 +160,10 @@ def test_a_kept_engine_wheel_the_store_cannot_vouch_for_is_built_again(
     else:
         (entry / "build.json").unlink()
 
-    again = _resolve_project_engine(project_root, tmp_path / "again" / "engine", store)
+    again, how = _resolve_project_engine(project_root, tmp_path / "again" / "engine", store)
 
     assert (again.git_ref, again.sha256) == (revision, first.sha256)
+    assert how == "built"
     assert [path.name for path in (store / "engine-builds").iterdir()] == [entry.name]
     assert json.loads((entry / "build.json").read_text())["sha256"] == first.sha256
 
@@ -201,10 +204,11 @@ def test_editable_install_builds_the_local_commit_without_a_remote(
     monkeypatch.setattr(project_init.metadata, "distribution", lambda name: EditableDistribution())
     monkeypatch.setattr(project_init, "__file__", str(package / "project_init.py"))
 
-    engine, source = _resolve_installed_engine(tmp_path / "built", tmp_path / "store")
+    engine, source, how = _resolve_installed_engine(tmp_path / "built", tmp_path / "store")
 
     assert engine.git_ref == revision
     assert source == engine.path.as_uri()
+    assert how == "built-editable"
     assert engine.path.is_file()
 
     (package / "__init__.py").write_text("LABEL = 'uncommitted'\n")

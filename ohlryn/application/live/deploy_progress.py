@@ -5,14 +5,22 @@ from __future__ import annotations
 import shutil
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Event, RLock, Thread
-from typing import TextIO
+from typing import Any, TextIO
 
 from ohlryn.application.live.candidate_progress import duration, failure_lines, strip_control
-from ohlryn.application.live.rollout import ACTIVATE_LABEL, CONFIRM_ACTIVE_LABEL, Step
+from ohlryn.application.live.operator_summary import count
+from ohlryn.application.live.rollout import (
+    ACTIVATE_LABEL,
+    CONFIRM_ACTIVE_LABEL,
+    STARTUP_SETTLE_SECONDS,
+    VERIFY_STARTED_LABEL,
+    DeployPlan,
+    Step,
+)
 
 
 @dataclass(frozen=True)
@@ -208,3 +216,75 @@ class DeployProgress:
             )
             print("\n".join(lines), file=self.stream, flush=True)
             self.current_phase = -1
+
+
+#: How a deploy names each kind of startup warning it reads back.
+STARTUP_WARNING_TITLES = {
+    "unowned_venue_orders": "Venue orders this run does not own",
+    "position_disagreement": "Ledger and venue disagree",
+    "other": "Other warnings and errors",
+}
+
+
+def startup_warning_lines(warnings: Sequence[Mapping[str, str]]) -> list[str]:
+    """What the restarted bot warned about while it started, grouped by kind.
+
+    The two that explain a stuck account -- orders the run will never act on,
+    and a ledger the venue does not agree with -- come first and under their
+    own names, so they are not read past among the rest.
+    """
+
+    if not warnings:
+        return ["Startup warnings: none"]
+    lines = [f"Startup warnings ({count(len(warnings))}):"]
+    for kind, title in STARTUP_WARNING_TITLES.items():
+        found = [warning["line"] for warning in warnings if warning["kind"] == kind]
+        if found:
+            lines.append(f"  {title}:")
+            lines.extend(f"    {line}" for line in found)
+    return lines
+
+
+def deploy_summary_lines(
+    plan: DeployPlan,
+    receipt: Mapping[str, Any],
+    *,
+    previous_candidate: str | None,
+    elapsed: str,
+    way_back: str,
+) -> list[str]:
+    """The finished deploy at a glance: what changed, how the bot started, where time went.
+
+    Read from the receipt this deploy just completed, so it says what ran,
+    not what was planned.
+    """
+
+    new = (plan.candidate_digest or str(plan.release))[:12]
+    if plan.reapply:
+        head = f"Reapplied: {plan.bot} -> {new} (registry unchanged) · {elapsed}"
+        started = f"restarted on its active release and stayed up {STARTUP_SETTLE_SECONDS}s"
+    else:
+        before = previous_candidate[:12] if previous_candidate else "(first deployment)"
+        head = f"Deployment complete: {plan.bot} {before} -> {new} · {elapsed}"
+        started = f"finished starting on the new release and stayed up {STARTUP_SETTLE_SECONDS}s"
+    checked = any(
+        step["label"] == VERIFY_STARTED_LABEL for step in receipt.get("completed_steps", [])
+    )
+    lines = [head, f"  Bot: {started if checked else 'start not checked by this plan'}"]
+    warnings = receipt.get("startup_warnings") or []
+    if warnings:
+        kinds = "; ".join(
+            f"{title}: {count(found)}"
+            for kind, title in STARTUP_WARNING_TITLES.items()
+            if (found := sum(warning["kind"] == kind for warning in warnings))
+        )
+        lines.append(f"  Startup warnings: {count(len(warnings))}, listed above ({kinds})")
+    else:
+        lines.append("  Startup warnings: none")
+    steps = sorted(receipt.get("completed_steps", []), key=lambda step: -step["seconds"])[:3]
+    if steps:
+        width = max(len(f"{step['seconds']:.1f}") for step in steps)
+        lines.append("  Slowest steps:")
+        lines.extend(f"    {step['seconds']:>{width}.1f}s  {step['label']}" for step in steps)
+    lines.append(f"  To undo: {way_back}")
+    return lines

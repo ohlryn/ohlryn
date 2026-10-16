@@ -1,9 +1,14 @@
-"""Small, human-readable projection of a stored candidate run summary."""
+"""Small, human-readable projection of stored candidate evidence.
+
+Every number an operator reads in ``build-candidate`` and ``deploy`` output is
+written by the functions here, so a count, a percentage, a digest or a moment
+reads the same way wherever it appears.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from datetime import datetime
+from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 _KEY_METRICS = (
@@ -13,68 +18,139 @@ _KEY_METRICS = (
     ("Trades", "generic-summary", "trade_count"),
 )
 
+#: A return at or above this many percent reads as the ending equity multiple.
+#: Seven digits of percentage are not read at a glance; "20,742x" is.
+MULTIPLE_FROM_PERCENT = 1_000.0
 
-def _number(value: object) -> str:
-    """Two decimals for a measured value; a count stays whole."""
-
-    return f"{value:.2f}" if isinstance(value, float) else str(value)
+MULTIPLE_NOTE = "Return Nx: ending equity is N times the starting equity (at 1,000% or more)"
 
 
-def _period_line(period: object) -> str | None:
+def count(value: int) -> str:
+    """A whole number with thousands separated."""
+
+    return f"{value:,}"
+
+
+def percent(value: float) -> str:
+    """Two decimals and thousands separated."""
+
+    return f"{value:,.2f}%"
+
+
+def total_return(value: float) -> str:
+    """A period return in percent, or as a multiple of equity once it is huge."""
+
+    if value < MULTIPLE_FROM_PERCENT:
+        return percent(value)
+    multiple = 1 + value / 100
+    return f"{multiple:,.1f}x" if multiple < 100 else f"{multiple:,.0f}x"
+
+
+def short_digest(digest: str | None, *, verbose: bool = False) -> str | None:
+    """Twelve characters to read by; the whole digest with --verbose."""
+
+    return digest if verbose or digest is None else digest[:12]
+
+
+def moment(text: str) -> str:
+    """An ISO timestamp to the minute, in UTC and saying so."""
+
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return text
+    if parsed.tzinfo is None:
+        return parsed.strftime("%Y-%m-%d %H:%M")
+    return parsed.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+
+
+def period_bounds(summary: Mapping[str, Any] | None) -> tuple[datetime, datetime] | None:
+    period = summary.get("period") if summary else None
     if not (
         isinstance(period, dict)
         and isinstance(period.get("start"), str)
         and isinstance(period.get("end"), str)
     ):
         return None
-    start, end = period["start"], period["end"]
     try:
-        days = (datetime.fromisoformat(end) - datetime.fromisoformat(start)).total_seconds()
+        return datetime.fromisoformat(period["start"]), datetime.fromisoformat(period["end"])
     except ValueError:
-        return f"Period: {start} to {end}"
-    return f"Period: {start[:10]} to {end[:10]} ({round(days / 86400)} days)"
+        return None
 
 
-def compact_performance_lines(summary: Mapping[str, Any] | None, *, indent: str = "") -> list[str]:
-    """Read only report values already stored by the backtest.
+def _days(start: datetime, end: datetime) -> int:
+    return round((end - start).total_seconds() / 86400)
 
-    The run verified the candidate; its numbers say what that run produced
-    over its own period, not what the strategy will earn, and the lines say
-    so where they are read.
-    """
+
+def _metric(summary: Mapping[str, Any], definition: str, name: str) -> object:
+    for report in summary.get("reports", []):
+        if isinstance(report, dict) and report.get("definition_id") == definition:
+            metrics = report.get("metrics")
+            return metrics.get(name) if isinstance(metrics, dict) else None
+    return None
+
+
+def _cells(summary: Mapping[str, Any] | None) -> tuple[list[str], list[str]]:
+    """One row of the table, and why any metric in it is missing."""
+
     if summary is None or not isinstance(summary.get("reports"), list):
-        return [f"{indent}Performance: unavailable (no saved run summary)"]
-    lines: list[str] = []
-    period = _period_line(summary.get("period"))
-    if period is not None:
-        lines.append(f"{indent}{period}")
-    reports = {
-        report.get("definition_id"): report.get("metrics", {})
-        for report in summary["reports"]
-        if isinstance(report, dict)
-    }
-    values = []
-    for label, definition, name in _KEY_METRICS:
-        metric = reports.get(definition, {}).get(name)
+        return ["(no saved run summary)", "", "", "", "", ""], []
+    bounds = period_bounds(summary)
+    if bounds is None:
+        row = ["n/a", "n/a"]
+    else:
+        start, end = bounds
+        row = [f"{start:%Y-%m-%d} -> {end:%Y-%m-%d}", count(_days(start, end))]
+    reasons: list[str] = []
+    for label, definition, name in (_KEY_METRICS[3], *_KEY_METRICS[:3]):
+        metric = _metric(summary, definition, name)
         if not isinstance(metric, dict):
-            if name != "roi":  # Older runs did not store it; nothing to say.
-                values.append(f"{label} n/a")
-        elif metric.get("state") != "present":
-            reason = metric.get("reason")
-            values.append(f"{label} n/a ({reason})" if reason else f"{label} n/a")
+            row.append("n/a")  # Older runs did not store it; nothing to say.
+        elif metric.get("state") != "present" or not isinstance(metric.get("value"), int | float):
+            row.append("n/a")
+            if metric.get("reason"):
+                reasons.append(f"{label} n/a: {metric['reason']}")
+        elif name == "trade_count":
+            row.append(count(int(metric["value"])))
+        elif name == "roi":
+            row.append(total_return(float(metric["value"])))
         else:
-            value = metric.get("value")
-            unit = metric.get("unit")
-            if unit in {"percent", "%"}:
-                suffix = "%"
-            elif unit in {"count", None, ""}:
-                suffix = ""
-            else:
-                suffix = f" {unit}"
-            values.append(f"{label} {_number(value)}{suffix}")
-    lines.append(f"{indent}Performance: " + "  |  ".join(values))
-    lines.append(f"{indent}(a verification run over this period, not a performance evaluation)")
-    return lines
+            row.append(percent(float(metric["value"])))
+    return row, reasons
+
+
+_HEADER = ("Period", "Days", "Trades", "Return", "CAGR", "MDD")
+
+
+def performance_table(
+    rows: Sequence[tuple[str | None, Mapping[str, Any] | None]], *, indent: str = "  "
+) -> list[str]:
+    """Saved runs side by side: period, days, trades, return, CAGR and MDD.
+
+    Each row is ``(label, summary)``; a single unlabelled row drops the label
+    column. Only values the backtest stored are read -- they say what each
+    run produced over its own period, not what the strategy will earn.
+    """
+
+    labelled = any(label is not None for label, _summary in rows)
+    table = [(["Candidate"] if labelled else []) + list(_HEADER)]
+    notes: list[str] = []
+    for label, summary in rows:
+        cells, reasons = _cells(summary)
+        table.append(([label or ""] if labelled else []) + cells)
+        notes.extend(f"{label}: {reason}" if label else reason for reason in reasons)
+    left = 2 if labelled else 1  # Label and period read left to right.
+    widths = [max(len(row[column]) for row in table) for column in range(len(table[0]))]
+    lines = []
+    for row in table:
+        cells = [
+            cell.ljust(width) if column < left else cell.rjust(width)
+            for column, (cell, width) in enumerate(zip(row, widths, strict=True))
+        ]
+        lines.append(indent + "  ".join(cells).rstrip())
+    if any(cell.endswith("x") for row in table[1:] for cell in row[-3:-2]):
+        notes.append(MULTIPLE_NOTE)
+    return lines + [indent + note for note in notes]
 
 
 def data_relation_line(
@@ -100,15 +176,21 @@ def data_relation_line(
     )
     if one_sided:
         return (
-            f"{indent}Check: {one_sided} of {len(names)} files exist on only one side; "
-            "local and server did not prepare the same inputs"
+            f"{indent}Check: {count(one_sided)} of {count(len(names))} files exist on only one "
+            "side; local and server did not prepare the same inputs"
         )
     if differing:
         return (
-            f"{indent}Normal: {differing} of {len(names)} files differ; each side refreshes "
-            "its own copy, and the backtest read only the local data"
+            f"{indent}Normal: {count(differing)} of {count(len(names))} files differ; each side "
+            "refreshes its own copy, and the backtest read only the local data"
         )
     return f"{indent}Same files and contents on both sides"
+
+
+def data_needs_a_look(local: Mapping[str, Any], server: Mapping[str, Any]) -> bool:
+    """Whether the two sides prepared different file sets -- the one case to show."""
+
+    return data_relation_line(local, server).startswith("Check:")
 
 
 def full_performance_lines(summary: Mapping[str, Any], *, indent: str = "  ") -> list[str]:

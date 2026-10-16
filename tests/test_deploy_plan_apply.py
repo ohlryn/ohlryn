@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 from test_candidate_deploy import _deploy_cli_case
 
-from ohlryn.application.live.deploy_receipt import candidate_comparison
 from ohlryn.application.live.rollout import build_deploy_plan as actual_build_deploy_plan
 from ohlryn.cli import main
 
@@ -97,10 +96,6 @@ def test_plan_with_published_candidate_shows_exact_steps_without_writing(
         lambda *_args: {"active": {"candidate_digest": "a" * 64}},
     )
     monkeypatch.setattr(
-        "ohlryn.application.live.deploy_receipt.candidate_comparison",
-        candidate_comparison,
-    )
-    monkeypatch.setattr(
         "ohlryn.application.live.build_candidate.build_candidate_for_bot",
         lambda *_args, **_kwargs: pytest.fail("plan built a candidate"),
     )
@@ -128,7 +123,7 @@ def test_plan_with_published_candidate_shows_exact_steps_without_writing(
     assert "cannot compare" in output
     assert f"--candidate {candidate['digest']}" in output
     assert "  1. refuse a competing" not in output
-    assert output.count("New candidate ") == 1
+    assert output.count("Verification backtest") == 1
     assert not receipts.exists()
 
 
@@ -139,10 +134,6 @@ def test_plan_verbose_shows_all_steps_without_running_them(
     monkeypatch.setattr(
         "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
         lambda *_args: None,
-    )
-    monkeypatch.setattr(
-        "ohlryn.application.live.deploy_receipt.candidate_comparison",
-        candidate_comparison,
     )
     assert (
         main(
@@ -266,7 +257,8 @@ def test_apply_refuses_if_active_candidate_changes_while_reviewing(
     receipts = tmp_path / "receipts"
     monkeypatch.setattr("sys.stdin.isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda _prompt: "y")
-    reads = iter((None, {"active": {"candidate_digest": "a" * 64}}))
+    # The review reads the registry too, between the two rechecks.
+    reads = iter((None, None, {"active": {"candidate_digest": "a" * 64}}))
     monkeypatch.setattr(
         "ohlryn.application.live.remote_materialize.read_remote_registry_entry",
         lambda *_args: next(reads),

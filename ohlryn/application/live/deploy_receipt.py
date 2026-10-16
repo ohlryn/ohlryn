@@ -15,6 +15,15 @@ from typing import Any
 from uuid import uuid4
 
 from ohlryn.application.live.deploy import DeployManifest, ServerSettings
+from ohlryn.application.live.operator_summary import (
+    count,
+    data_needs_a_look,
+    data_relation_line,
+    full_performance_lines,
+    moment,
+    performance_table,
+    period_bounds,
+)
 from ohlryn.application.live.rollout import DeployPlan
 from ohlryn.config import parse_jsonc
 from ohlryn.deployment import local_store
@@ -147,30 +156,35 @@ def upload_deploy_receipt(server: ServerSettings, receipt: dict[str, Any]) -> Pu
     return target
 
 
-def candidate_comparison(
-    manifest: DeployManifest, plan: DeployPlan, *, compact: bool = False
-) -> list[str]:
-    """Lines comparing this plan's candidate against the bot's last deployed one.
+#: What rendering a review may raise from a stored record of an unexpected
+#: shape; any of them degrades the review by one step instead of the deploy.
+_RENDER_ERRORS = (OSError, UnicodeError, ValueError, KeyError, TypeError, AttributeError)
 
-    "Last deployed" is read live from the target's own release registry (its
+
+def candidate_review_lines(
+    manifest: DeployManifest, plan: DeployPlan, *, verbose: bool = False
+) -> list[str]:
+    """The candidate review read-only plan and the pre-apply preview both show.
+
+    The new candidate's verification backtest sits beside the active one's in
+    one table, followed by why they differ and one note on what was verified.
+    "Active" is read live from the target's own release registry (its
     ``active`` pointer), not a local receipt -- a receipt lives on whichever
     machine ran ``ohlryn deploy``, and a second operator (or the same one, on
-    a different machine) deploying the same bot next would otherwise see no
-    history at all and be told this is a first deploy when it is not. The
-    registry is the one place "what is actually active on this bot" can never
-    disagree with reality, since it is what activation itself just wrote.
-    Called before this plan's own steps run, so the registry still reflects
-    the PREVIOUS candidate -- the one this comparison is against.
+    a different machine) deploying the same bot next would otherwise be told
+    this is a first deploy when it is not. Called before this plan's own steps
+    run, so the registry still names the PREVIOUS candidate.
 
-    Silent (an empty list) whenever there is genuinely nothing to compare: a
-    bundle deploy (no candidate at all), a first deploy (registry has no
-    active entry yet), or a redeploy of the same candidate.
+    A first deploy, a bundle deploy and a redeploy of the active candidate
+    have nothing to compare and show the new candidate alone. A registry that
+    cannot be read, or an active candidate this store no longer holds, says
+    "cannot compare" and then shows the new candidate alone -- a real
+    discontinuity, not "nothing changed".
 
-    A registry that cannot be read over ssh, or a previous digest that IS on
-    record but can no longer be read from the local store (pruned, or
-    ``candidate_root`` changed), is reported as an explicit "cannot compare"
-    line rather than silence -- both are a real discontinuity in what can be
-    shown, not "nothing changed".
+    A deploy must never fail because this review could not be rendered: a
+    corrupt summary.json or an unexpected record shape drops one step -- the
+    comparison to the new candidate alone, then to one line -- instead of
+    aborting the command before its receipt is even written.
     """
 
     if plan.candidate_digest is None:
@@ -178,182 +192,302 @@ def candidate_comparison(
     bot = manifest.bot(plan.bot)
     if bot.candidate_root is None:
         return []
-    server = manifest.servers[bot.server or ""]
+    root, document = bot.candidate_root, bot.config.name
+    lines: list[str] = []
+    previous = _active_candidate(manifest, plan)
+    if isinstance(previous, str):
+        lines.append(previous)
+        previous = None
+    try:
+        current = local_store.read_candidate(root, plan.candidate_digest)
+    except (OSError, UnicodeError, ValueError) as exc:
+        return [*lines, f"review unavailable: {exc}"]
+    if previous is not None:
+        try:
+            return lines + _render_review(
+                root, document, plan.candidate_digest, current, previous, verbose=verbose
+            )
+        except _RENDER_ERRORS as exc:
+            lines.append(f"comparison unavailable: {exc}")
+    try:
+        return lines + _render_review(
+            root, document, plan.candidate_digest, current, None, verbose=verbose
+        )
+    except _RENDER_ERRORS as exc:
+        return [*lines, f"review unavailable: {exc}"]
+
+
+def _active_candidate(
+    manifest: DeployManifest, plan: DeployPlan
+) -> tuple[str, dict[str, Any]] | str | None:
+    """The bot's active candidate to compare against, or why there is none to read.
+
+    ``None`` when there is genuinely nothing to compare; a line saying why
+    not when there is something, but it cannot be read.
+    """
+
+    bot = manifest.bot(plan.bot)
+    assert bot.candidate_root is not None  # noqa: S101 - checked by the caller
+    if bot.server is None:
+        return None
+    server = manifest.servers[bot.server]
 
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
 
     try:
         entry = read_remote_registry_entry(server, server.managed_root, bot.name)
     except (OSError, subprocess.CalledProcessError, ValueError) as exc:
-        return [
+        return (
             f"cannot compare: bots.{bot.name}'s remote registry could not be read over ssh: {exc}"
-        ]
-    if entry is None:
-        return []
-    active = entry.get("active")
-    if active is None:
-        return []
-    previous_digest = active.get("candidate_digest")
-    if previous_digest is None or previous_digest == plan.candidate_digest:
-        return []
-
-    from ohlryn.deployment import local_store
-
-    try:
-        previous = local_store.read_candidate(bot.candidate_root, previous_digest)
-        current = local_store.read_candidate(bot.candidate_root, plan.candidate_digest)
-    except ValueError:
-        return [
-            f"cannot compare: previous candidate {previous_digest[:12]} is not "
-            f"readable under {bot.candidate_root}"
-        ]
-
-    # A deploy must never fail because this cosmetic comparison could not be
-    # rendered -- a corrupt summary.json or an unexpected report shape
-    # degrades to one line instead of aborting the whole command, and
-    # aborting here would do it before the receipt is even written.
-    try:
-        return _render_comparison(
-            bot.candidate_root,
-            bot.config.name,
-            previous_digest,
-            previous,
-            current,
-            plan,
-            compact=compact,
         )
-    except (OSError, UnicodeError, ValueError, KeyError, TypeError) as exc:
-        return [f"comparison unavailable: {exc}"]
-
-
-def candidate_review_lines(
-    manifest: DeployManifest, plan: DeployPlan, *, verbose: bool = False
-) -> list[str]:
-    """Show the same candidate review in read-only plan and pre-apply preview."""
-    lines = candidate_comparison(manifest, plan, compact=not verbose)
-    if any(line.lower().startswith("new candidate ") for line in lines):
-        return lines
-    bot = manifest.bot(plan.bot)
-    if bot.candidate_root is None or plan.candidate_digest is None:
-        return lines
-    lines.extend(
-        candidate_performance_lines(
-            bot.candidate_root,
-            plan.candidate_digest,
-            label="new" if verbose else "New",
-            compact=not verbose,
+    active = entry.get("active") if entry is not None else None
+    digest = active.get("candidate_digest") if active is not None else None
+    if digest is None or digest == plan.candidate_digest:
+        return None
+    try:
+        return digest, local_store.read_candidate(bot.candidate_root, digest)
+    except (OSError, UnicodeError, ValueError):
+        return (
+            f"cannot compare: active candidate {digest[:12]} is not readable "
+            f"under {bot.candidate_root}"
         )
-    )
-    return lines
 
 
-def _render_comparison(
-    candidate_root: Path,
+def _render_review(
+    root: Path,
     config_document: str,
-    previous_digest: str,
-    previous: dict[str, Any],
+    digest: str,
     current: dict[str, Any],
-    plan: DeployPlan,
+    previous: tuple[str, dict[str, Any]] | None,
     *,
-    compact: bool = False,
+    verbose: bool,
 ) -> list[str]:
-    from ohlryn.deployment import local_store
-
-    assert plan.candidate_digest is not None  # noqa: S101 - caller checked it
-    if compact:
-        old_capsule, new_capsule = previous["capsule"], current["capsule"]
-        old_engine = old_capsule["engine"]["git_ref"]
-        new_engine = new_capsule["engine"]["git_ref"]
-        lines = [f"Changes from active candidate {previous_digest[:12]}:"]
-        lines.append(f"  Engine: {old_engine[:12]} -> {new_engine[:12]}")
-        for label, title in (("source", "Strategy source"), ("dependencies", "Dependencies")):
-            lines.append(f"  {title}: {_change(label, old_capsule, new_capsule)}")
-        old_documents = old_capsule.get("documents", {})
-        new_documents = new_capsule.get("documents", {})
-        changed_documents = [
-            name
-            for name in sorted({*old_documents, *new_documents})
-            if old_documents.get(name) != new_documents.get(name)
-        ]
-        lines.append(
-            f"  Documents: {len(changed_documents)} changed"
-            + (f" ({', '.join(changed_documents[:3])})" if changed_documents else "")
-            + (f" and {len(changed_documents) - 3} more" if len(changed_documents) > 3 else "")
-        )
-        previous_summary = local_store.read_run_summary(candidate_root, previous_digest)
-        current_summary = local_store.read_run_summary(candidate_root, plan.candidate_digest)
-        old_period = previous_summary.get("period") if previous_summary else None
-        new_period = current_summary.get("period") if current_summary else None
-        if old_period is not None and new_period is not None and old_period != new_period:
-            lines.append("Backtest periods differ; performance is not a like-for-like comparison.")
-        for label, digest in (("Previous", previous_digest), ("New", plan.candidate_digest)):
-            lines.extend(
-                candidate_performance_lines(candidate_root, digest, label=label, compact=True)
-            )
+    summary = local_store.read_run_summary(root, digest)
+    if previous is None:
+        lines = ["Verification backtest (a check of this candidate, not a forecast):"]
+        lines.extend(performance_table([(None, summary)]))
+        lines.extend(_verification_lines(current))
+        if verbose:
+            lines.append("Details:")
+            lines.extend(_candidate_details(root, digest, current, "New", summary))
         return lines
-    lines = [f"comparing against previous candidate {previous_digest[:12]}"]
-    old_capsule, new_capsule = previous["capsule"], current["capsule"]
-    old_engine, new_engine = old_capsule["engine"]["git_ref"], new_capsule["engine"]["git_ref"]
-    lines.append(f"engine revision: {old_engine[:12]} -> {new_engine[:12]}")
-    for label in ("source", "dependencies"):
-        lines.append(f"{label}: {_change(label, old_capsule, new_capsule)}")
-    previous_documents = previous["capsule"].get("documents", {})
-    current_documents = current["capsule"].get("documents", {})
-    for name in sorted({*previous_documents, *current_documents}):
-        if name not in previous_documents:
-            status = "added"
-        elif name not in current_documents:
-            status = "removed"
-        elif previous_documents[name] == current_documents[name]:
-            status = "unchanged"
-        else:
-            status = "changed"
-        lines.append(f"document {name}: {status}")
-        if name == config_document and status == "changed":
-            old_path = local_store.capsule_directory(candidate_root, old_capsule["digest"])
-            new_path = local_store.capsule_directory(candidate_root, new_capsule["digest"])
-            old_doc = parse_jsonc((old_path / "payload" / name).read_text(encoding="utf-8"))
-            new_doc = parse_jsonc((new_path / "payload" / name).read_text(encoding="utf-8"))
-            changed = _changed_fields(old_doc, new_doc)
-            for field in changed[:40]:
-                lines.append(f"  changed field: {field}")
-            if len(changed) > 40:
-                lines.append(f"  ({len(changed) - 40} more changed fields)")
 
-    previous_summary = local_store.read_run_summary(candidate_root, previous_digest)
-    current_summary = local_store.read_run_summary(candidate_root, plan.candidate_digest)
-    previous_period = previous_summary.get("period") if previous_summary else None
-    current_period = current_summary.get("period") if current_summary else None
-    if (
-        previous_period is not None
-        and current_period is not None
-        and previous_period != current_period
-    ):
-        lines.append(
-            "backtest periods differ; performance is not a like-for-like strategy comparison"
+    previous_digest, previous_candidate = previous
+    previous_summary = local_store.read_run_summary(root, previous_digest)
+    old_period, new_period = period_bounds(previous_summary), period_bounds(summary)
+    if old_period is not None and new_period is not None and old_period != new_period:
+        title = (
+            "Verification backtests -- periods differ, NOT like-for-like (a check, not a forecast):"
         )
-
-    for label, digest in (("previous", previous_digest), ("new", plan.candidate_digest)):
-        lines.extend(candidate_performance_lines(candidate_root, digest, label=label))
+    else:
+        title = "Verification backtests over the same period (a check, not a forecast):"
+    lines = [title]
+    lines.extend(performance_table([("Active", previous_summary), ("New", summary)]))
+    lines.append(f"Changes from active {previous_digest[:12]} to new {digest[:12]}:")
+    old, new = previous_candidate["capsule"], current["capsule"]
+    lines.extend(_engine_change(old["engine"]["git_ref"], new["engine"]["git_ref"], verbose))
+    lines.extend(_source_change(old["source"], new["source"], verbose))
+    lines.extend(_package_change(old["dependencies"], new["dependencies"], verbose))
+    lines.extend(_document_changes(root, config_document, old, new, verbose))
+    if old_period is not None and new_period is not None and old_period != new_period:
+        lines.extend(_period_change(old_period, new_period))
+    lines.extend(_verification_lines(current))
+    if verbose:
+        lines.append("Details:")
+        lines.extend(
+            _candidate_details(
+                root, previous_digest, previous_candidate, "Active", previous_summary
+            )
+        )
+        lines.extend(_candidate_details(root, digest, current, "New", summary))
     return lines
 
 
-def _change(label: str, old_capsule: dict[str, Any], new_capsule: dict[str, Any]) -> str:
-    """Whether one part of the capsule changed, in the words a reviewer needs.
+#: How many of a change's items the default view names before "and N more".
+_SHOWN = 3
+_SHOWN_VERBOSE = 40
 
-    A capsule that only gained the bytecode marker locks the same packages; what
-    changes is that the host installs its environment once more, compiled.
+
+def _more(items: list[str], verbose: bool, indent: str = "    ") -> list[str]:
+    shown = _SHOWN_VERBOSE if verbose else _SHOWN
+    lines = [indent + item for item in items[:shown]]
+    if len(items) > shown:
+        hint = "" if verbose else " (--verbose lists more)"
+        lines.append(f"{indent}and {count(len(items) - shown)} more{hint}")
+    return lines
+
+
+def engine_history(old: str, new: str) -> tuple[list[str], list[str]] | None:
+    """Commit titles from ``old`` to ``new``, and back, in this CLI's own checkout.
+
+    Read only from an editable install's Git checkout, never fetched: a
+    checkout that does not hold both commits, or no checkout at all, is
+    ``None`` and the review shows the two revisions alone.
     """
 
-    old, new = old_capsule.get(label), new_capsule.get(label)
+    from ohlryn.project_init import installed_editable_checkout
+
+    checkout = installed_editable_checkout()
+    if checkout is None:
+        return None
+
+    def titles(revisions: str) -> list[str] | None:
+        try:
+            completed = subprocess.run(
+                ("git", "-C", str(checkout), "log", "--format=%s", revisions, "--"),
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return completed.stdout.splitlines() if completed.returncode == 0 else None
+
+    forward = titles(f"{old}..{new}")
+    backward = titles(f"{new}..{old}")
+    return None if forward is None or backward is None else (forward, backward)
+
+
+def _engine_change(old: str, new: str, verbose: bool) -> list[str]:
     if old == new:
-        return "unchanged"
-    if label == "dependencies" and isinstance(old, dict) and isinstance(new, dict):
-        if {k: v for k, v in old.items() if k != "bytecode"} == {
-            k: v for k, v in new.items() if k != "bytecode"
-        }:
-            return "unchanged packages; environment installed once more with bytecode"
-    return "changed"
+        return [f"  Engine: unchanged ({old[:12]})"]
+    head = f"  Engine: {old[:12]} -> {new[:12]}"
+    history = engine_history(old, new)
+    if history is None:
+        return [head]
+    forward, backward = history
+    if forward:
+        noun = "commit" if len(forward) == 1 else "commits"
+        return [f"{head}, {count(len(forward))} {noun}, newest first:", *_more(forward, verbose)]
+    if backward:
+        return [f"{head}, an older engine ({count(len(backward))} commits back)"]
+    return [head]
+
+
+def _source_change(old: dict[str, Any], new: dict[str, Any], verbose: bool) -> list[str]:
+    if old == new:
+        return ["  Strategy source: unchanged"]
+    refs = ""
+    if old.get("kind") == new.get("kind") == "git" and old.get("git_ref") != new.get("git_ref"):
+        refs = f" ({str(old.get('git_ref'))[:12]} -> {str(new.get('git_ref'))[:12]})"
+    old_files, new_files = old.get("files"), new.get("files")
+    if not isinstance(old_files, dict) or not isinstance(new_files, dict):
+        return [f"  Strategy source: changed{refs}"]
+    changed = []
+    for name in sorted(old_files.keys() | new_files.keys()):
+        if name not in old_files:
+            changed.append(f"{name} (added)")
+        elif name not in new_files:
+            changed.append(f"{name} (removed)")
+        elif old_files[name] != new_files[name]:
+            changed.append(name)
+    if not changed:
+        return [f"  Strategy source: same files{refs}"]
+    noun = "file" if len(changed) == 1 else "files"
+    return [
+        f"  Strategy source: {count(len(changed))} {noun} changed{refs}",
+        *_more(changed, verbose),
+    ]
+
+
+def _package_change(old: dict[str, Any], new: dict[str, Any], verbose: bool) -> list[str]:
+    def versions(dependencies: dict[str, Any]) -> dict[str, str]:
+        packages = dependencies.get("packages")
+        if not isinstance(packages, list):
+            return {}
+        return {
+            str(package["name"]): str(package.get("version", "")).removeprefix("==")
+            for package in packages
+            if isinstance(package, dict) and "name" in package
+        }
+
+    if old == new:
+        return ["  Packages: unchanged"]
+    if {k: v for k, v in old.items() if k != "bytecode"} == {
+        k: v for k, v in new.items() if k != "bytecode"
+    }:
+        # A capsule that only gained the bytecode marker locks the same
+        # packages; what changes is that the host installs its environment
+        # once more, compiled.
+        return ["  Packages: unchanged; environment installed once more with bytecode"]
+    before, after = versions(old), versions(new)
+    changes = []
+    for name in sorted(before.keys() | after.keys()):
+        if name not in before:
+            changes.append(f"{name} {after[name]} (added)")
+        elif name not in after:
+            changes.append(f"{name} (removed)")
+        elif before[name] != after[name]:
+            changes.append(f"{name} {before[name]} -> {after[name]}")
+    if not changes:
+        return ["  Packages: same versions (the dependency lock changed)"]
+    noun = "package" if len(changes) == 1 else "packages"
+    return [f"  Packages: {count(len(changes))} {noun} changed", *_more(changes, verbose)]
+
+
+def _document_changes(
+    root: Path, config_document: str, old: dict[str, Any], new: dict[str, Any], verbose: bool
+) -> list[str]:
+    old_documents, new_documents = old.get("documents", {}), new.get("documents", {})
+    if config_document not in old_documents or config_document not in new_documents:
+        state = "added" if config_document in new_documents else "removed"
+        lines = [f"  Settings ({config_document}): {state}"]
+    elif old_documents[config_document] == new_documents[config_document]:
+        lines = [f"  Settings ({config_document}): unchanged"]
+    else:
+        before, after = (
+            parse_jsonc(
+                (
+                    local_store.capsule_directory(root, capsule["digest"])
+                    / "payload"
+                    / config_document
+                ).read_text(encoding="utf-8")
+            )
+            for capsule in (old, new)
+        )
+        fields = _changed_fields(before, after)
+        noun = "field" if len(fields) == 1 else "fields"
+        lines = [
+            f"  Settings ({config_document}): {count(len(fields))} {noun} changed",
+            *_more(fields, verbose),
+        ]
+    others = [
+        name
+        for name in sorted(old_documents.keys() | new_documents.keys())
+        if name != config_document and old_documents.get(name) != new_documents.get(name)
+    ]
+    if others:
+        lines.append(f"  Other documents changed: {', '.join(others)}")
+    return lines
+
+
+def _period_change(old: tuple[datetime, datetime], new: tuple[datetime, datetime]) -> list[str]:
+    lines = ["  Backtest period changed:"]
+    for name, before, after in (("start", old[0], new[0]), ("end", old[1], new[1])):
+        if before == after:
+            continue
+        days = round(abs((after - before).total_seconds()) / 86400)
+        direction = "earlier" if after < before else "later"
+        amount = f"{count(days)} day{'' if days == 1 else 's'} {direction}" if days else direction
+        lines.append(f"    {name:<5} {before:%Y-%m-%d} -> {after:%Y-%m-%d} ({amount})")
+    return lines
+
+
+def _verification_lines(candidate: dict[str, Any]) -> list[str]:
+    """What the new candidate's evidence verified, said once."""
+
+    evidence = candidate.get("verification")
+    if evidence is None:
+        return ["Verification: local backtest of this capsule; no server check recorded"]
+    local, server = evidence["local_inputs"], evidence["target_check"]["inputs"]
+    lines = [
+        "Verification: local backtest; server install and imports checked; no server backtest",
+        "  Server data is refreshed on its own, so it normally differs from the local data",
+    ]
+    if data_needs_a_look(local, server):
+        lines.append(data_relation_line(local, server, indent="  "))
+    return lines
 
 
 def _changed_fields(previous: object, current: object, prefix: str = "") -> list[str]:
@@ -378,88 +512,48 @@ def _changed_fields(previous: object, current: object, prefix: str = "") -> list
     return [prefix] if previous != current else []
 
 
-def candidate_performance_lines(
-    root: Path, digest: str, *, label: str = "new", compact: bool = False
+def _candidate_details(
+    root: Path,
+    digest: str,
+    candidate: dict[str, Any],
+    label: str,
+    summary: dict[str, Any] | None,
 ) -> list[str]:
-    """The saved run's metrics and market-data identity for pre-apply review."""
+    """One candidate's full digests, evidence, data fingerprints and every metric."""
 
-    from ohlryn.deployment import local_store
-
-    lines = [f"{label} candidate {digest[:12]}" + (":" if compact else " performance:")]
-    try:
-        candidate = local_store.read_candidate(root, digest)
-    except (OSError, UnicodeError, ValueError):
-        candidate = {}
+    lines = [f"  {label} candidate {digest}"]
     evidence = candidate.get("verification")
     if evidence is not None:
         execution = evidence["execution_capsule"]
         target = candidate["capsule"]
         check = evidence["target_check"]
-        if compact:
-            lines.append("  Verification: local backtest; server install and imports checked")
-            lines.append("  Server full backtest: not performed; data and results may differ")
-            for place, prepared in (
-                ("Local", evidence["local_inputs"]),
-                ("Server", check["inputs"]),
-            ):
-                lines.append(
-                    f"  {place} data: {prepared['data_digest'][:12]} (prepared {prepared['as_of']})"
-                )
-            from ohlryn.application.live.operator_summary import data_relation_line
-
-            lines.append(data_relation_line(evidence["local_inputs"], check["inputs"], indent="  "))
-        else:
-            lines.extend(
-                [
-                    f"  verification: {evidence['mode']}",
-                    "  performance execution: local "
-                    f"{execution['dependencies']['target']['sys_platform']} "
-                    f"capsule {execution['digest'][:12]}",
-                    f"  target capsule: {target['digest'][:12]}; "
-                    f"{check['check']} checked {check['checked_at']}",
-                    f"  common engine wheel: {target['engine']['wheel']['sha256'][:12]}; "
-                    f"strategy source: {candidate['attestation']['source_fingerprint'][:12]}",
-                    "  target full backtest: not performed; "
-                    "local/server data and results may differ",
-                ]
-            )
-            for place, prepared in (
-                ("local", evidence["local_inputs"]),
-                ("server", check["inputs"]),
-            ):
-                lines.append(
-                    f"  {place} market data: {prepared['data_digest'][:12]} "
-                    f"(prepared {prepared['as_of']})"
-                )
-    try:
-        summary = local_store.read_run_summary(root, digest)
-    except (OSError, UnicodeError, ValueError, TypeError):
-        summary = None
-    inputs = local_store.read_run_inputs(root, digest)
-    if evidence is None and inputs is not None and isinstance(inputs.get("data_digest"), str):
-        lines.append(
-            f"  market data: {inputs['data_digest'][:12]} (run prepared {inputs.get('as_of', '?')})"
+        lines.extend(
+            [
+                f"    verification: {evidence['mode']}",
+                "    performance execution: local "
+                f"{execution['dependencies']['target']['sys_platform']} "
+                f"capsule {execution['digest'][:12]}",
+                f"    target capsule: {target['digest'][:12]}; "
+                f"{check['check']} checked {moment(check['checked_at'])}",
+                f"    common engine wheel: {target['engine']['wheel']['sha256'][:12]}; "
+                f"strategy source: {candidate['attestation']['source_fingerprint'][:12]}",
+            ]
         )
-    if not isinstance(summary, dict) or not isinstance(summary.get("reports"), list):
-        lines.append("  (no run summary published)")
-        return lines
-    if compact:
-        from ohlryn.application.live.operator_summary import compact_performance_lines
-
-        lines.extend(compact_performance_lines(summary, indent="  "))
-        return lines
-    period = summary.get("period")
-    if (
-        isinstance(period, dict)
-        and isinstance(period.get("start"), str)
-        and isinstance(period.get("end"), str)
-    ):
-        lines.append(f"  period: {period['start']} .. {period['end']}")
-    for report in summary.get("reports", []):
-        for name, metric in sorted(report.get("metrics", {}).items()):
-            if metric.get("state") == "present":
-                unit = f" {metric['unit']}" if metric.get("unit") else ""
-                lines.append(f"  {report['definition_id']}.{name}: {metric['value']}{unit}")
+        for place, prepared in (("local", evidence["local_inputs"]), ("server", check["inputs"])):
+            lines.append(
+                f"    {place} market data: {prepared['data_digest'][:12]} "
+                f"(prepared {moment(prepared['as_of'])})"
+            )
+        lines.append(data_relation_line(evidence["local_inputs"], check["inputs"], indent="    "))
+    else:
+        inputs = local_store.read_run_inputs(root, digest)
+        if inputs is not None and isinstance(inputs.get("data_digest"), str):
+            prepared = moment(str(inputs.get("as_of", "?")))
+            lines.append(f"    market data: {inputs['data_digest'][:12]} (prepared {prepared})")
+    if summary is None:
+        lines.append("    (no run summary published)")
+    else:
+        lines.extend(full_performance_lines(summary, indent="    "))
     return lines
 
 

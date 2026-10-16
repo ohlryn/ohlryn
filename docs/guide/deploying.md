@@ -82,18 +82,45 @@ completions and a bounded set of progress messages are written as new lines.
 Other tools' own output (git, uv, the installed package list) is shown only with
 `build-candidate --verbose`, together with lasting per-instrument and
 per-timeframe detail; each verbose line starts with the seconds into its stage.
-The completed output shows how long the build took, the short candidate digest,
-local and server data file counts with short fingerprints and whether their
-difference is expected (each side refreshes its own copy; the backtest read
-only the local data) or worth checking (the two sides prepared different
-files), the backtest period with its length in days, the period return, CAGR,
-MDD and trade count to two decimals marked as a verification run rather than a
-performance evaluation, the not-deployed status, and the next commands.
-`--verbose` prints full digests, the provider's full version and every metric.
-`deploy apply` is shown as the next command and `deploy plan` as an optional
-preview. A failure names its stage and then, each on its own line, its cause,
-that no running bot changed, and what to do next; a failed candidate is neither
-sealed nor deployed.
+Each finished stage says how long it took and what it reused or did afresh:
+whether the engine wheel was reused from the store, built for a commit new to
+the store, or built from an editable checkout (rebuilt every build); whether
+the local check environment was reused or installed; how many local files were
+checked (nothing is downloaded); whether the verified local run was reused or
+the backtest ran; and whether the server check environment was reused or
+installed, with the server's file counts and any inputs seeded from local.
+The completed output leads with the verdict -- ready and not deployed, how
+long the build took and the short candidate digest -- then the candidate's
+verification backtest as one table (period, days, trades, return, CAGR, MDD),
+marked as a check rather than a forecast, then the next commands: `deploy
+apply`, and `deploy plan` as an optional preview. A data line appears only when
+the local and server sides prepared different file sets; their fingerprints
+differing is normal, since each side refreshes its own copy and the backtest
+read only the local data. `--verbose` adds the full candidate and capsule
+digests, both data fingerprints and how they relate, the provider's full
+version and every metric. A failure names its stage and then, each on its own
+line, its cause, that no running bot changed, and what to do next; a failed
+candidate is neither sealed nor deployed.
+
+Numbers read the same way in `build-candidate` and `deploy` output: counts
+with thousands separated (`7,944`), percentages to two decimals (`79.63%`),
+digests to their first 12 characters unless `--verbose`, and times to the
+minute in UTC (`2026-10-16 21:32 UTC`). A period return of 1,000% or more is
+shown as the ending equity's multiple of the starting equity, since seven
+digits of percentage are not read at a glance: `2,074,086.58%` reads
+`20,742x`, and a note under the table says what `x` means.
+
+Every build that began a stage leaves a record in the candidate store's
+`build-records/<UTC time>-<bot>-<id>.json`: each stage's seconds and what it
+reused, with the candidate digest, or for a failed build the stage, cause and
+seconds it failed at. A record is never part of a candidate or capsule digest,
+and one that cannot be written prints a note without changing the build's
+result. To see where the latest build spent its time:
+
+```bash
+ls -t <candidate_root>/build-records | head -1
+jq '.stages[] | {name, seconds, outcome}' <candidate_root>/build-records/<record>.json
+```
 
 To update the engine for future candidates, upgrade the installed CLI and
 build a new candidate. An existing candidate keeps its sealed engine and
@@ -477,15 +504,30 @@ backtest, change a unit or registry, or write a receipt. If no candidate digest
 is supplied, the current project's candidate match and exact rollout steps are
 unknown; the output says that a build or candidate selection is needed. A
 registry read failure is shown as unknown, never as a first deployment.
-With a selected candidate, plan shows, section by section, the currently active
-candidate and the new one, engine, strategy source, dependency and document
-changes, the previous and new period/CAGR/MDD/trade count, and local and server
-data fingerprints. The default view shows only the target service, the number
+With a selected candidate, plan reviews it against the active one. One table
+puts the two verification backtests side by side -- period, days, trades,
+return, CAGR and MDD -- and its title says whether they cover the same period;
+when they do not, it says the comparison is not like-for-like, since those
+numbers then measure more than the strategy change. Below the table is what
+changed: the engine revisions with their commit titles, newest first, when this
+CLI's editable Git checkout holds both commits (otherwise the revisions alone;
+nothing is fetched); the changed strategy source files; packages whose version
+changed, as `name old -> new`; the first changed fields of the bot document;
+other changed documents; and, when the periods differ, how far each end moved.
+What was verified is said once: a local backtest, a server install and import
+check, no server backtest, and that the server's own data normally differs from
+the local copy. Data detail appears only when the two sides prepared different
+file sets. A first deployment, or the active candidate again, shows the new
+candidate alone. An active candidate that cannot be read -- an unreachable
+registry, or one this store no longer holds -- is said in a `cannot compare`
+line before the new candidate is shown alone, and a review that cannot be
+rendered falls back to the new candidate alone and then to one line; it never
+fails the command. The default view also shows the target service, the number
 of managed environment files and rollout steps, and the execution flow.
-`--verbose` adds the full performance, changed fields and step names, and
-`--show-commands` the actual commands. Plan is read-only and apply rechecks
-target state. If the backtest periods differ, it says so; those metrics do not
-measure only the strategy change.
+`--verbose` adds every changed field and commit title, each candidate's full
+digest, evidence, data fingerprints and metrics, and the step names;
+`--show-commands` adds the actual commands. Plan is read-only and apply
+rechecks target state.
 
 ```bash
 ohlryn deploy plan --deploy deploy.toml --bot bot_a
@@ -502,9 +544,11 @@ In scripts, supply `--yes`; without a terminal or `--yes`, it exits before
 deployment. `--yes` skips only that question. Right after confirmation it
 reads target state again and stops if it changed during review. Execution is
 reported in stages -- shipping and verifying the release, activating the
-candidate, installing the service, restarting and checking status -- and on
-completion it prints the active candidate and the receipt path. A previous
-`plan` is not a saved execution.
+candidate, installing the service, restarting and checking status. On
+completion it sums up the deploy: the bot, the previous and new candidate and
+the total time; how the bot started; its startup warnings counted by kind; the
+three slowest steps; and the command that undoes it -- then the receipt path. A
+previous `plan` is not a saved execution.
 
 ```bash
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>

@@ -70,6 +70,8 @@ def _default_deploy_path(start: Path | None = None) -> Path:
 if TYPE_CHECKING:  # pragma: no cover - import shape, not behaviour
     from collections.abc import Callable, Iterable
 
+    from ohlryn.application.live.candidate_progress import CandidateProgress
+    from ohlryn.application.live.deploy import BotDeployment
     from ohlryn.application.live.rollout import DeployPlan, StartupWarning
     from ohlryn.application.live.runner import AttachedService, LiveApplication
 
@@ -2264,12 +2266,6 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
     return run_deploy_command(args)
 
 
-def _shown_digest(digest: str | None, *, verbose: bool) -> str | None:
-    """Twelve characters to read by; the whole digest with --verbose."""
-
-    return digest if verbose or digest is None else digest[:12]
-
-
 def _active_remote_candidate(entry: object) -> str | None:
     """Validate enough registry shape to distinguish absent from unknown state."""
 
@@ -2328,6 +2324,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
     from ohlryn.application.live.deploy_receipt import candidate_review_lines
     from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.application.live.operator_summary import short_digest
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import build_deploy_plan
     from ohlryn.deployment import local_store
@@ -2364,7 +2361,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
         try:
             candidate = local_store.read_candidate(bot.candidate_root, args.candidate)
             print(
-                f"Candidate: {_shown_digest(candidate['digest'], verbose=args.verbose)} "
+                f"Candidate: {short_digest(candidate['digest'], verbose=args.verbose)} "
                 "(stored locally)"
             )
         except (OSError, UnicodeError, ValueError) as exc:
@@ -2382,7 +2379,7 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             print(f"Active candidate: unknown (remote read failed: {exc})")
         else:
-            shown = _shown_digest(active, verbose=args.verbose)
+            shown = short_digest(active, verbose=args.verbose)
             print(f"Active candidate: {shown or 'none (first deployment)'}")
             stale = _stale_pending_line(entry)
             if stale is not None:
@@ -2493,7 +2490,11 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     import subprocess
 
     from ohlryn.application.live.deploy import check_deployments, load_deploy_manifest
-    from ohlryn.application.live.deploy_progress import DeployProgress
+    from ohlryn.application.live.deploy_progress import (
+        DeployProgress,
+        deploy_summary_lines,
+        startup_warning_lines,
+    )
     from ohlryn.application.live.deploy_receipt import (
         candidate_review_lines,
         create_deploy_receipt,
@@ -2501,12 +2502,14 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         upload_deploy_receipt,
     )
     from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.application.live.operator_summary import short_digest
     from ohlryn.application.live.remote_materialize import read_remote_registry_entry
     from ohlryn.application.live.rollout import (
         VERIFY_STARTED_LABEL,
         build_deploy_plan,
         deploy_failure_effect,
         startup_warnings,
+        way_back,
     )
 
     _route_diagnostics_to_stderr()
@@ -2556,8 +2559,8 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     comparison = candidate_review_lines(manifest, plan, verbose=args.verbose)
 
     print(f"Deployment review: {plan.bot} -> {plan.server}")
-    new = _shown_digest(plan.candidate_digest, verbose=args.verbose)
-    shown_active = _shown_digest(active, verbose=args.verbose)
+    new = short_digest(plan.candidate_digest, verbose=args.verbose)
+    shown_active = short_digest(active, verbose=args.verbose)
     print(f"Active candidate: {shown_active or 'none (first deployment)'}")
     print(f"New candidate: {new}")
     stale = _stale_pending_line(entry)
@@ -2702,7 +2705,8 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                 print(f"Receipt: {receipt_path}", file=sys.stderr)
                 return 2
     progress.finish()
-    _print_startup_warnings(warnings)
+    for line in startup_warning_lines(receipt.get("startup_warnings", [])):
+        print(line)
     receipt["status"] = "deployed"
     try:
         save_deploy_receipt(receipt_path, receipt)
@@ -2730,11 +2734,19 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
-    elapsed = progress.total_elapsed()
-    if plan.reapply:
-        print(f"Reapplied: {plan.bot} -> {new} (registry unchanged) · {elapsed}")
-    else:
-        print(f"Deployment complete: {plan.bot} -> {new} · {elapsed}")
+    # The deploy has succeeded; a summary that cannot be rendered must not
+    # make it look otherwise.
+    try:
+        summary = deploy_summary_lines(
+            plan,
+            receipt,
+            previous_candidate=active,
+            elapsed=progress.total_elapsed(),
+            way_back=way_back(plan, manifest=args.manifest, previous_candidate=active),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        summary = [f"Deployment complete: {plan.bot} -> {new} (summary unavailable: {exc})"]
+    print("\n".join(summary))
     print(f"Receipt: {receipt_path}")
     if warnings and args.strict:
         print(
@@ -2744,35 +2756,6 @@ def run_deploy_command(args: argparse.Namespace) -> int:
         )
         return 3
     return 0
-
-
-#: How a deploy names each kind of startup warning it reads back.
-_STARTUP_WARNING_TITLES = {
-    "unowned_venue_orders": "Venue orders this run does not own",
-    "position_disagreement": "Ledger and venue disagree",
-    "other": "Other warnings and errors",
-}
-
-
-def _print_startup_warnings(warnings: Iterable[StartupWarning]) -> None:
-    """Show what the restarted bot warned about while it started, grouped by kind.
-
-    The two that explain a stuck account -- orders the run will never act on,
-    and a ledger the venue does not agree with -- come first and under their
-    own names, so they are not read past among the rest.
-    """
-
-    warnings = tuple(warnings)
-    if not warnings:
-        print("Startup warnings: none")
-        return
-    print(f"Startup warnings ({len(warnings)}):")
-    for kind, title in _STARTUP_WARNING_TITLES.items():
-        lines = [warning.line for warning in warnings if warning.kind == kind]
-        if lines:
-            print(f"  {title}:")
-            for line in lines:
-                print(f"    {line}")
 
 
 def run_rollback_command(args: argparse.Namespace) -> int:
@@ -2917,7 +2900,7 @@ def run_rollback_command(args: argparse.Namespace) -> int:
 
 
 def run_build_candidate_command(args: argparse.Namespace) -> int:
-    """Build, verify and seal one candidate; print its digests and summary."""
+    """Build, verify and seal one candidate; print the verdict, its backtest and what next."""
 
     import subprocess
 
@@ -2925,13 +2908,16 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.candidate_progress import CandidateProgress
     from ohlryn.application.live.deploy import load_deploy_manifest
     from ohlryn.application.live.operator_summary import (
-        compact_performance_lines,
+        data_needs_a_look,
         data_relation_line,
         full_performance_lines,
+        performance_table,
+        short_digest,
     )
 
     _route_diagnostics_to_stderr()
     progress = CandidateProgress(args.bot, verbose=args.verbose)
+    bot = None
     try:
         manifest = load_deploy_manifest(args.manifest)
         bot = manifest.bot(args.bot)
@@ -2957,36 +2943,42 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
                 (line for line in reversed(error_lines.splitlines()) if line.strip()), reason
             )
         progress.fail(progress.stage or 1, "server" if progress.stage == 4 else "local", reason)
+        _keep_build_record(bot, progress, None)
         return 2
     except _live_boundary_errors() as exc:
         progress.fail(progress.stage or 1, "server" if progress.stage == 4 else "local", str(exc))
+        _keep_build_record(bot, progress, None)
         return 2
+    _keep_build_record(bot, progress, built.candidate_digest)
 
-    print(f"\nCandidate ready (not deployed) · built in {progress.total_elapsed()}")
-    print(f"  Candidate: {_shown_digest(built.candidate_digest, verbose=args.verbose)}")
-    print(f"  Capsule: {_shown_digest(built.capsule_digest, verbose=args.verbose)}")
-    print("Market data:")
-    if built.local_inputs is not None:
-        local = built.local_inputs
-        digest = _shown_digest(local["data_digest"], verbose=args.verbose)
-        print(f"  Local: {len(local['files'])} files · {digest}")
-    if built.server_inputs is not None:
-        remote = built.server_inputs
-        digest = _shown_digest(remote["data_digest"], verbose=args.verbose)
-        print(f"  Server: {len(remote['files'])} files · {digest}")
-        if built.local_inputs is not None:
-            print(data_relation_line(built.local_inputs, remote, indent="  "))
+    print(
+        f"\nCandidate ready (not deployed) · built in {progress.total_elapsed()} · "
+        f"{short_digest(built.candidate_digest, verbose=args.verbose)}"
+    )
     backend = built.summary.get("backend")
     if backend is None:
-        print("Local backtest:")
+        print("Verification backtest (local; a check, not a forecast):")
     else:
         # A provider's local build tag is in --verbose; the release is what
         # tells one provider from another at a glance.
         version = backend["version"] if args.verbose else backend["version"].split("+", 1)[0]
-        print(f"Local backtest ({backend['name']} {version}):")
-    for line in compact_performance_lines(built.summary, indent="  "):
+        print(
+            f"Verification backtest (local, {backend['name']} {version}; a check, not a forecast):"
+        )
+    for line in performance_table([(None, built.summary)]):
         print(line)
+    local, remote = built.local_inputs, built.server_inputs
+    if local is not None and remote is not None and data_needs_a_look(local, remote):
+        print(data_relation_line(local, remote, indent="  "))
     if args.verbose:
+        print(f"Candidate: {built.candidate_digest}")
+        print(f"Capsule: {built.capsule_digest}")
+        print("Market data:")
+        for place, inputs in (("Local", local), ("Server", remote)):
+            if inputs is not None:
+                print(f"  {place}: {len(inputs['files'])} files · {inputs['data_digest']}")
+        if local is not None and remote is not None:
+            print(data_relation_line(local, remote, indent="  "))
         print("Full report metrics:")
         for line in full_performance_lines(built.summary):
             print(line)
@@ -2996,6 +2988,23 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
     plan_command = f"ohlryn deploy plan --deploy {args.manifest} --bot {args.bot}"
     print(f"Optional preview: {plan_command} --candidate {built.candidate_digest}")
     return 0
+
+
+def _keep_build_record(
+    bot: BotDeployment | None, progress: CandidateProgress, candidate_digest: str | None
+) -> None:
+    """Write the build's stage record into its candidate store; never fail the build."""
+
+    from ohlryn.deployment import local_store
+
+    if bot is None or bot.candidate_root is None:
+        return
+    if not progress.started:
+        return  # Refused before any stage began: nothing was timed or touched.
+    try:
+        local_store.publish_build_record(bot.candidate_root, progress.record(candidate_digest))
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"build record not kept: {exc}", file=sys.stderr)
 
 
 def run_candidate_data_command(args: argparse.Namespace) -> int:

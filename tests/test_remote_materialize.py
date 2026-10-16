@@ -572,7 +572,7 @@ def test_read_remote_registry_entry_distinguishes_missing_from_unreadable(
 ) -> None:
     """A registry file that does not exist yet and one that exists but can't
     be read (permission denied, an I/O error) must not collapse into the same
-    ``None`` -- a caller like ``candidate_comparison`` needs the second case
+    ``None`` -- a caller like ``candidate_review_lines`` needs the second case
     to raise, not silently agree with "nothing deployed yet".
 
     Runs the real embedded shell script locally via ``sh -c`` against a real

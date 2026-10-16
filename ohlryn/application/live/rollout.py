@@ -1655,37 +1655,38 @@ def startup_failure_guidance(
         f"read why on {plan.server} with: sudo journalctl -u {plan.unit_name} -n 200",
         f"the unit it replaced is kept at {(UNIT_DIRECTORY / plan.unit_name).as_posix()}.before",
     ]
+    return (*lines, way_back(plan, manifest=manifest, previous_candidate=previous_candidate))
+
+
+def way_back(plan: DeployPlan, *, manifest: Path, previous_candidate: str | None) -> str:
+    """How to undo this deploy: the previous candidate, the replaced unit, or a stop."""
+
     if plan.reapply:
         # The candidate did not change; what did is the unit and its
         # environment, so the way back is the unit this one replaced.
         unit = (UNIT_DIRECTORY / plan.unit_name).as_posix()
-        lines.append(
+        return (
             f"go back to the unit it replaced on {plan.server} with: "
             f"sudo install -m 0644 -- {unit}.before {unit} && sudo systemctl daemon-reload && "
             f"sudo systemctl restart {plan.unit_name}"
         )
-    elif previous_candidate is not None and previous_candidate != plan.candidate_digest:
-        lines.append(
-            "go back to the previous candidate with: "
-            + shlex.join(
-                (
-                    "ohlryn",
-                    "rollback",
-                    "--deploy",
-                    str(manifest),
-                    "--bot",
-                    plan.bot,
-                    "--to",
-                    previous_candidate,
-                )
+    if previous_candidate is not None and previous_candidate != plan.candidate_digest:
+        return "go back to the previous candidate with: " + shlex.join(
+            (
+                "ohlryn",
+                "rollback",
+                "--deploy",
+                str(manifest),
+                "--bot",
+                plan.bot,
+                "--to",
+                previous_candidate,
             )
         )
-    else:
-        lines.append(
-            f"there is no previous candidate to go back to; stop it on {plan.server} with: "
-            f"sudo systemctl stop {plan.unit_name}"
-        )
-    return tuple(lines)
+    return (
+        f"there is no previous candidate to go back to; stop it on {plan.server} with: "
+        f"sudo systemctl stop {plan.unit_name}"
+    )
 
 
 def deploy_failure_effect(
@@ -1876,4 +1877,5 @@ __all__ = [
     "render_unit",
     "startup_failure_guidance",
     "startup_warnings",
+    "way_back",
 ]

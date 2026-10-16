@@ -22,6 +22,8 @@ Layout under one ``root``::
                                             while something still references it
     verify-runtime/                     the managed runtime root local runs execute
                                             in, reused across builds (a cache)
+    build-records/<stamp>-<bot>-<id>.json  one per build-candidate run: each stage's
+                                            seconds and what it reused; never in a digest
 """
 
 from __future__ import annotations
@@ -30,6 +32,7 @@ import fcntl
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import zipfile
@@ -53,6 +56,7 @@ __all__ = [
     "publish_candidate",
     "publish_capsule",
     "publish_engine_build",
+    "publish_build_record",
     "publish_engine_wheel",
     "publish_run_artifact",
     "publish_run_inputs",
@@ -332,6 +336,21 @@ def publish_run_inputs(root: Path, candidate_digest: str, inputs: dict[str, Any]
         raise ValueError("candidate run inputs have an invalid data digest")
     contents = (json.dumps(inputs, indent=2, sort_keys=True) + "\n").encode()
     return _publish_bytes(run_inputs_path(root, candidate_digest), contents)
+
+
+def publish_build_record(root: Path, record: dict[str, Any]) -> Path:
+    """Keep one build's stage times and reuse beside -- never inside -- what it built.
+
+    Named by when it was written, so a listing reads in order. Nothing reads a
+    record back to decide anything, so one that cannot be written costs the
+    record, not the build.
+    """
+
+    bot = re.sub(r"[^A-Za-z0-9_.-]", "_", str(record.get("bot", "bot")))
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    contents = (json.dumps(record, indent=2, sort_keys=True) + "\n").encode()
+    destination = root / "build-records" / f"{stamp}-{bot}-{uuid4().hex[:8]}.json"
+    return _publish_bytes(destination, contents)
 
 
 def publish_run_artifact(root: Path, candidate_digest: str, run_directory: Path) -> Path:

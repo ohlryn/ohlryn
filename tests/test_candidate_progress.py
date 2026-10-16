@@ -73,8 +73,7 @@ def test_tty_clears_temporary_detail_and_keeps_finished_stage():
     assert "\r" in output.getvalue()
     assert "\x1b[1A" in output.getvalue()
     assert "[3/5] Run local backtest" in output.getvalue()
-    assert "Done · Local backtest verified" in output.getvalue()
-    assert "elapsed" in output.getvalue().splitlines()[-1]
+    assert "Done in 0s · Local backtest verified" in output.getvalue()
 
 
 @pytest.mark.parametrize("tty", [True, False])
@@ -170,8 +169,8 @@ def test_streamed_child_passes_diagnostics_to_temporary_display():
     assert logs == ["Building wheel...\n"]
 
 
-def test_compact_performance_marks_unavailable_metric_without_inventing_zero():
-    from ohlryn.application.live.operator_summary import compact_performance_lines
+def test_the_table_marks_an_unavailable_metric_without_inventing_zero():
+    from ohlryn.application.live.operator_summary import performance_table
 
     summary = {
         "reports": [
@@ -184,40 +183,42 @@ def test_compact_performance_marks_unavailable_metric_without_inventing_zero():
             }
         ]
     }
-    assert compact_performance_lines(summary) == [
-        "Performance: CAGR n/a  |  MDD n/a (no equity)  |  Trades 0",
-        "(a verification run over this period, not a performance evaluation)",
+    assert performance_table([(None, summary)], indent="") == [
+        "Period  Days  Trades  Return  CAGR  MDD",
+        "n/a      n/a       0     n/a   n/a  n/a",
+        "MDD n/a: no equity",
     ]
+    assert performance_table([(None, None)], indent="")[1] == "(no saved run summary)"
 
 
-def test_compact_performance_reads_two_decimals_a_period_in_days_and_its_return():
-    from ohlryn.application.live.operator_summary import compact_performance_lines
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (27.1049, "27.10%"),
+        (-27.4026149061, "-27.40%"),
+        (999.994, "999.99%"),
+        (1_000.0, "11.0x"),
+        (9_800.0, "99.0x"),
+        (2_074_086.58, "20,742x"),
+    ],
+)
+def test_a_return_reads_in_percent_until_it_is_a_multiple(value, expected):
+    from ohlryn.application.live.operator_summary import total_return
 
-    def present(value, unit):
-        return {"state": "present", "value": value, "unit": unit}
+    assert total_return(value) == expected
 
-    summary = {
-        "period": {"start": "2026-05-15T00:00:00+00:00", "end": "2026-10-12T00:00:00+00:00"},
-        "reports": [
-            {
-                "definition_id": "growth-profile",
-                "metrics": {"cagr": present(79.6309948027, "percent")},
-            },
-            {
-                "definition_id": "generic-summary",
-                "metrics": {
-                    "roi": present(27.1049, "percent"),
-                    "mtm_mdd": present(-27.4026149061, "percent"),
-                    "trade_count": present(518, "count"),
-                },
-            },
-        ],
-    }
-    assert compact_performance_lines(summary, indent="  ") == [
-        "  Period: 2026-05-15 to 2026-10-12 (150 days)",
-        "  Performance: Return 27.10%  |  CAGR 79.63%  |  MDD -27.40%  |  Trades 518",
-        "  (a verification run over this period, not a performance evaluation)",
-    ]
+
+def test_numbers_digests_and_moments_read_the_same_everywhere():
+    from ohlryn.application.live.operator_summary import count, moment, percent, short_digest
+
+    assert count(7944) == "7,944"
+    assert percent(1234.5) == "1,234.50%"
+    assert short_digest("0f665c8b1e651bc3e2d5") == "0f665c8b1e65"
+    assert short_digest("0f665c8b1e651bc3e2d5", verbose=True) == "0f665c8b1e651bc3e2d5"
+    assert moment("2026-10-16T21:32:47.349163+00:00") == "2026-10-16 21:32 UTC"
+    assert moment("2026-10-16T21:38:22Z") == "2026-10-16 21:38 UTC"
+    assert moment("2026-10-17T06:38:22+09:00") == "2026-10-16 21:38 UTC"
+    assert moment("not a time") == "not a time"
 
 
 @pytest.mark.parametrize(
@@ -258,59 +259,94 @@ def test_streamed_child_non_utf8_stderr_does_not_stall():
     assert "�" in result.stderr
 
 
-def test_cli_completion_shows_key_metrics_data_and_next_plan(tmp_path, monkeypatch, capsys):
+def _summary(cagr, mdd, trades):
+    return {
+        "period": {"start": "2026-05-15T00:00:00+00:00", "end": "2026-10-12T00:00:00+00:00"},
+        "reports": [
+            {
+                "definition_id": "growth-profile",
+                "definition_version": 1,
+                "metrics": {"cagr": {"unit": "percent", "state": "present", "value": cagr}},
+            },
+            {
+                "definition_id": "generic-summary",
+                "definition_version": 1,
+                "metrics": {
+                    "mtm_mdd": {"unit": "percent", "state": "present", "value": mdd},
+                    "trade_count": {"unit": "count", "state": "present", "value": trades},
+                },
+            },
+        ],
+    }
+
+
+def test_cli_completion_leads_with_the_verdict_then_the_backtest_then_what_next(
+    tmp_path, monkeypatch, capsys
+):
     from ohlryn.application.live.build_candidate import BuiltCandidate
     from ohlryn.cli import main
 
-    bot = SimpleNamespace(is_local=True, candidate_root=tmp_path)
-    manifest = SimpleNamespace(bot=lambda _name: bot)
+    bot = SimpleNamespace(is_local=False, server="prod", candidate_root=tmp_path)
+    manifest = SimpleNamespace(bot=lambda _name: bot, server=lambda _name: object())
     monkeypatch.setattr(
         "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
     )
-    monkeypatch.setattr(
-        "ohlryn.application.live.build_candidate.build_candidate_for_bot",
-        lambda _bot, *, server, progress, **_options: BuiltCandidate(
-            "capsule-digest",
-            "candidate-digest",
-            {
-                "reports": [
-                    {
-                        "definition_id": "growth-profile",
-                        "definition_version": 1,
-                        "metrics": {"cagr": {"unit": "percent", "state": "present", "value": 12}},
-                    },
-                    {
-                        "definition_id": "generic-summary",
-                        "definition_version": 1,
-                        "metrics": {
-                            "mtm_mdd": {"unit": "percent", "state": "present", "value": -8},
-                            "trade_count": {"unit": "count", "state": "present", "value": 42},
-                        },
-                    },
-                ]
-            },
-            {"data_digest": "local-digest", "files": {"one": "abc"}},
-        ),
-    )
-    argv = ["build-candidate", "--deploy", str(tmp_path / "deploy.toml"), "--bot", "demo"]
+    local = {"data_digest": "local-digest", "files": {"one": "abc", "two": "def"}}
+    server_inputs = {"data_digest": "server-digest", "files": {"one": "abc", "two": "xyz"}}
+
+    def build(_bot, *, server, progress, **_options):
+        progress.start(1, "Checking target environment")
+        progress.done(1, "engine wheel reused", engine_wheel="reused")
+        return BuiltCandidate(
+            "capsule-digest", "candidate-digest", _summary(12, -8, 1234), local, server_inputs
+        )
+
+    monkeypatch.setattr("ohlryn.application.live.build_candidate.build_candidate_for_bot", build)
+    manifest_path = tmp_path / "deploy.toml"
+    argv = ["build-candidate", "--deploy", str(manifest_path), "--bot", "demo"]
     assert main(argv) == 0
-    captured = capsys.readouterr()
-    assert "Candidate ready (not deployed) · built in " in captured.out
-    assert "Candidate: candidate-di\n" in captured.out
-    assert "--candidate candidate-digest" in captured.out
-    assert "Local: 1 files · local-diges" in captured.out
-    assert "CAGR 12%  |  MDD -8%  |  Trades 42" in captured.out
-    assert "not deployed" in captured.out
-    assert "deploy plan" in captured.out
-    assert "Next: ohlryn deploy apply" in captured.out
-    assert "Optional preview: ohlryn deploy plan" in captured.out
-    assert "report growth-profile" not in captured.out
-    assert "ohlryn-progress:" not in captured.out
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[1].startswith("Candidate ready (not deployed) · built in ")
+    assert lines[1].endswith(" · candidate-di")
+    assert lines[2:] == [
+        "Verification backtest (local; a check, not a forecast):",
+        "  Period                    Days  Trades  Return    CAGR     MDD",
+        "  2026-05-15 -> 2026-10-12   150   1,234     n/a  12.00%  -8.00%",
+        f"Next: ohlryn deploy apply --deploy {manifest_path} --bot demo "
+        "--candidate candidate-digest",
+        f"Optional preview: ohlryn deploy plan --deploy {manifest_path} --bot demo "
+        "--candidate candidate-digest",
+    ]
 
     assert main([*argv, "--verbose"]) == 0
     verbose = capsys.readouterr().out
+    assert "Candidate: candidate-digest\n" in verbose
+    assert "Capsule: capsule-digest\n" in verbose
+    assert "  Local: 2 files · local-digest\n" in verbose
+    assert "  Normal: 1 of 2 files differ" in verbose
     assert "Full report metrics:" in verbose
     assert "cagr: 12 percent" in verbose
+
+    # Files that exist on one side only are worth a look by default.
+    server_inputs = {"data_digest": "server-digest", "files": {"one": "abc"}}
+    assert main(argv) == 0
+    assert "  Check: 1 of 2 files exist on only one side" in capsys.readouterr().out
+
+    records = sorted((tmp_path / "build-records").iterdir())
+    assert len(records) == 3
+    record = json.loads(records[0].read_text())
+    assert record["kind"] == "candidate-build-record"
+    assert record["status"] == "succeeded"
+    assert record["candidate_digest"] == "candidate-digest"
+    assert record["stages"] == [
+        {
+            "stage": 1,
+            "name": "Prepare capsules",
+            "seconds": record["stages"][0]["seconds"],
+            "detail": "engine wheel reused",
+            "outcome": {"engine_wheel": "reused"},
+        }
+    ]
 
 
 def test_cli_failure_names_stage_and_refuses_seal(tmp_path, monkeypatch, capsys):
@@ -335,3 +371,35 @@ def test_cli_failure_names_stage_and_refuses_seal(tmp_path, monkeypatch, capsys)
     assert "  Cause: BTC/USDT 1h: missing candle" in captured.err
     assert "nothing was deployed" in captured.err
     assert "candidate candidate-digest" not in captured.out
+    (record,) = (tmp_path / "build-records").iterdir()
+    failed = json.loads(record.read_text())
+    assert (failed["status"], failed["candidate_digest"]) == ("failed", None)
+    assert failed["failure"]["stage"] == 3
+    assert failed["failure"]["reason"] == "BTC/USDT 1h: missing candle"
+
+
+def test_a_build_record_that_cannot_be_written_does_not_fail_the_build(
+    tmp_path, monkeypatch, capsys
+):
+    from ohlryn.application.live.build_candidate import BuiltCandidate
+    from ohlryn.cli import main
+
+    bot = SimpleNamespace(is_local=True, candidate_root=tmp_path)
+    manifest = SimpleNamespace(bot=lambda _name: bot)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy.load_deploy_manifest", lambda _path: manifest
+    )
+
+    def build(_bot, *, progress, **_options):
+        progress.start(1, "Checking target environment")
+        return BuiltCandidate("capsule", "candidate", _summary(1, -1, 1))
+
+    monkeypatch.setattr("ohlryn.application.live.build_candidate.build_candidate_for_bot", build)
+    # A file where the record directory belongs: the record cannot be written.
+    (tmp_path / "build-records").write_text("not a directory")
+
+    argv = ["build-candidate", "--deploy", str(tmp_path / "deploy.toml"), "--bot", "demo"]
+    assert main(argv) == 0
+    captured = capsys.readouterr()
+    assert "build record not kept:" in captured.err
+    assert "Candidate ready (not deployed)" in captured.out

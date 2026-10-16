@@ -33,6 +33,7 @@ from ohlryn.application.live.candidate_data import (
 from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
 from ohlryn.application.live.deploy import BotDeployment, ServerSettings
 from ohlryn.application.live.errors import LiveConfigError
+from ohlryn.application.live.operator_summary import count
 from ohlryn.application.live.remote_materialize import (
     probe_target_over_ssh,
     verify_capsule_over_ssh,
@@ -183,7 +184,9 @@ def _build_candidate_for_bot(
         # to a helper of its own would be deleted before that read happens.
         project = find_project(bot.repository)
         if project is None:
-            engine = _resolve_project_engine(bot.repository, scratch / "engine", candidate_root)
+            engine, engine_wheel = _resolve_project_engine(
+                bot.repository, scratch / "engine", candidate_root
+            )
             dependency_project = bot.repository
             extra_documents: dict[str, bytes] = {}
         else:
@@ -192,9 +195,13 @@ def _build_candidate_for_bot(
             else:
                 print("candidate: resolving the installed engine", file=sys.stderr, flush=True)
             if engine_source is None:
-                engine, source = _resolve_installed_engine(scratch / "engine", candidate_root)
+                engine, source, engine_wheel = _resolve_installed_engine(
+                    scratch / "engine", candidate_root
+                )
             else:
-                engine = _resolve_source_engine(engine_source, scratch / "engine", candidate_root)
+                engine, engine_wheel = _resolve_source_engine(
+                    engine_source, scratch / "engine", candidate_root
+                )
                 source = engine_source
             if source.startswith("file:"):
                 source = local_store.publish_engine_wheel(candidate_root, engine).as_uri()
@@ -250,16 +257,23 @@ def _build_candidate_for_bot(
             require_same_code(capsule, execution)
             execution_directory = local_store.publish_capsule(candidate_root, staged_local)
 
-        materialize_capsule(
+        materialized = materialize_capsule(
             execution_directory,
             verify_root,
             expected_digest=execution["digest"],
             show_install_details=progress is None or progress.verbose,
         )
+        local_environment = "reused" if materialized.get("dependency_cache_hit") else "installed"
         release = verify_root / "releases" / execution["digest"]
         frozen_data = scratch / "data"
         if progress:
-            progress.done(1, "Target environment checked; capsules prepared")
+            progress.done(
+                1,
+                f"engine {engine.git_ref[:12]} {_ENGINE_WHEEL[engine_wheel]}; "
+                f"local check environment {local_environment}",
+                engine_wheel=engine_wheel,
+                local_environment=local_environment,
+            )
             progress.start(2, "Checking existing local inputs (no download)")
         data_command = [
             str(release / "bin" / "ohlryn"),
@@ -292,7 +306,14 @@ def _build_candidate_for_bot(
         verify_market_inputs(inputs)
         seedable = read_seedable(frozen_data)
         if progress:
-            progress.done(2, f"{len(inputs['files'])} existing, no download")
+            files = len(inputs["files"])
+            progress.done(
+                2,
+                f"{count(files)} local {'file' if files == 1 else 'files'} checked; "
+                "nothing downloaded",
+                files=files,
+                downloaded=0,
+            )
             progress.start(3, "Checking local performance run")
         if provider is not None:
             # A native build is not part of the capsule identity, so an earlier
@@ -306,11 +327,11 @@ def _build_candidate_for_bot(
                 summary = local_store.read_run_summary(candidate_root, existing["digest"])
                 assert summary is not None
                 if progress:
-                    progress.done(3, "Reused verified local run")
+                    progress.done(3, _LOCAL_RUN["reused"], local_run="reused")
                     progress.start(4, "Local target")
                     progress.done(4, "Local target; no server verification")
                     progress.start(5, "Using sealed candidate")
-                    progress.done(5, "Existing candidate verified")
+                    progress.done(5, "Existing candidate reused; nothing new sealed", sealed=False)
                 return BuiltCandidate(capsule["digest"], existing["digest"], summary, inputs)
         else:
             existing = local_store.find_local_performance_run(
@@ -363,10 +384,13 @@ def _build_candidate_for_bot(
             inputs = existing["verification"]["local_inputs"]
 
         if progress:
-            progress.done(
-                3,
-                "Reused verified local run" if existing is not None else "Local backtest verified",
-            )
+            if existing is not None:
+                local_run = "reused"
+            elif provider is not None:
+                local_run = "ran-native"
+            else:
+                local_run = "ran"
+            progress.done(3, _LOCAL_RUN[local_run], local_run=local_run)
             progress.start(4, "Verify target (no live change)" if server else "Local target")
 
         verification = None
@@ -382,7 +406,10 @@ def _build_candidate_for_bot(
                 verify_kwargs["universe_membership"] = UNIVERSE_MEMBERSHIP_DOCUMENT
             if progress:
                 verify_kwargs["progress"] = progress
-            check = verify_capsule_over_ssh(server, capsule_directory, **verify_kwargs)
+            server_outcome: dict[str, Any] = {}
+            check = verify_capsule_over_ssh(
+                server, capsule_directory, outcome=server_outcome, **verify_kwargs
+            )
             verification = {
                 "mode": "local-performance-target-smoke",
                 "execution_capsule": execution,
@@ -390,15 +417,23 @@ def _build_candidate_for_bot(
                 "target_check": check,
             }
         if progress:
-            detail = (
-                "Server data and strategy imports verified"
-                if server
-                else "Local target; no server verification"
-            )
-            if server and progress.counts:
-                counts = ", ".join(f"{count} {name}" for name, count in progress.counts.items())
-                detail = f"{detail}; {counts} files"
-            progress.done(4, detail)
+            if server is None:
+                progress.done(4, "Local target; no server verification")
+            else:
+                environment = server_outcome.get("environment", "checked")
+                server_files = ", ".join(
+                    f"{count(number)} {name}" for name, number in progress.counts.items()
+                )
+                seeded = server_outcome.get("seeded", 0)
+                progress.done(
+                    4,
+                    f"server check environment {environment}; imports checked"
+                    + (f"; server files: {server_files}" if server_files else "")
+                    + (f"; {count(seeded)} seeded from local" if seeded else ""),
+                    server_environment=environment,
+                    server_files=dict(progress.counts),
+                    seeded=seeded,
+                )
             progress.start(5, "Sealing local candidate")
         candidate = seal_candidate(capsule, run_directory, verification=verification)
         summary = summarize_run(run_directory)
@@ -409,7 +444,7 @@ def _build_candidate_for_bot(
         local_store.publish_run_inputs(bot.candidate_root, candidate["digest"], inputs)
         local_store.publish_candidate(bot.candidate_root, candidate)
         if progress:
-            progress.done(5, "Candidate sealed locally")
+            progress.done(5, "Candidate sealed locally", sealed=True)
 
     return BuiltCandidate(
         capsule_digest=capsule["digest"],
@@ -418,6 +453,21 @@ def _build_candidate_for_bot(
         local_inputs=inputs,
         server_inputs=check["inputs"] if server is not None else None,
     )
+
+
+#: How stage 1 says the engine wheel was had.
+_ENGINE_WHEEL = {
+    "reused": "wheel reused from the store",
+    "built": "wheel built (a commit new to the store)",
+    "built-editable": "wheel built from the editable checkout (rebuilt every build)",
+}
+
+#: How stage 3 says the local verification run was had.
+_LOCAL_RUN = {
+    "reused": "reused the verified local run (same capsule and data)",
+    "ran": "local backtest ran (no earlier run of this capsule on this data)",
+    "ran-native": "local backtest ran (a native provider's run is never reused)",
+}
 
 
 # The release launcher starts isolated (-I -S) and drops PYTHON* variables, so
@@ -513,15 +563,21 @@ def _require_backend(run_directory: Path, provider: _Provider | None) -> None:
         )
 
 
-def _resolve_installed_engine(output: Path, cache: Path) -> tuple[EngineWheel, str]:
-    """Freeze the installed engine, including a clean editable checkout."""
+def _resolve_installed_engine(output: Path, cache: Path) -> tuple[EngineWheel, str, str]:
+    """Freeze the installed engine, including a clean editable checkout.
+
+    Also says how its wheel was had: ``reused`` from the store, ``built``
+    for a commit the store has not built, or ``built-editable``, since an
+    editable checkout is built every time.
+    """
     from ohlryn.project_init import _valid_engine, installed_editable_checkout, installed_engine
 
     source = installed_engine()
     if source is not None:
         if not _valid_engine(source):
             raise LiveConfigError("installed engine requires git+URL@FULL_40_CHARACTER_COMMIT")
-        return _resolve_source_engine(source, output, cache), source
+        engine, how = _resolve_source_engine(source, output, cache)
+        return engine, source, how
 
     checkout = installed_editable_checkout()
     if checkout is None:
@@ -551,10 +607,10 @@ def _resolve_installed_engine(output: Path, cache: Path) -> tuple[EngineWheel, s
         ["git", "-C", str(checkout), "rev-parse", "HEAD"], text=True
     ).strip()
     engine = build_engine_wheel(checkout, revision, output)
-    return engine, engine.path.as_uri()
+    return engine, engine.path.as_uri(), "built-editable"
 
 
-def _resolve_project_engine(project: Path, output: Path, cache: Path) -> EngineWheel:
+def _resolve_project_engine(project: Path, output: Path, cache: Path) -> tuple[EngineWheel, str]:
     """Build the exact Ohlryn revision the strategy project's lock pins."""
 
     try:
@@ -575,25 +631,26 @@ def _resolve_project_engine(project: Path, output: Path, cache: Path) -> EngineW
     return _build_engine_from_git(repository_url, revision, output, cache)
 
 
-def _resolve_source_engine(source: str, output: Path, cache: Path) -> EngineWheel:
+def _resolve_source_engine(source: str, output: Path, cache: Path) -> tuple[EngineWheel, str]:
     repository_url, revision = source[4:].rsplit("@", 1)
     return _build_engine_from_git(repository_url, revision, output, cache)
 
 
 def _build_engine_from_git(
     repository_url: str, revision: str, output: Path, cache: Path
-) -> EngineWheel:
+) -> tuple[EngineWheel, str]:
     """The wheel of one engine commit, built once per candidate store.
 
     A commit's wheel is built from its tracked bytes alone, so a later build
     of the same commit reuses the kept wheel instead of cloning and building
-    again; one the store cannot vouch for is rebuilt.
+    again; one the store cannot vouch for is rebuilt. Also says which
+    happened: ``reused`` or ``built``.
     """
 
     source = f"git+{repository_url}@{revision}"
     kept = local_store.read_engine_build(cache, source)
     if kept is not None:
-        return kept
+        return kept, "reused"
     checkout = output.parent / "ohlryn-source"
     subprocess.run(
         ["git", "clone", "--filter=blob:none", "--no-checkout", repository_url, str(checkout)],
@@ -602,7 +659,7 @@ def _build_engine_from_git(
         text=True,
     )
     engine = build_engine_wheel(checkout, revision, output)
-    return local_store.publish_engine_build(cache, source, engine)
+    return local_store.publish_engine_build(cache, source, engine), "built"
 
 
 def _lock_candidate_runtime(

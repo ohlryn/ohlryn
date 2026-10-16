@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -374,3 +375,27 @@ def _other_capsule() -> dict:
         "wheel": {"path": "engine/ohlryn.whl", "sha256": "8" * 64},
     }
     return seal(unsealed)
+
+
+def test_a_build_record_sits_beside_the_candidate_and_never_changes_it(tmp_path: Path) -> None:
+    """A build's stage times are kept, but outside anything a digest covers."""
+
+    built = _capsule(tmp_path / "a")
+    candidate = _candidate_for(built, tmp_path)
+    root = tmp_path / "store"
+    local_store.publish_capsule(root, built)
+    local_store.publish_candidate(root, candidate)
+    before = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    record = {"kind": "candidate-build-record", "bot": "a/b", "candidate_digest": "x", "stages": []}
+    first = local_store.publish_build_record(root, record)
+    second = local_store.publish_build_record(root, record)
+
+    assert first != second  # One per build, never overwritten.
+    assert first.parent == second.parent == root / "build-records"
+    assert re.fullmatch(r"\d{8}T\d{6}Z-a_b-[0-9a-f]{8}\.json", first.name)
+    assert json.loads(first.read_text()) == record
+    after = {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+    assert {path: after[path] for path in before} == before
+    assert set(after) - set(before) == {first, second}
+    assert local_store.read_candidate(root, candidate["digest"]) == candidate

@@ -13,6 +13,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import contextmanager
+from datetime import UTC, datetime
 from threading import Event, RLock, Thread
 from typing import Any, TextIO
 
@@ -81,6 +82,11 @@ class CandidateProgress:
         self._lock = RLock()
         self.counts: dict[str, int] = {}
         self.begun = time.monotonic()
+        self.bot = bot
+        self.started_at = datetime.now(UTC)
+        # What each finished stage took and reused, kept for the build record.
+        self.stages: list[dict[str, Any]] = []
+        self.failure: dict[str, Any] | None = None
         print(f"Building candidate: {bot}", file=self.stream, flush=True)
 
     def total_elapsed(self) -> str:
@@ -207,13 +213,53 @@ class CandidateProgress:
             if self.tty:
                 self._write(self._line(self.stage, "Running"), active=True, detail=self.last_detail)
 
-    def done(self, number: int, detail: str) -> None:
+    def done(self, number: int, detail: str, **outcome: object) -> None:
+        """Finish a stage, saying how long it took and what it reused or did afresh.
+
+        ``outcome`` names the same facts for the build record -- whether the
+        engine wheel, an environment or a run was reused, how many files.
+        """
         with self._lock:
-            self._write(self._line(number, f"Done · {detail}"))
+            seconds = time.monotonic() - self.started if self.started else 0.0
+            self._write(
+                f"[{number}/5] {STAGES[number - 1]:<21} Done in {duration(seconds)} · {detail}"
+            )
+            self.stages.append(
+                {
+                    "stage": number,
+                    "name": STAGES[number - 1],
+                    "seconds": round(seconds, 2),
+                    "detail": detail,
+                    "outcome": outcome,
+                }
+            )
             self.stage = 0
+
+    def record(self, candidate_digest: str | None) -> dict[str, Any]:
+        """This build's stages, times and reuse as one JSON-ready record."""
+
+        record: dict[str, Any] = {
+            "kind": "candidate-build-record",
+            "bot": self.bot,
+            "started_at": self.started_at.isoformat(),
+            "seconds": round(time.monotonic() - self.begun, 2),
+            "status": "failed" if self.failure is not None else "succeeded",
+            "candidate_digest": candidate_digest,
+            "stages": self.stages,
+        }
+        if self.failure is not None:
+            record["failure"] = self.failure
+        return record
 
     def fail(self, number: int, location: str, reason: str) -> None:
         with self._lock:
+            self.failure = {
+                "stage": number,
+                "name": STAGES[number - 1],
+                "location": location,
+                "seconds": round(time.monotonic() - self.started, 2) if self.started else 0.0,
+                "reason": reason,
+            }
             lines = failure_lines(
                 f"Failed at [{number}/5] {STAGES[number - 1]} ({location})",
                 reason,
