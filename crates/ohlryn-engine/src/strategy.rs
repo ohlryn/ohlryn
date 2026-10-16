@@ -77,9 +77,9 @@ pub struct TradeContext<'a> {
     /// `EnsemblePositionManager.get_equity` isolates by strategy_id, but Rust's
     /// `get_total_equity` does not.
     pub current_equity: f64,
-    /// This strategy's configured share of the account. Multiply by
-    /// `current_equity` for the same capital basis as Python's
-    /// `get_capital(include_unrealized=True)`; `current_capital` is already weighted.
+    /// This strategy's configured share of the account. `current_capital` is
+    /// already weighted and `current_equity` is not; size against
+    /// `IStrategy::get_capital` rather than combining them.
     pub capital_weight: f64,
     /// Closed trade history (used in things like win_rate_ratio)
     pub closed_trades: &'a [Trade],
@@ -166,14 +166,52 @@ pub struct AdjustPositionContext<'a> {
     pub dataframe: &'a DataFrame,
     pub candle_index: usize,
     pub current_capital: f64,
-    /// Same definition as `TradeContext.current_equity` — used when resize target
-    /// sizing (equal allocation per slot) is based on mark-price total equity.
+    /// Same definition as `TradeContext.current_equity`. A resize target sized
+    /// on mark-price equity asks `IStrategy::get_capital(ctx, true)`, which
+    /// weights it.
     pub current_equity: f64,
-    /// This strategy's configured share of the account, for weighted resize targets.
+    /// Same definition as `TradeContext.capital_weight`.
     pub capital_weight: f64,
     /// Same as `TradeContext.all_pair_data` — used when a cross-sectional strategy
     /// calls rank_candidates on demand to get this cycle's selection.
     pub all_pair_data: &'a std::collections::HashMap<String, (&'a DataFrame, usize)>,
+}
+
+/// The capital figures a callback context carries, for `IStrategy::get_capital`.
+///
+/// Implemented by every context a strategy sizes from, so entries and position
+/// adjustments ask for capital the same way.
+pub trait CapitalContext {
+    /// This strategy's realized capital, already weighted.
+    fn weighted_capital(&self) -> f64;
+    /// The whole account's mark-price equity, before any weight.
+    fn account_equity(&self) -> f64;
+    /// This strategy's configured share of the account.
+    fn capital_weight(&self) -> f64;
+}
+
+impl CapitalContext for TradeContext<'_> {
+    fn weighted_capital(&self) -> f64 {
+        self.current_capital
+    }
+    fn account_equity(&self) -> f64 {
+        self.current_equity
+    }
+    fn capital_weight(&self) -> f64 {
+        self.capital_weight
+    }
+}
+
+impl CapitalContext for AdjustPositionContext<'_> {
+    fn weighted_capital(&self) -> f64 {
+        self.current_capital
+    }
+    fn account_equity(&self) -> f64 {
+        self.current_equity
+    }
+    fn capital_weight(&self) -> f64 {
+        self.capital_weight
+    }
 }
 
 /// DCA result
@@ -229,12 +267,15 @@ pub trait IStrategy: Send + Sync {
         true
     }
 
-    /// Strategy-weighted capital, matching Python's `get_capital(include_unrealized=...)`.
-    fn get_capital(&self, ctx: &TradeContext, include_unrealized: bool) -> f64 {
+    /// Strategy-weighted capital, matching Python's `get_capital(include_unrealized=...)`:
+    /// realized capital, or the whole account's mark-price equity, times this
+    /// strategy's weight. Takes an entry's `TradeContext` or an adjustment's
+    /// `AdjustPositionContext`.
+    fn get_capital(&self, ctx: &dyn CapitalContext, include_unrealized: bool) -> f64 {
         if include_unrealized {
-            ctx.current_equity * ctx.capital_weight
+            ctx.account_equity() * ctx.capital_weight()
         } else {
-            ctx.current_capital
+            ctx.weighted_capital()
         }
     }
 

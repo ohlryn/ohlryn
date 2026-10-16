@@ -149,6 +149,10 @@ class StrategyRules:
     take_profit_fraction: float | None
     add_below_profit: float | None = None
     add_stake: float = 0.0
+    # An addition sized as this fraction of ``get_capital`` instead of
+    # ``add_stake``, the account's marked equity when ``add_capital_unrealized``.
+    add_capital_fraction: float | None = None
+    add_capital_unrealized: bool = False
     max_additions: int | None = None
     max_open_trades: int | None = None
     # A target that takes this fraction of the position instead of all of it.
@@ -803,6 +807,59 @@ SCENARIOS: tuple[Scenario, ...] = (
             ),
         ),
     ),
+    Scenario(
+        name="weighted_additions_from_capital",
+        description=(
+            "Two weighted strategies on the same two perpetuals add to losing positions "
+            "with a share of what get_capital answers in the addition callback: one of "
+            "its weighted realized capital, the other of the whole account's marked "
+            "equity, open losses included, times its weight."
+        ),
+        rules=StrategyRules(3, 0.2, 0.08, None, 0.06),
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=480,
+        seed=6180,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.05,
+        runs=(
+            Run(
+                "realized",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(
+                    3,
+                    0.2,
+                    0.08,
+                    None,
+                    0.06,
+                    add_below_profit=-1.0,
+                    add_capital_fraction=0.05,
+                    max_additions=3,
+                ),
+                capital_weight=0.6,
+            ),
+            Run(
+                "marked",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                StrategyRules(
+                    2,
+                    0.2,
+                    0.08,
+                    None,
+                    0.06,
+                    add_below_profit=-1.0,
+                    add_capital_fraction=0.05,
+                    add_capital_unrealized=True,
+                    max_additions=3,
+                ),
+                capital_weight=0.4,
+            ),
+        ),
+    ),
 )
 
 
@@ -1178,6 +1235,9 @@ def _parity_strategy(
             self, current_time, trade, current_rate, current_profit, **kwargs
         ):
             if rules.add_below_profit is not None and current_profit < rules.add_below_profit:
+                if rules.add_capital_fraction is not None:
+                    capital = self.get_capital(include_unrealized=rules.add_capital_unrealized)
+                    return capital * rules.add_capital_fraction
                 return rules.add_stake
             return None
 
@@ -1452,6 +1512,14 @@ def _rules(rules: StrategyRules) -> dict[str, Any]:
         "take_profit_fraction": rules.take_profit_fraction,
         "add_below_profit": rules.add_below_profit,
         "add_stake": rules.add_stake,
+        **(
+            {
+                "add_capital_fraction": rules.add_capital_fraction,
+                "add_capital_unrealized": rules.add_capital_unrealized,
+            }
+            if rules.add_capital_fraction is not None
+            else {}
+        ),
         "max_additions": rules.max_additions,
         "max_open_trades": rules.max_open_trades,
         "take_profit_percent": rules.take_profit_percent,

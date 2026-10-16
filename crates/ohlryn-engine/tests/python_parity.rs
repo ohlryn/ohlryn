@@ -50,6 +50,8 @@ struct Rules {
     take_profit_fraction: Option<f64>,
     add_below_profit: Option<f64>,
     add_stake: f64,
+    add_capital_fraction: Option<f64>,
+    add_capital_unrealized: bool,
     max_additions: Option<i32>,
     max_open_trades: Option<usize>,
     take_profit_percent: Option<f64>,
@@ -70,6 +72,8 @@ impl Rules {
             take_profit_fraction: rules["take_profit_fraction"].as_f64(),
             add_below_profit: rules["add_below_profit"].as_f64(),
             add_stake: rules["add_stake"].as_f64().unwrap(),
+            add_capital_fraction: rules["add_capital_fraction"].as_f64(),
+            add_capital_unrealized: rules["add_capital_unrealized"].as_bool().unwrap_or(false),
             max_additions: rules["max_additions"].as_i64().map(|value| value as i32),
             max_open_trades: rules["max_open_trades"].as_u64().map(|value| value as usize),
             take_profit_percent: rules["take_profit_percent"].as_f64(),
@@ -267,7 +271,10 @@ impl IStrategy for ParityStrategy {
     fn adjust_trade_position(&self, ctx: &AdjustPositionContext) -> AdjustPositionResult {
         match self.rules.add_below_profit {
             Some(threshold) if ctx.current_profit < threshold => AdjustPositionResult::Adjust {
-                stake_amount: self.rules.add_stake,
+                stake_amount: match self.rules.add_capital_fraction {
+                    Some(fraction) => self.get_capital(ctx, self.rules.add_capital_unrealized) * fraction,
+                    None => self.rules.add_stake,
+                },
                 tag: None,
                 custom_data: Vec::new(),
             },
