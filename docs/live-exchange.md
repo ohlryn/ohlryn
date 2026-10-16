@@ -677,6 +677,12 @@ at most what the venue retains. A silently short warmup is an indicator computed
 nobody asked for, and it raises nothing on its own — which is the failure worth
 one exception. Nothing is quantised or padded to hide the boundary.
 
+Daily bars are split- and dividend-adjusted as of today by default (`MODP=1`);
+`fetch_ohlcv(..., adjusted=False)` asks for the prices that traded (`MODP=0`).
+A live series seeded from a stock store asks for the traded bars, because the
+run adjusts the whole series by the store's own factors and a bar KIS had
+already adjusted would be adjusted twice. Minute bars are always as traded.
+
 Two consequences for a strategy:
 
 - **A daily strategy needs nothing else.** The window is not a constraint at

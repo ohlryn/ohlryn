@@ -1354,6 +1354,21 @@ async def test_daily_candles_are_ascending_utc_on_the_session_date() -> None:
     assert frame["close"].tolist() == [500.30, 499.50, 500.70]
 
 
+@pytest.mark.parametrize(("adjusted", "modp"), [(True, "1"), (False, "0")])
+async def test_daily_candles_are_adjusted_unless_the_traded_prices_are_asked_for(
+    adjusted: bool, modp: str
+) -> None:
+    # A live series whose store adjusts it asks for what traded: a bar KIS
+    # had already adjusted would be adjusted a second time by the store.
+    session = account_session()
+    session.queue(DAILY, FakeResponse(load("kis-daily-price.json")))
+    connector, _ = await initialized_client(session)
+
+    await connector.fetch_ohlcv("SPY", "1d", limit=3, adjusted=adjusted)
+
+    assert [r["params"]["MODP"] for r in session.requests if r["path"] == DAILY] == [modp]
+
+
 async def test_minute_candles_are_read_in_exchange_local_time() -> None:
     session = account_session()
     session.queue(MINUTE, FakeResponse(load("kis-minute-price.json")))

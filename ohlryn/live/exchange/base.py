@@ -342,6 +342,8 @@ class IExchange(ABC):
         timeframe: str,
         limit: int = 1000,
         since: datetime | None = None,
+        *,
+        adjusted: bool = True,
     ) -> pd.DataFrame:
         """Recent candles as ``date, open, high, low, close, volume``.
 
@@ -352,6 +354,13 @@ class IExchange(ABC):
         that cursor rather than the latest page before now, so a live loader
         can advance through a bounded history window without venue-specific
         pagination logic.
+
+        ``adjusted`` is for a venue whose prices move at a corporate action:
+        ``True`` asks for bars adjusted as of today, ``False`` for the prices
+        that traded. A caller that adjusts the bars itself -- a live series
+        whose store holds the factors -- asks for the traded ones, or every
+        bar the venue already adjusted would be adjusted twice. A venue with
+        no corporate actions answers both the same.
         """
 
     @abstractmethod

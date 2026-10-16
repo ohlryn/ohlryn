@@ -520,7 +520,7 @@ def get_data_end_date(
     return min(last_dates)
 
 
-def _load_eod_adj_factors(data_dir: Path, exchange: str, pair: str) -> pd.DataFrame | None:
+def load_eod_adjustment_factors(data_dir: Path, exchange: str, pair: str) -> pd.DataFrame | None:
     """Load daily adjustment factors (adjusted close / close) from 1d data."""
     eod_path = resolve_data_file(
         pair, "1d", data_dir=data_dir, exchange=exchange, market_type=MarketType.STOCK
@@ -535,7 +535,7 @@ def _load_eod_adj_factors(data_dir: Path, exchange: str, pair: str) -> pd.DataFr
     return eod[["date_key", "adj_factor"]]
 
 
-def _apply_adj_factors(df: pd.DataFrame, adj_factors: pd.DataFrame) -> pd.DataFrame:
+def apply_adjustment_factors(df: pd.DataFrame, adj_factors: pd.DataFrame) -> pd.DataFrame:
     """Apply daily adjustment factors to intraday OHLC by calendar date."""
     df["date_key"] = df["date"].dt.normalize()
     df = df.merge(adj_factors, on="date_key", how="left")
@@ -572,9 +572,9 @@ def load_stock_data(
                 df[col] = df[col] * adj_factor
         else:
             # Intraday bars take the factor from the daily series.
-            adj_factors = _load_eod_adj_factors(data_dir, exchange, pair)
+            adj_factors = load_eod_adjustment_factors(data_dir, exchange, pair)
             if adj_factors is not None:
-                df = _apply_adj_factors(df, adj_factors)
+                df = apply_adjustment_factors(df, adj_factors)
         df = df[["date", "open", "high", "low", "close", "volume"]]
         return df.reset_index(drop=True)
 
@@ -1385,6 +1385,8 @@ __all__ = [
     "load_series_data",
     "load_taker_volume_data",
     "load_stock_data",
+    "load_eod_adjustment_factors",
+    "apply_adjustment_factors",
     "get_data_end_date",
     "get_data_start_date",
     "normalize_ohlcv_dates_for_calendar",

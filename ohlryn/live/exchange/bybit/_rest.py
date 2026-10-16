@@ -828,6 +828,8 @@ class BybitFuturesClient(IExchange):
         timeframe: str,
         limit: int = 1000,
         since: datetime | None = None,
+        *,
+        adjusted: bool = True,
     ) -> pd.DataFrame:
         intervals = {
             "1m": "1",

@@ -1165,6 +1165,8 @@ class BinanceFuturesClient(IExchange):
         timeframe: str,
         limit: int = 1000,
         since: datetime | None = None,
+        *,
+        adjusted: bool = True,
     ) -> pd.DataFrame:
         """Recent candles as ``date, open, high, low, close, volume``."""
 

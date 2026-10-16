@@ -319,8 +319,17 @@ class ReadOnlyExchange(IExchange):
         timeframe: str,
         limit: int = 1000,
         since: datetime | None = None,
+        *,
+        adjusted: bool = True,
     ) -> pd.DataFrame:
-        return await self.__delegate.fetch_ohlcv(symbol, timeframe, limit=limit, since=since)
+        if adjusted:
+            # Forwarded only when it asks for something other than the
+            # default, so a venue written before the parameter still serves
+            # every read that does not need it.
+            return await self.__delegate.fetch_ohlcv(symbol, timeframe, limit=limit, since=since)
+        return await self.__delegate.fetch_ohlcv(
+            symbol, timeframe, limit=limit, since=since, adjusted=False
+        )
 
     async def get_current_price(self, symbol: str) -> float:
         """The last price pushed for this instrument, or one fetched now.

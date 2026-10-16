@@ -387,6 +387,16 @@ block behaves exactly as before. Automatic reference refresh acquires only the
 approved public sources (`binance` and `bybit`); paid or credentialed sources
 are refused until an operator performs their separate approval flow.
 
+A stock store keeps its bars as traded, and the series a strategy reads is
+adjusted for splits and dividends the way its backtest is: each bar is
+multiplied by its date's factor from the store's daily series, through the
+same function the backtest loader uses, and a bar the venue appended past the
+store's newest takes the newest factor (one, until a new ex-date). The factors
+are read again on every refresh, so an ex-date or split the reference refresh
+records while the run is up moves the bars already held as well. The console
+chart draws this adjusted series, so a split leaves no step. A corporate action
+the store has not heard of yet leaves a step at its date until the next refresh.
+
 !!! warning "Account writes happen only after the order gate opens"
 
     A read-only run calculates diagnostic sizes but does not change the account.

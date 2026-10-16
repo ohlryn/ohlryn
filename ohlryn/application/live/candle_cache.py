@@ -139,20 +139,34 @@ class _Lane:
             venue = self.cache._venue
             if venue is None:  # pragma: no cover - a subscriber binds before it reads
                 raise LiveConfigError("live candles were read before the run's venue was bound")
+            source = VenueCandleSource(
+                venue,
+                limits=self.history,
+                labels=self.labels,
+                calendar=self.calendar,
+                clock=lambda: self.cache._now,
+                store=self.store,
+            )
+            store = self.store
             provider = LiveCandleProvider(
-                VenueCandleSource(
-                    venue,
-                    limits=self.history,
-                    labels=self.labels,
-                    calendar=self.calendar,
-                    clock=lambda: self.cache._now,
-                    store=self.store,
-                ),
+                source,
                 max_candles=lambda instrument_id, timeframe: retained_history(
                     self.history(instrument_id, timeframe) or 1
                 ),
                 clock=lambda: self.cache._now,
                 admission=self.cache._read_admission(),
+                # The store's bars are seeded as traded and a strategy reads
+                # them as its backtest did: adjusted, by the store's factors. A
+                # series read as the venue adjusts it is left as it came.
+                adjust=(
+                    None
+                    if store is None or not store.adjusts
+                    else lambda frame: (
+                        store.adjust(frame)
+                        if source.reads_traded(frame.instrument_id, frame.timeframe)
+                        else frame
+                    )
+                ),
             )
             self.provider = provider
         return provider

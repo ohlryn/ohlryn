@@ -1098,6 +1098,8 @@ class KisUsStockClient(IExchange):
         timeframe: str,
         limit: int = 1000,
         since: datetime | None = None,
+        *,
+        adjusted: bool = True,
     ) -> pd.DataFrame:
         """Candles as ``date, open, high, low, close, volume``, ascending in UTC.
 
@@ -1127,7 +1129,9 @@ class KisUsStockClient(IExchange):
 
         instrument = self._instrument(symbol)
         if timeframe == _DAILY_TIMEFRAME:
-            candles = await self._collect_daily(instrument, limit=limit, since=since)
+            candles = await self._collect_daily(
+                instrument, limit=limit, since=since, adjusted=adjusted
+            )
         elif timeframe in _MINUTE_TIMEFRAMES:
             candles = await self._collect_minute(instrument, timeframe, limit=limit, since=since)
         else:

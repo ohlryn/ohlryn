@@ -74,6 +74,15 @@ class VenueCandleSource:
         self._calendar = calendar
         self._clock = clock
         self._store = store
+        # Per series: whether the store adjusts it. Such a series is read from
+        # the venue as traded, since a bar the venue had already adjusted would
+        # be adjusted again by the store's factors. A series the store holds no
+        # factors for is read as the venue adjusts it and left at that. Decided
+        # on the series' first read and kept until the run stops following it
+        # (`forget`); a re-read of the window (`rewind`) keeps it, since the
+        # bars already held stay, so one series is never part one basis and
+        # part the other.
+        self._traded: dict[tuple[str, timedelta], bool] = {}
         self._loaded_through: dict[tuple[str, timedelta], datetime] = {}
 
     async def fetch_candles(
@@ -90,6 +99,11 @@ class VenueCandleSource:
         key = (instrument_id, timeframe)
         current_open = _interval_start(self._clock(), timeframe)
         loaded_through = self._loaded_through.get(key)
+        if key not in self._traded:
+            store = self._store
+            self._traded[key] = (
+                store is not None and store.adjusts and store.has_factors(instrument_id)
+            )
         # A store answers the first read the way a previous read would have:
         # with history, and with the cursor that makes the next request a
         # refresh rather than the whole window. Everything after this point
@@ -208,6 +222,20 @@ class VenueCandleSource:
             if key[0] == instrument_id and timeframe in (None, key[1])
         ]:
             del self._loaded_through[key]
+        for key in [
+            key for key in self._traded if key[0] == instrument_id and timeframe in (None, key[1])
+        ]:
+            del self._traded[key]
+
+    def rewind(self, instrument_id: str, timeframe: timedelta) -> None:
+        """Make the next read of this series its whole window, keeping how it is read."""
+
+        self._loaded_through.pop((instrument_id, timeframe), None)
+
+    def reads_traded(self, instrument_id: str, timeframe: timedelta) -> bool:
+        """Whether this series is read as traded, for its store to adjust."""
+
+        return self._traded.get((instrument_id, timeframe), False)
 
     def _seed(
         self,
@@ -243,6 +271,21 @@ class VenueCandleSource:
             }
         )
 
+    async def _venue_read(
+        self,
+        instrument_id: str,
+        label: str,
+        timeframe: timedelta,
+        *,
+        limit: int,
+        since: datetime | None = None,
+    ) -> pd.DataFrame:
+        if self.reads_traded(instrument_id, timeframe):
+            return await self._venue.fetch_ohlcv(
+                instrument_id, label, limit=limit, since=since, adjusted=False
+            )
+        return await self._venue.fetch_ohlcv(instrument_id, label, limit=limit, since=since)
+
     async def _fetch_window(
         self,
         instrument_id: str,
@@ -253,7 +296,7 @@ class VenueCandleSource:
         """Assemble one recent window without exceeding a venue-safe page."""
 
         if limit <= _OHLCV_PAGE_SIZE:
-            return await self._venue.fetch_ohlcv(instrument_id, label, limit=limit)
+            return await self._venue_read(instrument_id, label, timeframe, limit=limit)
 
         current_open = _interval_start(self._clock(), timeframe)
         cursor = current_open - timeframe * (limit - 1)
@@ -261,11 +304,8 @@ class VenueCandleSource:
         seen: set[datetime] = set()
         while len(seen) < limit and cursor <= current_open:
             page_limit = min(_OHLCV_PAGE_SIZE, limit - len(seen))
-            page = await self._venue.fetch_ohlcv(
-                instrument_id,
-                label,
-                limit=page_limit,
-                since=cursor,
+            page = await self._venue_read(
+                instrument_id, label, timeframe, limit=page_limit, since=cursor
             )
             if page is None or page.empty:
                 cursor += timeframe * page_limit

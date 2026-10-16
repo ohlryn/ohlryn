@@ -78,6 +78,7 @@ class LiveCandleProvider:
         max_candles: CandleRetention | None = None,
         clock: Callable[[], datetime] = lambda: datetime.now(UTC),
         admission: asyncio.Semaphore | None = None,
+        adjust: Callable[[CandleFrame], CandleFrame] | None = None,
     ) -> None:
         if isinstance(max_candles, Mapping):
             if any(
@@ -101,6 +102,12 @@ class LiveCandleProvider:
         self._clock = clock
         self._admission = admission
         self._frames: dict[tuple[str, timedelta], CandleFrame] = {}
+        # With ``adjust``, the bars as the source returned them, which is what
+        # a refresh merges onto. ``_frames`` is then what readers read: these,
+        # adjusted afresh on every refresh, so a factor that moved while the
+        # run was up moves every held bar and not only the newest.
+        self._adjust = adjust
+        self._raw: dict[tuple[str, timedelta], CandleFrame] = {}
         # The read in flight per series, with the generation it started in.
         self._inflight: dict[
             tuple[str, timedelta],
@@ -191,21 +198,24 @@ class LiveCandleProvider:
         if self._generations.get(key, 0) != generation:
             # The source moved its cursor as this read ended; the reset said
             # it must not have one.
-            self._forget_source(instrument_id, timeframe)
+            self._rewind_source(instrument_id, timeframe)
             return self._frames.get(key)
+        held = self._raw if self._adjust is not None else self._frames
         if incoming is None:
-            self._refreshed_at[key] = started
-            return self._frames.get(key)
-        if incoming.instrument_id != instrument_id or incoming.timeframe != timeframe:
-            raise ValueError("live candle source returned a different key")
-        current = self._frames.get(key)
-        result = _merge_newest(
-            (incoming,) if current is None else (current, incoming),
-            self._retention_for(instrument_id, timeframe),
-        )
-        self._frames[key] = result
+            raw = held.get(key)
+        else:
+            if incoming.instrument_id != instrument_id or incoming.timeframe != timeframe:
+                raise ValueError("live candle source returned a different key")
+            current = held.get(key)
+            raw = _merge_newest(
+                (incoming,) if current is None else (current, incoming),
+                self._retention_for(instrument_id, timeframe),
+            )
+            held[key] = raw
+        if raw is not None and self._adjust is not None:
+            self._frames[key] = self._adjust(raw)
         self._refreshed_at[key] = started
-        return result
+        return self._frames.get(key)
 
     def forget(self, instrument_id: str, timeframe: timedelta | None = None) -> None:
         """Drop cached frames and the source's cursor for a retired series.
@@ -223,13 +233,17 @@ class LiveCandleProvider:
         """
         keys = {
             key
-            for key in self._frames.keys() | self._refreshed_at.keys() | self._inflight.keys()
+            for key in self._frames.keys()
+            | self._raw.keys()
+            | self._refreshed_at.keys()
+            | self._inflight.keys()
             if key[0] == instrument_id and timeframe in (None, key[1])
         }
         if timeframe is not None:
             keys.add((instrument_id, timeframe))
         for key in keys:
             self._frames.pop(key, None)
+            self._raw.pop(key, None)
             self._refreshed_at.pop(key, None)
             self._generations[key] = self._generations.get(key, 0) + 1
         self._forget_source(instrument_id, timeframe)
@@ -246,7 +260,21 @@ class LiveCandleProvider:
         key = (instrument_id, timeframe)
         self._refreshed_at.pop(key, None)
         self._generations[key] = self._generations.get(key, 0) + 1
-        self._forget_source(instrument_id, timeframe)
+        self._rewind_source(instrument_id, timeframe)
+
+    def _rewind_source(self, instrument_id: str, timeframe: timedelta) -> None:
+        """Drop the source's cursor for a series whose held bars stay.
+
+        A source that reads a series on a basis of its own -- traded or
+        adjusted -- keeps it through a rewind, since the bars already held were
+        read on it. One without ``rewind`` is told to forget the series.
+        """
+
+        rewind = getattr(self._source, "rewind", None)
+        if rewind is None:
+            self._forget_source(instrument_id, timeframe)
+        else:
+            rewind(instrument_id, timeframe)
 
     def _forget_source(self, instrument_id: str, timeframe: timedelta | None) -> None:
         forget_source = getattr(self._source, "forget", None)

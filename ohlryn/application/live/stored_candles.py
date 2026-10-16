@@ -23,9 +23,14 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 
 from ohlryn._validation import SpecValidationError
-from ohlryn.backtest.engine.data import resolve_data_file
+from ohlryn.backtest.engine.data import (
+    apply_adjustment_factors,
+    load_eod_adjustment_factors,
+    resolve_data_file,
+)
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.calendar import TradingCalendar
 from ohlryn.data.candles import CandleFrame
@@ -65,6 +70,18 @@ _RANGE_FRAME_CACHE_MAX = 2
 _RANGE_FRAME_CACHE_LOCK = threading.Lock()
 
 
+#: Each stock series' daily adjustment factors, with the stat of every file
+#: they were built from. A refresh asks for them every time and they change
+#: only when the reference refresh rewrites one of those files, so a refresh
+#: that finds the same stats reuses the table instead of reading and folding
+#: the store again on the event loop. LRU, bounded well past a universe.
+_FACTOR_CACHE: OrderedDict[tuple, tuple[tuple, pd.DataFrame | None]] = OrderedDict()
+_FACTOR_CACHE_MAX = 1024
+#: The console's range reads adjust from worker threads; see
+#: `_RANGE_FRAME_CACHE_LOCK`.
+_FACTOR_CACHE_LOCK = threading.Lock()
+
+
 def _file_stamp(path: Path) -> tuple[int, int, int, int]:
     status = path.stat()
     return (status.st_dev, status.st_ino, status.st_mtime_ns, status.st_size)
@@ -84,10 +101,11 @@ class LocalCandleStore:
     def _layered(self, instrument_id: str, label: str) -> Any:
         """The raw rows of every source layer, main source first, or None.
 
-        Raw, as the single file was read before: the live bars a venue appends
-        after the seed are the prices that traded, and a seed adjusted to the
-        store's newest ex-date would meet them with a step at every ex-date
-        that passes while the run is up.
+        Raw, as the single file is read: the live bars a venue appends after
+        the seed are the prices that traded, and a seed adjusted to the store's
+        newest ex-date would meet them with a step at every ex-date that passes
+        while the run is up. What a strategy reads is adjusted later, by
+        :meth:`adjust`, over the traded bars as a whole.
         """
 
         from ohlryn.data.equity_store import read_bar_view
@@ -99,6 +117,108 @@ class LocalCandleStore:
         if not receipt.layers or frame.empty:
             return None
         return frame[["date", "open", "high", "low", "close", "volume"]]
+
+    @property
+    def adjusts(self) -> bool:
+        """Whether a backtest of this store adjusts the bars it reads: stocks only."""
+
+        return self.market_type is MarketType.STOCK
+
+    def adjust(self, frame: CandleFrame) -> CandleFrame:
+        """``frame`` at the adjustment a backtest of this store walks.
+
+        The factor of each bar is the factor of its calendar date in the
+        store's daily series -- the same table, applied by the same function,
+        as the backtest loader. A bar past the store's newest takes the newest
+        factor, which is one until an ex-date the store has not heard of yet.
+        Asked again on every read, so an ex-date the reference refresh adds
+        while the run is up moves every bar before it, held ones included.
+
+        A series the store never held is returned as it came.
+        """
+
+        factors = self._daily_factors(frame.instrument_id)
+        if factors is None or factors.empty or len(frame.open_time) == 0:
+            return frame
+        rows = pd.DataFrame(
+            {
+                "date": pd.to_datetime(frame.open_time, utc=True),
+                **{name: getattr(frame, name) for name in ("open", "high", "low", "close")},
+            }
+        )
+        rows = apply_adjustment_factors(rows, factors)
+        # A store whose every row has a zero close has no factor to give; the
+        # bar stays as traded rather than becoming a price that is not one.
+        columns: dict[str, np.ndarray] = {"volume": frame.volume}
+        for name in ("open", "high", "low", "close"):
+            adjusted = rows[name].to_numpy(dtype=np.float64)
+            columns[name] = np.where(np.isfinite(adjusted), adjusted, getattr(frame, name))
+        return CandleFrame.from_columns(
+            frame.instrument_id, frame.timeframe, frame.open_time, columns
+        )
+
+    def has_factors(self, instrument_id: str) -> bool:
+        """Whether :meth:`adjust` would move this series: the store holds its daily factors."""
+
+        factors = self._daily_factors(instrument_id)
+        return factors is not None and bool(factors["adj_factor"].notna().any())
+
+    def _daily_factors(self, instrument_id: str) -> pd.DataFrame | None:
+        declared = None if self.sources is None else repr(self.sources.to_payload())
+        key = (self.directory, self.exchange, declared, instrument_id)
+        inputs = self._factor_inputs(instrument_id)
+        with _FACTOR_CACHE_LOCK:
+            cached = _FACTOR_CACHE.get(key)
+            if cached is not None and cached[0] == inputs:
+                _FACTOR_CACHE.move_to_end(key)
+                return cached[1]
+        factors = self._read_daily_factors(instrument_id)
+        with _FACTOR_CACHE_LOCK:
+            _FACTOR_CACHE[key] = (inputs, factors)
+            _FACTOR_CACHE.move_to_end(key)
+            while len(_FACTOR_CACHE) > _FACTOR_CACHE_MAX:
+                _FACTOR_CACHE.popitem(last=False)
+        return factors
+
+    def _factor_inputs(self, instrument_id: str) -> tuple:
+        """The stat of every file the factors are read from."""
+
+        if self.sources is None:
+            paths = [
+                resolve_data_file(
+                    instrument_id,
+                    "1d",
+                    data_dir=self.directory,
+                    exchange=self.exchange,
+                    market_type=MarketType.STOCK,
+                )
+            ]
+        else:
+            from ohlryn.data.equity_store import layer_files
+
+            paths = [
+                path
+                for segment in ("1d", "splits", "dividends")
+                for _source, path in layer_files(
+                    self.directory, self.exchange, segment, instrument_id, main=None
+                )
+            ]
+        return tuple((path, _file_stamp(path)) for path in paths if path.is_file())
+
+    def _read_daily_factors(self, instrument_id: str) -> pd.DataFrame | None:
+        if self.sources is None:
+            return load_eod_adjustment_factors(self.directory, self.exchange, instrument_id)
+        from ohlryn.data.equity_store import daily_factors, read_bar_view
+
+        view, receipt = read_bar_view(
+            self.directory, self.exchange, instrument_id, "1d", self.sources
+        )
+        if not receipt.layers or view.empty:
+            return None
+        factors, _mode, _inputs = daily_factors(
+            self.directory, self.exchange, instrument_id, self.sources, view
+        )
+        return pd.DataFrame({"date_key": view["date"].dt.normalize(), "adj_factor": factors})
 
     def read(
         self,
@@ -201,6 +321,9 @@ class LocalCandleStore:
         costs a few batches a page and no memory between pages. A file with no
         batch reader (parquet) is normalized once per (path, stat) and kept
         cached, and a range read slices that cached frame.
+
+        A stock window is adjusted as the strategy's own series is, so the
+        chart an operator scrolls back through has no step at a split.
         """
 
         if self.sources is not None and self.market_type is MarketType.STOCK:
@@ -211,7 +334,9 @@ class LocalCandleStore:
                 held = (
                     None
                     if rows is None
-                    else DataFrameCandleSource(instrument_id, timeframe, rows).load_candles()
+                    else self.adjust(
+                        DataFrameCandleSource(instrument_id, timeframe, rows).load_candles()
+                    )
                 )
             except (SpecValidationError, OSError, ValueError) as exc:
                 logger.warning(
@@ -268,6 +393,14 @@ class LocalCandleStore:
                 while len(_RANGE_FRAME_CACHE) > _RANGE_FRAME_CACHE_MAX:
                     _RANGE_FRAME_CACHE.popitem(last=False)
             _RANGE_FRAME_CACHE.move_to_end(key)
+        if self.adjusts:
+            try:
+                frame = self.adjust(frame)
+            except (SpecValidationError, OSError, ValueError) as exc:
+                logger.warning(
+                    "stored candle file unreadable for %s %s: %s", instrument_id, label, exc
+                )
+                return None
         return _slice(frame, instrument_id, timeframe, start, end)
 
 
