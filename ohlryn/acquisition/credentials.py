@@ -115,7 +115,8 @@ def declared_sources(data: object, strategies: Iterable[object]) -> set[str]:
             if isinstance(series, str) and ":" in series:
                 named.add(series.split(":", 1)[0].casefold())
         signal_inputs = strategy.get("signal_inputs")
-        for declared in signal_inputs if isinstance(signal_inputs, list) else ():
+        # A list as authored, a tuple once a spec has loaded it.
+        for declared in signal_inputs if isinstance(signal_inputs, (list, tuple)) else ():
             if isinstance(declared, Mapping) and isinstance(declared.get("source"), str):
                 named.add(declared["source"])
     return named

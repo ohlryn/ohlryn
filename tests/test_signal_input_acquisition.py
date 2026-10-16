@@ -34,6 +34,22 @@ def test_a_signal_inputs_source_is_a_source_the_document_names() -> None:
     assert declared_sources({"exchange": "binance"}, [{"id": "plain"}]) == set()
 
 
+def test_the_doctor_counts_the_signal_inputs_of_a_loaded_spec(tmp_path: Path) -> None:
+    """What ``ohlryn doctor`` hands over is the loaded payload, not the authored list."""
+
+    from ohlryn.config import load_backtest_spec_file
+    from tests.test_engine_assembly import _spec_document
+
+    document = _spec_document()
+    document["strategies"][0]["signal_inputs"] = [FUNDS]
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(document), encoding="utf-8")
+    spec = load_backtest_spec_file(path, data_dir=tmp_path)
+
+    payloads = [dict(strategy.payload) for strategy in spec.strategies]
+    assert declared_sources(document["data"], payloads) == {"eodhd"}
+
+
 def test_a_bot_whose_signal_inputs_name_a_vendor_is_deployed_with_its_key(tmp_path: Path) -> None:
     document = tmp_path / "bot.json"
     document.write_text(
