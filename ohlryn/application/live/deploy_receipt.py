@@ -389,6 +389,9 @@ def candidate_performance_lines(
                 lines.append(
                     f"  {place} data: {prepared['data_digest'][:12]} (prepared {prepared['as_of']})"
                 )
+            from ohlryn.application.live.operator_summary import data_relation_line
+
+            lines.append(data_relation_line(evidence["local_inputs"], check["inputs"], indent="  "))
         else:
             lines.extend(
                 [

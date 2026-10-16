@@ -71,18 +71,29 @@ backtest engine guide). The local backtest runs in the local candidate
 store's `verify-runtime/`, which later builds reuse: one whose dependency
 closure and engine an earlier build installed skips the install and the slow
 first start of a fresh environment.
-On a TTY, detailed progress and sub-command messages
-appear beneath the current stage and are cleared when it finishes; completed
+A build of an engine commit
+the store has built before (`--engine-source`, or a Git-installed CLI) reuses
+the wheel kept under the store's `engine-builds/` instead of cloning and
+building it again; an entry whose bytes no longer match its record is rebuilt.
+On a TTY, detailed progress
+appears beneath the current stage and is cleared when it finishes; completed
 stages and their durations remain. With output redirected, stage starts and
 completions and a bounded set of progress messages are written as new lines.
-The installed package list is hidden by default and shown, together with
-lasting per-instrument and per-timeframe detail, with `build-candidate --verbose`.
-The completed output shows the candidate digest, local and server data file
-counts with short fingerprints, the backtest period, CAGR, MDD and trade count,
-the not-deployed status, and the next `deploy plan` command. `--verbose` prints
-the full fingerprints and metrics. `deploy apply` is shown as the next command
-and `deploy plan` as an optional preview. A failed candidate is neither sealed
-nor deployed.
+Other tools' own output (git, uv, the installed package list) is shown only with
+`build-candidate --verbose`, together with lasting per-instrument and
+per-timeframe detail; each verbose line starts with the seconds into its stage.
+The completed output shows how long the build took, the short candidate digest,
+local and server data file counts with short fingerprints and whether their
+difference is expected (each side refreshes its own copy; the backtest read
+only the local data) or worth checking (the two sides prepared different
+files), the backtest period with its length in days, the period return, CAGR,
+MDD and trade count to two decimals marked as a verification run rather than a
+performance evaluation, the not-deployed status, and the next commands.
+`--verbose` prints full digests, the provider's full version and every metric.
+`deploy apply` is shown as the next command and `deploy plan` as an optional
+preview. A failure names its stage and then, each on its own line, its cause,
+that no running bot changed, and what to do next; a failed candidate is neither
+sealed nor deployed.
 
 To update the engine for future candidates, upgrade the installed CLI and
 build a new candidate. An existing candidate keeps its sealed engine and
@@ -102,6 +113,16 @@ This behavior belongs to the bootstrap shipped inside a capsule. Upgrading the
 operator's CLI does not replace an older release's immutable bootstrap. A release
 whose bootstrap still rejects kernel drift needs a newly built and explicitly
 deployed candidate; do not edit its stored capsule, receipt or launcher.
+
+A dependency environment is compiled to bytecode once, when it is installed,
+and the compiled files are part of that layer's recorded inventory. A release
+runs with `-B`, so it never writes bytecode; it reads what was compiled, which
+saves every process started from the environment -- `live doctor`, the bot,
+each reference refresh -- compiling its imports again (about two seconds per
+start on a two-core host). Engine and strategy wheels and the payload are not
+compiled: they are checked file for file against their own inventories. An
+environment installed before this keeps running as it is; the next new
+dependency closure is compiled.
 
 `local` means **where the process executes**, not paper trading or a testnet.
 The assembled bot has orders enabled and a live endpoint by default; a bot
@@ -410,11 +431,21 @@ release beside the bot document (see [Reference artifacts](../reference-artifact
 For a remote bot, a separate capsule is built for the target. Both capsules
 must carry the same engine commit and wheel bytes, strategy source, bot documents
 and dependency lock. Their platform-selected dependencies and capsule digests
-remain distinct. The server prepares missing public Binance/Bybit candles and
-funding in its own `<OHLRYN_ROOT>/data`, materializes the target capsule in a
-throwaway directory and checks that the strategy imports and fingerprints
-resolve (60-second import-check timeout). It does not run a backtest or send
-market data back. Without a data start, acquisition checks from 2017-01-01,
+remain distinct. The capsule is shipped as one archive over one ssh session,
+and every file is read back from the server's disk against its digest before
+anything uses it. The server materializes it in `<OHLRYN_ROOT>/verify-runtime/`,
+a runtime root of its own beside the deployment's (`runtime/`, never touched by a
+check), and keeps it: the next build with the same dependency closure reuses the
+installed environment. Each build leases the release it checks, and when it
+finishes, releases that are not leased and that no build has used for seven
+days are removed, then every wheel and dependency layer that no remaining
+release needs and no build has used for seven days; a release it cannot
+classify leaves every layer in place. The capsule itself is staged per build under
+`<OHLRYN_ROOT>/verify-incoming/` and removed afterwards. Then one process of
+that release prepares missing public Binance/Bybit candles and funding in the
+server's own `<OHLRYN_ROOT>/data` and checks that the strategy imports and
+fingerprints resolve (60-second import-check timeout). It does not run a
+backtest or send market data back. Without a data start, acquisition checks from 2017-01-01,
 limited by the exchange's published listing boundary.
 
 The candidate records `local-performance-target-smoke` evidence: the actual
@@ -500,7 +531,10 @@ Bare `ohlryn deploy --bot ...` and its old `--yes` form are rejected; state
 with `server = "local"` can be planned and have a candidate built locally, but
 `apply` has no server to deploy to.
 
-The remote flow ships and verifies immutable bytes, materializes the release,
+The remote flow ships and verifies immutable bytes (the capsule and its sealed
+candidate in one archive, then the verified run in another, each file checked
+against its digest on the target before it takes its name; managed environment
+files are still copied and checked one by one), materializes the release,
 runs `live doctor`, activates the candidate, installs one stable `.before` unit
 backup, verifies the needrestart exclusion, and only then restarts the bot.
 Just before that restart, an apply that starts the bot arms its safety latch
@@ -541,6 +575,15 @@ refused. No manifest ships with the release, so the unit states the monitor the
 manifest declares (`monitor_port`, and `host`/`allow_origin` under `[monitor]`)
 through `live run`'s `--serve-id`, `--serve-host`, `--serve-port` and
 `--allow-origin`.
+A receipt keeps every completed step with the seconds it took, and a failed
+step with its exit code and seconds. A failure is printed as the failed step,
+then its cause (the step's last lines, each on its own line), what it left
+running, read from where the step stopped -- before activation the bot still
+runs the previous candidate; after it, the registry names the new one while the
+old process runs until the restart; from the restart on, the bot may be down --
+and the next thing to do. `--verbose` lists each finished step and its time, and
+completion prints the total. A receipt records a run; it is never resumed: a
+retry is a new `deploy apply`, which plans again from the target's current state.
 For projects with `[paths].root`, local receipts go to
 `<root>/.ohlryn/deploy-records`; older local layouts use
 `<OHLRYN_ROOT>/deploy-records`. Remote receipts go to

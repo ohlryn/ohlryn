@@ -8,6 +8,7 @@ import logging
 import os
 import shlex
 import sys
+import time
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -2263,6 +2264,12 @@ def run_deploy_dispatch_command(args: argparse.Namespace) -> int:
     return run_deploy_command(args)
 
 
+def _shown_digest(digest: str | None, *, verbose: bool) -> str | None:
+    """Twelve characters to read by; the whole digest with --verbose."""
+
+    return digest if verbose or digest is None else digest[:12]
+
+
 def _active_remote_candidate(entry: object) -> str | None:
     """Validate enough registry shape to distinguish absent from unknown state."""
 
@@ -2356,7 +2363,10 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
     else:
         try:
             candidate = local_store.read_candidate(bot.candidate_root, args.candidate)
-            print(f"Candidate: {candidate['digest']} (stored locally)")
+            print(
+                f"Candidate: {_shown_digest(candidate['digest'], verbose=args.verbose)} "
+                "(stored locally)"
+            )
         except (OSError, UnicodeError, ValueError) as exc:
             print(f"Candidate: {args.candidate} unavailable locally: {exc}")
 
@@ -2372,7 +2382,8 @@ def run_deploy_plan_command(args: argparse.Namespace) -> int:
         except (OSError, subprocess.CalledProcessError, ValueError) as exc:
             print(f"Active candidate: unknown (remote read failed: {exc})")
         else:
-            print("Active candidate: " + ("none (first deployment)" if active is None else active))
+            shown = _shown_digest(active, verbose=args.verbose)
+            print(f"Active candidate: {shown or 'none (first deployment)'}")
             stale = _stale_pending_line(entry)
             if stale is not None:
                 print(stale)
@@ -2494,7 +2505,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.rollout import (
         VERIFY_STARTED_LABEL,
         build_deploy_plan,
-        startup_failure_guidance,
+        deploy_failure_effect,
         startup_warnings,
     )
 
@@ -2545,8 +2556,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     comparison = candidate_review_lines(manifest, plan, verbose=args.verbose)
 
     print(f"Deployment review: {plan.bot} -> {plan.server}")
-    print(f"Active candidate: {active or 'none (first deployment)'}")
-    print(f"New candidate: {plan.candidate_digest}")
+    new = _shown_digest(plan.candidate_digest, verbose=args.verbose)
+    shown_active = _shown_digest(active, verbose=args.verbose)
+    print(f"Active candidate: {shown_active or 'none (first deployment)'}")
+    print(f"New candidate: {new}")
     stale = _stale_pending_line(entry)
     if stale is not None:
         print(stale)
@@ -2605,7 +2618,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
     except OSError as exc:
         print(f"deploy error: cannot start receipt: {exc}", file=sys.stderr)
         return 2
-    progress = DeployProgress(plan.steps)
+    progress = DeployProgress(plan.steps, verbose=args.verbose)
     warnings: tuple[StartupWarning, ...] = ()
     with progress.watch():
         for index, step in enumerate(plan.steps, start=1):
@@ -2614,6 +2627,7 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             # fed on stdin. Writing them to a local temporary first would leave a
             # rendered unit on the operator's disk for no reason.
             stdin = plan.stdin_for(step)
+            started = time.monotonic()
             try:
                 completed = subprocess.run(
                     step.argv, input=stdin, text=True, check=False, capture_output=True
@@ -2624,22 +2638,22 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                     for line in (completed.stderr or completed.stdout or "").splitlines()
                     if line.strip()
                 ]
-                reason = " | ".join(detail[-3:]) if detail else f"exit {returncode}"
+                reason = "\n".join(detail[-3:]) if detail else f"exit {returncode}"
             except OSError as exc:
                 returncode = None
                 reason = str(exc)
+            seconds = round(time.monotonic() - started, 2)
             if returncode != 0:
-                progress.fail(index, step.label, reason)
-                if step.label == VERIFY_STARTED_LABEL:
-                    for line in startup_failure_guidance(
-                        plan, manifest=args.manifest, previous_candidate=active
-                    ):
-                        print(line, file=sys.stderr)
+                impact, next_steps = deploy_failure_effect(
+                    plan, index - 1, manifest=args.manifest, previous_candidate=active
+                )
+                progress.fail(index, step.label, reason, impact=impact, next_steps=next_steps)
                 receipt["status"] = "failed"
                 receipt["failed_step"] = {
                     "index": index,
                     "label": step.label,
                     "exit_code": returncode,
+                    "seconds": seconds,
                 }
                 try:
                     save_deploy_receipt(receipt_path, receipt)
@@ -2661,7 +2675,10 @@ def run_deploy_command(args: argparse.Namespace) -> int:
                     )
                 print(f"Receipt: {receipt_path}", file=sys.stderr)
                 return 1
-            receipt["completed_steps"].append({"index": index, "label": step.label})
+            receipt["completed_steps"].append(
+                {"index": index, "label": step.label, "seconds": seconds}
+            )
+            progress.step_done(index, step.label, seconds)
             if step.label == VERIFY_STARTED_LABEL:
                 warnings = startup_warnings(completed.stdout or "")
                 receipt["startup_warnings"] = [
@@ -2670,8 +2687,19 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             try:
                 save_deploy_receipt(receipt_path, receipt)
             except OSError as exc:
-                progress.fail(index, step.label, f"receipt update failed: {exc}")
-                print(f"Receipt: {receipt_path}; inspect server state", file=sys.stderr)
+                # The step itself ran; what it left is what stopping before the
+                # next one leaves.
+                impact, next_steps = deploy_failure_effect(
+                    plan, index, manifest=args.manifest, previous_candidate=active
+                )
+                progress.fail(
+                    index,
+                    step.label,
+                    f"the step succeeded, but its receipt update failed: {exc}",
+                    impact=impact,
+                    next_steps=("inspect server state before anything else", *next_steps),
+                )
+                print(f"Receipt: {receipt_path}", file=sys.stderr)
                 return 2
     progress.finish()
     _print_startup_warnings(warnings)
@@ -2702,10 +2730,11 @@ def run_deploy_command(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+    elapsed = progress.total_elapsed()
     if plan.reapply:
-        print(f"Reapplied: {plan.bot} -> {plan.candidate_digest} (registry unchanged)")
+        print(f"Reapplied: {plan.bot} -> {new} (registry unchanged) · {elapsed}")
     else:
-        print(f"Deployment complete: {plan.bot} -> {plan.candidate_digest}")
+        print(f"Deployment complete: {plan.bot} -> {new} · {elapsed}")
     print(f"Receipt: {receipt_path}")
     if warnings and args.strict:
         print(
@@ -2803,6 +2832,7 @@ def run_rollback_command(args: argparse.Namespace) -> int:
         return 2
     for index, step in enumerate(plan.steps, start=1):
         print(f"running {index}: {step.label}", file=sys.stderr)
+        started = time.monotonic()
         try:
             completed = subprocess.run(
                 step.argv, input=plan.stdin_for(step), text=True, check=False
@@ -2811,9 +2841,15 @@ def run_rollback_command(args: argparse.Namespace) -> int:
         except OSError as exc:
             returncode = None
             print(f"rollback step error: {exc}", file=sys.stderr)
+        seconds = round(time.monotonic() - started, 2)
         if returncode != 0:
             receipt["status"] = "failed"
-            receipt["failed_step"] = {"index": index, "label": step.label, "exit_code": returncode}
+            receipt["failed_step"] = {
+                "index": index,
+                "label": step.label,
+                "exit_code": returncode,
+                "seconds": seconds,
+            }
             try:
                 save_deploy_receipt(receipt_path, receipt)
             except OSError as exc:
@@ -2836,7 +2872,7 @@ def run_rollback_command(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 1
-        receipt["completed_steps"].append({"index": index, "label": step.label})
+        receipt["completed_steps"].append({"index": index, "label": step.label, "seconds": seconds})
         try:
             save_deploy_receipt(receipt_path, receipt)
         except OSError as exc:
@@ -2890,6 +2926,7 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
     from ohlryn.application.live.deploy import load_deploy_manifest
     from ohlryn.application.live.operator_summary import (
         compact_performance_lines,
+        data_relation_line,
         full_performance_lines,
     )
 
@@ -2925,23 +2962,28 @@ def run_build_candidate_command(args: argparse.Namespace) -> int:
         progress.fail(progress.stage or 1, "server" if progress.stage == 4 else "local", str(exc))
         return 2
 
-    print("\nCandidate ready (not deployed)")
-    print(f"  Candidate: {built.candidate_digest}")
-    print(f"  Capsule: {built.capsule_digest if args.verbose else built.capsule_digest[:12]}")
+    print(f"\nCandidate ready (not deployed) · built in {progress.total_elapsed()}")
+    print(f"  Candidate: {_shown_digest(built.candidate_digest, verbose=args.verbose)}")
+    print(f"  Capsule: {_shown_digest(built.capsule_digest, verbose=args.verbose)}")
     print("Market data:")
     if built.local_inputs is not None:
         local = built.local_inputs
-        digest = local["data_digest"] if args.verbose else local["data_digest"][:12]
+        digest = _shown_digest(local["data_digest"], verbose=args.verbose)
         print(f"  Local: {len(local['files'])} files · {digest}")
     if built.server_inputs is not None:
         remote = built.server_inputs
-        digest = remote["data_digest"] if args.verbose else remote["data_digest"][:12]
+        digest = _shown_digest(remote["data_digest"], verbose=args.verbose)
         print(f"  Server: {len(remote['files'])} files · {digest}")
+        if built.local_inputs is not None:
+            print(data_relation_line(built.local_inputs, remote, indent="  "))
     backend = built.summary.get("backend")
     if backend is None:
         print("Local backtest:")
     else:
-        print(f"Local backtest ({backend['name']} {backend['version']}):")
+        # A provider's local build tag is in --verbose; the release is what
+        # tells one provider from another at a glance.
+        version = backend["version"] if args.verbose else backend["version"].split("+", 1)[0]
+        print(f"Local backtest ({backend['name']} {version}):")
     for line in compact_performance_lines(built.summary, indent="  "):
         print(line)
     if args.verbose:

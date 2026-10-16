@@ -12,6 +12,8 @@ runtime root, which keeps its own lock, and which builds hold shared
 Layout under one ``root``::
 
     engine-wheels/<wheel-sha>/<wheel>  stable source URI for editable engine builds
+    engine-builds/<source-sha>/         the wheel built from one git+URL@COMMIT and its
+                                            record, reused by later builds (a cache)
     capsules/<capsule-digest>/          capsule.json + payload/, as build_capsule wrote it
     candidates/<candidate-digest>.json  the sealed deployment-candidate document
     runs/<candidate-digest>/summary.json   small report projection, kept forever
@@ -29,11 +31,14 @@ import hashlib
 import json
 import os
 import shutil
+import time
+import zipfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from . import gc
 from .builder import EngineWheel
@@ -47,6 +52,7 @@ __all__ = [
     "prune_verify_runtime",
     "publish_candidate",
     "publish_capsule",
+    "publish_engine_build",
     "publish_engine_wheel",
     "publish_run_artifact",
     "publish_run_inputs",
@@ -56,6 +62,7 @@ __all__ = [
     "find_local_performance_run",
     "read_capsule",
     "read_deploy_refs",
+    "read_engine_build",
     "read_run_summary",
     "read_run_inputs",
     "run_artifact_directory",
@@ -197,6 +204,108 @@ def publish_engine_wheel(root: Path, engine: EngineWheel) -> Path:
     if destination.is_symlink() or (destination.exists() and destination.read_bytes() != contents):
         raise ValueError("stored engine wheel differs from its content identity")
     return _publish_bytes(destination, contents)
+
+
+def _engine_build_directory(root: Path, source: str) -> Path:
+    return root.resolve() / "engine-builds" / hashlib.sha256(source.encode()).hexdigest()
+
+
+def read_engine_build(root: Path, source: str) -> EngineWheel | None:
+    """The engine wheel an earlier build made from exactly ``source``, if whole.
+
+    ``source`` is ``git+URL@COMMIT``: a wheel is built from that commit's
+    tracked bytes alone, so the same source always builds the same wheel, and
+    building it again costs a clone and a build for nothing. An entry that
+    does not hold exactly what its record names -- missing, cut short, other
+    bytes -- is removed and ``None`` returned, so the caller builds afresh.
+    """
+
+    directory = _engine_build_directory(root, source)
+    if not directory.exists() and not directory.is_symlink():
+        return None
+    try:
+        if directory.is_symlink() or not directory.is_dir():
+            raise ValueError("not a directory")
+        record = json.loads((directory / "build.json").read_bytes())
+        if record.get("source") != source or not isinstance(record.get("wheel"), str):
+            raise ValueError("record names another source")
+        wheel = directory / record["wheel"]
+        if wheel.parent != directory or wheel.is_symlink():
+            raise ValueError("record names a wheel outside its entry")
+        engine = EngineWheel.from_path(wheel, git_ref=record.get("git_ref", ""))
+        if engine.sha256 != record.get("sha256"):
+            raise ValueError("wheel bytes differ from the record")
+        return engine
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError, zipfile.BadZipFile):
+        _discard(directory)
+        return None
+
+
+def publish_engine_build(root: Path, source: str, engine: EngineWheel) -> EngineWheel:
+    """Keep a freshly built engine wheel for later builds of the same source.
+
+    Whole or not at all: the entry is staged under a private name and renamed
+    into place with its record last written. Two builds of one source that
+    finish together keep whichever landed first; both wheels are the same.
+    Returns the kept wheel, or ``engine`` itself when nothing could be kept.
+    """
+
+    directory = _engine_build_directory(root, source)
+    contents = engine.path.read_bytes()
+    if hashlib.sha256(contents).hexdigest() != engine.sha256:
+        raise ValueError("engine wheel changed before it was kept")
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    # Builds of one engine commit can run at once, so only staging a day old
+    # -- a build that died -- is cleared, never one still being written.
+    for stale in directory.parent.glob(f".{directory.name}.staging-*"):
+        try:
+            if time.time() - stale.stat().st_mtime > 86400:
+                _discard(stale)
+        except OSError:
+            continue
+    staging = directory.parent / f".{directory.name}.staging-{os.getpid()}-{uuid4().hex}"
+    staging.mkdir()
+    try:
+        wheel = staging / engine.path.name
+        with open(wheel, "wb") as stream:
+            stream.write(contents)
+            stream.flush()
+            os.fsync(stream.fileno())
+        record = {
+            "source": source,
+            "git_ref": engine.git_ref,
+            "wheel": engine.path.name,
+            "sha256": engine.sha256,
+        }
+        (staging / "build.json").write_text(json.dumps(record, sort_keys=True) + "\n")
+        _fsync_file(staging / "build.json")
+        try:
+            os.rename(staging, directory)
+        except OSError:
+            if not directory.exists():
+                raise
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+    _fsync_directory(directory.parent)
+    # Another build of the same source may have landed first; either wheel is
+    # this source's. One that did not land whole was discarded by the read.
+    kept = read_engine_build(root, source)
+    return engine if kept is None else kept
+
+
+def _discard(path: Path) -> None:
+    """Move an unusable entry out of its name, then delete it; never fatal."""
+
+    trash = path.with_name(f".{path.name}.discarded-{uuid4().hex}")
+    try:
+        os.rename(path, trash)
+    except OSError:
+        return
+    if trash.is_dir() and not trash.is_symlink():
+        shutil.rmtree(trash, ignore_errors=True)
+    else:
+        trash.unlink(missing_ok=True)
 
 
 def publish_candidate(root: Path, candidate: dict[str, Any]) -> Path:

@@ -1,8 +1,9 @@
 """Ship and materialize target capsules; candidate checks never run a backtest.
 
 Performance verification runs on the operator's machine. The target prepares
-its own market data and checks strategy imports in an isolated scratch release.
-Only small JSON evidence returns over SSH; market data stays on its host.
+its own market data and checks strategy imports in a release of its own,
+installed under the server root and kept between builds for reuse. Only small
+JSON evidence returns over SSH; market data stays on its host.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from uuid import uuid4
 
 from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
 from ohlryn.application.live.deploy import ServerSettings
-from ohlryn.application.live.rollout import Step
+from ohlryn.application.live.rollout import ACTIVATE_LABEL, CONFIRM_ACTIVE_LABEL, Step
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.deployment import read_artifact, verify, verify_payload
 from ohlryn.deployment.contract import (
@@ -43,22 +44,6 @@ def _sha256(data: bytes) -> str:
 
 def _remote(server: ServerSettings, *argv: str) -> tuple[str, ...]:
     return ("ssh", server.host, shlex.join(argv))
-
-
-def _removal(*paths: str) -> tuple[str, ...]:
-    """Delete trees that may hold materialized layers.
-
-    A materialized layer's directories are read-only (``_seal`` in the host
-    bootstrap), and ``rm -rf`` alone cannot empty them; owner write goes back
-    first.
-    """
-    return (
-        "sh",
-        "-c",
-        'chmod -R u+w -- "$@" 2>/dev/null; rm -rf -- "$@"',
-        "sh",
-        *paths,
-    )
 
 
 def probe_target_over_ssh(
@@ -164,6 +149,77 @@ def registry_candidate_digests(entry: dict) -> frozenset[str]:
     return frozenset(digests)
 
 
+def verify_runtime_root(server: ServerSettings) -> PurePosixPath:
+    """Where candidate checks install on a target, kept between builds.
+
+    Under the server's own root, beside the deployment's runtime root but never
+    it: nothing here is registered, nothing running depends on it, and a
+    check never takes the lock a deploy materializes under. Each build leases
+    the release it checks, and releasing that lease sweeps what no build has
+    used for a week (``_host.release_lease``), so the next build with the same
+    dependencies reuses their installed environment.
+    """
+
+    return server.root / "verify-runtime"
+
+
+def _verify_incoming(server: ServerSettings) -> PurePosixPath:
+    return server.root / "verify-incoming"
+
+
+#: How long the strategy import check may take, as when it ran on its own:
+#: data preparation may download for minutes, a strategy import may not hang.
+IMPORT_CHECK_SECONDS = 60
+
+
+def _target_check_script(
+    import_check: str = TARGET_IMPORT_CHECK, *, seconds: int = IMPORT_CHECK_SECONDS
+) -> str:
+    """What the release under check runs on the target: data, then imports.
+
+    Both are this CLI's own checks -- ``candidate-data`` as the engine's CLI
+    runs it, then the import check -- in one process, so the release's
+    environment starts once rather than twice. The data identity is the only
+    stdout; anything else either step prints goes to stderr.
+    """
+
+    return (
+        "import contextlib,io,json,os,signal,sys\n"
+        "from ohlryn.cli import main\n"
+        "config,data,*extra=sys.argv[1:]\n"
+        "identity=io.StringIO()\n"
+        "with contextlib.redirect_stdout(identity):\n"
+        "    code=main(['candidate-data','--config',config,'--data',data,*extra])\n"
+        "if code:\n"
+        "    sys.exit(code)\n"
+        "if os.environ.get('OHLRYN_PROGRESS')=='jsonl':\n"
+        "    event={'activity':'Checking strategy imports','status':'step',\n"
+        "           'location':os.environ.get('OHLRYN_PROGRESS_LOCATION','server')}\n"
+        "    print('ohlryn-progress:'+json.dumps(event),file=sys.stderr,flush=True)\n"
+        # The alarm interrupts a Python-level hang with a traceback; the timer
+        # ends the process when the alarm cannot -- an import that swallows the
+        # error and goes on waiting, or a native wait that releases the GIL.
+        f"limit='strategy imports did not finish within {seconds}s'\n"
+        "def expire(*_):\n"
+        "    raise TimeoutError(limit)\n"
+        "signal.signal(signal.SIGALRM,expire)\n"
+        f"signal.alarm({seconds})\n"
+        "import threading\n"
+        "def stop():\n"
+        "    print(limit,file=sys.stderr,flush=True)\n"
+        "    os._exit(124)\n"
+        f"watchdog=threading.Timer({seconds}+1,stop)\n"
+        "watchdog.daemon=True\n"
+        "watchdog.start()\n"
+        "sys.argv=['-c',config]\n"
+        "with contextlib.redirect_stdout(sys.stderr):\n"
+        f"    exec(compile({import_check!r},'<import check>','exec'),{{'__name__':'__main__'}})\n"
+        "signal.alarm(0)\n"
+        "watchdog.cancel()\n"
+        "sys.stdout.write(identity.getvalue())\n"
+    )
+
+
 def verify_capsule_over_ssh(
     server: ServerSettings,
     capsule_directory: Path,
@@ -187,82 +243,73 @@ def verify_capsule_over_ssh(
     holds is left as it is, since the bot's own keyed refresh keeps it from
     then on. A host the bot has never run on holds none, and the server step
     has no vendor key to fetch them with.
+
+    The capsule is staged per build under the server root and installed into
+    ``verify_runtime_root``, which outlives the build.
     """
     capsule = read_artifact(capsule_directory / "capsule.json")
     if capsule["digest"] != capsule_digest:
         raise ValueError("capsule differs from reviewed identity")
-    # Concurrent candidate invocations must not delete one another's scratch data.
+    # Concurrent candidate invocations must not touch one another's staging,
+    # nor sweep the release another one is still checking.
     token = uuid4().hex
-    scratch_root = PurePosixPath("/tmp") / f".ohlryn-verify-{capsule_digest}-{token}"
-    remote_directory = PurePosixPath("/tmp") / f".ohlryn-capsule-{capsule_digest}-{token}"
-    try:
+    managed_root = verify_runtime_root(server)
+    remote_directory = _verify_incoming(server) / f"{capsule_digest}-{token}"
+
+    def run(argv: tuple[str, ...]) -> subprocess.CompletedProcess[str]:
         if progress:
-            progress.event({"activity": "Shipping capsule to server", "status": "step"})
-        else:
-            print(
-                "candidate: shipping and materializing the target release",
-                file=sys.stderr,
-                flush=True,
-            )
-        for step in build_shipment_steps(server, capsule_directory, remote_directory):
-            if progress:
-                run_streamed(
-                    step.argv,
-                    progress.event,
-                    heartbeat=progress.tick,
-                    log=progress.log,
-                    verbose=progress.verbose,
-                )
-            else:
-                subprocess.run(step.argv, check=True, capture_output=True, text=True)
-        step = build_materialize_step(
-            server,
-            capsule_directory,
-            remote_directory,
-            expected_digest=capsule_digest,
-            managed_root=scratch_root,
-        )
-        if progress:
-            progress.event({"activity": "Installing temporary server capsule", "status": "step"})
-            result = run_streamed(
-                step.argv,
+            return run_streamed(
+                argv,
                 progress.event,
                 heartbeat=progress.tick,
                 log=progress.log,
                 verbose=progress.verbose,
             )
+        return subprocess.run(argv, check=True, capture_output=True, text=True)
+
+    def say(activity: str) -> None:
+        if progress:
+            progress.event({"activity": activity, "status": "step"})
         else:
-            result = subprocess.run(step.argv, check=True, capture_output=True, text=True)
-        receipt = parse_materialize_result(result.stdout)["receipt"]
+            print(f"candidate: {activity[0].lower()}{activity[1:]}", file=sys.stderr, flush=True)
+
+    try:
+        say("Shipping capsule to server")
+        for step in build_shipment_steps(server, capsule_directory, remote_directory):
+            run(step.argv)
+        step = build_materialize_step(
+            server,
+            capsule_directory,
+            remote_directory,
+            expected_digest=capsule_digest,
+            managed_root=managed_root,
+            lease=token,
+        )
+        say("Preparing server check environment")
+        installed = parse_materialize_result(run(step.argv).stdout)
+        receipt = installed["receipt"]
         require_target_receipt(capsule, receipt)
-        release = scratch_root / "releases" / capsule_digest
+        say(
+            "Server check environment reused"
+            if installed.get("dependency_cache_hit")
+            else "Server check environment installed"
+        )
+        release = managed_root / "releases" / capsule_digest
         config = (release / "payload" / config_document).as_posix()
         if seeds:
             seeded = seed_server_data(server, seeds, token=token)
             if seeded:
-                message = f"candidate: seeded {len(seeded)} absent server input files from local"
-                if progress:
-                    progress.event({"activity": message, "status": "step"})
-                else:
-                    print(message, file=sys.stderr, flush=True)
-        if progress:
-            progress.event(
-                {"activity": "Checking server market data (no backtest)", "status": "step"}
-            )
-        else:
-            print(
-                "candidate: preparing server market data (no backtest)", file=sys.stderr, flush=True
-            )
-        data_command = _remote(
+                say(f"Seeded {len(seeded)} absent server input files from local")
+        say("Checking server market data and strategy imports (no backtest)")
+        check_command = _remote(
             server,
             "env",
             f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
             *(("OHLRYN_PROGRESS=jsonl", "OHLRYN_PROGRESS_LOCATION=server") if progress else ()),
-            (release / "bin" / "ohlryn").as_posix(),
-            "candidate-data",
-            "--config",
+            (release / "bin" / "python").as_posix(),
+            "-c",
+            _target_check_script(),
             config,
-            "--data",
             (server.root / "data").as_posix(),
             *(
                 ()
@@ -273,42 +320,8 @@ def verify_capsule_over_ssh(
                 )
             ),
         )
-        if progress:
-            prepared = run_streamed(
-                data_command,
-                progress.event,
-                heartbeat=progress.tick,
-                log=progress.log,
-                verbose=progress.verbose,
-            )
-        else:
-            prepared = subprocess.run(data_command, check=True, stdout=subprocess.PIPE, text=True)
-        inputs = json.loads(prepared.stdout)
+        inputs = json.loads(run(check_command).stdout)
         verify_market_inputs(inputs)
-        if progress:
-            progress.event({"activity": "Checking server strategy imports", "status": "step"})
-        else:
-            print("candidate: checking target strategy imports", file=sys.stderr, flush=True)
-        import_command = _remote(
-            server,
-            "env",
-            f"{OHLRYN_ROOT_ENV}={server.root.as_posix()}",
-            (release / "bin" / "python").as_posix(),
-            "-c",
-            TARGET_IMPORT_CHECK,
-            config,
-        )
-        if progress:
-            run_streamed(
-                import_command,
-                progress.event,
-                heartbeat=progress.tick,
-                log=progress.log,
-                verbose=progress.verbose,
-                timeout=60,
-            )
-        else:
-            subprocess.run(import_command, check=True, capture_output=True, text=True, timeout=60)
         return {
             "check": "strategy-imports",
             "receipt": receipt,
@@ -317,11 +330,48 @@ def verify_capsule_over_ssh(
         }
     finally:
         subprocess.run(
-            _remote(server, *_removal(scratch_root.as_posix(), remote_directory.as_posix())),
+            _verify_cleanup(server, capsule, remote_directory, managed_root, token),
             check=False,
             capture_output=True,
             text=True,
         )
+
+
+def _verify_cleanup(
+    server: ServerSettings,
+    capsule: dict,
+    remote_directory: PurePosixPath,
+    managed_root: PurePosixPath,
+    token: str,
+) -> tuple[str, ...]:
+    """Release this build's lease, then remove its staging and any a dead build left.
+
+    The lease is released by the bootstrap this build shipped, after its own
+    guard has checked its bytes; a shipment that never arrived whole has no
+    bootstrap to run, and its lease was never taken.
+    """
+
+    release = shlex.join(
+        _bootstrap_argv(
+            capsule,
+            remote_directory,
+            "release",
+            "--root",
+            managed_root.as_posix(),
+            "--lease",
+            token,
+        )
+    )
+    incoming = shlex.quote(remote_directory.parent.as_posix())
+    # A day, the same age past which the bootstrap counts a lease as a dead
+    # build's: staging that old belongs to no build still running.
+    script = (
+        f"{release} >/dev/null 2>&1; "
+        f"rm -rf -- {shlex.quote(remote_directory.as_posix())}; "
+        f"if [ -d {incoming} ]; then find {incoming} -mindepth 1 -maxdepth 1 -mmin +1440 "
+        "-exec rm -rf -- {} +; fi"
+    )
+    return _remote(server, "sh", "-c", script)
 
 
 #: Run on the server per seed: refuse a copy whose bytes are not the local
@@ -411,67 +461,156 @@ def _expected_files(capsule_directory: Path, capsule: dict) -> dict[str, str]:
     return expected
 
 
+#: Run here, by this CLI's own interpreter: archive exactly the named files
+#: and pipe the archive into the command after them, which is the target's
+#: receiver over ssh. Its exit status is the receiver's, so the receiver's
+#: refusal is what a caller sees. Entries carry no owner, time or extended
+#: attributes -- only a name, a size and the bytes.
+_SEND_FILES = (
+    "import json,subprocess,sys,tarfile\n"
+    "files=json.loads(sys.argv[1])\n"
+    "process=subprocess.Popen(sys.argv[2:],stdin=subprocess.PIPE)\n"
+    "broken=False\n"
+    "try:\n"
+    " with tarfile.open(fileobj=process.stdin,mode='w|',format=tarfile.PAX_FORMAT) as archive:\n"
+    "  for name,source in files:\n"
+    "   with open(source,'rb') as stream:\n"
+    "    entry=tarfile.TarInfo(name);entry.size=stream.seek(0,2);stream.seek(0)\n"
+    "    entry.mode=0o644;archive.addfile(entry,stream)\n"
+    " process.stdin.close()\n"
+    "except BrokenPipeError:\n"
+    " broken=True\n"
+    " try:\n"
+    "  process.stdin.close()\n"
+    " except OSError:\n"
+    "  pass\n"
+    "code=process.wait()\n"
+    "sys.exit(code if code or not broken else 'the target stopped reading the shipment')\n"
+)
+#: Run on the target by its system python3, with the archive on stdin. Only
+#: the declared names are accepted, each is written beside its final name and
+#: read back from disk against its digest, and only when every one matches do
+#: they all take their final names. ``replace`` empties the directory first:
+#: a staging directory must hold exactly what was shipped, nothing earlier.
+_RECEIVE_FILES = (
+    "import hashlib,json,os,pathlib,shutil,sys,tarfile\n"
+    "root,mode,what=pathlib.Path(sys.argv[1]),sys.argv[2],sys.argv[3]\n"
+    "expected=dict(json.loads(sys.argv[4]))\n"
+    "if root.is_symlink():\n"
+    " sys.exit(f'refuse a symlinked {what} directory: {root}')\n"
+    "if mode=='replace' and root.exists():\n"
+    " shutil.rmtree(root)\n"
+    "root.mkdir(parents=True,exist_ok=True)\n"
+    "suffix=f'.incoming-{os.getpid()}'\n"
+    "staged={}\n"
+    "def fail(message):\n"
+    " for path in staged.values():\n"
+    "  path.unlink(missing_ok=True)\n"
+    " sys.exit(message)\n"
+    "try:\n"
+    " with tarfile.open(fileobj=sys.stdin.buffer,mode='r|') as archive:\n"
+    "  for member in archive:\n"
+    "   if member.name not in expected or member.name in staged or not member.isfile():\n"
+    "    fail(f'{what} shipment holds an unexpected entry: {member.name}')\n"
+    "   path=root/member.name\n"
+    "   path=path.with_name(path.name+suffix)\n"
+    "   path.parent.mkdir(parents=True,exist_ok=True)\n"
+    "   staged[member.name]=path\n"
+    "   with archive.extractfile(member) as source,open(path,'wb') as sink:\n"
+    "    shutil.copyfileobj(source,sink)\n"
+    "except (tarfile.TarError,OSError) as exc:\n"
+    " fail(f'{what} shipment is incomplete or damaged: {exc}')\n"
+    "bad=[name for name,digest in sorted(expected.items()) if name not in staged\n"
+    " or staged[name].is_symlink() or not staged[name].is_file()\n"
+    " or hashlib.sha256(staged[name].read_bytes()).hexdigest()!=digest]\n"
+    "if bad:\n"
+    " fail(f'{what} bytes differ: '+', '.join(bad))\n"
+    "for name,path in staged.items():\n"
+    " os.replace(path,root/name)\n"
+)
+
+
+def ship_files_step(
+    label: str,
+    server: ServerSettings,
+    files: Mapping[str, tuple[Path, str]],
+    remote_directory: PurePosixPath,
+    *,
+    what: str,
+    replace: bool,
+) -> Step:
+    """One command that ships named files to the target and verifies their bytes.
+
+    ``files`` maps each name under ``remote_directory`` to its local source
+    and the digest the target must read back. One archive over one ssh
+    session, where a copy per file was a connection per file: shipping a
+    capsule went from dozens of round trips to one, with the same check --
+    every declared file, read back from the target's disk, against its
+    digest -- and nothing takes its final name until all of them pass.
+    """
+
+    for name in files:
+        relative_path(name)
+    sources = json.dumps(
+        [[name, str(source)] for name, (source, _) in sorted(files.items())],
+        separators=(",", ":"),
+    )
+    expected = json.dumps(
+        [[name, digest] for name, (_, digest) in sorted(files.items())], separators=(",", ":")
+    )
+    receive = _remote(
+        server,
+        "python3",
+        "-c",
+        _RECEIVE_FILES,
+        remote_directory.as_posix(),
+        "replace" if replace else "place",
+        what,
+        expected,
+    )
+    return Step(label, (sys.executable, "-I", "-c", _SEND_FILES, sources, *receive))
+
+
 def build_shipment_steps(
-    server: ServerSettings, capsule_directory: Path, remote_directory: PurePosixPath
+    server: ServerSettings,
+    capsule_directory: Path,
+    remote_directory: PurePosixPath,
+    *,
+    alongside: Mapping[str, Path] | None = None,
 ) -> Iterator[Step]:
     """Stage capsule.json and its payload on the target, verified by bytes.
 
     The remote bootstrap re-verifies every declared file's digest against
     capsule.json before it trusts any of it (its own ``_load_capsule``), so
-    this ships into a plain staging directory rather than the
-    stage-then-atomic-rename dance a release needs: nothing here is ever read
-    except by that strict, self-verifying step, which refuses cleanly rather
-    than materializing a capsule whose bytes do not match its own manifest.
-    A byte-verification step still runs first regardless, so a transport
-    corruption is caught here with a clear message instead of surfacing as an
-    opaque bootstrap failure after the round trip.
+    the staging directory needs no atomic publish of its own: nothing here is
+    ever read except by that strict, self-verifying step, which refuses
+    cleanly rather than materializing a capsule whose bytes do not match its
+    own manifest. The shipment's own byte check (``ship_files_step``) still
+    runs first regardless, so a transport corruption is caught here with a
+    clear message instead of surfacing as an opaque bootstrap failure after
+    the round trip.
+
+    ``alongside`` names further files to stage beside the capsule in the same
+    shipment, checked against the bytes they hold now.
     """
 
     capsule = read_artifact(capsule_directory / "capsule.json")
-    expected = _expected_files(capsule_directory, capsule)
-
-    yield Step(
-        "make room for the capsule",
-        _remote(server, "rm", "-rf", "--", remote_directory.as_posix()),
-    )
-    directories = sorted(
-        {(remote_directory / name).parent.as_posix() for name in expected}
-        | {remote_directory.as_posix()}
-    )
-    yield Step(
-        "create the capsule directories",
-        _remote(server, "install", "-d", "-m", "0755", "--", *directories),
-    )
-    for name in sorted(expected):
-        source = capsule_directory / name
-        yield Step(
-            f"copy {name}",
-            (
-                "scp",
-                "-q",
-                "--",
-                str(source),
-                f"{server.host}:{(remote_directory / name).as_posix()}",
-            ),
-        )
-    yield _verify_shipment(server, remote_directory, expected)
-
-
-def _verify_shipment(
-    server: ServerSettings, remote_directory: PurePosixPath, expected: dict[str, str]
-) -> Step:
-    payload = json.dumps(list(expected.items()), separators=(",", ":"))
-    script = (
-        "import hashlib,json,pathlib,sys;"
-        "root=pathlib.Path(sys.argv[1]);expected=json.loads(sys.argv[2]);"
-        "bad=[name for name,digest in expected "
-        "if (root/name).is_symlink() or not (root/name).is_file() "
-        "or hashlib.sha256((root/name).read_bytes()).hexdigest()!=digest];"
-        "sys.exit('capsule bytes differ: '+', '.join(bad)) if bad else None"
-    )
-    return Step(
-        "verify shipped capsule bytes",
-        _remote(server, "python3", "-c", script, remote_directory.as_posix(), payload),
+    files = {
+        name: (capsule_directory / name, digest)
+        for name, digest in _expected_files(capsule_directory, capsule).items()
+    }
+    for name, source in (alongside or {}).items():
+        if name in files:
+            raise ValueError(f"{name} would replace a capsule file")
+        files[name] = (source, _sha256(source.read_bytes()))
+    label = "ship the capsule" + (" and " + ", ".join(sorted(alongside)) if alongside else "")
+    yield ship_files_step(
+        f"{label} (verified by bytes)",
+        server,
+        files,
+        remote_directory,
+        what="capsule",
+        replace=True,
     )
 
 
@@ -484,6 +623,7 @@ def build_materialize_step(
     managed_root: PurePosixPath,
     python: str = "python3",
     uv: str = "uv",
+    lease: str | None = None,
 ) -> Step:
     """Run the standalone bootstrap on the target, pointed at the shipped capsule.
 
@@ -499,19 +639,9 @@ def build_materialize_step(
     if capsule["kind"] != "runtime-capsule" or capsule["digest"] != expected_digest:
         raise ValueError("capsule differs from reviewed identity")
     verify_payload(capsule, capsule_directory / "payload")
-    name = "bootstrap/host.pyz"
-    if name not in capsule["bootstrap"]:
-        raise ValueError("capsule has no supported standalone bootstrap")
-    remote_bootstrap = (remote_directory / "payload" / name).as_posix()
-    argv = (
-        python,
-        "-I",
-        "-S",
-        "-B",
-        "-c",
-        BOOTSTRAP_GUARD,
-        remote_bootstrap,
-        capsule["bootstrap"][name],
+    argv = _bootstrap_argv(
+        capsule,
+        remote_directory,
         "materialize",
         "--capsule",
         remote_directory.as_posix(),
@@ -521,8 +651,31 @@ def build_materialize_step(
         expected_digest,
         "--uv",
         uv,
+        *(() if lease is None else ("--lease", lease)),
+        python=python,
     )
     return Step(MATERIALIZE_STEP_LABEL, _remote(server, *argv))
+
+
+def _bootstrap_argv(
+    capsule: dict, remote_directory: PurePosixPath, *command: str, python: str = "python3"
+) -> tuple[str, ...]:
+    """The shipped capsule's own bootstrap, run on the target once its guard checks its bytes."""
+
+    name = "bootstrap/host.pyz"
+    if name not in capsule["bootstrap"]:
+        raise ValueError("capsule has no supported standalone bootstrap")
+    return (
+        python,
+        "-I",
+        "-S",
+        "-B",
+        "-c",
+        BOOTSTRAP_GUARD,
+        (remote_directory / "payload" / name).as_posix(),
+        capsule["bootstrap"][name],
+        *command,
+    )
 
 
 def build_materialize_plan(
@@ -627,28 +780,6 @@ _CONFIRM_ACTIVE_SCRIPT = (
 )
 
 
-def build_candidate_shipment_step(
-    server: ServerSettings, candidate_path: Path, remote_directory: PurePosixPath
-) -> Step:
-    """Ship the sealed candidate JSON alongside the capsule; small, no payload.
-
-    Not separately byte-verified the way the capsule is: ``prepare`` below
-    calls ``verify`` on it again before trusting anything, so a transport
-    corruption is refused there, cleanly, rather than silently registered.
-    """
-
-    return Step(
-        "copy candidate.json",
-        (
-            "scp",
-            "-q",
-            "--",
-            str(candidate_path),
-            f"{server.host}:{(remote_directory / 'candidate.json').as_posix()}",
-        ),
-    )
-
-
 def build_prepare_step(
     server: ServerSettings,
     python: PurePosixPath,
@@ -677,7 +808,7 @@ def build_activate_step(
     candidate_digest: str,
 ) -> Step:
     argv = (str(python), "-c", _ACTIVATE_SCRIPT, managed_root.as_posix(), bot, candidate_digest)
-    return Step(f"activate the candidate for {bot}", _remote(server, *argv))
+    return Step(f"{ACTIVATE_LABEL} for {bot}", _remote(server, *argv))
 
 
 def build_confirm_active_step(
@@ -705,7 +836,7 @@ def build_confirm_active_step(
         bot,
         candidate_digest,
     )
-    return Step(f"confirm the candidate is still active for {bot}", _remote(server, *argv))
+    return Step(f"{CONFIRM_ACTIVE_LABEL} for {bot}", _remote(server, *argv))
 
 
 def build_rollback_step(
@@ -779,8 +910,17 @@ def build_candidate_deploy_plan(
 
     remote_directory = capsule_staging_directory(digest)
     python_on_release = release_python(managed_root, digest)
-    steps = list(build_shipment_steps(server, capsule_directory, remote_directory))
-    steps.append(build_candidate_shipment_step(server, candidate_path, remote_directory))
+    # The sealed candidate travels in the same shipment. ``prepare`` verifies
+    # it again before registering anything; the shipment's own byte check
+    # catches a transport corruption first, with a clearer message.
+    steps = list(
+        build_shipment_steps(
+            server,
+            capsule_directory,
+            remote_directory,
+            alongside={"candidate.json": candidate_path},
+        )
+    )
     steps.append(
         build_materialize_step(
             server,
@@ -808,13 +948,13 @@ __all__ = [
     "MATERIALIZE_STEP_LABEL",
     "build_activate_step",
     "build_candidate_deploy_plan",
-    "build_candidate_shipment_step",
     "build_confirm_active_step",
     "build_materialize_plan",
     "build_materialize_step",
     "build_prepare_step",
     "build_rollback_step",
     "build_shipment_steps",
+    "ship_files_step",
     "capsule_staging_directory",
     "parse_materialize_result",
     "probe_target_over_ssh",
@@ -824,4 +964,5 @@ __all__ = [
     "registry_candidate_digests",
     "release_python",
     "verify_capsule_over_ssh",
+    "verify_runtime_root",
 ]

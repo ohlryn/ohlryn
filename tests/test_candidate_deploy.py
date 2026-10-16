@@ -29,6 +29,18 @@ from ohlryn.application.live.rollout import build_deploy_plan
 from ohlryn.deployment import build_capsule, local_store, read_artifact, runtime_target, seal
 from ohlryn.deployment.builder import EngineWheel
 
+_SHIP_CAPSULE = "ship the capsule and candidate.json (verified by bytes)"
+_SHIP_RUN = "ship the verified run manifest (verified by bytes)"
+
+
+def _shipment(step) -> tuple[dict[str, str], str, str, str, dict[str, str]]:
+    """Sources, host, target directory, mode and expected digests of one shipment."""
+
+    sources = dict(json.loads(step.argv[4]))
+    receiver = step.argv[step.argv.index("ssh") :]
+    remote = shlex.split(receiver[2])
+    return sources, receiver[1], remote[3], remote[4], dict(json.loads(remote[6]))
+
 
 @pytest.fixture(autouse=True)
 def _remove_cli_logging_handler_after_test():
@@ -684,7 +696,7 @@ def test_candidate_plan_prepares_the_server_root_with_sudo_before_shipping(
     labels = [step.label for step in plan.steps]
     prepare = plan.steps[labels.index("prepare the server root")]
 
-    assert labels.index("prepare the server root") < labels.index("copy candidate.json")
+    assert labels.index("prepare the server root") < labels.index(_SHIP_CAPSULE)
     assert labels.index("prepare the server root") < labels.index(MATERIALIZE_STEP_LABEL)
     assert prepare.argv[0] == "ssh" and prepare.argv[2].startswith("sudo -n ")
     command = prepare.argv[2]
@@ -713,16 +725,15 @@ def test_candidate_plan_ships_the_sealed_run_manifest_and_names_it_to_the_bot(
     sealed = candidate["attestation"]["run_files"]["manifest.json"]
 
     assert (
-        labels.index("copy candidate.json")
-        < labels.index("copy the verified run manifest")
-        < labels.index("install the verified run manifest")
+        labels.index(_SHIP_CAPSULE)
+        < labels.index(_SHIP_RUN)
         < labels.index("assemble the new release without running it")
     )
-    copy = plan.steps[labels.index("copy the verified run manifest")].argv
-    assert copy[-1] == f"ops@example:{directory}/manifest.json.incoming"
-    assert copy[-2].endswith(f"runs/{candidate['digest']}/artifact/manifest.json")
-    install = plan.steps[labels.index("install the verified run manifest")].argv[2]
-    assert sealed in install and f"{directory}/manifest.json" in install
+    sources, host, remote_directory, mode, expected = _shipment(plan.steps[labels.index(_SHIP_RUN)])
+    assert host == "ops@example"
+    assert (remote_directory, mode) == (directory, "place")
+    assert expected == {"manifest.json": sealed}
+    assert sources["manifest.json"].endswith(f"runs/{candidate['digest']}/artifact/manifest.json")
     # Only the manifest ships; the run's datasets never leave this machine.
     assert not any(
         "/data/" in " ".join(step.argv) for step in plan.steps if "verified" in step.label
@@ -849,7 +860,7 @@ def test_candidate_plan_orders_publish_check_activate_and_restart(tmp_path: Path
     labels = [step.label for step in plan.steps]
 
     assert (
-        labels.index("copy candidate.json")
+        labels.index(_SHIP_CAPSULE)
         < labels.index(MATERIALIZE_STEP_LABEL)
         < labels.index("register the candidate for bot_a")
         < labels.index("assemble the new release without running it")
@@ -1008,6 +1019,11 @@ def test_deploy_yes_runs_steps_in_order_and_records_the_local_ref(
     assert [item["label"] for item in receipt["completed_steps"]] == [
         step.label for step in plan.steps
     ]
+    # Every finished step keeps how long it took.
+    assert all(
+        isinstance(item["seconds"], float) and item["seconds"] >= 0
+        for item in receipt["completed_steps"]
+    )
     assert [(name, item["status"]) for name, item in uploaded] == [("prod", "deployed")]
     assert (
         local_store.read_deploy_refs(manifest.bot("bot_a").candidate_root)["bot_a"]
@@ -1056,6 +1072,8 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
     assert calls == [plan.steps[0].argv]
     receipt = json.loads(next(receipts.glob("*.json")).read_text(encoding="utf-8"))
     assert receipt["status"] == "failed"
+    seconds = receipt["failed_step"].pop("seconds")
+    assert isinstance(seconds, float) and seconds >= 0
     assert receipt["failed_step"] == {
         "index": 1,
         "label": plan.steps[0].label,
@@ -1063,7 +1081,12 @@ def test_deploy_failure_stops_at_the_failed_step_and_records_it(
     }
     assert [item["status"] for item in uploaded] == ["failed"]
     captured = capsys.readouterr()
-    assert "Failed in [1/4] Ship release at step 1/" in captured.err
+    assert f"Failed in [1/4] Ship release at step 1/{len(plan.steps)}: " in captured.err
+    assert "  Cause: exit 23" in captured.err
+    assert "  Running bot: unchanged; no candidate was active and nothing was started" in (
+        captured.err
+    )
+    assert "  Next: fix the cause above, then run deploy apply again" in captured.err
     assert "Receipt:" in captured.err
     assert "Deployment complete:" not in captured.out
 
@@ -1404,15 +1427,124 @@ def test_local_performance_plan_ships_candidate_evidence_before_doctor(tmp_path)
         _manifest(tmp_path, store), "bot_a", candidate_digest=candidate["digest"]
     )
     labels = [step.label for step in plan.steps]
-    assert "copy local performance evidence" in labels
-    assert labels.index("install local performance evidence") < labels.index(
-        "assemble the new release without running it"
+    shipping = "ship the verified run manifest and local performance evidence (verified by bytes)"
+    assert labels.index(shipping) < labels.index("assemble the new release without running it")
+    sources, _host, remote_directory, _mode, expected = _shipment(
+        plan.steps[labels.index(shipping)]
     )
-    step = next(s for s in plan.steps if s.label == "copy local performance evidence")
-    assert step.argv[-1].endswith(f"/verified/{candidate['digest']}/candidate.json.incoming")
+    assert remote_directory.endswith(f"/verified/{candidate['digest']}")
+    assert set(sources) == set(expected) == {"manifest.json", "candidate.json"}
     from ohlryn.application.live.deploy_receipt import candidate_performance_lines
 
     text = "\n".join(candidate_performance_lines(store, candidate["digest"]))
     assert "local-performance-target-smoke" in text
     assert "local market data:" in text and "server market data:" in text
     assert "target full backtest: not performed" in text
+
+
+def test_a_retry_after_a_damaged_shipment_plans_again_and_completes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A receipt records a run; it is never resumed. The next apply plans anew."""
+
+    from ohlryn.cli import main
+
+    manifest, plan, candidate = _deploy_cli_case(tmp_path, monkeypatch)
+    planned: list[object] = []
+
+    def plan_again(*args, **kwargs):
+        planned.append(args)
+        return build_deploy_plan(*args, **kwargs)
+
+    monkeypatch.setattr("ohlryn.application.live.rollout.build_deploy_plan", plan_again)
+    shipment = [step.label for step in plan.steps].index(_SHIP_CAPSULE)
+    damaged = {"once": True}
+
+    def run(argv, **_kwargs):
+        if tuple(argv) == plan.steps[shipment].argv and damaged.pop("once", False):
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="capsule bytes differ: payload/strategy.json\n"
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(
+        "ohlryn.application.live.deploy_receipt.upload_deploy_receipt", lambda *_args: None
+    )
+    receipts = tmp_path / "receipts"
+    argv = [
+        "deploy",
+        "apply",
+        "--deploy",
+        str(tmp_path / "deploy.toml"),
+        "--bot",
+        "bot_a",
+        "--candidate",
+        candidate["digest"],
+        "--receipt-dir",
+        str(receipts),
+        "--yes",
+    ]
+
+    assert main(argv) == 1
+    failed = capsys.readouterr().err
+    assert main(argv) == 0
+
+    assert len(planned) == 2
+    assert "  Cause: capsule bytes differ: payload/strategy.json" in failed
+    assert "  Running bot: unchanged" in failed
+    first, second = (
+        json.loads(path.read_text(encoding="utf-8")) for path in sorted(receipts.glob("*.json"))
+    )
+    assert first["status"] == "failed"
+    assert first["failed_step"]["label"] == _SHIP_CAPSULE
+    assert [item["label"] for item in first["completed_steps"]] == [
+        step.label for step in plan.steps[:shipment]
+    ]
+    assert second["status"] == "deployed"
+    assert [item["label"] for item in second["completed_steps"]] == [
+        step.label for step in plan.steps
+    ]
+
+
+def test_a_failure_says_what_it_left_running_by_where_it_stopped(tmp_path: Path) -> None:
+    from ohlryn.application.live.rollout import deploy_failure_effect
+
+    plan, candidate = _plan(tmp_path)
+    labels = [step.label for step in plan.steps]
+    gate = labels.index("activate the candidate for bot_a")
+    restart = labels.index("restart the bot on the new release")
+    previous = "b" * 64
+
+    def effect(index: int, previous_candidate: str | None = previous):
+        return deploy_failure_effect(
+            plan, index, manifest=tmp_path / "deploy.toml", previous_candidate=previous_candidate
+        )
+
+    for index in (0, gate - 1, gate):
+        impact, next_steps = effect(index)
+        assert impact == f"unchanged; it still runs candidate {previous[:12]}"
+        assert next_steps == ("fix the cause above, then run deploy apply again",)
+    assert effect(0, None)[0] == "unchanged; no candidate was active and nothing was started"
+
+    impact, next_steps = effect(gate + 1)
+    assert impact.startswith("still running its previous release until restarted")
+    assert f"already names {candidate['digest'][:12]} active" in impact
+    assert next_steps[-1].startswith("go back to the previous candidate with: ohlryn rollback")
+    assert f"--to {previous}" in next_steps[-1]
+
+    # A first deploy has no previous release running and nothing to go back to.
+    impact, next_steps = effect(gate + 1, None)
+    assert impact.startswith(
+        f"not started yet; the registry already names {candidate['digest'][:12]}"
+    )
+    assert next_steps == ("fix the cause above, then run deploy apply again",)
+
+    impact, next_steps = effect(restart)
+    assert impact == "may not be running: it was being restarted on the new release"
+    assert any("journalctl" in line for line in next_steps)
+
+    # Only the receipt is missing once every step, the startup check included, passed.
+    impact, next_steps = effect(len(plan.steps))
+    assert impact.startswith("running on the new release")
+    assert next_steps == ()

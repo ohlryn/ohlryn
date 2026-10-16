@@ -78,9 +78,18 @@ def _archive(project: Path, revision: str, roots: list[str]) -> dict[str, bytes]
     staged = _run("git", "-C", project, "--literal-pathspecs", "ls-files", "--stage", "--", *roots)
     if any(line.startswith("160000 ") for line in staged.splitlines()):
         raise ValueError("submodules are not a source closure")
-    data = subprocess.check_output(
-        ["git", "-C", str(project), "--literal-pathspecs", "archive", revision, "--", *roots]
+    # A partial clone fetches blobs as the archive reads them, and git reports
+    # that fetch on stderr; it is kept off the operator's terminal and named
+    # only if the archive fails.
+    archived = subprocess.run(
+        ["git", "-C", str(project), "--literal-pathspecs", "archive", revision, "--", *roots],
+        capture_output=True,
+        check=False,
     )
+    if archived.returncode:
+        reason = archived.stderr.decode(errors="replace").strip().splitlines()
+        raise ValueError(f"git archive failed: {reason[-1] if reason else archived.returncode}")
+    data = archived.stdout
     result = {}
     with tarfile.open(fileobj=io.BytesIO(data)) as archive:
         for member in archive:

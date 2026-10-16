@@ -588,13 +588,15 @@ def test_a_bytecode_cache_left_in_a_layer_is_not_a_difference(tmp_path):
     source, manifest = capsule(tmp_path)
     result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
     site = next(Path(result["dependency_environment"]).glob("lib/python*/site-packages/packaging"))
-    site.chmod(0o755)
     cache = site / "__pycache__"
-    cache.mkdir()
-    (cache / "version.cpython-312.pyc").write_bytes(b"stale")
-    site.chmod(0o555)
+    recorded = sorted(cache.iterdir())  # compiled when the environment was installed
+    cache.chmod(0o755)
+    stray = cache / "stray.cpython-312.pyc"
+    stray.write_bytes(b"stale")
+    cache.chmod(0o555)
     assert inspect_materialization(result["release"])["receipt"] == result["receipt"]
-    assert not cache.exists()
+    assert not stray.exists()
+    assert sorted(cache.iterdir()) == recorded
     clean = subprocess.run([result["ohlryn"]], capture_output=True, text=True)
     assert clean.stdout.strip() == "first" and clean.stderr == ""
     # Anything that is not a bytecode cache is still a difference.
@@ -638,3 +640,79 @@ def test_launch_still_refuses_a_release_outside_its_managed_root(tmp_path):
     owner.unlink()
     owner.write_bytes(original)
     assert Path(result["release"]).exists()
+
+
+def test_the_dependency_environment_is_compiled_once_and_its_bytecode_recorded(tmp_path):
+    from pathlib import Path
+
+    from ohlryn.deployment import inspect_materialization, materialize_capsule
+
+    source, manifest = capsule(tmp_path)
+    result = materialize_capsule(source, tmp_path / "runtime", expected_digest=manifest["digest"])
+    environment = Path(result["dependency_environment"])
+    recorded = json.loads((environment / ".complete.json").read_bytes())["files"]
+    compiled = [name for name in recorded if "/packaging/__pycache__/" in name]
+    assert compiled and all(name.endswith(".pyc") for name in compiled)
+    # A launch reads them and leaves them in place: they are part of the layer.
+    assert subprocess.check_output([result["ohlryn"]], text=True).strip() == "first"
+    assert inspect_materialization(result["release"])["receipt"] == result["receipt"]
+    assert all((environment / name).is_file() for name in compiled)
+
+
+def test_a_check_leases_its_release_and_releasing_keeps_it_for_the_next_build(tmp_path):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    from ohlryn.deployment.materialize import bootstrap_command
+
+    source, manifest = capsule(tmp_path)
+    root = tmp_path / "verify-runtime"
+    lease = "c" * 32
+
+    def bootstrap(*arguments):
+        command = bootstrap_command(
+            source, expected_digest=manifest["digest"], python=sys.executable, arguments=arguments
+        )
+        return json.loads(subprocess.check_output(command, text=True, stderr=subprocess.PIPE))
+
+    uv = shutil.which("uv")
+    materialized = bootstrap(
+        "materialize", "--capsule", str(source), "--root", str(root),
+        "--digest", manifest["digest"], "--uv", uv, "--lease", lease,
+    )  # fmt: skip
+    leased = json.loads((root / "leases" / f"{lease}.json").read_bytes())
+    assert leased == {"capsule_digest": manifest["digest"]}
+
+    released = bootstrap("release", "--root", str(root), "--lease", lease)
+
+    assert released["removed"] == {"releases": 0, "wheels": 0, "dependencies": 0}
+    assert not (root / "leases" / f"{lease}.json").exists()
+    assert Path(materialized["release"]).is_dir()
+    again = bootstrap(
+        "materialize", "--capsule", str(source), "--root", str(root),
+        "--digest", manifest["digest"], "--uv", uv, "--lease", "d" * 32,
+    )  # fmt: skip
+    assert again["dependency_cache_hit"] is True
+
+
+def test_a_release_whose_layer_was_removed_is_materialized_again_not_just_inspected(tmp_path):
+    import shutil
+    from pathlib import Path
+
+    from ohlryn.deployment import inspect_materialization, materialize_capsule
+    from ohlryn.deployment._host import _unseal
+
+    source, manifest = capsule(tmp_path)
+    root = tmp_path / "runtime"
+    first = materialize_capsule(source, root, expected_digest=manifest["digest"])
+    wheel = root / "wheels" / manifest["engine"]["wheel"]["sha256"]
+    _unseal(wheel)
+    shutil.rmtree(wheel)
+
+    again = materialize_capsule(source, root, expected_digest=manifest["digest"])
+
+    assert again["receipt"] == first["receipt"]
+    assert (wheel / ".complete.json").is_file()
+    assert inspect_materialization(again["release"])["receipt"] == first["receipt"]
+    assert Path(again["release"]).is_dir()

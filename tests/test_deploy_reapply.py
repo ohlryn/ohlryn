@@ -170,7 +170,7 @@ def test_reapplying_the_active_candidate_restarts_it_without_a_registry_transiti
     assert [item["label"] for item in receipt["completed_steps"]] == labels
     assert not any(label.startswith(("register the", "activate the")) for label in labels)
     assert MATERIALIZE_STEP_LABEL not in labels
-    assert "copy capsule.json" not in labels
+    assert not any(label.startswith("ship the capsule") for label in labels)
     doctor = labels.index("assemble the new release without running it")
     assert doctor < labels.index(CONFIRM_LABEL) < labels.index("preserve the previous unit")
     assert labels.index("install managed environment") < doctor
@@ -203,7 +203,9 @@ def test_reapplying_the_active_candidate_restarts_it_without_a_registry_transiti
     )
     assert "[2/4] Check and confirm Done" in captured.err
     assert "[4/4] Restart and verify Done" in captured.err
-    assert f"Reapplied: bot_a -> {candidate['digest']}" in captured.out
+    assert f"Reapplied: bot_a -> {candidate['digest'][:12]} (registry unchanged) · " in (
+        captured.out
+    )
 
 
 def test_reapply_stops_before_the_unit_when_another_candidate_was_activated_meanwhile(

@@ -8,6 +8,8 @@ remote bootstrap invocation looks like), not about running one.
 from __future__ import annotations
 
 import json
+import shlex
+import subprocess
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -67,58 +69,199 @@ def test_staging_directory_is_named_after_the_capsule_digest() -> None:
     assert capsule_staging_directory("a" * 64) == PurePosixPath(f"/tmp/.ohlryn-capsule-{'a' * 64}")
 
 
-def test_shipment_copies_capsule_json_and_every_payload_file(tmp_path: Path) -> None:
-    capsule_directory = _capsule(tmp_path)
-    remote = capsule_staging_directory(_digest(capsule_directory))
-
-    steps = list(build_shipment_steps(_SERVER, capsule_directory, remote))
-
-    copy_labels = {step.label for step in steps if step.label.startswith("copy ")}
-    assert copy_labels == {
-        "copy capsule.json",
-        "copy payload/engine/ohlryn-0.0.1a0-py3-none-any.whl",
-        "copy payload/pyproject.toml",
-        "copy payload/strategy.json",
-        "copy payload/bootstrap/host.pyz",
-        "copy payload/uv.lock",
-        "copy payload/requirements.txt",
-        "copy payload/strategy/sample_strategy-1.0.0-py3-none-any.whl",
-    }
-    assert steps[0].label == "make room for the capsule"
-    assert steps[0].argv[0] == "ssh"
-    assert steps[-1].label == "verify shipped capsule bytes"
+_CAPSULE_FILES = {
+    "capsule.json",
+    "payload/engine/ohlryn-0.0.1a0-py3-none-any.whl",
+    "payload/pyproject.toml",
+    "payload/strategy.json",
+    "payload/bootstrap/host.pyz",
+    "payload/uv.lock",
+    "payload/requirements.txt",
+    "payload/strategy/sample_strategy-1.0.0-py3-none-any.whl",
+}
 
 
-def test_every_copy_step_lands_inside_the_staging_directory(tmp_path: Path) -> None:
-    capsule_directory = _capsule(tmp_path)
-    remote = capsule_staging_directory(_digest(capsule_directory))
+def _local_ssh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, corrupt: bytes = b"") -> None:
+    """Put an ``ssh`` on PATH that runs the remote command here.
 
-    steps = list(build_shipment_steps(_SERVER, capsule_directory, remote))
+    ``corrupt`` names bytes the transport flips on the way, the first time
+    they pass: a damaged file inside an archive that still parses.
+    """
 
-    for step in steps:
-        if step.label.startswith("copy "):
-            assert step.argv[0] == "scp"
-            destination = step.argv[-1]
-            assert destination.startswith(f"{_SERVER.host}:{remote.as_posix()}/")
+    import os
+    import stat
+    import sys
 
-
-def test_shipment_verification_names_every_file_and_its_digest(tmp_path: Path) -> None:
-    capsule_directory = _capsule(tmp_path)
-    remote = capsule_staging_directory(_digest(capsule_directory))
-
-    steps = list(build_shipment_steps(_SERVER, capsule_directory, remote))
-    verify_step = steps[-1]
-
-    assert verify_step.argv[0] == "ssh"
-    payload = verify_step.argv[-1]
-    assert "capsule.json" in payload
-    assert "payload/strategy.json" in payload
-    # The digest of the local capsule.json bytes must appear, proving the
-    # verification is bound to the exact bytes this shipment sends.
-    capsule_sha = (
-        __import__("hashlib").sha256((capsule_directory / "capsule.json").read_bytes()).hexdigest()
+    bin_directory = tmp_path / "bin"
+    bin_directory.mkdir(exist_ok=True)
+    flip = (
+        "import sys;data=sys.stdin.buffer.read();needle=bytes.fromhex(sys.argv[1]);"
+        "index=data.find(needle);assert index>=0,'needle not in stream';"
+        "data=data[:index]+bytes([data[index]^1])+data[index+1:];sys.stdout.buffer.write(data)"
     )
-    assert capsule_sha in payload
+    body = f'{sys.executable} -c "{flip}" {corrupt.hex()} | sh -c "$1"' if corrupt else 'sh -c "$1"'
+    ssh = bin_directory / "ssh"
+    ssh.write_text(f"#!/bin/sh\nshift\n{body}\n")
+    ssh.chmod(ssh.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setenv("PATH", f"{bin_directory}{os.pathsep}{os.environ['PATH']}")
+
+
+def _run(step) -> subprocess.CompletedProcess:
+    return subprocess.run(step.argv, capture_output=True, text=True, check=False)
+
+
+def test_shipment_is_one_step_naming_every_file_and_its_digest(tmp_path: Path) -> None:
+    import hashlib
+
+    capsule_directory = _capsule(tmp_path)
+    remote = capsule_staging_directory(_digest(capsule_directory))
+
+    (step,) = build_shipment_steps(_SERVER, capsule_directory, remote)
+
+    assert step.label == "ship the capsule (verified by bytes)"
+    receiver = step.argv[step.argv.index("ssh") :]
+    assert receiver[1] == _SERVER.host
+    expected = dict(json.loads(shlex.split(receiver[2])[-1]))
+    assert set(expected) == _CAPSULE_FILES
+    # Bound to the exact bytes this shipment sends.
+    capsule_sha = hashlib.sha256((capsule_directory / "capsule.json").read_bytes()).hexdigest()
+    assert expected["capsule.json"] == capsule_sha
+    assert remote.as_posix() in shlex.split(receiver[2])
+
+
+def test_a_shipment_lands_byte_for_byte_and_replaces_what_was_staged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capsule_directory = _capsule(tmp_path / "local")
+    remote = tmp_path / "remote" / "staging"
+    (remote / "payload").mkdir(parents=True)
+    (remote / "payload" / "left-over.txt").write_text("from an earlier shipment")
+    _local_ssh(tmp_path, monkeypatch)
+
+    (step,) = build_shipment_steps(_SERVER, capsule_directory, PurePosixPath(remote))
+    result = _run(step)
+
+    assert result.returncode == 0, result.stderr
+    landed = {path.relative_to(remote).as_posix() for path in remote.rglob("*") if path.is_file()}
+    assert landed == _CAPSULE_FILES
+    for name in _CAPSULE_FILES:
+        assert (remote / name).read_bytes() == (capsule_directory / name).read_bytes()
+
+
+def test_a_file_damaged_in_transit_is_named_and_nothing_takes_its_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    capsule_directory = _capsule(tmp_path / "local")
+    remote = tmp_path / "remote"
+    _local_ssh(
+        tmp_path,
+        monkeypatch,
+        corrupt=(capsule_directory / "payload" / "strategy.json").read_bytes()[:24],
+    )
+
+    (step,) = build_shipment_steps(_SERVER, capsule_directory, PurePosixPath(remote))
+    result = _run(step)
+
+    assert result.returncode != 0
+    assert "capsule bytes differ: payload/strategy.json" in result.stderr
+    assert not [path for path in remote.rglob("*") if path.is_file()]
+
+
+def _receive(
+    tmp_path: Path, archive: bytes, expected: dict[str, str], *, replace: bool
+) -> subprocess.CompletedProcess:
+    import sys
+
+    from ohlryn.application.live.remote_materialize import _RECEIVE_FILES
+
+    return subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-c",
+            _RECEIVE_FILES,
+            str(tmp_path / "target"),
+            "replace" if replace else "place",
+            "verified run",
+            json.dumps(list(expected.items())),
+        ],
+        input=archive,
+        capture_output=True,
+        check=False,
+    )
+
+
+def _archive(files: dict[str, bytes]) -> bytes:
+    import io
+    import tarfile
+
+    stream = io.BytesIO()
+    with tarfile.open(fileobj=stream, mode="w") as archive:
+        for name, data in files.items():
+            entry = tarfile.TarInfo(name)
+            entry.size = len(data)
+            archive.addfile(entry, io.BytesIO(data))
+    return stream.getvalue()
+
+
+def _sha(data: bytes) -> str:
+    import hashlib
+
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_the_receiver_refuses_an_entry_it_was_not_told_to_expect(tmp_path: Path) -> None:
+    result = _receive(
+        tmp_path,
+        _archive({"manifest.json": b"{}", "../escape": b"x"}),
+        {"manifest.json": _sha(b"{}")},
+        replace=False,
+    )
+
+    assert result.returncode != 0
+    assert b"unexpected entry: ../escape" in result.stderr
+    assert not (tmp_path / "escape").exists()
+    assert not (tmp_path / "target" / "manifest.json").exists()
+
+
+def test_the_receiver_refuses_a_cut_short_stream(tmp_path: Path) -> None:
+    whole = _archive({"manifest.json": b"x" * 4096})
+
+    result = _receive(tmp_path, whole[:1200], {"manifest.json": _sha(b"x" * 4096)}, replace=False)
+
+    assert result.returncode != 0
+    assert b"incomplete or damaged" in result.stderr or b"bytes differ" in result.stderr
+    assert not (tmp_path / "target" / "manifest.json").exists()
+
+
+def test_placing_files_replaces_only_them_and_only_when_all_match(tmp_path: Path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "manifest.json").write_bytes(b"old manifest")
+    (target / "kept.json").write_bytes(b"other")
+    expected = {"manifest.json": _sha(b"new manifest"), "candidate.json": _sha(b"evidence")}
+
+    refused = _receive(
+        tmp_path,
+        _archive({"manifest.json": b"new manifest", "candidate.json": b"tampered"}),
+        expected,
+        replace=False,
+    )
+    assert refused.returncode != 0
+    assert b"verified run bytes differ: candidate.json" in refused.stderr
+    assert (target / "manifest.json").read_bytes() == b"old manifest"
+    assert sorted(path.name for path in target.iterdir()) == ["kept.json", "manifest.json"]
+
+    placed = _receive(
+        tmp_path,
+        _archive({"manifest.json": b"new manifest", "candidate.json": b"evidence"}),
+        expected,
+        replace=False,
+    )
+    assert placed.returncode == 0, placed.stderr
+    assert (target / "manifest.json").read_bytes() == b"new manifest"
+    assert (target / "candidate.json").read_bytes() == b"evidence"
+    assert (target / "kept.json").read_bytes() == b"other"
 
 
 def test_materialize_step_wraps_the_bootstrap_over_ssh(tmp_path: Path) -> None:
@@ -184,8 +327,10 @@ def test_build_materialize_plan_ships_then_materializes(tmp_path: Path) -> None:
         managed_root=PurePosixPath("/srv/ohlryn/runtime"),
     )
 
-    assert steps[-1].label == MATERIALIZE_STEP_LABEL
-    assert steps[-2].label == "verify shipped capsule bytes"
+    assert [step.label for step in steps] == [
+        "ship the capsule (verified by bytes)",
+        MATERIALIZE_STEP_LABEL,
+    ]
 
 
 def test_every_remote_argument_is_quoted(tmp_path: Path) -> None:
@@ -297,8 +442,9 @@ def test_candidate_deploy_plan_ships_materializes_and_registers(tmp_path: Path) 
     )
 
     labels = [step.label for step in steps]
-    assert "copy candidate.json" in labels
-    assert labels.index("copy candidate.json") > labels.index("verify shipped capsule bytes")
+    assert labels[0] == "ship the capsule and candidate.json (verified by bytes)"
+    receiver = steps[0].argv[steps[0].argv.index("ssh") :]
+    assert "candidate.json" in dict(json.loads(shlex.split(receiver[2])[-1]))
     assert labels[-2] == MATERIALIZE_STEP_LABEL
     assert labels[-1] == "register the candidate for bot-a"
     assert "activate the candidate for bot-a" not in labels
@@ -364,11 +510,12 @@ def test_remote_verification_checks_imports_without_backtest_or_reverse_copy(
         if argv[0] == "ssh" and "materialize" in argv[2]:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"receipt": receipt}))
         if argv[0] == "ssh" and "candidate-data" in argv[2]:
+            # Data and imports are checked by one remote process.
+            if failure == "imports":
+                raise subprocess.CalledProcessError(1, argv)
             return subprocess.CompletedProcess(
                 argv, 0, stdout=json.dumps({} if failure == "inputs" else data_identity("server"))
             )
-        if argv[0] == "ssh" and "resolve_fingerprints" in argv[2] and failure == "imports":
-            raise subprocess.CalledProcessError(1, argv)
         return subprocess.CompletedProcess(argv, 0, stdout="")
 
     monkeypatch.setattr("ohlryn.application.live.remote_materialize.subprocess.run", fake_run)
@@ -403,16 +550,21 @@ def test_remote_verification_checks_imports_without_backtest_or_reverse_copy(
         assert result["inputs"] == data_identity("server")
         assert result["receipt"] == receipt
         assert result["check"] == "strategy-imports"
-        assert any("resolve_fingerprints" in c[2] for c in calls if c[0] == "ssh")
-        assert any(
-            "from ohlryn.server.deployment import serving_attachment" in c[2]
-            for c in calls
-            if c[0] == "ssh"
-        )
-        assert any("candidate-data" in c[2] for c in calls if c[0] == "ssh")
-    assert not any(" backtest " in c[2] for c in calls if c[0] == "ssh")
-    assert all(c[-1].startswith(_SERVER.host + ":") for c in calls if c[0] == "scp")
-    assert calls[-1][0] == "ssh" and "rm -rf" in calls[-1][2]
+        (check,) = [c for c in calls if c[0] == "ssh" and "candidate-data" in c[2]]
+        assert "resolve_fingerprints" in check[2]
+        assert "from ohlryn.server.deployment import serving_attachment" in check[2]
+    remote = [c for c in calls if c[0] == "ssh"]
+    assert not any(" backtest " in c[2] for c in remote)
+    assert not any(c[0] == "scp" for c in calls)
+    # Installed under the server root, kept between builds, leased by this one.
+    (materialize,) = [c for c in remote if "materialize" in c[2]]
+    assert f"--root {_SERVER.root}/verify-runtime" in materialize[2]
+    lease = shlex.split(materialize[2])[-1]
+    assert "--lease" in shlex.split(materialize[2])
+    assert not any("/tmp" in c[2] for c in remote)
+    assert calls[-1][0] == "ssh"
+    assert f"release --root {_SERVER.root}/verify-runtime --lease {lease}" in calls[-1][2]
+    assert f"rm -rf -- {_SERVER.root}/verify-incoming/{capsule['digest']}-{lease}" in calls[-1][2]
 
 
 def test_read_remote_registry_entry_distinguishes_missing_from_unreadable(
@@ -502,30 +654,6 @@ def test_read_remote_registry_events_reads_json_lines_and_rejects_wrong_bot(
         read_remote_registry_events(_SERVER, root, "bot-a")
 
 
-def test_cleanup_removes_a_sealed_verification_root(tmp_path):
-    import os
-    import shlex
-    import subprocess
-
-    from ohlryn.application.live.remote_materialize import _removal
-    from ohlryn.deployment._host import _seal
-
-    scratch = tmp_path / "scratch"
-    layer = scratch / "releases" / "digest" / "payload"
-    layer.mkdir(parents=True)
-    (layer / "file.py").write_text("")
-    _seal(scratch / "releases" / "digest")
-    staging = tmp_path / "staging"
-    staging.mkdir()
-    missing = tmp_path / "never-created"
-
-    subprocess.run(
-        shlex.join(_removal(str(scratch), str(staging), str(missing))), shell=True, check=True
-    )
-    assert not scratch.exists() and not staging.exists()
-    assert os.listdir(tmp_path) == []
-
-
 def test_a_host_is_seeded_only_with_what_it_lacks(tmp_path: Path, monkeypatch) -> None:
     import hashlib
     import subprocess
@@ -589,3 +717,82 @@ def test_a_seed_outside_the_data_root_is_refused(tmp_path: Path) -> None:
         remote_materialize.seed_server_data(
             server, {"../etc/passwd": (tmp_path / "x", "0" * 64)}, token="t"
         )
+
+
+def _run_target_check(tmp_path: Path, import_check: str, *, code: int = 0, seconds: int = 60):
+    """Run the target check against a stub engine CLI whose candidate-data prints noise."""
+
+    import sys
+
+    from ohlryn.application.live.remote_materialize import _target_check_script
+
+    stub = tmp_path / "stub" / "ohlryn"
+    stub.mkdir(parents=True, exist_ok=True)
+    (stub / "__init__.py").write_text("")
+    (stub / "cli.py").write_text(
+        "import json,sys\n"
+        "def main(argv):\n"
+        "    print('a strategy printed this')\n"
+        "    print(json.dumps({'argv': argv}))\n"
+        f"    return {code}\n"
+    )
+    script = _target_check_script(import_check, seconds=seconds)
+    prefix = f"import sys;sys.path.insert(0,{str(stub.parent)!r})\n"
+    return subprocess.run(
+        [sys.executable, "-I", "-c", prefix + script,
+         "bot.json", "/srv/data", "--universe-membership", "members.json"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env={"OHLRYN_PROGRESS": "jsonl", "OHLRYN_PROGRESS_LOCATION": "server"},
+    )  # fmt: skip
+
+
+def test_the_target_check_returns_only_the_data_identity_after_both_checks(tmp_path: Path):
+    result = _run_target_check(tmp_path, "import sys\nprint('import noise', sys.argv)")
+
+    assert result.returncode == 0, result.stderr
+    # The data step's own stdout, untouched; everything else went to stderr.
+    lines = result.stdout.splitlines()
+    assert lines[0] == "a strategy printed this"
+    assert json.loads(lines[1]) == {
+        "argv": [
+            "candidate-data",
+            "--config",
+            "bot.json",
+            "--data",
+            "/srv/data",
+            "--universe-membership",
+            "members.json",
+        ]
+    }
+    assert "import noise ['-c', 'bot.json']" in result.stderr
+    assert 'ohlryn-progress:{"activity": "Checking strategy imports"' in result.stderr
+
+
+def test_the_target_check_stops_when_the_data_step_fails(tmp_path: Path):
+    result = _run_target_check(tmp_path, "raise AssertionError('imports ran')", code=2)
+
+    assert result.returncode == 2
+    assert "imports ran" not in result.stderr
+    assert "Checking strategy imports" not in result.stderr
+
+
+def test_a_failing_or_hanging_import_fails_the_target_check(tmp_path: Path):
+    failed = _run_target_check(tmp_path, "import strategy_that_is_not_there")
+    assert failed.returncode != 0
+    assert "ModuleNotFoundError" in failed.stderr
+
+    hung = _run_target_check(tmp_path, "import time\ntime.sleep(30)", seconds=1)
+    assert hung.returncode != 0
+    assert "strategy imports did not finish within 1s" in hung.stderr
+
+    # An import that swallows the timeout and keeps waiting is still stopped.
+    swallowed = _run_target_check(
+        tmp_path,
+        "import time\ntry:\n    time.sleep(30)\nexcept Exception:\n    time.sleep(30)",
+        seconds=1,
+    )
+    assert swallowed.returncode == 124
+    assert "strategy imports did not finish within 1s" in swallowed.stderr
+    assert swallowed.stdout == ""

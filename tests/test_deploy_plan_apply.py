@@ -124,7 +124,7 @@ def test_plan_with_published_candidate_shows_exact_steps_without_writing(
     )
     output = capsys.readouterr().out
     assert f"Actions: {len(rollout.steps)} exact steps" in output
-    assert "Active candidate: " + "a" * 64 in output
+    assert "Active candidate: " + "a" * 12 + "\n" in output
     assert "cannot compare" in output
     assert f"--candidate {candidate['digest']}" in output
     assert "  1. refuse a competing" not in output
@@ -230,7 +230,7 @@ def test_apply_shows_review_before_confirmation_and_cancel_writes_nothing(
     def refuse(prompt: str) -> str:
         preview = capsys.readouterr().out
         assert "Deployment review:" in preview
-        assert f"New candidate: {candidate['digest']}" in preview
+        assert f"New candidate: {candidate['digest'][:12]}\n" in preview
         assert "Active candidate: none" in preview
         assert "No changes have been made" in preview
         assert "Deploy this candidate" in prompt

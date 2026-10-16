@@ -59,15 +59,22 @@ live bot을 시작하거나 거래소에 접속하거나 배포하지 않는다.
 검사하지 않는다. 그 검사는 전략 프로젝트의 테스트가 맡는다(`ohlryn candidate-resume-check`,
 백테스트 엔진 문서 참조). 로컬 백테스트는 로컬 candidate 저장소의 `verify-runtime/`에서 실행되고
 이후 빌드가 이를 재사용한다. 의존성 closure와 엔진이 앞선 빌드와 같으면 설치와 새 환경의
-느린 첫 실행을 건너뛴다. TTY에서는 현재 단계 아래에
-세부 진행과 하위 명령 메시지가 임시로 보이고, 단계가 끝나면 지워진다. 완료된 단계와
+느린 첫 실행을 건너뛴다. 저장소가 이미 빌드한 엔진 commit이면(`--engine-source`나 Git으로
+설치한 CLI) 다시 clone·빌드하지 않고 저장소의 `engine-builds/`에 남긴 wheel을 쓴다.
+bytes가 기록과 다른 항목은 다시 만든다. TTY에서는 현재 단계 아래에
+세부 진행이 임시로 보이고, 단계가 끝나면 지워진다. 완료된 단계와
 각 소요 시간은 남는다. 출력을 리다이렉트하면 단계 시작·완료와 제한된 진행 메시지가
-새 줄로 남는다. 설치된 패키지 목록은 기본 출력에서 숨기고, 종목과 timeframe별
-영구 상세 내역과 함께 `build-candidate --verbose`에서 볼 수 있다.
-완료 출력은 후보 digest, 로컬·서버 데이터 파일 수와 짧은 지문,
-백테스트 기간·CAGR·MDD·거래 수, 미배포 상태, 다음 `deploy plan` 명령을 표시한다.
-`--verbose`에는 전체 지문과 지표가 나온다. 다음 명령으로 `deploy apply`가, 선택적
-미리보기로 `deploy plan`이 표시된다. 실패한 후보는 봉인되거나 배포되지 않는다.
+새 줄로 남는다. 다른 도구의 원문 출력(git, uv, 설치된 패키지 목록)은 종목과 timeframe별
+영구 상세 내역과 함께 `build-candidate --verbose`에서만 보이고, verbose 줄마다 그 단계에서
+지난 초가 앞에 붙는다.
+완료 출력은 빌드에 걸린 시간, 짧은 후보 digest, 로컬·서버 데이터 파일 수와 짧은 지문,
+그리고 두 지문이 다른 것이 정상인지(양쪽이 각자 갱신하고 백테스트는 로컬 데이터만 읽는다)
+확인할 일인지(양쪽이 준비한 파일이 다르다)를 표시한다. 이어서 백테스트 기간과 그 일수,
+기간 수익률·CAGR·MDD·거래 수를 소수 둘째 자리로, 성과 평가가 아닌 검증용 실행이라는
+표시와 함께 보이고, 미배포 상태와 다음 명령을 표시한다. `--verbose`에는 전체 digest,
+provider의 전체 버전, 모든 지표가 나온다. 다음 명령으로 `deploy apply`가, 선택적
+미리보기로 `deploy plan`이 표시된다. 실패는 단계를 밝힌 뒤 원인, 운영 중인 봇이 바뀌지
+않았다는 사실, 다음 행동을 각각 한 줄로 보인다. 실패한 후보는 봉인되거나 배포되지 않는다.
 
 이후 후보에 쓸 엔진을 업데이트하려면 설치된 CLI를 업그레이드하고 새 후보를
 빌드한다. 기존 후보에는 봉인된 엔진과 의존성이 그대로 남는다. Apply는 재빌드하지 않는다.
@@ -85,6 +92,13 @@ restart는 기존 integrity-warning 정책을 유지한다.
 기존 release의 불변 bootstrap은 교체되지 않는다. 커널 변경을 거절하는 이전
 bootstrap의 release에는 새 후보를 빌드해 명시적으로 배포해야 한다.
 저장된 capsule·receipt·launcher를 직접 수정하지 않는다.
+
+의존성 환경은 설치할 때 한 번 바이트코드로 컴파일하고, 그 파일은 layer의 기록된 inventory에
+포함된다. Release는 `-B`로 실행되어 바이트코드를 쓰지 않고, 컴파일된 것을 읽기만 한다.
+그래서 그 환경에서 시작하는 프로세스(`live doctor`, 봇, reference refresh마다)가 import를
+다시 컴파일하지 않는다(2코어 서버에서 시작당 약 2초). 엔진·전략 wheel과 payload는 각자의
+inventory와 파일 단위로 대조하므로 컴파일하지 않는다. 이전에 설치된 환경은 그대로 실행되고,
+다음에 새로 생기는 의존성 closure부터 컴파일된다.
 
 `local`은 **실행 위치**이며 paper 거래나 testnet이 아니다. 조립된 봇은 기본적으로
 주문이 enabled이고 실거래 endpoint를 사용한다. environment 파일이 `ACCOUNT=paper`라고
@@ -361,10 +375,16 @@ history를 해석하지 않고 문서를 검증하며, reference refresh도 rele
 
 원격 봇은 대상용 capsule도 별도로 만든다. 두 capsule의 엔진 commit·wheel bytes,
 전략 source, bot 문서와 dependency lock은 같아야 한다. 플랫폼에 따라 선택된 의존성과
-capsule digest는 구분해서 보존한다. 서버는 자신의 `<OHLRYN_ROOT>/data`에 부족한
-Binance·Bybit 봉·펀딩을 준비하고, 임시 경로에서 대상 capsule 설치와 전략 import·지문
-계산만 점검한다(import 점검 제한 60초). 서버에서 전체 백테스트를 실행하거나 시장
-데이터를 로컬로 보내지 않는다. 데이터 시작일이 없으면 2017-01-01부터 확인하되 거래소가
+capsule digest는 구분해서 보존한다. Capsule은 ssh 접속 한 번에 archive 하나로 보내고,
+모든 파일을 쓴 뒤 서버 디스크에서 다시 읽어 digest와 대조해 모두 맞아야 최종 이름을 준다. 서버는 이를
+`<OHLRYN_ROOT>/verify-runtime/`에 materialize한다. 배포의 runtime root(`runtime/`) 옆에 있는
+별도 root이며 점검은 `runtime/`을 건드리지 않는다. 설치는 남겨 두어, 의존성 closure가 같은
+다음 빌드가 설치된 환경을 재사용한다. 빌드마다 점검하는 release에 lease를 잡고, 끝날 때
+lease가 없고 7일 동안 어느 빌드도 쓰지 않은 release와, 남은 release가 쓰지 않고 7일 동안 쓰이지
+않은 wheel·의존성 layer를 지운다. 분류할 수 없는 release가 있으면 layer는 하나도 지우지 않는다. Capsule 자체는 빌드마다 `<OHLRYN_ROOT>/verify-incoming/`에 두었다가 끝나면
+지운다. 그다음 그 release의 프로세스 하나가 서버의 `<OHLRYN_ROOT>/data`에 부족한
+Binance·Bybit 봉·펀딩을 준비하고 전략 import·지문 계산을 점검한다(import 점검 제한 60초).
+서버에서 전체 백테스트를 실행하거나 시장 데이터를 로컬로 보내지 않는다. 데이터 시작일이 없으면 2017-01-01부터 확인하되 거래소가
 공개한 상장 경계를 따른다.
 
 후보에는 `local-performance-target-smoke` 증거로 실제 로컬 실행 capsule, 원본 run
@@ -434,7 +454,10 @@ unit으로 되돌리는 명령을 출력한다. 이전 버전에서는 활성 �
 `server = "local"`인 봇은 plan 조회와 로컬 candidate 빌드는 가능하지만
 배포할 서버가 없으므로 apply는 할 수 없다.
 
-원격 흐름은 불변 byte를 전송·검증하고, release를 materialize하고, `live doctor`를
+원격 흐름은 불변 byte를 전송·검증하고(capsule과 봉인된 candidate를 archive 하나로, 이어서
+verified run을 또 하나로 보내며, 각 파일은 이름을 갖기 전에 대상에서 digest와 대조한다. managed
+environment 파일은 지금처럼 하나씩 복사·검증한다),
+release를 materialize하고, `live doctor`를
 실행하고, candidate를 활성화하고, 안정적인 `.before` unit 백업 하나를 설치하고,
 needrestart 제외를 검증한 뒤에만 봇을 재시작한다. 봇을 시작하는 apply는 그 재시작 직전에,
 runtime 디렉터리에 안전 잠금이 한 번도 없었다면 그것을 켠다. 새 봇의 디렉터리는
@@ -463,6 +486,12 @@ ledger·거래소 불일치는 나머지와 구분해서 보인다. receipt의 `
 문서에 자체 `verified_run`이 있는 전략과 함께 쓰면 거부한다. Release에는 manifest가 함께 가지
 않으므로 unit은 manifest의 monitor 설정(`monitor_port`, `[monitor]`의 host·allow_origin)을
 `live run`의 `--serve-id`·`--serve-host`·`--serve-port`·`--allow-origin`으로 넘긴다.
+Receipt는 완료한 단계마다 걸린 초를, 실패한 단계는 exit code와 초를 남긴다. 실패는 실패한
+단계, 원인(그 단계의 마지막 줄들, 한 줄씩), 멈춘 위치로 판단한 운영 봇 상태, 다음 행동 순서로
+출력한다. 활성화 전에 멈추면 봇은 이전 후보로 그대로 실행 중이고, 활성화 뒤면 registry는 새
+후보를 가리키지만 재시작 전까지 이전 프로세스가 돈다. 재시작부터는 봇이 멈춰 있을 수 있다.
+`--verbose`는 끝난 단계와 시간을 한 줄씩 남기고, 완료 시 전체 시간을 출력한다. Receipt는 실행
+기록이며 이어서 재개하지 않는다. 재시도는 새 `deploy apply`이고 대상의 현재 상태로 다시 계획한다.
 영수증은 `[paths].root` 프로젝트에서 로컬 `<root>/.ohlryn/deploy-records`에,
 기존 로컬 설정에서는 `<OHLRYN_ROOT>/deploy-records`에 기록한다. 대상 서버에도
 `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json`에 남는다. Registry의

@@ -93,7 +93,7 @@ def test_build_candidate_engine_rust_without_a_provider_is_refused_not_replaced(
     assert "--engine rust" in captured.err
     assert "'rust' is not installed" in captured.err
     assert "does not fall back to python" in captured.err
-    assert "Candidate was not sealed" in captured.err
+    assert "no candidate was sealed" in captured.err
     assert captured.out == ""
     assert not store.exists()
 

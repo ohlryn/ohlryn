@@ -89,10 +89,80 @@ def test_resolve_project_engine_builds_the_exact_git_revision_from_uv_lock(
         encoding="utf-8",
     )
 
-    engine = _resolve_project_engine(project_root, tmp_path / "built")
+    engine = _resolve_project_engine(project_root, tmp_path / "built", tmp_path / "store")
 
     assert engine.git_ref == revision
     assert engine.path.name.startswith("ohlryn-0.0.1a0-")
+
+
+def _locked_engine_project(tmp_path: Path) -> tuple[Path, str]:
+    repository = tmp_path / "engine-repo"
+    repository.mkdir()
+    run("git", "init", "-q", repository)
+    (repository / "pyproject.toml").write_text(
+        '[project]\nname="ohlryn"\nversion="0.0.1a0"\nrequires-python=">=3.12"\n'
+        '[build-system]\nrequires=["hatchling"]\nbuild-backend="hatchling.build"\n'
+        '[tool.hatch.build.targets.wheel]\npackages=["ohlryn_stub"]\n'
+    )
+    (repository / "ohlryn_stub").mkdir()
+    (repository / "ohlryn_stub" / "__init__.py").write_text("LABEL = 'locked-engine'\n")
+    revision = commit(repository)
+    project_root = tmp_path / "project"
+    project_root.mkdir()
+    (project_root / "uv.lock").write_text(
+        'version = 1\nrevision = 3\nrequires-python = ">=3.12"\n\n'
+        '[[package]]\nname = "ohlryn"\nversion = "0.0.1a0"\n'
+        f'source = {{ git = "file://{repository}#{revision}" }}\n',
+        encoding="utf-8",
+    )
+    return project_root, revision
+
+
+def _refuse_to_build(monkeypatch: pytest.MonkeyPatch) -> None:
+    import ohlryn.application.live.build_candidate as build_candidate
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("the engine was cloned and built again")
+
+    monkeypatch.setattr(build_candidate, "build_engine_wheel", refuse)
+
+
+def test_a_second_build_of_the_same_engine_commit_reuses_its_wheel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_root, revision = _locked_engine_project(tmp_path)
+    store = tmp_path / "store"
+    first = _resolve_project_engine(project_root, tmp_path / "first" / "engine", store)
+
+    _refuse_to_build(monkeypatch)
+    second = _resolve_project_engine(project_root, tmp_path / "second" / "engine", store)
+
+    assert (second.git_ref, second.sha256) == (revision, first.sha256)
+    assert second.path.read_bytes() == first.path.read_bytes()
+
+
+@pytest.mark.parametrize("damage", ["bytes", "record", "cut-short"])
+def test_a_kept_engine_wheel_the_store_cannot_vouch_for_is_built_again(
+    tmp_path: Path, damage: str
+) -> None:
+    project_root, revision = _locked_engine_project(tmp_path)
+    store = tmp_path / "store"
+    first = _resolve_project_engine(project_root, tmp_path / "first" / "engine", store)
+    (entry,) = (store / "engine-builds").iterdir()
+    if damage == "bytes":
+        wheel = entry / first.path.name
+        wheel.write_bytes(wheel.read_bytes()[:-10] + b"0123456789")
+    elif damage == "record":
+        record = json.loads((entry / "build.json").read_text())
+        (entry / "build.json").write_text(json.dumps({**record, "sha256": "0" * 64}))
+    else:
+        (entry / "build.json").unlink()
+
+    again = _resolve_project_engine(project_root, tmp_path / "again" / "engine", store)
+
+    assert (again.git_ref, again.sha256) == (revision, first.sha256)
+    assert [path.name for path in (store / "engine-builds").iterdir()] == [entry.name]
+    assert json.loads((entry / "build.json").read_text())["sha256"] == first.sha256
 
 
 def test_resolve_project_engine_requires_a_full_commit_pin(tmp_path: Path) -> None:
@@ -103,7 +173,7 @@ def test_resolve_project_engine_requires_a_full_commit_pin(tmp_path: Path) -> No
     )
 
     with pytest.raises(LiveConfigError, match="full Git commit"):
-        _resolve_project_engine(tmp_path, tmp_path / "built")
+        _resolve_project_engine(tmp_path, tmp_path / "built", tmp_path / "store")
 
 
 def test_editable_install_builds_the_local_commit_without_a_remote(
@@ -131,7 +201,7 @@ def test_editable_install_builds_the_local_commit_without_a_remote(
     monkeypatch.setattr(project_init.metadata, "distribution", lambda name: EditableDistribution())
     monkeypatch.setattr(project_init, "__file__", str(package / "project_init.py"))
 
-    engine, source = _resolve_installed_engine(tmp_path / "built")
+    engine, source = _resolve_installed_engine(tmp_path / "built", tmp_path / "store")
 
     assert engine.git_ref == revision
     assert source == engine.path.as_uri()
@@ -139,7 +209,7 @@ def test_editable_install_builds_the_local_commit_without_a_remote(
 
     (package / "__init__.py").write_text("LABEL = 'uncommitted'\n")
     with pytest.raises(LiveConfigError, match="uncommitted changes"):
-        _resolve_installed_engine(tmp_path / "dirty-build")
+        _resolve_installed_engine(tmp_path / "dirty-build", tmp_path / "store")
 
 
 @pytest.mark.network
@@ -359,3 +429,33 @@ def test_installed_provider_refuses_an_import_hook_editable_install(
         build_candidate_for_bot(bot, server=None, backend="rust")
 
     assert not store.exists()
+
+
+def test_two_builds_keeping_one_engine_commit_share_one_entry(tmp_path: Path) -> None:
+    import os
+
+    from ohlryn.deployment import local_store
+
+    source = "git+file:///engine@" + "a" * 40
+    first = EngineWheel.from_path(wheel(tmp_path / "first"), git_ref="a" * 40)
+    second = EngineWheel.from_path(wheel(tmp_path / "second"), git_ref="a" * 40)
+    store = tmp_path / "store"
+    builds = store / "engine-builds"
+    builds.mkdir(parents=True)
+    # A build that died long ago, and one still writing right now.
+    entry_name = local_store._engine_build_directory(store, source).name
+    dead = builds / f".{entry_name}.staging-1-dead"
+    dead.mkdir()
+    os.utime(dead, (0, 0))
+    live = builds / f".{entry_name}.staging-2-live"
+    live.mkdir()
+
+    kept = local_store.publish_engine_build(store, source, first)
+    again = local_store.publish_engine_build(store, source, second)
+
+    assert kept.sha256 == first.sha256
+    assert again.sha256 == first.sha256  # whichever landed first is the kept one
+    assert again.path == kept.path
+    assert not dead.exists()
+    assert live.exists()
+    assert local_store.read_engine_build(store, source).sha256 == first.sha256

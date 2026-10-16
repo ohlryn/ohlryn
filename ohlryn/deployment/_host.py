@@ -20,6 +20,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 import zipfile
 from contextlib import contextmanager
 from email.parser import BytesParser
@@ -487,8 +489,156 @@ def _result(root: Path, capsule: dict, receipt: dict, cache_hit: bool) -> dict:
     }
 
 
-def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -> dict:
+#: How long a candidate check's runtime root keeps a release, wheel or
+#: dependency layer no build has used: long enough that the next build with the
+#: same dependencies reuses the environment instead of installing it again.
+VERIFY_KEEP_SECONDS = 7 * 86400
+#: A lease this old belongs to a build that died without releasing it.
+_STALE_LEASE_SECONDS = 86400
+
+
+def _lease_path(root: Path, lease: str) -> Path:
+    if not re.fullmatch(r"[0-9a-f]{32}", lease):
+        raise ValueError("lease must be 32 lowercase hex characters")
+    return root / "leases" / f"{lease}.json"
+
+
+def _take_lease(root: Path, lease: str, capsule: dict) -> None:
+    """Record, under the held root lock, which release this build is using.
+
+    A sweep (``release_lease``) never removes a release a live lease names,
+    and the layers it was used with are marked used now -- the ``.complete``
+    marker's time is the last use, which is what the sweep keeps by.
+    """
+    path = _lease_path(root, lease)
+    _canonical(path.parent, create=True)
+    if path.is_symlink():
+        raise ValueError(f"refuse a symlinked lease: {path}")
+    path.write_bytes(canonical_bytes({"capsule_digest": capsule["digest"]}))
+    for layer in _layers(root, capsule):
+        os.utime(layer / ".complete.json")
+
+
+def _layers(root: Path, capsule: dict) -> list[Path]:
+    """Every layer one capsule's release runs from, the release included."""
+    venv, wheel, release = _paths(root, capsule)
+    layers = [venv, wheel, release]
+    if capsule["source"]["kind"] == "wheel":
+        layers.append(root / "wheels" / capsule["source"]["wheel"]["sha256"])
+    return layers
+
+
+def _protect_layers(capsule: dict, wheels: set[str], dependency_keys: set[str]) -> None:
+    wheels.add(capsule["engine"]["wheel"]["sha256"])
+    if capsule["source"]["kind"] == "wheel":
+        wheels.add(capsule["source"]["wheel"]["sha256"])
+    dependency_keys.add(_dependency_key(capsule))
+
+
+def _is_transient(path: Path) -> bool:
+    """A staging or trash sibling that never was, or no longer is, a layer.
+
+    ``materialize()`` and ``_wheel_layer`` both stage new layers under a
+    ``.pending-*`` ``TemporaryDirectory`` before the atomic rename that
+    publishes them; a killed process can leave one behind. ``_recover_dependency``
+    already treats a non-symlinked ``.pending-*`` entry as never having
+    published anything reachable, for the same reason: it cannot be what any
+    release or registry entry names. A ``.trash-*`` sibling is the same story
+    at the other end -- ``_remove_layer`` renamed something out of the way and
+    a crash stopped it before ``rmtree`` finished. Neither is a real layer to
+    classify, protect or defer.
+    """
+    return not path.is_symlink() and path.name.startswith((".pending-", ".trash-"))
+
+
+def _remove_layer(path: Path) -> None:
+    """Rename out of the canonical name before deleting.
+
+    A crash mid-``rmtree`` then never leaves a half-deleted directory under the
+    name anything on this root could resolve back to; it leaves an orphaned
+    ``.trash-*`` sibling, which the next sweep removes first.
+    """
+    trash = path.with_name(f".trash-{uuid.uuid4().hex}")
+    path.rename(trash)
+    _unseal(trash)  # Published layers are read-only directories.
+    shutil.rmtree(trash)
+
+
+def release_lease(root: Path, lease: str, *, keep_seconds: float = VERIFY_KEEP_SECONDS) -> dict:
+    """End one build's use of a candidate-check root, and sweep what nothing uses.
+
+    Only for the root candidate checks run in, never a deployment's: nothing
+    there is registered, so "in use" is exactly a live lease, and everything
+    else is a cache kept for ``keep_seconds`` after its last use. A release no
+    live lease names and nobody used within that time goes, then every wheel and
+    dependency layer no remaining release needs and nobody used within it. A
+    release this cannot classify stops the layer sweep, as garbage collection
+    of a deployment's root does. Staging and trash siblings are debris here:
+    materializing holds the same lock for as long as it stages anything.
+    """
+    if not root.is_dir():
+        return {"removed": {}}
+    now = time.time()
+    with _root_lock(root):
+        _lease_path(root, lease).unlink(missing_ok=True)
+        leased: set[str] = set()
+        leases = root / "leases"
+        if leases.is_dir() and not leases.is_symlink():
+            for path in leases.iterdir():
+                if path.is_symlink() or not path.is_file():
+                    continue
+                if now - path.stat().st_mtime >= _STALE_LEASE_SECONDS:
+                    path.unlink()
+                    continue
+                try:
+                    leased.add(read_json(path)["capsule_digest"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+        removed = {"releases": 0, "wheels": 0, "dependencies": 0}
+        wheels: set[str] = set()
+        dependencies: set[str] = set()
+        resolved = True
+        for path in sorted((root / "releases").iterdir()):
+            if _is_transient(path):
+                _unseal(path)
+                shutil.rmtree(path)
+                continue
+            marker = path / ".complete.json"
+            if path.is_symlink() or marker.is_symlink() or not marker.is_file():
+                resolved = False
+                continue
+            capsule = read_json(path / "capsule.json")
+            if capsule.get("digest") != path.name:
+                resolved = False
+                continue
+            if path.name in leased or now - marker.stat().st_mtime < keep_seconds:
+                _protect_layers(capsule, wheels, dependencies)
+                continue
+            _remove_layer(path)
+            removed["releases"] += 1
+        if resolved:
+            for kind, kept in (("wheels", wheels), ("dependencies", dependencies)):
+                for path in sorted((root / kind).iterdir()):
+                    if _is_transient(path):
+                        _unseal(path)
+                        shutil.rmtree(path)
+                        continue
+                    marker = path / ".complete.json"
+                    if path.is_symlink() or marker.is_symlink() or not marker.is_file():
+                        continue  # An interrupted install is recovered by the next one.
+                    if path.name in kept or now - marker.stat().st_mtime < keep_seconds:
+                        continue
+                    _remove_layer(path)
+                    removed[kind] += 1
+        return {"removed": removed}
+
+
+def materialize(
+    directory: Path, root: Path, *, expected_digest: str, uv: str, lease: str | None = None
+) -> dict:
     capsule = _load_capsule(directory, expected_digest)
+    if lease is not None:
+        _lease_path(root, lease)  # Refuse a malformed lease before installing anything.
     if _run(uv, "--version").split()[1] != capsule["dependencies"]["uv_version"]:
         raise ValueError("host uv version differs from capsule")
     payload = directory / "payload"
@@ -499,6 +649,18 @@ def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -
         venv, _, release = _paths(root, capsule)
         identity = {"dependency_key": _dependency_key(capsule)}
         cache_hit = (venv / ".complete.json").exists()
+        layers = _layers(root, capsule)
+        if release.exists() and all((layer / ".complete.json").exists() for layer in layers):
+            # Everything this capsule needs is already here. Inspecting the
+            # release checks every one of those layers, the installed graph,
+            # the receipt and the launchers; checking the environment and
+            # graph first as well would only do the same work twice.
+            result = inspect_release(release, expected_digest=expected_digest)
+            for layer in layers:
+                _seal(layer)
+            if lease is not None:
+                _take_lease(root, lease, capsule)
+            return result
         if cache_hit:
             _check_layer(venv, identity, venv=True)
         else:
@@ -507,6 +669,11 @@ def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -
             _canonical(venv, create=True)
             _publish(venv / ".owner.json", canonical_bytes(identity))
             _run(uv, "--no-config", "venv", "--python", sys.executable, venv, "--allow-existing")
+            # Bytecode is compiled here, once, and recorded with the layer: a
+            # release runs with -B, so without it every process started from
+            # this environment compiled its imports again (seconds per start
+            # on a small host). Only this layer: wheels and payload are
+            # checked file for file against their sources' own inventories.
             _run(
                 uv,
                 "--no-config",
@@ -519,6 +686,7 @@ def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -
                 ":all:",
                 "--link-mode",
                 "copy",
+                "--compile-bytecode",
                 payload / capsule["dependencies"]["export"]["path"],
             )
         wheel, _ = _wheel_layer(root, engine_data, "ohlryn")
@@ -534,7 +702,9 @@ def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -
         if release.exists():
             result = inspect_release(release, expected_digest=expected_digest)
             _seal(release)
-            return result
+            if lease is not None:
+                _take_lease(root, lease, capsule)
+            return {**result, "dependency_cache_hit": cache_hit}
         with tempfile.TemporaryDirectory(prefix=".pending-", dir=root / "releases") as temporary:
             staged = Path(temporary) / "release"
             shutil.copytree(payload, staged / "payload")
@@ -548,6 +718,8 @@ def materialize(directory: Path, root: Path, *, expected_digest: str, uv: str) -
             # needs write on the directory itself.
             staged.rename(release)
         _seal(release)
+        if lease is not None:
+            _take_lease(root, lease, capsule)
         return _result(root, capsule, receipt, cache_hit)
 
 
@@ -658,6 +830,10 @@ def main() -> None:
     install.add_argument("--root", type=Path, required=True)
     install.add_argument("--uv", required=True)
     install.add_argument("--digest", required=True)
+    install.add_argument("--lease")
+    release = commands.add_parser("release")
+    release.add_argument("--root", type=Path, required=True)
+    release.add_argument("--lease", required=True)
     inspect = commands.add_parser("inspect")
     inspect.add_argument("--release", type=Path, required=True)
     inspect.add_argument("--digest", required=True)
@@ -668,7 +844,11 @@ def main() -> None:
     launch.add_argument("arguments", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     if args.command == "materialize":
-        result = materialize(args.capsule, args.root, expected_digest=args.digest, uv=args.uv)
+        result = materialize(
+            args.capsule, args.root, expected_digest=args.digest, uv=args.uv, lease=args.lease
+        )
+    elif args.command == "release":
+        result = release_lease(args.root, args.lease)
     elif args.command == "inspect":
         result = inspect_release(args.release, expected_digest=args.digest)
     else:

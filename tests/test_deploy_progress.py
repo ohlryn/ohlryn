@@ -41,3 +41,36 @@ def test_non_tty_only_reports_phase_boundaries():
     assert lines[0] == "[1/1] Apply candidate Running"
     assert re.fullmatch(r"\[1/1\] Apply candidate Done · 2 steps · \d+s", lines[1])
     assert len(lines) == 2
+
+
+def test_verbose_keeps_each_step_and_its_time_and_quiet_does_not():
+    steps = (Step("first", ("true",)), Step("second", ("true",)))
+    quiet, verbose = io.StringIO(), io.StringIO()
+    for stream, wanted in ((quiet, False), (verbose, True)):
+        progress = DeployProgress(steps, stream=stream, tty=False, verbose=wanted)
+        progress.step(0, "first")
+        progress.step_done(1, "first", 0.71)
+        progress.finish()
+    assert "    1/2 first · 0.7s" in verbose.getvalue()
+    assert "first · 0.7s" not in quiet.getvalue()
+
+
+def test_a_failure_puts_cause_effect_and_next_step_on_their_own_lines():
+    steps = (Step("first", ("true",)), Step("second", ("true",)))
+    output = io.StringIO()
+    progress = DeployProgress(steps, stream=output, tty=False)
+    progress.step(1, "second")
+    progress.fail(
+        2,
+        "second",
+        "config: /srv/release/payload/bot.json\nrefused: strategy changed",
+        impact="unchanged; it still runs candidate aaaaaaaaaaaa",
+        next_steps=("fix the cause above, then run deploy apply again",),
+    )
+    assert output.getvalue().splitlines()[-5:] == [
+        "Failed in [1/1] Apply candidate at step 2/2: second",
+        "  Cause: config: /srv/release/payload/bot.json",
+        "         refused: strategy changed",
+        "  Running bot: unchanged; it still runs candidate aaaaaaaaaaaa",
+        "  Next: fix the cause above, then run deploy apply again",
+    ]

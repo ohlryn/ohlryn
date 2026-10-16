@@ -114,8 +114,8 @@ def test_rollback_plan_checks_swaps_and_restarts_without_shipping(
     assert labels.index("assemble the new release without running it") < labels.index(
         next(label for label in labels if label.startswith("roll bot-a back to"))
     )
-    # Nothing shipped: no copy/scp-shaped step anywhere in the plan.
-    assert not any(label.startswith("copy ") for label in labels)
+    # Nothing shipped: no copy- or ship-shaped step anywhere in the plan.
+    assert not any(label.startswith(("copy ", "ship ")) for label in labels)
     assert plan.candidate_digest == retained["digest"]
     assert plan.bundle.digest == retained["capsule"]["digest"]
     assert plan.bundle.files == ()
@@ -295,6 +295,9 @@ def test_rollback_updates_the_local_ref_after_a_successful_run(
     assert exit_code == 0
     assert local_store.read_deploy_refs(store)["bot-a"] == retained["digest"]
     assert [(name, item["status"]) for name, item in uploaded] == [("server1", "deployed")]
+    ((_name, receipt),) = uploaded
+    assert receipt["completed_steps"]
+    assert all(isinstance(item["seconds"], float) for item in receipt["completed_steps"])
     output = capsys.readouterr().out
     assert "rolled back" in output
     assert retained["digest"] in output

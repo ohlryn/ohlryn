@@ -24,6 +24,33 @@ STAGES = (
     "Seal candidate",
 )
 EVENT_PREFIX = "ohlryn-progress:"
+_CONTROL = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f]")
+
+
+def strip_control(text: str) -> str:
+    """Terminal escapes and control characters out of text shown on one line."""
+
+    return _CONTROL.sub(" ", text)
+
+
+def duration(seconds: float) -> str:
+    """``42s`` or ``1m 07s``: whole seconds, for a person reading progress."""
+
+    whole = int(round(seconds))
+    return f"{whole}s" if whole < 60 else f"{whole // 60}m {whole % 60:02d}s"
+
+
+def failure_lines(heading: str, cause: str, *, impact: str, next_steps: Sequence[str]) -> list[str]:
+    """A failure as what went wrong, what it changed, and what to do -- each on its own line."""
+
+    causes = [line for line in (strip_control(raw).strip() for raw in cause.splitlines()) if line]
+    lines = [heading]
+    for index, line in enumerate(causes or ["(no reason given)"]):
+        lines.append(("  Cause: " if index == 0 else "         ") + line[:500])
+    lines.append(f"  Running bot: {impact}")
+    for index, step in enumerate(next_steps):
+        lines.append(("  Next: " if index == 0 else "        ") + step)
+    return lines
 
 
 def emit_event(**event: object) -> None:
@@ -53,7 +80,16 @@ class CandidateProgress:
         self.active_rows = 0
         self._lock = RLock()
         self.counts: dict[str, int] = {}
+        self.begun = time.monotonic()
         print(f"Building candidate: {bot}", file=self.stream, flush=True)
+
+    def total_elapsed(self) -> str:
+        return duration(time.monotonic() - self.begun)
+
+    def _stamp(self) -> str:
+        """Seconds into the current stage, so verbose lines show where time went."""
+
+        return f"{time.monotonic() - self.started:6.1f}s" if self.stage else "       "
 
     def _write(self, message: str, *, active: bool = False, detail: str = "") -> None:
         with self._lock:
@@ -63,7 +99,7 @@ class CandidateProgress:
                     print("\x1b[1A\r\x1b[2K", end="", file=self.stream)
             if self.tty and active:
                 width = max(4, shutil.get_terminal_size((100, 24)).columns - 1)
-                clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f]", " ", detail)
+                clean = strip_control(detail)
                 print(
                     "\r" + message[:width] + "\n  " + clean[: max(0, width - 2)],
                     end="",
@@ -114,7 +150,9 @@ class CandidateProgress:
         if status in {"existing", "updated", "unchanged"}:
             self.counts[status] = self.counts.get(status, 0) + 1
         if self.verbose and activity:
-            self._write(f"  {event.get('location', 'local')}: {activity} · {status}")
+            self._write(
+                f"  {self._stamp()} {event.get('location', 'local')}: {activity} · {status}"
+            )
         portion = ""
         if isinstance(current, int) and isinstance(total, int) and total > 0:
             portion = f"{int(100 * current / total)}% · "
@@ -155,20 +193,19 @@ class CandidateProgress:
                 )
 
     def log(self, line: str) -> None:
-        """Show a child's latest diagnostic only while its stage is active."""
-        if not self.stage:
+        """Show a child's own diagnostics with --verbose, and nowhere else.
+
+        A tool's raw output (git, uv) is not progress: without --verbose the
+        stage line says what is happening in this command's words, and a
+        failure still names the child's last line as its cause.
+        """
+        if not self.stage or not self.verbose:
             return
-        detail = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f]", " ", line).strip()
-        if self.verbose and detail:
-            self._write("  " + detail)
+        detail = strip_control(line).strip()
+        if detail:
+            self._write(f"  {self._stamp()} {detail}")
             if self.tty:
                 self._write(self._line(self.stage, "Running"), active=True, detail=self.last_detail)
-            return
-        if not self.tty:
-            return
-        if detail and time.monotonic() - self.last_print >= 0.1:
-            self.last_detail = detail
-            self._write(self._line(self.stage, "Running"), active=True, detail=detail)
 
     def done(self, number: int, detail: str) -> None:
         with self._lock:
@@ -177,8 +214,16 @@ class CandidateProgress:
 
     def fail(self, number: int, location: str, reason: str) -> None:
         with self._lock:
-            self._write(f"Failed at [{number}/5] {STAGES[number - 1]}: {location}: {reason}")
-            self._write("Candidate was not sealed; not deployed.")
+            lines = failure_lines(
+                f"Failed at [{number}/5] {STAGES[number - 1]} ({location})",
+                reason,
+                impact="unchanged; no candidate was sealed and nothing was deployed",
+                next_steps=(
+                    "fix the cause above and run build-candidate again",
+                    "--verbose shows each command's own output",
+                ),
+            )
+            self._write("\n".join(lines))
             self.stage = 0
 
 

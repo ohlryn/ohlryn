@@ -183,7 +183,7 @@ def _build_candidate_for_bot(
         # to a helper of its own would be deleted before that read happens.
         project = find_project(bot.repository)
         if project is None:
-            engine = _resolve_project_engine(bot.repository, scratch / "engine")
+            engine = _resolve_project_engine(bot.repository, scratch / "engine", candidate_root)
             dependency_project = bot.repository
             extra_documents: dict[str, bytes] = {}
         else:
@@ -192,9 +192,9 @@ def _build_candidate_for_bot(
             else:
                 print("candidate: resolving the installed engine", file=sys.stderr, flush=True)
             if engine_source is None:
-                engine, source = _resolve_installed_engine(scratch / "engine")
+                engine, source = _resolve_installed_engine(scratch / "engine", candidate_root)
             else:
-                engine = _resolve_source_engine(engine_source, scratch / "engine")
+                engine = _resolve_source_engine(engine_source, scratch / "engine", candidate_root)
                 source = engine_source
             if source.startswith("file:"):
                 source = local_store.publish_engine_wheel(candidate_root, engine).as_uri()
@@ -513,7 +513,7 @@ def _require_backend(run_directory: Path, provider: _Provider | None) -> None:
         )
 
 
-def _resolve_installed_engine(output: Path) -> tuple[EngineWheel, str]:
+def _resolve_installed_engine(output: Path, cache: Path) -> tuple[EngineWheel, str]:
     """Freeze the installed engine, including a clean editable checkout."""
     from ohlryn.project_init import _valid_engine, installed_editable_checkout, installed_engine
 
@@ -521,7 +521,7 @@ def _resolve_installed_engine(output: Path) -> tuple[EngineWheel, str]:
     if source is not None:
         if not _valid_engine(source):
             raise LiveConfigError("installed engine requires git+URL@FULL_40_CHARACTER_COMMIT")
-        return _resolve_source_engine(source, output), source
+        return _resolve_source_engine(source, output, cache), source
 
     checkout = installed_editable_checkout()
     if checkout is None:
@@ -554,7 +554,7 @@ def _resolve_installed_engine(output: Path) -> tuple[EngineWheel, str]:
     return engine, engine.path.as_uri()
 
 
-def _resolve_project_engine(project: Path, output: Path) -> EngineWheel:
+def _resolve_project_engine(project: Path, output: Path, cache: Path) -> EngineWheel:
     """Build the exact Ohlryn revision the strategy project's lock pins."""
 
     try:
@@ -572,15 +572,28 @@ def _resolve_project_engine(project: Path, output: Path) -> EngineWheel:
     repository_url = repository_url.split("?", 1)[0]
     if re.fullmatch(r"[0-9a-f]{40}", revision) is None:
         raise LiveConfigError("project uv.lock ohlryn revision must be a full Git commit")
-    return _build_engine_from_git(repository_url, revision, output)
+    return _build_engine_from_git(repository_url, revision, output, cache)
 
 
-def _resolve_source_engine(source: str, output: Path) -> EngineWheel:
+def _resolve_source_engine(source: str, output: Path, cache: Path) -> EngineWheel:
     repository_url, revision = source[4:].rsplit("@", 1)
-    return _build_engine_from_git(repository_url, revision, output)
+    return _build_engine_from_git(repository_url, revision, output, cache)
 
 
-def _build_engine_from_git(repository_url: str, revision: str, output: Path) -> EngineWheel:
+def _build_engine_from_git(
+    repository_url: str, revision: str, output: Path, cache: Path
+) -> EngineWheel:
+    """The wheel of one engine commit, built once per candidate store.
+
+    A commit's wheel is built from its tracked bytes alone, so a later build
+    of the same commit reuses the kept wheel instead of cloning and building
+    again; one the store cannot vouch for is rebuilt.
+    """
+
+    source = f"git+{repository_url}@{revision}"
+    kept = local_store.read_engine_build(cache, source)
+    if kept is not None:
+        return kept
     checkout = output.parent / "ohlryn-source"
     subprocess.run(
         ["git", "clone", "--filter=blob:none", "--no-checkout", repository_url, str(checkout)],
@@ -588,7 +601,8 @@ def _build_engine_from_git(repository_url: str, revision: str, output: Path) -> 
         capture_output=True,
         text=True,
     )
-    return build_engine_wheel(checkout, revision, output)
+    engine = build_engine_wheel(checkout, revision, output)
+    return local_store.publish_engine_build(cache, source, engine)
 
 
 def _lock_candidate_runtime(

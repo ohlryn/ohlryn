@@ -48,7 +48,7 @@ That rule has one deliberate exception: a ``.pending-*`` or ``.trash-*``
 sibling is never "a release this cannot classify," because it never was one.
 ``materialize()`` and ``_wheel_layer`` (``_host.py``) both stage a new layer
 under ``.pending-*`` before the atomic rename that publishes it, and a killed
-process can leave that debris behind; ``_remove`` below does the same at the
+process can leave that debris behind; ``_remove_layer`` (``_host.py``) does the same at the
 other end with ``.trash-*``. Neither has ever published anything a release or
 registry entry could name -- ``_host.py``'s own ``_recover_dependency``
 already treats a stray ``.pending-*`` the same way -- so both are ignored
@@ -59,11 +59,16 @@ from __future__ import annotations
 
 import shutil
 import time
-import uuid
 from pathlib import Path
 from typing import Any
 
-from ._host import _dependency_key, _root_lock, _unseal
+from ._host import (
+    _is_transient,
+    _protect_layers,
+    _remove_layer,
+    _root_lock,
+    _unseal,
+)
 from .integrity import read_json
 from .registry import protected_capsule_digests
 
@@ -77,31 +82,6 @@ def _is_complete(path: Path) -> bool:
 
 def _completed_at(path: Path) -> float:
     return (path / ".complete.json").stat().st_mtime
-
-
-def _is_transient(path: Path) -> bool:
-    """A staging or trash sibling that never was, or no longer is, a layer.
-
-    ``materialize()`` and ``_wheel_layer`` both stage new layers under a
-    ``.pending-*`` ``TemporaryDirectory`` before the atomic rename that
-    publishes them; a killed process can leave one behind. ``_recover_dependency``
-    (``_host.py``) already treats a non-symlinked ``.pending-*`` entry as never
-    having published anything reachable, for the same reason this does: it
-    cannot be what any release or registry entry names. A ``.trash-*`` sibling
-    is the same story at the other end -- ``_remove`` renamed something out of
-    the way and a crash stopped it before ``rmtree`` finished. Neither is a
-    real layer this needs to classify, protect or defer; both are ignored
-    outright.
-    """
-
-    return not path.is_symlink() and path.name.startswith((".pending-", ".trash-"))
-
-
-def _protect_layers(capsule: dict[str, Any], wheels: set[str], dependency_keys: set[str]) -> None:
-    wheels.add(capsule["engine"]["wheel"]["sha256"])
-    if capsule["source"]["kind"] == "wheel":
-        wheels.add(capsule["source"]["wheel"]["sha256"])
-    dependency_keys.add(_dependency_key(capsule))
 
 
 def _entry_names(directory: Path) -> list[str]:
@@ -197,21 +177,6 @@ def _removable_layers(
     return removable, deferred
 
 
-def _remove(path: Path) -> None:
-    """Rename out of the canonical name before deleting.
-
-    A crash mid-``rmtree`` then never leaves a half-deleted directory under
-    the name anything else on this root could resolve back to; it leaves an
-    orphaned ``.trash-*`` sibling, which the next collection call sweeps
-    first, unconditionally, before classifying anything else.
-    """
-
-    trash = path.with_name(f".trash-{uuid.uuid4().hex}")
-    path.rename(trash)
-    _unseal(trash)  # Published layers are read-only directories.
-    shutil.rmtree(trash)
-
-
 def _clear_orphaned_trash(directory: Path) -> None:
     if not directory.is_dir() or directory.is_symlink():
         return
@@ -279,7 +244,7 @@ def collect_garbage(
             ("dependencies", "dependencies"),
         ):
             for name in plan[kind]["removable"]:
-                _remove(root / subdirectory / name)
+                _remove_layer(root / subdirectory / name)
         return plan
 
 

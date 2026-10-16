@@ -128,6 +128,13 @@ WantedBy=timers.target
 """
 
 STAGE_UNIT_LABEL = "stage the unit"
+#: Where a candidate plan crosses from "nothing running changed" to "the
+#: registry names the new candidate" (a reapply confirms instead), and where
+#: the bot itself is restarted. Each label starts with these words, and what a
+#: failure left running is read from them (``deploy_failure_effect``).
+ACTIVATE_LABEL = "activate the candidate"
+CONFIRM_ACTIVE_LABEL = "confirm the candidate is still active"
+RESTART_LABEL = "restart the bot"
 STAGE_REFERENCE_SERVICE_LABEL = "stage the reference service"
 STAGE_REFERENCE_TIMER_LABEL = "stage the reference timer"
 
@@ -325,7 +332,7 @@ def build_deploy_plan(
             _sudo(server, "systemctl", "enable" if bot.enabled else "disable", unit_name),
         ),
         Step(
-            "restart the bot on the new release",
+            f"{RESTART_LABEL} on the new release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
         _verify_running_step(server, unit_name),
@@ -511,9 +518,9 @@ def _build_candidate_deploy_plan(
             else ()
         ),
         Step(
-            "restart the bot on its active release"
+            f"{RESTART_LABEL} on its active release"
             if reapply
-            else "restart the bot on the new release",
+            else f"{RESTART_LABEL} on the new release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
         # A reapplied release is the one already running, possibly built before
@@ -652,7 +659,7 @@ def build_rollback_plan(manifest: DeployManifest, bot_name: str, *, to: str) -> 
         ),
         *_start_reference_timer(server, bot),
         Step(
-            "restart the bot on the rolled-back release",
+            f"{RESTART_LABEL} on the rolled-back release",
             _sudo(server, "systemctl", "restart", unit_name),
         ),
         _verify_running_step(server, unit_name, require_ready=False),
@@ -1190,40 +1197,29 @@ def _ship_verified_run(
     *,
     candidate_path: Path | None = None,
 ) -> Iterator[Step]:
-    """Ship the original run and, for local performance, its sealed evidence."""
-    yield Step(
-        "prepare the verified run directory",
-        _remote(server, "mkdir", "-p", "--", directory.as_posix()),
-    )
-    files = [(source, sha256, "manifest.json", "the verified run manifest")]
+    """Ship the original run and, for local performance, its sealed evidence.
+
+    One shipment: each file is checked against its digest on the target and
+    only then replaces what that directory held.
+    """
+    from ohlryn.application.live.remote_materialize import ship_files_step
+
+    files = {"manifest.json": (source, sha256)}
+    label = "ship the verified run manifest"
     if candidate_path is not None:
-        files.append(
-            (
-                candidate_path,
-                hashlib.sha256(candidate_path.read_bytes()).hexdigest(),
-                "candidate.json",
-                "local performance evidence",
-            )
+        files["candidate.json"] = (
+            candidate_path,
+            hashlib.sha256(candidate_path.read_bytes()).hexdigest(),
         )
-    for path, expected, name, label in files:
-        target = directory / name
-        incoming = directory / (name + ".incoming")
-        incoming_q = shlex.quote(incoming.as_posix())
-        yield Step(
-            f"copy {label}",
-            ("scp", "-q", "--", str(path), f"{server.host}:{incoming.as_posix()}"),
-        )
-        yield Step(
-            f"install {label}",
-            _remote(
-                server,
-                "sh",
-                "-c",
-                f"test \"$(sha256sum {incoming_q} | cut -d ' ' -f 1)\" "
-                f"= {shlex.quote(expected)} && "
-                f"mv -f -- {incoming_q} {shlex.quote(target.as_posix())}",
-            ),
-        )
+        label += " and local performance evidence"
+    yield ship_files_step(
+        f"{label} (verified by bytes)",
+        server,
+        files,
+        directory,
+        what="verified run",
+        replace=False,
+    )
 
 
 def _ship_environment(
@@ -1690,6 +1686,67 @@ def startup_failure_guidance(
             f"sudo systemctl stop {plan.unit_name}"
         )
     return tuple(lines)
+
+
+def deploy_failure_effect(
+    plan: DeployPlan, failed_index: int, *, manifest: Path, previous_candidate: str | None
+) -> tuple[str, tuple[str, ...]]:
+    """What a failure at one step left running, and what to do next.
+
+    Read from where the step sits in the plan's own order: nothing before
+    activation (or, for a reapply, the confirmation that stands in for it)
+    changes what runs; after it, the registry names the new candidate while
+    the old process still runs until the restart; from the restart on, the
+    bot may not be running at all. ``failed_index`` is zero-based.
+    """
+
+    labels = [step.label for step in plan.steps]
+    gate = next(
+        (
+            index
+            for index, label in enumerate(labels)
+            if label.startswith((ACTIVATE_LABEL, CONFIRM_ACTIVE_LABEL))
+        ),
+        None,
+    )
+    restart = next(
+        (index for index, label in enumerate(labels) if label.startswith(RESTART_LABEL)), None
+    )
+    retry = "fix the cause above, then run deploy apply again"
+    if failed_index >= len(labels):
+        release = "its active release" if plan.reapply else "the new release"
+        return (f"running on {release}; every step, its startup check included, passed", ())
+    if gate is None or restart is None:
+        return ("unknown at this step; inspect the server before retrying", (retry,))
+    guidance = startup_failure_guidance(
+        plan, manifest=manifest, previous_candidate=previous_candidate
+    )
+    if failed_index <= gate:
+        if previous_candidate is None:
+            return ("unchanged; no candidate was active and nothing was started", (retry,))
+        return (f"unchanged; it still runs candidate {previous_candidate[:12]}", (retry,))
+    if failed_index < restart:
+        # The bot has not been restarted, so there is no new journal to read;
+        # its reference timer, started just before, may already run the new
+        # release.
+        units = "its units and reference timer may be partly replaced"
+        if plan.reapply:
+            return (
+                f"still running its active candidate; the registry is unchanged, but {units}",
+                (retry, guidance[-1]),
+            )
+        active = (plan.candidate_digest or "")[:12]
+        if previous_candidate is None:
+            return (
+                f"not started yet; the registry already names {active} active and {units}",
+                (retry,),
+            )
+        return (
+            f"still running its previous release until restarted, but the registry "
+            f"already names {active} active and {units}",
+            (retry, guidance[-1]),
+        )
+    return "may not be running: it was being restarted on the new release", guidance
 
 
 def _sudo(server: ServerSettings, *argv: str) -> tuple[str, ...]:

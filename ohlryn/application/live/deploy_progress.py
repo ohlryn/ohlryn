@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import shutil
 import sys
 import time
@@ -12,7 +11,8 @@ from dataclasses import dataclass
 from threading import Event, RLock, Thread
 from typing import TextIO
 
-from ohlryn.application.live.rollout import Step
+from ohlryn.application.live.candidate_progress import duration, failure_lines, strip_control
+from ohlryn.application.live.rollout import ACTIVATE_LABEL, CONFIRM_ACTIVE_LABEL, Step
 
 
 @dataclass(frozen=True)
@@ -26,17 +26,17 @@ def _phases(steps: Sequence[Step]) -> tuple[_Phase, ...]:
     """Use rollout's ordered safety boundaries; fall back if a plan differs."""
     labels = [step.label for step in steps]
     # A reapply confirms the active candidate where a deploy activates one.
-    reapply = any(label.startswith("confirm the candidate is still active") for label in labels)
+    reapply = any(label.startswith(CONFIRM_ACTIVE_LABEL) for label in labels)
     gate, ship, check, restart_label = (
         (
-            "confirm the candidate is still active",
+            CONFIRM_ACTIVE_LABEL,
             "Ship environment",
             "Check and confirm",
             "restart the bot on its active release",
         )
         if reapply
         else (
-            "activate the candidate",
+            ACTIVATE_LABEL,
             "Ship release",
             "Check and activate",
             "restart the bot on the new release",
@@ -60,7 +60,12 @@ def _phases(steps: Sequence[Step]) -> tuple[_Phase, ...]:
 
 class DeployProgress:
     def __init__(
-        self, steps: Sequence[Step], *, stream: TextIO | None = None, tty: bool | None = None
+        self,
+        steps: Sequence[Step],
+        *,
+        stream: TextIO | None = None,
+        tty: bool | None = None,
+        verbose: bool = False,
     ):
         self.stream = stream if stream is not None else sys.stderr
         self.tty = self.stream.isatty() if tty is None else tty
@@ -72,7 +77,12 @@ class DeployProgress:
         self.started = 0.0
         self.last_update = 0.0
         self.active_line = False
+        self.verbose = verbose
+        self.begun = time.monotonic()
         self._lock = RLock()
+
+    def total_elapsed(self) -> str:
+        return duration(time.monotonic() - self.begun)
 
     def _clear_active(self) -> None:
         if self.tty and self.active_line:
@@ -94,7 +104,7 @@ class DeployProgress:
         if self.tty:
             self._clear_active()
             width = max(4, shutil.get_terminal_size((100, 24)).columns - 1)
-            clean = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f]", " ", message)
+            clean = strip_control(message)
             print("\r" + clean[:width], end="", file=self.stream, flush=True)
             self.active_line = True
         else:
@@ -133,6 +143,17 @@ class DeployProgress:
             if self.tty:
                 self._render()
 
+    def step_done(self, index: int, label: str, seconds: float) -> None:
+        """With --verbose, keep each finished step and how long it took."""
+        if not self.verbose:
+            return
+        with self._lock:
+            self._clear_active()
+            print(
+                f"  {index:>3}/{self.total} {label} · {seconds:.1f}s", file=self.stream, flush=True
+            )
+            self.last_update = time.monotonic()
+
     def tick(self) -> None:
         with self._lock:
             interval = 1 if self.tty else 15
@@ -161,15 +182,29 @@ class DeployProgress:
                 self._complete_phase()
                 self.current_phase = -1
 
-    def fail(self, index: int, label: str, reason: str) -> None:
+    def fail(
+        self,
+        index: int,
+        label: str,
+        reason: str,
+        *,
+        impact: str,
+        next_steps: Sequence[str],
+    ) -> None:
+        """The failed step, then its cause, what it left running, and what to do.
+
+        ``reason`` may hold several lines -- the step's last few -- and each
+        stays its own line rather than being run together.
+        """
         with self._lock:
             self._clear_active()
             phase = self.phases[self.current_phase]
-            clean_reason = re.sub(r"\x1b\[[0-9;]*[A-Za-z]|[\x00-\x1f\x7f]", " ", reason)
-            print(
+            lines = failure_lines(
                 f"Failed in [{self.current_phase + 1}/{len(self.phases)}] {phase.name} "
-                f"at step {index}/{self.total} ({label}): {clean_reason[:500]}",
-                file=self.stream,
-                flush=True,
+                f"at step {index}/{self.total}: {label}",
+                reason,
+                impact=impact,
+                next_steps=next_steps,
             )
+            print("\n".join(lines), file=self.stream, flush=True)
             self.current_phase = -1
