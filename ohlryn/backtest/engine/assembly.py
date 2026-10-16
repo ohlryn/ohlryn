@@ -827,19 +827,16 @@ def _run_window(
             "no candle file was found for this run, so its window cannot be read "
             "from the data; state data start and end, or point data dir elsewhere"
         )
-    # Independent markets do not close together. A stock file ending on Friday
-    # must not truncate a 24/7 crypto strategy on Saturday. Preserve the
-    # historical intersection across timeframes for a single source; a
-    # mixed-source run walks the union and each instrument's own valid candles
-    # gate its trades. Within a source, a long-delisted pair does not shorten
-    # the window; get_data_end_date handles that distinction.
-    mixed_sources = len({(venue, kind) for venue, kind, _tf in pairs_by_source}) > 1
-    start = (
-        stated_start
-        if stated_start is not None
-        else (min(starts) if mixed_sources else max(starts))
-    )
-    end = stated_end if stated_end is not None else (max(ends) if mixed_sources else min(ends))
+    # The run walks the union of its groups, whatever their sources. One late
+    # listing must not cut every other strategy's history, nor a stock file
+    # ending on Friday a 24/7 crypto strategy on Saturday. Each instrument's
+    # own valid candles gate its trades, none before its first or after its
+    # last, and Backtester.closes_ended_pairs decides whether a position still
+    # open past its last is closed there, as for a delisted pair. Within a
+    # group, a pair only a little behind the newest still bounds the end;
+    # get_data_end_date handles that distinction.
+    start = stated_start if stated_start is not None else min(starts)
+    end = stated_end if stated_end is not None else max(ends)
     if start >= end:
         raise EngineAssemblyError("data start must be before data end")
     return start, end

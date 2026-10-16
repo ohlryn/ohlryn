@@ -169,15 +169,17 @@ location and market type instead of accepting duplicate settings.
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
 | `data.exchange` | yes in practice | non-blank string | **Executed.** Venue segment used to locate candle files |
-| `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, derived from available files |
+| `data.start` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run start. If omitted, the earliest first candle of any instrument the run reads. An instrument trades only from its own first candle |
 | `data.sources` | no | lowercase source name per `bars`, `splits`, `dividends`; per-symbol overrides under `symbols` | **Executed.** Main sources for stocks. When present the run reads the merged source-layered view and records it under `input_sources` in the manifest. See [Storage by source](guide/data.md#storage-by-source-and-the-one-view-a-run-reads) |
-| `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, the last candle every still-listed instrument has, so a refreshed store runs to its newest candle. An instrument whose candles stop more than a day before the newest is taken as delisted: it does not shorten the run and is closed out at its last price. It must be after `start` |
+| `data.end` | no | ISO-8601 UTC string ending in `Z` | **Executed.** Inclusive run end. If omitted, the latest of the ends of the run's groups, a group being the instruments read at one venue, market type and timeframe. A group ends at the last candle every still-listed instrument in it has, so a refreshed store runs to its newest candle. An instrument whose candles stop more than a day before its group's newest is taken as delisted and does not shorten the group. An instrument whose candles stop before the run ends is not entered again; in a run with no stock, no FX conversion and every strategy on its instrument's calendar, its open position is also closed out at its last price. It must be after `start` |
 
 `strategies[].data.exchange` selects that strategy's candle venue; when absent,
 it inherits `data.exchange`. The same instrument ID cannot select different
 sources within one run. Exchange `us` uses the stock file layout; other values
 use the crypto layout. A mixed-source run refuses a missing primary candle file
-and reports its resolved path.
+and reports its resolved path. Whether a run reads one source or several, an
+unstated window spans all of them, so a strategy whose instrument is listed late
+does not cut another strategy's history.
 
 Live loading and offline `live doctor` accept and validate the same strategy
 override, including resolved run-manifest entries. It must contain only a

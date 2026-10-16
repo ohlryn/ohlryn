@@ -384,3 +384,59 @@ def test_native_run_publishes_actual_indicator_columns_and_dynamic_charts(instal
             getattr(native, name).records, getattr(python, name).records, strict=True
         ):
             assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8)
+
+
+def test_one_venue_across_timeframes_walks_the_union_on_both_engines(installed, tmp_path):
+    # One venue, two timeframe groups: the spot strategy on 2d candles for the
+    # whole half year, the perp on 1d candles from mid-February to the end of
+    # May. Neither group may cut the other's history, and both engines walk
+    # the same window and trade the perp only where it has candles.
+    import shutil
+
+    import pandas as pd
+
+    data = tmp_path / "data"
+    shutil.copytree(DATA, data)
+    venue = data / "demo-venue"
+    daily = pd.read_feather(venue / "DEMO_USDT-1d.feather")
+    daily.iloc[::2].reset_index(drop=True).to_feather(venue / "DEMO_USDT-2d.feather")
+    perp = venue / "futures/DEMOPERP_USDT_USDT-1d-futures.feather"
+    frame = pd.read_feather(perp)
+    listed = (frame["date"] >= "2026-02-15") & (frame["date"] <= "2026-05-31")
+    frame[listed].reset_index(drop=True).to_feather(perp)
+    document = _document()
+    document["strategies"][0]["timeframe"] = "2d"
+
+    def run(engine):
+        return run_backtest(
+            load_backtest_spec(json.dumps(document)),
+            config_root=EXAMPLE,
+            data_dir=data,
+            output_root=tmp_path / engine,
+            engine=engine,
+            run_id="parity",
+            created_at=CREATED,
+        ).artifact
+
+    python, native = run("python"), run("rust")
+    for name in ("trades", "equity", "orders", "costs", "liquidations"):
+        actual = getattr(native, name).records
+        expected = getattr(python, name).records
+        assert len(actual) == len(expected), name
+        for left, right in zip(actual, expected, strict=True):
+            assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8), name
+    equity = python.equity.records
+    # The intersection would have been 2026-02-15..2026-05-31.
+    assert (equity[0]["timestamp"], equity[-1]["timestamp"]) == (
+        "2026-01-01T00:00:00.000000Z",
+        "2026-06-28T00:00:00.000000Z",
+    )
+    trades = [dict(trade) for trade in python.trades.records]
+    perp_trades = [trade for trade in trades if trade["strategy_id"] == "crossover-perp"]
+    assert perp_trades
+    assert all(
+        "2026-02-15" <= trade["entry_time"] <= "2026-05-31T23:59:59Z" for trade in perp_trades
+    )
+    # Held past its last candle, the perp is closed at the next step of the run.
+    assert perp_trades[-1]["exit_reason"] == "pair_inactive"
+    assert perp_trades[-1]["exit_time"] == "2026-06-02T00:00:00.000000Z"

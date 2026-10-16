@@ -496,8 +496,10 @@ ex-date.
 
 Set `data.start` and `data.end` if you want a smaller date range. If omitted,
 Ohlryn uses the files' available dates. With several instruments, it starts at
-the latest start date and ends at the earliest end date. Every instrument must
-have data for the shared window.
+the earliest start date and runs to the newest data, so an instrument listed
+late does not shorten the others' history. Each instrument trades only while it
+has candles; see [`data.end`](../backtest-config-reference.md) for how an
+instrument whose data stops early is treated.
 
 ## Calendars
 

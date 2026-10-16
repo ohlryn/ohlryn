@@ -95,6 +95,15 @@ class EnteringStrategy(ExampleStrategy):
         return rows
 
 
+class AlwaysEnteringStrategy(ExampleStrategy):
+    """Signal a long entry on every candle."""
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        rows = dataframe.copy()
+        rows["enter_long"] = 1
+        return rows
+
+
 class RuntimeLeverageStrategy(ExampleStrategy):
     """Raise leverage only after assembly has validated the declared value."""
 
@@ -962,6 +971,90 @@ def test_a_delisted_pair_neither_shortens_the_run_nor_stays_open(workspace: Path
     }
 
 
+def _four_hourly(start: str, bars: int) -> pd.DataFrame:
+    return pd.DataFrame(
+        {
+            "date": pd.date_range(start, periods=bars, freq="4h", tz="UTC"),
+            "open": [100.0] * bars,
+            "high": [101.0] * bars,
+            "low": [99.0] * bars,
+            "close": [100.0] * bars,
+            "volume": [10.0] * bars,
+        }
+    )
+
+
+def _second_group(document: dict, pair: str, class_name: str) -> dict:
+    """Add a 4h strategy on ``pair`` at the document's one venue."""
+
+    document["strategies"].append(
+        {
+            "id": "coarse",
+            "class_name": class_name,
+            "instruments": [
+                {
+                    "id": f"{pair}/USDT",
+                    "currency": pair,
+                    "settlement_currency": "USDT",
+                    "type": "spot",
+                    "multiplier": 1,
+                }
+            ],
+            "timeframe": "4h",
+            "calendar": "always_open",
+        }
+    )
+    return document
+
+
+def test_a_late_listing_in_another_timeframe_does_not_cut_the_run(workspace: Path) -> None:
+    # One venue: EXAMPLE on 1h from the first day, LATE on 4h listed a day
+    # later. The 1h strategy keeps its first day, and LATE trades only from its
+    # own first candle.
+    candles = workspace / "data" / "example-venue"
+    _hourly(72).to_feather(candles / "EXAMPLE_USDT-1h.feather")
+    _four_hourly("2026-01-02", 12).to_feather(candles / "LATE_USDT-4h.feather")
+    document = _spec_document()
+    document["account"]["margin"] = {"policy": "cross"}
+    document["strategies"][0]["class_name"] = "EnteringStrategy"
+    _second_group(document, "LATE", "EnteringStrategy")
+
+    engine = _run(workspace, document)
+
+    assert engine.start_date == pd.Timestamp("2026-01-01", tz="UTC").to_pydatetime()
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-03T23:00", tz="UTC")
+    entries = {trade.pair: trade.entry_date for trade in engine.repository.trades}
+    assert entries == {
+        "EXAMPLE/USDT": pd.Timestamp("2026-01-01T02:00", tz="UTC"),
+        # LATE's first candle is 2026-01-02 00:00; it signals on its second.
+        "LATE/USDT": pd.Timestamp("2026-01-02T08:00", tz="UTC"),
+    }
+
+
+def test_a_timeframe_whose_candles_end_early_is_closed_there_not_reentered(
+    workspace: Path,
+) -> None:
+    # The end is the union too. EARLY's 4h candles stop at 20:00 on the first
+    # day while EXAMPLE's 1h run on for two more; EARLY is closed at the next
+    # step, as a delisted pair within one group is, and never entered again.
+    candles = workspace / "data" / "example-venue"
+    _hourly(72).to_feather(candles / "EXAMPLE_USDT-1h.feather")
+    _four_hourly("2026-01-01", 6).to_feather(candles / "EARLY_USDT-4h.feather")
+    document = _spec_document()
+    document["account"]["margin"] = {"policy": "cross"}
+    document["strategies"][0]["class_name"] = "EnteringStrategy"
+    _second_group(document, "EARLY", "AlwaysEnteringStrategy")
+
+    engine = _run(workspace, document)
+
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-03T23:00", tz="UTC")
+    early = [trade for trade in engine.repository.trades if trade.pair == "EARLY/USDT"]
+    assert [(trade.get_custom_data("exit_tag"), trade.exit_date) for trade in early] == [
+        ("pair_inactive", pd.Timestamp("2026-01-01T21:00", tz="UTC"))
+    ]
+    assert all(trade.entry_date <= pd.Timestamp("2026-01-01T20:00", tz="UTC") for trade in early)
+
+
 def _settled(traded_hours: int, hours: int) -> pd.DataFrame:
     """Candles that stop trading after ``traded_hours`` and are then quoted flat.
 
@@ -1411,9 +1504,9 @@ def test_a_workspace_source_this_runtime_cannot_read_is_refused(workspace: Path)
         _build(workspace, document)
 
 
-def test_an_unstated_window_takes_the_narrowest_bound_each_side(workspace: Path) -> None:
-    # A second timeframe that stops earlier decides the end: past it that pair
-    # has run out, and a run reaching further would trade a shrinking universe.
+def test_an_unstated_window_takes_the_widest_bound_each_side(workspace: Path) -> None:
+    # One venue in two timeframes is two groups, and the run walks their union
+    # as it does for two venues: neither group's history is cut to the other's.
     frame = pd.DataFrame(
         {
             "date": pd.date_range("2026-01-01T01:00", periods=3, freq="4h", tz="UTC"),
@@ -1438,15 +1531,17 @@ def test_an_unstated_window_takes_the_narrowest_bound_each_side(workspace: Path)
     engine = _build(workspace, document)
 
     # 1h holds 00:00..05:00 and 4h holds 01:00..09:00.
-    assert engine.start_date == pd.Timestamp("2026-01-01T01:00", tz="UTC").to_pydatetime()
-    assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T05:00", tz="UTC")
+    assert engine.start_date == pd.Timestamp("2026-01-01T00:00", tz="UTC").to_pydatetime()
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T09:00", tz="UTC")
 
 
 def test_an_unstated_window_ignores_pair_timeframes_no_strategy_reads(workspace: Path) -> None:
+    # SECOND's 1h file starts before anything read and EXAMPLE's 4h file ends
+    # first, so either one counted would move a bound.
     candles = workspace / "data" / "example-venue"
     hourly = pd.DataFrame(
         {
-            "date": pd.date_range("2026-01-01T02:00", periods=2, freq="1h", tz="UTC"),
+            "date": pd.date_range("2025-12-31T22:00", periods=2, freq="1h", tz="UTC"),
             "open": [100.0] * 2,
             "high": [101.0] * 2,
             "low": [99.0] * 2,
@@ -1482,8 +1577,9 @@ def test_an_unstated_window_ignores_pair_timeframes_no_strategy_reads(workspace:
 
     engine = _build(workspace, document)
 
-    assert engine.start_date == pd.Timestamp("2026-01-01T01:00", tz="UTC").to_pydatetime()
-    assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T05:00", tz="UTC")
+    # EXAMPLE 1h holds 00:00..05:00 and SECOND 4h holds 01:00..09:00.
+    assert engine.start_date == pd.Timestamp("2026-01-01T00:00", tz="UTC").to_pydatetime()
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T09:00", tz="UTC")
 
 
 def test_a_schedule_window_is_held_to_the_permitted_leverage(workspace: Path) -> None:

@@ -70,8 +70,11 @@ that factor; an intraday equity file takes the factor from the daily series
 beside it.
 
 `data.start` and `data.end` bound the run window. Left unstated, the window is
-the extent of the files themselves -- the latest start and the earliest end
-across the run's instruments, so no instrument is walked past the data it has.
+the extent of the files themselves, the union across the run's groups: the
+instruments read at one venue, market type and timeframe form a group. The run
+starts at the earliest first candle and ends at the latest group end, so one
+late listing does not cut every other strategy's history. Each instrument
+trades only on its own candles: none before its first, and none after its last.
 
 A strategy may read three non-price series alongside its candles: open
 interest, taker volume, and the observed funding series. They sit under the same

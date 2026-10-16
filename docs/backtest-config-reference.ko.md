@@ -157,15 +157,17 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
 | `data.exchange` | 실제 실행에서는 예 | 공백이 아닌 문자열 | **실행 반영.** Candle file을 찾는 venue 경로 조각 |
-| `data.start` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 시작점. 생략하면 파일 범위에서 유도합니다 |
-| `data.end` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 종료점. 생략하면 파일 범위에서 유도하며 `start`보다 뒤여야 합니다 |
+| `data.start` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 시작점. 생략하면 런이 읽는 종목 중 가장 이른 첫 캔들입니다. 종목은 자기 첫 캔들부터만 거래합니다 |
+| `data.end` | 아니요 | `Z`로 끝나는 ISO-8601 UTC 문자열 | **실행 반영.** Inclusive run 종료점. 생략하면 런의 묶음별 끝 중 가장 늦은 시각입니다. 묶음은 같은 venue·market type·timeframe으로 읽는 종목들이고, 묶음의 끝은 그 안의 상장 중인 종목이 모두 가진 마지막 캔들이라 갱신된 저장소는 최신 캔들까지 돕니다. 묶음의 최신 캔들보다 하루 넘게 먼저 끝난 종목은 상장폐지로 보고 묶음을 줄이지 않습니다. 런이 끝나기 전에 캔들이 끝난 종목은 다시 진입하지 않습니다. 주식과 FX 환산이 없고 모든 전략이 종목의 캘린더를 쓰는 런에서는 열린 포지션도 마지막 가격으로 청산합니다. `start`보다 뒤여야 합니다 |
 | `data.sources` | 아니요 | `bars`·`splits`·`dividends`별 소문자 원천 이름, 종목별 재지정은 `symbols` | **실행 반영.** 주식의 main 출처. 있으면 출처별 층을 합친 view를 읽고 manifest `input_sources`에 기록합니다. [출처별 저장](guide/data.md#출처별-저장과-하나로-합친-읽기) |
 
 `strategies[].data.exchange`가 있으면 해당 전략의 candle venue로 사용하고,
 없으면 최상위 `data.exchange`를 상속합니다. 같은 run의 동일 instrument ID가
 서로 다른 source를 가리키면 거부합니다. `us`는 stock 파일 구조, 다른 값은
 crypto 파일 구조를 사용합니다. 혼합 source run에서 primary candle 파일이 없으면
-실제 해석한 경로와 함께 거부합니다.
+실제 해석한 경로와 함께 거부합니다. source가 하나든 여럿이든 기간을 적지 않은
+런은 그 전체를 돌므로, 늦게 상장된 종목을 읽는 전략이 다른 전략의 이력을
+자르지 않습니다.
 
 Live loader와 오프라인 `live doctor`도 같은 전략 override를 검증하고 수용하며,
 resolved run manifest의 전략 항목에도 동일한 검증을 적용합니다. `data`는 공백이
