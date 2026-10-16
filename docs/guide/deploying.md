@@ -198,6 +198,12 @@ candles walked again on every refresh. Every strategy document of one bot
 states the same `data.start` or none. `data.end` is not carried, because a
 deployed bot's reference has to keep reaching the candle that just closed.
 
+`data.sources` is carried the same way, and every strategy document of one bot states the same
+sources or none. They are what the bot's reference refresh downloads from the vendors, with the
+keys in the environment file; without them the bot reads, and keeps, the unlabeled files.
+`ohlryn live doctor` on the bot document names the sources, where each one's key is found, and
+the newest ex-date of each declared dividend.
+
 The environment file holds the exchange, its credential values, the monitor
 login and, unless notifications are off, the Telegram settings:
 

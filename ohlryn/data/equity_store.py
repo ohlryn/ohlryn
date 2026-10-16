@@ -585,6 +585,9 @@ def read_action_view(
 
     An ex-date the main layer states is taken from it with all its versions;
     an ex-date it does not state is filled from the next layer that does.
+    A run that names no ``sources`` reads the unlabeled file alone, as it did
+    before sources had layers: a source directory another run downloaded into
+    the same root is not its input.
     """
 
     if kind not in (SPLITS, DIVIDENDS):
@@ -592,6 +595,8 @@ def read_action_view(
     root = Path(data_dir)
     main = sources.main(symbol, kind) if sources is not None else None
     found = layer_files(root, market, kind, symbol, main=main)
+    if sources is None:
+        found = [(source, path) for source, path in found if source == UNLABELED]
     if not found:
         return _empty_actions(kind), ViewReceipt(symbol, kind, main, ())
     layers = [(source, _actions_layer(source, path, kind)) for source, path in found]

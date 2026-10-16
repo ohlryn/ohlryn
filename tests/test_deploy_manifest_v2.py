@@ -954,6 +954,40 @@ def test_a_kis_bot_assembles_as_a_cash_stock_account_with_kis_credentials(
         assert secret not in json.dumps(document)
 
 
+_SOURCES = {"bars": "eodhd", "splits": "eodhd", "dividends": "massive"}
+
+
+def test_a_kis_bot_carries_the_sources_its_strategies_state(tmp_path: Path) -> None:
+    path = _kis_deployment(tmp_path)
+    for name in ("one.json", "two.json"):
+        _with_data(tmp_path, name, sources=_SOURCES)
+    manifest = load_deploy_manifest(path)
+
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+    # What the reference refreshes from the vendors, and the view the bot reads.
+    assert document["data"] == {"exchange": "us", "sources": _SOURCES}
+    assembled = tmp_path / "assembled.json"
+    assembled.write_text(json.dumps(document), encoding="utf-8")
+    store = load_live_run_config(assembled).candle_store
+    assert store is not None and store.sources is not None
+    assert store.sources.main("SPY", "dividends") == "massive"
+    # The deploy check asks the environment file for the keys of those sources.
+    assert check_deployments(manifest) == [
+        "bots.alpha_bot: environment file requires EODHD_API_KEY, MASSIVE_API_KEY for the "
+        "data sources its strategies name"
+    ]
+
+
+def test_strategy_documents_of_one_bot_state_one_set_of_sources(tmp_path: Path) -> None:
+    path = _kis_deployment(tmp_path)
+    _with_data(tmp_path, "one.json", sources=_SOURCES)
+    manifest = load_deploy_manifest(path)
+
+    with pytest.raises(LiveConfigError, match="data.sources differs"):
+        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+
+
 def test_a_kis_bot_names_the_hts_id_only_when_its_file_holds_one(tmp_path: Path) -> None:
     manifest = load_deploy_manifest(
         _kis_deployment(tmp_path, {**_KIS_ENVIRONMENT, "KIS_HTS_ID": "hts-id"})

@@ -1732,26 +1732,11 @@ def _report_source_keys(data: Mapping[str, Any], strategies: Any) -> None:
     check; it is what a download or a reference refresh of these inputs needs.
     """
 
-    from ohlryn.acquisition.credentials import (
-        SOURCE_KEY_VARIABLES,
-        MissingCredentialError,
-        declared_sources,
-        resolve_source_key,
-    )
-    from ohlryn.acquisition.errors import AcquisitionError
+    from ohlryn.acquisition.credentials import declared_sources, source_key_lines
 
     declared = declared_sources(data, [dict(strategy.payload) for strategy in strategies])
-    for source in sorted(declared & set(SOURCE_KEY_VARIABLES)):
-        try:
-            found = resolve_source_key(source)
-        except MissingCredentialError:
-            print(
-                f"  key     {source}: {SOURCE_KEY_VARIABLES[source]} not found (downloads need it)"
-            )
-        except AcquisitionError as exc:
-            print(f"  key     {source}: {exc}")
-        else:
-            print(f"  key     {source}: {found.variable} from {found.origin}")
+    for line in source_key_lines(declared):
+        print(f"  key     {line}")
 
 
 def _stamp(value: object) -> str:

@@ -710,3 +710,34 @@ def test_one_symbol_read_from_two_sources_records_each(tmp_path: Path) -> None:
         "signal:us:eodhd:SPY:1d": "eodhd",
         "signal:us:kis:SPY:1d": "kis",
     }
+
+
+def _stock_reading(sources: dict[str, Any], **strategy: Any) -> dict[str, Any]:
+    document = _document(**strategy)
+    document["data"] = {"exchange": "us", "sources": sources}
+    return document
+
+
+def test_a_symbol_read_both_as_a_signal_and_through_data_sources_names_one_source() -> None:
+    from ohlryn.config import SpecValidationError
+
+    eodhd = {"bars": "eodhd", "splits": "eodhd", "dividends": "eodhd"}
+    load_backtest_spec(json.dumps(_stock_reading(eodhd, dividends=["SPY"])))
+
+    # The download would fill massive's dividends; the decision reads eodhd's.
+    split = {**eodhd, "symbols": {"SPY": {"dividends": "massive"}}}
+    with pytest.raises(SpecValidationError, match="SPY as a signal input from eodhd.*massive"):
+        load_backtest_spec(json.dumps(_stock_reading(split)))
+    massive = {"bars": "massive", "splits": "massive", "dividends": "massive"}
+    with pytest.raises(SpecValidationError, match="its bars from massive"):
+        load_backtest_spec(json.dumps(_stock_reading(massive, dividends=["SPY"])))
+
+
+def test_a_signal_symbol_data_sources_never_reads_needs_no_agreement() -> None:
+    massive = {"bars": "massive", "splits": "massive", "dividends": "massive"}
+    # SPY is only a signal input: the defaults are for what the run trades.
+    load_backtest_spec(json.dumps(_stock_reading(massive)))
+    # And sources of a run on another market name that market's SPY, not this one.
+    document = _stock_reading({**massive, "symbols": {"SPY": {"bars": "massive"}}})
+    document["data"]["exchange"] = "example-venue"
+    load_backtest_spec(json.dumps(document))

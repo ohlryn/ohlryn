@@ -425,6 +425,34 @@ def test_a_bot_naming_its_sources_refreshes_the_vendor_and_keeps_the_broker_in_i
     assert ("daily", "SPY", FIRST_SESSION, True) in client.asked
 
 
+def test_the_sources_deploy_assembles_are_what_the_reference_refreshes(tmp_path, monkeypatch):
+    """The data a deployed bot's reference reads is the assembled document's, not a fixture's."""
+
+    from test_deploy_manifest_v2 import _kis_deployment, _with_data
+
+    from ohlryn.application.live.bot_document import assemble_bot_document
+    from ohlryn.application.live.deploy import load_deploy_manifest
+    from ohlryn.data.equity_store import source_file
+
+    deployment = tmp_path / "deployment"
+    deployment.mkdir()
+    path = _kis_deployment(deployment)
+    for name in ("one.json", "two.json"):
+        _with_data(deployment, name, sources=_layered_bot()["data"]["sources"])
+    manifest = load_deploy_manifest(path)
+    assembled = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    asked = _vendor(tmp_path, monkeypatch)
+    document = kis_bot()
+    document["data"] = assembled["data"]
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), document)
+
+    failure = stem.with_suffix(".failure.json")
+    assert succeeded, failure.exists() and failure.read_text()
+    assert asked == ["SPY"]
+    assert source_file(tmp_path / "data", "eodhd", "us", "dividends", "SPY").is_file()
+
+
 def test_a_broker_session_past_an_action_the_vendor_ledger_lacks_fails_the_refresh(
     tmp_path, monkeypatch
 ):

@@ -43,6 +43,9 @@ _SHARED_FIELDS = (
     # Where the bot's history begins: one window per bot, because candidate
     # verification and every reference refresh walk the assembled document.
     ("data", "start"),
+    # Which source each kind of history is read from: one view per bot, which
+    # the candidate is verified on and every reference refresh downloads into.
+    ("data", "sources"),
 )
 
 
@@ -193,9 +196,16 @@ def assemble_bot_document(
         # reference refresh too -- what keeps a one-minute bot from walking
         # every candle since its listing. ``end`` is never carried: a deployed
         # bot's reference has to keep reaching the candle that just closed.
+        # The stated ``sources`` are what the reference refreshes from the
+        # vendors; without them the bot reads, and keeps, the unlabeled files.
         "data": {
             "exchange": venue.data_exchange,
             **({"start": first["data"]["start"]} if "start" in first["data"] else {}),
+            **(
+                {"sources": copy.deepcopy(first["data"]["sources"])}
+                if "sources" in first["data"]
+                else {}
+            ),
         },
         "runtime": runtime,
         "strategies": strategies,

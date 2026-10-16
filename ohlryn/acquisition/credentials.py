@@ -115,6 +115,22 @@ def declared_sources(data: object, strategies: Iterable[object]) -> set[str]:
     return named
 
 
+def source_key_lines(declared: Iterable[str]) -> list[str]:
+    """Where each declared keyed source's key would be read from, never the key itself."""
+
+    lines = []
+    for source in sorted(set(declared) & set(SOURCE_KEY_VARIABLES)):
+        try:
+            found = resolve_source_key(source)
+        except MissingCredentialError:
+            lines.append(f"{source}: {SOURCE_KEY_VARIABLES[source]} not found (downloads need it)")
+        except AcquisitionError as exc:
+            lines.append(f"{source}: {exc}")
+        else:
+            lines.append(f"{source}: {found.variable} from {found.origin}")
+    return lines
+
+
 def user_key_file(environ: Mapping[str, str] | None = None) -> Path:
     """The user's key file: ``$XDG_CONFIG_HOME/ohlryn/.env``, by default under ``~/.config``."""
 
@@ -178,5 +194,6 @@ __all__ = [
     "SourceKey",
     "declared_sources",
     "resolve_source_key",
+    "source_key_lines",
     "user_key_file",
 ]

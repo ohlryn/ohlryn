@@ -436,8 +436,9 @@ class StoreAuxiliaryReads:
     #: read from that input's market and source, as a backtest reads it.
     signal_inputs: tuple[SignalCandles, ...] = ()
 
-    def dividends(self, symbol: str) -> Any:
-        from ohlryn.backtest.engine.data import MissingSeriesError
+    def dividend_view(self, symbol: str) -> tuple[Any, Any]:
+        """``symbol``'s dividend history and the layers it was read from, as a run reads it."""
+
         from ohlryn.data.equity_store import load_dividend_history
         from ohlryn.data.signal_inputs import signal_data_sources
 
@@ -447,7 +448,12 @@ class StoreAuxiliaryReads:
             if signal is None
             else (signal.exchange, signal_data_sources(signal))
         )
-        history, receipt = load_dividend_history(self.store.directory, market, symbol, sources)
+        return load_dividend_history(self.store.directory, market, symbol, sources)
+
+    def dividends(self, symbol: str) -> Any:
+        from ohlryn.backtest.engine.data import MissingSeriesError
+
+        history, receipt = self.dividend_view(symbol)
         if not receipt.layers:
             raise MissingSeriesError(
                 f"dividends for {symbol} were asked for and the store has no file for them "

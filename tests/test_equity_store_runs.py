@@ -203,6 +203,30 @@ def test_declared_dividends_no_source_holds_are_refused(workspace: Path) -> None
         engine.strategy_map[("AAPL", "example")].dp.load_dividends("QQQ")
 
 
+def test_a_run_naming_no_sources_reads_dividends_from_the_old_layout_alone(
+    workspace: Path,
+) -> None:
+    """A source directory another run downloaded into the root is not this run's input."""
+
+    data = workspace / "data"
+    _write(_legacy_bars(), unlabeled_file(data, "us", "1d", "AAPL"))
+    moment = datetime(2026, 1, 6, tzinfo=UTC)
+
+    # Only the fixture's ``eodhd`` layer holds SPY, so the undeclared run has none.
+    engine = _build(workspace, _stock_document(sources=None, dividends=["SPY"]))
+    with pytest.raises(MissingSeriesError, match="dividends for SPY"):
+        engine.strategy_map[("AAPL", "example")].dp.load_dividends("SPY")
+
+    _write(_dividends("2026-01-02", 0.25), unlabeled_file(data, "us", "dividends", "SPY"))
+    engine = _build(workspace, _stock_document(sources=None, dividends=["SPY"]))
+    history = engine.strategy_map[("AAPL", "example")].dp.load_dividends(
+        "SPY", include_unattested=True
+    )
+    assert history.visible_through(moment)["amount"].tolist() == [0.25]
+    receipt = engine.data_provider.input_receipts["SPY:dividends"]
+    assert [layer["source"] for layer in receipt["layers"]] == ["unlabeled"]
+
+
 def test_an_unknown_source_kind_is_refused_when_the_config_is_read(workspace: Path) -> None:
     with pytest.raises(SpecValidationError, match="unknown kind"):
         _build(workspace, _stock_document(sources={"prices": "eodhd"}))

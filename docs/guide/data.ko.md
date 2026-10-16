@@ -174,7 +174,8 @@ EODHD에서, 분봉은 Massive에서 받습니다. 지정하지 않은 timeframe
 보정하지 않고 보고만 합니다. view는 앞 층의 값을 유지합니다.
 
 `data.sources`가 없는 실행은 이전과 똑같이 `stocks/{exchange}/{tf}/{SYMBOL}.parquet`
-파일 하나만 읽습니다.
+파일 하나만 읽고, 배당도 `stocks/{exchange}/dividends/{SYMBOL}.parquet`에서만 읽습니다.
+같은 데이터 루트에 다른 실행이 받아 둔 원천 디렉터리는 이 실행의 입력이 아닙니다.
 
 ### 조정 가격은 기업행동에서 다시 계산합니다
 
@@ -364,6 +365,11 @@ async def compute_target(self, context):  # a PortfolioStrategy
 읽고, 판단 시각으로 제한되는 규칙도 같으며, 백테스트와 실거래가 똑같이 동작합니다. 그래서 코인
 전략도 펀드 자신의 배당과 `raw_close`로 배당수익률을 계산할 수 있습니다. 그 밖의 배당 종목은 전처럼
 전략 자신의 시장에서 읽으며, 코인 거래소에는 배당이 없습니다.
+
+한 종목을 신호 입력으로도, `data.sources`로도 읽는 경우(같은 시장에서 거래하거나 배당을 선언한
+종목, 또는 `data.sources.symbols`가 지정한 종목)에는 원천이 하나여야 합니다. `data.sources`가
+그 종목의 봉·분할·배당을 다른 원천에서 읽게 하면 config를 거부합니다. 다운로드는 그 원천의 층을
+채우는데 판단은 신호 입력의 층을 읽게 되기 때문입니다.
 
 **기록되는 것.** run manifest의 `input_sources`에 종목마다
 `signal:{exchange}:{source}:{SYMBOL}:{timeframe}`로 main 출처, 층 파일, sha256을 남깁니다. 신호 입력

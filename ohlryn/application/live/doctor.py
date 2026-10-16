@@ -12,6 +12,7 @@ echoed what it resolved would be the easiest place in the system to leak a key.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -72,9 +73,11 @@ def describe(composition: LiveComposition) -> Iterator[str]:
     yield f"  events {_event_sink_label(config)}"
     yield f"  news {_notifier_label(config)}"
 
+    yield from _data(config)
     for shared, handler in zip(config.strategies, composition.strategies, strict=True):
         yield from _strategy(shared, handler)
         yield from _signal_inputs(shared, config.data_directory)
+        yield from _dividends(shared, config)
 
     yield from _verified(composition)
     yield f"orders: {composition.gate.summary}"
@@ -197,6 +200,76 @@ def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) ->
             newest.setdefault(stated, []).append(symbol)
         for stated, symbols in sorted(newest.items()):
             yield f"    newest session {stated}: {', '.join(symbols)}"
+
+
+def _data(config: LiveRunConfig) -> Iterator[str]:
+    """The sources the history is read from and where each one's key is found.
+
+    Said only for a run that names sources or declares macro series: those are
+    what its reference refresh downloads with a vendor's key. A missing key is
+    reported, not refused -- the deploy check refuses it in the bot's
+    environment file -- because the run itself reads stored files only.
+    """
+
+    from ohlryn.acquisition.credentials import declared_sources, source_key_lines
+
+    store = config.candle_store
+    macro = sorted({series for shared in config.strategies for series in shared.requirements.macro})
+    if store is None or (store.sources is None and not macro):
+        return
+    if store.sources is None:
+        yield f"data: {store.exchange} store, no sources named (the unlabeled files)"
+    else:
+        named = json.dumps(store.sources.to_payload(), sort_keys=True)
+        yield f"data: {store.exchange} store, sources {named}"
+    payload = {} if store.sources is None else {"sources": store.sources.to_payload()}
+    for line in source_key_lines(declared_sources(payload, [{"macro": macro}])):
+        yield f"  key {line}"
+
+
+def _dividends(shared: SharedStrategyConfig, config: LiveRunConfig) -> Iterator[str]:
+    """Each declared dividend's newest ex-date, read as the run reads it.
+
+    What an operator checks against the issuer's calendar: a dividend the
+    store does not hold yet is one the strategy decides without.
+    """
+
+    from ohlryn.application.live.stored_candles import StoreAuxiliaryReads
+    from ohlryn.data.equity_store import PENDING, EquityStoreError, latest_versions
+
+    store = config.candle_store
+    if store is None:
+        return
+    reads = StoreAuxiliaryReads(
+        store,
+        frozenset(shared.requirements.dividends),
+        frozenset(),
+        shared.requirements.signal_inputs,
+    )
+    for symbol in shared.requirements.dividends:
+        try:
+            history, receipt = reads.dividend_view(symbol)
+        except EquityStoreError as exc:
+            yield f"  dividends {symbol}: unreadable ({exc})"
+            continue
+        if not receipt.layers:
+            yield f"  dividends {symbol}: MISSING in every source"
+            continue
+        layers = ", ".join(layer.source for layer in receipt.layers)
+        current = latest_versions(history.versions, include_unattested=True)
+        if current.empty:
+            yield f"  dividends {symbol}: none stated ({layers})"
+            continue
+        newest = current.iloc[-1]
+        amount = (
+            "amount pending"
+            if newest["kind"] == PENDING
+            else f"{newest['amount']:g} {newest['currency']}"
+        )
+        yield (
+            f"  dividends {symbol}: newest ex-date {newest['ex_date'].date().isoformat()}, "
+            f"{amount}, from {newest['source']} ({layers})"
+        )
 
 
 def _history(requirements: StrategyDataRequirements) -> str:

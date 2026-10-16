@@ -251,3 +251,52 @@ def test_a_candidate_without_sources_still_attests_its_declared_macro_series(
     result = prepare_candidate_data(config, data_dir=data)
 
     assert sorted(result["files"]) == ["fred/macro/UNRATE-1mo.parquet", "stocks/us/1d/AAPL.parquet"]
+
+
+def test_live_doctor_names_the_sources_their_keys_and_each_declared_dividend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """What a deployed bot's reference downloads, and what the strategy decides on now."""
+
+    from _bot_configs import write_bot
+    from test_reference_broker import kis_bot
+
+    from ohlryn.application.live.doctor import check_live_config
+    from ohlryn.application.root import resolve_ohlryn_root
+
+    _store(resolve_ohlryn_root("local").data)
+    for name, value in (("KIS_APP_KEY", "k"), ("KIS_APP_SECRET", "s"), ("KIS_ACCOUNT_NO", "1-01")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("EODHD_API_KEY", "sekrit")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path))
+    document = kis_bot()
+    document["data"] = {"exchange": "us", "sources": SOURCES.to_payload()}
+    document["strategies"][0]["dividends"] = ["SPY", "QQQ"]
+
+    ok, lines = check_live_config(write_bot(tmp_path, document))
+
+    assert ok, lines
+    assert (
+        'data: us store, sources {"bars": "eodhd", "dividends": "eodhd", "splits": "eodhd"}'
+        in lines
+    )
+    assert "  key eodhd: EODHD_API_KEY from environment" in lines
+    assert "  dividends SPY: newest ex-date 2026-01-07, 1.02 USD, from eodhd (eodhd)" in lines
+    assert "  dividends QQQ: MISSING in every source" in lines
+    assert not any("sekrit" in line for line in lines)
+
+    # A file the run could not read is reported on its line, not raised past the report.
+    _write(
+        pd.DataFrame({"ex_date": pd.to_datetime(["2026-01-07"], utc=True)}),
+        source_file(resolve_ohlryn_root("local").data, "eodhd", "us", "dividends", "QQQ"),
+    )
+    ok, lines = check_live_config(write_bot(tmp_path, document))
+    assert ok, lines
+    assert any(line.startswith("  dividends QQQ: unreadable (") for line in lines), lines
+
+    # Without sources the run reads the unlabeled file alone, which holds none.
+    del document["data"]["sources"]
+    ok, lines = check_live_config(write_bot(tmp_path, document))
+    assert ok, lines
+    assert not any(line.startswith("data:") for line in lines)
+    assert "  dividends SPY: MISSING in every source" in lines

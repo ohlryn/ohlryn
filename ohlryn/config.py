@@ -576,6 +576,7 @@ def _load_backtest_document(
     strategy_configs = tuple(
         _load_strategy_payload(strategy, "strategies item") for strategy in resolved_strategies
     )
+    _require_agreed_signal_sources(cast(Mapping[str, Any], payload["data"]), strategy_configs)
     memberships = dict(universe_membership or {})
     from ohlryn.backtest.universe import resolve_historical_universe
 
@@ -803,6 +804,41 @@ def _data_payload(value: object) -> dict[str, object]:
         **declared,
         "exchange": exchange,
     }
+
+
+def _require_agreed_signal_sources(data: Mapping[str, Any], strategies: Sequence[Any]) -> None:
+    """Refuse a symbol ``data.sources`` and a signal input would read from two sources.
+
+    A signal input is read from its own ``source``, while the run downloads and
+    reads the symbols it trades or declares dividends of, and those
+    ``data.sources`` names, from ``data.sources``. Where one symbol is both,
+    the two declarations have to name the same source, or the download fills
+    one layer and the decision reads another.
+    """
+
+    if "sources" not in data:
+        return
+    from ohlryn.data.equity_store import BARS, DIVIDENDS, SPLITS, parse_data_sources
+    from ohlryn.signal_inputs import parse_signal_inputs
+
+    sources = parse_data_sources(data["sources"], label="data sources")
+    for strategy in strategies:
+        payload = strategy.payload
+        market = (payload.get("data") or {}).get("exchange", data.get("exchange"))
+        read = {*payload.get("instrument_ids", ()), *payload.get("dividends", ()), *sources.symbols}
+        label = f"strategy {payload.get('id')!r}"
+        for declared in parse_signal_inputs(payload.get("signal_inputs", []), label=label):
+            if declared.exchange != market:
+                continue
+            for symbol in sorted(set(declared.symbols) & read):
+                for kind in (BARS, SPLITS, DIVIDENDS):
+                    main = sources.main(symbol, kind, declared.timeframe)
+                    if main is not None and main != declared.source:
+                        raise SpecValidationError(
+                            f"{label} reads {symbol} as a signal input from {declared.source}, "
+                            f"and data.sources reads its {kind} from {main}; name one source "
+                            "for both"
+                        )
 
 
 def _resolve_strategy_instruments(

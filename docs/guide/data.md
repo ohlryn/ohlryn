@@ -187,7 +187,8 @@ ratios). Differences are reported, never quietly reconciled; the view keeps the 
 layer's value.
 
 A run without `data.sources` reads the single `stocks/{exchange}/{tf}/{SYMBOL}.parquet`
-file exactly as before.
+file exactly as before, and its dividends from `stocks/{exchange}/dividends/{SYMBOL}.parquet`
+alone. A source directory another run downloaded into the same data root is not its input.
 
 ### Adjustment is rebuilt from corporate actions
 
@@ -391,6 +392,12 @@ the same `self.dp.load_dividends(symbol)` and the same bound to the decision's m
 backtest and a live run alike. A crypto strategy can so compute a fund's yield from the
 fund's own dividends and its `raw_close`. Its other dividend symbols are read from its own market as
 before, which a crypto venue does not have.
+
+A symbol a strategy reads both as a signal input and through `data.sources` -- one it trades or
+declares dividends of in the same market, or one `data.sources.symbols` names -- has to be read
+from one source. Where `data.sources` names another source for its bars, splits or dividends,
+the config is refused: the download would fill that source's layer while the decision read the
+input's.
 
 **What is recorded.** A run manifest records each symbol under `input_sources`
 as `signal:{exchange}:{source}:{SYMBOL}:{timeframe}` (main source, layer files, sha256), and a
