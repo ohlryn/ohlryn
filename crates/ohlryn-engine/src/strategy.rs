@@ -77,6 +77,10 @@ pub struct TradeContext<'a> {
     /// `EnsemblePositionManager.get_equity` isolates by strategy_id, but Rust's
     /// `get_total_equity` does not.
     pub current_equity: f64,
+    /// This strategy's configured share of the account. Multiply by
+    /// `current_equity` for the same capital basis as Python's
+    /// `get_capital(include_unrealized=True)`; `current_capital` is already weighted.
+    pub capital_weight: f64,
     /// Closed trade history (used in things like win_rate_ratio)
     pub closed_trades: &'a [Trade],
     /// All pairs for the current strategy (pair → (DataFrame, candle_index)).
@@ -165,6 +169,8 @@ pub struct AdjustPositionContext<'a> {
     /// Same definition as `TradeContext.current_equity` — used when resize target
     /// sizing (equal allocation per slot) is based on mark-price total equity.
     pub current_equity: f64,
+    /// This strategy's configured share of the account, for weighted resize targets.
+    pub capital_weight: f64,
     /// Same as `TradeContext.all_pair_data` — used when a cross-sectional strategy
     /// calls rank_candidates on demand to get this cycle's selection.
     pub all_pair_data: &'a std::collections::HashMap<String, (&'a DataFrame, usize)>,
@@ -223,14 +229,18 @@ pub trait IStrategy: Send + Sync {
         true
     }
 
-    /// Strategy-weighted available capital. Same as Python's `IStrategy.get_capital()`.
-    fn get_capital(&self, ctx: &TradeContext) -> f64 {
-        ctx.current_capital
+    /// Strategy-weighted capital, matching Python's `get_capital(include_unrealized=...)`.
+    fn get_capital(&self, ctx: &TradeContext, include_unrealized: bool) -> f64 {
+        if include_unrealized {
+            ctx.current_equity * ctx.capital_weight
+        } else {
+            ctx.current_capital
+        }
     }
 
     /// Stake amount
-    fn custom_stake_amount(&self, _ctx: &TradeContext, _side: PositionSide) -> Option<f64> {
-        None
+    fn custom_stake_amount(&self, ctx: &TradeContext, _side: PositionSide) -> Option<f64> {
+        Some(self.get_capital(ctx, false))
     }
 
     /// Stop loss — returns SL price and custom_data together via StopLossResult

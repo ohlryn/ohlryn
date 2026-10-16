@@ -1345,6 +1345,7 @@ impl Backtester {
                                     candle_index: df_pi,
                                     current_capital: weighted_capital,
                                     current_equity: pm.get_total_equity(&prices),
+                                    capital_weight: entry.capital_weight,
                                     closed_trades: &pm.trades,
                                     all_pair_data: &strategy_pair_maps[si],
                                 };
@@ -1370,17 +1371,17 @@ impl Backtester {
                                             }
                                         });
                                         let entry_capital = pm.get_weighted_capital();
-                                        if let Some(trade) = pm.open_position(
+                                        if let Some(trade) = stake.filter(|s| s.is_finite()).and_then(|stake| pm.open_position(
                                             global_pi,
                                             pair,
                                             PositionSide::Long,
                                             signal_price,
                                             current_time,
                                             leverage,
-                                            stake,
+                                            Some(stake),
                                             tag,
                                             Some(entry.strategy_id.as_str()),
-                                        ) {
+                                        )) {
                                             opened_this_candle = true;
                                             target_price = signal_price;
                                             let sl_ctx = StopLossContext {
@@ -1436,6 +1437,7 @@ impl Backtester {
                                     candle_index: df_pi,
                                     current_capital: weighted_capital,
                                     current_equity: pm.get_total_equity(&prices),
+                                    capital_weight: entry.capital_weight,
                                     closed_trades: &pm.trades,
                                     all_pair_data: &strategy_pair_maps[si],
                                 };
@@ -1459,17 +1461,17 @@ impl Backtester {
                                             }
                                         });
                                         let entry_capital = pm.get_weighted_capital();
-                                        if let Some(trade) = pm.open_position(
+                                        if let Some(trade) = stake.filter(|s| s.is_finite()).and_then(|stake| pm.open_position(
                                             global_pi,
                                             pair,
                                             PositionSide::Short,
                                             signal_price,
                                             current_time,
                                             leverage,
-                                            stake,
+                                            Some(stake),
                                             tag,
                                             Some(entry.strategy_id.as_str()),
-                                        ) {
+                                        )) {
                                             opened_this_candle = true;
                                             target_price = signal_price;
                                             let sl_ctx = StopLossContext {
@@ -1556,6 +1558,7 @@ impl Backtester {
                                 candle_index: df_pi,
                                 current_capital: weighted_capital,
                                 current_equity: pm.get_total_equity(&prices),
+                                capital_weight: entry.capital_weight,
                                 all_pair_data: &strategy_pair_maps[si],
                             };
                             let adjust_result = strategy.adjust_trade_position(&dca_ctx);
@@ -1757,6 +1760,7 @@ impl Backtester {
                                     candle_index: df_pi,
                                     current_capital: entry_capital,
                                     current_equity: pm.get_total_equity(&prices),
+                                    capital_weight: entry.capital_weight,
                                     closed_trades: &pm.trades,
                                     all_pair_data: &strategy_pair_maps[si],
                                 };
@@ -1939,6 +1943,7 @@ impl Backtester {
                             candle_index: df_pi,
                             current_capital: weighted_capital,
                             current_equity: pm.get_total_equity(&prices),
+                            capital_weight: entry.capital_weight,
                             closed_trades: &pm.trades,
                             all_pair_data: &strategy_pair_maps[si],
                         };
@@ -1947,17 +1952,17 @@ impl Backtester {
                         }
                         let stake = strategy.custom_stake_amount(&ctx, candidate.side);
                         let entry_capital = pm.get_weighted_capital();
-                        if let Some(trade) = pm.open_position(
+                        if let Some(trade) = stake.filter(|s| s.is_finite()).and_then(|stake| pm.open_position(
                             global_pi,
                             pair,
                             candidate.side,
                             signal_price,
                             current_time,
                             leverage,
-                            stake,
+                            Some(stake),
                             candidate.tag.clone(),
                             Some(entry.strategy_id.as_str()),
-                        ) {
+                        )) {
                             let sl_ctx = StopLossContext {
                                 current_time,
                                 trade,
@@ -2713,7 +2718,7 @@ mod tests {
             fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
             fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
             fn custom_stake_amount(&self, ctx: &TradeContext, _: PositionSide) -> Option<f64> {
-                Some(self.get_capital(ctx) * 0.3)
+                Some(self.get_capital(ctx, false) * 0.3)
             }
         }
         let pairs = vec!["ZZZ".to_string(), "AAA".to_string()];
@@ -2908,6 +2913,94 @@ mod tests {
         backtester
             .run_with_analyzed_data(&[(strategy, &entry)], &[HashMap::from([(pair, df)])])
             .unwrap()
+    }
+
+    #[test]
+    fn entry_context_exposes_configured_capital_weight_without_changing_total_equity() {
+        struct WeightedEquity;
+        impl IStrategy for WeightedEquity {
+            fn name(&self) -> &str { "weighted_equity" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn custom_stake_amount(&self, ctx: &TradeContext, _: PositionSide) -> Option<f64> {
+                assert_eq!(ctx.current_capital, 300.0);
+                assert_eq!(ctx.current_equity, 1_000.0);
+                assert_eq!(self.get_capital(ctx, false), 300.0);
+                assert_eq!(self.get_capital(ctx, true), 300.0);
+                Some(self.get_capital(ctx, true) / 4.0)
+            }
+        }
+        let pair = "BTC/USDT:USDT".to_string();
+        let entry = StrategyConfig::new(
+            "weighted_equity".to_string(), serde_json::json!({}), vec![pair.clone()],
+            0.3, "weighted_equity".to_string(),
+        );
+        let backtester = Backtester::new(BacktestConfig::single(
+            "weighted_equity".to_string(), serde_json::json!({}), vec![pair.clone()],
+            "1h".to_string(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false,
+        ));
+        let mut df = make_test_dataframe(5);
+        df.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+        let result = backtester.run_with_analyzed_data(
+            &[(&WeightedEquity, &entry)], &[HashMap::from([(pair, df)])],
+        ).unwrap();
+        assert_eq!(result.trades[0].stake_amount, 75.0);
+    }
+
+    #[test]
+    fn default_stake_uses_weighted_capital_like_python() {
+        struct DefaultStake;
+        impl IStrategy for DefaultStake {
+            fn name(&self) -> &str { "default_stake" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+        }
+        let pair = "BTC/USDT:USDT".to_string();
+        let entry = StrategyConfig::new(
+            "default_stake".to_string(), serde_json::json!({}), vec![pair.clone()],
+            0.3, "default_stake".to_string(),
+        );
+        let backtester = Backtester::new(BacktestConfig::single(
+            "default_stake".to_string(), serde_json::json!({}), vec![pair.clone()],
+            "1h".to_string(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false,
+        ));
+        let mut df = make_test_dataframe(5);
+        df.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+        let result = backtester.run_with_analyzed_data(
+            &[(&DefaultStake, &entry)], &[HashMap::from([(pair, df)])],
+        ).unwrap();
+        assert_eq!(result.trades[0].stake_amount, 300.0);
+    }
+
+    #[test]
+    fn missing_custom_stake_skips_entry_like_python() {
+        struct NoStake;
+        impl IStrategy for NoStake {
+            fn name(&self) -> &str { "no_stake" }
+            fn calculate_indicators(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut DataFrame) {}
+            fn custom_stake_amount(&self, _: &TradeContext, _: PositionSide) -> Option<f64> {
+                None
+            }
+        }
+        let pair = "BTC/USDT:USDT".to_string();
+        let entry = StrategyConfig::new(
+            "no_stake".to_string(), serde_json::json!({}), vec![pair.clone()],
+            0.3, "no_stake".to_string(),
+        );
+        let backtester = Backtester::new(BacktestConfig::single(
+            "no_stake".to_string(), serde_json::json!({}), vec![pair.clone()],
+            "1h".to_string(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false,
+        ));
+        let mut df = make_test_dataframe(5);
+        df.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+        let result = backtester.run_with_analyzed_data(
+            &[(&NoStake, &entry)], &[HashMap::from([(pair, df)])],
+        ).unwrap();
+        assert!(result.trades.is_empty());
     }
 
     /// A stop loss in the same candle right after entry reads the entry fill price as

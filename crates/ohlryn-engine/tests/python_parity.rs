@@ -182,7 +182,7 @@ impl IStrategy for ParityStrategy {
     }
 
     fn custom_stake_amount(&self, ctx: &TradeContext, _side: PositionSide) -> Option<f64> {
-        Some(self.get_capital(ctx) * self.scheduled().stake_fraction)
+        Some(self.get_capital(ctx, false) * self.scheduled().stake_fraction)
     }
 
     fn scheduled_params(&self) -> &'static [ScheduledParam] {
