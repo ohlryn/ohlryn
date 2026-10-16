@@ -160,6 +160,19 @@ def _signal_files(document: dict, data_dir: Path) -> set[Path]:
     }
 
 
+def seedable_path(snapshot_dir: Path) -> Path:
+    """Where a snapshot's inputs a host does not acquire itself are listed."""
+
+    return snapshot_dir.parent / f"{snapshot_dir.name}.seedable.json"
+
+
+def read_seedable(snapshot_dir: Path) -> list[str]:
+    """The listed inputs; none from an engine that lists none."""
+
+    path = seedable_path(snapshot_dir)
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+
 def _timeframe_step(timeframe: str) -> timedelta:
     # Imported here: the module must load without the numeric stack, and the
     # timeframe vocabulary lives beside it.
@@ -316,7 +329,10 @@ def _prepare_candidate_data(
     )
     venue = spec.data["exchange"]
     market_type = spec.data["market_type"]
-    acquire = acquire and market_type == "crypto" and venue in {"binance", "bybit"}
+    # Whether a host acquires this candidate's candles and funding itself,
+    # whatever this run was asked to do: the local check never downloads.
+    host_acquires = market_type == "crypto" and venue in {"binance", "bybit"}
+    acquire = acquire and host_acquires
     sources = None
     if market_type == "stock" and "sources" in spec.data:
         from ohlryn.data.equity_store import parse_data_sources
@@ -575,6 +591,11 @@ def _prepare_candidate_data(
             total=None,
             status="excluded",
         )
+    # What a host fills on its own: the public candles and funding it was
+    # just asked to acquire. Everything else -- a vendor's bars, macro series,
+    # dividend ledgers, signal inputs -- it reads from a store a keyed refresh
+    # keeps, and a host the bot has never run on has none of it yet.
+    acquired = set(paths) if host_acquires else set()
     paths.update(_declared_inputs(document, data_dir=data_dir, venue=venue, sources=sources))
     signal_files = _signal_files(document, data_dir)
     if signal_files:
@@ -587,6 +608,7 @@ def _prepare_candidate_data(
             status="existing",
         )
         paths |= signal_files
+    seedable = sorted(path.relative_to(data_dir).as_posix() for path in paths - acquired)
     if selector_only:
         from ohlryn.instrument_classification import universe_metadata_folder
 
@@ -614,6 +636,10 @@ def _prepare_candidate_data(
                     raise
                 shutil.copy2(source, frozen)
         files[relative.as_posix()] = _sha256_file(frozen)
+    if snapshot_dir is not None:
+        # Beside the snapshot rather than in the result, whose shape an
+        # orchestrator of another engine version checks exactly.
+        seedable_path(snapshot_dir).write_text(json.dumps(seedable), encoding="utf-8")
     payload = json.dumps(files, sort_keys=True, separators=(",", ":")).encode()
     return {
         "data_digest": hashlib.sha256(payload).hexdigest(),

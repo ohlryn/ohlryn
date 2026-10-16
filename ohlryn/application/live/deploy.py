@@ -623,10 +623,19 @@ def deploy_account(environment: Mapping[str, str], path: Path | None, exchange: 
 
 
 def reference_signs(bot: BotDeployment) -> bool:
-    """Whether this bot's reference refresh needs the keys its environment file holds."""
+    """Whether this bot's reference refresh needs the keys its environment file holds.
+
+    A broker's, which signs its history with the bot's keys; and any bot whose
+    strategies name a keyed data source -- ``data.sources``, ``macro``,
+    ``signal_inputs`` -- which the refresh fetches with the vendor key the file
+    holds under its fixed name. Without the file that key is not there, and
+    the refresh keeps every such series as it was first stored.
+    """
 
     if bot.environment_file is None:
         return False
+    if declared_source_keys(bot.strategies):
+        return True
     # Read, not validated: whether ``EXCHANGE`` is stated and supported is the
     # plan's check (``deploy_exchange``), and rendering a unit must not become
     # a second place that refuses a file.

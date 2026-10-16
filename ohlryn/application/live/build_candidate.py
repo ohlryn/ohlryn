@@ -27,6 +27,7 @@ from typing import Any
 from ohlryn.application.live.bot_document import assemble_bot_document, bot_document_bytes
 from ohlryn.application.live.candidate_data import (
     UNIVERSE_MEMBERSHIP_DOCUMENT,
+    read_seedable,
     universe_membership,
 )
 from ohlryn.application.live.candidate_progress import CandidateProgress, run_streamed
@@ -291,6 +292,7 @@ def _build_candidate_for_bot(
             prepared = subprocess.run(data_command, check=True, stdout=subprocess.PIPE, text=True)
         inputs = json.loads(prepared.stdout)
         verify_market_inputs(inputs)
+        seedable = read_seedable(frozen_data)
         if progress:
             progress.done(2, f"{len(inputs['files'])} existing, no download")
             progress.start(3, "Checking local performance run")
@@ -409,7 +411,13 @@ def _build_candidate_for_bot(
 
         verification = None
         if server is not None:
-            verify_kwargs = {"capsule_digest": capsule["digest"], "config_document": document_name}
+            verify_kwargs = {
+                "capsule_digest": capsule["digest"],
+                "config_document": document_name,
+                # What the server does not acquire, from the frozen files the
+                # local backtest read: a host that holds none yet is seeded.
+                "seeds": {name: (frozen_data / name, inputs["files"][name]) for name in seedable},
+            }
             if membership:
                 verify_kwargs["universe_membership"] = UNIVERSE_MEMBERSHIP_DOCUMENT
             if progress:

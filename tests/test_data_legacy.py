@@ -64,7 +64,7 @@ def root(tmp_path: Path) -> Path:
     # The older macro layout, superseded; and a name no reader resolves.
     _write(_macro(["2026-01-01"]), tmp_path / "macro" / "FRED_UNRATE-1mo.feather")
     _write(_macro(["2026-01-01", "2026-02-01"]), tmp_path / "fred" / "macro" / "UNRATE-1mo.parquet")
-    _write(_macro(["2026-01-01"]), tmp_path / "macro" / "sp500_div_yield.parquet")
+    _write(_macro(["2026-01-01"]), tmp_path / "macro" / "example_series.parquet")
     return tmp_path
 
 
@@ -79,7 +79,7 @@ def test_every_older_file_is_classified_by_what_still_reads_it(root: Path) -> No
         "macro/FRED_UNRATE-1mo.feather": SHADOWED,
         # The older naming in parquet is read as well, with no newer file.
         "macro/FRED_T10Y2Y-1d.parquet": IN_USE,
-        "macro/sp500_div_yield.parquet": UNREAD,
+        "macro/example_series.parquet": UNREAD,
     }
 
 

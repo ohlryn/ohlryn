@@ -189,7 +189,7 @@ Environment 파일은 거래소, 그 자격증명 값, monitor 로그인, 그리
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | `EXCHANGE=bybit`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
 | `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | `EXCHANGE=kis`일 때. `ACCOUNT=paper`이면 앱 키·앱 시크릿만 | 앱 키, 앱 시크릿, 계좌번호(`12345678-01`). paper 봇은 앱 키로 시세를 읽고 계좌를 적지 않는다 |
 | `KIS_HTS_ID` | 선택, `EXCHANGE=kis` | 체결통보 스트림용 HTS ID. 없으면 체결을 폴링으로 안다 |
-| `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | 전략의 `data.sources`, `macro`, `signal_inputs`가 그 원천을 정할 때 | 데이터 벤더 키. 봇의 레퍼런스 갱신이 이 고정 이름으로 읽으며, 없으면 배포 검사가 지적한다 |
+| `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | 전략의 `data.sources`, `macro`, `signal_inputs`가 그 원천을 정할 때 | 데이터 벤더 키. 봇의 레퍼런스 갱신이 이 고정 이름으로 읽으므로, 이 원천을 정한 봇은 거래소와 무관하게 레퍼런스 unit이 이 파일을 읽는다. 없으면 배포 검사가 지적한다 |
 | `WEB_USERNAME`, `WEB_PASSWORD` | 항상 | 봇 monitor의 Basic 로그인 |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | `notifications = "none"`이 아닐 때 | 봇 메시지를 보낼 곳 |
 | `SERVER_NAME` | `notifications = "none"`이 아닐 때 | 모든 Telegram 메시지 앞에 붙는 서버 이름 |
@@ -342,6 +342,14 @@ klines의 `-1121 Invalid symbol`(상장폐지 계약)이거나 거래소의 현�
 (요청하지 않은 구간, 요청 실패, 아직 받지 않은 데이터)은 그대로 실패하며, 고정 전략도
 쓰는 종목은 제외하지 않고, 제외하고 남은 종목이 없는 universe
 전략은 실패한다. 제외된 종목은 서버 데이터 지문에 파일을 더하지 않는다.
+
+서버가 스스로 받는 것은 `binance`·`bybit` candidate의 공개 봉과 펀딩뿐이다. 그 밖의 입력,
+즉 주식 봉, `data.sources` 층, 거시 지표, 배당 원장, `signal_inputs`는 키가 있는 갱신이 채우는
+저장소에서 읽는데, 봇이 그 서버에서 처음 돌기 전에는 하나도 없고 받아 올 벤더 키도 없다.
+그래서 서버에 없는 이런 입력은 로컬 백테스트가 읽은 고정 로컬 파일로 **채운다(seed)**.
+`scp`로 복사하고, 바이트를 로컬 digest와 대조하고, 아직 아무것도 없는 자리에만 놓는다.
+서버에 이미 있는 것은 그대로 두며, 그 뒤로는 봇의 reference 갱신이 env 파일의 키로 최신을
+유지한다.
 
 selector-only 전략은 고정 목록이 없다. build는 로컬 데이터 root의 봉과 보존한 분류 관측으로
 종목을 한 번 해석해 capsule의 `candidate/universe-membership.json`에 담는다. 서버는 그 근거

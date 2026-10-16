@@ -524,3 +524,68 @@ def test_cleanup_removes_a_sealed_verification_root(tmp_path):
     )
     assert not scratch.exists() and not staging.exists()
     assert os.listdir(tmp_path) == []
+
+
+def test_a_host_is_seeded_only_with_what_it_lacks(tmp_path: Path, monkeypatch) -> None:
+    import hashlib
+    import subprocess
+    from types import SimpleNamespace
+
+    from ohlryn.application.live import remote_materialize
+
+    server = _SERVER
+    held, absent = tmp_path / "held.parquet", tmp_path / "absent.parquet"
+    held.write_bytes(b"held")
+    absent.write_bytes(b"absent")
+    digest = hashlib.sha256(b"absent").hexdigest()
+    sent: list[tuple[str, ...]] = []
+
+    def run(argv, input=None, **_kwargs):
+        sent.append(tuple(argv))
+        if input is not None:
+            assert json.loads(input) == [
+                "us/1d/ABSENT.parquet",
+                "us/1d/HELD.parquet",
+                "us/1d/LATE.parquet",
+            ]
+            return SimpleNamespace(
+                returncode=0, stdout=json.dumps(["us/1d/ABSENT.parquet", "us/1d/LATE.parquet"])
+            )
+        placing = argv[0] == "ssh" and "os.link" in argv[-1]
+        # The server's refresh wrote the second one first: nothing is placed.
+        beaten = placing and "LATE" in " ".join(argv)
+        stdout = "placed\n" if placing and not beaten else ""
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    seeded = remote_materialize.seed_server_data(
+        server,
+        {
+            "us/1d/HELD.parquet": (held, hashlib.sha256(b"held").hexdigest()),
+            "us/1d/ABSENT.parquet": (absent, digest),
+            "us/1d/LATE.parquet": (absent, digest),
+        },
+        token="t",
+    )
+
+    assert seeded == ["us/1d/ABSENT.parquet"]
+    copies = [argv for argv in sent if argv[0] == "scp"]
+    assert copies[0] == (
+        "scp",
+        "-q",
+        "--",
+        str(absent),
+        f"{_SERVER.host}:{(_SERVER.root / 'data' / 'us/1d/.ABSENT.parquet.seeding-t')}",
+    )
+    # Placed by a step that checks the bytes against the local file's digest.
+    assert digest in sent[-1][-1]
+
+
+def test_a_seed_outside_the_data_root_is_refused(tmp_path: Path) -> None:
+    from ohlryn.application.live import remote_materialize
+
+    server = _SERVER
+    with pytest.raises(ValueError):
+        remote_materialize.seed_server_data(
+            server, {"../etc/passwd": (tmp_path / "x", "0" * 64)}, token="t"
+        )

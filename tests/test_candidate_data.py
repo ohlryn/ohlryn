@@ -279,6 +279,46 @@ def test_universe_strategy_skips_an_instrument_the_source_says_is_unlisted(
     assert f"excluded {_GONE_PAIR}" in capsys.readouterr().err
 
 
+def test_a_host_is_seeded_with_what_it_does_not_acquire_and_nothing_it_does(
+    tmp_path: Path, monkeypatch
+) -> None:
+    # The candles and funding the host downloads itself; a signal input it
+    # reads from a vendor's store it has no key for.
+    config, _calls, _funded = _skip_fixture(
+        tmp_path,
+        monkeypatch,
+        strategies=[_universe_strategy(_LIVE_PAIR)],
+        unavailable={},
+    )
+    # The host's own download, so the candles are there to check.
+    prepare_candidate_data(
+        config, data_dir=tmp_path / "data", as_of=datetime(2024, 1, 2, tzinfo=UTC)
+    )
+    signal = tmp_path / "data" / "eodhd" / "us" / "1d" / "SPY.parquet"
+    signal.parent.mkdir(parents=True)
+    signal.write_bytes(b"bars")
+    monkeypatch.setattr(
+        "ohlryn.application.live.candidate_data._signal_files", lambda _doc, _dir: {signal}
+    )
+
+    from ohlryn.application.live.candidate_data import read_seedable
+
+    snapshot = tmp_path / "snapshot"
+    # As the build runs it: checking, never downloading.
+    result = prepare_candidate_data(
+        config,
+        data_dir=tmp_path / "data",
+        snapshot_dir=snapshot,
+        acquire=False,
+        as_of=datetime(2024, 1, 2, tzinfo=UTC),
+    )
+
+    assert "binance/futures/BTC_USDT_USDT-1d-futures.feather" in result["files"]
+    assert read_seedable(snapshot) == ["eodhd/us/1d/SPY.parquet"]
+    # The result keeps the shape an orchestrator of another version checks.
+    assert list(result) == ["data_digest", "as_of", "files"]
+
+
 def test_a_skipped_instrument_is_dropped_from_every_timeframe(tmp_path: Path, monkeypatch) -> None:
     strategy = _universe_strategy(_GONE_PAIR, _LIVE_PAIR)
     strategy["informative_timeframes"] = ["4h"]

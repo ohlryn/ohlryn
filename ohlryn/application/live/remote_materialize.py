@@ -12,7 +12,7 @@ import json
 import shlex
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
@@ -24,6 +24,7 @@ from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.deployment import read_artifact, verify, verify_payload
 from ohlryn.deployment.contract import (
     TARGET_IMPORT_CHECK,
+    relative_path,
     require_target_receipt,
     verify_market_inputs,
 )
@@ -170,6 +171,7 @@ def verify_capsule_over_ssh(
     capsule_digest: str,
     config_document: str,
     universe_membership: str | None = None,
+    seeds: Mapping[str, tuple[Path, str]] | None = None,
     progress: CandidateProgress | None = None,
 ) -> dict:
     """Prepare server data and attest installation/imports, never performance.
@@ -177,6 +179,14 @@ def verify_capsule_over_ssh(
     ``universe_membership`` names the capsule document holding the members the
     candidate's selector-only strategies resolved to locally. The server
     prepares exactly those, with no history of its own to resolve them from.
+
+    ``seeds`` are the inputs the server does not acquire itself -- a vendor's
+    bars, macro series, dividend ledgers, signal inputs -- by data-root path,
+    with the frozen local file the local backtest read and its digest. One the
+    server lacks is copied from that file before its data is checked; one it
+    holds is left as it is, since the bot's own keyed refresh keeps it from
+    then on. A host the bot has never run on holds none, and the server step
+    has no vendor key to fetch them with.
     """
     capsule = read_artifact(capsule_directory / "capsule.json")
     if capsule["digest"] != capsule_digest:
@@ -227,6 +237,14 @@ def verify_capsule_over_ssh(
         require_target_receipt(capsule, receipt)
         release = scratch_root / "releases" / capsule_digest
         config = (release / "payload" / config_document).as_posix()
+        if seeds:
+            seeded = seed_server_data(server, seeds, token=token)
+            if seeded:
+                message = f"candidate: seeded {len(seeded)} absent server input files from local"
+                if progress:
+                    progress.event({"activity": message, "status": "step"})
+                else:
+                    print(message, file=sys.stderr, flush=True)
         if progress:
             progress.event(
                 {"activity": "Checking server market data (no backtest)", "status": "step"}
@@ -304,6 +322,74 @@ def verify_capsule_over_ssh(
             capture_output=True,
             text=True,
         )
+
+
+#: Run on the server per seed: refuse a copy whose bytes are not the local
+#: file's, and place it only where nothing is yet -- a hard link fails where
+#: a file exists, so a seed never replaces what the server's own refresh
+#: wrote meanwhile, however close the two come.
+_PLACE_SEED = (
+    "import hashlib,os,pathlib,sys;"
+    "staged,target,digest=pathlib.Path(sys.argv[1]),pathlib.Path(sys.argv[2]),sys.argv[3];"
+    "ok=hashlib.sha256(staged.read_bytes()).hexdigest()==digest\n"
+    "try:\n"
+    " ok and os.link(staged,target) is None and print('placed')\n"
+    "except FileExistsError:\n"
+    " pass\n"
+    "finally:\n"
+    " staged.unlink()\n"
+    "sys.exit(None if ok else 'seeded bytes differ from the local file: '+str(target))"
+)
+#: Which of the names on stdin the data root lacks. On stdin rather than as
+#: an argument, which a large universe's names would overflow.
+_ABSENT = (
+    "import json,pathlib,sys;root=pathlib.Path(sys.argv[1]);"
+    "print(json.dumps([n for n in json.load(sys.stdin) if not (root/n).exists()]))"
+)
+
+
+def seed_server_data(
+    server: ServerSettings, seeds: Mapping[str, tuple[Path, str]], *, token: str
+) -> list[str]:
+    """Copy each seed the server's data root lacks; return the ones copied."""
+
+    data_root = server.root / "data"
+    names = sorted(seeds)
+    for name in names:
+        relative_path(name)
+    probe = _seeding_step(
+        _remote(server, "python3", "-c", _ABSENT, data_root.as_posix()), stdin=json.dumps(names)
+    )
+    absent = json.loads(probe.stdout)
+    placed: list[str] = []
+    for name in absent:
+        source, expected = seeds[name]
+        target = data_root / name
+        staged = target.with_name(f".{target.name}.seeding-{token}")
+        _seeding_step(
+            _remote(server, "install", "-d", "-m", "0755", "--", target.parent.as_posix())
+        )
+        _seeding_step(("scp", "-q", "--", str(source), f"{server.host}:{staged.as_posix()}"))
+        placement = _seeding_step(
+            _remote(
+                server, "python3", "-c", _PLACE_SEED, staged.as_posix(), target.as_posix(), expected
+            )
+        )
+        # Not placed when the server's own refresh wrote it first.
+        if placement.stdout.strip() == "placed":
+            placed.append(name)
+    return placed
+
+
+def _seeding_step(argv: tuple[str, ...], *, stdin: str | None = None):
+    """Run one seeding command; a refusal says what the server said."""
+
+    result = subprocess.run(argv, input=stdin, capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ValueError(
+            f"seeding server data failed: {result.stderr.strip() or result.stdout.strip()}"
+        )
+    return result
 
 
 def capsule_staging_directory(expected_digest: str) -> PurePosixPath:

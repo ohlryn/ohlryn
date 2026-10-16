@@ -215,7 +215,7 @@ login and, unless notifications are off, the Telegram settings:
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | when `EXCHANGE=bybit`, unless `ACCOUNT=paper` | exchange credentials |
 | `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | when `EXCHANGE=kis`; with `ACCOUNT=paper` the app key and secret only | app key, app secret and account number (`12345678-01`). A paper bot reads quotes with the app's keys and names no account |
 | `KIS_HTS_ID` | optional, `EXCHANGE=kis` | HTS ID for the execution-notice stream; without it fills are learned by polling |
-| `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | when the strategies' `data.sources`, `macro` or `signal_inputs` name that source | the data vendor's key, which the bot's reference refresh reads under this fixed name; a missing one is a deploy check finding |
+| `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | when the strategies' `data.sources`, `macro` or `signal_inputs` name that source | the data vendor's key, which the bot's reference refresh reads under this fixed name -- so a bot that names one has its reference unit load this file, whatever its exchange; a missing one is a deploy check finding |
 | `WEB_USERNAME`, `WEB_PASSWORD` | always | Basic login of the bot's monitor |
 | `TELEGRAM_TOKEN`, `TELEGRAM_CHAT_ID` | unless `notifications = "none"` | where the bot sends its messages |
 | `SERVER_NAME` | unless `notifications = "none"` | the label every Telegram message starts with |
@@ -383,6 +383,16 @@ requested, a failed request, data not yet downloaded) still fails, an instrument
 any fixed strategy also uses is never excluded, and a universe strategy left
 with no instrument fails. Excluded instruments contribute no files to the
 server data fingerprint.
+
+The server acquires only the public candles and funding of a `binance` or
+`bybit` candidate. What it does not -- a stock's bars, `data.sources` layers,
+macro series, dividend ledgers, `signal_inputs` -- it reads from stores a keyed
+refresh keeps, and before a bot first runs there it holds none, with no vendor
+key to fetch them. So each such input the server lacks is **seeded** from the
+frozen local file the local backtest read: copied by `scp`, its bytes checked
+against the local digest, and placed only where nothing is yet. One the server
+already holds is left as it is; from then on the bot's own reference refresh
+keeps it current with the keys in its environment file.
 
 A selector-only strategy states no list at all. The build resolves its members
 once, from the local data root's candles and preserved classification

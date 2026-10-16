@@ -1254,6 +1254,46 @@ def test_a_reference_service_loads_the_bots_keys_only_where_its_history_needs_th
     assert (f"EnvironmentFile={env_file.as_posix()}\n" in service) is signs
 
 
+def test_a_reference_service_loads_the_vendor_key_its_signal_inputs_are_fetched_with(
+    tmp_path: Path,
+) -> None:
+    """A crypto bot whose strategy reads a vendor's ETF candles: its refresh
+    fetches them with the key the file holds, so the unit must load it."""
+
+    from dataclasses import replace
+    from pathlib import PurePosixPath
+
+    from ohlryn.application.live.rollout import render_reference_unit
+
+    manifest = _manifest(tmp_path, tmp_path / "store")
+    strategy = tmp_path / "strategy.json"
+    bot = replace(manifest.bot("bot_a"), strategies=(strategy,))
+    bot.environment_file.write_text("EXCHANGE=binance\nEODHD_API_KEY=x\n", encoding="utf-8")
+    document = {"data": {"exchange": "binance"}, "strategies": [{"id": "momentum"}]}
+    document["strategies"][0]["signal_inputs"] = [
+        {
+            "kind": "candles",
+            "exchange": "us",
+            "source": "eodhd",
+            "delivery": "closed",
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "symbols": ["SPY"],
+        }
+    ]
+    strategy.write_text(json.dumps(document), encoding="utf-8")
+
+    service = render_reference_unit(
+        manifest.server("prod"),
+        bot,
+        release=PurePosixPath("/srv/ohlryn/releases/abc"),
+        config_document="bot.json",
+    )
+
+    (env_file,) = bot.env_files
+    assert f"EnvironmentFile={env_file.as_posix()}\n" in service
+
+
 def test_reference_service_command_parses_as_the_refresh_command(tmp_path: Path) -> None:
     """Read the service's own command back through the CLI parser: a flag the
     command does not accept would fail on the host, every 15 minutes, unseen."""
