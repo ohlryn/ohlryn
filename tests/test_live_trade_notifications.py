@@ -1184,3 +1184,44 @@ async def test_a_pair_that_names_its_quote_keeps_it_on_a_bound_account(tmp_path)
         assert "증거금 10 USDC · 10배" in messages[0]
     finally:
         store.close()
+
+
+async def test_a_position_entered_in_parts_is_protected_once_its_evaluation_is_current(tmp_path):
+    # A live short of 0.14 filled as 0.09 and 0.05 of one order: two ledger
+    # rows. Its evaluation was current, and still the result read
+    # "SL 확인 1/2 · 보호 확인 지연".
+    from ohlryn.application.live.trade_notifications import (
+        protection_fill_count,
+        protection_state,
+    )
+
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    ledger = LivePositionLedger(store)
+    at = datetime(2026, 10, 16, 11, 30, tzinfo=UTC)
+    for event, quantity, cumulative in (("first", 0.09, 0.09), ("second", 0.05, 0.14)):
+        await ledger.apply_fill(
+            pair="IWM/USDT:USDT",
+            strategy_id="portfolio",
+            side=OrderSide.SELL,
+            quantity=quantity,
+            price=276.05,
+            at=at,
+            order_id="42885661",
+            client_order_id="portfolio-iwm",
+            event_id=event,
+            cumulative_filled_quantity=cumulative,
+        )
+    trade = (await store.get_trades())[0]
+    assert len(trade.orders) == 2
+    assert protection_fill_count(trade) == 1
+    for kind in ("stop_loss", "take_profit"):
+        trade.set_custom_data(
+            f"live_notification_{kind}",
+            {
+                "placement": "local",
+                "fill_count": protection_fill_count(trade),
+                "quantity": trade.current_amount,
+            },
+        )
+
+    assert protection_state(trade, [])[2]["SL"]["ready"] is True

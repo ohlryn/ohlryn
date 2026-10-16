@@ -2878,6 +2878,31 @@ class LiveApplication:
         self._protection_due.update(payloads)
         await self._run_protect_filled(now, ())
 
+    def _schedule_portfolio_retry(self, strategy: LiveHandler) -> None:
+        # A target that stopped short asks to be tried again at a moment no
+        # fill or candle is bound to reach: a half-hour candle would hold the
+        # rest of a rebalance that long behind a venue a second late.
+        retry_at = getattr(strategy, "portfolio_retry_at", None)
+        if not callable(retry_at):
+            return
+        key = ("portfolio-retry", strategy.strategy_id)
+        at = cast(PortfolioHandler, strategy).portfolio_retry_at()
+        if at is None or at <= self._clock.now():
+            self._scheduler.cancel(key)
+            return
+        self._scheduler.at(
+            key,
+            at,
+            self._run_portfolio_retry,
+            priority=Priority.EVENT,
+            label="portfolio retry",
+            payload=strategy.strategy_id,
+        )
+
+    async def _run_portfolio_retry(self, now: datetime, payloads: tuple[Any, ...]) -> None:
+        self._portfolio_resume_ids.update(payloads)
+        await self._run_resume_portfolios(now, ())
+
     async def _run_resume_portfolios(self, now: datetime, payloads: tuple[Any, ...]) -> None:
         coordinator, safety = self._coordinator, self._safety
         if coordinator is None or safety is None or self._live_context is None:
@@ -3425,6 +3450,7 @@ class LiveApplication:
                     priority=Priority.EVENT,
                     label="portfolio resume",
                 )
+            self._schedule_portfolio_retry(strategy)
             timing["decided_at"] = self._clock.now()
             logger.info(
                 "decision timing: strategy=%s trigger=%s scheduled=%s started=%s decided=%s "
@@ -3449,6 +3475,9 @@ class LiveApplication:
                     commands = await decide(strategy)
                     if commands is not None:
                         await submit(strategy, commands)
+                        # Admitting the orders reads the account again, and
+                        # can stop the target short with a retry of its own.
+                        self._schedule_portfolio_retry(strategy)
                 return
             commands = await decide(strategy)
             if commands is None:

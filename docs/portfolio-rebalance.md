@@ -178,7 +178,12 @@ events; the periodic account audit only observes.
 Normal ACK/partial-fill waits remain RUNNING and send no Telegram progress alert.
 Confirmed rejections, terminal partial cancellation/expiry, missing slots,
 side/size disagreement and failed reads are INCOMPLETE; diagnosed failures wait
-at least 60 seconds before retry. Accepted orders keep their identities and
+at least 60 seconds before retry, and the run takes the target up again at that
+moment rather than at the next candle. A venue whose position read has not yet
+caught up with a fill the ledger already holds is read again every 5 seconds
+while the target is under way, with no alert; a difference still there a minute
+after it was first seen is INCOMPLETE. One found as a new target starts, or on a
+target already complete, is reported at once. Accepted orders keep their identities and
 reservations. Confirmed failures release only their remaining reservation; the
 next diff uses actual holdings. Final completion compares instruments, direction,
 normalized quantity and permitted dust, not ACK/submission counts.

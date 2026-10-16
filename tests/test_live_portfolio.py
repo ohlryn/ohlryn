@@ -804,6 +804,117 @@ async def test_decimal_shared_holdings_pass_preflight_and_real_residuals_still_b
         assert "position mismatch" in run.driver._portfolio.state["reason"]
 
 
+class TrailingPositionsVenue(PortfolioVenue):
+    """Reports a fill at once and keeps answering the position from before it.
+
+    Binance did this on a live rebalance: its position read showed the
+    account without the order it had just reported filled for a tenth of a
+    second after the fill, and caught up within half a minute.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.answered = None
+
+    def trail(self):
+        self.answered = dict(self.positions)
+
+    def catch_up(self):
+        self.answered = None
+
+    async def get_positions(self, **kwargs):
+        if self.answered is None:
+            return await super().get_positions(**kwargs)
+        return list(self.answered.values())
+
+
+async def _opening_behind_the_venue():
+    run = Run(TrailingPositionsVenue())
+    await run.start()
+    await run.tick()  # nothing to close: SYNC
+    run.venue.trail()
+    await run.tick()  # the first open fills; the next is admitted against the venue
+    return run
+
+
+async def test_a_venue_behind_its_own_fill_is_looked_at_again_not_reported():
+    run = await _opening_behind_the_venue()
+    state = run.driver._portfolio.state
+    assert len(run.commands) == 1
+    assert state["status"] == "RUNNING"
+    assert state["retry_at"] == (run.now + timedelta(seconds=5)).isoformat()
+
+    run.venue.catch_up()
+    for _ in range(4):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert {p.pair for p in run.ledger.positions_of("portfolio")} == set(PAIRS)
+    assert "converging_since" not in state
+
+
+async def test_a_phase_whose_last_fill_the_venue_trails_waits_at_its_barrier():
+    # The last fill of a phase is checked against the venue before the next
+    # phase is planned -- the one look every phase takes right after a fill.
+    run = Run(TrailingPositionsVenue())
+    await run.seed("OLD/USDT:USDT", 5)
+    await run.start()
+    run.venue.trail()
+    await run.tick()  # the close fills; the venue still answers the holding
+    assert [c.symbol for c in run.commands] == ["OLD/USDT:USDT"]
+
+    await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "RUNNING"
+    assert state["retry_at"] == (run.now + timedelta(seconds=5)).isoformat()
+
+    run.venue.catch_up()
+    for _ in range(4):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
+async def test_a_venue_still_behind_after_the_wait_is_reported():
+    run = await _opening_behind_the_venue()
+    for _ in range(11):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "RUNNING"
+
+    await run.tick()  # a minute after the venue was first found behind
+    state = run.driver._portfolio.state
+    assert state["status"] == "INCOMPLETE"
+    assert "position mismatch" in state["reason"]
+    assert len(run.commands) == 1
+
+
+async def test_a_new_target_finding_the_venue_apart_is_reported_at_once():
+    # Nothing of a target not yet started can be what the venue trails.
+    from ohlryn.strategy.portfolio import PortfolioTarget
+
+    run = Run(TrailingPositionsVenue())
+    await run.start()
+    for _ in range(4):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    previous = PortfolioTarget.parse(state["target"])
+    following = replace(
+        previous,
+        request=replace(
+            previous.request,
+            signal_at=previous.request.signal_at + timedelta(days=14),
+            data_through=previous.request.data_through + timedelta(days=14),
+            data_fingerprint="next-cycle",
+        ),
+    )
+
+    run.venue.answered = {}
+    await run.driver._portfolio.tick(run.context(), following, allow_start=True)
+    state = run.driver._portfolio.state
+    assert state["status"] == "INCOMPLETE"
+    assert "position mismatch" in state["reason"]
+
+
 async def test_fresh_sync_balance_must_cover_the_entire_missing_portfolio_before_open():
     run = Run(CrossMarginVenue())
     await run.seed("OLD/USDT:USDT", 5)
@@ -2140,6 +2251,9 @@ async def test_a_resumed_target_is_carried_past_its_window_until_it_completes(
     await run.driver.resume_stopped_portfolio(run.context())
     await quote_rounds(run, 3)
     assert run.driver._portfolio.state["carried"]["session"] == "S2"
+    # Its retry is the next opening, which that session's first candle takes up.
+    assert run.driver._portfolio.state["retry_at"]
+    assert run.driver.portfolio_retry_at() is None
 
     # The operator asked for it: the next session quotes it again, window or not.
     sessions.open_next(run)

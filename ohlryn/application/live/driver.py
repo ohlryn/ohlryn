@@ -77,6 +77,7 @@ from ohlryn.application.live.shared_config import (
     StrategyDataRequirements,
 )
 from ohlryn.application.live.stored_candles import LocalCandleStore, StoreAuxiliaryReads
+from ohlryn.application.live.trade_notifications import protection_fill_count
 from ohlryn.backtest._validation import SpecValidationError
 from ohlryn.backtest.engine.numbers import exact_number
 from ohlryn.backtest.engine.orders import EntryTarget
@@ -1738,6 +1739,15 @@ class LiveStrategyDriver:
                 for e in state.get("orders", [])
             ),
         )
+
+    def portfolio_retry_at(self) -> datetime | None:
+        state = self._portfolio.state or {}
+        if not state.get("target") or state.get("halted") or not state.get("retry_at"):
+            return None
+        if state.get("carried"):
+            # Carried to the next session, whose opening candle takes it up.
+            return None
+        return datetime.fromisoformat(state["retry_at"])
 
     async def resume_portfolio(self, context: LiveContext) -> Sequence[OrderCommand]:
         from ohlryn.strategy.portfolio import PortfolioTarget
@@ -4030,7 +4040,7 @@ class LiveStrategyDriver:
         marker = {
             "placement": "venue" if self.stop_at_venue else "local",
             "at": self._now.isoformat(),
-            "fill_count": len({order.client_order_id for order in position.orders}),
+            "fill_count": protection_fill_count(position),
             "quantity": position.current_amount,
             "venue_price": venue_price,
             "venue_amount": venue_amount,
@@ -4570,7 +4580,7 @@ class LiveStrategyDriver:
         marker = {
             "placement": "venue" if self.target_at_venue else "local",
             "at": self._now.isoformat(),
-            "fill_count": len({order.client_order_id for order in position.orders}),
+            "fill_count": protection_fill_count(position),
             "quantity": position.current_amount,
             "venue_price": float(context.market.round_price(symbol, request.price))
             if request is not None and request.price > 0

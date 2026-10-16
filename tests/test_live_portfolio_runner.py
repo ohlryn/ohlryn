@@ -2,6 +2,7 @@
 
 import asyncio
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -9,7 +10,7 @@ from _live_driver_fixtures import MemoryEventSink, MemoryRepository
 from _live_rounds import tick as _tick
 from _live_rounds import wait_for_fills as _wait_for_fills
 from _safety_state import write_running_safety
-from test_live_portfolio import PAIRS, PortfolioVenue, Run
+from test_live_portfolio import PAIRS, PortfolioVenue, Run, TrailingPositionsVenue
 from test_live_runner import _enabled_config
 
 from ohlryn.application.live.composition import compose_live_run
@@ -428,3 +429,45 @@ async def test_account_locked_dispatch_records_order_gate_reason(tmp_path, demo_
         run.coordinator, safety, strategy, (command,), run.now, run.context(), allow_increase=True
     )
     strategy.note_held.assert_called_once_with("blocked-entry", "order_gate")
+
+
+async def test_a_target_waiting_on_the_venue_is_taken_up_when_it_asked(tmp_path, demo_credentials):
+    # A live rebalance stopped short behind a venue a second late, and its
+    # retry a minute on waited for the next half-hour candle instead.
+    run = Run(TrailingPositionsVenue())
+    await run.start()
+    composition = replace(
+        compose_live_run(load_live_run_config(_enabled_config(tmp_path))),
+        venue=run.venue,
+        strategies=(run.driver,),
+    )
+    app = LiveApplication(composition, clock=run.clock)
+    app._audit_ok = True
+    write_running_safety(tmp_path / "safety")
+    safety = LedgerSafetyRepository(tmp_path / "safety")
+    await _tick(app, run.coordinator, safety, run.context(), run.now)  # nothing to close: SYNC
+
+    run.venue.trail()
+    await app._resume_portfolios(run.coordinator, safety, run.context())
+    assert len(run.venue.orders) == 1
+    retry_at = datetime.fromisoformat(run.driver._portfolio.state["retry_at"])
+    assert app._scheduler.timer_at(("portfolio-retry", "portfolio")) == retry_at
+
+    async def fire(at):
+        run.now = at
+        run.clock.set(at)
+        run.venue.now = at
+        await app._scheduler.run_due(at)
+
+    # Still behind when it looks again: the order is held once more, and the
+    # look after that is armed as well -- an admission that stops short
+    # changes nothing a resume pass would notice.
+    await fire(retry_at)
+    assert len(run.venue.orders) == 1
+    later = datetime.fromisoformat(run.driver._portfolio.state["retry_at"])
+    assert later > retry_at
+    assert app._scheduler.timer_at(("portfolio-retry", "portfolio")) == later
+
+    run.venue.catch_up()
+    await fire(later)
+    assert {o.symbol for o in run.venue.orders.values()} == set(PAIRS)

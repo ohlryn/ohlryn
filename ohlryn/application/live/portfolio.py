@@ -38,6 +38,18 @@ _SKIPS_REMEMBERED = 12
 
 _BY_HAND = "enter by hand and adopt it to the strategy, or resume the rebalance"
 
+#: How long a target under way waits for the venue to report a position the
+#: ledger already holds, and how often it looks again. A venue's position read
+#: can trail its own fill report: Binance answered the position from before a
+#: fill a tenth of a second after it, and agreed within half a minute. A
+#: difference outlasting the wait is reported as before.
+_CONVERGENCE_WAIT = timedelta(seconds=60)
+_CONVERGENCE_POLL = timedelta(seconds=5)
+
+
+class _VenueBehind(PortfolioTargetError):
+    """The venue's position for an instrument differs from the ledger's."""
+
 
 def _always_open_session(at: datetime) -> OrderSession:
     return order_session(get_calendar("always_open"), at)
@@ -148,7 +160,7 @@ class PortfolioRebalancer:
                             not math.isfinite(v) or v <= 0 for v in amounts.values()
                         ):
                             raise ValueError("invalid target quantities")
-                for key in ("retry_at", "prepared_at", "completed_at"):
+                for key in ("retry_at", "prepared_at", "completed_at", "converging_since"):
                     if state.get(key) and datetime.fromisoformat(state[key]).utcoffset() is None:
                         raise ValueError("checkpoint time must be timezone aware")
                 entries = (
@@ -361,6 +373,23 @@ class PortfolioRebalancer:
         logger.warning("portfolio %s INCOMPLETE: %s", self.strategy_id, reason)
         return ()
 
+    async def _stopped_short(
+        self, context: LiveContext, exc: BaseException, *, under_way: bool
+    ) -> tuple:
+        """Wait a little for a venue behind its own fill; report anything else."""
+
+        state = self.state
+        if isinstance(exc, _VenueBehind) and under_way and state and not state.get("halted"):
+            since = datetime.fromisoformat(
+                state.setdefault("converging_since", context.now.isoformat())
+            )
+            if context.now - since < _CONVERGENCE_WAIT:
+                state["retry_at"] = (context.now + _CONVERGENCE_POLL).isoformat()
+                await self._save(context)
+                logger.info("portfolio %s waits for the venue: %s", self.strategy_id, exc)
+                return ()
+        return await self.incomplete(context, str(exc))
+
     async def _account(self, context: LiveContext, symbols: set[str]):
         # Compare venue net to *all* ledger owners, not only this strategy on a
         # shared account. A ledger fill alone does not prove venue convergence.
@@ -371,7 +400,9 @@ class PortfolioRebalancer:
         }
         for symbol in symbols:
             if abs(context.ledger.external_residual(symbol, positions.get(symbol))) > 1e-8:
-                raise PortfolioTargetError(f"venue/ledger position mismatch for {symbol}")
+                raise _VenueBehind(f"venue/ledger position mismatch for {symbol}")
+        if self.state is not None:
+            self.state.pop("converging_since", None)
         balances = await context.market.get_balance()
         balance = balances.get(context.market.balance_currency)
         if balance is None or not all(
@@ -564,7 +595,17 @@ class PortfolioRebalancer:
         try:
             return await self._tick(context, target, allow_start=allow_start)
         except (PortfolioTargetError, LiveError, OSError, TimeoutError) as exc:
-            return await self.incomplete(context, str(exc))
+            return await self._stopped_short(context, exc, under_way=self._under_way(target))
+
+    def _under_way(self, target: PortfolioTarget) -> bool:
+        # A target not yet started has nothing of its own the venue could
+        # still be catching up with, and one complete has sent nothing since:
+        # a difference found then -- a split, a hand on the account -- is news.
+        return (
+            self.state is not None
+            and self.state.get("target_id") == target.identity
+            and not self.state.get("completed_at")
+        )
 
     async def _tick(
         self, context: LiveContext, target: PortfolioTarget, *, allow_start: bool
@@ -821,7 +862,7 @@ class PortfolioRebalancer:
             logger.info("portfolio %s COMPLETE: %d slots", self.strategy_id, len(weights))
             return ()
         except (PortfolioTargetError, OSError, TimeoutError) as exc:
-            return await self.incomplete(context, str(exc))
+            return await self._stopped_short(context, exc, under_way=self._under_way(target))
 
     @staticmethod
     def _delta(left: float, right: float) -> float:
@@ -1479,7 +1520,7 @@ class PortfolioRebalancer:
             return True
         except (PortfolioTargetError, LiveError, OSError, TimeoutError) as exc:
             entry["status"] = "blocked"
-            await self.incomplete(context, str(exc))
+            await self._stopped_short(context, exc, under_way=True)
             return False
 
     async def _settle_for_admission(self, context: LiveContext) -> None:

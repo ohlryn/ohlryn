@@ -338,6 +338,17 @@ class NotificationJournal:
         )
 
 
+def protection_fill_count(trade: Trade) -> int:
+    """The orders a position's protection was last evaluated against.
+
+    An order that filled in parts is one order across several ledger rows,
+    so rows are not counted: the evaluation of a position whose entry filled
+    in two parts would otherwise never be current again.
+    """
+
+    return len({order.client_order_id for order in trade.orders})
+
+
 def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
     """Only successful callback persistence and independent venue facts grant ✓."""
     if trade.strategy_id == MANUAL_OWNER and trade.is_open:
@@ -370,7 +381,7 @@ def protection_state(trade: Trade, orders) -> tuple[str, bool, dict]:
         meta = trade.get_custom_data(f"live_notification_{kind}")
         evaluated = (
             isinstance(meta, dict)
-            and meta.get("fill_count") == len(trade.orders)
+            and meta.get("fill_count") == protection_fill_count(trade)
             and meta.get("quantity") == trade.current_amount
         )
         placement = meta.get("placement") if isinstance(meta, dict) else None

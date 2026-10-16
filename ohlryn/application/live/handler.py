@@ -199,6 +199,10 @@ class PortfolioHandler(LiveHandler, Protocol):
 
     def portfolio_resume_token(self) -> tuple[Any, ...]: ...
 
+    def portfolio_retry_at(self) -> datetime | None:
+        """When the target under way asked to be tried again, if it did."""
+        ...
+
     async def resume_portfolio(self, context: LiveContext) -> Sequence[OrderCommand]: ...
 
 
