@@ -716,3 +716,54 @@ def test_a_release_whose_layer_was_removed_is_materialized_again_not_just_inspec
     assert (wheel / ".complete.json").is_file()
     assert inspect_materialization(again["release"])["receipt"] == first["receipt"]
     assert Path(again["release"]).is_dir()
+
+
+def _built_before_bytecode(source, output):
+    """The same capsule as a CLI before the bytecode marker would have sealed it."""
+    import shutil
+
+    from ohlryn.deployment import read_artifact, seal
+    from ohlryn.deployment.integrity import canonical_bytes
+
+    shutil.copytree(source, output)
+    capsule = read_artifact(source / "capsule.json")
+    unsigned = {key: value for key, value in capsule.items() if key != "digest"}
+    dependencies = {k: v for k, v in capsule["dependencies"].items() if k != "bytecode"}
+    old = seal({**unsigned, "dependencies": dependencies})
+    (output / "capsule.json").write_bytes(canonical_bytes(old))
+    return output, old
+
+
+def test_a_new_capsule_gets_its_own_compiled_environment_beside_an_old_one(tmp_path):
+    from pathlib import Path
+
+    from ohlryn.deployment import collect_garbage, inspect_materialization, materialize_capsule
+
+    source, marked = capsule(tmp_path)
+    assert marked["dependencies"]["bytecode"] == "compiled"
+    old_source, old = _built_before_bytecode(source, tmp_path / "old-capsule")
+    root = tmp_path / "runtime"
+
+    before = materialize_capsule(old_source, root, expected_digest=old["digest"])
+    old_environment = Path(before["dependency_environment"])
+    old_record = (old_environment / ".complete.json").read_bytes()
+
+    after = materialize_capsule(source, root, expected_digest=marked["digest"])
+    new_environment = Path(after["dependency_environment"])
+
+    # Installed once for the marked capsule, not taken over from the old one.
+    assert new_environment != old_environment
+    assert after["dependency_cache_hit"] is False
+    recorded = json.loads((new_environment / ".complete.json").read_bytes())["files"]
+    assert any(name.endswith(".pyc") for name in recorded)
+    # The old environment and its release are exactly as they were.
+    assert (old_environment / ".complete.json").read_bytes() == old_record
+    assert inspect_materialization(before["release"])["receipt"] == before["receipt"]
+    assert subprocess.check_output([before["ohlryn"]], text=True).strip() == "first"
+    assert subprocess.check_output([after["ohlryn"]], text=True).strip() == "first"
+
+    # Collection protects each release's own environment by its own key.
+    collect_garbage(root, min_age_seconds=0, protected_capsules=frozenset({marked["digest"]}))
+    assert not Path(before["release"]).exists() and not old_environment.exists()
+    assert new_environment.is_dir()
+    assert inspect_materialization(after["release"])["receipt"] == after["receipt"]

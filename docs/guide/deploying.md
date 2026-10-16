@@ -120,9 +120,15 @@ runs with `-B`, so it never writes bytecode; it reads what was compiled, which
 saves every process started from the environment -- `live doctor`, the bot,
 each reference refresh -- compiling its imports again (about two seconds per
 start on a two-core host). Engine and strategy wheels and the payload are not
-compiled: they are checked file for file against their own inventories. An
-environment installed before this keeps running as it is; the next new
-dependency closure is compiled.
+compiled: they are checked file for file against their own inventories. A
+capsule records this as `"bytecode": "compiled"` in its dependencies, and that
+marker is part of the environment's name, so a new capsule never reuses an
+environment installed before bytecode was compiled: the first deploy of such a
+capsule on a host installs its environment once more (its materialize step takes
+that much longer, about 16 seconds of compiling on a two-core host), and later
+ones reuse it. The older environment is never changed -- releases still running
+from it, and rollback targets, start and are checked exactly as before -- and a
+capsule without the marker keeps the environment name it always had.
 
 `local` means **where the process executes**, not paper trading or a testnet.
 The assembled bot has orders enabled and a live endpoint by default; a bot

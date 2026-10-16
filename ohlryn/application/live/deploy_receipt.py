@@ -267,8 +267,7 @@ def _render_comparison(
         lines = [f"Changes from active candidate {previous_digest[:12]}:"]
         lines.append(f"  Engine: {old_engine[:12]} -> {new_engine[:12]}")
         for label, title in (("source", "Strategy source"), ("dependencies", "Dependencies")):
-            state = "unchanged" if old_capsule.get(label) == new_capsule.get(label) else "changed"
-            lines.append(f"  {title}: {state}")
+            lines.append(f"  {title}: {_change(label, old_capsule, new_capsule)}")
         old_documents = old_capsule.get("documents", {})
         new_documents = new_capsule.get("documents", {})
         changed_documents = [
@@ -297,8 +296,7 @@ def _render_comparison(
     old_engine, new_engine = old_capsule["engine"]["git_ref"], new_capsule["engine"]["git_ref"]
     lines.append(f"engine revision: {old_engine[:12]} -> {new_engine[:12]}")
     for label in ("source", "dependencies"):
-        status = "unchanged" if old_capsule.get(label) == new_capsule.get(label) else "changed"
-        lines.append(f"{label}: {status}")
+        lines.append(f"{label}: {_change(label, old_capsule, new_capsule)}")
     previous_documents = previous["capsule"].get("documents", {})
     current_documents = current["capsule"].get("documents", {})
     for name in sorted({*previous_documents, *current_documents}):
@@ -338,6 +336,24 @@ def _render_comparison(
     for label, digest in (("previous", previous_digest), ("new", plan.candidate_digest)):
         lines.extend(candidate_performance_lines(candidate_root, digest, label=label))
     return lines
+
+
+def _change(label: str, old_capsule: dict[str, Any], new_capsule: dict[str, Any]) -> str:
+    """Whether one part of the capsule changed, in the words a reviewer needs.
+
+    A capsule that only gained the bytecode marker locks the same packages; what
+    changes is that the host installs its environment once more, compiled.
+    """
+
+    old, new = old_capsule.get(label), new_capsule.get(label)
+    if old == new:
+        return "unchanged"
+    if label == "dependencies" and isinstance(old, dict) and isinstance(new, dict):
+        if {k: v for k, v in old.items() if k != "bytecode"} == {
+            k: v for k, v in new.items() if k != "bytecode"
+        }:
+            return "unchanged packages; environment installed once more with bytecode"
+    return "changed"
 
 
 def _changed_fields(previous: object, current: object, prefix: str = "") -> list[str]:

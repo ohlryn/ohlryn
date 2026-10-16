@@ -177,3 +177,38 @@ def test_a_malformed_lease_is_refused(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="lease"):
         release_lease(tmp_path, "../registry/bot")
+
+
+def test_a_capsule_built_before_bytecode_keeps_the_key_it_always_had() -> None:
+    from test_deployment_contract import capsule_fixture
+
+    from ohlryn.deployment import digest, seal
+
+    old = capsule_fixture()
+    deps = old["dependencies"]
+    assert "bytecode" not in deps
+    # The formula every release materialized so far was named by.
+    assert _dependency_key(old) == digest(
+        {
+            "graph": deps["dependency_digest"],
+            "uv": deps["uv_version"],
+            "export": deps["export"]["sha256"],
+        }
+    )
+
+    unsigned = {key: value for key, value in old.items() if key != "digest"}
+    marked = seal({**unsigned, "dependencies": {**deps, "bytecode": "compiled"}})
+    assert _dependency_key(marked) != _dependency_key(old)
+    # The marker is outside what the dependency digest and a receipt cover.
+    assert marked["dependencies"]["dependency_digest"] == deps["dependency_digest"]
+
+
+def test_only_the_compiled_bytecode_layout_is_accepted() -> None:
+    from test_deployment_contract import capsule_fixture
+
+    from ohlryn.deployment import seal
+
+    old = capsule_fixture()
+    unsigned = {key: value for key, value in old.items() if key != "digest"}
+    with pytest.raises(ValueError, match="invalid deployment artifact"):
+        seal({**unsigned, "dependencies": {**old["dependencies"], "bytecode": "lazy"}})

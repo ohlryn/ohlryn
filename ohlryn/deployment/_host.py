@@ -143,6 +143,8 @@ def _load_capsule(
         print(f"ohlryn runtime: WARNING kernel observations changed: {drift}", file=sys.stderr)
     if dependencies["uv_version"] != UV_VERSION:
         raise ValueError("unsupported uv toolchain")
+    if dependencies.get("bytecode", BYTECODE_COMPILED) != BYTECODE_COMPILED:
+        raise ValueError("unsupported dependency bytecode layout")
     if any(p["source"] != "https://pypi.org/simple" for p in dependencies["packages"]):
         raise ValueError("Q1 requires index binary dependencies")
     if verify_payload:
@@ -157,15 +159,30 @@ def _is_owner_marker(document: object) -> bool:
     )
 
 
+#: What a capsule built now promises about its dependency environment: its
+#: imports were compiled to bytecode when it was installed. The promise is part
+#: of the environment's key, so a capsule making it never reuses an environment
+#: installed before bytecode was compiled -- that environment is never rewritten
+#: in place, since running releases and their launchers check it file by file.
+BYTECODE_COMPILED = "compiled"
+
+
 def _dependency_key(capsule: dict) -> str:
+    """The name of the dependency environment one capsule runs from.
+
+    A capsule without ``bytecode`` -- every one built before it existed -- keeps
+    exactly the key it always had, so its releases, their launchers, collection
+    and recovery all still find the environment they were installed with.
+    """
     deps = capsule["dependencies"]
-    return digest(
-        {
-            "graph": deps["dependency_digest"],
-            "uv": deps["uv_version"],
-            "export": deps["export"]["sha256"],
-        }
-    )
+    identity = {
+        "graph": deps["dependency_digest"],
+        "uv": deps["uv_version"],
+        "export": deps["export"]["sha256"],
+    }
+    if "bytecode" in deps:
+        identity["bytecode"] = deps["bytecode"]
+    return digest(identity)
 
 
 @contextmanager
@@ -674,6 +691,8 @@ def materialize(
             # this environment compiled its imports again (seconds per start
             # on a small host). Only this layer: wheels and payload are
             # checked file for file against their sources' own inventories.
+            # A capsule marked BYTECODE_COMPILED is keyed apart from older
+            # environments, so this is where its environment is first made.
             _run(
                 uv,
                 "--no-config",

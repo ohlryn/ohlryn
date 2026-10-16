@@ -97,8 +97,12 @@ bootstrap의 release에는 새 후보를 빌드해 명시적으로 배포해야 
 포함된다. Release는 `-B`로 실행되어 바이트코드를 쓰지 않고, 컴파일된 것을 읽기만 한다.
 그래서 그 환경에서 시작하는 프로세스(`live doctor`, 봇, reference refresh마다)가 import를
 다시 컴파일하지 않는다(2코어 서버에서 시작당 약 2초). 엔진·전략 wheel과 payload는 각자의
-inventory와 파일 단위로 대조하므로 컴파일하지 않는다. 이전에 설치된 환경은 그대로 실행되고,
-다음에 새로 생기는 의존성 closure부터 컴파일된다.
+inventory와 파일 단위로 대조하므로 컴파일하지 않는다. Capsule은 의존성 정보에
+`"bytecode": "compiled"`를 기록하고, 이 표식은 환경 이름(키)에 들어간다. 그래서 새 capsule은
+바이트코드 없이 설치된 이전 환경을 재사용하지 않는다. 서버마다 이런 capsule의 첫 배포가 환경을
+한 번 더 설치하고(그 materialize 단계가 2코어 서버에서 컴파일 약 16초만큼 길어진다), 이후 배포는
+그 환경을 재사용한다. 이전 환경은 바꾸지 않는다. 거기서 실행 중인 release와 롤백 대상은 전과 같이
+시작·검사되고, 표식이 없는 capsule은 늘 쓰던 환경 이름을 그대로 쓴다.
 
 `local`은 **실행 위치**이며 paper 거래나 testnet이 아니다. 조립된 봇은 기본적으로
 주문이 enabled이고 실거래 endpoint를 사용한다. environment 파일이 `ACCOUNT=paper`라고

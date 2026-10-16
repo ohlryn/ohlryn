@@ -264,3 +264,18 @@ def test_cannot_compare_when_the_remote_registry_is_unreadable(
 
     assert len(lines) == 1
     assert "cannot compare" in lines[0]
+
+
+def test_a_capsule_that_only_gained_the_bytecode_marker_says_so() -> None:
+    from ohlryn.application.live.deploy_receipt import _change
+
+    dependencies = {"lock": {"sha256": "a" * 64}, "export": {"sha256": "b" * 64}}
+    old = {"dependencies": dependencies}
+    marked = {"dependencies": {**dependencies, "bytecode": "compiled"}}
+    relocked = {"dependencies": {**dependencies, "lock": {"sha256": "c" * 64}}}
+
+    assert _change("dependencies", old, old) == "unchanged"
+    assert _change("dependencies", old, marked) == (
+        "unchanged packages; environment installed once more with bytecode"
+    )
+    assert _change("dependencies", old, {**relocked}) == "changed"
