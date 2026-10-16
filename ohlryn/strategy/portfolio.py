@@ -354,6 +354,12 @@ def candle_portfolio_request(
         }
     )
     signal = strategy_signal_data(strategy)
+    from ohlryn.strategy.portfolio_execution import LimitLadder, portfolio_execution
+
+    # A ladder is part of what the target is: changed, the same decision is
+    # another target. Market orders (the default) add nothing, so a strategy
+    # that declares none keeps the identity it had before the declaration.
+    execution = portfolio_execution(strategy)
     revision = _digest(
         {
             "source": cache.source_revision,
@@ -365,6 +371,16 @@ def candle_portfolio_request(
             **(
                 {"signal_inputs": [declared.to_payload() for declared in signal.inputs]}
                 if signal.inputs
+                else {}
+            ),
+            **(
+                {
+                    "execution": {
+                        "limit_ladder": list(execution.offset_steps_bps),
+                        "requote_seconds": execution.requote_seconds,
+                    }
+                }
+                if isinstance(execution, LimitLadder)
                 else {}
             ),
         }

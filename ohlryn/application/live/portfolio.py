@@ -18,13 +18,13 @@ from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from fractions import Fraction
 from typing import Any
 
-from ohlryn.application.live.bot_config import PortfolioLimitOrders
 from ohlryn.application.live.handler import LiveContext, SubmitOrder
 from ohlryn.calendar import OrderSession, get_calendar, order_session
 from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, StrategyRisk
 from ohlryn.live.errors import LiveError
 from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade
 from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError
+from ohlryn.strategy.portfolio_execution import LimitLadder
 from ohlryn.strategy.quantity import admit_quantity, dust_record, quantity_delta, slot_quantity
 
 logger = logging.getLogger("ohlryn.live")
@@ -69,15 +69,14 @@ class PortfolioRebalancer:
         capital_weight: float,
         leverage_for: Callable[[str], float],
         *,
-        limit_orders: PortfolioLimitOrders | None = None,
+        limit_orders: LimitLadder | None = None,
         sessions: Callable[[datetime], OrderSession] | None = None,
         due_at: Callable[[datetime], bool] | None = None,
     ) -> None:
         self.strategy_id = strategy_id
         self.capital_weight = capital_weight
         self.leverage_for = leverage_for
-        #: How orders are quoted on a venue that takes no market order, or
-        #: ``None`` where they go at market.
+        #: The strategy's declared ladder, or ``None`` where it sends at market.
         self.limit_orders = limit_orders
         #: The trading session an instant belongs to, which is what a quote
         #: ladder counts in and what an unfinished target is carried across.

@@ -756,6 +756,26 @@ class NativeBackend:
         )
         if bool(instance.portfolio_rebalance_enable) != native:
             _unsupported(f"{class_name}'s Rust port does not run this portfolio configuration")
+        if native:
+            from ohlryn.strategy.portfolio import PortfolioTargetError
+            from ohlryn.strategy.portfolio_execution import (
+                LimitLadder,
+                portfolio_execution,
+                require_one_execution,
+            )
+
+            # The Rust portfolio stage fills at market; a ladder it would not
+            # read is refused rather than run as market orders -- including
+            # one a schedule window would switch to.
+            try:
+                if isinstance(portfolio_execution(instance), LimitLadder):
+                    _unsupported(
+                        f"Rust provider does not model {class_name}'s LimitLadder execution"
+                    )
+                schedule = getattr(instance, "param_schedule", None) or ()
+                require_one_execution(instance, (entry.get("params", {}) for entry in schedule))
+            except PortfolioTargetError as exc:
+                _unsupported(f"{class_name}: {exc}")
 
     def _require_long_only(self, class_name: str, params: Mapping[str, Any]) -> None:
         """Under `short_enabled: false` run only a strategy that never goes short.

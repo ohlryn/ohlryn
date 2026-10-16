@@ -14,7 +14,7 @@ Nothing here opens a socket, takes a lock, writes a file or calls
 from __future__ import annotations
 
 import inspect
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Final
@@ -22,7 +22,6 @@ from typing import Final
 from ohlryn.application.live.account import (
     resolve_credentials,
 )
-from ohlryn.application.live.bot_config import PortfolioLimitOrders
 from ohlryn.application.live.candle_cache import LiveCandleCache
 from ohlryn.application.live.config import LiveRunConfig
 from ohlryn.application.live.driver import LiveStrategyDriver
@@ -53,6 +52,7 @@ from ohlryn.strategy.loader import (
     StrategyLoader,
     WorkspaceStrategySource,
 )
+from ohlryn.strategy.portfolio_execution import MarketOrders
 
 # Venues this package ships a connector for. A profile that names one of these
 # needs no plugin; anything else states its own ``connector`` reference, which
@@ -126,7 +126,6 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
             raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
         _validate_dynamic_universe(declarations, delegate, config)
         _validate_cash_account(declarations, delegate, config)
-        portfolio_limit_orders = _portfolio_limit_orders(declarations, delegate, config)
         # One copy of each candle series for the whole run: strategies reading
         # the same coin at the same timeframe read it from the venue once.
         candles = LiveCandleCache()
@@ -139,11 +138,11 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
                 config,
                 candles,
                 conditional_orders_supported=declarations.conditional_orders_supported,
-                portfolio_limit_orders=portfolio_limit_orders,
                 signal_reader=signals,
             )
             for declaration in config.strategies
         )
+        _validate_portfolio_execution(declarations, delegate, strategies)
         # Held against the run that verified it while the strategies are still
         # importable from the same workspace they were resolved in.
         verified = _verified(config)
@@ -270,25 +269,25 @@ def _validate_dynamic_universe(
         )
 
 
-def _portfolio_limit_orders(
-    declarations: VenueDeclarations, venue: IExchange, config: LiveRunConfig
-) -> PortfolioLimitOrders | None:
-    """How a portfolio rebalance is quoted here, or ``None`` where it goes at market.
+def _validate_portfolio_execution(
+    declarations: VenueDeclarations, venue: IExchange, strategies: Sequence[LiveStrategyDriver]
+) -> None:
+    """A venue that takes no market order runs only a portfolio declared as limits.
 
-    The venue decides whether there is anything to quote. A document that
-    states quoting for a venue taking market orders is refused rather than
-    ignored: it says the operator expects limits this run would never send.
+    Refused rather than quoted for it: the ladder's offsets are a price the
+    strategy states and the backtest reads, and turning market orders into
+    limits here would trade at a price neither of them chose.
     """
 
-    stated = config.runtime.portfolio_limit_orders
     if declarations.market_orders_supported:
-        if stated is not None:
+        return
+    for driver in strategies:
+        if isinstance(driver.portfolio_execution, MarketOrders):
             raise LiveConfigError(
-                f"bot config runtime portfolio_limit_orders applies to a venue that takes no "
-                f"market order, and venue {venue.name!r} takes them; drop the block"
+                f"strategy {driver.strategy_id!r} sends its portfolio rebalance at market, and "
+                f"venue {venue.name!r} takes no market order; declare the ladder on the "
+                "strategy, execution = LimitLadder(...)"
             )
-        return None
-    return stated or PortfolioLimitOrders()
 
 
 def _validate_cash_account(
@@ -687,7 +686,6 @@ def _strategy(
     candles: LiveCandleCache,
     *,
     conditional_orders_supported: bool = True,
-    portfolio_limit_orders: PortfolioLimitOrders | None = None,
     signal_reader: StoredSignalCandles | None = None,
 ) -> LiveStrategyDriver:
     """Wrap one canonical ``IStrategy`` in the driver that runs it live.
@@ -733,7 +731,6 @@ def _strategy(
         take_profit_placement=shared.take_profit_placement,
         entry_target_placement=shared.entry_target_placement,
         conditional_orders_supported=conditional_orders_supported,
-        portfolio_limit_orders=portfolio_limit_orders,
         entry_lead_seconds=shared.entry_lead_seconds,
         parameter_schedule=shared.parameter_schedule,
         order_policy=shared.execution_policy,

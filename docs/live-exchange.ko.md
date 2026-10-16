@@ -462,7 +462,7 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 | `SHORT_SELLING_SUPPORTED` | 제약 | 주문 제출 | 전략의 `can_short` 기본값이 참이라, 선언으로 막으면 숏을 쓰지 않는 전략까지 전부 거부된다 |
 | `CLIENT_ORDER_ID_SUPPORTED` | 제공 여부 | 주문 제출과 취소 | 둘 다여야 한다. 아니면 coordinator 가 열 수는 있고 닫을 수 없는 포지션을 갖는다 |
 | `CONDITIONAL_ORDERS_SUPPORTED` | 제공 여부 | 전략의 `venue` 배치를 해석할 때 | 손절·익절 주문 유형이 없는 거래소는 기준을 로컬에 둔다. 엔진이 가격을 감시해 시장가로 닫고, `venue` 배치는 `local`로 처리되며 그 이유가 배치 요약에 남는다 |
-| `MARKET_ORDERS_SUPPORTED` | 제공 여부 | composition | `False` 면 포트폴리오 리밸런싱이 시장가 대신 가격을 관통하는 지정가로 나간다([포트폴리오 리밸런싱](portfolio-rebalance.md)). 커넥터가 시장가를 몰래 지정가로 바꾸지 않고, 가격을 정하는 쪽이 엔진이 되게 한다 |
+| `MARKET_ORDERS_SUPPORTED` | 제공 여부 | composition | `False` 면 리밸런싱을 지정가로 선언한(`execution = LimitLadder(...)`, [포트폴리오 리밸런싱](portfolio-rebalance.md#주문-방식)) 포트폴리오 전략만 돌리고, 시장가로 내는 전략은 기동에서 거부한다. `True`면 전략 선언대로 낸다. 커넥터가 시장가를 몰래 지정가로 바꾸지 않고, 가격을 정하는 쪽이 엔진이 되게 한다 |
 | `INSTRUMENT_ID_GRAMMAR` | 제약 | 런 시작, runtime 디렉터리를 잡기 전 | 그 거래소에서 설정 종목 ID를 쓰는 형식이다. 기본은 선형 무기한선물의 `BASE/QUOTE:QUOTE`, KIS는 `AAPL`·`BRK/B` 같은 티커다. 다른 거래소 형식의 ID는 첫 주문에서 모르는 심볼로 만나지 않고 시작할 때 거부한다 |
 
 커넥터는 이것을 `ClassVar` 로 선언하고, 인스턴스 수준 선언도 그대로
@@ -477,8 +477,8 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 `GTC`로 보고하면 장 종이 치면 사라질 것을 "취소 전까지 유효"라고 말하는 셈입니다.
 미체결·이력 조회로 다시 읽은 주문은 아직 `GTC`로 보고됩니다.
 커넥터는 `MARKET_ORDERS_SUPPORTED = False`를 선언하고, 가격을 고르는 일은 엔진이
-맡습니다. 포트폴리오 리밸런싱은 현재가에서 `runtime.portfolio_limit_orders`의 단계만큼
-불리한 지정가로 나가고, 기한 안에 체결되지 않으면 한 단계 넓혀 다시 호가하며, 마지막
+맡습니다. 여기서 포트폴리오 전략은 `execution = LimitLadder(...)`를 선언하고, 리밸런싱은
+현재가에서 그 단계만큼 불리한 지정가로 나가고, 기한 안에 체결되지 않으면 한 단계 넓혀 다시 호가하며, 마지막
 단계까지 남으면 다음 세션을 기다립니다.
 
 **client order id가 없습니다.** 주문 body는 계좌·거래소·종목·수량·가격을 적고

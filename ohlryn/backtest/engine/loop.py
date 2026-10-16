@@ -67,6 +67,7 @@ from ohlryn.models.trade import (
 from ohlryn.signal_inputs import SignalCandles
 from ohlryn.strategy import IStrategy, analyze_signals, entry_signals, wants_signal_exit
 from ohlryn.strategy.capabilities import preflight_strategy
+from ohlryn.strategy.portfolio_execution import portfolio_execution, require_one_execution
 from ohlryn.strategy.schedule_metadata import (
     resolve_parameter_contracts,
     runtime_only_schedule_keys,
@@ -1662,6 +1663,10 @@ class Backtester:
 
         for (pair, sid), strat in self.strategy_map.items():
             _sid_instances.setdefault(sid, []).append((pair, strat))
+            if strat.portfolio_rebalance_enable:
+                # A declaration that cannot be read is a configuration fault:
+                # refused here rather than met as a cycle that never trades.
+                portfolio_execution(strat)
 
         for sid, instances in _sid_instances.items():
             strat = instances[0][1]
@@ -1673,6 +1678,7 @@ class Backtester:
                 indicator_param_keys=getattr(strat, "indicator_param_keys", ()),
                 parameter_contracts=resolve_parameter_contracts(type(strat)),
             )
+            require_one_execution(strat, (entry.parameters for entry in schedule.entries))
             all_param_keys: set[str] = set(schedule.scheduled_keys)
             _schedule_map[sid] = schedule
             _schedule_cursors[sid] = ParameterScheduleCursor(schedule)

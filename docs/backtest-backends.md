@@ -172,7 +172,8 @@ its own `IStrategy` implementations and projects the result into a canonical
   `with_auxiliary_frames`; a missing series fails the run. Targets live for the
   run only, and state a strategy carries between cycles is its own. The
   candle-strategy form (`portfolio_request` with `portfolio_weights`) is not
-  ported.
+  ported. The stage fills at market: a Python strategy that declares
+  `execution = LimitLadder(...)` is refused rather than run as market orders.
 
 A parity fixture keeps the two loops in step. The Python suite reruns its
 scenarios and requires `crates/ohlryn-engine/tests/fixtures/python_parity.json`

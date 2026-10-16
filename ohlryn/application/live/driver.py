@@ -53,7 +53,7 @@ from typing import Any
 
 import pandas as pd
 
-from ohlryn.application.live.bot_config import LiveOrderPolicy, PortfolioLimitOrders
+from ohlryn.application.live.bot_config import LiveOrderPolicy
 from ohlryn.application.live.candle_cache import LiveCandleCache, StrategyCandles
 from ohlryn.application.live.decrease_sizing import Shortfall, shortfall, swept_amount
 from ohlryn.application.live.driven_capabilities import (
@@ -151,6 +151,13 @@ from ohlryn.strategy import (
     wants_signal_exit,
 )
 from ohlryn.strategy.capabilities import preflight_strategy, require_capabilities
+from ohlryn.strategy.portfolio import PortfolioTargetError
+from ohlryn.strategy.portfolio_execution import (
+    LimitLadder,
+    PortfolioExecution,
+    portfolio_execution,
+    require_one_execution,
+)
 from ohlryn.strategy.schedule_metadata import (
     resolve_parameter_contracts,
     runtime_only_schedule_keys,
@@ -333,7 +340,6 @@ class LiveStrategyDriver:
         take_profit_placement: str = "local",
         entry_target_placement: str = "venue",
         conditional_orders_supported: bool = True,
-        portfolio_limit_orders: PortfolioLimitOrders | None = None,
         entry_lead_seconds: float = 0.0,
         parameter_schedule: Sequence[Mapping[str, Any]] | None = None,
         order_policy: LiveOrderPolicy | None = None,
@@ -603,12 +609,13 @@ class LiveStrategyDriver:
         self._bind_schedule()
         from ohlryn.application.live.portfolio import PortfolioRebalancer
 
-        # Quoted as limits only where the venue takes no market order.
+        # Sent as the strategy declares: at market, or quoted on its ladder.
+        execution = self.portfolio_execution
         self._portfolio = PortfolioRebalancer(
             self.strategy_id,
             self._capital_weight,
             self.sizing_leverage_for,
-            limit_orders=portfolio_limit_orders,
+            limit_orders=execution if isinstance(execution, LimitLadder) else None,
             sessions=lambda at: order_session(self._calendar, at),
             due_at=lambda at: self._default_strategy.portfolio_rebalance_due(at),
         )
@@ -960,6 +967,12 @@ class LiveStrategyDriver:
                 "the account's leverage once, before its first tick, so a schedule that "
                 "moves it would trade at a multiple the account was never set to"
             )
+        try:
+            require_one_execution(
+                self._default_strategy, (entry.parameters for entry in self._schedule.entries)
+            )
+        except PortfolioTargetError as exc:
+            raise LiveConfigError(f"strategy {self.strategy_id!r}: {exc}") from None
         self._schedule_cursor = ParameterScheduleCursor(self._schedule)
         self._runtime_only_schedule_keys = runtime_only_schedule_keys(self._strategy)
         # What applies before any interval has started, captured before
@@ -1667,6 +1680,17 @@ class LiveStrategyDriver:
         return earliest
 
     @property
+    def portfolio_execution(self) -> PortfolioExecution | None:
+        """How this strategy's rebalance orders are sent, or ``None`` if it holds no target."""
+
+        if not self._default_strategy.portfolio_rebalance_enable:
+            return None
+        try:
+            return portfolio_execution(self._default_strategy)
+        except PortfolioTargetError as exc:
+            raise LiveConfigError(f"strategy {self.strategy_id!r}: {exc}") from None
+
+    @property
     def decides_from_the_account(self) -> bool:
         """Whether this strategy's decision reads the whole account, not its own part.
 
@@ -1908,7 +1932,7 @@ class LiveStrategyDriver:
         return opened
 
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
-        from ohlryn.strategy.portfolio import PortfolioTargetError, prepare_portfolio_target
+        from ohlryn.strategy.portfolio import prepare_portfolio_target
         from ohlryn.strategy.target import holding_inputs
 
         if not is_order_eligible(self._calendar, self._now):

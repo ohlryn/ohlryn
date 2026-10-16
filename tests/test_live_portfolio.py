@@ -22,6 +22,7 @@ from ohlryn.application.live.shared_config import StrategyDataRequirements
 from ohlryn.live import AccountBalance, LiveExecutionCoordinator, OrderSide
 from ohlryn.live.exchange.binance._rest import BinanceFuturesClient
 from ohlryn.models.trade import PositionSide
+from ohlryn.strategy import LimitLadder
 from ohlryn.strategy.portfolio import PortfolioRequest, PortfolioWeight
 
 PAIRS = tuple(f"P{i}/USDT:USDT" for i in range(10))
@@ -111,10 +112,8 @@ class Run:
         store=None,
         repository=None,
         strategy_type=None,
-        limit_orders=None,
     ):
         self.strategy_type = strategy_type
-        self.limit_orders = limit_orders
         self.venue = venue or PortfolioVenue()
         self.now = candles().index[-1].to_pydatetime()
         self.venue.now = self.now
@@ -145,7 +144,6 @@ class Run:
             # Looked up here rather than bound as a default: other suites swap
             # the module's PortfolioStrategy for their own.
             strategy_type=self.strategy_type or PortfolioStrategy,
-            portfolio_limit_orders=self.limit_orders,
             params={},
             instrument_ids=tuple(
                 dict.fromkeys(
@@ -1678,10 +1676,37 @@ class LimitOnlyVenue(PortfolioVenue):
         return {}
 
 
-def limit_run(venue):
-    from ohlryn.application.live.bot_config import PortfolioLimitOrders
+class LadderPortfolio(LongPortfolio):
+    """The two long slots, sent on the default ladder."""
 
-    return Run(venue, strategy_type=LongPortfolio, limit_orders=PortfolioLimitOrders())
+    execution = LimitLadder()
+
+
+async def test_a_schedule_that_would_move_the_execution_is_refused_at_start():
+    from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.strategy import MarketOrders
+
+    class Scheduled(LongPortfolio):
+        limit_ladder = False
+        param_schedule = [
+            {
+                "start": candles().index[0].isoformat(),
+                "end": candles().index[-1].isoformat(),
+                "params": {"limit_ladder": True},
+            }
+        ]
+
+        @property
+        def execution(self):
+            return LimitLadder() if self.limit_ladder else MarketOrders()
+
+    run = Run(LimitOnlyVenue(), strategy_type=Scheduled)
+    with pytest.raises(LiveConfigError, match="schedule window 0 changes the portfolio execution"):
+        await run.start()
+
+
+def limit_run(venue):
+    return Run(venue, strategy_type=LadderPortfolio)
 
 
 async def withdraw_at_deadline(run, *, price=None):
@@ -1787,6 +1812,34 @@ async def test_a_part_filled_quote_is_quoted_again_for_what_it_did_not_fill():
         await run.tick()
     assert run.driver._portfolio.state["status"] == "COMPLETE"
     assert run.ledger.position(PAIRS[0], "portfolio").current_amount == pytest.approx(target)
+
+
+async def test_around_the_clock_a_ceiling_quote_unfilled_is_quoted_again_from_the_next_utc_date():
+    from datetime import UTC, datetime, time
+
+    # The calendar a perpetual runs on (`always_open`, the driver's default)
+    # has no close: each UTC date is a session. The ladder does not read the
+    # venue's declaration -- only composition does, which is where a venue
+    # taking market orders opts in -- so a scripted limit venue climbs it here,
+    # and one unfilled at the ceiling waits for the next date rather than chasing.
+    run = limit_run(LimitOnlyVenue(*[0] * 6))
+    await run.start()
+    prices = await quote_rounds(run, 3)
+
+    assert prices == [[100.1, 100.1], [100.3, 100.3], [100.5, 100.5]]
+    today = run.now.date()
+    state = run.driver._portfolio.state
+    assert state["status"] == "INCOMPLETE"
+    assert not state.get("halted")
+    assert state["reason"].startswith(
+        f"limit orders unfilled at the 50 bps ceiling in the {today.isoformat()} session: "
+    )
+    assert state["retry_at"] == (
+        datetime.combine(today + timedelta(days=1), time(0), tzinfo=UTC).isoformat()
+    )
+    # Quoted again from the first step there, as any session's carry is (see
+    # the carry test below, whose sessions are turned by hand).
+    assert len(run.commands) == 6
 
 
 class Sessions:
@@ -2429,52 +2482,168 @@ def make_connector(**credentials):
 """
 
 
+def _portfolio_source(execution=""):
+    from test_live_runner import _STRATEGY_BASE
+
+    return (
+        _STRATEGY_BASE
+        + f"""
+from ohlryn.strategy import LimitLadder, MarketOrders
+
+
+class Strategy(Base):
+    portfolio_rebalance_enable = True
+    {execution}
+"""
+    )
+
+
 @pytest.mark.parametrize(
-    ("connector", "stated", "quoted"),
+    ("connector", "execution", "quoted"),
     [
-        ("limit_venue:make_connector", None, {}),
+        # A venue that takes market orders -- a perpetual's -- sends what the
+        # strategy declares: at market unless it declares a ladder.
+        ("demo_venue:make_connector", "", None),
+        ("demo_venue:make_connector", "execution = MarketOrders()", None),
+        ("demo_venue:make_connector", "execution = LimitLadder()", {}),
+        (
+            "demo_venue:make_connector",
+            "execution = LimitLadder(offset_steps_bps=(5, 15), requote_seconds=30)",
+            {"offset_steps_bps": (5.0, 15.0), "requote_seconds": 30},
+        ),
+        # One that takes none runs the ladder the strategy declares.
         (
             "limit_venue:make_connector",
-            {"offset_steps_bps": [20, 40]},
+            "execution = LimitLadder(offset_steps_bps=(20, 40))",
             {"offset_steps_bps": (20.0, 40.0)},
         ),
-        ("demo_venue:make_connector", None, None),
     ],
 )
-def test_the_venue_decides_whether_a_portfolio_is_quoted(
-    tmp_path, demo_credentials, connector, stated, quoted
+def test_the_strategy_declares_how_its_portfolio_is_sent(
+    tmp_path, demo_credentials, connector, execution, quoted
 ):
     from test_live_runner import _enabled_config
 
-    from ohlryn.application.live.bot_config import PortfolioLimitOrders
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.strategy import LimitLadder
 
-    config = _enabled_config(tmp_path, connector=connector)
+    config = _enabled_config(
+        tmp_path, connector=connector, strategy_source=_portfolio_source(execution)
+    )
     (tmp_path / "enabled-workspace" / "limit_venue.py").write_text(
         _LIMIT_ONLY_CONNECTOR, encoding="utf-8"
     )
-    if stated is not None:
-        _state_runtime(config, portfolio_limit_orders=stated)
 
     (driver,) = compose_live_run(load_live_run_config(config)).strategies
 
-    expected = None if quoted is None else PortfolioLimitOrders(**quoted)
+    expected = None if quoted is None else LimitLadder(**quoted)
     assert driver._portfolio.limit_orders == expected
 
 
-def test_quoting_stated_for_a_venue_that_takes_market_orders_is_refused(tmp_path, demo_credentials):
+@pytest.mark.parametrize("execution", ["", "execution = MarketOrders()"])
+def test_a_portfolio_sent_at_market_is_refused_where_the_venue_takes_no_market_order(
+    tmp_path, demo_credentials, execution
+):
     from test_live_runner import _enabled_config
 
     from ohlryn.application.live.composition import compose_live_run
     from ohlryn.application.live.config import load_live_run_config
     from ohlryn.application.live.errors import LiveConfigError
 
+    config = _enabled_config(
+        tmp_path,
+        connector="limit_venue:make_connector",
+        strategy_source=_portfolio_source(execution),
+    )
+    (tmp_path / "enabled-workspace" / "limit_venue.py").write_text(
+        _LIMIT_ONLY_CONNECTOR, encoding="utf-8"
+    )
+
+    # Refused, not quoted for it: nobody chose the price a ladder would trade at.
+    with pytest.raises(LiveConfigError, match="'demo' sends its portfolio rebalance at market"):
+        compose_live_run(load_live_run_config(config))
+
+
+@pytest.mark.parametrize("ladder", [True, False])
+def test_a_bot_document_chooses_the_execution_a_strategy_computes_from_its_parameters(
+    tmp_path, demo_credentials, ladder
+):
+    from test_live_runner import _enabled_config
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveConfigError
+    from ohlryn.strategy import LimitLadder
+
+    computed = """limit_ladder = False
+
+    @property
+    def execution(self):
+        return LimitLadder() if self.limit_ladder else MarketOrders()"""
+    config = _enabled_config(
+        tmp_path,
+        connector="limit_venue:make_connector",
+        strategy_source=_portfolio_source(computed),
+        strategy_changes={"strategy_params": {"limit_ladder": ladder}},
+    )
+    (tmp_path / "enabled-workspace" / "limit_venue.py").write_text(
+        _LIMIT_ONLY_CONNECTOR, encoding="utf-8"
+    )
+
+    if not ladder:
+        # The same class, at market by this document's choice: refused on a venue without it.
+        with pytest.raises(LiveConfigError, match="sends its portfolio rebalance at market"):
+            compose_live_run(load_live_run_config(config))
+        return
+    (driver,) = compose_live_run(load_live_run_config(config)).strategies
+    assert driver._portfolio.limit_orders == LimitLadder()
+
+
+def test_a_candle_strategy_on_a_venue_without_market_orders_is_not_held_to_a_ladder(
+    tmp_path, demo_credentials
+):
+    from test_live_runner import _enabled_config
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+
+    config = _enabled_config(tmp_path, connector="limit_venue:make_connector")
+    (tmp_path / "enabled-workspace" / "limit_venue.py").write_text(
+        _LIMIT_ONLY_CONNECTOR, encoding="utf-8"
+    )
+
+    (driver,) = compose_live_run(load_live_run_config(config)).strategies
+
+    assert driver.portfolio_execution is None
+
+
+def test_an_undeclarable_execution_is_refused_at_start(tmp_path, demo_credentials):
+    from test_live_runner import _enabled_config
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveConfigError
+
+    config = _enabled_config(tmp_path, strategy_source=_portfolio_source('execution = "limit"'))
+
+    with pytest.raises(LiveConfigError, match="must be MarketOrders\\(\\) or LimitLadder"):
+        compose_live_run(load_live_run_config(config))
+
+
+def test_a_bot_document_still_stating_the_runtime_ladder_says_where_it_went(
+    tmp_path, demo_credentials
+):
+    from test_live_runner import _enabled_config
+
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveConfigError
+
     config = _enabled_config(tmp_path)
     _state_runtime(config, portfolio_limit_orders={})
 
-    with pytest.raises(LiveConfigError, match="portfolio_limit_orders .* venue 'demo' takes"):
-        compose_live_run(load_live_run_config(config))
+    with pytest.raises(LiveConfigError, match="execution = LimitLadder"):
+        load_live_run_config(config)
 
 
 def _state_runtime(config, **fields):
@@ -2503,12 +2672,9 @@ def _state_runtime(config, **fields):
 def test_a_quote_is_rounded_to_the_tick_on_the_side_of_the_offset(side, price, limit):
     from types import SimpleNamespace
 
-    from ohlryn.application.live.bot_config import PortfolioLimitOrders
     from ohlryn.application.live.portfolio import PortfolioRebalancer
 
-    rebalancer = PortfolioRebalancer(
-        "portfolio", 1, lambda pair: 1, limit_orders=PortfolioLimitOrders()
-    )
+    rebalancer = PortfolioRebalancer("portfolio", 1, lambda pair: 1, limit_orders=LimitLadder())
     context = SimpleNamespace(market=LimitOnlyVenue())
 
     assert rebalancer._limit_price(context, PAIRS[0], side, price, 30) == limit

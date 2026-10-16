@@ -146,6 +146,10 @@ async def calculate_indicators(self, pair, dataframe):
 지원하지 않는다는 뜻이 아닙니다 — 둘 다 `get_entry_order`와 똑같이 백테스트와
 라이브 모두에서 실행됩니다.
 
+포트폴리오 전략(`portfolio_rebalance_enable`)은 이 콜백으로 주문을 내지 않습니다.
+리밸런싱은 전략의 `execution` 선언대로 시장가나 지정가 사다리로 나갑니다
+([주문 방식](../portfolio-rebalance.md)).
+
 각 콜백의 정확한 시그니처·반환 타입·오류 조건은
 [전략 계약](../strategy-contract.md)을 보세요. 그 문서는 이관 호환성을
 명시하고, 이 페이지는 무엇을 바꿔 구현할지 결정하는 곳입니다.

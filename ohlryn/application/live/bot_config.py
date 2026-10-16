@@ -20,8 +20,6 @@ reads them.
 
 from __future__ import annotations
 
-import itertools
-import math
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -122,10 +120,8 @@ _RUNTIME_FIELDS = frozenset(
         "plugins",
         "safety",
         "notifier",
-        "portfolio_limit_orders",
     }
 )
-_PORTFOLIO_LIMIT_FIELDS = frozenset({"offset_steps_bps", "requote_seconds"})
 _PAPER_FIELDS = frozenset({"starting_balance", "maker_fee", "taker_fee", "slippage_bps"})
 _PLUGIN_FIELDS = frozenset({"repository", "event_sink", "notifier"})
 _SAFETY_FIELDS = frozenset(
@@ -216,30 +212,6 @@ class TelegramSettings:
 
 
 @dataclass(frozen=True, slots=True)
-class PortfolioLimitOrders:
-    """How a portfolio rebalance is quoted on a venue that takes no market order.
-
-    Each order is a limit priced through the current price -- above it to
-    buy, below it to sell -- so it takes the book the way a market order
-    would while never filling worse than its offset. The first quote of an
-    instrument in a session is ``offset_steps_bps[0]`` through; one left
-    unfilled is withdrawn after ``requote_seconds`` and quoted again from the
-    price then, one step wider. The last step is the ceiling: a quote at it
-    that does not fill ends the session's attempt, and the next session starts
-    again from the first step, for as long as the strategy's start window
-    lasts. A quote that would still be resting at the session's close is
-    placed at the ceiling straight away, and withdrawn at the close.
-    """
-
-    offset_steps_bps: tuple[float, ...] = (10.0, 30.0, 50.0)
-    requote_seconds: int = 60
-
-    @property
-    def ceiling_bps(self) -> float:
-        return self.offset_steps_bps[-1]
-
-
-@dataclass(frozen=True, slots=True)
 class RuntimeSettings:
     """The process: where its durable state lives and how often it audits.
 
@@ -266,9 +238,6 @@ class RuntimeSettings:
     account_observation_failure_threshold: int | None
     order_command_refusal_threshold: int | None
     telegram: TelegramSettings | None = None
-    #: ``None`` where the document states none. Whether a venue needs one is
-    #: the venue's to say, so the default is applied where the venue is known.
-    portfolio_limit_orders: PortfolioLimitOrders | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,6 +425,15 @@ def read_runtime(
             "bot config runtime tick_interval_seconds is no longer supported: a live run "
             "has no periodic tick, so drop the field"
         )
+    if "portfolio_limit_orders" in runtime:
+        # How a rebalance is sent is the strategy's declaration now, read by the
+        # backtest as well and into the target's identity. Named so a document
+        # from before says where it went.
+        raise LiveConfigError(
+            "bot config runtime portfolio_limit_orders is no longer supported: declare the "
+            "ladder on the portfolio strategy instead, execution = LimitLadder("
+            "offset_steps_bps=..., requote_seconds=...), and drop the block"
+        )
     _closed(runtime, _RUNTIME_FIELDS, "bot config runtime")
     if "directory" not in runtime:
         raise LiveConfigError("bot config runtime requires directory")
@@ -498,7 +476,6 @@ def read_runtime(
     telegram = _read_notifier(runtime, plugins)
     return RuntimeSettings(
         telegram=telegram,
-        portfolio_limit_orders=_portfolio_limit_orders(runtime),
         directory=directory,
         account_audit_interval_seconds=float(audit),
         stream_safety_net_seconds=float(safety_net),
@@ -512,39 +489,6 @@ def read_runtime(
         order_command_refusal_threshold=_optional_positive_integer(
             safety, "order_command_refusal_threshold"
         ),
-    )
-
-
-def _portfolio_limit_orders(runtime: Mapping[str, Any]) -> PortfolioLimitOrders | None:
-    if "portfolio_limit_orders" not in runtime:
-        return None
-    label = "bot config runtime portfolio_limit_orders"
-    stated = _object(runtime["portfolio_limit_orders"], label)
-    _closed(stated, _PORTFOLIO_LIMIT_FIELDS, label)
-    default = PortfolioLimitOrders()
-    steps = stated.get("offset_steps_bps", list(default.offset_steps_bps))
-    # Widening, and under 100%: a sell priced at or below zero is not an order.
-    if (
-        not isinstance(steps, list)
-        or not steps
-        or any(
-            type(step) is bool
-            or not isinstance(step, (int, float))
-            or not math.isfinite(step)
-            or not 0 < step < 10_000
-            for step in steps
-        )
-        or any(later <= earlier for earlier, later in itertools.pairwise(steps))
-    ):
-        raise LiveConfigError(
-            f"{label} offset_steps_bps must be a non-empty list of increasing numbers "
-            "above 0 and below 10000"
-        )
-    seconds = stated.get("requote_seconds", default.requote_seconds)
-    if type(seconds) is not int or seconds < 1:
-        raise LiveConfigError(f"{label} requote_seconds must be a positive integer")
-    return PortfolioLimitOrders(
-        offset_steps_bps=tuple(float(step) for step in steps), requote_seconds=seconds
     )
 
 
@@ -824,7 +768,6 @@ __all__ = [
     "ORDER_MODES",
     "AccountSettings",
     "PaperSettings",
-    "PortfolioLimitOrders",
     "RuntimeSettings",
     "LiveOrderPolicy",
     "VenueSettings",

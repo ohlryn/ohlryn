@@ -12,8 +12,8 @@ what happens downstream of each one differs:
 - **A facility**, which changes what this framework does rather than forbidding
   anything. `CLIENT_ORDER_ID_SUPPORTED` decides whether an identifier is sent;
   `INSTRUMENT_CATALOG_SUPPORTED` whether a dynamic universe has a source;
-  `MARKET_ORDERS_SUPPORTED` whether a portfolio rebalance is sent at market
-  or as a limit priced to cross the book.
+  `MARKET_ORDERS_SUPPORTED` whether a portfolio strategy that sends its
+  rebalance at market can run here, or must declare it as limits.
 - **A construction requirement**: `REQUIRED_CREDENTIALS` names the keywords a
   resolver must supply, before there is a venue to constrain.
 
@@ -144,7 +144,8 @@ class VenueDeclarations:
     #: placement is carried out by the engine watching the price instead.
     conditional_orders_supported: bool
     #: Whether the venue takes a market order. Where it does not, a portfolio
-    #: rebalance is sent as limits priced through the book.
+    #: strategy runs only if it declares its rebalance as limits
+    #: (``execution = LimitLadder(...)``); one sent at market is refused.
     market_orders_supported: bool
 
     #: Constraints -- each one is some run, order or binding being turned away.

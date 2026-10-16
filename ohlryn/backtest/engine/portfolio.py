@@ -3,6 +3,14 @@
 The same strategy target is prepared before lifecycle evaluation. Execution
 still uses the canonical position manager, so fees, slippage and margin
 admission retain their normal meaning.
+
+A strategy that declares ``execution = LimitLadder(...)`` is filled the same
+way, because a candle has no book: a limit priced through the price takes it
+as a market order would, at the candle's price and the modelled slippage. What
+the ladder adds is its ceiling. A limit never fills past it, so where the
+modelled slippage is wider than the ceiling none of the cycle's orders fill:
+the target stays INCOMPLETE, as a live ladder unfilled at its ceiling does,
+and is tried again on the next candle while the strategy would still start it.
 """
 
 from __future__ import annotations
@@ -17,6 +25,7 @@ from ohlryn.strategy.portfolio import (
     prepare_portfolio_target,
     run_attests_portfolio_inputs,
 )
+from ohlryn.strategy.portfolio_execution import LimitLadder, portfolio_execution
 from ohlryn.strategy.quantity import (
     PortfolioQuantityRule,
     dust_record,
@@ -164,6 +173,21 @@ async def rebalance_portfolios(
         weights = {w.instrument_id: w for w in target.weights}
         if not set(weights) <= prices.keys() or not positions.keys() <= prices.keys():
             logger.warning("portfolio %s INCOMPLETE: target/held prices missing", sid)
+            continue
+        execution = portfolio_execution(strategy)
+        if (
+            isinstance(execution, LimitLadder)
+            and executor.slippage_rate * 10_000 > execution.ceiling_bps
+        ):
+            # Every order of the cycle is priced from the candle's price, and
+            # the slippage is one rate: one past the ceiling is all of them.
+            logger.warning(
+                "portfolio %s INCOMPLETE: modelled slippage %g bps is past the %g bps ceiling "
+                "of its LimitLadder, so its limits do not fill",
+                sid,
+                executor.slippage_rate * 10_000,
+                execution.ceiling_bps,
+            )
             continue
         if state is None or state["target_id"] != target.identity:
             budget = executor.get_equity() * run.capital_weight

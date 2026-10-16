@@ -161,10 +161,13 @@ reservations. Confirmed failures release only their remaining reservation; the
 next diff uses actual holdings. Final completion compares instruments, direction,
 normalized quantity and permitted dust, not ACK/submission counts.
 
-On a venue that takes no market order (`MARKET_ORDERS_SUPPORTED = False`, for
-example KIS) every phase order is a limit priced through the current price, on a
-ladder of offsets, `runtime.portfolio_limit_orders.offset_steps_bps` (10, 30 and
-50 bps by default): an instrument's first quote in a session is a buy the first
+How the phase orders are sent is the strategy's declaration, `execution`
+(see [Order execution](#order-execution)): at market by default, or on a ladder of
+limits with `execution = LimitLadder(...)`. A venue that takes no market order
+(`MARKET_ORDERS_SUPPORTED = False`, for example KIS) runs only a strategy that
+declares the ladder; one sent at market is refused by `live doctor` and at start.
+On the ladder every phase order is a limit priced through the current price, on a
+ladder of offsets, `offset_steps_bps` (10, 30 and 50 bps by default): an instrument's first quote in a session is a buy the first
 step above the price or a sell the same below it, with the price tick rounded on
 the side that never carries a fill past that offset (down to buy, up to sell) —
 except on a low price where the offset is less than a tick and would round away,
@@ -189,8 +192,11 @@ with what was left (instrument, side, quantity and the last limit) -- the
 `리밸런싱 다음 세션으로 이월` alert -- and waits for the next session's open, where
 the same target is quoted again from the first step, planned from what the account
 then holds. A quote that would still be resting at the session's close goes at the
-ceiling at once and rests only until the close. The ladder is read off the
-checkpoint, so it carries across a restart. A target carried into a session where
+ceiling at once and rests only until the close. A venue open around the clock
+(calendar `always_open`) has no close: each UTC date is a session, so a quote
+unfilled at the ceiling waits for the next 00:00 UTC, whatever the hour of the
+market an instrument follows, and is quoted again from the first step then. The
+ladder is read off the checkpoint, so it carries across a restart. A target carried into a session where
 the strategy no longer starts it (`portfolio_rebalance_due`) halts with a final
 INCOMPLETE alert, and is not tried again unasked; one whose last attempt is the
 session that reached the ceiling stops there, rather than being announced as
@@ -220,8 +226,7 @@ the next resume or cycle then plans from that holding rather than buying it agai
 unfinished symbols. No fixed slot count or investment fraction is engine-wide.
 
 This initial contract requires one strategy configuration (no pair overrides).
-Live requires market execution (or, on a venue that takes no market order, the
-limit quoting above) and local stop/take-profit placement; resting
+Live requires the declared execution above and local stop/take-profit placement; resting
 protective orders are refused. Orders still pass through the runner's admission
 and coordinator. A dry run prepares/validates the target but cannot prove fill
 completion. Validate the exact production universe, configuration and closed
@@ -230,8 +235,9 @@ establish production parity.
 
 ## Target-oriented strategy interface
 
-`PortfolioStrategy` adds declarations (`data: PortfolioData`, `schedule`) and one
-`async compute_target(PortfolioContext) -> TargetDecision` investment callback.
+`PortfolioStrategy` adds declarations (`data: PortfolioData`, `schedule`,
+`execution`) and one `async compute_target(PortfolioContext) -> TargetDecision`
+investment callback.
 Existing `IStrategy` and the long-only allocation `compute_weights` protocol remain
 compatible. `PortfolioContext` extends `AllocationContext`; ranking, selection,
 dynamic investment and unequal instrument weights remain ordinary strategy code.
@@ -266,7 +272,59 @@ of `data_through`. The engine checks every declared symbol before
 weight given to a signal input is refused. See
 [Signal inputs](guide/data.md#signal-inputs-deciding-on-data-the-venue-does-not-quote).
 Return optional diagnostics and business state as finite JSON values; the engine
-owns hashing, caching, persistence and recovery. For example, a variable-count,
+owns hashing, caching, persistence and recovery.
+
+### Order execution
+
+`execution` says how the rebalance's difference orders are sent. It is a
+declaration rather than a run setting because the backtest reads it too, and a
+target's identity includes it: change a ladder and the same decision is another
+target, so a verified candidate no longer matches.
+
+- `MarketOrders()` -- the default when nothing is declared: every order at market.
+  A venue without market orders (KIS) refuses it rather than turning the orders
+  into limits nobody chose.
+- `LimitLadder(offset_steps_bps=(10, 30, 50), requote_seconds=60)` -- every order
+  as a limit priced through the current price, widened step by step, as described
+  under the live phases above. The steps must widen and stay under 10000 bps;
+  `requote_seconds` is a positive whole number. On an `always_open` calendar each
+  UTC date is a session.
+
+Like `data` and `schedule`, `execution` may be a property computed from the
+strategy's parameters, so one class can go at market in one bot document and on a
+ladder in another; it is read from the configured instance everywhere. A
+parameter schedule may not move it: a live run quotes every cycle on the
+execution it started with, so a schedule window that would change it is refused
+at start, by the backtest and by the Rust provider alike.
+
+```python
+from ohlryn.strategy import LimitLadder, MarketOrders, PortfolioStrategy
+
+class Rotation(PortfolioStrategy):
+    execution = LimitLadder(offset_steps_bps=(10, 30, 50), requote_seconds=60)
+    ...
+
+class Chosen(PortfolioStrategy):
+    limit_ladder = False  # set per bot in strategy_params
+
+    @property
+    def execution(self):
+        return LimitLadder() if self.limit_ladder else MarketOrders()
+```
+
+The event-driven backtest fills a ladder the way it fills market orders, because a
+candle has no book: a limit priced through the price takes it at the candle's
+price and the modelled slippage. What the ladder adds is its ceiling. A limit
+never fills past it, so where the modelled slippage is wider than the last step
+none of the cycle's orders fill: the target stays INCOMPLETE, as a live ladder
+unfilled at its ceiling does, and is tried again on the next candle while the
+strategy would still start it. Inside the ceiling the run is the market run. The
+Rust provider runs market orders only and refuses a strategy that declares a
+ladder. The runtime block `runtime.portfolio_limit_orders` that used to set the
+ladder per bot is gone; a bot document that still states it is refused with a
+pointer here.
+
+For example, a variable-count,
 unequal-weight momentum strategy can be written as follows:
 
 ```python

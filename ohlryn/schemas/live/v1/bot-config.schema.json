@@ -76,18 +76,6 @@
         },
         "stream_safety_net_seconds": {"type": "number", "exclusiveMinimum": 0},
         "orders": {"enum": ["disabled", "enabled"]},
-        "portfolio_limit_orders": {
-          "type": "object",
-          "properties": {
-            "offset_steps_bps": {
-              "type": "array",
-              "minItems": 1,
-              "items": {"type": "number", "exclusiveMinimum": 0, "exclusiveMaximum": 10000}
-            },
-            "requote_seconds": {"type": "integer", "minimum": 1}
-          },
-          "additionalProperties": false
-        },
         "safety": {
           "type": "object",
           "properties": {

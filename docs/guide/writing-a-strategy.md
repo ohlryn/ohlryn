@@ -154,6 +154,10 @@ and `get_adjust_order` show `0` overrides in the
 nothing needed to migrate one from Vector, not because they are unsupported —
 both run in backtest and live exactly like `get_entry_order`.
 
+A portfolio strategy (`portfolio_rebalance_enable`) does not send its orders
+through these callbacks: its rebalance follows its `execution` declaration, at
+market or on a ladder of limits ([Order execution](../portfolio-rebalance.md)).
+
 For each callback's exact signature, return type, and error conditions, see
 the [strategy contract](../strategy-contract.md). That document specifies
 migration compatibility; this page is where you decide what to override.

@@ -2254,6 +2254,7 @@ def _enabled_config(
     (workspace / "naming_venue.py").write_text(_NAMING_VENUE_STANDALONE, encoding="utf-8")
 
     run = tmp_path / "runs" / "verified"
+    changes = dict(strategy_changes or {})
     document = with_strategy(
         id="demo",
         class_name="Strategy",
@@ -2263,10 +2264,10 @@ def _enabled_config(
             "required_history_bars": 8,
             "event_timing": "closed-candle-only",
         },
-        strategy_params={},
+        strategy_params=changes.pop("strategy_params", {}),
         verified_run=str(run),
         **({} if safety_limits is None else {"safety_limits": safety_limits}),
-        **(strategy_changes or {}),
+        **changes,
     )
     document["workspace"] = {"source": "external", "path": str(workspace)}
     document["venue"] = {**document["venue"], "connector": connector}

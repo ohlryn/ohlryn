@@ -135,9 +135,12 @@ runner 단일 실행 경로가 coordinator 잠금 해제 뒤 신호를 소비하
 확정 실패의 미체결 예약만 해제하며 실제 보유에서 남은 차이를 계산한다.
 완료는 ACK나 제출 건수가 아니라 종목·방향·정규화 수량·허용 dust로 대조한다.
 
-시장가를 받지 않는 거래소(`MARKET_ORDERS_SUPPORTED = False`, 예: KIS)에서는 모든
-단계 주문을 현재가를 관통하는 지정가로 내며, offset은
-`runtime.portfolio_limit_orders.offset_steps_bps`(기본 10·30·50bps) 단계로 넓힌다.
+단계 주문을 어떻게 낼지는 전략 선언 `execution`이 정한다([주문 방식](#주문-방식) 참조).
+기본은 시장가이고, `execution = LimitLadder(...)`를 선언하면 지정가 사다리로 낸다.
+시장가를 받지 않는 거래소(`MARKET_ORDERS_SUPPORTED = False`, 예: KIS)는 사다리를 선언한
+전략만 돌리며, 시장가로 내는 전략은 `live doctor`와 기동에서 거부한다. 사다리에서는 모든
+단계 주문을 현재가를 관통하는 지정가로 내며, offset은 `offset_steps_bps`(기본
+10·30·50bps) 단계로 넓힌다.
 세션의 첫 호가는 매수면 현재가보다 첫 단계만큼 위, 매도면 아래이고, 가격 tick 반올림은
 그 offset을 넘지 않는 쪽(매수 내림·매도 올림)으로 한다. 다만 offset이 1 tick보다 작은
 저가 종목은 반올림으로 offset이 사라지므로 현재가에서 1 tick 관통한 가격으로 낸다.
@@ -154,7 +157,10 @@ offset은 시가가 아니라 매 호가 시점의 현재가 기준이므로, �
 끝나면 그 세션의 시도는 끝난다. 같은 단계의 다른 주문이 모두 답한 뒤 남은 주문(종목·
 방향·수량·마지막 지정가)과 함께 INCOMPLETE — `리밸런싱 다음 세션으로 이월` 알림 — 가 되고,
 다음 세션 개장에 같은 target을 그때 계좌 보유 기준으로 첫 단계부터 다시 호가한다. 세션
-마감까지 기한이 남지 않는 호가는 바로 상한으로 내고 마감까지만 둔다. 단계는
+마감까지 기한이 남지 않는 호가는 바로 상한으로 내고 마감까지만 둔다. 24시간 열린 거래소
+(캘린더 `always_open`)에는 마감이 없고 UTC 날짜 하나가 한 세션이다. 그래서 상한 호가가
+체결되지 않으면 종목이 따르는 시장의 시간과 관계없이 다음 00:00 UTC까지 기다렸다가 첫
+단계부터 다시 호가한다. 단계는
 checkpoint에서 세므로 재기동해도 이어진다. 전략이 더 이상 시작하지 않는 세션
 (`portfolio_rebalance_due`)으로 넘어간 target은 최종 INCOMPLETE 알림과 함께 중단(halt)하고
 스스로 다시 시도하지 않는다. 상한에 닿은 세션이 마지막 시도라면 이월로 알리지 않고 그
@@ -177,18 +183,61 @@ checkpoint 수동 수정은 자동 복구 절차가 아니다. 원인을 확인�
 `progress` 건수·미완료 종목을 확인한다. 슬롯 수·투자 비율은 엔진 상수가 아니다.
 
 초기 계약은 strategy별 단일 설정만 지원하며 pair override는 거부한다. 라이브는
-MARKET 실행(시장가를 받지 않는 거래소에서는 위 지정가 호가)과 local 손절/익절만 지원한다. 모든 주문은 runner admission과 coordinator를
+위에서 선언한 주문 방식과 local 손절/익절만 지원한다. 모든 주문은 runner admission과 coordinator를
 통과한다. Dry run은 목표 생성·사전 검사만 증명하고 체결 완료를 증명하지 않는다.
 실제 운영 유니버스·설정·닫힌 데이터 구간을 검증한 뒤 별도 승인된 canary를 실행한다.
 합성 fixture 동등성만으로 운영 동등성을 선언하지 않는다.
 
 ## 목표 중심 전략 작성
 
-새 전략은 `PortfolioStrategy`를 상속하고 `data`, `schedule`,
+새 전략은 `PortfolioStrategy`를 상속하고 `data`, `schedule`, `execution`(선택),
 `async compute_target(context)`를 구현한다. 기존 `IStrategy`와
 `IAllocationStrategy.compute_weights(AllocationContext)`는 그대로 사용할 수 있다.
 새 context는 AllocationContext의 시점·가격 데이터·설정 개념을 확장한다.
 롱/숏·현금·목표 유지가 필요하므로 반환형은 단순 비중 dict와 구분한다.
+
+### 주문 방식
+
+`execution`은 리밸런싱 차이 주문을 어떻게 낼지 정한다. 실행 설정이 아니라 선언인 이유는
+백테스트도 같은 값을 읽고, target identity에도 들어가기 때문이다. 사다리를 바꾸면 같은
+판단이라도 다른 target이 되어, 검증한 후보와 더 이상 맞지 않는다.
+
+- `MarketOrders()` — 아무것도 선언하지 않았을 때의 기본값. 모든 주문을 시장가로 낸다.
+  시장가가 없는 거래소(KIS)는 이를 아무도 고르지 않은 지정가로 바꾸지 않고 거부한다.
+- `LimitLadder(offset_steps_bps=(10, 30, 50), requote_seconds=60)` — 모든 주문을 현재가를
+  관통하는 지정가로 내고 단계마다 넓힌다(위 라이브 단계 설명과 같다). 단계는 커져야 하고
+  10000bps 미만이며, `requote_seconds`는 양의 정수다. `always_open` 캘린더에서는 UTC 날짜
+  하나가 한 세션이다.
+
+`data`·`schedule`처럼 `execution`도 전략 파라미터에서 계산하는 프로퍼티로 둘 수 있다. 그러면
+한 클래스를 어떤 봇 문서에서는 시장가로, 다른 봇 문서에서는 사다리로 돌릴 수 있다. 어디서든
+설정이 반영된 인스턴스에서 읽는다. 다만 파라미터 스케줄로 바꿀 수는 없다. 실거래는 시작할 때의
+주문 방식으로 모든 주기를 호가하므로, 주문 방식을 바꾸는 스케줄 창은 기동·백테스트·Rust
+provider 모두에서 거부한다.
+
+```python
+from ohlryn.strategy import LimitLadder, MarketOrders, PortfolioStrategy
+
+class Rotation(PortfolioStrategy):
+    execution = LimitLadder(offset_steps_bps=(10, 30, 50), requote_seconds=60)
+    ...
+
+class Chosen(PortfolioStrategy):
+    limit_ladder = False  # set per bot in strategy_params
+
+    @property
+    def execution(self):
+        return LimitLadder() if self.limit_ladder else MarketOrders()
+```
+
+이벤트 백테스트는 봉에 호가창이 없으므로 사다리도 시장가와 같은 방식으로 체결한다. 가격을
+관통하는 지정가는 시장가처럼 봉 가격과 모델 slippage로 체결된다. 사다리가 더하는 것은 상한이다.
+지정가는 상한을 넘어 체결되지 않으므로, 모델 slippage가 마지막 단계보다 크면 그 주기의 주문은
+하나도 체결되지 않는다. target은 INCOMPLETE로 남고(라이브에서 상한 미체결과 같다), 전략이
+아직 시작할 수 있는 동안 다음 봉에서 다시 시도한다. 상한 안이면 결과는 시장가 실행과 같다.
+Rust provider는 시장가만 실행하므로 사다리를 선언한 전략을 거부한다. 봇마다 사다리를 정하던
+운영 설정 `runtime.portfolio_limit_orders`는 없어졌다. 봇 문서에 남아 있으면 이 절을 가리키는
+오류로 거부한다.
 
 ```python
 from datetime import UTC, datetime, timedelta

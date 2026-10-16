@@ -151,10 +151,12 @@ class IExchange(ABC):
     SHORT_SELLING_SUPPORTED: ClassVar[bool] = True
 
     #: Whether this venue takes a market order at all. A venue that declares
-    #: ``False`` takes priced orders only. A portfolio rebalance then sends a
-    #: limit priced to cross the book, from a price the framework states rather
-    #: than one a connector quietly chose. Nothing else reads it yet: a
-    #: candle strategy's market order still goes out and the venue refuses it.
+    #: ``False`` takes priced orders only. A portfolio strategy then has to
+    #: declare its rebalance as limits priced to cross the book
+    #: (``execution = LimitLadder(...)``), a price the strategy states rather
+    #: than one a connector quietly chose; one sent at market is refused.
+    #: Nothing else reads it yet: a candle strategy's market order still goes
+    #: out and the venue refuses it.
     MARKET_ORDERS_SUPPORTED: ClassVar[bool] = True
 
     #: How this venue's instruments are named in a configuration. A run binds

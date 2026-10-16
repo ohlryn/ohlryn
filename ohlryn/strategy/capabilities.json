@@ -138,7 +138,7 @@
     },
     "strategy.callback.portfolio": {
       "state": "supported",
-      "notes": "Opt-in portfolio_rebalance_enable replaces independent entry, exit and resize decisions with one immutable full-universe closed-bar target. portfolio_request supplies revision/data identity and expected slots; portfolio_weights supplies normalized sides and weights. Both event-driven backtest and live persist and reuse the target. Live requires market execution, local protective orders, and one parameter configuration per strategy. Execution checkpoints close/reduce/fill-sync/open/increase/reconcile, sizes once from equity and allocation, and reports INCOMPLETE on any slot/side/size failure. Protective exits halt the cycle without refilling. See docs/portfolio-rebalance.md for admission and recovery limits."
+      "notes": "Opt-in portfolio_rebalance_enable replaces independent entry, exit and resize decisions with one immutable full-universe closed-bar target. portfolio_request supplies revision/data identity and expected slots; portfolio_weights supplies normalized sides and weights. Both event-driven backtest and live persist and reuse the target. Orders go as the strategy declares (execution: MarketOrders by default, or LimitLadder; a venue without market orders refuses market); live requires local protective orders, and one parameter configuration per strategy. Execution checkpoints close/reduce/fill-sync/open/increase/reconcile, sizes once from equity and allocation, and reports INCOMPLETE on any slot/side/size failure. Protective exits halt the cycle without refilling. See docs/portfolio-rebalance.md for admission and recovery limits."
     }
   }
 }

@@ -537,7 +537,7 @@ rather than letting it become the permissive default.
 | `SHORT_SELLING_SUPPORTED` | constraint | order submission | `can_short` defaults true on a strategy, so refusing on the declaration would reject every strategy that never shorts |
 | `CLIENT_ORDER_ID_SUPPORTED` | facility | order submission and cancellation | Both, or the coordinator can open a position it cannot close |
 | `CONDITIONAL_ORDERS_SUPPORTED` | facility | when a strategy's `venue` placement is resolved | A venue with no stop or target order type keeps the level local: the engine watches the price and closes at market, and a `venue` placement is honoured as `local` with the reason in the placement summary |
-| `MARKET_ORDERS_SUPPORTED` | facility | composition | `False` sends a portfolio rebalance as limits priced through the market instead of market orders ([Portfolio rebalancing](portfolio-rebalance.md)). The engine chooses that price; a connector never quietly turns one order type into another |
+| `MARKET_ORDERS_SUPPORTED` | facility | composition | `False` runs only a portfolio strategy that declares its rebalance as limits (`execution = LimitLadder(...)`, [Portfolio rebalancing](portfolio-rebalance.md#order-execution)); one sent at market is refused at start. With `True` the strategy's declaration decides. The engine chooses that price; a connector never quietly turns one order type into another |
 | `INSTRUMENT_ID_GRAMMAR` | constraint | run start, before the runtime directory is acquired | How a configured instrument id is spelled there: `BASE/QUOTE:QUOTE` for a linear perpetual by default, a ticker such as `AAPL` or `BRK/B` for KIS. An id in another venue's grammar is refused at start rather than met as an unknown symbol on the first order |
 
 A connector declares these as `ClassVar`s, and an instance-level declaration is
@@ -553,8 +553,9 @@ what is unfilled at the close and reporting that as `GTC` would say "until
 cancelled" about something that disappears at the bell. Orders read back from
 the open-order and history reads still report `GTC`.
 The connector declares `MARKET_ORDERS_SUPPORTED = False` and the engine is the
-one that picks a price: a portfolio rebalance goes out as a limit priced a
-`runtime.portfolio_limit_orders` step through the current price, and is quoted
+one that picks a price: a portfolio strategy here declares
+`execution = LimitLadder(...)`, and its rebalance goes out as a limit priced a
+step through the current price, and is quoted
 again a step wider when its deadline passes unfilled, up to the last step; then
 the target waits for the next session.
 

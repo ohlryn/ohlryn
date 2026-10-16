@@ -162,7 +162,8 @@ provider build`는 로컬 환경에 설치합니다. Private 전략은
   보조 시계열은 `with_auxiliary_frames`에서 받습니다. 빠진 시계열은 run을
   실패시킵니다. 목표는 run 안에서만 살고, 전략이 주기 사이에 들고 가는 상태는
   전략의 것입니다. Candle 전략 형태(`portfolio_request`와 `portfolio_weights`)는
-  옮기지 않았습니다.
+  옮기지 않았습니다. 이 단계는 시장가로 체결하므로, `execution = LimitLadder(...)`를
+  선언한 Python 전략은 시장가로 돌리지 않고 거부합니다.
 
 대조 fixture가 두 루프를 맞춰 둡니다. Python suite는 시나리오를 다시 돌려
 `crates/ohlryn-engine/tests/fixtures/python_parity.json`이 현재 Python 엔진과

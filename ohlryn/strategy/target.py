@@ -29,6 +29,7 @@ from ohlryn.strategy.portfolio import (
     candle_portfolio_request,
     strategy_signal_data,
 )
+from ohlryn.strategy.portfolio_execution import MarketOrders, PortfolioExecution
 
 if TYPE_CHECKING:
     from ohlryn.data.signal_inputs import SignalData
@@ -138,7 +139,7 @@ class TargetDecision:
 
 
 class PortfolioStrategy(IStrategy):
-    """Declare data/schedule and implement compute_target; risk hooks are optional.
+    """Declare data/schedule/execution and implement compute_target; risk hooks are optional.
 
     Input frames are detached, point-in-time copies. Mutating them cannot alter
     the provider. Params, holdings and durable business state are read-only views.
@@ -147,6 +148,8 @@ class PortfolioStrategy(IStrategy):
     portfolio_rebalance_enable = True
     data: PortfolioData
     schedule: RebalanceSchedule
+    #: How the rebalance orders are sent: at market, or ``LimitLadder(...)``.
+    execution: PortfolioExecution = MarketOrders()
 
     @abstractmethod
     async def compute_target(self, context: PortfolioContext) -> TargetDecision:
