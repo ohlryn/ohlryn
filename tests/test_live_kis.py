@@ -1253,8 +1253,9 @@ async def test_open_order_timestamps_are_read_in_korean_time() -> None:
     order = (await connector.get_open_orders())[0]
 
     # The open-order inquiry carries the same ord_dt/ord_tmd the fill history
-    # does, measured in Korean time; 09:35 in Seoul is 00:35 UTC.
-    assert order.updated_at == datetime(2026, 7, 20, 0, 35, tzinfo=UTC)
+    # does: a New York date and a Korean time. 09:35 in Seoul on 2026-07-20 in
+    # New York is the morning of the 21st in Seoul, 00:35 UTC.
+    assert order.updated_at == datetime(2026, 7, 21, 0, 35, tzinfo=UTC)
 
 
 async def test_open_orders_filter_to_the_requested_symbol() -> None:
@@ -1315,6 +1316,92 @@ async def test_a_fill_is_stamped_in_korean_time_as_measured_on_a_live_account() 
 
     # Read as New York time this was 2026-10-16 02:35:39 UTC, thirteen hours late.
     assert order.updated_at == datetime(2026, 10, 15, 13, 35, 39, tzinfo=UTC)
+
+
+async def test_a_fill_after_korean_midnight_keeps_its_new_york_date() -> None:
+    # What a live account returned on 2026-10-16 for a fill at 13:48:24 in New
+    # York: ord_dt is the New York date and ord_tmd the Korean time, which is
+    # already the next day there (dmst_ord_dt). Read as one Korean stamp it
+    # landed a day early.
+    payload = copy.deepcopy(load("kis-order-history.json"))
+    payload["output"][0].update(
+        ord_dt="20261016", ord_tmd="024824", dmst_ord_dt="20261017", thco_ord_tmd="024824"
+    )
+    session = account_session()
+    session.queue(HISTORY, FakeResponse(payload))
+    connector, _ = await initialized_client(session)
+
+    (order,) = await connector.get_orders("SPY")
+
+    assert order.updated_at == datetime(2026, 10, 16, 17, 48, 24, tzinfo=UTC)
+
+
+async def test_a_fill_is_placed_by_its_korean_date_when_the_row_states_one() -> None:
+    # The fill history states the Korean date beside the New York one. Read
+    # first, it places the order without assuming what ord_dt counts: here a
+    # row whose ord_dt is not the New York calendar date of the instant.
+    payload = copy.deepcopy(load("kis-order-history.json"))
+    payload["output"][0].update(
+        ord_dt="20261019", ord_tmd="000000", dmst_ord_dt="20261017", thco_ord_tmd="103000"
+    )
+    session = account_session()
+    session.queue(HISTORY, FakeResponse(payload))
+    connector, _ = await initialized_client(session)
+
+    (order,) = await connector.get_orders("SPY")
+
+    assert order.updated_at == datetime(2026, 10, 17, 1, 30, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("ord_dt", "ord_tmd", "expected"),
+    [
+        # The fill after Korean midnight, without its Korean date.
+        ("20261016", "024824", datetime(2026, 10, 16, 17, 48, 24, tzinfo=UTC)),
+        # Winter (EST, Korea 14 hours ahead): 23:59 and 00:00 in Seoul fall on
+        # either side of Korean midnight and on the same New York date.
+        ("20261210", "235900", datetime(2026, 12, 10, 14, 59, tzinfo=UTC)),
+        ("20261210", "000000", datetime(2026, 12, 10, 15, 0, tzinfo=UTC)),
+        # A post-market fill at 19:59 in New York is 09:59 the next day in Seoul.
+        ("20261210", "095900", datetime(2026, 12, 11, 0, 59, tzinfo=UTC)),
+        # 13:30 in Seoul sits on the line between the two Korean dates, and the
+        # line moves with New York's offset: 00:30 New York in summer, the
+        # previous evening's 23:30 in winter.
+        ("20260715", "133000", datetime(2026, 7, 15, 4, 30, tzinfo=UTC)),
+        ("20261210", "133000", datetime(2026, 12, 11, 4, 30, tzinfo=UTC)),
+        # The Sunday New York leaves daylight time reads both 00:30 EDT and
+        # 23:30 EST as 13:30 in Seoul; the earlier is taken.
+        ("20261101", "133000", datetime(2026, 11, 1, 4, 30, tzinfo=UTC)),
+    ],
+)
+async def test_without_its_korean_date_an_order_lands_on_the_new_york_date_it_states(
+    ord_dt: str, ord_tmd: str, expected: datetime
+) -> None:
+    payload = copy.deepcopy(load("kis-order-history.json"))
+    payload["output"][0].update(ord_dt=ord_dt, ord_tmd=ord_tmd)
+    for korean in ("dmst_ord_dt", "thco_ord_tmd"):
+        payload["output"][0].pop(korean)
+    session = account_session()
+    session.queue(HISTORY, FakeResponse(payload))
+    connector, _ = await initialized_client(session)
+
+    (order,) = await connector.get_orders("SPY")
+
+    assert order.updated_at == expected
+
+
+async def test_a_zero_filled_korean_date_is_read_as_no_korean_date() -> None:
+    payload = copy.deepcopy(load("kis-order-history.json"))
+    payload["output"][0].update(
+        ord_dt="20261016", ord_tmd="024824", dmst_ord_dt="00000000", thco_ord_tmd="000000"
+    )
+    session = account_session()
+    session.queue(HISTORY, FakeResponse(payload))
+    connector, _ = await initialized_client(session)
+
+    (order,) = await connector.get_orders("SPY")
+
+    assert order.updated_at == datetime(2026, 10, 16, 17, 48, 24, tzinfo=UTC)
 
 
 async def test_a_partly_filled_order_is_not_reported_as_complete() -> None:

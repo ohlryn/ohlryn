@@ -95,7 +95,8 @@ logger = logging.getLogger(__name__)
 #: Every candle timestamp KIS reports for a US instrument is local exchange
 #: time, and every window this connector sends is converted into it.
 ET = ZoneInfo("America/New_York")
-#: The clock KIS stamps an order's ``ord_dt``/``ord_tmd`` in; see `_order_time`.
+#: The clock KIS states an order's ``ord_tmd`` in; ``ord_dt`` is the New York
+#: date. See `_order_time`.
 KST = ZoneInfo("Asia/Seoul")
 
 _REAL_URL: Final = "https://openapi.koreainvestment.com:9443"
@@ -302,23 +303,48 @@ def _order_side(row: Mapping[str, Any]) -> OrderSide:
 
 
 def _order_time(row: Mapping[str, Any], *, order_id: str) -> datetime:
-    """``ord_dt`` and ``ord_tmd`` as an aware UTC instant.
+    """When KIS says an order was placed, as an aware UTC instant.
 
-    KIS states these in Korean time, not the market's. Measured on a live
-    account on 2026-10-15: a fill at 09:35:39 in New York came back as
-    ``ord_dt`` 20261015, ``ord_tmd`` 223539 -- the same values as the
-    ``dmst_ord_dt`` and ``thco_ord_tmd`` beside it. Read as New York time it
-    landed thirteen hours late, on the next day.
+    ``ord_tmd`` is Korean time, but ``ord_dt`` is the New York date the order
+    was placed on. Measured on a live account: a fill at 09:35:39 in New York
+    on 2026-10-15 came back as ``ord_dt`` 20261015, ``ord_tmd`` 223539, and one
+    at 13:48:24 on 2026-10-16 as ``ord_dt`` 20261016, ``ord_tmd`` 024824. Read
+    together as Korean time, every order placed after Korean midnight -- 11:00
+    in an EDT New York session -- landed a day early.
+
+    The fill history also states the Korean date and time (``dmst_ord_dt``,
+    ``thco_ord_tmd``; 20261017 and 024824 for the second fill), which name the
+    instant outright and are read first. A row without them -- the open-order
+    inquiry documents neither -- is placed from ``ord_dt``: the Korean time
+    names one instant on each of two Korean dates, and the one on the New York
+    date ``ord_dt`` states is taken. On the Sunday New York leaves daylight
+    time, its 00:00 and 23:00 hours both read as 13:xx on that date, and the
+    earlier is taken.
 
     A row that carries no timestamp raises. Substituting the host clock would
     report the moment this process looked as the moment the venue acted, and
     the two are only ever compared when they differ.
     """
 
+    korean = (
+        f"{str(row.get('dmst_ord_dt') or '').strip()}{str(row.get('thco_ord_tmd') or '').strip()}"
+    )
+    # A blank or zero-filled Korean date is no date, so the row is placed from
+    # ``ord_dt`` like one that never carried it.
+    if len(korean) == 14 and korean.isdigit() and int(korean[:8]) > 0:
+        return datetime.strptime(korean, "%Y%m%d%H%M%S").replace(tzinfo=KST).astimezone(UTC)
     stamp = f"{str(row.get('ord_dt') or '').strip()}{str(row.get('ord_tmd') or '').strip()}"
     if len(stamp) != 14 or not stamp.isdigit():
         raise ValueError(f"KIS order {order_id} carries no usable order timestamp")
-    return datetime.strptime(stamp, "%Y%m%d%H%M%S").replace(tzinfo=KST).astimezone(UTC)
+    local = datetime.strptime(stamp, "%Y%m%d%H%M%S")
+    for korean_day in (local, local + timedelta(days=1)):
+        instant = korean_day.replace(tzinfo=KST)
+        if instant.astimezone(ET).date() == local.date():
+            return instant.astimezone(UTC)
+    # Only 13:xx on the Sunday New York enters daylight time reaches here: that
+    # New York date is 23 hours long and holds no instant at 13:xx in Seoul, so
+    # no order placed on it can state one.
+    raise ValueError(f"KIS order {order_id} states a time its New York date never had")
 
 
 class KisUsStockClient(IExchange):
@@ -1525,8 +1551,9 @@ class KisUsStockClient(IExchange):
         params = {
             **self._account_fields(),
             "PDNO": everything,
-            # Both dates are the exchange's own. The rows' timestamps are not:
-            # they come back in Korean time (see `_order_time`).
+            # Both dates are the exchange's own, as is each row's ``ord_dt``.
+            # The rows' clock times are not: they come back in Korean time
+            # (see `_order_time`).
             "ORD_STRT_DT": start.strftime("%Y%m%d"),
             "ORD_END_DT": end.strftime("%Y%m%d"),
             "SLL_BUY_DVSN": "00",
