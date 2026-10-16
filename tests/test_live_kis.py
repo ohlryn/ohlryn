@@ -11,7 +11,9 @@ import copy
 import stat
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
+import pandas as pd
 import pytest
 from _clocks import InstantClock
 from _execution_doubles import MemoryRepository, NullEventSink
@@ -26,6 +28,12 @@ from _kis_fixtures import (
     refusal,
 )
 
+from ohlryn.application.live.driven_services import VenueCandleSource
+from ohlryn.application.live.stored_candles import LocalCandleStore
+from ohlryn.backtest.engine.data import resolve_data_file
+from ohlryn.backtest.engine.market import MarketType
+from ohlryn.calendar import CalendarId, get_calendar
+from ohlryn.data.providers import LiveCandleProvider
 from ohlryn.live import (
     AmbiguousOrderSubmission,
     BinanceFuturesClient,
@@ -1393,11 +1401,102 @@ async def test_daily_candles_are_ascending_utc_on_the_session_date() -> None:
 
     assert list(frame.columns) == ["date", "open", "high", "low", "close", "volume"]
     assert [stamp.isoformat() for stamp in frame["date"]] == [
-        "2026-07-16T04:00:00+00:00",
-        "2026-07-17T04:00:00+00:00",
-        "2026-07-20T04:00:00+00:00",
+        "2026-07-16T00:00:00+00:00",
+        "2026-07-17T00:00:00+00:00",
+        "2026-07-20T00:00:00+00:00",
     ]
     assert frame["close"].tolist() == [500.30, 499.50, 500.70]
+
+
+@pytest.mark.parametrize(
+    "sessions",
+    [
+        # New York leaves daylight time on 2025-11-02 and enters it on 2026-03-08.
+        ("20251030", "20251031", "20251103", "20251104"),
+        ("20260305", "20260306", "20260309", "20260310"),
+    ],
+)
+async def test_daily_candles_stay_on_utc_midnight_across_a_daylight_saving_change(
+    sessions: tuple[str, ...],
+) -> None:
+    # Stamped at New York midnight, the bars on either side of the change sat
+    # an hour off each other's day grid -- 04:00 UTC before it, 05:00 after it
+    # in the autumn -- and a window read across the autumn change failed the
+    # contiguity check. The session date the venue states has no clock in it.
+    payload = copy.deepcopy(load("kis-daily-price.json"))
+    template = payload["output2"][0]
+    payload["output2"] = [{**template, "xymd": day} for day in reversed(sessions)]
+    session = account_session()
+    session.always(DAILY, FakeResponse(payload))
+    connector, _ = await initialized_client(session)
+    last = datetime.strptime(sessions[-1], "%Y%m%d").replace(tzinfo=UTC)
+    source = VenueCandleSource(
+        connector,
+        limits={timedelta(days=1): len(sessions)},
+        labels={timedelta(days=1): "1d"},
+        calendar=get_calendar(CalendarId.NYSE_RTH),
+        clock=lambda: last + timedelta(days=1, hours=1),
+    )
+
+    frame = await source.fetch_candles("SPY", timedelta(days=1))
+
+    assert frame is not None
+    assert [
+        stamp.strftime("%Y%m%d %H:%M") for stamp in pd.to_datetime(frame.open_time, utc=True)
+    ] == [f"{day} 00:00" for day in sessions]
+
+
+async def test_daily_candles_continue_the_stored_history_they_are_merged_onto(
+    tmp_path: Path,
+) -> None:
+    # A live run seeds its daily series from the store, whose bars open at UTC
+    # midnight, and merges the venue's newer bars onto it by open time. A KIS
+    # bar stamped anywhere else is a second interval for a session the store
+    # already holds, and the merge refuses the overlap -- which failed the
+    # first daily decision of a KIS rehearsal that had to read past its seed.
+    path = resolve_data_file(
+        "SPY", "1d", data_dir=tmp_path, exchange="us", market_type=MarketType.STOCK
+    )
+    path.parent.mkdir(parents=True)
+    stored = pd.date_range("2026-07-13", "2026-07-16", freq="D", tz="UTC")
+    pd.DataFrame(
+        {
+            "date": stored,
+            "open": 500.0,
+            "high": 501.0,
+            "low": 499.0,
+            "close": 500.0,
+            "volume": 1.0,
+            "adjusted_close": 500.0,
+        }
+    ).to_parquet(path)
+    session = account_session()
+    session.always(DAILY, FakeResponse(load("kis-daily-price.json")))
+    connector, _ = await initialized_client(session)
+    now = {"value": datetime(2026, 7, 17, 1, tzinfo=UTC)}
+    source = VenueCandleSource(
+        connector,
+        limits={timedelta(days=1): 4},
+        labels={timedelta(days=1): "1d"},
+        calendar=get_calendar(CalendarId.NYSE_RTH),
+        clock=lambda: now["value"],
+        store=LocalCandleStore(tmp_path, "us", MarketType.STOCK),
+    )
+    provider = LiveCandleProvider(source, clock=lambda: now["value"])
+
+    await provider.refresh("SPY", timedelta(days=1))
+    now["value"] = datetime(2026, 7, 21, 1, tzinfo=UTC)
+    held = await provider.refresh("SPY", timedelta(days=1))
+
+    assert held is not None
+    assert [str(day.date()) for day in pd.to_datetime(held.open_time, utc=True)] == [
+        "2026-07-13",
+        "2026-07-14",
+        "2026-07-15",
+        "2026-07-16",
+        "2026-07-17",
+        "2026-07-20",
+    ]
 
 
 @pytest.mark.parametrize(("adjusted", "modp"), [(True, "1"), (False, "0")])
@@ -1518,9 +1617,9 @@ async def test_daily_pages_are_also_asked_from_the_bar_they_stopped_on() -> None
     session.queue(DAILY, FakeResponse(first), FakeResponse(second))
     connector, fake = await initialized_client(session)
 
-    # A daily bar is stamped at exchange midnight, which is 04:00 UTC in EDT.
+    # A daily bar is stamped at UTC midnight of its session.
     frame = await connector.fetch_ohlcv(
-        "SPY", "1d", limit=10, since=datetime(2026, 7, 15, 4, tzinfo=UTC)
+        "SPY", "1d", limit=10, since=datetime(2026, 7, 15, tzinfo=UTC)
     )
 
     # Asked from 2026-07-16, the oldest bar the first page carried, rather than

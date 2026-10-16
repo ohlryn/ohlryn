@@ -168,8 +168,8 @@ async def test_daily_history_reads_the_price_that_traded_or_the_adjusted_one(
 
     assert [request["params"]["MODP"] for request in fake.requests] == [modp]
     assert [bar["date"].isoformat() for bar in bars][:2] == [
-        "2024-06-06T04:00:00+00:00",
-        "2024-06-07T04:00:00+00:00",
+        "2024-06-06T00:00:00+00:00",
+        "2024-06-07T00:00:00+00:00",
     ]
     # The 10:1 split took effect on 2024-06-10.
     closes = {bar["date"].date().isoformat(): bar["close"] for bar in bars}

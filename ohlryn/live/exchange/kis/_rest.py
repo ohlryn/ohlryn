@@ -1341,7 +1341,7 @@ class KisUsStockClient(IExchange):
             # a window is invisible to a check on the window's oldest bar.
             # Re-asking from the boundary costs one repeated bar, which the
             # timestamp-keyed collection drops.
-            next_cursor = min(page).astimezone(ET).date()
+            next_cursor = min(page).date()
             if cursor is not None and next_cursor >= cursor:
                 # The venue answered the same window again; another identical
                 # request would loop rather than reach further back.
@@ -2080,19 +2080,21 @@ def _reserved_cash(rows: Sequence[Mapping[str, Any]]) -> float:
 
 
 def _daily_candle(row: Mapping[str, Any]) -> dict[str, Any] | None:
-    """One daily bar, stamped at exchange midnight on the session it covers.
+    """One daily bar, stamped at UTC midnight of the session it covers.
 
     KIS states a daily bar's date and no time, so there is no venue timestamp
-    to report. Midnight in the exchange's own zone is a normalization of the
-    date the venue did state rather than a session open this host invented,
-    and it lands every bar on the session it belongs to in UTC.
+    to report. UTC midnight of that date is how a stored daily bar is stamped,
+    and a live run merges this bar onto that stored history by open time. A
+    bar stamped at New York midnight instead (04:00 UTC) lands four hours off
+    the stored one for the same session, and the merged frame holds two daily
+    intervals that overlap.
     """
 
     day = str(row.get("xymd") or "").strip()
     if len(day) != 8 or not day.isdigit():
         return None
     return {
-        "date": datetime.strptime(day, "%Y%m%d").replace(tzinfo=ET).astimezone(UTC),
+        "date": datetime.strptime(day, "%Y%m%d").replace(tzinfo=UTC),
         "open": _float(row.get("open")),
         "high": _float(row.get("high")),
         "low": _float(row.get("low")),

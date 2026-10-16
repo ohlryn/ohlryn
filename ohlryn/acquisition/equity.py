@@ -118,8 +118,8 @@ def _day(value: date) -> pd.Timestamp:
 def _session(stamp: datetime) -> date:
     """The session a broker's daily bar belongs to.
 
-    Stamped at exchange midnight (04:00 or 05:00 UTC), it falls on the UTC date
-    of its session, which is the date the stored files stamp at UTC midnight.
+    Stamped at UTC midnight of its session, as the stored files stamp it, so
+    its UTC date is that session.
     """
 
     if stamp.tzinfo is None or stamp.utcoffset() is None:
