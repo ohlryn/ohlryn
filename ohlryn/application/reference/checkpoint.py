@@ -7,8 +7,9 @@ machinery with nothing Vector-specific in it.
 
 A refresh resumes from the previous generation's checkpoint and publishes
 what it ran; it does not rerun anything to check itself. Whether a strategy's
-resume reproduces a full run is established when its candidate is built
-(``ohlryn.application.live.build_candidate``), not here.
+resume reproduces a full run is for tests to establish -- the engine's own,
+and a strategy project's through ``ohlryn candidate-resume-check`` on fixed
+data -- not here, and not when a candidate is built.
 
 A strategy without its own checkpoint can still skip most of the replay: a
 refresh restarts from the flat point the previous one recorded and keeps what

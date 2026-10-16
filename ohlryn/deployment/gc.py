@@ -110,10 +110,16 @@ def _entry_names(directory: Path) -> list[str]:
     return sorted(path.name for path in directory.iterdir() if not _is_transient(path))
 
 
-def _plan(root: Path, *, now: float, min_age_seconds: float) -> dict[str, Any]:
+def _plan(
+    root: Path,
+    *,
+    now: float,
+    min_age_seconds: float,
+    protected_capsules: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """Read-only classification; the caller must already hold the root lock."""
 
-    protected_capsules = protected_capsule_digests(root)
+    protected_capsules = protected_capsules | protected_capsule_digests(root)
     protected_wheels: set[str] = set()
     protected_dependency_keys: set[str] = set()
     removable_releases: list[str] = []
@@ -215,7 +221,12 @@ def _clear_orphaned_trash(directory: Path) -> None:
             shutil.rmtree(path)
 
 
-def collect(root: Path, *, min_age_seconds: float = _DEFAULT_MIN_AGE_SECONDS) -> dict[str, Any]:
+def collect(
+    root: Path,
+    *,
+    min_age_seconds: float = _DEFAULT_MIN_AGE_SECONDS,
+    protected_capsules: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
     """Exactly what garbage collection would remove, and defer, and why.
 
     Removes no release, wheel or dependency layer. It is not a dry run in the
@@ -225,14 +236,26 @@ def collect(root: Path, *, min_age_seconds: float = _DEFAULT_MIN_AGE_SECONDS) ->
     at the wrong empty directory claims it. An operator or a scheduled job can
     call this to see the plan before ``collect_garbage`` acts on the
     identical one.
+
+    ``protected_capsules`` adds releases a caller keeps for its own reasons
+    to those the root's registry protects; a root with no registry, such as
+    the one local candidate builds run in, has only these.
     """
 
     with _root_lock(root):
-        return _plan(root, now=time.time(), min_age_seconds=min_age_seconds)
+        return _plan(
+            root,
+            now=time.time(),
+            min_age_seconds=min_age_seconds,
+            protected_capsules=protected_capsules,
+        )
 
 
 def collect_garbage(
-    root: Path, *, min_age_seconds: float = _DEFAULT_MIN_AGE_SECONDS
+    root: Path,
+    *,
+    min_age_seconds: float = _DEFAULT_MIN_AGE_SECONDS,
+    protected_capsules: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Remove exactly the layers ``collect`` would name as removable.
 
@@ -244,7 +267,12 @@ def collect_garbage(
     with _root_lock(root):
         for subdirectory in ("releases", "wheels", "dependencies"):
             _clear_orphaned_trash(root / subdirectory)
-        plan = _plan(root, now=time.time(), min_age_seconds=min_age_seconds)
+        plan = _plan(
+            root,
+            now=time.time(),
+            min_age_seconds=min_age_seconds,
+            protected_capsules=protected_capsules,
+        )
         for kind, subdirectory in (
             ("releases", "releases"),
             ("wheels", "wheels"),

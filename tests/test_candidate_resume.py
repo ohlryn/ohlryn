@@ -1,4 +1,4 @@
-"""A candidate build checks each strategy's resume against its full run, through the real engine."""
+"""The resume check compares each strategy's resume with its full run, through the real engine."""
 
 from __future__ import annotations
 
@@ -137,7 +137,7 @@ def test_a_daily_stock_strategy_resumes_from_a_session_close(tmp_path):
     ]
 
 
-def test_a_declared_history_shorter_than_the_indicators_fails_the_build(tmp_path):
+def test_a_declared_history_shorter_than_the_indicators_fails_the_check(tmp_path):
     # A 1500-candle average, resumed with 1000 candles of history.
     config, data = _candidate(
         tmp_path,

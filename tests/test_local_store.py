@@ -293,3 +293,84 @@ def test_deploy_ref_round_trips_and_is_overwritten_by_the_next_deploy(tmp_path: 
 
     local_store.write_deploy_ref(root, "bot-a", "b" * 64)
     assert local_store.read_deploy_refs(root) == {"bot-a": "b" * 64}
+
+
+def _verify_release(store: Path, capsule: dict, *, age_seconds: float) -> Path:
+    """A completed release, and the layers it needs, in the store's verify runtime."""
+
+    import os
+
+    from test_deployment_gc import _fake_layers_for
+    from test_deployment_registry import _fake_release
+
+    runtime = store.resolve() / "verify-runtime"
+    release = _fake_release(runtime, capsule)
+    (release / ".complete.json").write_bytes(b"{}")
+    stamp = (release / ".complete.json").stat().st_mtime - age_seconds
+    os.utime(release / ".complete.json", (stamp, stamp))
+    _fake_layers_for(runtime, capsule, age_seconds=age_seconds)
+    return release
+
+
+def test_prune_verify_runtime_keeps_only_what_kept_candidates_ran_in(tmp_path: Path) -> None:
+    from test_deployment_contract import capsule_fixture
+    from test_deployment_registry import _candidate, _variant_capsule
+
+    store = tmp_path / "store"
+    kept, dropped, fresh = capsule_fixture(), _variant_capsule(), _other_capsule()
+    candidate = _candidate(kept)
+    local_store.publish_candidate(store, candidate)
+    kept_release = _verify_release(store, kept, age_seconds=7200)
+    dropped_release = _verify_release(store, dropped, age_seconds=7200)
+    fresh_release = _verify_release(store, fresh, age_seconds=60)
+
+    plan = local_store.prune_verify_runtime(
+        store, keep_digests=frozenset({candidate["digest"], "f" * 64})
+    )
+
+    assert plan is not None
+    assert plan["releases"]["removable"] == [dropped["digest"]]
+    assert plan["wheels"]["removable"] == [dropped["engine"]["wheel"]["sha256"]]
+    assert kept_release.exists() and fresh_release.exists()
+    assert not dropped_release.exists()
+
+
+def test_prune_verify_runtime_leaves_a_root_a_build_is_using(tmp_path: Path) -> None:
+    from test_deployment_registry import _variant_capsule
+
+    store = tmp_path / "store"
+    release = _verify_release(store, _variant_capsule(), age_seconds=7200)
+
+    with local_store.using_verify_runtime(store) as runtime:
+        # Builds share it; only a prune is kept out, and it does not wait.
+        with local_store.using_verify_runtime(store) as again:
+            assert again == runtime == release.parent.parent
+        assert local_store.prune_verify_runtime(store, keep_digests=frozenset()) is None
+    assert release.exists()
+
+    plan = local_store.prune_verify_runtime(store, keep_digests=frozenset())
+    assert plan is not None and not release.exists()
+
+
+def test_prune_verify_runtime_creates_nothing_in_a_store_without_one(tmp_path: Path) -> None:
+    assert local_store.prune_verify_runtime(tmp_path / "store", keep_digests=frozenset()) == {}
+    assert not (tmp_path / "store").exists()
+
+
+def test_the_verify_runtime_is_canonical_under_a_symlinked_store(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "link").symlink_to(tmp_path / "real")
+
+    with local_store.using_verify_runtime(tmp_path / "link") as runtime:
+        assert runtime == (tmp_path / "real").resolve() / "verify-runtime"
+
+
+def _other_capsule() -> dict:
+    from test_deployment_contract import capsule_fixture
+
+    unsealed = {key: value for key, value in capsule_fixture().items() if key != "digest"}
+    unsealed["engine"] = {
+        **unsealed["engine"],
+        "wheel": {"path": "engine/ohlryn.whl", "sha256": "8" * 64},
+    }
+    return seal(unsealed)

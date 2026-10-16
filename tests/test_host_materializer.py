@@ -185,6 +185,32 @@ def test_warm_install_and_engine_only_update_reuse_dependencies(tmp_path):
         assert subprocess.check_output([result["ohlryn"]], text=True).strip() == label
 
 
+def test_builds_materializing_into_one_root_at_once_share_its_environment(tmp_path):
+    """Two candidate builds can start together against the store's one verify
+    runtime: the root lock lets one install while the other waits, then reuses."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from ohlryn.deployment import materialize_capsule
+
+    capsules = [capsule(tmp_path, "first"), capsule(tmp_path, "second")]
+    root = tmp_path / "runtime"
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(
+            pool.map(
+                lambda built: materialize_capsule(
+                    built[0], root, expected_digest=built[1]["digest"]
+                ),
+                capsules,
+            )
+        )
+
+    assert results[0]["dependency_environment"] == results[1]["dependency_environment"]
+    assert sorted(result["dependency_cache_hit"] for result in results) == [False, True]
+    assert len(list((root / "dependencies").iterdir())) == 1
+    for result, label in zip(results, ["first", "second"], strict=True):
+        assert subprocess.check_output([result["ohlryn"]], text=True).strip() == label
+
+
 def test_a_root_and_release_written_with_old_format_versions_keep_working(tmp_path):
     """서버의 runtime root에는 schema_version을 품은 owner marker와 receipt가 이미 있다.
 

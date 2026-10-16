@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 
+from test_deployment_contract import capsule_fixture
 from test_deployment_registry import _candidate, _fake_release, _variant_capsule
 
 from ohlryn.deployment import activate, collect, collect_garbage, prepare
@@ -260,3 +261,25 @@ def test_collect_garbage_is_computed_and_acted_on_under_one_lock(tmp_path: Path)
 
     assert first["releases"]["removable"] == [capsule["digest"]]
     assert second["releases"]["removable"] == []  # already gone, nothing left to remove
+
+
+def test_collect_garbage_keeps_a_release_its_caller_protects_without_a_registry(
+    tmp_path: Path,
+) -> None:
+    kept, dropped = _variant_capsule(), capsule_fixture()
+    for capsule in (kept, dropped):
+        release = _fake_release(tmp_path, capsule)
+        (release / ".complete.json").write_bytes(b"{}")
+        os.utime(release / ".complete.json", (0, 0))
+        _fake_layers_for(tmp_path, capsule, age_seconds=_OLD)
+
+    removed = collect_garbage(
+        tmp_path, min_age_seconds=3600, protected_capsules=frozenset({kept["digest"]})
+    )
+
+    assert removed["releases"]["removable"] == [dropped["digest"]]
+    assert (tmp_path / "releases" / kept["digest"]).exists()
+    assert (tmp_path / "wheels" / kept["engine"]["wheel"]["sha256"]).exists()
+    assert not (tmp_path / "wheels" / dropped["engine"]["wheel"]["sha256"]).exists()
+    # The two share one dependency closure, which the kept release still needs.
+    assert (tmp_path / "dependencies" / _dependency_key(kept)).exists()

@@ -332,7 +332,8 @@ falls back to full when they differ (`strategy_start_revision:...`). State that
 must carry from bar to bar therefore belongs in the repository (`set_kv`),
 which the checkpoint carries, or in a portfolio decision's `state`. State kept
 outside the strategy object, such as a module global, is not seen; the
-candidate build's resume check is what catches a continuation it changed. A
+resume check (`ohlryn candidate-resume-check`) is what catches a continuation
+it changed. A
 strategy still declaring the retired `checkpoint_state_version`,
 `export_backtest_state()` or `restore_backtest_state()` is refused at preflight.
 Indicator and trend computation must be deterministic, causal and free of
@@ -386,11 +387,14 @@ a rolling sum, by more for an average the declared history does not reach.
 Resume does not compare what the strategies computed, so the first kind never
 sends a run full, and the second continues too and can trade differently. A
 declared history long enough for the indicators is the strategy's to state;
-`ohlryn build-candidate` checks it for every strategy before a candidate
-deploys (`ohlryn candidate-resume-check`): each runs full on the candidate's
-frozen data, also checkpointing a day before the end, and a resume from there
-must reproduce its trades, equity and continuation exactly, or the build fails.
-A strategy that makes no checkpoint is reported as skipped.
+`ohlryn candidate-resume-check` checks it for every strategy in a document:
+each runs full on the given data, also checkpointing a day before the end, and
+a resume from there must reproduce its trades, equity and continuation
+exactly, or the check fails. A strategy that makes no checkpoint is reported as
+skipped. `ohlryn build-candidate` does not run it. A strategy project runs it
+in its own tests, on fixed data, for each strategy that checkpoints, so a
+change that breaks a resume fails there; a difference only real data shows,
+such as a hole or an indicator's last bits, is not checked before deployment.
 
 Raw prefix validation is separate: scan one series at a time, validate the
 entire old raw digest, then retain only the needed window for runtime reads.

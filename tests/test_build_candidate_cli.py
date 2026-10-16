@@ -359,16 +359,3 @@ def test_installed_provider_refuses_an_import_hook_editable_install(
         build_candidate_for_bot(bot, server=None, backend="rust")
 
     assert not store.exists()
-
-
-def test_a_strategy_the_resume_check_could_not_reach_is_named_by_its_cause() -> None:
-    from ohlryn.application.live.build_candidate import _declined_because
-
-    assert _declined_because("strategy_state_mutated:grid._entry_plan_cache") == (
-        "strategy_state_mutated"
-    )
-    assert (
-        _declined_because('checkpoint_declined:internal_candle_gap:["BNX/USDT:USDT","x","1d"]')
-        == "internal_candle_gap"
-    )
-    assert _declined_because("fresh") == "fresh"

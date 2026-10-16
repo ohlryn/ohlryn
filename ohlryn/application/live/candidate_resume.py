@@ -1,12 +1,13 @@
-"""Check, before a candidate deploys, that each strategy's resume ends as its full run.
+"""Check that each strategy's resume ends as its full run.
 
 A reference refresh resumes from the previous one's checkpoint and publishes
 what it ran, with nothing rerun to check it. The checkpoint pins the inputs,
 not what the strategies computed from them: an indicator that remembers more
 than the strategy's declared history reaches a different value when resumed,
-and its trades can follow. This is where that is caught, once per build: each
-strategy runs full on the candidate's frozen data, also checkpointing a day
-before the end, and a resume from there must reproduce the full run exactly.
+and its trades can follow. This is where that is caught: each strategy runs
+full on the given data, also checkpointing a day before the end, and a resume
+from there must reproduce the full run exactly. ``build-candidate`` does not
+run it; a strategy project's tests do, on fixed data, when its code changes.
 """
 
 from __future__ import annotations

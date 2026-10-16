@@ -295,8 +295,8 @@ data-view clock, portfolio target cache)은 제외한다. cursor에서 다시 di
 직후 digest를 checkpoint의 것과 비교해 다르면 full로 돌아간다
 (`strategy_start_revision:...`). 따라서 봉에서 봉으로 이어져야 하는 상태는 checkpoint가
 담는 repository(`set_kv`)나 portfolio decision의 `state`에 둔다. module global처럼 전략
-객체 밖의 상태는 보지 못하며, 그것이 바꾼 continuation은 후보 빌드의 resume 검사가
-잡는다. 퇴역한 `checkpoint_state_version`, `export_backtest_state()`,
+객체 밖의 상태는 보지 못하며, 그것이 바꾼 continuation은 resume 검사
+(`ohlryn candidate-resume-check`)가 잡는다. 퇴역한 `checkpoint_state_version`, `export_backtest_state()`,
 `restore_backtest_state()`를 아직 선언한 전략은 preflight에서 거부한다. indicator/trend
 계산은 결정적이며 미래 데이터·외부 부작용에 의존하지 않아야 하고, resume 준비 중
 executor/repository 접근은 막는다. engine 소유 grid, data-view clock, repository,
@@ -336,11 +336,14 @@ budget을 받는다. 기존 row label과 전역 event ordinal을 유지하며 wa
 기억보다 짧으면 cursor에서 full 실행과 값이 달라진다. rolling 합은 끝자리만, 선언한
 이력이 닿지 않는 평균은 그보다 크게 달라진다. Resume은 전략이 계산한 값을 비교하지
 않으므로 앞의 경우는 full로 떨어지지 않고, 뒤의 경우도 그대로 이어 가 거래가 달라질 수
-있다. 지표가 읽는 만큼의 이력을 선언하는 것은 전략의 몫이다. `ohlryn build-candidate`는
-후보를 배포하기 전에 모든 전략에서 이를 검사한다(`ohlryn candidate-resume-check`).
-전략마다 후보의 고정 데이터로 full 실행하며 하루 전 checkpoint를 남기고, 거기서
-resume한 거래·equity·continuation이 정확히 같아야 하며 다르면 빌드가 실패한다.
-checkpoint를 만들지 않는 전략은 건너뛴 것으로 보고한다.
+있다. 지표가 읽는 만큼의 이력을 선언하는 것은 전략의 몫이다.
+`ohlryn candidate-resume-check`는 문서의 모든 전략에서 이를 검사한다. 전략마다 주어진
+데이터로 full 실행하며 하루 전 checkpoint를 남기고, 거기서 resume한
+거래·equity·continuation이 정확히 같아야 하며 다르면 검사가 실패한다. checkpoint를
+만들지 않는 전략은 건너뛴 것으로 보고한다. `ohlryn build-candidate`는 이 검사를
+실행하지 않는다. 전략 프로젝트가 자기 테스트에서 checkpoint를 쓰는 전략마다 고정
+데이터로 실행하므로 resume을 깨는 변경은 거기서 실패한다. 공백이나 지표 끝자리처럼
+실제 데이터에서만 드러나는 차이는 배포 전에 검사하지 않는다.
 
 Raw prefix 검증은 별도다. Series를 하나씩 읽어 기존 raw 전체 digest를 검증한 뒤
 runtime에 필요한 window만 남긴다. calendar·공백 검사는 resume이 읽는 window에만

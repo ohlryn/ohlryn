@@ -602,8 +602,10 @@ def build_parser() -> argparse.ArgumentParser:
             "the full raw run artifact (trades/equity/costs) for any "
             "published candidate that no local deployment ref or remote registry "
             "keeps active, pending, or retained. Each candidate's small summary is "
-            "kept regardless -- only the heavy artifact is removed. Explicit "
-            "only: nothing in this codebase runs this automatically."
+            "kept regardless -- only the heavy artifact is removed. Also removes "
+            "the releases and environments under the store's verify-runtime that "
+            "no kept candidate's local run used. Explicit only: nothing in this "
+            "codebase runs this automatically."
         ),
     )
     prune_candidates.add_argument("--deploy", dest="manifest", type=Path, help=_DEPLOY_HELP)
@@ -3086,6 +3088,17 @@ def run_prune_candidates_command(args: argparse.Namespace) -> int:
         for digest, reason in result.failed:
             print(f"prune-candidates error: {digest} under {root}: {reason}", file=sys.stderr)
             exit_code = 1
+        try:
+            runtime = local_store.prune_verify_runtime(root, keep_digests=frozenset(keep_digests))
+        except (OSError, ValueError) as exc:
+            print(f"prune-candidates error: {root}'s verify runtime: {exc}", file=sys.stderr)
+            exit_code = 1
+            continue
+        if runtime is None:
+            print(f"verify runtime under {root} is in use by a build; left as it is")
+        for kind in ("releases", "wheels", "dependencies"):
+            for name in (runtime or {}).get(kind, {}).get("removable", ()):
+                print(f"pruned verify runtime {kind[:-1]} {name} under {root}")
     return exit_code
 
 

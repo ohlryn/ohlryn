@@ -2,10 +2,12 @@
 
 Unlike ``registry.py`` (the remote managed root: mutable pending/active/
 retained pointers, flock-protected, written by whatever host materializes a
-release), this store has exactly one writer -- the operator's own machine,
-one ``ohlryn build-candidate`` invocation at a time -- and holds nothing
-mutable. Every object is named by its own digest and never rewritten, so no
-locking is needed here; adding it would be weight this model does not carry.
+release), this store has exactly one writer -- the operator's own machine --
+and holds nothing mutable. Every object is named by its own digest and never
+rewritten, so no locking is needed for it; adding it would be weight this
+model does not carry. The one exception is ``verify-runtime/``: a managed
+runtime root, which keeps its own lock, and which builds hold shared
+(``verify-runtime.lock``) while a prune of it waits for none of them.
 
 Layout under one ``root``::
 
@@ -16,18 +18,24 @@ Layout under one ``root``::
     runs/<candidate-digest>/inputs.json    prepared market-data identity, kept forever
     runs/<candidate-digest>/artifact/      the full raw run artifact, kept only
                                             while something still references it
+    verify-runtime/                     the managed runtime root local runs execute
+                                            in, reused across builds (a cache)
 """
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
 import shutil
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from . import gc
 from .builder import EngineWheel
 from .contract import read_artifact, verify
 
@@ -36,6 +44,7 @@ __all__ = [
     "candidate_path",
     "capsule_directory",
     "prune_unreferenced_run_artifacts",
+    "prune_verify_runtime",
     "publish_candidate",
     "publish_capsule",
     "publish_engine_wheel",
@@ -51,6 +60,7 @@ __all__ = [
     "read_run_inputs",
     "run_artifact_directory",
     "run_summary_path",
+    "using_verify_runtime",
     "write_deploy_ref",
 ]
 
@@ -455,3 +465,63 @@ def prune_unreferenced_run_artifacts(root: Path, *, keep_digests: frozenset[str]
         else:
             pruned.append(entry.name)
     return PruneResult(pruned=tuple(pruned), failed=tuple(failed))
+
+
+_VERIFY_RUNTIME = "verify-runtime"
+
+
+def _verify_runtime_lock(root: Path):
+    root.mkdir(parents=True, exist_ok=True)
+    descriptor = os.open(
+        root / f"{_VERIFY_RUNTIME}.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+    )
+    return os.fdopen(descriptor, "w")
+
+
+@contextmanager
+def using_verify_runtime(root: Path) -> Iterator[Path]:
+    """The runtime root a candidate build materializes and runs in, held for it.
+
+    It outlives the build, so the next one with the same dependency closure
+    and engine reuses the environment instead of installing it again -- and
+    so the operating system has already seen its native libraries, which is
+    most of what a fresh environment's first run costs. Materializing into it
+    takes the root's own lock; what this holds, shared, is the promise that a
+    prune does not remove a release out from under a run still using it.
+    """
+
+    with _verify_runtime_lock(root) as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH)
+        # The host materializer accepts only a canonical root; the store's own
+        # path may name a symlink (/tmp on macOS) that resolves elsewhere.
+        yield root.resolve() / _VERIFY_RUNTIME
+
+
+def prune_verify_runtime(root: Path, *, keep_digests: frozenset[str]) -> dict[str, Any] | None:
+    """Remove what local runs installed that no kept candidate ran in.
+
+    A kept candidate keeps the release its local run executed in, and that
+    release keeps its environment and wheels; everything else goes, after the
+    same grace period a host's own collection allows. ``None`` when a build
+    is using the root: this does not wait for it.
+
+    Nothing deployed depends on this root -- it is a cache -- so a kept digest
+    with no readable candidate here protects nothing rather than refusing.
+    """
+
+    if not (root / _VERIFY_RUNTIME).is_dir():
+        return {}
+    with _verify_runtime_lock(root) as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return None
+        runtime = root.resolve() / _VERIFY_RUNTIME
+        protected: set[str] = set()
+        for candidate_digest in keep_digests:
+            try:
+                candidate = read_candidate(root, candidate_digest)
+            except (OSError, ValueError):
+                continue
+            protected.add(candidate["attestation"]["capsule_digest"])
+        return gc.collect_garbage(runtime, protected_capsules=frozenset(protected))

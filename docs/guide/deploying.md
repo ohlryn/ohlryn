@@ -65,10 +65,12 @@ checking existing local data, the local backtest, verifying the target
 environment, and sealing the candidate. The local input check downloads
 nothing, and the remote target's data check and refresh run only after the
 local backtest succeeds. The remote stage neither runs a backtest on the server
-nor changes a live bot. The local backtest stage also checks, with the Python
-engine the reference refresh runs, that each strategy resumed from a checkpoint
-a day before the end reproduces its full run; a strategy whose indicators read
-more history than it declares fails the build (`ohlryn candidate-resume-check`).
+nor changes a live bot. The build does not check checkpoint resumes; a
+strategy project's tests do that (`ohlryn candidate-resume-check`, see the
+backtest engine guide). The local backtest runs in the local candidate
+store's `verify-runtime/`, which later builds reuse: one whose dependency
+closure and engine an earlier build installed skips the install and the slow
+first start of a fresh environment.
 On a TTY, detailed progress and sub-command messages
 appear beneath the current stage and are cleared when it finishes; completed
 stages and their durations remain. With output redirected, stage starts and
@@ -572,6 +574,11 @@ pending, or retained:
 ```bash
 ohlryn prune-candidates --deploy deploy.toml
 ```
+
+The same command removes from `verify-runtime/` every release, engine wheel and
+dependency environment no kept candidate's local run used, once it is an hour
+old. While a build is using that root it is left as it is and the command says
+so.
 
 ## Keep references fresh
 
