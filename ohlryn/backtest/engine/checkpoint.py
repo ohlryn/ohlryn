@@ -1057,7 +1057,12 @@ class CheckpointSession:
             raise CheckpointError("data_or_indicator_revision")
         # A source considered ended before the old cursor may become active in
         # appended data. Its prior pair_inactive liquidation is then invalid.
-        for key, old in saved["evidence"]["candles"].items():
+        # A run that closes no ended pair has none to invalidate, and its
+        # timeline holds instants between a pair's candles -- a stock's session
+        # close, a funding settlement -- where a series whose next candle has
+        # not opened yet would read as ended.
+        candles = saved["evidence"]["candles"] if self.engine.closes_ended_pairs else {}
+        for key, old in candles.items():
             if self._larger_informative(key):
                 # Its covered prefix closes before the cursor by design, and a
                 # candle closing after it was never read; the digest above

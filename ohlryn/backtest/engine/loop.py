@@ -549,6 +549,16 @@ class Backtester:
         """Whether this run charges funding against the positions it holds open."""
         return self._apply_funding_fee
 
+    @property
+    def closes_ended_pairs(self) -> bool:
+        """Whether a pair whose candles end is closed at its last mark on the next step.
+
+        A run with no stock, no FX conversion and every strategy on its
+        instrument's calendar does; a strict-market run holds the position, as
+        no venue would close it for missing data.
+        """
+        return not self._strict_market_orders
+
     def funding_enabled_for(self, strategy_id: str) -> bool:
         """Whether one strategy accrues funding under its own cost model."""
 
@@ -1925,7 +1935,7 @@ class Backtester:
                         continue
                     if not cache.valid[key][ci]:
                         if (
-                            not self._strict_market_orders
+                            self.closes_ended_pairs
                             and ci > 0
                             and cache.valid[key][ci - 1]
                             and ci > last_valid_idx[key]

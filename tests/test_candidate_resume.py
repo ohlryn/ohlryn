@@ -70,6 +70,73 @@ def test_a_resume_a_day_before_the_end_reproduces_the_full_run(tmp_path):
     ]
 
 
+def test_a_daily_stock_strategy_resumes_from_a_session_close(tmp_path):
+    # A daily stock row is known at its session close, so the run timeline
+    # holds that close between two rows' open times, and the checkpoint a day
+    # before the end lands on it. The pair's next row opening after the cursor
+    # is no sign that the pair had ended.
+    data = tmp_path / "data"
+    days = pd.bdate_range("2025-01-02", periods=400, tz="UTC")
+    closes = [100.0 + 10.0 * math.sin(index / 6.0) for index in range(len(days))]
+    frame = pd.DataFrame(
+        {
+            "date": days,
+            "open": closes,
+            "high": [value * 1.01 for value in closes],
+            "low": [value * 0.99 for value in closes],
+            "close": closes,
+            "volume": 1000,
+            "adjusted_close": closes,
+        }
+    )
+    path = data / "stocks" / "us" / "1d" / "AAA.parquet"
+    path.parent.mkdir(parents=True)
+    frame.to_parquet(path)
+    workspace = tmp_path / "workspace"
+    shutil.copytree(_EXAMPLE / "workspace", workspace)
+    config = tmp_path / "bot.json"
+    config.write_text(
+        json.dumps(
+            {
+                "workspace": {"source": "external", "path": str(workspace)},
+                "account": {
+                    "settlement_currency": "USD",
+                    "initial_cash": 10000,
+                    "margin": {"policy": "cash"},
+                },
+                "execution_policy": {"event_order": "candle_event_order_v1"},
+                "cost_model": {"commission": 0.0, "slippage": 0.0, "funding": False},
+                "mark_policy": "position_worst",
+                "liquidation_policy": 0,
+                "data": {"exchange": "us"},
+                "strategies": [
+                    {
+                        "id": "stock-momentum",
+                        "class_name": "MomentumStrategy",
+                        "instruments": [
+                            {
+                                "id": "AAA",
+                                "currency": "AAA",
+                                "settlement_currency": "USD",
+                                "type": "spot",
+                            }
+                        ],
+                        "timeframe": "1d",
+                        "calendar": "nyse_rth",
+                        "required_history_bars": 40,
+                        "strategy_params": {"lookback": 20, "stake_amount": 100.0},
+                        "capital_weight": 1.0,
+                    }
+                ],
+            }
+        )
+    )
+
+    assert check_candidate_resume(config, data_dir=data) == [
+        {"strategy_id": "stock-momentum", "status": "matched", "resume_active_events": 2}
+    ]
+
+
 def test_a_declared_history_shorter_than_the_indicators_fails_the_build(tmp_path):
     # A 1500-candle average, resumed with 1000 candles of history.
     config, data = _candidate(
