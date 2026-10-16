@@ -146,18 +146,16 @@ def test_sealing_reads_actual_local_run_identity(tmp_path, monkeypatch):
         seal_candidate(document["capsule"], run, verification=wrong)
 
 
-@pytest.mark.parametrize("backend", [None, {"name": "test.native", "version": "1"}])
-@pytest.mark.parametrize("failure", [None, "missing", "manifest", "target", "wheel", "invalid"])
-def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure, backend):
-    """An external backend's run verifies live only through the same bound evidence."""
+def _sealed_live_run(tmp_path, monkeypatch, backend, native_class=None):
+    """A live-verifiable run whose manifest records `backend`, sealed as a candidate.
+
+    With `native_class`, the run attests the native-wrapped fingerprint of the
+    current source, as a native backend run does.
+    """
     import hashlib
     import json
 
     from test_live_order_gate import _authorized_composition
-
-    from ohlryn.application.live.config import load_live_run_config
-    from ohlryn.application.live.errors import LiveVerificationError
-    from ohlryn.application.live.verified import require_verified
 
     monkeypatch.setenv("OHLRYN_DEMO_API_KEY", "fixture-key")
     monkeypatch.setenv("OHLRYN_DEMO_SECRET_KEY", "fixture-secret")
@@ -177,6 +175,15 @@ def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure,
     manifest["spec_fingerprint"] = document["attestation"]["resolved_spec_fingerprint"]
     if backend is not None:
         manifest["backend"] = backend
+    if native_class is not None:
+        from ohlryn.backtest.engine.artifact import native_strategy_fingerprint
+
+        manifest["strategy_fingerprints"] = {
+            strategy_id: native_strategy_fingerprint(
+                backend["version"].partition("+")[2], native_class, source
+            )
+            for strategy_id, source in manifest["strategy_fingerprints"].items()
+        }
     path.write_text(json.dumps(manifest))
     run_files = {"manifest.json": hashlib.sha256(path.read_bytes()).hexdigest()}
     document["attestation"] = reseal(
@@ -186,6 +193,23 @@ def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure,
     evidence = run / "candidate.json"
     evidence.write_text(json.dumps(candidate))
     monkeypatch.setenv("OHLRYN_RUNTIME_CAPSULE_DIGEST", document["capsule"]["digest"])
+    return path, evidence
+
+
+_NATIVE_BACKEND = {"name": "test.rust", "version": "1+" + "ab" * 32}
+
+
+@pytest.mark.parametrize("backend", [None, _NATIVE_BACKEND])
+@pytest.mark.parametrize("failure", [None, "missing", "manifest", "target", "wheel", "invalid"])
+def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure, backend):
+    """A native backend's run verifies live only through the same bound evidence."""
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    path, evidence = _sealed_live_run(
+        tmp_path, monkeypatch, backend, native_class="Probe" if backend else None
+    )
     if failure == "missing":
         evidence.unlink()
     elif failure == "manifest":
@@ -202,3 +226,53 @@ def test_live_gate_requires_bound_local_evidence(tmp_path, monkeypatch, failure,
     else:
         with pytest.raises(LiveVerificationError):
             require_verified(config.strategies, config.workspace)
+
+
+def test_a_native_run_that_attested_other_source_is_refused_with_the_compared_value(
+    tmp_path, monkeypatch
+):
+    """The sealed candidate is intact, yet a run for different source still fails."""
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+    from ohlryn.backtest.engine.artifact import native_strategy_fingerprint
+
+    _sealed_live_run(tmp_path, monkeypatch, _NATIVE_BACKEND, native_class="Probe")
+    probe = tmp_path / "workspace" / "strategies" / "probe.py"
+    probe.write_text(probe.read_text(encoding="utf-8") + "\n# changed\n", encoding="utf-8")
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="bound to native implementation") as caught:
+        require_verified(config.strategies, config.workspace)
+    assert "ab" * 32 in str(caught.value)
+    assert native_strategy_fingerprint("ab" * 32, "Probe", "0" * 64) not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        {"name": "test.native", "version": "1+" + "ab" * 32},
+        {"name": "test.rust", "version": "1"},
+        "rust",
+    ],
+)
+def test_an_unrecognised_external_backend_is_refused_even_with_a_sealed_candidate(
+    tmp_path, monkeypatch, backend
+):
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.errors import LiveVerificationError
+    from ohlryn.application.live.verified import require_verified
+
+    _sealed_live_run(tmp_path, monkeypatch, backend)
+    config = load_live_run_config(tmp_path / "bot.jsonc")
+    with pytest.raises(LiveVerificationError, match="unrecognised external backend"):
+        require_verified(config.strategies, config.workspace)
+
+
+def test_native_implementation_digest_reads_only_rust_backends_with_a_digest():
+    from ohlryn.backtest.engine.artifact import native_implementation_digest
+
+    backend = {"name": "trading-strategies.rust", "version": "0.1.0+" + "cd" * 32}
+    assert native_implementation_digest(backend) == "cd" * 32
+    assert native_implementation_digest({"name": "a.rust", "version": "1"}) is None
+    assert native_implementation_digest({"name": "a.python", "version": "1+ab"}) is None
+    assert native_implementation_digest(None) is None

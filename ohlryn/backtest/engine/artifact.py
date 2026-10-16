@@ -464,6 +464,38 @@ def strategy_source_fingerprint(strategy_class: type) -> str:
     return digest.hexdigest()
 
 
+def native_strategy_fingerprint(
+    implementation_digest: str, class_name: str, source_fingerprint: str
+) -> str:
+    """What a native (Rust) backend run attests for one strategy.
+
+    The backend ran a port, so its run binds the Python source digest to the
+    implementation that executed it. Generation, live verification and report
+    restoration all derive the value here so they cannot drift apart. The format
+    is persisted in published runs and must not change.
+    """
+
+    return hashlib.sha256(
+        f"ohlryn.native.strategy.v1\0{implementation_digest}\0{class_name}\0"
+        f"{source_fingerprint}".encode()
+    ).hexdigest()
+
+
+def native_implementation_digest(backend: object) -> str | None:
+    """The implementation digest a manifest `backend` records, or None if not native.
+
+    A native backend is named `<name>.rust` and versioned `<version>+<digest>`.
+    """
+
+    if not isinstance(backend, dict):
+        return None
+    name, version = backend.get("name"), backend.get("version")
+    if not isinstance(name, str) or not name.endswith(".rust") or not isinstance(version, str):
+        return None
+    digest = version.partition("+")[2]
+    return digest or None
+
+
 def _attested_ancestors(cls: type) -> list[type]:
     """The classes a strategy was assembled from, down to the contract it implements.
 

@@ -347,7 +347,11 @@ class LegacyChartRestore:
         from datetime import datetime
 
         from ohlryn.backtest.backends import BacktestRequest
-        from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
+        from ohlryn.backtest.engine.artifact import (
+            native_implementation_digest,
+            native_strategy_fingerprint,
+            strategy_source_fingerprint,
+        )
         from ohlryn.backtest.engine.assembly import load_workspace_catalog
         from ohlryn.backtest.native_provider import NativeBackend
         from ohlryn.backtest.spec import BacktestSpec
@@ -355,19 +359,17 @@ class LegacyChartRestore:
         spec_doc = copy.deepcopy(self.manifest["spec"])
         layout = spec_doc["workspace"].get("layout", "nested")
         catalog = load_workspace_catalog(self.workspace, layout=layout)
-        backend = self.manifest.get("backend", {})
-        if not backend.get("name", "").endswith(".rust"):
+        impl = native_implementation_digest(self.manifest.get("backend"))
+        if impl is None:
             raise ValueError(
                 "Legacy Python helper/library versions were not recorded; "
                 "a newly recorded run is needed for exact indicators."
             )
-        impl = backend["version"].partition("+")[2]
         for strategy in spec_doc["strategies"]:
             cls = catalog.catalog.strategies[strategy["class_name"]]
-            declaration = strategy_source_fingerprint(cls)
-            expected = hashlib.sha256(
-                f"ohlryn.native.strategy.v1\0{impl}\0{strategy['class_name']}\0{declaration}".encode()
-            ).hexdigest()
+            expected = native_strategy_fingerprint(
+                impl, strategy["class_name"], strategy_source_fingerprint(cls)
+            )
             if expected != self.manifest["strategy_fingerprints"][strategy["id"]]:
                 raise ValueError(
                     "Strategy source differs from the original run; "

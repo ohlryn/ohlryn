@@ -40,7 +40,10 @@ from ohlryn.backtest.backends import (
     CandidateTrade,
     candidate_run_id,
 )
-from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
+from ohlryn.backtest.engine.artifact import (
+    native_strategy_fingerprint,
+    strategy_source_fingerprint,
+)
 from ohlryn.backtest.engine.assembly import (
     EngineAssemblyError,
     WorkspaceCatalog,
@@ -248,10 +251,11 @@ class NativeBackend:
             for run in native.assembled.strategy_runs
         }
         fingerprints = {
-            strategy.payload["id"]: hashlib.sha256(
-                f"ohlryn.native.strategy.v1\0{self._implementation_digest}\0"
-                f"{strategy.payload['class_name']}\0{declarations[strategy.payload['id']]}".encode()
-            ).hexdigest()
+            strategy.payload["id"]: native_strategy_fingerprint(
+                self._implementation_digest,
+                strategy.payload["class_name"],
+                declarations[strategy.payload["id"]],
+            )
             for strategy in spec.strategies
         }
         # The canonical publisher numbers positions by opening time (a stable sort of the

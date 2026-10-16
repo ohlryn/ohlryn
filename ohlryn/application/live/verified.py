@@ -225,10 +225,11 @@ def _require_match(
     fingerprints = resolve_fingerprints(
         shared, workspace, execution_policy, workspace_layout=workspace_layout
     )
-    if ran != fingerprints.source_only:
+    expected, basis = _expected_run_fingerprint(manifest, shared, fingerprints.source_only)
+    if ran != expected:
         raise LiveVerificationError(
             f"strategy {shared.strategy_id!r} was verified as {ran} and now resolves to "
-            f"{fingerprints.source_only}; it changed after the run that verified it, so "
+            f"{expected}{basis}; it changed after the run that verified it, so "
             "back-test what is about to trade and point verified_run at that"
         )
     _require_resolved_config_match(manifest, shared)
@@ -236,6 +237,38 @@ def _require_match(
         "strategy %s matches compared backtest settings (current semantic %s)",
         shared.strategy_id,
         fingerprints.semantic,
+    )
+
+
+def _expected_run_fingerprint(
+    manifest: dict[str, Any], shared: SharedStrategyConfig, source_only: str
+) -> tuple[str, str]:
+    """What the run must have attested for the current source, and how that was derived.
+
+    A Python run attests the source digest as is. A native run attests it bound to
+    the implementation that executed the port, so the same binding is applied to
+    the current source before comparing. Any other external backend is refused:
+    its attestation format is unknown, and comparing it blindly would either
+    reject every run or accept one it cannot read.
+    """
+
+    if "backend" not in manifest:
+        return source_only, ""
+    from ohlryn.backtest.engine.artifact import (
+        native_implementation_digest,
+        native_strategy_fingerprint,
+    )
+
+    implementation = native_implementation_digest(manifest["backend"])
+    if implementation is None:
+        raise LiveVerificationError(
+            f"strategy {shared.strategy_id!r} names a run from an unrecognised external "
+            f"backend ({manifest['backend']!r}); only the built-in Python backtest and the "
+            "native (.rust) backend can verify live trading"
+        )
+    return (
+        native_strategy_fingerprint(implementation, shared.class_name, source_only),
+        f" (source {source_only} bound to native implementation {implementation})",
     )
 
 
