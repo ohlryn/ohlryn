@@ -1134,17 +1134,22 @@ difference is confined to the venue object the run is handed.
 | `venue.paper.slippage_bps` | What a taker fill pays against the price it saw, in basis points. Defaults to the backtest's `cost_model.slippage` (`0.0002` is 2), the highest where strategies differ |
 
 What a paper document must not state is refused rather than ignored:
-`venue.credentials` beside it (a run trades one account, and a document
-naming keys looks like a funded one), `venue.testnet` (a rehearsal market is a
-different market), the `kis` venue (it has its own rehearsal account) and
+`venue.testnet` (a rehearsal market is a different market) and
 `runtime.orders: "disabled"` (a paper account is traded by a run that sends
-orders). An `{}` states a paper account with every default.
+orders). `venue.credentials` beside it names only the keys reading the venue's
+market takes, which the connector declares (`MARKET_DATA_CREDENTIALS`): none on
+Binance and Bybit, whose market is public, and the app key and secret on KIS,
+which signs every quote. Any other key -- an account number, a key that signs
+orders -- is refused at assembly, because the one document that must never be
+mistaken for a funded one is the one that looks most like it. An `{}` states a
+paper account with every default.
 
 **It passes the same gate.** Paper still needs every strategy to match its
 `verified_run`; what it is granted is a paper authorization, a different type
 from the one that opens the account, and the only thing it can be exchanged
 for is the paper book. `live doctor` prints `orders: paper`, the book's path
-and the fees and slippage it fills with, and needs no key exported. Initialize
+and the fees and slippage it fills with, and needs no key exported beyond what
+reading the venue's market takes. Initialize
 the runtime's safety state as for any run (see below): a new `trades.db` starts
 `entry-halted` in paper too.
 
@@ -1165,6 +1170,25 @@ the runtime's safety state as for any run (see below): a new `trades.db` starts
   was held, on the position held at that instant, at the settled rate and
   price. It reaches `trades.db` through the same cost ledger a funded run's
   venue ledger does.
+- What the venue does not take, the book does not either: on a venue that
+  declares no market order, no conditional order or no client order id, the
+  book refuses that order as the venue would.
+
+**On a cash-equity venue** (one that declares no margin, such as KIS):
+
+- The book is a cash account. A buy is paid from cash -- the balance less what
+  the holdings cost and what resting buys hold back, never an unrealized gain
+  -- at leverage one, and a sell takes off at most the shares held and not
+  already offered by a resting sell, so nothing opens a short.
+- It keeps the exchange's hours (`nyse_rth`, as the backtest fills stocks):
+  nothing fills while the exchange is shut, a market order then is refused, a
+  limit that would cross rests until a price inside the next session reaches
+  it, and an order expires at the close of the session it was placed for, as
+  the broker cancels it.
+- A cash dividend on the shares held going ex -- bought before the ex-date --
+  is paid into cash once, gross, when the venue first states its amount (KIS
+  states it around the payment). It is not a deposit, so it is not reported as
+  a cash flow: like a funded account's dividend it shows as cash.
 
 Resting orders are checked against every price pushed on the run's price
 stream, before an order is placed or looked up, and once a second against a
@@ -1175,7 +1199,7 @@ pushed to the run on an in-process order stream the moment it happens, the way
 a funded run hears its venue while the venue's stream is connected.
 
 **What it keeps.** `runtime/paper_venue.db` holds every order, fill, position,
-leverage setting, funding charge and the balance. A restart reads it back and
+leverage setting, funding charge, dividend paid and the balance. A restart reads it back and
 recovers exactly as a funded run recovers from the venue, ledger-against-venue
 reconciliation included. Deleting it starts a new account; keep it beside
 `trades.db`, because each describes the other.
@@ -1197,7 +1221,7 @@ with a Paper badge, and every Telegram message from the run names the server as
 | Market it decides on | live | live | the rehearsal venue's | live |
 | Orders | none | filled in the run's own book | the rehearsal venue's | the account's |
 | Ledger, stops, recovery exercised | no | yes | yes | yes |
-| Keys | yes | none | rehearsal keys | yes |
+| Keys | yes | none, or what reading the market takes | rehearsal keys | yes |
 | Verified run required | no | yes | yes | yes |
 
 What paper does not model: order-book depth, queue position, partial fills,

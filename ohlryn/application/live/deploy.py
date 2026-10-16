@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ohlryn.application.live.bot_config import (
-    _PAPER_REFUSED_EXCHANGES,
     _closed,
     _object,
     _resolve,
@@ -75,6 +74,9 @@ class DeployVenue:
     account_label: str
     #: Carried into the document only when the file states a value.
     optional_credentials: tuple[tuple[str, str], ...] = ()
+    #: What a paper bot's document names: the keys reading the venue's market
+    #: takes, where its quotes are signed. None names the account.
+    market_data_credentials: tuple[tuple[str, str], ...] = ()
     #: Whether this bot's reference refresh signs with its keys. A crypto
     #: venue's history is public and its refresh never sees them; a broker's is
     #: not (``ohlryn.application.reference.broker``), so its refresh unit
@@ -84,6 +86,10 @@ class DeployVenue:
     @property
     def credential_envs(self) -> tuple[str, ...]:
         return tuple(env for _field, env in self.credentials)
+
+    @property
+    def market_data_envs(self) -> tuple[str, ...]:
+        return tuple(env for _field, env in self.market_data_credentials)
 
 
 #: Every exchange a deploy manifest can place a bot on.
@@ -123,6 +129,12 @@ DEPLOY_VENUES: Mapping[str, DeployVenue] = {
         # The execution-notice stream's login. An accelerator: without it the
         # bot learns fills by polling, so a file that leaves it out still deploys.
         optional_credentials=(("hts_id_env", "KIS_HTS_ID"),),
+        # Every quote is signed with a token minted from the app key, so a
+        # paper bot holds the app's two keys -- and no account number.
+        market_data_credentials=(
+            ("app_key_env", "KIS_APP_KEY"),
+            ("app_secret_env", "KIS_APP_SECRET"),
+        ),
         reference_signs=True,
     ),
 }
@@ -336,14 +348,21 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
     Structural runtime-id and port collisions are rejected while parsing.
     Account ownership needs the operator's environment files, so it is
     reported here as findings without ever retaining or printing secret
-    values. A paper bot owns no account: it needs no keys, and keys its file
-    does hold are read by nothing and claim no account. That is what lets one
-    file serve a bot first as paper and then, without its ``ACCOUNT`` line,
-    funded.
+    values. A paper bot owns no account: it needs only the keys reading its
+    venue's market takes, if any, and none of the keys its file holds claims an
+    account. That is what lets one file serve a bot first as paper and then,
+    without its ``ACCOUNT`` line, funded -- except where the market's keys are
+    an app's (KIS), whose paper file must not hold the account number beside
+    them. An app's keys are one request budget, so two enabled bots may not
+    share one either.
     """
 
     findings: list[str] = []
     accounts: dict[tuple[str, str], str] = {}
+    #: The app whose keys read a venue's signed market, by bot. Not an account
+    #: -- a paper bot holds one too -- but one request budget at the venue,
+    #: which two running bots would each spend as if it were theirs.
+    apps: dict[tuple[str, str], str] = {}
     for name in sorted(manifest.bots):
         bot = manifest.bots[name]
         if not bot.enabled:
@@ -354,7 +373,7 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
             venue = DEPLOY_VENUES[exchange]
             paper = deploy_account(environment, bot.environment_file, exchange) == PAPER_ACCOUNT
             required_names = [
-                *(() if paper else venue.credential_envs),
+                *(venue.market_data_envs if paper else venue.credential_envs),
                 "WEB_USERNAME",
                 "WEB_PASSWORD",
             ]
@@ -375,7 +394,25 @@ def check_deployments(manifest: DeployManifest) -> list[str]:
                     f"environment file requires {', '.join(vendor_keys)} for the data sources "
                     "its strategies name"
                 )
+            if venue.market_data_envs:
+                app = environment[venue.market_data_envs[0]]
+                sharer = apps.setdefault(
+                    (exchange, hashlib.sha256(app.encode("utf-8")).hexdigest()), name
+                )
+                if sharer != name:
+                    findings.append(
+                        f"bots.{name} and bots.{sharer} use the same {exchange} app key; "
+                        "their runs would split its request budget, so give each bot an "
+                        "app of its own"
+                    )
             if paper:
+                if venue.market_data_envs and environment.get(venue.account_env):
+                    # Beside the app's keys it is all an order takes, in an
+                    # environment the paper process is started with.
+                    raise LiveConfigError(
+                        f"environment file holds {venue.account_env}, which a paper bot on "
+                        f"{exchange} must not: with the app's keys it opens the account"
+                    )
                 continue
             account = environment.get(venue.account_env)
             assert account
@@ -572,8 +609,7 @@ def deploy_account(environment: Mapping[str, str], path: Path | None, exchange: 
     ``None`` is the account the file's keys open; ``paper`` is a paper account.
     Anything else is refused rather than read as either: a misspelled
     ``paper`` taken for the keys' account would trade money the operator meant
-    to keep out of it. So is ``paper`` on a venue the paper book does not
-    simulate, here rather than when the assembled bot first starts.
+    to keep out of it.
     """
 
     account = environment.get(ACCOUNT_ENV, "").strip().lower()
@@ -582,11 +618,6 @@ def deploy_account(environment: Mapping[str, str], path: Path | None, exchange: 
     if account != PAPER_ACCOUNT:
         raise LiveConfigError(
             f"environment file {path} {ACCOUNT_ENV} must be {PAPER_ACCOUNT!r} or unset"
-        )
-    if exchange in _PAPER_REFUSED_EXCHANGES:
-        raise LiveConfigError(
-            f"environment file {path} {ACCOUNT_ENV}={PAPER_ACCOUNT} is not available for "
-            f"{exchange}: the paper book does not simulate it"
         )
     return account
 

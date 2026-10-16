@@ -105,7 +105,13 @@ def _paper(composition: LiveComposition) -> Iterator[str]:
         f"  fills at {venue}'s public price: maker {paper.maker_fee:.4%}, "
         f"taker {paper.taker_fee:.4%}, market slippage {paper.slippage_bps:g}bp"
     )
-    yield f"  no order reaches {venue}, and no key is read"
+    keys = composition.config.venue.credential_envs
+    yield (
+        f"  no order reaches {venue}; its market is read with "
+        + ", ".join(f"${keys[field]}" for field in sorted(keys))
+        if keys
+        else f"  no order reaches {venue}, and no key is read"
+    )
 
 
 def _account_ceiling(config: LiveRunConfig) -> str:

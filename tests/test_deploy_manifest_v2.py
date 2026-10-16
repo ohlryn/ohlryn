@@ -1038,17 +1038,102 @@ def test_deploy_check_requires_every_kis_credential(tmp_path: Path, missing: str
     assert "12345678-01" not in findings[0]
 
 
-def test_a_kis_bot_cannot_be_a_paper_bot(tmp_path: Path) -> None:
-    """KIS has its own rehearsal account; the paper book does not simulate it."""
+def test_a_kis_paper_bot_holds_the_app_keys_and_no_account(tmp_path: Path) -> None:
+    """KIS signs its quotes, so a paper bot reads the market with the app's keys."""
 
-    path = _kis_deployment(tmp_path, {**_KIS_ENVIRONMENT, "ACCOUNT": "paper"})
+    environment = {**_KIS_ENVIRONMENT, "ACCOUNT": "paper"}
+    del environment["KIS_ACCOUNT_NO"]
+    path = _kis_deployment(tmp_path, environment)
     manifest = load_deploy_manifest(path)
 
-    findings = check_deployments(manifest)
+    assert check_deployments(manifest) == []
+    document = assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    assert document["venue"]["paper"] == {}
+    assert document["venue"]["credentials"] == {
+        "app_key_env": "KIS_APP_KEY",
+        "app_secret_env": "KIS_APP_SECRET",
+    }
+
+
+def test_the_kis_connector_is_built_for_a_paper_run_with_the_app_keys_alone() -> None:
+    """The real connector accepts being built without the account, and assembly
+    holds a paper run's keys to what it declares reading the market takes."""
+
+    from ohlryn.application.live.composition import _venue
+    from ohlryn.live import Secret
+
+    keys = {"app_key": Secret("kis-app-key"), "app_secret": Secret("kis-app-secret")}
+    venue = _venue("ohlryn.live:KisUsStockClient", keys, testnet=False, public_only=True)
+
+    assert venue.public_only
+    with pytest.raises(LiveConfigError, match="and no others"):
+        _venue(
+            "ohlryn.live:KisUsStockClient",
+            {**keys, "account_no": Secret("12345678-01")},
+            testnet=False,
+            public_only=True,
+        )
+
+
+def test_a_paper_book_on_a_stock_venue_keeps_the_exchange_hours(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from ohlryn.application.live.composition import _paper_book
+    from ohlryn.calendar import CalendarId
+
+    def book(market: str):
+        config = SimpleNamespace(
+            venue=SimpleNamespace(paper=object(), market=market),
+            runtime=SimpleNamespace(directory=tmp_path),
+        )
+        return _paper_book(config, SimpleNamespace(paper=True))
+
+    assert book("stock").calendar.id is CalendarId.NYSE_RTH
+    assert book("futures").calendar is None
+
+
+def test_a_kis_paper_bot_whose_file_holds_the_account_number_is_refused(tmp_path: Path) -> None:
+    findings = check_deployments(
+        load_deploy_manifest(_kis_deployment(tmp_path, {**_KIS_ENVIRONMENT, "ACCOUNT": "paper"}))
+    )
+
     assert len(findings) == 1
-    assert "ACCOUNT=paper is not available for kis" in findings[0]
-    with pytest.raises(LiveConfigError, match="not available for kis"):
-        assemble_bot_document(manifest.bot("alpha_bot"), server=manifest.server("prod"))
+    assert "holds KIS_ACCOUNT_NO, which a paper bot on kis must not" in findings[0]
+    assert "12345678-01" not in findings[0]
+
+
+def test_a_kis_paper_bot_on_a_funded_bots_app_is_refused(tmp_path: Path) -> None:
+    path = _kis_deployment(tmp_path)
+    paper = {**_KIS_ENVIRONMENT, "ACCOUNT": "paper"}
+    del paper["KIS_ACCOUNT_NO"]
+    _write_environment(tmp_path / "paper.env", paper)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(
+            """
+[bots.beta]
+server = "local"
+strategies = ["one.json"]
+environment_file = "paper.env"
+monitor_port = 8011
+"""
+        )
+
+    findings = check_deployments(load_deploy_manifest(path))
+
+    assert len(findings) == 1
+    assert "bots.beta and bots.alpha_bot use the same kis app key" in findings[0]
+    assert "kis-app-key" not in findings[0]
+    _write_environment(tmp_path / "paper.env", {**paper, "KIS_APP_KEY": "paper-app-key"})
+    assert check_deployments(load_deploy_manifest(path)) == []
+
+
+def test_a_kis_paper_bot_without_the_app_keys_is_refused(tmp_path: Path) -> None:
+    environment = {**_KIS_ENVIRONMENT, "ACCOUNT": "paper"}
+    del environment["KIS_APP_SECRET"]
+    findings = check_deployments(load_deploy_manifest(_kis_deployment(tmp_path, environment)))
+
+    assert len(findings) == 1
+    assert "KIS_APP_SECRET" in findings[0]
 
 
 def test_two_enabled_kis_bots_on_one_account_number_are_refused(tmp_path: Path) -> None:

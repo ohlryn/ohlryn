@@ -48,10 +48,6 @@ ORDER_MODES = ("disabled", "enabled")
 #: Ten percent. Past it a sell would fill near nothing, and no market this
 #: simulates moves that far against an order that is filled at once.
 _PAPER_MAX_SLIPPAGE_BPS: Final = 1000.0
-#: Venues a paper run cannot stand in front of. KIS publishes its own
-#: rehearsal account, and its cash-equity rules are not what the paper book
-#: simulates.
-_PAPER_REFUSED_EXCHANGES: Final = frozenset({"kis"})
 #: What a document in the earlier paper format is told: ``runtime.orders:
 #: "paper"`` and a ``runtime.paper`` block are now a ``venue.paper`` account.
 _PAPER_MOVED: Final = (
@@ -360,16 +356,12 @@ def read_venue(document: Mapping[str, Any]) -> VenueSettings:
         raise LiveConfigError("bot config venue testnet must be true or false")
     paper: PaperSettings | None = None
     if "paper" in venue:
-        # A paper account in place of the venue's. Refused beside keys rather
-        # than one of them ignored: a key named here would be read by nothing,
-        # and the one document that must never be mistaken for a funded
-        # account is the one that looks most like it.
-        if "credentials" in venue:
-            raise LiveConfigError(
-                "bot config venue states both credentials and paper; a run trades one "
-                "account: drop paper to trade the account the keys open, or credentials "
-                "to trade a paper book"
-            )
+        # A paper account in place of the venue's. Keys beside it are the ones
+        # reading the venue's market takes, where its quotes are signed, and
+        # assembly holds them to what the connector declares: a key that names
+        # an account is refused there rather than read by nothing, because the
+        # one document that must never be mistaken for a funded account is the
+        # one that looks most like it.
         if testnet:
             raise LiveConfigError(
                 "a paper account decides on the venue's live market; drop venue.testnet, "
@@ -380,8 +372,11 @@ def read_venue(document: Mapping[str, Any]) -> VenueSettings:
                 "a paper account is traded by a run that sends orders; state "
                 "runtime.orders 'enabled', or drop venue.paper"
             )
-        paper = _read_paper(document, venue["paper"], exchange)
-        credentials: dict[str, Any] = {}
+        paper = _read_paper(document, venue["paper"])
+        credentials: dict[str, Any] = _object(
+            venue.get("credentials", {}), "bot config venue credentials"
+        )
+        _closed(credentials, _CREDENTIAL_FIELDS, "bot config venue credentials")
     else:
         credentials = _object(venue.get("credentials"), "bot config venue credentials")
         _closed(credentials, _CREDENTIAL_FIELDS, "bot config venue credentials")
@@ -510,7 +505,7 @@ def _order_mode(document: Mapping[str, Any]) -> str:
     return mode
 
 
-def _read_paper(document: Mapping[str, Any], value: object, exchange: str) -> PaperSettings:
+def _read_paper(document: Mapping[str, Any], value: object) -> PaperSettings:
     """How the paper account fills: what it states, else what the backtest assumed.
 
     A paper run is the live path checked under the backtest's own assumptions,
@@ -522,11 +517,6 @@ def _read_paper(document: Mapping[str, Any], value: object, exchange: str) -> Pa
 
     stated = _object(value, "bot config venue paper")
     _closed(stated, _PAPER_FIELDS, "bot config venue paper")
-    if exchange in _PAPER_REFUSED_EXCHANGES:
-        raise LiveConfigError(
-            f"venue.paper does not simulate {exchange!r}; use the venue's own rehearsal "
-            "account through venue.testnet instead"
-        )
     fees = [
         _fraction(stated[name], f"bot config venue paper {name}")
         if name in stated

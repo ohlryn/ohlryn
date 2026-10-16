@@ -213,7 +213,7 @@ login and, unless notifications are off, the Telegram settings:
 | `ACCOUNT` | optional | `paper` for a paper account the bot keeps itself; unset for the account the keys open |
 | `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | when `EXCHANGE=binance`, unless `ACCOUNT=paper` | exchange credentials |
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | when `EXCHANGE=bybit`, unless `ACCOUNT=paper` | exchange credentials |
-| `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | when `EXCHANGE=kis` | app key, app secret and account number (`12345678-01`) |
+| `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | when `EXCHANGE=kis`; with `ACCOUNT=paper` the app key and secret only | app key, app secret and account number (`12345678-01`). A paper bot reads quotes with the app's keys and names no account |
 | `KIS_HTS_ID` | optional, `EXCHANGE=kis` | HTS ID for the execution-notice stream; without it fills are learned by polling |
 | `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | when the strategies' `data.sources`, `macro` or `signal_inputs` name that source | the data vendor's key, which the bot's reference refresh reads under this fixed name; a missing one is a deploy check finding |
 | `WEB_USERNAME`, `WEB_PASSWORD` | always | Basic login of the bot's monitor |
@@ -268,8 +268,14 @@ names, and names `KIS_HTS_ID` only when the file holds it. The account is the
 connector's to declare: KIS has no margin, so a KIS bot's strategy documents
 must state `account.margin.policy: "cash"` -- which also holds them to leverage
 1 and no shorts in the backtest that verifies them -- and assembly refuses any
-other policy. `ACCOUNT=paper` is refused for `kis`; KIS has its own rehearsal
-account, which the paper book does not simulate. A KIS bot's reference refresh
+other policy. With `ACCOUNT=paper` a KIS bot holds `KIS_APP_KEY` and
+`KIS_APP_SECRET` only, because KIS signs every quote: the document names those
+two and no account number, and its paper book is a cash account in the
+exchange's hours ([Paper trading](live-trading.md#paper-trading)). Its file
+must not hold `KIS_ACCOUNT_NO`: beside the app's keys it is all an order takes.
+Its keys claim no account, but an app is one request budget at KIS, so two
+enabled bots -- paper or funded -- may not use the same `KIS_APP_KEY`; give a
+paper bot an app of its own. Both are deploy check findings. A KIS bot's reference refresh
 keeps its own history current with the bot's key: its reference unit loads the
 same environment file as the bot, and reads with the bot's token and at most two
 requests a second ([Keep references fresh](#keep-references-fresh)).
@@ -284,8 +290,9 @@ and states `venue.paper` in place of credentials, so the bot decides on the
 venue's real market and fills its orders in a paper account in its runtime
 directory at the cash, commission and slippage its backtest assumed
 ([Paper trading](live-trading.md#paper-trading)). It is held to the same
-verified-run gate. It needs no keys; keys its file does hold are read by
-nothing and claim no account. `ACCOUNT` is `paper` or unset, and any other
+verified-run gate. It needs only the keys reading its venue's market takes --
+none on Binance and Bybit, the app's two on KIS -- and none of its keys claims
+an account. `ACCOUNT` is `paper` or unset, and any other
 value is refused rather than guessed. Give a paper bot a name of its own: a
 runtime directory that holds an account's ledger refuses a paper run, and the
 reverse.

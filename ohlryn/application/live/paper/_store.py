@@ -17,7 +17,7 @@ import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -87,6 +87,16 @@ CREATE INDEX IF NOT EXISTS funding_window ON funding (funding_time);
 CREATE TABLE IF NOT EXISTS funding_cursor (
     symbol TEXT PRIMARY KEY,
     settled_through TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dividends (
+    symbol TEXT NOT NULL,
+    ex_date TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    per_share TEXT NOT NULL,
+    shares TEXT NOT NULL,
+    amount TEXT NOT NULL,
+    credited_at TEXT NOT NULL,
+    PRIMARY KEY (symbol, ex_date, kind)
 );
 """
 
@@ -432,6 +442,39 @@ class PaperBookStore:
                 str(funding.position),
                 funding.amount,
                 _instant(funding.funding_time),
+            ),
+        )
+        return cursor.rowcount == 1
+
+    # ---- dividends ---------------------------------------------------------
+
+    def add_dividend(
+        self,
+        symbol: str,
+        ex_date: date,
+        *,
+        kind: str,
+        per_share: Decimal,
+        shares: Decimal,
+        credited_at: datetime,
+    ) -> bool:
+        """Record one dividend paid on the book's shares. False when it already was.
+
+        One per symbol, ex-date and kind: a special dividend going ex the same
+        day as a regular one is a second payment, not the first one again.
+        """
+
+        cursor = self._db.execute(
+            "INSERT OR IGNORE INTO dividends (symbol, ex_date, kind, per_share, shares, "
+            "amount, credited_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                symbol,
+                ex_date.isoformat(),
+                kind,
+                str(per_share),
+                str(shares),
+                str(per_share * shares),
+                _instant(credited_at),
             ),
         )
         return cursor.rowcount == 1

@@ -42,9 +42,14 @@ from ohlryn.application.live.plugins import load_plugin, plugin_path
 from ohlryn.application.live.shared_config import SharedStrategyConfig
 from ohlryn.application.live.trade_store import ledger_records_history
 from ohlryn.application.live.verified import require_verified
+from ohlryn.calendar import get_calendar
 from ohlryn.data.signal_inputs import StoredSignalCandles, missing_signal_bars
 from ohlryn.live import IExchange, Secret
-from ohlryn.live.exchange.declarations import VenueDeclarationError, VenueDeclarations
+from ohlryn.live.exchange.declarations import (
+    VenueDeclarationError,
+    VenueDeclarations,
+    credential_names,
+)
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.loader import (
     DiagnosticStatus,
@@ -98,8 +103,9 @@ def compose_live_run(config: LiveRunConfig) -> LiveComposition:
     paper = config.order_mode == "paper"
     _require_runtime_of_this_mode(config)
     _require_store_for_declared_reads(config)
-    # A paper run names no keys, so it resolves none: the connector is built
-    # for the public market and has no account to sign for.
+    # A paper run names only what reading the public market takes, if
+    # anything: the connector is built for that market and has no account to
+    # sign for. `_venue` holds the names to the connector's declaration.
     credentials = resolve_credentials(venue_settings.credential_envs)
     reference = _venue_reference(config)
     with plugin_path(config.workspace):
@@ -222,7 +228,12 @@ def _paper_book(config: LiveRunConfig, gate: OrderGateDecision) -> PaperBook | N
     settings = config.venue.paper
     if settings is None:  # pragma: no cover - a paper grant is given only for venue.paper
         raise LiveConfigError("a paper run states no paper account")
-    return PaperBook(settings=settings, path=config.runtime.directory / PAPER_BOOK_NAME)
+    # A share trades in its exchange's hours and a broker's order rests for
+    # the session, as the backtest fills stocks in ``nyse_rth`` only.
+    calendar = get_calendar("nyse_rth") if config.venue.market == "stock" else None
+    return PaperBook(
+        settings=settings, path=config.runtime.directory / PAPER_BOOK_NAME, calendar=calendar
+    )
 
 
 def _verified(config: LiveRunConfig) -> bool:
@@ -474,8 +485,8 @@ def _venue(
         venue = factory(**keywords)
     except Exception as exc:  # noqa: BLE001 - the reference is the useful context
         hint = (
-            "; a paper run builds its connector without credentials, so the connector "
-            "has to accept being built for the public market alone"
+            "; a paper run builds its connector with its MARKET_DATA_CREDENTIALS alone, "
+            "so the connector has to accept being built for the public market"
             if public_only
             else ""
         )
@@ -503,8 +514,19 @@ def _venue(
             "on a testnet endpoint"
         )
     if public_only:
-        # Nothing to check: the connector was asked for the public market, and
-        # what it would need to sign is exactly what this run must not hold.
+        # The connector was asked for the public market, and what it would need
+        # to sign an order is exactly what this run must not hold: it is given
+        # the keys reading that market takes, and those alone.
+        try:
+            market_keys = credential_names(venue, "MARKET_DATA_CREDENTIALS")
+        except (VenueDeclarationError, AttributeError) as exc:
+            raise LivePluginError(f"live connector {reference!r} declares {exc}") from exc
+        if set(credentials) != set(market_keys):
+            raise LiveConfigError(
+                f"a paper run on {venue.name!r} is built with the credentials reading its "
+                f"market takes, {sorted(market_keys)}, and no others; the document names "
+                f"{sorted(credentials)}"
+            )
         return venue
     try:
         absent = missing_credentials(venue, credentials)

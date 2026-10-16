@@ -51,6 +51,7 @@ from ohlryn.live.catalog import InstrumentCatalogEntry, InstrumentCatalogSnapsho
 from ohlryn.live.credentials import Secret
 from ohlryn.live.errors import (
     AmbiguousOrderSubmission,
+    CredentialsNotGiven,
     DefinitiveOrderRejection,
     KisAPIError,
     KisAuthError,
@@ -350,6 +351,10 @@ class KisUsStockClient(IExchange):
     #: stream, which is an accelerator, and requiring it would refuse to
     #: build a connector that reads the account perfectly well without one.
     REQUIRED_CREDENTIALS = ("app_key", "app_secret", "account_no")
+    #: What reading the public market takes: KIS signs every quote, candle and
+    #: stream with a token minted from the app key, so a connector built for
+    #: the market alone still needs these two -- and no account number.
+    MARKET_DATA_CREDENTIALS = ("app_key", "app_secret")
     INSTRUMENT_CATALOG_SUPPORTED = False
 
     #: A cash account holds no borrowed money, has no margin mode to be in, and
@@ -380,7 +385,7 @@ class KisUsStockClient(IExchange):
         self,
         app_key: Secret,
         app_secret: Secret,
-        account_no: Secret,
+        account_no: Secret | None = None,
         *,
         hts_id: Secret | None = None,
         environment: KisEnvironment | None = None,
@@ -389,13 +394,11 @@ class KisUsStockClient(IExchange):
         clock: PacingClock | None = None,
         calls_per_second: int | None = None,
     ) -> None:
-        for name, value in (
-            ("app_key", app_key),
-            ("app_secret", app_secret),
-            ("account_no", account_no),
-        ):
+        for name, value in (("app_key", app_key), ("app_secret", app_secret)):
             if not isinstance(value, Secret):
                 raise TypeError(f"{name} must be a Secret value")
+        if account_no is not None and not isinstance(account_no, Secret):
+            raise TypeError("account_no must be a Secret value")
         if environment is not None and testnet:
             raise ValueError("state either environment or testnet, not both")
         if hts_id is not None and not isinstance(hts_id, Secret):
@@ -408,7 +411,10 @@ class KisUsStockClient(IExchange):
         # place the venue's own vocabulary is worth keeping.
         self.environment = environment or (KisEnvironment.DEMO if testnet else KisEnvironment.REAL)
         self.testnet = self.environment is KisEnvironment.DEMO
-        self._cano, self._product_code = _split_account_no(account_no.reveal())
+        # Without an account number the connector reads the market and nothing
+        # else: every account read and every order is built from these two,
+        # so none of them can be sent.
+        self._account_ids = None if account_no is None else _split_account_no(account_no.reveal())
         self._account_no = account_no
         self._base_url = _REAL_URL if self.environment is KisEnvironment.REAL else _DEMO_URL
         self._auth = KisAuth(
@@ -447,10 +453,32 @@ class KisUsStockClient(IExchange):
     # ---- identity --------------------------------------------------------
 
     @property
+    def public_only(self) -> bool:
+        """Whether this client was built for the market alone, with no account."""
+
+        return self._account_ids is None
+
+    def _account(self) -> tuple[str, str]:
+        """``CANO`` and ``ACNT_PRDT_CD``, which every account read and order carries."""
+
+        if self._account_ids is None:
+            raise CredentialsNotGiven(
+                "this KIS client was built without an account number and reads the market only"
+            )
+        return self._account_ids
+
+    def _account_fields(self) -> dict[str, str]:
+        cano, product_code = self._account()
+        return {"CANO": cano, "ACNT_PRDT_CD": product_code}
+
+    @property
     def masked_account(self) -> str:
         """``****5678-01`` — the only spelling of the account this class prints."""
 
-        return f"****{self._cano[-4:]}-{self._product_code}"
+        if self._account_ids is None:
+            return "no account"
+        cano, product_code = self._account_ids
+        return f"****{cano[-4:]}-{product_code}"
 
     @property
     def account_fingerprint(self) -> str:
@@ -461,6 +489,8 @@ class KisUsStockClient(IExchange):
         written down beside the run.
         """
 
+        self._account()
+        assert self._account_no is not None
         return hashlib.sha256(
             f"ohlryn-kis-account:{self._account_no.reveal().strip()}".encode()
         ).hexdigest()
@@ -487,7 +517,7 @@ class KisUsStockClient(IExchange):
             # stream does not pay for a round trip mid-run.
             await self._claim_budget("/oauth2/Approval", wait=True)
             self._stream_approval_key = await self._auth.approval_key(self.async_session)
-            if self.environment is KisEnvironment.DEMO:
+            if self.environment is KisEnvironment.DEMO and not self.public_only:
                 # The unfilled-order read is the one account endpoint whose
                 # paper transaction id the vendor does not document, and the
                 # account's equity now depends on it. Asking once here turns a
@@ -940,8 +970,7 @@ class KisUsStockClient(IExchange):
 
     def _account_params(self, market: str) -> dict[str, Any]:
         return {
-            "CANO": self._cano,
-            "ACNT_PRDT_CD": self._product_code,
+            **self._account_fields(),
             "OVRS_EXCG_CD": market,
             "CTX_AREA_FK200": "",
             "CTX_AREA_NK200": "",
@@ -1040,8 +1069,7 @@ class KisUsStockClient(IExchange):
             _BUYABLE_PATH,
             _BUYABLE_TR_ID[self.environment.value],
             params={
-                "CANO": self._cano,
-                "ACNT_PRDT_CD": self._product_code,
+                **self._account_fields(),
                 "OVRS_EXCG_CD": probe.long_market,
                 "OVRS_ORD_UNPR": "0",
                 "ITEM_CD": probe.symbol,
@@ -1495,8 +1523,7 @@ class KisUsStockClient(IExchange):
         # rather than narrowed, so the two are not interchangeable.
         everything = "%" if self.environment is KisEnvironment.REAL else ""
         params = {
-            "CANO": self._cano,
-            "ACNT_PRDT_CD": self._product_code,
+            **self._account_fields(),
             "PDNO": everything,
             # Both dates are the exchange's own. The rows' timestamps are not:
             # they come back in Korean time (see `_order_time`).
@@ -1559,6 +1586,7 @@ class KisUsStockClient(IExchange):
         carried nothing would report a venue as pushing fills it never sends.
         """
 
+        self._account()
         if self._stream_approval_key is None:
             raise UnsupportedOperation(
                 "kis websocket needs an approval key; call initialize() first"
@@ -1634,6 +1662,7 @@ class KisUsStockClient(IExchange):
         the venue's order id.
         """
 
+        self._account()
         if order_type.upper() != "LIMIT":
             raise UnsupportedOperation(
                 "kis overseas stock takes limit orders only; it has no market order"
@@ -1656,8 +1685,7 @@ class KisUsStockClient(IExchange):
                 f"kis order for {symbol} rounds to no whole shares from {amount}"
             )
         body = {
-            "CANO": self._cano,
-            "ACNT_PRDT_CD": self._product_code,
+            **self._account_fields(),
             # The long code. `market` is the master's short spelling (`NAS`),
             # and the trading endpoints take `NASD`.
             "OVRS_EXCG_CD": instrument.long_market,
@@ -1744,8 +1772,7 @@ class KisUsStockClient(IExchange):
         instrument = self._instrument(symbol)
         remaining = resting.orig_qty - resting.exec_qty
         body = {
-            "CANO": self._cano,
-            "ACNT_PRDT_CD": self._product_code,
+            **self._account_fields(),
             "OVRS_EXCG_CD": instrument.long_market,
             "PDNO": instrument.symbol,
             "ORGN_ODNO": resting.order_id,

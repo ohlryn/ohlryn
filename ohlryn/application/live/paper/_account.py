@@ -26,6 +26,11 @@ a rule can be checked with a price and an order and nothing else.
 - Margin is one pool across instruments: every position's unrealized result
   counts against new exposure, and a resting limit that adds exposure holds
   its margin back while it rests.
+- A cash account (``cash=True``, a venue with no margin) has no pool: a buy
+  is paid from cash -- the wallet less what the holdings cost and what resting
+  buys hold back, never an unrealized gain -- at leverage one, and a sell
+  takes off at most the shares held and not already offered by a resting
+  sell, so nothing it does opens a short.
 
 **What is not.** Order-book depth, queue position, partial fills,
 liquidation and auto-deleveraging. A paper fill is a fill a real order could
@@ -109,8 +114,10 @@ class PaperAccount:
         positions: Mapping[str, PaperPosition],
         leverage: Mapping[str, int],
         resting: Iterable[PaperOrder],
+        cash: bool = False,
     ) -> None:
         self._settings = settings
+        self._cash = cash
         # One component at a time: a taker's price moves by slippage before
         # its fee is known, and a limit that crossed is filled at no worse
         # than its limit, so the fee is charged on the price it filled at.
@@ -170,8 +177,12 @@ class PaperAccount:
     def set_leverage(self, symbol: str, leverage: int) -> None:
         self._leverage[symbol] = leverage
 
+    @property
+    def cash(self) -> bool:
+        return self._cash
+
     def leverage_of(self, symbol: str) -> Decimal:
-        return Decimal(self._leverage.get(symbol, 1))
+        return Decimal(1) if self._cash else Decimal(self._leverage.get(symbol, 1))
 
     @contextmanager
     def restored_on_failure(self, orders: Sequence[PaperOrder]) -> Iterator[None]:
@@ -197,8 +208,20 @@ class PaperAccount:
 
     # ---- orders ------------------------------------------------------------
 
-    def admit(self, order: PaperOrder, reference: float, marks: Mapping[str, float]) -> None:
-        """Refuse what the venue would refuse before accepting an order."""
+    def admit(
+        self,
+        order: PaperOrder,
+        reference: float,
+        marks: Mapping[str, float],
+        *,
+        in_session: bool = True,
+    ) -> None:
+        """Refuse what the venue would refuse before accepting an order.
+
+        An order placed while the exchange is shut fills nothing on arrival,
+        so it is held to what it can cost resting -- its limit -- rather than
+        to the price it would cross now.
+        """
 
         if order.type in CONDITIONAL and triggered(order, reference):
             raise DefinitiveOrderRejection(
@@ -208,8 +231,17 @@ class PaperAccount:
             raise DefinitiveOrderRejection(
                 BOOK, "-2022", "reduce-only order would not reduce the position"
             )
+        if self._cash and order.side is OrderSide.SELL:
+            free = self._reducible(order) - self._offered(order.symbol)
+            if Decimal(str(order.orig_qty)) > free:
+                raise DefinitiveOrderRejection(
+                    BOOK,
+                    "CASH",
+                    f"a cash account sells only what it holds: {_plain(free)} of "
+                    f"{order.symbol} is free to sell, not {_plain(Decimal(str(order.orig_qty)))}",
+                )
         if order.type is OrderType.MARKET or (
-            order.type is OrderType.LIMIT and _crosses(order, reference)
+            in_session and order.type is OrderType.LIMIT and _crosses(order, reference)
         ):
             if self._margin_short(order, reference, marks):
                 raise DefinitiveOrderRejection(BOOK, "-2019", "margin is insufficient")
@@ -218,6 +250,8 @@ class PaperAccount:
             if increase > 0:
                 available = self._available({**marks, order.symbol: reference})
                 needed = increase * Decimal(str(order.price)) / self.leverage_of(order.symbol)
+                if self._cash:
+                    needed += self._fee_reserve(increase, order.price)
                 if needed > available:
                     raise DefinitiveOrderRejection(BOOK, "-2019", "margin is insufficient")
 
@@ -247,10 +281,34 @@ class PaperAccount:
         return None
 
     def react(
-        self, order: PaperOrder, price: float, now: datetime, marks: Mapping[str, float]
+        self,
+        order: PaperOrder,
+        price: float,
+        now: datetime,
+        marks: Mapping[str, float],
+        *,
+        opened_through: bool = False,
     ) -> PaperFill | None:
-        """What a resting order does at a price that :func:`reached` it."""
+        """What a resting order does at a price that :func:`reached` it.
 
+        ``opened_through`` is a limit that was waiting for the exchange to
+        open: the price it meets there is the first one it can trade at, so
+        it fills as a taker at that price, no worse than its limit, as it
+        would have had it arrived then.
+        """
+
+        if order.type is OrderType.LIMIT and opened_through:
+            if order.time_in_force is TimeInForce.POST_ONLY:
+                # It would take liquidity at the open, which it may not.
+                _expire(order, now)
+                return None
+            slipped = self._slipped(order.side, price)
+            fill = (
+                min(slipped, order.price)
+                if order.side is OrderSide.BUY
+                else max(slipped, order.price)
+            )
+            return self._fill(order, fill, maker=False, now=now)
         if order.type is OrderType.LIMIT:
             return self._fill(order, order.price, maker=True, now=now)
         order.conditional_triggered = True
@@ -264,6 +322,9 @@ class PaperAccount:
             )
             return None
         return self._fill(order, self._slipped(order.side, price), maker=False, now=now)
+
+    def expire(self, order: PaperOrder, now: datetime) -> None:
+        _expire(order, now)
 
     def cancel(self, order: PaperOrder, now: datetime) -> None:
         order.status = OrderStatus.CANCELED
@@ -289,10 +350,12 @@ class PaperAccount:
         )
         used = self._position_margin() + self._resting_margin()
         equity = self._wallet + unrealized
+        # What a cash account can spend is its cash; a gain on paper is not.
+        spendable = self._wallet if self._cash else equity
         return AccountBalance(
             total_equity=float(equity),
             total=float(self._wallet),
-            free=float(max(equity - used, Decimal(0))),
+            free=float(max(spendable - used, Decimal(0))),
             used=float(used),
             unrealized_pnl=float(unrealized),
         )
@@ -330,7 +393,10 @@ class PaperAccount:
         """Fill ``order`` whole at ``price``, or as much of it as reduce-only allows."""
 
         quantity = Decimal(str(order.orig_qty))
-        if order.reduce_only:
+        if order.reduce_only or (self._cash and order.side is OrderSide.SELL):
+            # A cash account's sell is held to the shares as a reduce-only one
+            # is: one that outlived the holding it was placed against fills
+            # what is left of it, and never sells short.
             reducible = self._reducible(order)
             if reducible <= 0:
                 _expire(order, now)
@@ -399,6 +465,18 @@ class PaperAccount:
             return Decimal(0)
         return abs(held)
 
+    def _offered(self, symbol: str) -> Decimal:
+        """Shares resting sells on ``symbol`` already stand to sell."""
+
+        return sum(
+            (
+                Decimal(str(order.orig_qty))
+                for order in self._resting.values()
+                if order.symbol == symbol and order.side is OrderSide.SELL
+            ),
+            Decimal(0),
+        )
+
     def _increase(self, order: PaperOrder) -> Decimal:
         """How much exposure filling this order adds."""
 
@@ -417,20 +495,40 @@ class PaperAccount:
         )
 
     def _resting_margin(self) -> Decimal:
-        """What resting limit orders that add exposure hold back, as the venues hold it."""
+        """What resting limit orders that add exposure hold back, as the venues hold it.
+
+        A cash account holds back the fee too: a buy that fills is paid in
+        full, and cash spent on its fee is cash another order cannot spend.
+        """
 
         return sum(
             (
                 self._increase(order) * Decimal(str(order.price)) / self.leverage_of(order.symbol)
+                + (
+                    self._fee_reserve(self._increase(order), order.price)
+                    if self._cash
+                    else Decimal(0)
+                )
                 for order in self._resting.values()
                 if order.type is OrderType.LIMIT and not order.reduce_only
             ),
             Decimal(0),
         )
 
-    def _available(self, marks: Mapping[str, float]) -> Decimal:
-        """Free margin, counting every marked position's unrealized result."""
+    def _fee_reserve(self, quantity: Decimal, price: float) -> Decimal:
+        """The larger of the two fees on ``quantity`` at ``price``: whichever the fill pays."""
 
+        rate = max(self._settings.maker_fee, self._settings.taker_fee)
+        return quantity * Decimal(str(price)) * Decimal(str(rate))
+
+    def _available(self, marks: Mapping[str, float]) -> Decimal:
+        """Free margin, counting every marked position's unrealized result.
+
+        A cash account counts none: what it has to spend is its cash.
+        """
+
+        if self._cash:
+            return self._wallet - self._position_margin() - self._resting_margin()
         unrealized = sum(
             (
                 position.amount * (Decimal(str(marks[symbol])) - position.avg_price)
@@ -450,10 +548,26 @@ class PaperAccount:
         if increase <= 0:
             return False
         fill = Decimal(str(price))
+        if self._cash:
+            # Paid at what it fills at, which slippage moves against it -- up
+            # to its limit -- not at the price it was asked at: a cash account
+            # has nothing to cover the difference with.
+            slipped = self._slipped(order.side, price)
+            if order.type is OrderType.LIMIT:
+                slipped = (
+                    min(slipped, order.price)
+                    if order.side is OrderSide.BUY
+                    else max(slipped, order.price)
+                )
+            fill = Decimal(str(slipped))
         needed = increase * fill / self.leverage_of(order.symbol) + (
             Decimal(str(order.orig_qty)) * fill * Decimal(str(self._settings.taker_fee))
         )
         return needed > self._available({**marks, order.symbol: price})
+
+
+def _plain(quantity: Decimal) -> str:
+    return format(quantity.normalize(), "f")
 
 
 def reached(order: PaperOrder, price: float) -> bool:

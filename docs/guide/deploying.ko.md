@@ -187,7 +187,7 @@ Environment 파일은 거래소, 그 자격증명 값, monitor 로그인, 그리
 | `ACCOUNT` | 선택 | `paper`이면 봇이 스스로 두는 paper 계좌, 비우면 키가 여는 계좌 |
 | `BINANCE_API_KEY`, `BINANCE_SECRET_KEY` | `EXCHANGE=binance`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
 | `BYBIT_API_KEY`, `BYBIT_SECRET_KEY` | `EXCHANGE=bybit`일 때, `ACCOUNT=paper`이면 불필요 | 거래소 자격증명 |
-| `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | `EXCHANGE=kis`일 때 | 앱 키, 앱 시크릿, 계좌번호(`12345678-01`) |
+| `KIS_APP_KEY`, `KIS_APP_SECRET`, `KIS_ACCOUNT_NO` | `EXCHANGE=kis`일 때. `ACCOUNT=paper`이면 앱 키·앱 시크릿만 | 앱 키, 앱 시크릿, 계좌번호(`12345678-01`). paper 봇은 앱 키로 시세를 읽고 계좌를 적지 않는다 |
 | `KIS_HTS_ID` | 선택, `EXCHANGE=kis` | 체결통보 스트림용 HTS ID. 없으면 체결을 폴링으로 안다 |
 | `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` | 전략의 `data.sources`, `macro`, `signal_inputs`가 그 원천을 정할 때 | 데이터 벤더 키. 봇의 레퍼런스 갱신이 이 고정 이름으로 읽으며, 없으면 배포 검사가 지적한다 |
 | `WEB_USERNAME`, `WEB_PASSWORD` | 항상 | 봇 monitor의 Basic 로그인 |
@@ -239,8 +239,13 @@ SERVER_NAME=trading1
 파일에 값이 있을 때만 적는다. 계좌가 무엇을 허용하는지는 커넥터가 선언한다. KIS에는
 마진이 없으므로 KIS 봇의 전략 문서는 `account.margin.policy: "cash"`를 적어야 하며 —
 그래서 이들을 검증하는 백테스트도 레버리지 1·숏 금지로 돈다 — 다른 정책은 조립이
-거부한다. `kis`의 `ACCOUNT=paper`는 거부한다. KIS에는 자체 모의투자 계좌가 있고 paper
-장부는 그것을 흉내 내지 않는다. KIS 봇의 레퍼런스 갱신은 봇의 키로 자기 이력을 갱신한다.
+거부한다. `ACCOUNT=paper`인 KIS 봇은 `KIS_APP_KEY`와 `KIS_APP_SECRET`만 둔다. KIS는
+모든 시세에 서명하기 때문이다. 조립 문서는 그 둘만 적고 계좌번호는 적지 않으며, paper
+장부는 거래소 시간을 지키는 현금 계좌다([모의 거래](live-trading.md#모의-거래paper)).
+파일에 `KIS_ACCOUNT_NO`를 두면 안 된다. 앱 키 옆의 계좌번호는 주문에 필요한 전부다.
+그 키는 어떤 계좌도 소유한 것으로 세지 않지만 앱 하나는 KIS의 요청 예산 하나이므로,
+활성 봇 둘(paper든 자금이든)이 같은 `KIS_APP_KEY`를 쓰면 안 된다. paper 봇에는 앱을
+따로 둔다. 둘 다 배포 검사가 지적한다. KIS 봇의 레퍼런스 갱신은 봇의 키로 자기 이력을 갱신한다.
 레퍼런스 unit이 봇과 같은 환경 파일을 읽고, 봇의 토큰으로 초당 2회 이하만 요청한다
 ([Reference 갱신](#reference-갱신)).
 
@@ -252,9 +257,9 @@ SERVER_NAME=trading1
 `ACCOUNT=paper`이면 조립 문서는 `runtime.orders: "enabled"`를 그대로 두고 자격증명
 대신 `venue.paper`를 적는다. 그래서 봇은 거래소의 실제 시장으로 판단하고, 주문은
 runtime 디렉터리의 paper 계좌에서 백테스트가 가정한 시작 현금·수수료·슬리피지로 체결한다
-([모의 거래](live-trading.md#모의-거래paper)). 같은 verified run gate를 거친다. 키는
-필요 없고, 파일에 키가 있어도 아무도 읽지 않으며 어떤 계좌도 소유한 것으로 세지
-않는다. `ACCOUNT`는 `paper`이거나 비어 있어야 하며, 다른 값은 짐작하지 않고
+([모의 거래](live-trading.md#모의-거래paper)). 같은 verified run gate를 거친다. 거래소
+시세를 읽는 데 필요한 키만 있으면 되고(Binance·Bybit는 없음, KIS는 앱 키 둘), 어떤
+키도 계좌를 소유한 것으로 세지 않는다. `ACCOUNT`는 `paper`이거나 비어 있어야 하며, 다른 값은 짐작하지 않고
 거부한다. paper 봇 이름은 따로 둔다. 계좌 원장이 있는 runtime 디렉터리는 paper
 실행을 거부하고, 그 반대도 거부한다.
 

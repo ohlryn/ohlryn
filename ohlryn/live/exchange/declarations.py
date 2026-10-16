@@ -1,6 +1,6 @@
 """What a venue declares about itself, read the same way every time.
 
-Nine declarations, and they are not all the same kind of thing -- which is why
+Ten declarations, and they are not all the same kind of thing -- which is why
 what happens downstream of each one differs:
 
 - **A constraint**, which produces a refusal. `MAX_ACCOUNT_LEVERAGE` is the
@@ -15,7 +15,9 @@ what happens downstream of each one differs:
   `MARKET_ORDERS_SUPPORTED` whether a portfolio strategy that sends its
   rebalance at market can run here, or must declare it as limits.
 - **A construction requirement**: `REQUIRED_CREDENTIALS` names the keywords a
-  resolver must supply, before there is a venue to constrain.
+  resolver must supply, before there is a venue to constrain, and
+  `MARKET_DATA_CREDENTIALS` the ones a connector built for the public market
+  alone is built with.
 
 **Where each is enforced differs on purpose**, and the declarations say why on
 themselves; what did not differ on purpose is *how the declaration gets read*,
@@ -135,6 +137,9 @@ class VenueDeclarations:
     #: against a built one anyway, because a connector taking `**kwargs` will
     #: accept a profile that named none of them.
     required_credentials: tuple[str, ...]
+    #: What a connector reading only the public market is built with: nothing
+    #: on a venue whose quotes are unsigned.
+    market_data_credentials: tuple[str, ...]
 
     #: Facilities -- these change what this framework does, and forbid nothing.
     instrument_catalog_supported: bool
@@ -158,11 +163,7 @@ class VenueDeclarations:
 
     @classmethod
     def of(cls, venue: object) -> VenueDeclarations:
-        credentials = declared(venue, "REQUIRED_CREDENTIALS", ())
-        if not isinstance(credentials, tuple) or not all(type(name) is str for name in credentials):
-            raise VenueDeclarationError(
-                f"{type(venue).__name__}.REQUIRED_CREDENTIALS must be a tuple of strings"
-            )
+        credentials = credential_names(venue, "REQUIRED_CREDENTIALS")
         ceiling = declared(venue, "MAX_ACCOUNT_LEVERAGE", None)
         if ceiling is not None and (
             type(ceiling) not in (int, float) or not math.isfinite(ceiling) or ceiling < 1
@@ -186,6 +187,7 @@ class VenueDeclarations:
             )
         return cls(
             required_credentials=credentials,
+            market_data_credentials=credential_names(venue, "MARKET_DATA_CREDENTIALS"),
             instrument_catalog_supported=_boolean(venue, "INSTRUMENT_CATALOG_SUPPORTED", False),
             max_account_leverage=ceiling,
             margin_supported=_boolean(venue, "MARGIN_SUPPORTED", True),
@@ -197,4 +199,13 @@ class VenueDeclarations:
         )
 
 
-__all__ = ["VenueDeclarationError", "VenueDeclarations", "declared"]
+def credential_names(venue: object, name: str) -> tuple[str, ...]:
+    """A declared tuple of credential keywords, refused when it is anything else."""
+
+    names = declared(venue, name, ())
+    if not isinstance(names, tuple) or not all(type(item) is str for item in names):
+        raise VenueDeclarationError(f"{type(venue).__name__}.{name} must be a tuple of strings")
+    return names
+
+
+__all__ = ["VenueDeclarationError", "VenueDeclarations", "credential_names", "declared"]

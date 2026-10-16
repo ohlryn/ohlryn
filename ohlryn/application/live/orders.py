@@ -44,6 +44,7 @@ import pandas as pd
 from ohlryn.application.live.bot_config import PaperSettings
 from ohlryn.application.live.errors import OrdersNotEnabledError
 from ohlryn.application.live.streams import MarkPriceCache
+from ohlryn.calendar import TradingCalendar
 from ohlryn.live import (
     AccountBalance,
     AccountCashFlow,
@@ -58,8 +59,7 @@ from ohlryn.live import (
     Secret,
     TimeInForce,
 )
-from ohlryn.live.exchange.declarations import VenueDeclarationError
-from ohlryn.live.exchange.declarations import declared as declared_by
+from ohlryn.live.exchange.declarations import credential_names
 from ohlryn.models.trade import OrderType
 
 
@@ -69,6 +69,10 @@ class PaperBook:
 
     settings: PaperSettings
     path: Path
+    #: The exchange hours its orders fill in and expire at the close of, on a
+    #: venue whose orders rest for the session; ``None`` where the market
+    #: never closes.
+    calendar: TradingCalendar | None = None
 
 
 # Held by an authorization rather than accepted as an argument, so an
@@ -192,11 +196,7 @@ def missing_credentials(venue: IExchange, credentials: Mapping[str, Secret]) -> 
     # One declaration, not the whole record. Building the record here would make
     # a credential check fail on a malformed `MARGIN_SUPPORTED`, and this
     # function's whole virtue is being answerable on its own.
-    required = declared_by(venue, "REQUIRED_CREDENTIALS", ())
-    if not isinstance(required, tuple) or not all(type(name) is str for name in required):
-        raise VenueDeclarationError(
-            f"{type(venue).__name__}.REQUIRED_CREDENTIALS must be a tuple of strings"
-        )
+    required = credential_names(venue, "REQUIRED_CREDENTIALS")
     return tuple(sorted(name for name in required if name not in credentials))
 
 
@@ -458,7 +458,9 @@ def build_venue(
             raise TypeError("a paper authorization needs the paper book it trades on")
         from ohlryn.application.live.paper import PaperExchange
 
-        return PaperExchange(delegate, settings=paper.settings, path=paper.path)
+        return PaperExchange(
+            delegate, settings=paper.settings, path=paper.path, calendar=paper.calendar
+        )
     if not isinstance(authorization, OrderAuthorization):
         raise TypeError("order authorization must be an OrderAuthorization")
     if paper is not None:

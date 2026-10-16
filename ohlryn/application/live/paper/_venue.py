@@ -25,6 +25,13 @@ Between two of those the path of the price is unknown, so a level crossed and
 recrossed inside that gap is not seen. An account read never fills anything:
 it reports the book as it stands, as a venue's account endpoint does.
 
+**When the market is shut.** A venue whose orders rest for the session --
+a broker's, handed the exchange's ``calendar`` -- fills nothing while the
+exchange is closed, takes no market order then, and expires an order at the
+close of the session it was placed for, as the broker cancels it. A limit
+that would cross while the exchange is shut rests, and is filled at the first
+price inside the next session that reaches it.
+
 **How the run hears of it.** Whatever the book fills or expires on its own is
 pushed on an in-process order stream the moment it happens, which is how a
 funded run's venue reports its fills while its stream is connected.
@@ -36,17 +43,19 @@ import asyncio
 import logging
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 
 from ohlryn.application.live.bot_config import PaperSettings
 from ohlryn.application.live.paper._account import (
     BOOK,
+    CONDITIONAL,
     SIMULATED,
     PaperAccount,
     PaperFill,
@@ -60,6 +69,7 @@ from ohlryn.application.live.paper._store import (
     PaperOrder,
 )
 from ohlryn.application.live.streams import PRICE_STALE_AFTER
+from ohlryn.calendar import TradingCalendar, is_order_eligible, next_open, session_bounds
 from ohlryn.live import (
     AccountBalance,
     AccountCashFlow,
@@ -84,6 +94,7 @@ from ohlryn.live import (
     TimeInForce,
     UnsupportedOperation,
 )
+from ohlryn.live.exchange.declarations import VenueDeclarations, declared
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger("ohlryn.live")
@@ -93,11 +104,40 @@ logger = logging.getLogger("ohlryn.live")
 #: settlement to the balance well inside the hour it happened in, at one
 #: public request per traded instrument.
 _FUNDING_SWEEP_INTERVAL = timedelta(minutes=10)
+#: Where a US share's ex-date begins: midnight on the exchange's clock.
+_EXCHANGE_TIME = ZoneInfo("America/New_York")
 
 #: How often resting orders are checked against a price asked for by REST,
 #: for an instrument whose pushed price has gone stale or never arrived. With a
 #: healthy price stream this asks for nothing: every push is checked already.
 WATCH_INTERVAL_SECONDS = 1.0
+
+
+#: What the venue declares about itself, carried on its paper book. Not the
+#: credentials: the book is built with none, whatever the connector needed.
+_FORWARDED_DECLARATIONS = (
+    "INSTRUMENT_CATALOG_SUPPORTED",
+    "MAX_ACCOUNT_LEVERAGE",
+    "MARGIN_SUPPORTED",
+    "SHORT_SELLING_SUPPORTED",
+    "CLIENT_ORDER_ID_SUPPORTED",
+    "CONDITIONAL_ORDERS_SUPPORTED",
+    "MARKET_ORDERS_SUPPORTED",
+    "INSTRUMENT_ID_GRAMMAR",
+)
+
+
+def _session_close(calendar: TradingCalendar, placed_at: datetime) -> datetime:
+    """When the session an order placed at ``placed_at`` is for closes.
+
+    The one it was placed in, or -- placed while the exchange was shut -- the
+    next one.
+    """
+
+    opens = next_open(calendar, placed_at)
+    bounds = session_bounds(calendar, opens.astimezone(calendar.timezone).date())
+    assert bounds is not None
+    return bounds.closes_at
 
 
 class _Default:
@@ -123,6 +163,7 @@ class PaperExchange(IExchange):
         path: Path,
         now: Callable[[], datetime] | None = None,
         watch_interval: float | None | _Default = _DEFAULT,
+        calendar: TradingCalendar | None = None,
     ) -> None:
         if not isinstance(market, IExchange):
             raise TypeError("a paper venue reads the market of an IExchange")
@@ -130,9 +171,17 @@ class PaperExchange(IExchange):
         # nothing that holds this object reaches the connector by accident,
         # and nothing in this class calls one of its account or order methods.
         self.__market = market
+        # The venue's own rules, held as its: a book in front of a venue that
+        # takes no market order takes none either, and whatever asks this
+        # object what the venue allows is told what the venue says rather than
+        # the permissive defaults of a class that declares nothing.
+        self._declarations = VenueDeclarations.of(market)
+        for name in _FORWARDED_DECLARATIONS:
+            setattr(self, name, declared(market, name, getattr(IExchange, name)))
         self.name = market.name
         self.balance_currency = market.balance_currency
         self.paper = True
+        self._calendar = calendar
         self._settings = settings
         self._store = PaperBookStore(path)
         self._now = now or (lambda: datetime.now(tz=UTC))
@@ -140,7 +189,12 @@ class PaperExchange(IExchange):
         self._opened = False
         #: Empty until the book is opened, then read from it.
         self._account = PaperAccount(
-            settings, wallet=Decimal(0), positions={}, leverage={}, resting=()
+            settings,
+            wallet=Decimal(0),
+            positions={},
+            leverage={},
+            resting=(),
+            cash=not self._declarations.margin_supported,
         )
         #: The last price pushed for each instrument and when it was pushed.
         self._pushed: dict[str, tuple[float, datetime]] = {}
@@ -148,6 +202,7 @@ class PaperExchange(IExchange):
         self._tasks: set[asyncio.Task[None]] = set()
         self._funding_checked_at: datetime | None = None
         self._funding_unsupported_said = False
+        self._dividends_checked_at: datetime | None = None
         self._stream = _PaperOrderStream()
         #: Orders whose fill has failed and been reported once.
         self._failing: set[str] = set()
@@ -190,6 +245,7 @@ class PaperExchange(IExchange):
             positions=self._store.positions(),
             leverage=self._store.leverages(),
             resting=self._store.open_orders(),
+            cash=not self._declarations.margin_supported,
         )
         self._opened = True
         if self._watch_interval is not None:
@@ -314,6 +370,10 @@ class PaperExchange(IExchange):
     async def set_leverage_strict(self, symbol: str, leverage: int) -> None:
         if type(leverage) is not int or leverage < 1:
             raise DefinitiveOrderRejection(BOOK, "LEVERAGE", f"invalid leverage {leverage!r}")
+        if self._account.cash and leverage != 1:
+            raise DefinitiveOrderRejection(
+                BOOK, "LEVERAGE", f"{self.name} is a cash account, which borrows nothing"
+            )
         venue_symbol = self.clean_symbol(symbol)
         async with self._lock:
             with self._store.transaction():
@@ -342,7 +402,9 @@ class PaperExchange(IExchange):
         self, start_date: datetime, end_date: datetime
     ) -> list[AccountCashFlow]:
         # Nothing is deposited into or withdrawn from a paper book after it
-        # opens. An empty answer is a fact here, not an unanswered question.
+        # opens. An empty answer is a fact here, not an unanswered question: a
+        # dividend it is paid is a return on its shares, as a funded account's
+        # is, and shows in its cash rather than as a flow.
         return []
 
     async def get_positions(self, *, retry_rate_limit: bool = True) -> list[ExchangePosition]:
@@ -383,6 +445,16 @@ class PaperExchange(IExchange):
             raise OrderNotSent(BOOK, "not-sent", str(exc)) from exc
         if kind not in SIMULATED:
             raise UnsupportedOperation(f"the paper book does not simulate {kind.value} orders")
+        if kind is OrderType.MARKET and not self._declarations.market_orders_supported:
+            raise UnsupportedOperation(
+                f"{self.name} takes no market order, and its paper book takes none either"
+            )
+        if kind in CONDITIONAL and not self._declarations.conditional_orders_supported:
+            raise UnsupportedOperation(
+                f"{self.name} holds no {kind.value} order, so its paper book does not"
+            )
+        if client_order_id is not None and not self._declarations.client_order_id_supported:
+            raise UnsupportedOperation(f"{self.name} carries no client order id")
         time_in_force = _time_in_force((params or {}).get("timeInForce"))
         quantity = self._sendable_quantity(symbol, amount)
         if kind is not OrderType.MARKET and (price is None or not price > 0):
@@ -397,13 +469,19 @@ class PaperExchange(IExchange):
                 raise OrderNotSent(BOOK, "not-sent", str(exc)) from exc
         reference = await self._price(venue_symbol)
         self._check_notional(symbol, quantity, price or reference, reduce_only)
+        if kind is OrderType.MARKET and not self._in_session(self._now()):
+            raise OrderNotSent(BOOK, "not-sent", f"{self.name}'s exchange is closed")
         async with self._lock:
             if client_order_id is not None and self._store.client_order_id_taken(client_order_id):
                 raise DefinitiveOrderRejection(
                     BOOK, "DUPLICATE", f"client order id {client_order_id!r} is already used"
                 )
             now = self._now()
+            # Every symbol's: an order left from a session that has closed
+            # holds back cash this one may need.
+            self._publish(self._expire_ended_sessions(now))
             self._publish(self._evaluate(venue_symbol, reference, now))
+            in_session = self._in_session(now)
             with self._atomic(()):
                 order_id = self._store.next_id("order")
                 order = PaperOrder(
@@ -421,8 +499,15 @@ class PaperExchange(IExchange):
                     updated_at=now,
                 )
                 marks = self._marks()
-                self._account.admit(order, reference, marks)
-                self._record(order, self._account.place(order, reference, now, marks))
+                self._account.admit(order, reference, marks, in_session=in_session)
+                if in_session:
+                    self._record(order, self._account.place(order, reference, now, marks))
+                else:
+                    if time_in_force in {TimeInForce.IOC, TimeInForce.FOK}:
+                        # Nothing can fill now, so there is nothing for it to
+                        # fill immediately or not at all.
+                        self._account.expire(order, now)
+                    self._record(order, None)
             if order.status is OrderStatus.PENDING:
                 self._account.rest(order)
             return self._report(order)
@@ -469,6 +554,7 @@ class PaperExchange(IExchange):
     ) -> list[ExchangeOrder]:
         venue_symbol = None if symbol is None else self.clean_symbol(symbol)
         async with self._lock:
+            self._publish(self._expire_ended_sessions(self._now()))
             return [self._report(order) for order in self._account.resting(venue_symbol)]
 
     async def get_open_orders_strict(self, symbol: str | None = None) -> list[ExchangeOrder]:
@@ -620,6 +706,8 @@ class PaperExchange(IExchange):
         while True:
             await asyncio.sleep(interval)
             try:
+                async with self._lock:
+                    self._publish(self._expire_ended_sessions(self._now()))
                 stale = {
                     symbol
                     for symbol in self._account.resting_symbols()
@@ -652,15 +740,37 @@ class PaperExchange(IExchange):
         Returns the orders it changed, for the caller to push.
         """
 
+        changed = self._expire_ended_sessions(now, symbol)
+        if not self._in_session(now):
+            return changed
         resting = sorted(self._account.resting(symbol), key=lambda order: int(order.order_id))
         marks = self._marks()
-        changed: list[PaperOrder] = []
         for order in resting:
+            # Placed while the exchange was shut and not yet looked at inside
+            # a session: the price it meets now is the first it can trade at,
+            # and it trades there rather than at its own limit. Looked at once,
+            # it is an ordinary resting order -- marked by its update time, so
+            # a restart does not hand it the open again.
+            opened_through = self._awaiting_open(order)
             if not reached(order, price):
+                if opened_through:
+                    try:
+                        with self._atomic((order,)):
+                            order.updated_at = now
+                            self._store.save_order(order)
+                    except Exception:
+                        # Still awaiting the open, and marked on the next price;
+                        # what this pass already filled is still pushed.
+                        logger.exception("paper venue could not mark order %s", order.order_id)
                 continue
             try:
                 with self._atomic((order,)):
-                    self._record(order, self._account.react(order, price, now, marks))
+                    self._record(
+                        order,
+                        self._account.react(
+                            order, price, now, marks, opened_through=opened_through
+                        ),
+                    )
             except Exception:
                 # Left resting, in the file and in memory alike, and asked
                 # again on the next price; the orders already filled in this
@@ -676,6 +786,35 @@ class PaperExchange(IExchange):
                 self._account.retire(order)
                 changed.append(order)
         return changed
+
+    def _awaiting_open(self, order: PaperOrder) -> bool:
+        return (
+            self._calendar is not None
+            and order.updated_at == order.created_at
+            and not is_order_eligible(self._calendar, order.created_at)
+        )
+
+    def _in_session(self, now: datetime) -> bool:
+        return self._calendar is None or is_order_eligible(self._calendar, now)
+
+    def _expire_ended_sessions(self, now: datetime, symbol: str | None = None) -> list[PaperOrder]:
+        """Expire what rests past the close of the session it was placed for."""
+
+        if self._calendar is None:
+            return []
+        ended = [
+            order
+            for order in self._account.resting(symbol)
+            if _session_close(self._calendar, order.created_at) <= now
+        ]
+        if ended:
+            with self._atomic(ended):
+                for order in ended:
+                    self._account.expire(order, now)
+                    self._store.save_order(order)
+            for order in ended:
+                self._account.retire(order)
+        return ended
 
     def _marks(self) -> dict[str, float]:
         """The fresh pushed price of every held instrument, for margin inside a fill."""
@@ -763,6 +902,77 @@ class PaperExchange(IExchange):
             await self._sweep_funding(force=False)
         except Exception as exc:
             logger.warning("paper venue could not read settled funding yet: %s", exc)
+        try:
+            await self._credit_dividends()
+        except Exception as exc:
+            logger.warning("paper venue could not read dividends yet: %s", exc)
+
+    async def _credit_dividends(self) -> None:
+        """Pay the book the cash dividends on the shares it held going ex.
+
+        Read from a market that states them (``fetch_dividends(symbol, start=,
+        end=)``, a broker's rights read): the shares held at the start of the
+        ex-date -- bought before it, read from the fills -- times the amount
+        per share, once per dividend, into cash. Paid when the market first
+        states the amount, which a broker does around the payment; gross, as
+        the backtest's adjusted prices count it.
+        """
+
+        reader = getattr(self.__market, "fetch_dividends", None)
+        if reader is None:
+            return
+        now = self._now()
+        if (
+            self._dividends_checked_at is not None
+            and now - self._dividends_checked_at < _FUNDING_SWEEP_INTERVAL
+        ):
+            return
+        self._dividends_checked_at = now
+        today = now.astimezone(_EXCHANGE_TIME).date()
+        async with self._lock:
+            firsts = {
+                symbol: self._store.first_execution(symbol)
+                for symbol in self._store.traded_symbols()
+            }
+        for symbol, first in firsts.items():
+            if first is None:
+                continue
+            start = first.astimezone(_EXCHANGE_TIME).date()
+            try:
+                dividends = await reader(symbol, start=start, end=today)
+            except Exception as exc:
+                # One instrument the market no longer answers for -- delisted,
+                # renamed -- must not keep every later one unpaid. Asked again
+                # on the next sweep, from the same start, so nothing is lost.
+                logger.warning("paper venue could not read %s dividends yet: %s", symbol, exc)
+                continue
+            for dividend in dividends:
+                if dividend.ex_date > today:
+                    continue
+                if dividend.currency != self.balance_currency:
+                    logger.warning(
+                        "paper venue skips a %s dividend on %s paid in %s",
+                        dividend.ex_date,
+                        symbol,
+                        dividend.currency,
+                    )
+                    continue
+                going_ex = datetime.combine(dividend.ex_date, time(), tzinfo=_EXCHANGE_TIME)
+                async with self._lock:
+                    shares = self._store.position_at(symbol, going_ex)
+                    if shares <= 0:
+                        continue
+                    with self._atomic(()):
+                        if self._store.add_dividend(
+                            symbol,
+                            dividend.ex_date,
+                            kind=str(getattr(dividend, "kind", "cash")),
+                            per_share=Decimal(dividend.amount),
+                            shares=shares,
+                            credited_at=now,
+                        ):
+                            self._account.charge(-(Decimal(dividend.amount) * shares))
+                            self._store.set_wallet(self._account.wallet)
 
     async def _sweep_funding(self, *, force: bool) -> None:
         """Charge every settlement published since the last one charged.

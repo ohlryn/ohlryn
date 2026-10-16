@@ -145,14 +145,10 @@ def test_stated_paper_values_replace_the_defaults(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("change", "refusal"),
     [
-        (
-            lambda d: d["venue"].update(credentials={"api_key_env": "K", "secret_key_env": "S"}),
-            "states both credentials and paper",
-        ),
         (lambda d: d["venue"].update(testnet=True), "drop venue.testnet"),
         (
-            lambda d: d["venue"].update(exchange="kis"),
-            "does not simulate 'kis'",
+            lambda d: d["venue"].update(credentials={"account_env": "A"}),
+            "unknown bot config venue credentials field",
         ),
         (lambda d: d["runtime"].update(orders="disabled"), "traded by a run that sends orders"),
         (lambda d: d["venue"].update(paper={"fee": 1}), "unknown bot config venue paper field"),
@@ -343,7 +339,70 @@ def test_a_connector_that_needs_keys_cannot_be_paper(tmp_path: Path) -> None:
         write_paper_bot(tmp_path, connector_source=keyed, connector_module="keyed_venue")
     )
 
-    with pytest.raises(LivePluginError, match="paper run builds its connector without credentials"):
+    with pytest.raises(LivePluginError, match="MARKET_DATA_CREDENTIALS alone"):
+        compose_live_run(config)
+
+
+_SIGNED_MARKET_VENUE = (
+    "from demo_venue import DemoVenue\n\n"
+    "class SignedMarket(DemoVenue):\n"
+    "    MARKET_DATA_CREDENTIALS = ('api_key',)\n\n"
+    "def make_connector(api_key=None, secret_key=None):\n"
+    "    return SignedMarket(api_key, secret_key)\n"
+)
+
+
+def _signed_market_bot(tmp_path: Path, credentials: dict[str, str]) -> Path:
+    import json
+
+    connector = tmp_path / "signed_venue.py"
+    connector.write_text(_SIGNED_MARKET_VENUE)
+    path = write_paper_bot(tmp_path, connector_source=connector, connector_module="signed_venue")
+    document = json.loads(path.read_text())
+    document["venue"]["credentials"] = credentials
+    path.write_text(json.dumps(document))
+    return path
+
+
+def test_a_venue_whose_quotes_are_signed_is_paper_with_its_market_keys(tmp_path, monkeypatch):
+    from ohlryn.application.live.paper import PaperExchange
+
+    monkeypatch.setenv("SIGNED_KEY", "market-key")
+    config = load_live_run_config(_signed_market_bot(tmp_path, {"api_key_env": "SIGNED_KEY"}))
+
+    composition = compose_live_run(config)
+
+    assert isinstance(composition.venue, PaperExchange)
+
+
+def test_a_paper_run_on_a_public_market_holds_no_key(tmp_path, monkeypatch) -> None:
+    import json
+
+    monkeypatch.setenv("DEMO_KEY", "k")
+    monkeypatch.setenv("DEMO_SECRET", "s")
+    path = write_paper_bot(tmp_path)
+    document = json.loads(path.read_text())
+    document["venue"]["credentials"] = {"api_key_env": "DEMO_KEY", "secret_key_env": "DEMO_SECRET"}
+    path.write_text(json.dumps(document))
+
+    with pytest.raises(LiveConfigError, match="and no others"):
+        compose_live_run(load_live_run_config(path))
+
+
+def test_a_paper_run_holds_no_key_its_venue_does_not_read_the_market_with(
+    tmp_path, monkeypatch
+) -> None:
+    # The secret signs orders on this venue, not quotes: a paper document
+    # naming it is refused rather than handed a key it must never use.
+    monkeypatch.setenv("SIGNED_KEY", "market-key")
+    monkeypatch.setenv("SIGNED_SECRET", "order-secret")
+    config = load_live_run_config(
+        _signed_market_bot(
+            tmp_path, {"api_key_env": "SIGNED_KEY", "secret_key_env": "SIGNED_SECRET"}
+        )
+    )
+
+    with pytest.raises(LiveConfigError, match="and no others"):
         compose_live_run(config)
 
 

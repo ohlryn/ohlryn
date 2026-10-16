@@ -111,6 +111,11 @@ class IExchange(ABC):
     #: connector. Each venue declares its own tuple without teaching the
     #: resolver venue-specific branches.
     REQUIRED_CREDENTIALS: ClassVar[tuple[str, ...]] = ()
+    #: The ones reading the public market alone takes -- what a paper run
+    #: builds the connector with. Empty where the market is read unsigned; a
+    #: venue that signs its quotes names the keys that sign them, never the
+    #: ones that name an account.
+    MARKET_DATA_CREDENTIALS: ClassVar[tuple[str, ...]] = ()
     #: Whether this venue publishes the authoritative instrument catalog a
     #: dynamic universe is selected from. `False` is not "the catalog is
     #: elsewhere" -- it is that a strategy declaring a universe has no source

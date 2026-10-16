@@ -30,6 +30,7 @@ from ohlryn.live import (
     AmbiguousOrderSubmission,
     BinanceFuturesClient,
     BybitFuturesClient,
+    CredentialsNotGiven,
     DefinitiveOrderRejection,
     ExchangeOrder,
     ExchangePositionDirection,
@@ -108,6 +109,51 @@ def test_the_account_number_is_never_printed_in_full() -> None:
     assert connector.masked_account == "****5678-01"
     assert "12345678" not in repr(connector)
     assert len(connector.account_fingerprint) == 64
+
+
+async def _market_only(*, testnet: bool = False) -> tuple[KisUsStockClient, FakeKisSession]:
+    connector = KisUsStockClient(
+        app_key=Secret("test-app-key"),
+        app_secret=Secret("test-app-secret"),
+        testnet=testnet,
+        clock=InstantClock(),
+    )
+    session = FakeKisSession()
+    connector.async_session = session
+    # A paper gateway's startup asks for the account's open orders; a client
+    # with no account must not, and this session answers no such read.
+    await connector.initialize()
+    session.requests.clear()
+    return connector, session
+
+
+@pytest.mark.parametrize("testnet", [False, True])
+async def test_a_client_without_an_account_reads_the_market(testnet) -> None:
+    connector, session = await _market_only(testnet=testnet)
+    session.queue(PRICE, FakeResponse(load("kis-price.json")))
+
+    assert connector.public_only
+    assert await connector.get_current_price("SPY") == 500.70
+    assert connector.masked_account == "no account"
+    assert connector.market_stream(["SPY"]).mark_price_streams
+
+
+async def test_a_client_without_an_account_sends_nothing_for_the_account() -> None:
+    connector, session = await _market_only()
+
+    for read in (
+        connector.get_balance(),
+        connector.get_positions(),
+        connector.get_open_orders(),
+        connector.create_order("SPY", "BUY", "limit", 1, price=500.0),
+    ):
+        with pytest.raises(CredentialsNotGiven):
+            await read
+    with pytest.raises(CredentialsNotGiven):
+        connector.order_stream()
+    with pytest.raises(CredentialsNotGiven):
+        _ = connector.account_fingerprint
+    assert session.requests == []
 
 
 def test_the_fingerprint_separates_two_accounts() -> None:

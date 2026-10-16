@@ -402,7 +402,13 @@ def _dividend_coverage(symbol: str, frame: pd.DataFrame) -> DividendCoverage:
 
 
 def kis_client(document: Mapping[str, Any], *, config_root: Path) -> Any:
-    """The bot's own KIS connector: its keys, its token, a slice of its budget."""
+    """The bot's own KIS connector: its keys, its token, a slice of its budget.
+
+    Built for the market alone, with no account number: a refresh reads
+    history and dividends, and a connector that cannot name the account
+    cannot reach an order or an account read. A paper bot's document names no
+    account to begin with.
+    """
 
     from ohlryn.application.live.account import resolve_credentials
     from ohlryn.application.live.bot_config import read_runtime, read_venue
@@ -415,8 +421,6 @@ def kis_client(document: Mapping[str, Any], *, config_root: Path) -> Any:
     return KisUsStockClient(
         credentials["app_key"],
         credentials["app_secret"],
-        credentials["account_no"],
-        hts_id=credentials.get("hts_id"),
         testnet=venue.testnet,
         token_cache_path=token_cache_path(runtime.directory),
         calls_per_second=REFERENCE_CALLS_PER_SECOND,

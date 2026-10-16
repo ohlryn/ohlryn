@@ -294,6 +294,24 @@ def test_the_refresh_signs_with_the_bots_key_token_and_a_slice_of_its_budget(tmp
 
     assert client.rate_limiter.max_calls == REFERENCE_CALLS_PER_SECOND == 2
     assert client._auth._token_cache_path == token_cache_path(tmp_path / "runtime")
+    # It reads history and dividends: the account is not one of its keys.
+    assert client.public_only
+
+
+def test_a_paper_bot_refreshes_with_the_app_keys_alone(tmp_path, monkeypatch):
+    from ohlryn.application.reference.broker import kis_client
+
+    monkeypatch.setenv("KIS_APP_KEY", "key")
+    monkeypatch.setenv("KIS_APP_SECRET", "secret")
+    document = kis_bot()
+    document["venue"]["credentials"] = {
+        "app_key_env": "KIS_APP_KEY",
+        "app_secret_env": "KIS_APP_SECRET",
+    }
+    document["venue"]["paper"] = {}
+    document["runtime"]["orders"] = "enabled"
+
+    assert kis_client(document, config_root=tmp_path).public_only
 
 
 def test_a_dividend_file_that_changes_changes_the_history_fingerprint(tmp_path):

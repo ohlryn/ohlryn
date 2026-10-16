@@ -27,6 +27,7 @@ _REPOSITORY = Path(__file__).parents[1]
 #: The name each field reads, so the two halves cannot drift apart silently.
 _DECLARATIONS = {
     "required_credentials": "REQUIRED_CREDENTIALS",
+    "market_data_credentials": "MARKET_DATA_CREDENTIALS",
     "instrument_catalog_supported": "INSTRUMENT_CATALOG_SUPPORTED",
     "max_account_leverage": "MAX_ACCOUNT_LEVERAGE",
     "margin_supported": "MARGIN_SUPPORTED",

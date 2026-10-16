@@ -179,8 +179,13 @@ def assemble_bot_document(
             "position_mode": "one-way",
             "testnet": False,
             # A paper account in place of the keys: the bot reaches the venue's
-            # public market only, with the paper defaults.
-            **({"paper": {}} if paper else {"credentials": _credentials(venue, environment)}),
+            # public market only, with the paper defaults, holding what reading
+            # that market takes where its quotes are signed.
+            **(
+                {"paper": {}, **_market_credentials(venue)}
+                if paper
+                else {"credentials": _credentials(venue, environment)}
+            ),
         },
         # The top-level value remains the source-compatible default. Every
         # strategy also carries its actual model, which execution now reads.
@@ -232,6 +237,14 @@ def _credentials(venue: DeployVenue, environment: Mapping[str, str]) -> dict[str
         (field, env) for field, env in venue.optional_credentials if environment.get(env)
     )
     return credentials
+
+
+def _market_credentials(venue: DeployVenue) -> dict[str, dict[str, str]]:
+    return (
+        {"credentials": dict(venue.market_data_credentials)}
+        if venue.market_data_credentials
+        else {}
+    )
 
 
 def _require_venue_account(
