@@ -226,17 +226,20 @@ def test_a_backtest_refuses_a_declaration_it_cannot_read_before_it_trades():
         _backtest(LimitLadder, slippage=0.002)
 
 
-def test_the_rust_portfolio_stage_refuses_a_ladder_it_would_run_at_market():
+def test_the_rust_portfolio_stage_resolves_a_ladder_and_refuses_schedule_changes():
     from types import SimpleNamespace
 
-    from ohlryn.backtest.native_provider import BackendError, NativeBackend
+    from ohlryn.backtest.native_provider import BackendError, NativeBackend, _portfolio_execution
 
     provider = object.__new__(NativeBackend)
     provider._native = SimpleNamespace(native_portfolio_rebalance_enable=lambda name, params: True)
     laddered = SimpleNamespace(portfolio_rebalance_enable=True, execution=LimitLadder())
 
-    with pytest.raises(BackendError, match="LimitLadder"):
-        provider._require_same_portfolio_mode("Holder", {}, laddered)
+    provider._require_same_portfolio_mode("Holder", {}, laddered)
+    assert _portfolio_execution(laddered) == {
+        "include_unrealized": True,
+        "limit_ceiling_bps": 50.0,
+    }
     provider._require_same_portfolio_mode(
         "Holder", {}, SimpleNamespace(portfolio_rebalance_enable=True)
     )

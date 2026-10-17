@@ -38,7 +38,7 @@ import ast
 import bisect
 import json
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
@@ -84,6 +84,7 @@ _TIMEFRAME_STEPS = {
     "15m": timedelta(minutes=15),
     "1h": timedelta(hours=1),
     "4h": timedelta(hours=4),
+    "1d": timedelta(days=1),
 }
 _VENUE = "example-venue"
 _STRATEGY_ID = "parity"
@@ -199,6 +200,8 @@ class PortfolioRules:
     keep_cycles: tuple[int, ...] = ()
     cash_cycles: tuple[int, ...] = ()
     declare_slots: bool = True
+    capital_basis: str = "account_equity"
+    limit_ceiling_bps: float | None = None
 
 
 @dataclass(frozen=True)
@@ -263,6 +266,8 @@ class Scenario:
     # Exact OHLC and one entry signal for small execution-policy regressions.
     scripted_bars: tuple[tuple[float, float, float, float], ...] = ()
     entry_side: str = "long"
+    scripted_entry_index: int = 1
+    stock_pairs: tuple[str, ...] = ()
 
     def strategy_runs(self) -> tuple[Run, ...]:
         return self.runs or (Run(_STRATEGY_ID, self.base_timeframe, self.pairs, self.rules),)
@@ -863,6 +868,91 @@ SCENARIOS: tuple[Scenario, ...] = (
 )
 
 
+# Same decisions and candles, changing only the account budget or order ceiling.
+_portfolio_base = next(s for s in SCENARIOS if s.name == "portfolio_beside_a_signal_strategy")
+SCENARIOS += tuple(
+    replace(
+        _portfolio_base,
+        name=name,
+        description=description,
+        runs=(
+            replace(
+                _portfolio_base.runs[0],
+                portfolio=replace(_portfolio_base.runs[0].portfolio, **options),
+            ),
+            _portfolio_base.runs[1],
+        ),
+    )
+    for name, description, options in (
+        (
+            "portfolio_realized_budget",
+            "A mixed account portfolio sizes from realized capital, excluding open PnL.",
+            {"capital_basis": "realized"},
+        ),
+        (
+            "portfolio_ladder_at_ceiling",
+            "Slippage equal to the ladder ceiling permits the same fills as market orders.",
+            {"limit_ceiling_bps": 2.0},
+        ),
+        (
+            "portfolio_ladder_past_ceiling",
+            "Slippage past the ladder ceiling prevents every portfolio order; "
+            "the other strategy still trades.",
+            {"limit_ceiling_bps": 1.0},
+        ),
+    )
+)
+
+SCENARIOS += (
+    Scenario(
+        name="stock_daily_open_close",
+        description=(
+            "Stock daily rows execute at NYSE opens and value the account at closes, "
+            "without future intraday ranges at the open."
+        ),
+        rules=StrategyRules(2, 0.3, 0.0, None, None),
+        pairs=("SPY",),
+        candles=90,
+        seed=42,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=False,
+        signal_probability=0.15,
+        base_timeframe="1d",
+        stock_pairs=("SPY",),
+    ),
+)
+
+_stock_base = next(s for s in SCENARIOS if s.name == "stock_daily_open_close")
+SCENARIOS += (
+    replace(
+        _stock_base, name="stock_daily_stop", rules=replace(_stock_base.rules, stop_fraction=0.02)
+    ),
+)
+
+# January 5 supplies the entry signal, January 6 opens it and reaches TP
+# intraday. Only January 7's open can fill it; a 20% stop cannot mask TP.
+for _partial in (False, True):
+    SCENARIOS += (
+        replace(
+            _stock_base,
+            name="stock_daily_partial_take_profit" if _partial else "stock_daily_take_profit",
+            rules=replace(
+                _stock_base.rules,
+                stop_fraction=0.2,
+                take_profit_fraction=0.1,
+                take_profit_percent=0.5 if _partial else None,
+            ),
+            candles=8,
+            signal_probability=0,
+            scripted_entry_index=4,
+            scripted_bars=((100, 101, 99, 100),) * 5
+            + ((100, 115, 99, 105), (107, 109, 106, 108), (108, 109, 107, 108)),
+        ),
+    )
+
+
 @dataclass(frozen=True)
 class HistoryCase:
     """One strategy's warm-up budget: what it reads and what its setting asks."""
@@ -1012,7 +1102,8 @@ def build_candles(scenario: Scenario) -> dict[str, dict[str, list]]:
                     columns[name][index] = value
                 for signal in _SIGNALS:
                     columns[signal][index] = int(
-                        index == 1 and signal == f"enter_{scenario.entry_side}"
+                        index == scenario.scripted_entry_index
+                        and signal == f"enter_{scenario.entry_side}"
                     )
         for shocked_pair, index, extreme in scenario.shocks:
             if shocked_pair == pair:
@@ -1282,7 +1373,15 @@ def _portfolio_strategy(rules: PortfolioRules) -> type[IStrategy]:
     anchor = _EPOCH + timedelta(hours=rules.anchor_hours)
     interval = timedelta(hours=rules.interval_hours)
 
+    from ohlryn.strategy.portfolio_execution import LimitLadder, MarketOrders
+
     class PortfolioParityStrategy(PortfolioStrategy):
+        capital_basis = rules.capital_basis
+        execution = (
+            MarketOrders()
+            if rules.limit_ceiling_bps is None
+            else LimitLadder((rules.limit_ceiling_bps,))
+        )
         custom_leverage = rules.leverage
         can_short = True
         data = PortfolioData(
@@ -1360,7 +1459,14 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
     step = _TIMEFRAME_STEPS[scenario.base_timeframe]
     first = _EPOCH
     last = _EPOCH + (scenario.candles - 1) * step
-    session_map = dict.fromkeys(scenario.pairs, "always_open")
+    session_map = {
+        pair: "nyse_rth" if pair in scenario.stock_pairs else "always_open"
+        for pair in scenario.pairs
+    }
+    market_map = {
+        pair: (MarketType.STOCK if pair in scenario.stock_pairs else MarketType.CRYPTO, _VENUE)
+        for pair in scenario.pairs
+    }
     source = HistoricalDataSource(
         start_date=first,
         end_date=last + step,
@@ -1430,11 +1536,34 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
             if run.costs is not None
         },
         pair_session_map=session_map,
+        pair_market_map=market_map,
         data_provider=source,
         instruments=_instruments(scenario),
     )
     trades, equity = backtester.run()
     return backtester, trades, equity
+
+
+def _daily_candles(scenario, candles):
+    from ohlryn.backtest.engine.loop import _runtime_candle_frame
+
+    result = {}
+    for pair in scenario.stock_pairs:
+        raw = pd.DataFrame(candles["1d"][pair])
+        raw["date"] = _datetimes(raw["date"].tolist())
+        runtime = _runtime_candle_frame(raw, pair, "1d", {pair: (MarketType.STOCK, _VENUE)})
+        result[pair] = [
+            {
+                "source_ms": _milliseconds(row.source_timestamp),
+                "open_ms": _milliseconds(row.date),
+                "close_ms": _milliseconds(row.available_at),
+                "close": row.close,
+                "low": row.session_low,
+                "high": row.session_high,
+            }
+            for row in runtime.itertuples()
+        ]
+    return result
 
 
 def run_scenario(scenario: Scenario) -> dict[str, Any]:
@@ -1453,7 +1582,10 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
         "config": {
             "timeframe": scenario.base_timeframe,
             "start_ms": _milliseconds(first),
-            "end_ms": _milliseconds(last),
+            "end_ms": _milliseconds(last + step if scenario.stock_pairs else last),
+            **(
+                {"daily_candles": _daily_candles(scenario, candles)} if scenario.stock_pairs else {}
+            ),
             "initial_capital": scenario.initial_capital,
             "commission_rate": scenario.commission_rate,
             "slippage_rate": scenario.slippage_rate,
@@ -1550,6 +1682,16 @@ def _portfolio_rules(rules: PortfolioRules) -> dict[str, Any]:
         "keep_cycles": list(rules.keep_cycles),
         "cash_cycles": list(rules.cash_cycles),
         "declare_slots": rules.declare_slots,
+        **(
+            {"capital_basis": rules.capital_basis}
+            if rules.capital_basis != "account_equity"
+            else {}
+        ),
+        **(
+            {"limit_ceiling_bps": rules.limit_ceiling_bps}
+            if rules.limit_ceiling_bps is not None
+            else {}
+        ),
     }
 
 

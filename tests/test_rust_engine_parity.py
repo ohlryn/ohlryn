@@ -204,3 +204,18 @@ def test_stop_scenarios_reach_their_execution_policy(side, path):
                 trade["entry_price"] * (1 + sign * 0.1)
             )
             assert trade["exit_tag"] == "take_profit"
+
+
+def test_daily_take_profit_fixtures_execute_only_at_the_next_open():
+    recorded = {entry["name"]: entry for entry in _fixture()["scenarios"]}
+    for partial in (False, True):
+        name = "stock_daily_partial_take_profit" if partial else "stock_daily_take_profit"
+        result = recorded[name]["expected"]
+        opened, exited = result["orders"]
+        assert exited["effect"] == ("reduce" if partial else "close")
+        assert exited["timestamp"] == opened["timestamp"] + 86_400_000
+        assert exited["requested_price"] == 107.0
+        assert exited["amount"] == pytest.approx(opened["amount"] * (0.5 if partial else 1))
+        assert result["trades"][0]["is_open"] is partial
+        if not partial:
+            assert result["trades"][0]["exit_tag"] == "take_profit"

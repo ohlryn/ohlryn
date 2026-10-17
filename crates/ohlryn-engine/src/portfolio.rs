@@ -29,6 +29,40 @@ use crate::trade::{PositionSide, StopLossTakeProfitContext};
 /// The tag a portfolio transaction puts on every order it places.
 const REBALANCE_TAG: &str = "portfolio_rebalance";
 
+/// Canonical portfolio sizing and candle-fill policy, resolved by the caller.
+#[derive(Debug, Clone, Copy, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioExecution {
+    pub include_unrealized: bool,
+    pub limit_ceiling_bps: Option<f64>,
+}
+
+/// Exchange-calendar windows and data prepared by a strategy's native input
+/// adapter. Only data travels here: targets are still computed by Rust.
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResolvedPortfolio {
+    pub cycles: Vec<PortfolioCycle>,
+    pub data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PortfolioCycle {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub signal_at: Option<i64>,
+    pub data_through: i64,
+    pub entry_until_ms: i64,
+    pub inputs: serde_json::Value,
+}
+
+impl Default for PortfolioExecution {
+    fn default() -> Self {
+        Self { include_unrealized: true, limit_ceiling_bps: None }
+    }
+}
+
 /// Cycles a fixed interval apart from an anchor -- canonical `IntervalSchedule`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RebalanceSchedule {
@@ -128,6 +162,9 @@ pub struct PortfolioContext<'a> {
     pub additional_data: &'a [PortfolioWindow<'a>],
     /// Open positions, empty unless `include_holdings` is declared.
     pub holdings: &'a [PortfolioHolding],
+    /// Immutable external inputs and the active calendar window's metadata.
+    pub resolved_data: Option<&'a serde_json::Value>,
+    pub cycle_inputs: Option<&'a serde_json::Value>,
 }
 
 /// One slot of a target -- canonical `PortfolioWeight`.
@@ -193,7 +230,8 @@ impl Transaction {
 
 /// One portfolio strategy's declarations and what the run has decided for it.
 struct PortfolioRun {
-    schedule: RebalanceSchedule,
+    schedule: Option<RebalanceSchedule>,
+    resolved: Option<ResolvedPortfolio>,
     data: PortfolioData,
     timeframe: String,
     timeframe_ms: i64,
@@ -249,6 +287,11 @@ impl PortfolioCandle<'_> {
         let high = if self.highs[pair] > 0.0 { self.highs[pair] } else { mark };
         (low, high)
     }
+
+    fn can_order(&self, strategy: usize, local: usize, pair: usize) -> bool {
+        let index = self.cache_indices[strategy][local];
+        self.market[pair].is_some() && index != usize::MAX && self.cache.valid[index][self.step]
+    }
 }
 
 /// Every portfolio strategy of a run and its transaction state.
@@ -280,11 +323,22 @@ impl<'a> PortfolioBook<'a> {
                 runs.push(None);
                 continue;
             }
-            let schedule = strategy
-                .portfolio_schedule()
-                .ok_or_else(|| invalid(format!("portfolio strategy {} declares no rebalance schedule", entry.strategy_id)))?;
-            if schedule.interval_ms <= 0 {
+            if entry.portfolio_execution.limit_ceiling_bps.is_some_and(|v| !v.is_finite() || v <= 0.0 || v >= 10_000.0) {
+                return Err(invalid("portfolio limit ceiling must be positive and below 10000 bps".into()));
+            }
+            let schedule = strategy.portfolio_schedule();
+            if schedule.is_none() && entry.resolved_portfolio.is_none() {
+                return Err(invalid(format!("portfolio strategy {} declares no rebalance schedule", entry.strategy_id)));
+            }
+            if schedule.is_some_and(|s| s.interval_ms <= 0) {
                 return Err(invalid(format!("portfolio strategy {} needs a positive rebalance interval", entry.strategy_id)));
+            }
+            if let Some(resolved) = &entry.resolved_portfolio {
+                if resolved.cycles.iter().any(|c| c.start_ms >= c.end_ms || c.entry_until_ms < c.start_ms || c.entry_until_ms > c.end_ms
+                    || c.data_through > c.start_ms || c.signal_at.is_some_and(|s| s >= c.data_through))
+                    || resolved.cycles.windows(2).any(|c| c[0].end_ms > c[1].start_ms) {
+                    return Err(invalid("invalid resolved portfolio windows".into()));
+                }
             }
             let data = strategy.portfolio_data();
             for (pair, timeframe) in &data.additional_data {
@@ -298,6 +352,7 @@ impl<'a> PortfolioBook<'a> {
             let timeframe = entry.timeframe.as_deref().unwrap_or(run_timeframe);
             runs.push(Some(PortfolioRun {
                 schedule,
+                resolved: entry.resolved_portfolio.clone(),
                 data,
                 timeframe: timeframe.to_string(),
                 timeframe_ms: data::timeframe_to_minutes(timeframe) * 60_000,
@@ -356,10 +411,14 @@ impl<'a> PortfolioBook<'a> {
         cross_pending: &mut bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let now = candle.current_time;
+        if run.window(now).is_none() {
+            return Ok(());
+        }
         let (strategy, entry) = candle.strategies[si];
         let is_cross = engine.is_cross_margin();
         let slippage = pm.slippage_rate;
         let leverage = strategy.custom_leverage();
+        engine.validate_leverage(leverage)?;
 
         // A cycle that could not be decided is asked again only at the next
         // rebalance: nothing it reads changes before then.
@@ -370,7 +429,7 @@ impl<'a> PortfolioBook<'a> {
             Ok(target) => target,
             Err(_) => {
                 if !run.data.include_holdings {
-                    run.undecided_until = Some(run.schedule.window(now).1);
+                    run.undecided_until = run.window(now).map(|w| w.1);
                 }
                 return Ok(());
             }
@@ -379,7 +438,7 @@ impl<'a> PortfolioBook<'a> {
         let target = if kept { run.snapshot.clone() } else { target };
         let Some(target) = target else {
             // No window to decide yet: too little history before this signal.
-            run.undecided_until = Some(run.schedule.window(now).1);
+            run.undecided_until = run.window(now).map(|w| w.1);
             return Ok(());
         };
         run.snapshot = Some(target.clone());
@@ -412,9 +471,22 @@ impl<'a> PortfolioBook<'a> {
             return Ok(());
         }
         let slot_of = |pair: usize| target.slots.iter().find(|slot| slot.pair == pair);
+        if !target.slots.iter().map(|s| s.pair).chain(positions.iter().copied())
+            .any(|pair| candle.can_order(si, run.local(pair), pair)) {
+            return Ok(());
+        }
+
+        if entry.portfolio_execution.limit_ceiling_bps.is_some_and(|ceiling| slippage * 10_000.0 > ceiling) {
+            return Ok(());
+        }
 
         if fresh {
-            let budget = pm.get_total_equity(prices) * run.capital_weight;
+            let capital = if entry.portfolio_execution.include_unrealized {
+                pm.get_total_equity(prices)
+            } else {
+                pm.current_capital
+            };
+            let budget = capital * run.capital_weight;
             let spendable = affordable_spend(pm, si, budget, &target.slots, &positions, prices, leverage);
             if spendable <= 0.0 {
                 return Ok(());
@@ -456,6 +528,9 @@ impl<'a> PortfolioBook<'a> {
         // Positions the target dropped or flipped close first.
         for &pair in &positions {
             pm.set_current_strategy(si);
+            if !candle.can_order(si, run.local(pair), pair) {
+                continue;
+            }
             let Some(position) = pm.get_position(pair) else { continue };
             if slot_of(pair).is_none_or(|slot| slot.side != position.side)
                 && pm.close_position(pair, prices[pair], now, Some(REBALANCE_TAG))
@@ -470,6 +545,9 @@ impl<'a> PortfolioBook<'a> {
             if adding {
                 for slot in &target.slots {
                     pm.set_current_strategy(si);
+                    if !candle.can_order(si, run.local(slot.pair), slot.pair) {
+                        continue;
+                    }
                     if pm.has_position(slot.pair) {
                         continue;
                     }
@@ -514,6 +592,9 @@ impl<'a> PortfolioBook<'a> {
             }
             for slot in &target.slots {
                 pm.set_current_strategy(si);
+                if !candle.can_order(si, run.local(slot.pair), slot.pair) {
+                    continue;
+                }
                 let Some(position) = pm.get_position(slot.pair) else { continue };
                 if position.side != slot.side {
                     continue;
@@ -599,10 +680,13 @@ impl<'a> PortfolioBook<'a> {
             return Ok(Some(current.clone()));
         }
 
-        let (start, next_rebalance_at) = run.schedule.window(now);
+        let Some((start, next_rebalance_at)) = run.window(now) else { return Ok(None) };
         let duration = run.timeframe_ms;
-        let data_through = start.div_euclid(duration) * duration;
-        let signal_at = data_through - duration;
+        let data_through = run.cycle(now).map_or(start.div_euclid(duration) * duration, |c| c.data_through);
+        let signal_at = match run.cycle(now) {
+            Some(c) => match c.signal_at { Some(at) => at, None => return Ok(None) },
+            None => data_through - duration,
+        };
         if run.data.history_bars == 0 || run.data.min_history_bars == 0 {
             return Err("candle history lengths must be positive integers".to_string());
         }
@@ -678,6 +762,8 @@ impl<'a> PortfolioBook<'a> {
             price_data: &price_data,
             additional_data: &additional,
             holdings: &holdings,
+            resolved_data: run.resolved.as_ref().map(|r| &r.data),
+            cycle_inputs: run.cycle(now).map(|c| &c.inputs),
         };
         let (weights, cash_weight) = match strategy.compute_portfolio_target(&context) {
             TargetDecision::Unavailable(reason) => return Err(reason),
@@ -741,6 +827,19 @@ impl<'a> PortfolioBook<'a> {
 }
 
 impl PortfolioRun {
+    fn cycle(&self, now: i64) -> Option<&PortfolioCycle> {
+        let cycles = &self.resolved.as_ref()?.cycles;
+        let at = cycles.partition_point(|c| c.start_ms <= now).checked_sub(1)?;
+        cycles.get(at).filter(|c| now < c.end_ms)
+    }
+
+    fn window(&self, now: i64) -> Option<(i64, i64)> {
+        if self.resolved.is_some() {
+            self.cycle(now).map(|c| (c.start_ms, c.end_ms))
+        } else {
+            self.schedule.map(|s| s.window(now))
+        }
+    }
     /// The strategy's own index of one of its pairs.
     fn local(&self, pair: usize) -> usize {
         self.pairs.iter().find(|(global, _)| *global == pair).map(|(_, local)| *local).unwrap()
@@ -748,7 +847,10 @@ impl PortfolioRun {
 
     /// Canonical `portfolio_rebalance_due`: the first candle of a cycle.
     fn rebalance_due(&self, now: i64) -> bool {
-        let (start, _) = self.schedule.window(now);
+        if self.resolved.is_some() {
+            return self.cycle(now).is_some_and(|c| now < c.entry_until_ms);
+        }
+        let Some((start, _)) = self.window(now) else { return false };
         start <= now && now < start + self.timeframe_ms
     }
 }
@@ -1069,6 +1171,10 @@ mod tests {
             self.data.clone()
         }
         fn compute_portfolio_target(&self, ctx: &PortfolioContext) -> TargetDecision {
+            if let Some(data) = ctx.resolved_data {
+                assert_eq!(data["source"], "fixture");
+                assert_eq!(ctx.cycle_inputs.unwrap()["session"], 7);
+            }
             let rows = ctx
                 .price_data
                 .iter()
@@ -1118,6 +1224,29 @@ mod tests {
             &[(strategy as &dyn IStrategy, &entry)],
             &[frames],
         )
+    }
+
+    #[test]
+    fn resolved_calendar_uses_its_signal_and_entry_deadline() {
+        for (start, deadline, expected_trades) in [(0, 6 * HOUR, 1), (6 * HOUR, 6 * HOUR, 0)] {
+            let strategy = recorder(None, vec![]);
+            let config = BacktestConfig::single("recorder".into(), serde_json::json!({}),
+                vec!["AAA".into()], "1h".into(), start, 11 * HOUR, 1000.0, 0.0, 0.0, false);
+            let resolved = ResolvedPortfolio { data: serde_json::json!({"source":"fixture"}), cycles: vec![PortfolioCycle {
+                start_ms: 4 * HOUR + HOUR / 2, end_ms: 12 * HOUR,
+                signal_at: Some(3 * HOUR), data_through: 4 * HOUR + HOUR / 2,
+                entry_until_ms: deadline, inputs: serde_json::json!({"session":7}),
+            }] };
+            let entry = StrategyConfig::new("recorder".into(), serde_json::json!({}), vec!["AAA".into()], 1.0, "recorder".into())
+                .with_resolved_portfolio(Some(resolved));
+            let result = Backtester::new(config).run_with_analyzed_data(
+                &[(&strategy as &dyn IStrategy, &entry)], &[[("AAA".into(), hourly(12,100.0))].into()]).unwrap();
+            assert_eq!(result.trades.len(), expected_trades);
+            if expected_trades > 0 { assert_eq!(result.trades[0].entry_date, 5 * HOUR); }
+            let seen = strategy.seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!((seen[0].0, seen[0].1), (3 * HOUR, 4 * HOUR + HOUR / 2));
+        }
     }
 
     #[test]

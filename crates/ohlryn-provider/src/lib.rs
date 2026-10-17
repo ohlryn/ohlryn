@@ -81,6 +81,9 @@ pub enum ParamKind {
     Int32,
     /// A finite number.
     Number,
+    OptionalNumber,
+    NumberList,
+    ExecutionMap,
     Bool,
     Text,
     /// One of the listed strings.
@@ -107,6 +110,9 @@ impl ParamKind {
             Self::NonNegativeInt => "non_negative_int",
             Self::Int32 => "int32",
             Self::Number => "number",
+            Self::OptionalNumber => "optional_number",
+            Self::NumberList => "number_list",
+            Self::ExecutionMap => "execution_map",
             Self::Bool => "bool",
             Self::Text => "text",
             Self::Choice(_) => "choice",
@@ -148,6 +154,15 @@ impl Param {
     }
     pub const fn number(key: &'static str) -> Self {
         Self::new(key, ParamKind::Number)
+    }
+    pub const fn optional_number(key: &'static str) -> Self {
+        Self::new(key, ParamKind::OptionalNumber)
+    }
+    pub const fn number_list(key: &'static str) -> Self {
+        Self::new(key, ParamKind::NumberList)
+    }
+    pub const fn execution_map(key: &'static str) -> Self {
+        Self::new(key, ParamKind::ExecutionMap)
     }
     pub const fn boolean(key: &'static str) -> Self {
         Self::new(key, ParamKind::Bool)

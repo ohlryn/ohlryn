@@ -453,6 +453,8 @@ class NativeBackend:
             _unsupported("research variants vary exactly one strategy")
         (entry,) = resolved["entries"]
         (run,) = assembled.strategy_runs
+        if entry.get("resolved_portfolio") is not None:
+            _unsupported("research variants require separately resolved portfolio inputs")
         if entry["schedule"] or run.pair_params:
             _unsupported("research variants run without a parameter schedule or pair parameters")
         class_name = run.strategy_cls.__name__
@@ -477,6 +479,8 @@ class NativeBackend:
             # the shared input was resolved from.
             self._require_native_instance(class_name, probe)
             self._require_same_portfolio_mode(class_name, values, probe)
+            if _portfolio_execution(probe) != entry["portfolio_execution"]:
+                _unsupported("research variants need identical capital basis and execution policy")
             if not cast(MarginSpec, cast(AccountSpec, request.spec.account).margin).short_enabled:
                 self._require_long_only(class_name, values)
             # History comes from the document's required_history_bars, the same for every
@@ -507,16 +511,16 @@ class NativeBackend:
         account = cast(AccountSpec, spec.account)
         margin = cast(MarginSpec, account.margin)
         costs = cast(CostModelSpec, spec.cost_model)
+        if margin.policy.value not in {"cross", "isolated"}:
+            _unsupported("Rust provider requires cross or isolated margin")
         for strategy in spec.strategies:
             name = strategy.payload["class_name"]
             if name not in self._parameters:
                 _unsupported(f"unknown Rust strategy {name!r}")
-        if spec.data.get("market_type") != "crypto":
-            _unsupported("Rust provider requires crypto candle storage")
+        if spec.data.get("market_type") not in {"crypto", "stock"}:
+            _unsupported("Rust provider requires crypto or stock candle storage")
         if cast(MarkPolicySpec, spec.mark_policy).policy.value != "position_worst":
             _unsupported("Rust provider requires position_worst marks")
-        if margin.max_leverage is not None:
-            _unsupported("Rust provider cannot enforce an account leverage limit yet")
         if cast(ExecutionPolicySpec, spec.execution_policy).orders is not None:
             _unsupported("Rust provider cannot simulate venue order policies")
         for instrument in cast(tuple[InstrumentSpec, ...], spec.instruments):
@@ -585,6 +589,7 @@ class NativeBackend:
                         "parameters": params,
                         "capital_weight": run.capital_weight,
                         "schedule": self._schedule(run.strategy_cls.__name__, params, instance),
+                        "portfolio_execution": _portfolio_execution(instance),
                         # The strategy's own cost model, as the canonical loop
                         # prices its fills and funding with it.
                         "costs": _entry_costs(spec.cost_model_for(cast(str, run.strategy_id))),
@@ -593,6 +598,7 @@ class NativeBackend:
                 entry["instrument_ids"].append(pair)
             entries.extend(grouped.values())
         loaded: list[list[tuple[str, str | None, DataFrame]]] = []
+        daily_candles: dict[str, list[dict[str, Any]]] = {}
         price_inputs: list[dict[str, Any]] = []
         for entry in entries:
             parameters = json.dumps(entry["parameters"])
@@ -642,7 +648,32 @@ class NativeBackend:
                     # visible candles; the adapter attests its empty stored input.
                     entry["instrument_ids"].remove(pair)
                     continue
-                _require_order_eligible_opens(base, pair, calendars[entry["id"]])
+                from ohlryn.backtest.engine.loop import _runtime_candle_frame
+                from ohlryn.backtest.engine.market import MarketType
+
+                if assembled.pair_market_map[pair][0] is MarketType.STOCK:
+                    if entry["timeframe"] != "1d" or entry["schedule"]:
+                        _unsupported("Rust stock candles require 1d without a parameter schedule")
+                    runtime = _runtime_candle_frame(
+                        base, pair, entry["timeframe"], assembled.pair_market_map
+                    )
+                    _require_order_eligible_opens(runtime, pair, calendars[entry["id"]])
+                    rows = [
+                        {
+                            "source_ms": _millis(row.source_timestamp),
+                            "open_ms": _millis(row.date),
+                            "close_ms": _millis(row.available_at),
+                            "close": row.close,
+                            "low": row.session_low,
+                            "high": row.session_high,
+                        }
+                        for row in runtime.itertuples()
+                    ]
+                    if pair in daily_candles and daily_candles[pair] != rows:
+                        _unsupported(f"conflicting daily stock candles for {pair}")
+                    daily_candles[pair] = rows
+                else:
+                    _require_order_eligible_opens(base, pair, calendars[entry["id"]])
                 frames.append((pair, None, base))
                 for tf in stored:
                     frame = assembled.data_provider.load_ohlcv_data(pair, tf)
@@ -658,6 +689,33 @@ class NativeBackend:
         if not kept:
             raise BackendError("execution_failed", "no instrument has candles in the run window")
         entries = [entry for entry, _ in kept]
+        resolved_input_fingerprints: dict[str, str] = {}
+        for entry, frames in kept:
+            instance = assembled.strategy_map[(entry["instrument_ids"][0], entry["id"])]
+            prepare = getattr(instance, "native_portfolio_inputs", None)
+            if prepare is None:
+                continue
+            if not instance.portfolio_rebalance_enable or entry["schedule"]:
+                _unsupported(
+                    "resolved portfolio inputs require a portfolio without parameter schedules"
+                )
+            # A data adapter reads canonical source rows, never Python targets
+            # or analyzed indicators. The Rust strategy makes every decision.
+            for pair, tf, frame in frames:
+                cast(Any, instance.dp).dataframes[(pair, tf or entry["timeframe"])] = frame
+            try:
+                resolved = prepare(
+                    assembled.start_date, assembled.end_date, tuple(entry["instrument_ids"])
+                )
+                encoded = json.dumps(resolved, allow_nan=False, sort_keys=True)
+            except (ValueError, TypeError) as error:
+                raise BackendError(
+                    "unsupported_spec", f"native portfolio inputs: {error}"
+                ) from error
+            entry["resolved_portfolio"] = resolved
+            resolved_input_fingerprints[f"{entry['id']}:native_portfolio_inputs"] = hashlib.sha256(
+                encoded.encode()
+            ).hexdigest()
         if not margin.short_enabled:
             for entry in entries:
                 self._require_long_only(entry["class_name"], entry["parameters"])
@@ -668,7 +726,7 @@ class NativeBackend:
         ]
         funding: list[tuple] = []
         series: list[tuple] = []
-        series_fingerprints: dict[str, str] = {}
+        series_fingerprints: dict[str, str] = resolved_input_fingerprints
         for index, entry in enumerate(entries):
             for name in self._native.native_auxiliary_series(entry["class_name"]):
                 if name not in _AUXILIARY_SERIES:
@@ -708,6 +766,9 @@ class NativeBackend:
             "commission_rate": _rate(costs.commission),
             "slippage_rate": _rate(costs.slippage),
             "margin_policy": margin.policy.value,
+            "max_leverage": margin.max_leverage,
+            "daily_candles": daily_candles,
+            "strict_market_orders": assembled._strict_market_orders,
             "maintenance_margin_rate": cast(
                 LiquidationPolicySpec, spec.liquidation_policy
             ).maintenance_margin_rate,
@@ -763,21 +824,20 @@ class NativeBackend:
         if native:
             from ohlryn.strategy.portfolio import PortfolioTargetError
             from ohlryn.strategy.portfolio_execution import (
-                LimitLadder,
-                portfolio_execution,
                 require_one_execution,
             )
 
-            # The Rust portfolio stage fills at market; a ladder it would not
-            # read is refused rather than run as market orders -- including
-            # one a schedule window would switch to.
             try:
-                if isinstance(portfolio_execution(instance), LimitLadder):
-                    _unsupported(
-                        f"Rust provider does not model {class_name}'s LimitLadder execution"
-                    )
                 schedule = getattr(instance, "param_schedule", None) or ()
                 require_one_execution(instance, (entry.get("params", {}) for entry in schedule))
+                basis = getattr(instance, "capital_basis", "account_equity")
+                if any(
+                    entry.get("params", {}).get("capital_basis", basis) != basis
+                    for entry in schedule
+                ):
+                    _unsupported(
+                        "Rust provider cannot change a portfolio's capital_basis during a run"
+                    )
             except PortfolioTargetError as exc:
                 _unsupported(f"{class_name}: {exc}")
 
@@ -826,6 +886,26 @@ class NativeBackend:
                 }
             )
         return windows
+
+
+def _portfolio_execution(instance: Any) -> dict[str, Any]:
+    from ohlryn.strategy.portfolio import PortfolioTargetError, _include_unrealized
+    from ohlryn.strategy.portfolio_execution import LimitLadder, portfolio_execution
+
+    if not instance.portfolio_rebalance_enable:
+        return {"include_unrealized": True, "limit_ceiling_bps": None}
+    try:
+        execution = portfolio_execution(instance)
+        return {
+            "include_unrealized": _include_unrealized(
+                getattr(instance, "capital_basis", "account_equity")
+            ),
+            "limit_ceiling_bps": execution.ceiling_bps
+            if isinstance(execution, LimitLadder)
+            else None,
+        }
+    except PortfolioTargetError as exc:
+        _unsupported(str(exc))
 
 
 def _require_session_candles(run: Any, pair_sessions: Mapping[str, str]) -> None:
@@ -960,6 +1040,26 @@ def _validate_parameter(key: str, value: Any, kind: str, choices: Sequence[str])
         valid = type(value) is int and -(2**31) <= value < 2**31
     elif kind == "number":
         valid = number(value)
+    elif kind == "optional_number":
+        valid = value is None or number(value)
+    elif kind == "number_list":
+        valid = isinstance(value, list) and all(number(item) for item in value)
+    elif kind == "execution_map":
+        valid = isinstance(value, dict) and all(
+            isinstance(key, str)
+            and (
+                item is None
+                or (
+                    isinstance(item, dict)
+                    and set(item) == {"instrument", "exposure"}
+                    and isinstance(item["instrument"], str)
+                    and bool(item["instrument"])
+                    and number(item["exposure"])
+                    and item["exposure"] != 0
+                )
+            )
+            for key, item in value.items()
+        )
     elif kind == "bool":
         valid = type(value) is bool
     elif kind == "text":

@@ -156,7 +156,9 @@ the port's defaults.
 | --- | --- |
 | `Param::positive_int` / `non_negative_int` | An integer from 1 (or 0) to `i64::MAX` |
 | `Param::int32` | An integer in `i32` |
-| `Param::number` | A finite number |
+| `Param::number` / `optional_number` | A finite number / a finite number or null |
+| `Param::number_list` | A list of finite numbers |
+| `Param::execution_map` | String keys mapped to null or `{instrument, exposure}` with a nonempty instrument and finite nonzero exposure |
 | `Param::boolean` / `Param::text` | A boolean / a string |
 | `Param::choice` / `choice_ignoring_case` | One of the listed strings (after lower-casing) |
 | `Param::timeframe` | A fixed `m`/`h`/`d`/`w` timeframe |
@@ -181,17 +183,41 @@ reaching them. Results come back as a canonical `RunArtifact`.
 
 What the Rust loop cannot honour is refused before the port runs:
 
-- **Account and market limits.** An account `max_leverage`, venue order
-  policies, a mark policy other than `position_worst`, non-unit contracts or
-  contracts settled in another currency, and candle storage other than crypto.
+- **Account and market limits.** Cash margin, venue order policies, a mark policy
+  other than `position_worst`, non-unit contracts or contracts settled in another
+  currency, and storage other than crypto or daily stocks. `max_leverage` is
+  enforced as the canonical per-position ceiling.
 - **Calendars the loop cannot gate.** A trading calendar runs only where every
   strategy on the instrument shares it and every candle opens while orders are
-  accepted.
+  accepted. Daily stock source timestamps are resolved to session opens for
+  execution and closes for valuation. Close-only protection triggers execute at
+  the next open; a closed terminal session retains open positions.
 - **Short entries under `short_enabled: false`.** The Rust loop has no account
   short permission, so a strategy that can go short is refused there.
 - **Inputs it would have to invent.** Missing stored candles, an
-  `instrument_universe`, a series Ohlryn cannot load, or timestamps finer than
+  a series Ohlryn cannot load, or timestamps finer than
   a millisecond.
+
+## Portfolio inputs and execution
+
+Portfolio execution retains the Python candle simulator's market/`LimitLadder`
+semantics, including its global slippage ceiling, and `capital_basis` chooses
+realized capital or account equity. This is a candle fill model, not a live
+quote/requote simulation. Schedules cannot change the execution or capital basis.
+
+A Python portfolio strategy may expose
+`native_portfolio_inputs(start, end, instrument_ids)`. It resolves raw external
+records and exchange-calendar windows; it must not calculate targets or invoke
+Python policy as a fallback. The JSON envelope contains `data` and ordered,
+nonoverlapping `cycles`. Each cycle declares `start_ms`, `end_ms`, `signal_at`
+(nullable), `data_through`, `entry_until_ms`, and strategy-specific `inputs`.
+Rust receives `PortfolioContext.resolved_data` and `cycle_inputs`, computes the
+target, and may start execution only before the cycle's entry deadline.
+
+The adapter fingerprints the complete envelope in `series_fingerprints` under
+`<strategy_id>:native_portfolio_inputs`. Such inputs require separate resolution
+for each research candidate: batch variants and parameter schedules are refused.
+Stock parameter schedules and stock timeframes other than `1d` are also refused.
 
 ## Compatibility
 

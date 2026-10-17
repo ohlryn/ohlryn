@@ -143,7 +143,9 @@ target 디렉터리 아래 자기 디렉터리에 확장 crate를 생성하고 �
 | --- | --- |
 | `Param::positive_int` / `non_negative_int` | 1(또는 0)부터 `i64::MAX`까지의 정수 |
 | `Param::int32` | `i32` 범위의 정수 |
-| `Param::number` | 유한한 수 |
+| `Param::number` / `optional_number` | 유한한 수 / 유한한 수 또는 null |
+| `Param::number_list` | 유한한 수 목록 |
+| `Param::execution_map` | 문자열 키 → null 또는 `{instrument, exposure}` 객체(비어 있지 않은 instrument·유한한 0 아닌 exposure) |
 | `Param::boolean` / `Param::text` | 불리언 / 문자열 |
 | `Param::choice` / `choice_ignoring_case` | 나열한 문자열 중 하나(소문자로 바꾼 뒤) |
 | `Param::timeframe` | 고정 `m`/`h`/`d`/`w` timeframe |
@@ -167,15 +169,34 @@ canonical `RunArtifact`로 돌아옵니다.
 
 Rust 루프가 지킬 수 없는 것은 포트를 실행하기 전에 거부합니다.
 
-- **계좌와 시장 제한.** 계좌 `max_leverage`, 거래소 주문 정책, `position_worst`가
-  아닌 mark 정책, 단위 계약이 아니거나 다른 통화로 정산하는 계약, crypto가 아닌
-  캔들 저장소.
+- **계좌와 시장 제한.** cash margin, 거래소 주문 정책, `position_worst`가 아닌 mark 정책,
+  단위 계약이 아니거나 다른 통화로 정산하는 계약, crypto·주식 일봉 이외의 저장소.
+  `max_leverage`는 Python과 같은 포지션별 레버리지 상한으로 검증합니다.
 - **루프가 거를 수 없는 캘린더.** 거래 캘린더는 그 종목의 모든 전략이 같은 캘린더를
-  쓰고 모든 캔들이 주문을 받는 시간에 열릴 때만 돕니다.
+  쓰고 모든 캔들이 주문을 받는 시간에 열릴 때만 돕니다. 주식 일봉의 원천 날짜는
+  세션 개장 체결·마감 평가 시각으로 옮깁니다. 마감에 확인된 손절·익절은 다음 개장에
+  체결하며, 종료 시점에 장이 닫혀 있으면 포지션을 열린 상태로 보존합니다.
 - **`short_enabled: false`에서의 숏 진입.** Rust 루프에는 계좌의 숏 허용 개념이
   없으므로, 숏을 낼 수 있는 전략은 그 설정에서 거부합니다.
-- **지어내야 할 입력.** 저장된 캔들이 없을 때, `instrument_universe`, Ohlryn이 읽을
+- **지어내야 할 입력.** 저장된 캔들이 없을 때, Ohlryn이 읽을
   수 없는 시계열, 밀리초보다 정밀한 시각.
+
+## 포트폴리오 입력과 실행
+
+시장가·`LimitLadder`는 Python 캔들 시뮬레이터의 체결 의미(전역 slippage ceiling 포함)를
+따르고, `capital_basis`로 실현 자본·계좌 평가자산을 선택합니다. 실제 거래소의 주문 교체
+시뮬레이션은 아닙니다. 일정 중간의 실행 방식·자본 기준 변경은 거부합니다.
+
+Python 포트폴리오 전략은 `native_portfolio_inputs(start, end, instrument_ids)`에서
+원본 외부 자료와 거래소 달력만 준비할 수 있습니다. 목표 계산이나 Python 정책 fallback을
+넣지 않습니다. JSON은 `data`와 순서대로 겹치지 않는 `cycles`를 담고, 각 주기는
+`start_ms`, `end_ms`, `signal_at`(nullable), `data_through`, `entry_until_ms`, `inputs`를
+선언합니다. Rust는 `PortfolioContext.resolved_data`·`cycle_inputs`를 읽어 목표를 계산하고
+진입 마감 이전에만 새 실행을 시작합니다.
+
+전체 입력은 `series_fingerprints`의 `<strategy_id>:native_portfolio_inputs`에 기록합니다.
+이 입력을 쓰는 연구 후보는 개별 resolve가 필요해 batch variants와 parameter schedule은
+거부합니다. 주식 parameter schedule 및 `1d` 외 주식 timeframe도 거부합니다.
 
 ## 호환
 

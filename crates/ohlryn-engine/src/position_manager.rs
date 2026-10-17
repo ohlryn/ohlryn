@@ -318,6 +318,15 @@ impl PositionManager {
         result
     }
 
+    /// Canonical map order, including slots reserved by unsuccessful entries.
+    pub(crate) fn book_trades(&self) -> Vec<&Trade> {
+        let mut positions: Vec<_> = self.positions.iter().enumerate()
+            .filter_map(|(slot, trade)| trade.as_ref().filter(|t| t.is_open)
+                .map(|trade| (self.book_order[slot], trade))).collect();
+        positions.sort_by_key(|(order, _)| *order);
+        positions.into_iter().map(|(_, trade)| trade).collect()
+    }
+
     /// Open a position
     ///
     /// Capital management, same as the canonical Python engine:
@@ -998,6 +1007,19 @@ mod tests {
 
     fn make_pm() -> PositionManager {
         PositionManager::new(1000.0, 0.0005, 0.0002, 1, 1, vec![1.0])
+    }
+
+    #[test]
+    fn terminal_book_order_includes_failed_attempts_and_restarts_after_close() {
+        let mut pm = PositionManager::new(1000.0, 0.0, 0.0, 2, 1, vec![1.0]);
+        assert!(pm.open_position_quantity(0, "A", PositionSide::Long, 100.0, 0, 1, 20.0, None, None).is_none());
+        pm.open_position_quantity(1, "B", PositionSide::Long, 100.0, 1, 1, 1.0, None, None);
+        pm.open_position_quantity(0, "A", PositionSide::Long, 100.0, 1, 1, 1.0, None, None);
+        assert_eq!(pm.book_trades().iter().map(|t| t.pair.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+        assert_eq!(pm.book_trades()[0].orders[0].order_id, 2);
+        pm.close_position(0, 100.0, 2, None);
+        pm.open_position_quantity(0, "A", PositionSide::Long, 100.0, 3, 1, 1.0, None, None);
+        assert_eq!(pm.book_trades().iter().map(|t| t.pair.as_str()).collect::<Vec<_>>(), ["B", "A"]);
     }
 
     // ── Ensemble tests ──────────────────────────────────────────────

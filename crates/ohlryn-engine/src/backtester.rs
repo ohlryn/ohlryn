@@ -99,6 +99,8 @@ pub struct StrategyConfig {
     pub commission_rate: Option<f64>,
     pub slippage_rate: Option<f64>,
     pub apply_funding_fee: Option<bool>,
+    pub portfolio_execution: crate::portfolio::PortfolioExecution,
+    pub resolved_portfolio: Option<crate::portfolio::ResolvedPortfolio>,
 }
 
 impl StrategyConfig {
@@ -121,7 +123,19 @@ impl StrategyConfig {
             commission_rate: None,
             slippage_rate: None,
             apply_funding_fee: None,
+            portfolio_execution: crate::portfolio::PortfolioExecution::default(),
+            resolved_portfolio: None,
         }
+    }
+
+    pub fn with_portfolio_execution(mut self, execution: crate::portfolio::PortfolioExecution) -> Self {
+        self.portfolio_execution = execution;
+        self
+    }
+
+    pub fn with_resolved_portfolio(mut self, inputs: Option<crate::portfolio::ResolvedPortfolio>) -> Self {
+        self.resolved_portfolio = inputs;
+        self
     }
 
     /// Gives this strategy its own commission, slippage and funding, as a
@@ -215,6 +229,10 @@ pub struct Backtester {
     quantity_rules: HashMap<String, QuantityRule>,
     /// Series portfolio strategies read beside their pairs ((pair, timeframe) → frame).
     auxiliary_frames: HashMap<(String, String), DataFrame>,
+    /// Per-position leverage ceiling, matching the canonical account margin.
+    max_leverage: Option<f64>,
+    daily_candles: HashMap<String, Vec<crate::daily::DailyCandle>>,
+    strict_market_orders: bool,
 }
 
 /// Groups ranking candidates by strategy. The order in which each strategy's
@@ -583,7 +601,37 @@ impl Backtester {
             funding_series: HashMap::new(),
             quantity_rules: HashMap::new(),
             auxiliary_frames: HashMap::new(),
+            max_leverage: None,
+            daily_candles: HashMap::new(),
+            strict_market_orders: false,
         }
+    }
+
+    /// Constrain each strategy's leverage to the account's declared ceiling.
+    pub fn with_max_leverage(mut self, limit: Option<f64>) -> Self {
+        self.max_leverage = limit;
+        self
+    }
+
+    pub fn with_daily_candles(mut self, candles: HashMap<String, Vec<crate::daily::DailyCandle>>) -> Self {
+        self.strict_market_orders |= !candles.is_empty();
+        self.daily_candles = candles;
+        self
+    }
+
+    pub fn with_strict_market_orders(mut self, strict: bool) -> Self {
+        self.strict_market_orders |= strict;
+        self
+    }
+
+    pub(crate) fn validate_leverage(&self, leverage: i32) -> Result<(), std::io::Error> {
+        if self.max_leverage.is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || f64::from(leverage) > limit) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "fill leverage exceeds the account max_leverage limit",
+            ));
+        }
+        Ok(())
     }
 
     /// The caller supplies each pair's lot constraints -- the canonical
@@ -701,10 +749,23 @@ impl Backtester {
     ) -> Result<BacktestResult, Box<dyn std::error::Error>> {
         let n_strategies = strategies.len();
 
+        for (pair, rows) in &self.daily_candles {
+            if rows.iter().any(|r| r.open_ms >= r.close_ms || ![r.close, r.low, r.high].iter().all(|v| v.is_finite() && *v > 0.0))
+                || rows.windows(2).any(|r| r[0].source_ms >= r[1].source_ms || r[0].close_ms >= r[1].open_ms) {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("invalid daily sessions for {pair}")).into());
+            }
+            for (_, entry) in strategies {
+                if entry.pairs.contains(pair) && entry.timeframe.as_deref().unwrap_or(&self.config.timeframe) != "1d" {
+                    return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "daily session clocks require 1d candles").into());
+                }
+            }
+        }
+
         // Even when the same strategy object is reused across repeated runs, make sure the previous run's FinalHold
         // runtime doesn't leak into the next run's Original computation.
         for (strategy, _) in strategies {
             strategy.restore_schedule_params();
+            self.validate_leverage(strategy.custom_leverage())?;
         }
 
         // Validate the schedule contract before loading data, and pin down the
@@ -750,15 +811,43 @@ impl Backtester {
         // 3. Compute the common timestamps (start_date ~ end_date, union of all pairs' timestamps).
         let mut all_ts: std::collections::BTreeSet<i64> = std::collections::BTreeSet::new();
         for dfs in all_dataframes {
-            for df in dfs.values() {
-                for &ts in &df.timestamps {
-                    if ts >= self.config.start_date && ts <= self.config.end_date {
+            for (pair, df) in dfs {
+                let times: Vec<i64> = if let Some(rows) = self.daily_candles.get(pair) {
+                    rows.iter().filter(|row| row.source_ms <= self.config.end_date)
+                        .flat_map(|row| [row.open_ms, row.close_ms]).collect()
+                } else {
+                    df.timestamps.clone()
+                };
+                for ts in times {
+                    // Daily source rows are already bounded by end_date. Their
+                    // session closes can fall after that UTC source timestamp.
+                    if ts >= self.config.start_date && (self.daily_candles.contains_key(pair) || ts <= self.config.end_date) {
                         all_ts.insert(ts);
                     }
                 }
             }
         }
+        // Stock participation enables canonical strict market-order timing
+        // for the whole account, including observed crypto settlements.
+        if self.strict_market_orders {
+            for (_, entry) in strategies {
+                if !entry.apply_funding_fee.unwrap_or(self.config.apply_funding_fee) { continue; }
+                for pair in &entry.pairs {
+                    if let Some(funding) = self.funding_series.get(pair) {
+                        all_ts.extend(funding.timestamps.iter().copied().filter(|t|
+                            *t >= self.config.start_date && *t <= self.config.end_date));
+                    }
+                }
+            }
+        }
         let common_timestamps: Vec<i64> = all_ts.into_iter().collect();
+        let mut daily_marks: HashMap<i64, Vec<(usize, &crate::daily::DailyCandle)>> = HashMap::new();
+        for (pair, rows) in &self.daily_candles {
+            let Some(&pi) = pair_to_global_idx.get(pair) else { continue };
+            for row in rows {
+                daily_marks.entry(row.close_ms).or_default().push((pi, row));
+            }
+        }
 
         if common_timestamps.len() < 2 {
             for (strategy, _) in strategies {
@@ -972,6 +1061,9 @@ impl Backtester {
         // Same as Python's get_grid_entries_cache: cleared when there is no
         // position, and its filled state is preserved when there is.
         let mut grid_cache: HashMap<(usize, usize), Vec<GridEntry>> = HashMap::new();
+        // A daily range establishes a trigger only at the close; execution
+        // waits for the next open. Bind it to the position's opening instant.
+        let mut daily_pending: HashMap<(usize, usize), (i64, bool)> = HashMap::new();
 
         for step in 0..total_steps {
             let current_time = common_timestamps[step + 1];
@@ -1000,6 +1092,35 @@ impl Backtester {
                         high_prices[global_pi] = cache.high[cache_idx][ci];
                         market_cache[global_pi] = Some(cache_idx);
                         break;
+                    }
+                }
+            }
+
+            if let Some(marks) = daily_marks.get(&current_time) {
+                for &(pi, row) in marks {
+                    prices[pi] = row.close;
+                    low_prices[pi] = row.low;
+                    high_prices[pi] = row.high;
+                    for &(si, _) in &global_pair_strategies[pi] {
+                        pm.set_current_strategy(si);
+                        let Some(position) = pm.get_position(pi) else { continue };
+                        if daily_pending.get(&(pi, si)).is_some_and(|(opened, _)| *opened == position.entry_date) {
+                            continue;
+                        }
+                        let stop_hit = position.stop_loss.is_some_and(|stop| match position.side {
+                            PositionSide::Long => row.low <= stop,
+                            PositionSide::Short => row.high >= stop,
+                        });
+                        let tp_hit = pm.take_profit_request(pi).is_some_and(|request| {
+                            let price = match request { TakeProfitResult::FullExit(p) | TakeProfitResult::Partial { price: p, .. } => *p };
+                            match position.side {
+                                PositionSide::Long => row.high >= price,
+                                PositionSide::Short => row.low <= price,
+                            }
+                        });
+                        if stop_hit || tp_hit {
+                            daily_pending.insert((pi, si), (position.entry_date, stop_hit));
+                        }
                     }
                 }
             }
@@ -1146,6 +1267,36 @@ impl Backtester {
                     if !pm.has_position(global_pi) {
                         continue;
                     }
+                    if let Some((opened, stop)) = daily_pending.remove(&(global_pi, si)) {
+                        if pm.get_position(global_pi).is_some_and(|p| p.entry_date == opened) {
+                            let (quantity, amount) = {
+                                let p = pm.get_position(global_pi).unwrap();
+                                let amount = p.current_amount;
+                                let quantity = match pm.take_profit_request(global_pi) {
+                                    Some(TakeProfitResult::Partial { percent, .. }) if !stop => amount * percent,
+                                    _ => amount,
+                                };
+                                (quantity, amount)
+                            };
+                            let tag = if stop { "stop_loss".to_string() } else {
+                                match pm.take_profit_request(global_pi) {
+                                    Some(TakeProfitResult::Partial { tag: Some(tag), .. }) => tag.clone(),
+                                    _ => "take_profit".to_string(),
+                                }
+                            };
+                            if stop || quantity >= amount {
+                                if pm.close_position(global_pi, prices[global_pi], current_time, Some(&tag)) {
+                                    if let Some(closed) = pm.trades.last() {
+                                        strategy.after_close_position(current_time, &all_pairs_ordered[global_pi], closed, pm.current_capital, &pm.trades);
+                                    }
+                                }
+                            } else {
+                                pm.adjust_position_quantity(global_pi, false, quantity, prices[global_pi], current_time, Some(&tag), None, &prices);
+                                pm.set_take_profit_request(global_pi, None);
+                            }
+                            continue;
+                        }
+                    }
                     let pair = entry.pairs[local_pi].as_str();
                     let cache_idx = strategy_cache_indices[si][local_pi];
                     let own = cache_idx != MISSING_CACHE_IDX && cache.valid[cache_idx][ci];
@@ -1213,6 +1364,11 @@ impl Backtester {
                     let global_pi = pair_to_global_idx[pair];
 
                     if !cache.valid[cache_idx][ci] {
+                        // A stock close values holdings but cannot execute a
+                        // delisting exit. A terminal closed session retains holdings.
+                        if self.strict_market_orders {
+                            continue;
+                        }
                         // Delisting/data-end detection: if the previous step was valid
                         // and this step is the first transition to invalid, force-close
                         // that pair's open position at the last valid price. If the
@@ -2082,6 +2238,11 @@ impl Backtester {
                     for (local_pi, pair) in entry.pairs.iter().enumerate() {
                         let global_pi = pair_to_global_idx[pair];
                         pm.set_current_strategy(si);
+                        if self.strict_market_orders && market_cache[global_pi].is_none() {
+                            low_prices[global_pi] = 0.0;
+                            high_prices[global_pi] = 0.0;
+                            continue;
+                        }
                         if pm.has_position(global_pi) {
                             let price = prices[global_pi];
                             if price > 0.0 {
@@ -2108,6 +2269,10 @@ impl Backtester {
             strategy.restore_schedule_params();
         }
 
+        // Closed exchanges retain positions at the terminal mark, as Python's
+        // strict market-order run publishes its remaining open trades.
+        let remaining: Vec<Trade> = pm.book_trades().into_iter().cloned().collect();
+        pm.trades.extend(remaining);
         // Sort trades.
         pm.trades.sort_by_key(|t| t.entry_date);
 
@@ -2266,7 +2431,13 @@ impl Backtester {
 
             let mut ts_to_idx: HashMap<i64, usize> = HashMap::new();
             for (i, &ts) in df.timestamps.iter().enumerate() {
-                ts_to_idx.insert(ts, i);
+                if let Some(rows) = self.daily_candles.get(pair) {
+                    if let Ok(at) = rows.binary_search_by_key(&ts, |row| row.source_ms) {
+                        ts_to_idx.insert(rows[at].open_ms, i);
+                    }
+                } else {
+                    ts_to_idx.insert(ts, i);
+                }
             }
 
             for (ci, &ts) in common_timestamps.iter().enumerate() {
@@ -2274,6 +2445,10 @@ impl Backtester {
                     open[ci] = df.open[di];
                     high[ci] = df.high[di];
                     low[ci] = df.low[di];
+                    if self.daily_candles.contains_key(pair) {
+                        high[ci] = open[ci];
+                        low[ci] = open[ci];
+                    }
                     close[ci] = df.close[di];
                     valid[ci] = true;
                     df_idx[ci] = Some(di);
@@ -2840,6 +3015,49 @@ mod tests {
         fn calculate_exit_trend(&self, _: &str, _: &mut crate::data::DataFrame) {}
         fn runtime_only_param_keys(&self) -> Vec<&str> { vec!["runtime"] }
         fn schedulable_keys(&self) -> Vec<&'static str> { vec!["runtime", "lookback"] }
+    }
+
+    #[test]
+    fn strict_account_keeps_funding_only_events_and_open_terminal_positions() {
+        // Strictness remains explicit even when a declared stock has no rows.
+        // A per-strategy funding override also works with the account default off.
+        let hour = 3_600_000;
+        let pair = "BTC/USDT:USDT".to_string();
+        let entry = StrategyConfig::new("hold_long".into(), serde_json::json!({}),
+            vec![pair.clone()], 1.0, "hold_long".into()).with_costs(0.0, 0.0, true);
+        let config = BacktestConfig::single("hold_long".into(), serde_json::json!({}),
+            vec![pair.clone()], "1h".into(), 0, 5 * hour, 1000.0, 0.0, 0.0, false);
+        let mut frame = make_test_dataframe(5);
+        frame.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+        let settlements = vec![5 * hour / 2, 9 * hour / 2];
+        let result = Backtester::new(config).with_strict_market_orders(true)
+            .with_funding_series([(pair.clone(), FundingRateData {
+                timestamps: settlements.clone(), rates: vec![0.001; 2],
+            })].into())
+            .run_with_analyzed_data(&[(&HoldLong, &entry)], &[[(pair, frame)].into()]).unwrap();
+        assert_eq!(result.trades.len(), 1);
+        assert!(result.trades[0].is_open);
+        assert_eq!(result.funding_events.iter().map(|e| e.timestamp).collect::<Vec<_>>(), settlements);
+        assert!(result.trades[0].funding_fee > 0.0);
+    }
+
+    #[test]
+    fn account_leverage_ceiling_is_enforced_before_native_execution() {
+        let pair = "BTC".to_string();
+        let entry = StrategyConfig::new("hold_long".into(), serde_json::json!({}), vec![pair.clone()], 1.0, "s".into());
+        for limit in [None, Some(1.0), Some(2.5), Some(0.5), Some(0.0), Some(f64::NAN)] {
+            let config = BacktestConfig::single("hold_long".into(), serde_json::json!({}), vec![pair.clone()],
+                "1h".into(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false);
+            let mut frame = make_test_dataframe(5);
+            frame.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+            let result = Backtester::new(config).with_max_leverage(limit)
+                .run_with_analyzed_data(&[(&HoldLong, &entry)], &[HashMap::from([(pair.clone(), frame)])]);
+            if limit.is_none_or(|v| v >= 1.0) {
+                assert_eq!(result.unwrap().trades.len(), 1);
+            } else {
+                assert!(result.err().unwrap().to_string().contains("max_leverage"));
+            }
+        }
     }
 
     fn funded_run(series: HashMap<String, FundingRateData>) -> Result<BacktestResult, Box<dyn std::error::Error>> {

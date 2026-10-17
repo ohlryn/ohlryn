@@ -54,6 +54,10 @@ struct Entry {
     schedule: Vec<ScheduleWindow>,
     /// The strategy's own cost model (canonical `cost_model_for`).
     costs: EntryCosts,
+    #[serde(default)]
+    portfolio_execution: ohlryn_engine::portfolio::PortfolioExecution,
+    #[serde(default)]
+    resolved_portfolio: Option<ohlryn_engine::portfolio::ResolvedPortfolio>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +86,12 @@ struct ResolvedRun {
     commission_rate: f64,
     slippage_rate: f64,
     margin_policy: String,
+    #[serde(default)]
+    max_leverage: Option<f64>,
+    #[serde(default)]
+    daily_candles: HashMap<String, Vec<ohlryn_engine::daily::DailyCandle>>,
+    #[serde(default)]
+    strict_market_orders: bool,
     maintenance_margin_rate: f64,
     funding_enabled: bool,
     /// `[quantity_step, min_quantity, min_notional]` per instrument that has any;
@@ -466,7 +476,10 @@ fn backtester(
         maintenance_margin_rate: run.maintenance_margin_rate,
         apply_funding_fee: run.funding_enabled,
     })
-    .with_quantity_rules(quantity_rules_of(&run.quantity_rules)?))
+    .with_quantity_rules(quantity_rules_of(&run.quantity_rules)?)
+    .with_daily_candles(run.daily_candles.clone())
+    .with_strict_market_orders(run.strict_market_orders)
+    .with_max_leverage(run.max_leverage))
 }
 
 type RawFrames = Vec<(String, DataFrame, BTreeMap<String, DataFrame>)>;
@@ -570,6 +583,8 @@ fn strategy_configs(run: &ResolvedRun) -> Vec<StrategyConfig> {
                 entry.id.clone(),
             )
             .with_timeframe(entry.timeframe.clone())
+            .with_portfolio_execution(entry.portfolio_execution)
+            .with_resolved_portfolio(entry.resolved_portfolio.clone())
             .with_param_schedule(
                 entry
                     .schedule

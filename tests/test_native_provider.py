@@ -35,6 +35,18 @@ ROOT = Path(__file__).parents[1]
         ("non_negative_int", (), [0, 5], [-1, 0.0, False]),
         ("int32", (), [-(2**31), 2**31 - 1], [2**31, -(2**31) - 1, 1.5]),
         ("number", (), [0, 1.5, -3], [float("nan"), float("inf"), True, "1"]),
+        ("optional_number", (), [None, 1.5], [True, "1", float("nan")]),
+        ("number_list", (), [[], [1, 2.5]], [[True], [float("inf")], "1"]),
+        (
+            "execution_map",
+            (),
+            [{}, {"A": None, "B": {"instrument": "X", "exposure": -2}}],
+            [
+                {"A": {}},
+                {"A": {"instrument": "", "exposure": 1}},
+                {"A": {"instrument": "X", "exposure": True}},
+            ],
+        ),
         ("bool", (), [True, False], [0, 1, "true"]),
         ("text", (), ["", "x"], [1, None]),
         ("choice", ("fixed", "rank"), ["fixed"], ["Fixed", "other", 1]),

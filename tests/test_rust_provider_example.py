@@ -109,6 +109,21 @@ def test_the_guide_run_agrees_with_python_record_for_record(installed, tmp_path)
                 assert json.load(response)["data"]
 
 
+@pytest.mark.parametrize("limit", [1, 2.5, 10])
+def test_account_leverage_limit_preserves_python_fills(installed, tmp_path, limit):
+    document = _document()
+    document["account"]["margin"]["max_leverage"] = limit
+    python = _run(document, tmp_path / "python", "python")
+    native = _run(document, tmp_path / "rust", "rust")
+    assert python.trades.records
+    for name in ("trades", "equity", "orders", "costs", "liquidations"):
+        actual = getattr(native, name).records
+        expected = getattr(python, name).records
+        assert len(actual) == len(expected), name
+        for left, right in zip(actual, expected, strict=True):
+            assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8), name
+
+
 def test_a_declaration_under_the_default_is_the_history_both_engines_read(installed, tmp_path):
     # 30 daily bars before a March start reach back to January 30th. The
     # default 1000 would reach before the first candle and read all of them.
@@ -166,7 +181,7 @@ def test_research_candidates_from_one_input_equal_separate_runs(installed, tmp_p
     "change, expected",
     [
         (lambda d: d["strategies"][0]["strategy_params"].update(fast=0), "fast cannot be"),
-        (lambda d: d["account"]["margin"].update(max_leverage=2), "leverage limit"),
+        (lambda d: d["account"]["margin"].update(max_leverage=0.5), "this account permits"),
     ],
     ids=["below_declared_minimum", "account_leverage"],
 )

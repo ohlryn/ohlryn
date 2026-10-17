@@ -535,6 +535,10 @@ fn run(scenario: &Value) -> BacktestResult {
         )
         .with_timeframe(timeframe)
         .with_param_schedule(schedule);
+        entry.portfolio_execution = ohlryn_engine::portfolio::PortfolioExecution {
+            include_unrealized: run["portfolio"]["capital_basis"].as_str() != Some("realized"),
+            limit_ceiling_bps: run["portfolio"]["limit_ceiling_bps"].as_f64(),
+        };
         let costs = &run["costs"];
         if !costs.is_null() {
             entry = entry.with_costs(
@@ -586,6 +590,7 @@ fn run(scenario: &Value) -> BacktestResult {
         strategy.restore_schedule_params();
     }
     Backtester::new(backtest_config)
+        .with_daily_candles(serde_json::from_value(config.get("daily_candles").cloned().unwrap_or(serde_json::json!({}))).unwrap())
         .with_funding_series(funding)
         .with_quantity_rules(quantity_rules)
         .run_analyzed(&pairing, &analyzed, variants)
