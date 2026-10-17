@@ -407,10 +407,11 @@ def _package_change(old: dict[str, Any], new: dict[str, Any], verbose: bool) -> 
     if {k: v for k, v in old.items() if k != "bytecode"} == {
         k: v for k, v in new.items() if k != "bytecode"
     }:
-        # A capsule that only gained the bytecode marker locks the same
-        # packages; what changes is that the host installs its environment
-        # once more, compiled.
-        return ["  Packages: unchanged; environment installed once more with bytecode"]
+        # Only the bytecode marker differs: the same packages, run from the
+        # other of the two environments one closure can have on a host.
+        if new.get("bytecode"):
+            return ["  Packages: unchanged; environment installed once more with bytecode"]
+        return ["  Packages: unchanged; runs from the environment without bytecode"]
     before, after = versions(old), versions(new)
     changes = []
     for name in sorted(before.keys() | after.keys()):

@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from email.parser import BytesParser
 from pathlib import Path
 
-from ._host import BYTECODE_COMPILED, UV_VERSION
+from ._host import UV_VERSION
 from .bootstrap import bootstrap_bytes, uv_environment
 from .contract import seal, verify_payload
 from .dependencies import dependency_identity
@@ -333,7 +333,6 @@ def build_capsule(
                 },
                 "dependencies": {
                     **graph,
-                    "bytecode": BYTECODE_COMPILED,
                     "uv_version": uv_version,
                     "lock": {"path": "uv.lock", "sha256": lock_sha},
                     "export": {"path": "requirements.txt", "sha256": export_sha},

@@ -340,6 +340,10 @@ def test_source_and_package_changes_name_what_changed() -> None:
     assert deploy_receipt._package_change(dependencies("1", a="1"), marked, verbose=False) == [
         "  Packages: unchanged; environment installed once more with bytecode"
     ]
+    # Back from a candidate built while bytecode was compiled.
+    assert deploy_receipt._package_change(marked, dependencies("1", a="1"), verbose=False) == [
+        "  Packages: unchanged; runs from the environment without bytecode"
+    ]
 
 
 def test_verification_is_said_once_and_data_only_when_it_needs_a_look() -> None:

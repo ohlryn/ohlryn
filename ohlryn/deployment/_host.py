@@ -159,20 +159,23 @@ def _is_owner_marker(document: object) -> bool:
     )
 
 
-#: What a capsule built now promises about its dependency environment: its
-#: imports were compiled to bytecode when it was installed. The promise is part
-#: of the environment's key, so a capsule making it never reuses an environment
-#: installed before bytecode was compiled -- that environment is never rewritten
-#: in place, since running releases and their launchers check it file by file.
+#: What some capsules promise about their dependency environment: its imports
+#: were compiled to bytecode when it was installed. Capsules are no longer built
+#: with it: a launcher checks every file of the environment on every start, and
+#: the compiled files cost that check about as much as they saved importing.
+#: Capsules that carry it are still deployed, so it still names their own
+#: environment, apart from the uncompiled one -- which is never rewritten in
+#: place, since running releases and their launchers check it file by file.
 BYTECODE_COMPILED = "compiled"
 
 
 def _dependency_key(capsule: dict) -> str:
     """The name of the dependency environment one capsule runs from.
 
-    A capsule without ``bytecode`` -- every one built before it existed -- keeps
-    exactly the key it always had, so its releases, their launchers, collection
-    and recovery all still find the environment they were installed with.
+    A capsule without ``bytecode`` -- every one built before it existed, and
+    every one built since it was dropped -- keeps exactly the key it always had,
+    so its releases, their launchers, collection and recovery all still find the
+    environment they were installed with.
     """
     deps = capsule["dependencies"]
     identity = {
@@ -686,13 +689,9 @@ def materialize(
             _canonical(venv, create=True)
             _publish(venv / ".owner.json", canonical_bytes(identity))
             _run(uv, "--no-config", "venv", "--python", sys.executable, venv, "--allow-existing")
-            # Bytecode is compiled here, once, and recorded with the layer: a
-            # release runs with -B, so without it every process started from
-            # this environment compiled its imports again (seconds per start
-            # on a small host). Only this layer: wheels and payload are
-            # checked file for file against their sources' own inventories.
-            # A capsule marked BYTECODE_COMPILED is keyed apart from older
-            # environments, so this is where its environment is first made.
+            # Only a capsule that promises bytecode gets it compiled, and is
+            # recorded with the layer; see BYTECODE_COMPILED.
+            compiled = capsule["dependencies"].get("bytecode") == BYTECODE_COMPILED
             _run(
                 uv,
                 "--no-config",
@@ -705,7 +704,7 @@ def materialize(
                 ":all:",
                 "--link-mode",
                 "copy",
-                "--compile-bytecode",
+                *(("--compile-bytecode",) if compiled else ()),
                 payload / capsule["dependencies"]["export"]["path"],
             )
         wheel, _ = _wheel_layer(root, engine_data, "ohlryn")

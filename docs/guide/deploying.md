@@ -141,21 +141,19 @@ operator's CLI does not replace an older release's immutable bootstrap. A releas
 whose bootstrap still rejects kernel drift needs a newly built and explicitly
 deployed candidate; do not edit its stored capsule, receipt or launcher.
 
-A dependency environment is compiled to bytecode once, when it is installed,
-and the compiled files are part of that layer's recorded inventory. A release
-runs with `-B`, so it never writes bytecode; it reads what was compiled, which
-saves every process started from the environment -- `live doctor`, the bot,
-each reference refresh -- compiling its imports again (about two seconds per
-start on a two-core host). Engine and strategy wheels and the payload are not
-compiled: they are checked file for file against their own inventories. A
-capsule records this as `"bytecode": "compiled"` in its dependencies, and that
-marker is part of the environment's name, so a new capsule never reuses an
-environment installed before bytecode was compiled: the first deploy of such a
-capsule on a host installs its environment once more (its materialize step takes
-that much longer, about 16 seconds of compiling on a two-core host), and later
-ones reuse it. The older environment is never changed -- releases still running
-from it, and rollback targets, start and are checked exactly as before -- and a
-capsule without the marker keeps the environment name it always had.
+A dependency environment is installed without bytecode, and a release runs
+with `-B`, so its processes compile their imports as they start. Compiling the
+environment ahead was tried and dropped: the launcher checks every file of the
+environment on every start, and the compiled files made that check slower by
+about as much as they saved importing (on a two-core host, about 0.9 seconds
+more per start against 1.7 seconds saved by a process that imports the engine
+and its data stack, so a small step such as registering a candidate got
+slower). It changes nothing once a process runs. Capsules built while it was
+tried carry `"bytecode": "compiled"` in their dependencies, and that marker
+names an environment of their own, compiled when it is installed; they still
+deploy and roll back as built. A capsule without the marker uses the
+uncompiled environment of the same dependency closure, so returning to it
+installs nothing on a host that still has that environment.
 
 `local` means **where the process executes**, not paper trading or a testnet.
 The assembled bot has orders enabled and a live endpoint by default; a bot
