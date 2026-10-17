@@ -22,6 +22,10 @@ class ManualMarket:
     quote: Callable[[str], Awaitable[dict[str, Any]]]
     #: Recent candles of one instrument: instrument, timeframe, how many.
     candles: Callable[[str, str, int], Awaitable[list[dict[str, Any]]]]
+    #: The leverage one instrument is bound at and who fixes it, from the
+    #: run's own state: the part of `quote` that needs no venue, for a screen
+    #: that shows only that and should not cost a venue request to open.
+    leverage: Callable[[str], dict[str, Any]] | None = None
 
 
 __all__ = ["ManualMarket"]

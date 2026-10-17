@@ -52,6 +52,10 @@ live = [
 # A headless live process does not require the HTTP/WebSocket server.
 server = [
   "fastapi>=0.116,<1",
+  # Named for its GZipMiddleware: 1.4 moved large-body compression off the
+  # event loop, which the monitor shares with the trading tick, and 1.5 stopped
+  # it compressing partial responses.
+  "starlette>=1.5,<2",
   "uvicorn>=0.35,<1",
 ]
 # The candidate builder selects this single runtime contract. Keep optional

@@ -293,6 +293,33 @@ def test_a_request_converts_its_own_window_and_not_the_retained_frame(monkeypatc
     assert [row["close"] for row in window] == [4997.0, 4998.0, 4999.0]
 
 
+def test_a_past_period_converts_only_its_own_rows_and_nothing_when_it_predates_memory(
+    monkeypatch,
+):
+    """끝이 과거인 구간은 그 구간 안의 행만 변환하고, 보유분보다 앞선 구간은 하나도 변환하지 않는다.
+
+    끝 경계 없이 `since`만 받으면 거기서부터 지금까지를 모두 dict로 만든 뒤 호출자가
+    `< end`로 버린다. 과거로 깊이 스크롤할수록 버리는 양이 커져, 같은 크기 페이지의
+    비용이 깊이에 비례했다. `limit`은 끝 경계 뒤에 걸려 구간의 최신 쪽을 남긴다.
+    """
+    frame = _frame(5_000)
+    driver = _driver(frame)
+    converted = _converted_row_counts(monkeypatch)
+
+    since = frame.index[1000].to_pydatetime()
+    until = frame.index[1010].to_pydatetime()
+    window = driver.analyzed_rows(INSTRUMENT, since=since, until=until)
+    capped = driver.analyzed_rows(INSTRUMENT, since=since, until=until, limit=3)
+    before_memory = driver.analyzed_rows(
+        INSTRUMENT, since=NOW - timedelta(days=30), until=NOW - timedelta(days=1)
+    )
+
+    assert converted == [10, 3, 0]
+    assert [row["close"] for row in window] == [float(n) for n in range(1000, 1010)]
+    assert [row["close"] for row in capped] == [1007.0, 1008.0, 1009.0]
+    assert before_memory == []
+
+
 def test_a_window_carries_the_same_values_publishing_everything_would_have():
     """응답 계약은 그대로다 -- 바뀐 것은 언제 얼마나 변환하는가뿐이다."""
     from ohlryn.application.live.operator_observation import json_value
@@ -352,6 +379,8 @@ def test_a_since_without_a_timezone_is_refused_but_any_offset_is_accepted():
     # 종목을 찾기 전에 거부한다 — 요청이 온전한지가 어느 종목을 물었는지에 달릴 수 없다.
     with pytest.raises(ValueError, match="timezone"):
         driver.analyzed_rows("ETH/USDT:USDT", since=datetime(2026, 9, 13))
+    with pytest.raises(ValueError, match="until must name a timezone"):
+        driver.analyzed_rows(INSTRUMENT, until=datetime(2026, 9, 13))
 
     ahead = timezone(timedelta(hours=9))
     at_utc = NOW + timedelta(minutes=15 * 5)

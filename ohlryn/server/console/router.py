@@ -293,8 +293,7 @@ class _Runtime:
         the run's stored seed file (OHLCV only, no indicators) before that.
 
         The run always retains a *suffix* of history -- its newest bars -- so
-        asking the same accessor `history` uses for everything from `start`
-        onward, then keeping only what is still before `end`, already answers
+        asking memory for what it holds inside the period already answers
         where memory's coverage of this window begins: at the first row it
         hands back, or not at all if it hands back nothing. Anything earlier
         than that, down to `start`, is the gap the stored file is asked to
@@ -312,26 +311,25 @@ class _Runtime:
         memory_rows: list[dict[str, Any]] = []
         truncated = False
         if self._analyzed_rows is not None:
-            # Unbounded from `start`, not capped at the accessor: a bounded
-            # `limit` takes the *newest* rows after `start`, the wrong end for
-            # a request asking for the window right after `start`. A run
-            # retaining more than the ceiling would otherwise answer with rows
-            # nobody asked for while silently dropping the ones that were.
+            # Bounded on both sides before anything is converted. Asking from
+            # `start` with no upper bound converted every retained row from
+            # there to now and then threw away what was at or after `end` -- a
+            # page of history ten thousand bars back paid for ten thousand
+            # rows to answer with none. One past the ceiling, taken from the
+            # period's own newest end, is enough to say it overflows; the
+            # recent end is the side the stored-file gap below keeps too, so a
+            # period too wide for either source is truncated the same way.
             fetched = await asyncio.to_thread(
-                self._analyzed_rows, strategy.strategy_id, symbol, since=start, limit=0
+                self._analyzed_rows,
+                strategy.strategy_id,
+                symbol,
+                since=start,
+                until=end,
+                limit=_MAX_ANALYSED_BARS + 1,
             )
             if fetched:
-                # Filtered to the period before the cap, not after: the cap
-                # has to bound what is actually inside `[start, end)`, not an
-                # arbitrary prefix of everything retained from `start` on
-                # (which usually reaches past `end`, into bars nobody asked
-                # for). Kept from the recent end when it still overflows --
-                # the same side the stored-file gap below keeps, so a period
-                # too wide for either source is truncated the same way on
-                # both.
-                in_period = [row for row in fetched if datetime.fromisoformat(row["date"]) < end]
-                truncated = len(in_period) > _MAX_ANALYSED_BARS
-                memory_rows = in_period[-_MAX_ANALYSED_BARS:] if truncated else in_period
+                truncated = len(fetched) > _MAX_ANALYSED_BARS
+                memory_rows = fetched[-_MAX_ANALYSED_BARS:] if truncated else fetched
         gap_end = datetime.fromisoformat(memory_rows[0]["date"]) if memory_rows else end
         file_rows: list[dict[str, Any]] = []
         store = self.config.candle_store
@@ -761,6 +759,25 @@ class _Runtime:
         if market is None:
             raise _unavailable("manual", "manual-market-unavailable")
         return market
+
+    def leverage_binding(self, symbol):
+        """The leverage ``symbol`` is bound at and who fixes it, or ``None`` if the run cannot say.
+
+        From the run's own state: the pair detail shows this, and asking the
+        venue for a quote to read it cost a venue request -- out of a rate
+        limit bots on one address share -- every time a pair was opened.
+        """
+
+        leverage = getattr(self._manual_market, "leverage", None)
+        if leverage is None:
+            return None
+        # A binding that cannot be read empties one figure; it does not take
+        # the rest of the detail with it, as the quote this replaced did not.
+        try:
+            return leverage(symbol)
+        except Exception:
+            logger.warning("leverage binding: unreadable for %s", symbol, exc_info=True)
+            return None
 
     async def entry_blocks(self):
         document = await self.operator()
@@ -1203,6 +1220,7 @@ def create_router(
             ],
             "grid_orders": await runtime.grids(symbol, strategy.strategy_id),
             "chart_config": charts_for(observed, symbol) if observed else None,
+            "leverage_binding": runtime.leverage_binding(symbol),
             "availability": {
                 # Settings say what would be drawn; this says whether there is
                 # anything to draw it from.

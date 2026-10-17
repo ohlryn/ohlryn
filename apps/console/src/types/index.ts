@@ -88,6 +88,8 @@ export interface BotDetail {
     active_orders: Order[];
     grid_orders: GridOrder[];
     chart_config?: ChartsConfig;
+    /** The leverage this symbol is bound at and who fixes it, from the run's own state. Absent from a server older than it; `null` from one that cannot say. */
+    leverage_binding?: { leverage: number | null; fixed_by: string | null } | null;
 }
 
 export interface IndicatorConfig {

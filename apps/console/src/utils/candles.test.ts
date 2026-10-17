@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { Candle } from '../types';
-import { mergeCandles, prependCandles } from './candles';
+import { mergeCandles, prependCandles, pricePrecisionOf } from './candles';
 
 const bar = (time: number, close: number, indicators?: Candle['indicators']): Candle =>
     ({ time, open: close, high: close, low: close, close, volume: 1, indicators }) as Candle;
@@ -81,5 +81,20 @@ describe('prependCandles', () => {
         const held = [bar(10, 10), bar(11, 11)];
         const legacyResponse = [bar(10, 10), bar(11, 11)];
         expect(prependCandles(held, legacyResponse)).toBe(held);
+    });
+});
+
+describe('pricePrecisionOf', () => {
+    const priced = (...closes: number[]): Candle[] => closes.map((close, i) => ({ time: i, open: close, high: close, low: close, close, volume: 1 }));
+
+    it('reads the widest decimals the newest bars are written with', () => {
+        expect(pricePrecisionOf(priced(60000.1, 60010, 60005.5))).toBe(1);
+        expect(pricePrecisionOf(priced(0.20123, 0.2015, 0.201))).toBe(5);
+        expect(pricePrecisionOf(priced(105, 110))).toBe(0);
+    });
+
+    it('caps what only exponent notation writes and falls back when there is nothing to read', () => {
+        expect(pricePrecisionOf(priced(1e-7))).toBe(8);
+        expect(pricePrecisionOf([])).toBe(2);
     });
 });

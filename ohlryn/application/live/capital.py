@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import math
 import sqlite3
+import threading
 from bisect import bisect_left, bisect_right
+from collections import OrderedDict
 from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -290,8 +294,79 @@ def _with_manual_windows(
     return [*records, *extra]
 
 
+@dataclass(frozen=True)
+class _Projection:
+    series: tuple[int, int]
+    bases: dict[str, dict[str, Any]]
+    extras: list[dict[str, Any]]
+    projected: dict[str, Any] | None
+
+
+#: The last projection of each ledger, and what it was projected from. The
+#: projection walks every reading the account has -- tens of thousands on a
+#: live one, most of a second -- and both the Capital and the Performance page
+#: ask for it on every load, while what it is computed from changes only when a
+#: reading is recorded or the operator edits a basis or a cash-flow window.
+_PROJECTIONS: OrderedDict[Path, _Projection] = OrderedDict()
+_PROJECTIONS_MAX = 8
+#: One per ledger, held while it is projected: a page asking twice at once
+#: computes it once, and the second request is answered from what the first
+#: left behind.
+_PROJECTING: dict[Path, threading.Lock] = {}
+_PROJECTIONS_LOCK = threading.Lock()
+
+
 def _project_ledger(
     database: Path, bases: dict[str, dict[str, Any]], extras: list[dict[str, Any]]
+) -> dict[str, Any] | None:
+    """The account's projection, recomputed only when what it is projected from changed.
+
+    The bases and the extra cash-flow records are read on every request
+    anyway, and are compared as values. The series is told apart by its
+    newest rowid and its row count, read in the same snapshot the projection
+    would read: readings are only ever inserted, and one replaced at the same
+    instant is deleted and inserted again under a new rowid, so either number
+    moves on every write the series takes. Read in the same snapshot, a
+    reading recorded meanwhile cannot be cached under a mark that predates it.
+    """
+
+    key = database.resolve()
+    with _PROJECTIONS_LOCK:
+        lock = _PROJECTING.setdefault(key, threading.Lock())
+    with lock:
+        connection = sqlite3.connect(f"{key.as_uri()}?mode=ro", uri=True)
+        try:
+            connection.execute("BEGIN")
+            series = connection.execute(
+                "SELECT coalesce(max(rowid), 0), count(*) FROM capital_history"
+            ).fetchone()
+            series = (int(series[0]), int(series[1]))
+            with _PROJECTIONS_LOCK:
+                held = _PROJECTIONS.get(key)
+            if (
+                held is not None
+                and held.series == series
+                and held.bases == bases
+                and held.extras == extras
+            ):
+                return copy.deepcopy(held.projected)
+            projected = _walk_ledger(connection, bases, extras)
+        finally:
+            connection.close()
+        with _PROJECTIONS_LOCK:
+            _PROJECTIONS[key] = _Projection(
+                series, copy.deepcopy(bases), copy.deepcopy(extras), projected
+            )
+            _PROJECTIONS.move_to_end(key)
+            while len(_PROJECTIONS) > _PROJECTIONS_MAX:
+                _PROJECTIONS.popitem(last=False)
+        return copy.deepcopy(projected)
+
+
+def _walk_ledger(
+    connection: sqlite3.Connection,
+    bases: dict[str, dict[str, Any]],
+    extras: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
     """Project the ledger's series by walking it, keeping only the newest point.
 
@@ -305,47 +380,42 @@ def _project_ledger(
 
     `->` hands back the JSON text of that part exactly as it was written, so
     `json.loads` sees the same characters it did when it parsed the payload whole
-    and a number comes back the same float. One read transaction holds all three
-    queries to the same snapshot, so a reading the run appends meanwhile is in
-    every pass or in none.
+    and a number comes back the same float. The caller's read transaction holds
+    all three queries to the same snapshot, so a reading the run appends
+    meanwhile is in every pass or in none.
     """
 
-    connection = sqlite3.connect(f"{database.resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        connection.execute("BEGIN")
-        row = connection.execute(
-            "SELECT payload FROM capital_history WHERE json_type(payload, '$.account') = 'object' "
-            "ORDER BY captured_at DESC LIMIT 1"
-        ).fetchone()
+    row = connection.execute(
+        "SELECT payload FROM capital_history WHERE json_type(payload, '$.account') = 'object' "
+        "ORDER BY captured_at DESC LIMIT 1"
+    ).fetchone()
 
-        def sections() -> Iterator[Any]:
-            for (text,) in connection.execute(
-                "SELECT payload -> '$.cashflows' FROM capital_history ORDER BY captured_at"
-            ):
-                yield None if text is None else json.loads(text)
-            for record in extras:
-                yield record.get("cashflows")
+    def sections() -> Iterator[Any]:
+        for (text,) in connection.execute(
+            "SELECT payload -> '$.cashflows' FROM capital_history ORDER BY captured_at"
+        ):
+            yield None if text is None else json.loads(text)
+        for record in extras:
+            yield record.get("cashflows")
 
-        def readings() -> Iterator[tuple[Any, Any]]:
-            for captured_at, equity in connection.execute(
-                "SELECT payload -> '$.captured_at', payload -> '$.account.total_equity' "
-                "FROM capital_history WHERE json_type(payload, '$.account') = 'object' "
-                "ORDER BY captured_at"
-            ):
-                yield (
-                    _MISSING if captured_at is None else json.loads(captured_at),
-                    _MISSING if equity is None else json.loads(equity),
-                )
+    def readings() -> Iterator[tuple[Any, Any]]:
+        for captured_at, equity in connection.execute(
+            "SELECT payload -> '$.captured_at', payload -> '$.account.total_equity' "
+            "FROM capital_history WHERE json_type(payload, '$.account') = 'object' "
+            "ORDER BY captured_at"
+        ):
+            yield (
+                _MISSING if captured_at is None else json.loads(captured_at),
+                _MISSING if equity is None else json.loads(equity),
+            )
 
-        return _project(
-            bases,
-            latest=None if row is None else json.loads(row[0]),
-            cashflows=sections(),
-            readings=readings(),
-            history=False,
-        )
-    finally:
-        connection.close()
+    return _project(
+        bases,
+        latest=None if row is None else json.loads(row[0]),
+        cashflows=sections(),
+        readings=readings(),
+        history=False,
+    )
 
 
 async def _project_account(

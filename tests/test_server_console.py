@@ -135,12 +135,14 @@ def rows_accessor(owned):
     signal a chart answers unavailable on.
     """
 
-    def analyzed_rows(strategy_id, instrument_id, *, since=None, limit=0):
+    def analyzed_rows(strategy_id, instrument_id, *, since=None, until=None, limit=0):
         rows = owned.get((strategy_id, instrument_id))
         if rows is None:
             return None
         if since is not None:
             rows = [row for row in rows if datetime.fromisoformat(row["date"]) >= since]
+        if until is not None:
+            rows = [row for row in rows if datetime.fromisoformat(row["date"]) < until]
         return rows[-limit:] if limit else rows
 
     return analyzed_rows
@@ -483,6 +485,8 @@ async def test_pending_grid_order_keeps_ids_remaining_quantity_and_strategy_scop
         detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
         assert detail.status_code == 200, detail.text
         assert detail.json()["active_orders"][0]["client_order_id"] == order.client_order_id
+        # A run serving no manual market cannot say, and the detail still answers.
+        assert detail.json()["leverage_binding"] is None
         assert detail.json()["active_orders"][0]["status"] == "PARTIALLY_FILLED"
         assert (
             await client.get("/api/v1/console/BTCUSDT/detail?config=not-owner")
@@ -2730,6 +2734,72 @@ async def test_candles_period_window_merges_file_and_memory_with_memory_winning_
 
 
 @pytest.mark.asyncio
+async def test_candles_period_older_than_memory_asks_memory_for_only_that_period(
+    runtime, monkeypatch, tmp_path
+):
+    """메모리보다 앞선 구간은 메모리에 그 구간만 묻고, 받은 것이 없으니 전부 파일에서 채운다.
+
+    끝 경계 없이 묻던 때는 이 요청이 보유분 전체를 받아 dict로 만든 뒤 하나도 쓰지
+    않았다. 접근자가 받은 경계와 돌려준 행 수로 그 변환이 사라졌음을 본다.
+    """
+
+    import pandas as pd
+
+    path, root, now = runtime
+    monkeypatch.setenv("OHLRYN_ROOT", str(tmp_path / "ohlryn_root"))
+    memory_start = datetime(2024, 1, 2, 21, tzinfo=UTC)
+    memory_rows = [
+        {
+            "date": (memory_start + timedelta(hours=i)).isoformat(),
+            "open": 200 + i,
+            "high": 200 + i,
+            "low": 200 + i,
+            "close": 200 + i,
+            "volume": 1,
+        }
+        for i in range(4)
+    ]
+    file_opened = pd.date_range(
+        datetime(2024, 1, 2, 0, tzinfo=UTC), periods=21, freq="1h", tz="UTC"
+    )
+    _write_stored_candles(
+        tmp_path / "ohlryn_root" / "data",
+        "BTC/USDT:USDT",
+        "1h",
+        file_opened,
+        [float(100 + i) for i in range(21)],
+    )
+    start = int(file_opened[5].timestamp())
+    end = int(file_opened[15].timestamp())
+
+    asked = []
+    with _analyzed_fixture_btc(memory_rows):
+        inner = _SOURCES["analyzed_rows"]
+
+        def spying(strategy_id, instrument_id, **bounds):
+            rows = inner(strategy_id, instrument_id, **bounds)
+            asked.append((bounds, len(rows)))
+            return rows
+
+        _SOURCES["analyzed_rows"] = spying
+        async with client_for(path) as client:
+            response = await client.get(
+                f"/api/v1/console/BTCUSDT/candles?config=fixture&start={start}&end={end}"
+            )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["truncated"] is False
+    assert [row["time"] for row in body["candles"]] == [
+        int(opened.timestamp()) for opened in file_opened[5:15]
+    ]
+    assert [row["close"] for row in body["candles"]] == [float(100 + i) for i in range(5, 15)]
+    [(bounds, returned)] = [entry for entry in asked if "until" in entry[0]]
+    assert bounds["until"] == datetime.fromtimestamp(end, UTC)
+    assert returned == 0
+
+
+@pytest.mark.asyncio
 async def test_candles_period_with_no_file_and_nothing_retained_there_is_just_empty(
     runtime, monkeypatch, tmp_path
 ):
@@ -3311,6 +3381,10 @@ class _ManualMarket:
         self.asked.append(("candles", instrument, timeframe, limit))
         return [{"time": 1, "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 3}]
 
+    def leverage(self, instrument):
+        self.asked.append(("leverage", instrument))
+        return {"leverage": 3, "fixed_by": "strategy"}
+
 
 @pytest.mark.asyncio
 async def test_the_manual_screen_asks_the_run_about_any_instrument(runtime):
@@ -3342,6 +3416,40 @@ async def test_the_manual_screen_asks_the_run_about_any_instrument(runtime):
     ]
     assert bad.status_code == 422
     assert missing.status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_the_pair_detail_carries_the_leverage_binding_without_asking_the_venue(runtime):
+    """페어 상세는 레버리지 바인딩을 run의 상태에서 싣고, 거래소 quote는 묻지 않는다."""
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    market = _ManualMarket()
+    async with client_for(path, registered=registered_for(path, manual_market=market)) as client:
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["leverage_binding"] == {"leverage": 3, "fixed_by": "strategy"}
+    assert market.asked == [("leverage", "BTC/USDT:USDT")]
+
+
+@pytest.mark.asyncio
+async def test_a_leverage_binding_that_cannot_be_read_leaves_the_detail_answering(runtime):
+    """바인딩을 읽지 못해도 페어 상세는 답하고, 레버리지만 비운다."""
+
+    path, root, now = runtime
+    await publish_market(root, now)
+
+    class _Unreadable(_ManualMarket):
+        def leverage(self, instrument):
+            raise ValueError("not bound")
+
+    market = _Unreadable()
+    async with client_for(path, registered=registered_for(path, manual_market=market)) as client:
+        detail = await client.get("/api/v1/console/BTCUSDT/detail?config=fixture")
+
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["leverage_binding"] is None
 
 
 @pytest.mark.asyncio

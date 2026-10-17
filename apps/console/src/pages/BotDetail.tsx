@@ -28,6 +28,7 @@ import { usePolling } from '../hooks/usePolling';
 import { blockEntries, getBalance, getEntryBlocks, getManualQuote, getRiskStatus, getRiskStatusByConfig, getTrades, INITIAL_CANDLE_LIMIT, liftEntryBlock, type EntryBlockInput } from '../services/api';
 import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade, EntryBlock } from '../types';
 import { getErrorMessage } from '../utils/errors';
+import { pricePrecisionOf } from '../utils/candles';
 import { ChartLegend } from '../components/charts/ChartLegend';
 import { TradePopover } from '../components/TradePopover';
 
@@ -41,6 +42,14 @@ const RISK_STATUS_POLL_MS = 30_000;
 // means "everything", which is exactly the unbounded first-load C6 was
 // built to avoid, and every live bot is still that old server today.
 const TRADES_PERIOD_LIMIT = 2000;
+
+// One scroll-back page, and the lead the chart keeps ahead of a scroll: the
+// next page is asked for once less than a page is left to the left, so it
+// arrives while the one before it is still being looked at. A page of 2,500
+// bars took 0.3-0.4s longer to answer than one of 1,000 on the live bots --
+// two and a half times the drag for a third more wait. The server caps a
+// period at 5,000.
+const HISTORY_PAGE_BARS = 2500;
 
 const botKey = (bot: { pair: string; config_name: string }) => `${bot.pair}::${bot.config_name}`;
 
@@ -127,16 +136,37 @@ export const BotDetail = () => {
     );
     const selectedTradesAbortRef = useRef<AbortController | null>(null);
 
+    // The screen loads in two waves. A browser opens at most six connections
+    // to one bot, and opening this screen used to ask for ten things at once:
+    // the positions on the chart waited behind a balance and an entry-block
+    // list (0.3s asked alone, 1.2s on the screen), all of it sharing the line
+    // the candles were coming down. The first wave is what the chart and the
+    // position on it are drawn from; the rest waits until both have answered.
+    // Kept per connection, so switching pairs within one bot does not restart
+    // its pollers. A wave a later selection has replaced does not report.
+    const [chartLoaded, setChartLoaded] = useState<{ connectionId: string; pair: string; config?: string } | null>(null);
+    const [positionsLoaded, setPositionsLoaded] = useState<string | null>(null);
+
     useEffect(() => {
         if (!connectionId || !pair) return;
-        const timer = setTimeout(() => { void selectBot(connectionId, pair, selectedConfig); }, 0);
-        return () => { clearTimeout(timer); cancelInflight(); };
+        let current = true;
+        const timer = setTimeout(() => {
+            void selectBot(connectionId, pair, selectedConfig).finally(() => {
+                if (current) setChartLoaded({ connectionId, pair, config: selectedConfig });
+            });
+        }, 0);
+        return () => { current = false; clearTimeout(timer); cancelInflight(); };
     }, [connectionId, pair, selectedConfig, selectBot, cancelInflight]);
 
     useEffect(() => {
         if (!connectionId) return;
-        const timer = setTimeout(() => { void fetchGlobalData(connectionId); }, 0);
-        return () => clearTimeout(timer);
+        let current = true;
+        const timer = setTimeout(() => {
+            void fetchGlobalData(connectionId).finally(() => {
+                if (current) setPositionsLoaded(connectionId);
+            });
+        }, 0);
+        return () => { current = false; clearTimeout(timer); };
     }, [connectionId, fetchGlobalData]);
 
     useEffect(() => {
@@ -163,6 +193,13 @@ export const BotDetail = () => {
         selectedBotDetail?.status.is_running ?? false,
     );
     const liveKline = streamLiveKline;
+    const secondWave = !!connection && chartLoaded?.connectionId === connection.id && positionsLoaded === connection.id;
+    const secondWaveForPair = secondWave && chartLoaded?.pair === pair;
+    const chartLoadedHere = chartLoaded?.connectionId === connectionId && chartLoaded?.pair === pair
+        && chartLoaded?.config === selectedConfig;
+    // When this pair's window has had the rest of its opening bars laid in front.
+    const [filled, setFilled] = useState<{ connectionId: string; pair: string } | null>(null);
+    const filledHere = filled?.connectionId === connectionId && filled?.pair === pair;
 
     const fetchSelectedTrades = useCallback(async () => {
         if (!connection || !pair) return;
@@ -290,7 +327,7 @@ export const BotDetail = () => {
         } catch { /* ignore - balance display is non-critical */ }
     }, [connection]);
 
-    usePolling(fetchBalance, 10000, !!connection, true);
+    usePolling(fetchBalance, 10000, secondWave, true);
 
     // Fetch all risk statuses (config별 매칭용, AbortController로 언마운트 시 취소)
     const [allRiskStatuses, setAllRiskStatuses] = useState<RiskStatus[]>([]);
@@ -305,7 +342,7 @@ export const BotDetail = () => {
             if (!controller.signal.aborted) setAllRiskStatuses(statuses);
         } catch { /* non-critical */ }
     }, [connection]);
-    usePolling(fetchRiskStatuses, RISK_STATUS_POLL_MS, !!connection, true);
+    usePolling(fetchRiskStatuses, RISK_STATUS_POLL_MS, secondWave, true);
     useEffect(() => () => { riskAbortRef.current?.abort(); }, []);
 
     // Entry blocks: the history, so the tab can show what ended too.
@@ -316,7 +353,7 @@ export const BotDetail = () => {
             setEntryBlocks(await getEntryBlocks(connection));
         } catch { /* an older bot has no blocks to show */ }
     }, [connection]);
-    usePolling(fetchEntryBlocks, 10_000, !!connection, true);
+    usePolling(fetchEntryBlocks, 10_000, secondWave, true);
     const [blockModal, setBlockModal] = useState(false);
     const [blockCommand, setBlockCommand] = useState<{ key: string; failure: string | null; sending: boolean } | null>(null);
     const runBlockCommand = useCallback(async (key: string, command: () => Promise<unknown>) => {
@@ -344,15 +381,20 @@ export const BotDetail = () => {
     };
 
     // The leverage the strategy holds this symbol at: an operator order in its name cannot choose another.
+    // The detail states it; a server older than that is asked for the venue's quote instead, which is
+    // a venue request per pair opened.
+    const bindingInDetail = !!selectedBotDetail && selectedBotDetail.leverage_binding !== undefined;
     const [strategyLeverage, setStrategyLeverage] = useState<{ key: string; leverage: number | null }>({ key: '', leverage: null });
     useEffect(() => {
-        if (!connection || !pair) return;
+        // After the window's fill too: the second wave and the fill already
+        // hold six connections between them.
+        if (!connection || !pair || !secondWaveForPair || !filledHere || bindingInDetail) return;
         const controller = new AbortController();
         getManualQuote(connection, pair, controller.signal)
             .then(quote => setStrategyLeverage({ key: `${connection.id}:${pair}`, leverage: quote.leverage }))
             .catch(() => { /* shown as "strategy" until known */ });
         return () => controller.abort();
-    }, [connection, pair]);
+    }, [connection, pair, secondWaveForPair, filledHere, bindingInDetail]);
 
     // 선택된 봇의 risk status
     const riskStatus = useMemo(
@@ -458,27 +500,27 @@ export const BotDetail = () => {
     // through a page's span answers one empty period honestly, and the page
     // before it is the one that actually tells "no more" from "not yet here".
     const MAX_EMPTY_PERIODS = 2;
-    const handleNearHistoryStart = useCallback(() => {
-        if (!connectionId || !pair || selectedBotCandles.length < 2) return;
+    const loadOlderHistory = useCallback((bars: number): Promise<void> => {
+        if (!connectionId || !pair || selectedBotCandles.length < 2) return Promise.resolve();
         const state = olderStateRef.current;
         if (state.key !== selectionKey) {
             olderStateRef.current = { key: selectionKey, fetching: false, exhausted: false };
         } else if (state.fetching || state.exhausted) {
-            return;
+            return Promise.resolve();
         }
         olderStateRef.current = { ...olderStateRef.current, fetching: true };
         olderAbortRef.current?.abort();
         const controller = new AbortController();
         olderAbortRef.current = controller;
 
-        void (async () => {
+        return (async () => {
             const barSeconds = selectedBotCandles[1].time - selectedBotCandles[0].time;
             let cursor = selectedBotCandles[0].time;
             let progressed = false;
             let failed = false;
             try {
                 for (let attempt = 0; attempt < MAX_EMPTY_PERIODS && !progressed; attempt++) {
-                    const start = cursor - barSeconds * INITIAL_CANDLE_LIMIT;
+                    const start = cursor - barSeconds * bars;
                     const end = cursor;
                     let added: boolean;
                     try {
@@ -525,6 +567,22 @@ export const BotDetail = () => {
         connectionId, pair, selectedConfig, selectionKey, selectedBotCandles,
         fetchOlderCandles, fetchOlderSelectedTrades, fetchOlderReferenceTrades,
     ]);
+    const handleNearHistoryStart = useCallback(() => { void loadOlderHistory(HISTORY_PAGE_BARS); }, [loadOlderHistory]);
+
+    // The chart opens on a short window (`FIRST_PAINT_CANDLE_LIMIT`), so a
+    // first look is not waiting for hundreds of KB of bars nobody sees yet;
+    // the rest of the window it opens with is laid in front of it right
+    // after, with its trades, the way a scroll-back page is. Once per
+    // selection, after this selection's own first wave has answered -- the
+    // bars on screen are its own by then, not the previous pair's.
+    const fillRequestedRef = useRef<string | null>(null);
+    useEffect(() => {
+        if (!connectionId || !pair || !chartLoadedHere || fillRequestedRef.current === selectionKey) return;
+        fillRequestedRef.current = selectionKey;
+        const missing = INITIAL_CANDLE_LIMIT - selectedBotCandles.length;
+        const filling = missing > 0 ? loadOlderHistory(missing) : Promise.resolve();
+        void filling.finally(() => setFilled({ connectionId, pair }));
+    }, [connectionId, pair, chartLoadedHere, selectionKey, selectedBotCandles.length, loadOlderHistory]);
 
     const starting = isPending(commands, commandKey.start);
     const stopping = isPending(commands, commandKey.stop);
@@ -534,6 +592,10 @@ export const BotDetail = () => {
     // even while the body is loading, since the GLOBAL VIEW tab panel below
     // (which stays on screen during a switch) uses it too.
     const livePrice = wsPrice ?? selectedBotDetail?.status.current_price ?? null;
+    const candlePrecision = useMemo(() => pricePrecisionOf(selectedBotCandles), [selectedBotCandles]);
+    const loadingLabel = !isLoading && error
+        ? `Unable to load ${pair ?? 'bot'}`
+        : `Loading ${pair ?? ''}${selectedConfig ? ` · ${selectedConfig}` : ''}…`;
 
     const tabs = [
         { key: 'positions' as const, label: 'Open Positions', count: globalPositions.length },
@@ -548,7 +610,9 @@ export const BotDetail = () => {
     const operatorBlocked = currentPair && configName ? activeBlocks(entryBlocks, configName, currentPair, true).length > 0 : false;
     const botWideBlock = entryBlocks.some(b => b.status === 'active' && b.scope === 'bot');
     const leverageHere = selectedGlobalPosition?.leverage
-        ?? (connection && strategyLeverage.key === `${connection.id}:${pair}` ? strategyLeverage.leverage : null);
+        ?? (bindingInDetail
+            ? selectedBotDetail?.leverage_binding?.leverage ?? null
+            : connection && strategyLeverage.key === `${connection.id}:${pair}` ? strategyLeverage.leverage : null);
     const guideLines: GuideLine[] = [];
     if (signal?.plan) {
         guideLines.push({ price: signal.plan.price, color: '#3b82f6', title: `Plan ${signal.plan.side.toUpperCase()} until ${new Date(signal.plan.valid_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` });
@@ -853,64 +917,75 @@ export const BotDetail = () => {
 
                 {/* Top: Chart */}
                 <div className="flex-1 min-h-0 relative border-b border-border-subtle bg-surface-base">
-                    {selectedBotDetail ? (
+                    {/* The chart is drawn as soon as its bars are here: a slow detail
+                        (a second, on a busy bot) no longer holds back the candles that
+                        arrived before it. Until it answers, the header says so and no
+                        command control for this selection renders; indicators and the
+                        price lines it carries appear when it does. */}
+                    {selectedBotDetail || selectedBotCandles.length > 0 ? (
                         <>
                             {/* Header Bar */}
-                            <div className="absolute top-0 left-0 right-0 z-10 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50">
-                                <div className="flex items-center gap-2 flex-wrap">
-                                    <span className="font-bold text-white mr-2">{selectedBotDetail.status.pair}</span>
-                                    <span className="text-xs text-gray-500">{selectedBotDetail.status.timeframe} &middot; {selectedBotDetail.status.strategy_name}</span>
-                                    <BlockBadge blocks={entryBlocks} strategyId={selectedBotDetail.status.config_name} symbol={selectedBotDetail.status.pair} />
-                                    {manualPosition && (
-                                        <button
-                                            type="button"
-                                            onClick={() => navigate(`/manual/${connectionId}?sym=${encodeURIComponent(manualPosition.instrument_id)}`)}
-                                            className="flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/25 hover:bg-violet-500/25"
-                                        >
-                                            <HandCoins className="w-3 h-3" aria-hidden />
-                                            Manual {manualPosition.side === 'long' ? 'L' : 'S'} {manualPosition.amount} on this symbol
-                                            <ArrowUpRight className="w-3 h-3" aria-hidden />
-                                        </button>
-                                    )}
-                                </div>
-                                <div className="flex items-center gap-4">
-                                    {referenceAvailable && riskStatus && (
-                                        <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
-                                            {([
-                                                { mode: 'none' as ReferenceMode, label: 'Trades', show: true },
-                                                { mode: 'fullbt' as ReferenceMode, label: 'vs Original', show: riskStatus.has_reference },
-                                            ] as const).filter(item => item.show).map(({ mode, label }) => (
-                                                <button
-                                                    key={mode}
-                                                    onClick={() => handleReferenceModeChange(mode)}
-                                                    className={clsx(
-                                                        'px-3 py-1 rounded-md text-xs font-medium transition-colors',
-                                                        referenceMode === mode
-                                                            ? 'bg-gray-600 text-white'
-                                                            : 'text-gray-500 hover:text-gray-300'
-                                                    )}
-                                                >
-                                                    {label}
-                                                </button>
-                                            ))}
+                            {selectedBotDetail ? (
+                                <div className="absolute top-0 left-0 right-0 z-10 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50">
+                                    <div className="flex items-center gap-2 flex-wrap">
+                                        <span className="font-bold text-white mr-2">{selectedBotDetail.status.pair}</span>
+                                        <span className="text-xs text-gray-500">{selectedBotDetail.status.timeframe} &middot; {selectedBotDetail.status.strategy_name}</span>
+                                        <BlockBadge blocks={entryBlocks} strategyId={selectedBotDetail.status.config_name} symbol={selectedBotDetail.status.pair} />
+                                        {manualPosition && (
+                                            <button
+                                                type="button"
+                                                onClick={() => navigate(`/manual/${connectionId}?sym=${encodeURIComponent(manualPosition.instrument_id)}`)}
+                                                className="flex items-center gap-1 text-[11px] font-medium px-2 py-0.5 rounded bg-violet-500/15 text-violet-300 border border-violet-500/25 hover:bg-violet-500/25"
+                                            >
+                                                <HandCoins className="w-3 h-3" aria-hidden />
+                                                Manual {manualPosition.side === 'long' ? 'L' : 'S'} {manualPosition.amount} on this symbol
+                                                <ArrowUpRight className="w-3 h-3" aria-hidden />
+                                            </button>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-4">
+                                        {referenceAvailable && riskStatus && (
+                                            <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
+                                                {([
+                                                    { mode: 'none' as ReferenceMode, label: 'Trades', show: true },
+                                                    { mode: 'fullbt' as ReferenceMode, label: 'vs Original', show: riskStatus.has_reference },
+                                                ] as const).filter(item => item.show).map(({ mode, label }) => (
+                                                    <button
+                                                        key={mode}
+                                                        onClick={() => handleReferenceModeChange(mode)}
+                                                        className={clsx(
+                                                            'px-3 py-1 rounded-md text-xs font-medium transition-colors',
+                                                            referenceMode === mode
+                                                                ? 'bg-gray-600 text-white'
+                                                                : 'text-gray-500 hover:text-gray-300'
+                                                        )}
+                                                    >
+                                                        {label}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        )}
+                                        {referenceMode !== 'none' && (
+                                            <label className="flex items-center gap-1.5 text-[11px] text-gray-500 hover:text-gray-300 cursor-pointer select-none">
+                                                <input
+                                                    type="checkbox"
+                                                    checked={diffOnly}
+                                                    onChange={e => setDiffOnly(e.target.checked)}
+                                                    className="w-3 h-3 rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-0 focus:ring-offset-0"
+                                                />
+                                                Diff only
+                                            </label>
+                                        )}
+                                        <div className="font-mono text-white text-lg font-bold tabular-nums">
+                                            {livePrice?.toFixed(selectedBotDetail.status.price_precision)}
                                         </div>
-                                    )}
-                                    {referenceMode !== 'none' && (
-                                        <label className="flex items-center gap-1.5 text-[11px] text-gray-500 hover:text-gray-300 cursor-pointer select-none">
-                                            <input
-                                                type="checkbox"
-                                                checked={diffOnly}
-                                                onChange={e => setDiffOnly(e.target.checked)}
-                                                className="w-3 h-3 rounded border-gray-600 bg-gray-800 text-blue-500 focus:ring-0 focus:ring-offset-0"
-                                            />
-                                            Diff only
-                                        </label>
-                                    )}
-                                    <div className="font-mono text-white text-lg font-bold tabular-nums">
-                                        {livePrice?.toFixed(selectedBotDetail.status.price_precision)}
                                     </div>
                                 </div>
-                            </div>
+                            ) : (
+                                <div data-testid="bot-detail-loading" role="status" aria-busy={isLoading} className="absolute top-0 left-0 right-0 z-10 flex items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50 text-gray-500 text-sm">
+                                    <span>{loadingLabel}</span>
+                                </div>
+                            )}
 
                             <ChartLegend referenceMode={referenceMode} />
                             <div className="w-full h-full pt-10"> {/* Padding top for header */}
@@ -919,18 +994,19 @@ export const BotDetail = () => {
                                         data={selectedBotCandles}
                                         currentPrice={livePrice}
                                         liveKline={liveKline}
-                                        chartConfig={selectedBotDetail.chart_config}
+                                        chartConfig={selectedBotDetail?.chart_config}
                                         trades={chartTrades}
                                         gridOrders={chartGridOrders}
-                                        position={selectedBotDetail.position}
-                                        activeOrders={selectedBotDetail.active_orders}
-                                        pricePrecision={selectedBotDetail.status.price_precision}
+                                        position={selectedBotDetail?.position}
+                                        activeOrders={selectedBotDetail?.active_orders}
+                                        pricePrecision={selectedBotDetail?.status.price_precision ?? candlePrecision}
                                         onTradeClick={(trade, x, y) => setChartPopover({ type: 'live', trade, x, y })}
                                         onRefTradeClick={(trade, x, y) => setChartPopover({ type: 'bt', trade, x, y })}
                                         referenceTrades={referenceTrades}
                                         referenceMode={referenceMode}
                                         diffOnly={diffOnly}
                                         onNearHistoryStart={handleNearHistoryStart}
+                                        historyLeadBars={HISTORY_PAGE_BARS}
                                         guideLines={guideLines}
                                     />
                                 ) : (
@@ -948,11 +1024,7 @@ export const BotDetail = () => {
                         <div data-testid="bot-detail-loading" role="status" aria-busy={isLoading} className="h-full flex items-center justify-center text-gray-500 text-sm gap-2">
                             {/* The error itself is already shown above, in the error banner
                                 that stays in the body regardless of selectedBotDetail. */}
-                            <span>
-                                {!isLoading && error
-                                    ? `Unable to load ${pair ?? 'bot'}`
-                                    : `Loading ${pair ?? ''}${selectedConfig ? ` · ${selectedConfig}` : ''}…`}
-                            </span>
+                            <span>{loadingLabel}</span>
                         </div>
                     )}
                 </div>

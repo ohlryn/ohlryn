@@ -53,3 +53,23 @@ export function prependCandles(existing: Candle[], older: Candle[]): Candle[] {
     if (leading.length === 0) return existing;
     return [...leading, ...existing];
 }
+
+/**
+ * Decimal places a window's prices are written with, for a chart drawn before
+ * the detail that states the instrument's precision has arrived. Read off the
+ * newest bars, which sit on the venue's tick; a value only exponent notation
+ * can write is taken as the widest precision a chart shows.
+ */
+export function pricePrecisionOf(candles: Candle[], fallback = 2): number {
+    let places = -1;
+    for (const candle of candles.slice(-50)) {
+        for (const value of [candle.open, candle.high, candle.low, candle.close]) {
+            if (!Number.isFinite(value)) continue;
+            const text = String(value);
+            const dot = text.indexOf('.');
+            const written = text.includes('e') ? 8 : dot < 0 ? 0 : text.length - dot - 1;
+            places = Math.max(places, Math.min(written, 8));
+        }
+    }
+    return places < 0 ? fallback : places;
+}

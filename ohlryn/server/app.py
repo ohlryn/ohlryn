@@ -9,6 +9,7 @@ from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from ohlryn.application.live.control import ControlStore
@@ -26,6 +27,13 @@ from ohlryn.server.control import install_control_routes
 from ohlryn.server.dto import ObservationValueDTO, PerformanceDTO, SnapshotDTO
 from ohlryn.server.operator_auth import OperatorAuthorization
 from ohlryn.server.runtime import OperatorDocumentSource, ServedRuntime
+
+#: Below this a body is compressed on the loop rather than in a worker thread,
+#: where the hop would cost more than the compression. It is also Starlette's
+#: size below which an answer goes out uncompressed, but only for one sent in
+#: a single piece -- and the authentication middleware here hands every body
+#: on in pieces, which Starlette compresses whatever their size.
+_COMPRESS_MINIMUM_SIZE = 1024
 
 
 def _validated_browser_origins(origins: Iterable[str]) -> tuple[str, ...]:
@@ -197,6 +205,19 @@ def create_app(
             allow_methods=["GET", "POST", "DELETE"] if writes_enabled else ["GET"],
             allow_headers=["Authorization", "Content-Type"],
         )
+
+    # Outermost, so what it compresses is what every other layer has finished
+    # with, CORS headers included. A page of analysed candles is close to a
+    # megabyte of JSON and this app runs on the trading tick's loop, so every
+    # body worth compressing goes to a worker thread rather than only those
+    # past Starlette's default 128KiB -- at level 6, zlib's default, which on
+    # candles is within a few percent of 9's size at a third of its time.
+    app.add_middleware(
+        GZipMiddleware,
+        minimum_size=_COMPRESS_MINIMUM_SIZE,
+        compresslevel=6,
+        thread_minimum_size=_COMPRESS_MINIMUM_SIZE,
+    )
 
     if basic_username is not None:
         assert basic_password is not None

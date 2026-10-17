@@ -116,6 +116,13 @@ export const controlBot = async (
 
 /** Bars a chart opens with. `limit=0` asks for the whole retained window -- up to 5,000 bars, hundreds of KB -- which a first look does not need. */
 export const INITIAL_CANDLE_LIMIT = 1000;
+/**
+ * Bars a chart is first drawn from, before the rest of `INITIAL_CANDLE_LIMIT`
+ * is laid in front of them. A screen is about 160 bars; a third of the window
+ * is a third of the transfer, which on a live bot was a third to a half of
+ * the time the first chart waited for.
+ */
+export const FIRST_PAINT_CANDLE_LIMIT = 300;
 
 export const getCandles = async (
     connection: BotConnection,

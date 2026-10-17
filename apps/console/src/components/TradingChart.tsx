@@ -22,8 +22,14 @@ interface TradingChartProps {
     referenceTrades?: RiskReferenceTrade[];
     referenceMode?: ReferenceMode;
     diffOnly?: boolean;
-    /** The visible range's left edge is within `NEAR_HISTORY_START_BARS` of the oldest loaded bar. */
+    /**
+     * Fewer loaded bars than `historyLeadBars` (and at least a screen, at
+     * least `NEAR_HISTORY_START_BARS`) are left of the visible range, after
+     * someone has scrolled or zoomed this window.
+     */
     onNearHistoryStart?: () => void;
+    /** How much loaded history to keep ahead of a scroll-back: a page, so the next one is asked for while this one is still being looked at. */
+    historyLeadBars?: number;
     /** Prices to mark that belong to nothing on this chart's own position: an entry plan, the operator's manual holding. */
     guideLines?: GuideLine[];
 }
@@ -33,7 +39,13 @@ export interface GuideLine { price: number; color: string; title: string; dotted
 /** Operator entries and exits stand out from the strategy's own. */
 const OPERATOR_COLOR = '#a78bfa';
 
-/** How close to the left edge of what is loaded triggers a scroll-back page. */
+/**
+ * The least lead before the left edge of what is loaded that triggers a
+ * scroll-back page. A page takes a second or two to arrive, and a steady drag
+ * covers a screen in well under that: a hundred bars, or a screen, left the
+ * drag waiting at the edge for every page. The lead a caller asks for
+ * (`historyLeadBars`) is what keeps it from getting there.
+ */
 const NEAR_HISTORY_START_BARS = 100;
 
 // Map CSS color names to hex colors that render well on dark backgrounds
@@ -47,7 +59,7 @@ const resolveColor = (color?: string): string => {
     return COLOR_MAP[color.toLowerCase()] || color;
 };
 
-export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trades, gridOrders, position, activeOrders, pricePrecision = 2, onTradeClick, onRefTradeClick, referenceTrades, referenceMode = 'none', diffOnly = false, onNearHistoryStart, guideLines }: TradingChartProps) => {
+export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trades, gridOrders, position, activeOrders, pricePrecision = 2, onTradeClick, onRefTradeClick, referenceTrades, referenceMode = 'none', diffOnly = false, onNearHistoryStart, historyLeadBars = 0, guideLines }: TradingChartProps) => {
     const mainChartContainerRef = useRef<HTMLDivElement>(null);
     const subChartContainersRef = useRef<Map<string, HTMLDivElement>>(new Map());
     const chartRef = useRef<IChartApi | null>(null);
@@ -58,12 +70,29 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
 
     // Bump on chart re-init to force price line useEffects to re-run
     const [chartVersion, setChartVersion] = useState(0);
+    // Bumped when the candle series is replaced, in the same commit -- unlike
+    // `chartVersion`, which the next render sees.
+    const seriesGenerationRef = useRef(0);
     const lastFitVersionRef = useRef(-1);
     const visibleLogicalRangeRef = useRef<LogicalRange | null>(null);
     // Read from inside the time-scale handler below without that handler's
     // effect depending on (and re-subscribing over) the caller's own identity.
     const onNearHistoryStartRef = useRef(onNearHistoryStart);
     useEffect(() => { onNearHistoryStartRef.current = onNearHistoryStart; }, [onNearHistoryStart]);
+    const historyLeadBarsRef = useRef(historyLeadBars);
+    useEffect(() => { historyLeadBarsRef.current = historyLeadBars; }, [historyLeadBars]);
+    // Whether someone has moved this window. A lead of a page is more than a
+    // freshly opened window holds to the left of where it opens, so without
+    // this every pair opened would ask for a page nobody scrolled to.
+    const scrolledRef = useRef(false);
+    useEffect(() => {
+        const element = mainChartContainerRef.current;
+        if (!element) return;
+        const scrolled = () => { scrolledRef.current = true; };
+        const events = ['pointerdown', 'wheel', 'touchstart'] as const;
+        for (const name of events) element.addEventListener(name, scrolled, { passive: true });
+        return () => { for (const name of events) element.removeEventListener(name, scrolled); };
+    }, []);
 
     // Serialize chartConfig once per render for stable dependency comparison
     const configKey = JSON.stringify(chartConfig ?? null);
@@ -192,6 +221,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             },
         });
         candlestickSeriesRef.current = candlestickSeries;
+        seriesGenerationRef.current += 1;
         seriesMarkersRef.current = createSeriesMarkers(candlestickSeries);
 
         // Main plot indicators
@@ -308,7 +338,8 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                 // Only the main chart triggers this -- every chart is kept on
                 // the same range by the sync above, so one check per range
                 // change is enough.
-                if (i === 0 && range.from <= NEAR_HISTORY_START_BARS) onNearHistoryStartRef.current?.();
+                const lead = Math.max(NEAR_HISTORY_START_BARS, range.to - range.from, historyLeadBarsRef.current);
+                if (i === 0 && scrolledRef.current && range.from <= lead) onNearHistoryStartRef.current?.();
             };
             c.timeScale().subscribeVisibleLogicalRangeChange(handler);
             unsubscribers.push(() => c.timeScale().unsubscribeVisibleLogicalRangeChange(handler));
@@ -355,14 +386,20 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
     // Sorted and deduplicated once per data change, not once per live tick.
     const sortedData = useMemo(() => dedupeByTime(data), [data]);
     // What the series on screen were last given, to tell an append from a new window.
-    const drawnRef = useRef<{ candles: Candle[]; version: number } | null>(null);
+    const drawnRef = useRef<{ candles: Candle[]; generation: number } | null>(null);
 
     // Update Data
     useEffect(() => {
         if (!candlestickSeriesRef.current || sortedData.length === 0) return;
 
         const drawn = drawnRef.current;
-        const freshChart = !drawn || drawn.version !== chartVersion;
+        // A new series, not a new `chartVersion`: the chart is rebuilt in the
+        // commit its config changes in, and when the window changes in that
+        // same commit, the version this run sees is still the old chart's.
+        // Taken for an append, the window's last bar went into the empty new
+        // series alone -- a series of one bar, whose visible range ends at
+        // its first, which read as a scroll to the oldest history.
+        const freshChart = !drawn || drawn.generation !== seriesGenerationRef.current;
         // The bars before the last one already drawn are the same bars, so only the
         // last drawn bar (still forming) and anything after it need handing over.
         // Bars are replaced, never edited, so the check is by identity.
@@ -390,6 +427,12 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
             }
             return diff;
         })();
+
+        // Another window (a different pair) has not been scrolled yet; a page
+        // laid in front of this one, or the same window redrawn, has.
+        if (!appendOnly && prependedCount === 0 && drawn?.candles[0]?.time !== sortedData[0]?.time) {
+            scrolledRef.current = false;
+        }
 
         const columnOf = (key: string) => key.split(':').at(-1) as string;
         const drawFull = () => {
@@ -441,7 +484,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
                 } catch { /* noop: falls back to whatever the redraw left visible */ }
             }
         }
-        drawnRef.current = { candles: sortedData, version: chartVersion };
+        drawnRef.current = { candles: sortedData, generation: seriesGenerationRef.current };
 
         // Preserve the user's zoom/scroll across pair or strategy switches.
         if (chartRef.current && lastFitVersionRef.current !== chartVersion) {
@@ -460,6 +503,11 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
     // Real-time Update (Live Kline from WS)
     useEffect(() => {
         if (!candlestickSeriesRef.current || !liveKline || sortedData.length === 0) return;
+        // Only into a series the window has been drawn into: a live bar
+        // written first into a rebuilt chart's empty series is the same
+        // series of one bar the data effect above guards against. This runs
+        // again once the window is drawn (`chartVersion`).
+        if (drawnRef.current?.generation !== seriesGenerationRef.current) return;
 
         const lastCandle = sortedData[sortedData.length - 1];
         const previousCandle = sortedData.length >= 2 ? sortedData[sortedData.length - 2] : undefined;
@@ -476,7 +524,7 @@ export const TradingChart = ({ data, currentPrice, liveKline, chartConfig, trade
         } catch {
             // Ignore errors during pair transition
         }
-    }, [liveKline, sortedData]);
+    }, [liveKline, sortedData, chartVersion]);
 
     // Grid Orders (Price Lines)
     useEffect(() => {

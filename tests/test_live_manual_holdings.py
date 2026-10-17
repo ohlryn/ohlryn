@@ -1404,6 +1404,12 @@ async def test_the_operator_screen_finds_quotes_and_charts_any_instrument_and_ke
         )
         strategy_quote = await market.quote(PAIR)
         assert strategy_quote["leverage_fixed_by"] == "strategy"
+        # The pair detail reads the same binding without the venue's quote.
+        assert market.leverage(PAIR) == {
+            "leverage": strategy_quote["leverage"],
+            "fixed_by": "strategy",
+        }
+        assert market.leverage(_ETH) == {"leverage": quote["leverage"], "fixed_by": None}
         assert strategy_quote["strategy_positions"] == [
             {"strategy_id": "strategy-a", "side": "long", "amount": 1.0}
         ]
@@ -1446,8 +1452,8 @@ async def test_a_share_venue_offers_the_operator_every_share_it_lists(tmp_path):
             margin_supported=False, instrument_id_grammar=STOCK_TICKER_ID
         )
         app._composition.strategies = ()
-        app._composition.venue.get_instrument_catalog = (
-            lambda: InstrumentCatalogSnapshot.from_entries(
+        app._composition.venue.get_instrument_catalog = lambda: (
+            InstrumentCatalogSnapshot.from_entries(
                 [
                     InstrumentCatalogEntry(
                         instrument_id=ticker,

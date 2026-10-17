@@ -15,12 +15,14 @@ type PollingCall = {
 };
 
 const pollingCalls = vi.hoisted((): PollingCall[] => []);
+const openingWindow = vi.hoisted(() => ({ bars: 2 }));
 
 const mockStore = vi.hoisted(() => ({
     fetchBots: vi.fn(),
-    fetchGlobalData: vi.fn(),
+    // Both resolve as the store's do: the screen's second wave waits on them.
+    fetchGlobalData: vi.fn(() => Promise.resolve()),
     fetchGlobalTrades: vi.fn(),
-    selectBot: vi.fn(),
+    selectBot: vi.fn(() => Promise.resolve()),
     refreshBot: vi.fn(),
     fetchOlderCandles: vi.fn(),
     cancelInflight: vi.fn(),
@@ -87,11 +89,11 @@ vi.mock('../hooks/usePolling', () => ({
 }));
 
 vi.mock('../components/TradingChart', () => ({
-    TradingChart: ({ trades = [], referenceTrades = [], onNearHistoryStart }: {
-        trades?: TradeHistory[]; referenceTrades?: RiskReferenceTrade[]; onNearHistoryStart?: () => void;
+    TradingChart: ({ trades = [], referenceTrades = [], onNearHistoryStart, historyLeadBars }: {
+        trades?: TradeHistory[]; referenceTrades?: RiskReferenceTrade[]; onNearHistoryStart?: () => void; historyLeadBars?: number;
     }) => (
         <>
-            <div data-testid="chart-trades">{trades.map(t => t.pair).join(',')}</div>
+            <div data-testid="chart-trades" data-history-lead={historyLeadBars}>{trades.map(t => t.pair).join(',')}</div>
             <div data-testid="chart-reference-trades">{referenceTrades.map(t => t.pair).join(',')}</div>
             <button type="button" onClick={() => onNearHistoryStart?.()}>Scroll near history start</button>
         </>
@@ -113,7 +115,10 @@ vi.mock('../services/api', () => ({
     getManualQuote: (...args: unknown[]) => mockStore.getManualQuote(...args),
     blockEntries: (...args: unknown[]) => mockStore.blockEntries(...args),
     liftEntryBlock: (...args: unknown[]) => mockStore.liftEntryBlock(...args),
-    INITIAL_CANDLE_LIMIT: 1000,
+    // Read on use, so a case can say how many bars the chart opens with. Most
+    // cases open on the window they set up, which is then already complete
+    // and nothing is laid in front of it unasked.
+    get INITIAL_CANDLE_LIMIT() { return openingWindow.bars; },
 }));
 
 const makeTrade = (pair: string, id: number): TradeHistory => ({
@@ -245,6 +250,9 @@ const ConfigSwitcher = () => {
             <button type="button" onClick={() => navigate('/bot/conn-1/BTC%2FUSDT%3AUSDT?config=btc_breakout')}>
                 Switch back
             </button>
+            <button type="button" onClick={() => navigate('/bot/conn-1/ETH%2FUSDT%3AUSDT?config=btc_breakout')}>
+                Switch pair
+            </button>
         </>
     );
 };
@@ -267,6 +275,8 @@ describe('BotDetail trade history', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         pollingCalls.length = 0;
+        openingWindow.bars = 2;
+        botStoreState.selectedBotCandles = [{ time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 }];
         botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
         botStoreState.globalPositions = [];
         botStoreState.globalTrades = [btcTrade, ethTrade];
@@ -281,6 +291,72 @@ describe('BotDetail trade history', () => {
         mockStore.getManualQuote.mockResolvedValue({ leverage: 3 });
         mockStore.getRiskStatusByConfig.mockResolvedValue({});
         mockStore.getTrades.mockResolvedValue([btcTrade]);
+    });
+
+    it('차트와 포지션 요청이 끝난 뒤에야 잔고·risk·진입 금지·레버리지 시세를 묻는다', async () => {
+        const chart = deferred<void>();
+        const positions = deferred<void>();
+        mockStore.selectBot.mockReturnValueOnce(chart.promise);
+        mockStore.fetchGlobalData.mockReturnValueOnce(positions.promise);
+        const secondWave = [mockStore.getBalance, mockStore.getRiskStatus, mockStore.getEntryBlocks, mockStore.getManualQuote];
+
+        renderBotDetail();
+        await waitFor(() => {
+            expect(mockStore.selectBot).toHaveBeenCalledTimes(1);
+            expect(mockStore.fetchGlobalData).toHaveBeenCalledTimes(1);
+        });
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        for (const request of secondWave) expect(request).not.toHaveBeenCalled();
+
+        // 차트만 끝나도 아직이다: 포지션·그리드 요청이 연결을 쥐고 있다.
+        await act(async () => { chart.resolve(); await chart.promise; });
+        for (const request of secondWave) expect(request).not.toHaveBeenCalled();
+
+        await act(async () => { positions.resolve(); await positions.promise; });
+        await waitFor(() => {
+            for (const request of secondWave) expect(request).toHaveBeenCalled();
+        });
+    });
+
+    it('전환 전 선택의 차트 요청이 늦게 끝나도 새 페어를 끝난 것으로 덮지 않는다', async () => {
+        const firstChart = deferred<void>();
+        const nextChart = deferred<void>();
+        mockStore.selectBot.mockReturnValueOnce(firstChart.promise).mockReturnValueOnce(nextChart.promise);
+        renderBotDetail();
+        await waitFor(() => expect(mockStore.selectBot).toHaveBeenCalledTimes(1));
+
+        await userEvent.click(screen.getByRole('button', { name: 'Switch pair' }));
+        await waitFor(() => expect(mockStore.selectBot).toHaveBeenCalledTimes(2));
+        await act(async () => { nextChart.resolve(); await nextChart.promise; });
+        await waitFor(() => expect(mockStore.getManualQuote).toHaveBeenCalledWith(expect.anything(), 'ETH/USDT:USDT', expect.anything()));
+        const quote = mockStore.getManualQuote.mock.calls.at(-1)![2] as AbortSignal;
+
+        // 버려진 첫 선택이 이제야 끝난다. 그 끝이 새 페어의 시세 요청을 취소하면 안 된다.
+        await act(async () => { firstChart.resolve(); await firstChart.promise; });
+        expect(quote.aborted).toBe(false);
+    });
+
+    it('같은 봇에서 페어를 바꾸면 계좌 단위 조회는 켜 둔 채, 새 페어의 시세만 새 차트 뒤에 묻는다', async () => {
+        renderBotDetail();
+        await waitFor(() => expect(mockStore.getManualQuote).toHaveBeenCalledTimes(1));
+
+        const nextChart = deferred<void>();
+        mockStore.selectBot.mockReturnValueOnce(nextChart.promise);
+        const from = pollingCalls.length;
+        await userEvent.click(screen.getByRole('button', { name: 'Switch pair' }));
+        await waitFor(() => expect(mockStore.selectBot).toHaveBeenLastCalledWith('conn-1', 'ETH/USDT:USDT', 'btc_breakout'));
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+        // 새 페어의 차트를 기다리는 동안에도 잔고·진입 금지 polling은 켜진 채다.
+        const accountPolls = pollingCalls.slice(from).filter(call => call.intervalMs === 10_000);
+        expect(accountPolls.length).toBeGreaterThan(0);
+        expect(accountPolls.every(call => call.enabled)).toBe(true);
+        expect(mockStore.getManualQuote).toHaveBeenCalledTimes(1);
+
+        await act(async () => { nextChart.resolve(); await nextChart.promise; });
+        await waitFor(() => expect(mockStore.getManualQuote).toHaveBeenLastCalledWith(
+            expect.anything(), 'ETH/USDT:USDT', expect.anything(),
+        ));
     });
 
     it('StrictMode에서도 상세·계좌·차트 마커를 한 번씩 조회하고 전체 거래 이력은 History 탭에서만 조회한다', async () => {
@@ -316,6 +392,26 @@ describe('BotDetail trade history', () => {
         // No command controls for the (unresolved) selection render while waiting.
         expect(screen.queryByRole('button', { name: /^(Start|Stop|Starting…|Stopping…)$/ })).not.toBeInTheDocument();
         expect(screen.queryByRole('button', { name: 'Cancel All' })).not.toBeInTheDocument();
+    });
+
+    it('상세보다 캔들이 먼저 오면 차트를 먼저 그리고, 헤더 자리에서 상세를 기다린다', () => {
+        botStoreState.selectedBotDetail = null;
+        botStoreState.isLoading = true;
+        renderBotDetail();
+
+        expect(screen.getByTestId('chart-trades')).toBeInTheDocument();
+        expect(screen.getByTestId('bot-detail-loading')).toHaveAttribute('aria-busy', 'true');
+        expect(screen.queryByRole('button', { name: /^(Start|Stop|Starting…|Stopping…)$/ })).not.toBeInTheDocument();
+    });
+
+    it('캔들도 상세도 없으면 차트 없이 본문에만 로딩 표시를 띄운다', () => {
+        botStoreState.selectedBotDetail = null;
+        botStoreState.selectedBotCandles = [];
+        botStoreState.isLoading = true;
+        renderBotDetail();
+
+        expect(screen.queryByTestId('chart-trades')).not.toBeInTheDocument();
+        expect(screen.getByTestId('bot-detail-loading')).toBeInTheDocument();
     });
 
     it('읽기에 실패해 상세가 없으면 본문에 오류를 보이고 사이드바는 남는다', () => {
@@ -637,6 +733,43 @@ describe('BotDetail trade history', () => {
             botStoreState.selectedBotCandles = [olderBar(1000), olderBar(1100)];
         });
 
+        it('짧은 창으로 열리면 그 선택의 첫 묶음이 끝난 뒤 여는 창의 나머지를 거래와 함께 앞에 채운다', async () => {
+            openingWindow.bars = 1000;
+            const chart = deferred<void>();
+            mockStore.selectBot.mockReturnValueOnce(chart.promise);
+            mockStore.fetchOlderCandles.mockResolvedValue(true);
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+            expect(mockStore.fetchOlderCandles).not.toHaveBeenCalled();
+
+            await act(async () => { chart.resolve(); await chart.promise; });
+
+            // 봉 간격 100초, 가장 오래된 봉 1000, 이미 2봉: 그 앞 998봉.
+            await waitFor(() => expect(mockStore.fetchOlderCandles).toHaveBeenCalledTimes(1));
+            expect(mockStore.fetchOlderCandles.mock.calls[0].slice(3, 5)).toEqual([1000 - 100 * 998, 1000]);
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(2));
+            expect(mockStore.getTrades.mock.calls[1].slice(5, 7)).toEqual([1000 - 100 * 998, 1000]);
+
+            // 한 선택에 한 번이다.
+            botStoreState.selectedBotCandles = [olderBar(900), ...botStoreState.selectedBotCandles];
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+            expect(mockStore.fetchOlderCandles).toHaveBeenCalledTimes(1);
+        });
+
+        it('레버리지 시세는 여는 창을 다 채운 뒤에 묻는다', async () => {
+            openingWindow.bars = 1000;
+            const fill = deferred<boolean>();
+            mockStore.fetchOlderCandles.mockReturnValueOnce(fill.promise);
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.fetchOlderCandles).toHaveBeenCalledTimes(1));
+            await waitFor(() => expect(mockStore.getEntryBlocks).toHaveBeenCalled());
+            expect(mockStore.getManualQuote).not.toHaveBeenCalled();
+
+            await act(async () => { fill.resolve(true); await fill.promise; });
+
+            await waitFor(() => expect(mockStore.getManualQuote).toHaveBeenCalledTimes(1));
+        });
+
         it('비취소 오류는 빈 응답으로 세지 않고, 다음 트리거에서 다시 시도한다(C6-R Minor)', async () => {
             mockStore.fetchOlderCandles.mockRejectedValueOnce(new Error('network error'));
             renderBotDetail();
@@ -754,6 +887,22 @@ describe('BotDetail trade history', () => {
             await act(async () => { await pendingOlder.promise; });
         });
 
+        it('한 번의 트리거로 바로 앞 2500봉 한 페이지를 받고, 차트에는 한 페이지를 앞서 들고 있게 한다', async () => {
+            mockStore.fetchOlderCandles.mockResolvedValue(true);
+            renderBotDetail();
+            await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
+            expect(screen.getByTestId('chart-trades')).toHaveAttribute('data-history-lead', '2500');
+
+            await userEvent.click(screen.getByRole('button', { name: 'Scroll near history start' }));
+            await waitFor(() => expect(mockStore.fetchOlderCandles).toHaveBeenCalledTimes(1));
+            await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+
+            // 봉 간격 100초, 가장 오래된 봉 1000. 다음 페이지는 차트가 다시 부를 때 받는다.
+            const calls = mockStore.fetchOlderCandles.mock.calls;
+            expect(calls).toHaveLength(1);
+            expect(calls[0].slice(3, 5)).toEqual([1000 - 100 * 2500, 1000]);
+        });
+
         it('연속 두 번 빈 응답이면 끝으로 보고 다음 트리거에서 더 묻지 않는다', async () => {
             mockStore.fetchOlderCandles.mockResolvedValue(false);
             renderBotDetail();
@@ -843,6 +992,8 @@ describe('BotDetail operator controls', () => {
     beforeEach(() => {
         vi.clearAllMocks();
         pollingCalls.length = 0;
+        openingWindow.bars = 2;
+        botStoreState.selectedBotCandles = [{ time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 }];
         botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
         botStoreState.globalPositions = [];
         botStoreState.selectedBotDetail = selectedBotDetail;
@@ -854,6 +1005,23 @@ describe('BotDetail operator controls', () => {
         mockStore.getTrades.mockResolvedValue([btcTrade]);
         mockStore.blockEntries.mockResolvedValue({});
         mockStore.liftEntryBlock.mockResolvedValue({});
+    });
+
+    it('상세가 레버리지 바인딩을 실어 오면 거래소 시세를 묻지 않고 그 값을 보인다', async () => {
+        botStoreState.selectedBotDetail = { ...selectedBotDetail, leverage_binding: { leverage: 5, fixed_by: 'strategy' } };
+        renderBotDetail();
+
+        await waitFor(() => expect(screen.getByTitle(/cannot choose another/)).toHaveTextContent('5x'));
+        await waitFor(() => expect(mockStore.getEntryBlocks).toHaveBeenCalled());
+        await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+        expect(mockStore.getManualQuote).not.toHaveBeenCalled();
+    });
+
+    it('레버리지 바인딩을 모르는 이전 서버에는 시세를 물어 레버리지를 보인다', async () => {
+        renderBotDetail();
+
+        await waitFor(() => expect(screen.getByTitle(/cannot choose another/)).toHaveTextContent('3x'));
+        expect(mockStore.getManualQuote).toHaveBeenCalledTimes(1);
     });
 
     it('전략의 마지막 신호와 처리 결과를 보이고 반대 방향 운영자 진입은 확인에서 경고한다', async () => {

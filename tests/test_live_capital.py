@@ -903,6 +903,7 @@ def test_a_capital_request_peak_does_not_grow_with_the_series(tmp_path):
     import gc
     import tracemalloc
 
+    from ohlryn.application.live import capital
     from ohlryn.application.live.capital import read_capital_page
 
     def peak(rows):
@@ -915,6 +916,9 @@ def test_a_capital_request_peak_does_not_grow_with_the_series(tmp_path):
         # the least of a few requests is the share the series is responsible for.
         peaks = []
         for _ in range(5):
+            # Each request walks the ledger: a repeat would otherwise be
+            # answered from the projection the first one left behind.
+            capital._PROJECTIONS.clear()
             gc.collect()
             tracemalloc.start()
             try:
@@ -989,3 +993,129 @@ async def test_a_reading_appended_mid_walk_is_in_every_pass_or_in_none(tmp_path,
     assert during["observed_at"] == newest["captured_at"]
     assert during["cashflows"]["availability"] == "available"
     assert after["observed_at"] == late
+
+
+def _counting_walks(monkeypatch):
+    """원장을 실제로 훑은 횟수를 센다 — 캐시가 답한 요청은 세지 않는다."""
+
+    from ohlryn.application.live import capital
+
+    walks = []
+    walk = capital._walk_ledger
+
+    def counting(*args, **kwargs):
+        walks.append(1)
+        return walk(*args, **kwargs)
+
+    monkeypatch.setattr(capital, "_walk_ledger", counting)
+    return walks
+
+
+async def test_an_unchanged_ledger_is_walked_once_and_answers_what_a_walk_would(
+    tmp_path, monkeypatch
+):
+    """입력이 그대로면 원장을 다시 훑지 않고, 그 답은 캐시 없이 훑은 답과 같다.
+
+    Capital과 Performance 화면이 열릴 때마다 수만 점을 다시 계산하던 비용이다.
+    두 reader가 같은 투영을 나눠 쓰므로 한 번 훑은 뒤에는 어느 쪽이 물어도 훑지 않는다.
+    """
+
+    from ohlryn.application.live import capital
+
+    operational_ledger(tmp_path, 1500, manual=True, hole=True)
+    path = tmp_path / "trades.db"
+    walks = _counting_walks(monkeypatch)
+
+    first = await capital.read_account_capital(path)
+    page = await capital.read_capital_page(path)
+    again = await capital.read_account_capital(path)
+    assert len(walks) == 1
+    capital._PROJECTIONS.clear()
+    uncached = await capital.read_account_capital(path)
+
+    assert len(walks) == 2
+    assert first == again == uncached
+    assert page["account_capital"] == uncached["account"]
+    # 받은 쪽이 고쳐도 다음 답은 그대로다 — 캐시는 사본만 내준다.
+    again["account"]["metrics"]["profit_on_baseline_pct"] = 12345
+    assert await capital.read_account_capital(path) == uncached
+
+
+async def test_every_input_of_the_projection_makes_it_walk_again(tmp_path, monkeypatch):
+    """새 읽기, 같은 시각 읽기의 교체, 수동 입출금 구간의 추가·수정·삭제, 기준 증거가
+    각각 다시 훑게 한다.
+
+    낡은 값이 Capital·Performance에 남는 것이 캐시가 틀렸을 때의 증상이다. 입력마다
+    답이 바뀌는 값을 골라, 다시 훑었다는 것과 새 답이 맞다는 것을 함께 본다.
+    """
+
+    from ohlryn.application.live.capital import capital_evidence_digest
+
+    walks = _counting_walks(monkeypatch)
+    later = NOW + timedelta(hours=1)
+    await record(tmp_path, capital_snapshot(NOW, 100, coverage=False))
+    await record(tmp_path, capital_snapshot(later, 150, coverage=False))
+    assert (await read_capital(tmp_path))["account"]["equity_history"][-1]["equity"] == 150
+    assert (await read_capital(tmp_path)) is not None
+    assert len(walks) == 1
+
+    newest = NOW + timedelta(hours=2)
+    await record(tmp_path, capital_snapshot(newest, 160, coverage=False))
+    assert (await read_capital(tmp_path))["account"]["equity_history"][-1]["equity"] == 160
+    assert len(walks) == 2
+
+    # 같은 시각의 읽기를 고쳐 쓴다: 행 수는 그대로다.
+    await record(tmp_path, capital_snapshot(newest, 170, coverage=False))
+    assert (await read_capital(tmp_path))["account"]["equity_history"][-1]["equity"] == 170
+    assert len(walks) == 3
+
+    window = {
+        "observed_from": NOW.isoformat(),
+        "observed_to": newest.isoformat(),
+        "flows": [],
+    }
+    window_id = await add_manual_window(tmp_path, window, currency="USDT", now=newest)
+    assert (await read_capital(tmp_path))["account"]["metrics"]["profit_on_baseline_pct"] == 70
+    assert len(walks) == 4
+
+    deposit = {
+        "kind": "deposit",
+        "amount": 70,
+        "asset": "USDT",
+        "event_time": later.isoformat(),
+    }
+    await update_manual_window(
+        tmp_path, window_id, {**window, "flows": [deposit]}, currency="USDT", now=newest
+    )
+    assert (await read_capital(tmp_path))["account"]["metrics"]["profit_on_baseline_pct"] == 0
+    assert len(walks) == 5
+
+    await delete_manual_window(tmp_path, window_id)
+    assert (await read_capital(tmp_path))["account"]["metrics"]["profit_on_baseline_pct"] is None
+    assert len(walks) == 6
+
+    evidence = {
+        "runtime_identity": "fixture-runtime",
+        "exchange": "fixture",
+        "amount": 100,
+        "currency": "USDT",
+        "effective_at": NOW.isoformat(),
+        "history_scope": "full_history",
+        "source_reference": "fixture-ledger",
+        # 입출금 없이: 그래야 바뀌는 입력이 기준 하나뿐이다.
+        "equity_history": [],
+    }
+    evidence["evidence_sha256"] = capital_evidence_digest(evidence)
+    await import_evidence(
+        tmp_path,
+        evidence,
+        runtime_identity="fixture-runtime",
+        exchange="fixture",
+        currency="USDT",
+        strategy_ids={"alpha"},
+        earliest_trade_at=NOW,
+        now=newest,
+    )
+    account = (await read_capital(tmp_path))["account"]
+    assert account["basis"]["certification"] == "operator_attested"
+    assert len(walks) == 7

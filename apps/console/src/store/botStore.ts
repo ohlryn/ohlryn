@@ -1,6 +1,6 @@
 import { create } from 'zustand';
 import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance, ManualSummary, EntryBlock } from '../types';
-import { getBots, getBotDetail, controlBot, controlTrader, getCandles, getCandlesPeriod, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
+import { getBots, getBotDetail, controlBot, controlTrader, getCandles, getCandlesPeriod, FIRST_PAINT_CANDLE_LIMIT, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
 import { useConnectionStore } from './connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
 import { getApiErrorDetail, getErrorCode, getErrorMessage, getHttpStatus, isAbortError } from '../utils/errors';
@@ -267,7 +267,7 @@ export const useBotStore = create<BotState>((set, get) => ({
                         },
                     });
                 }),
-                getCandles(conn, pair, INITIAL_CANDLE_LIMIT, remembered.at(-1)?.time ?? 0, controller.signal, configName).then(candles => {
+                getCandles(conn, pair, FIRST_PAINT_CANDLE_LIMIT, remembered.at(-1)?.time ?? 0, controller.signal, configName).then(candles => {
                     // Merged against current state, not the `remembered` snapshot:
                     // the same staleness this selection's own detail/candle load
                     // cannot yet race (nothing is interactive before it resolves),

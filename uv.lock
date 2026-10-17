@@ -1521,6 +1521,7 @@ deploy = [
     { name = "fastapi" },
     { name = "orjson" },
     { name = "requests" },
+    { name = "starlette" },
     { name = "uvicorn" },
     { name = "websockets" },
 ]
@@ -1536,6 +1537,7 @@ provider = [
 ]
 server = [
     { name = "fastapi" },
+    { name = "starlette" },
     { name = "uvicorn" },
 ]
 
@@ -1601,6 +1603,7 @@ requires-dist = [
     { name = "pyarrow", specifier = ">=21,<22" },
     { name = "requests", marker = "extra == 'live'", specifier = ">=2.32,<3" },
     { name = "rich", specifier = ">=14.2.0,<15.0.0" },
+    { name = "starlette", marker = "extra == 'server'", specifier = ">=1.5,<2" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.35,<1" },
     { name = "websockets", marker = "extra == 'live'", specifier = ">=15,<17" },
 ]

@@ -717,6 +717,7 @@ class LiveApplication:
         instrument_id: str,
         *,
         since: datetime | None = None,
+        until: datetime | None = None,
         limit: int = 0,
     ) -> list[dict[str, Any]] | None:
         """One instrument's analysed candles, sliced out of the run when asked.
@@ -739,7 +740,7 @@ class LiveApplication:
             slice_rows = getattr(strategy, "analyzed_rows", None)
             if not callable(slice_rows):
                 return None
-            return slice_rows(instrument_id, since=since, limit=limit)
+            return slice_rows(instrument_id, since=since, until=until, limit=limit)
         return None
 
     async def run(
@@ -4702,6 +4703,7 @@ class LiveApplication:
             search=self._manual_search,
             quote=self._manual_quote,
             candles=self._manual_candles,
+            leverage=self._manual_leverage_binding,
         )
 
     async def _manual_search(self, query: str, limit: int = 30) -> list[dict[str, Any]]:
@@ -4758,9 +4760,7 @@ class LiveApplication:
             if self._mark_prices is None
             else self._mark_prices.latest(venue.clean_symbol(symbol), self._clock.now())
         )
-        leverage, fixed_by = None, None
-        if self._leverage_admission is not None and self._live_context is not None:
-            leverage, fixed_by = self._leverage_admission.manual_binding(symbol, self._live_context)
+        binding = self._manual_leverage_binding(symbol)
         ledger = self._ledger
         holders = (
             []
@@ -4793,12 +4793,21 @@ class LiveApplication:
             "price_precision": _venue_value(venue.get_price_precision, symbol),
             "min_quantity": _venue_value(venue.get_min_order_quantity, symbol),
             "min_notional": _venue_value(getattr(venue, "get_min_notional_value", None), symbol),
-            "leverage": leverage,
-            "leverage_fixed_by": fixed_by,
+            "leverage": binding["leverage"],
+            "leverage_fixed_by": binding["fixed_by"],
             "declared_by": declared,
             "strategy_positions": holders,
             "strategy_net": None if ledger is None else ledger.strategy_net(symbol),
         }
+
+    def _manual_leverage_binding(self, instrument: str) -> dict[str, Any]:
+        """The leverage ``instrument`` is bound at and who fixes it; ``None`` before going live."""
+
+        symbol = self._instrument_symbols.canonical(instrument)
+        leverage, fixed_by = None, None
+        if self._leverage_admission is not None and self._live_context is not None:
+            leverage, fixed_by = self._leverage_admission.manual_binding(symbol, self._live_context)
+        return {"leverage": leverage, "fixed_by": fixed_by}
 
     async def _manual_candles(
         self, instrument: str, timeframe: str, limit: int

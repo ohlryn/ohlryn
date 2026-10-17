@@ -2419,14 +2419,18 @@ class LiveStrategyDriver:
         instrument_id: str,
         *,
         since: datetime | None = None,
+        until: datetime | None = None,
         limit: int = 0,
     ) -> list[dict[str, Any]] | None:
         """The analysed candles this run holds for one instrument, as the caller asked.
 
         Narrowed before it is converted, not after. The window is chosen on the
         frame -- where a row is columns of an array -- and only what survives
-        both bounds becomes a dict, so conversion is proportional to the answer
-        rather than to what is retained.
+        every bound becomes a dict, so conversion is proportional to the answer
+        rather than to what is retained. ``until`` is exclusive and applied
+        before ``limit``: a period ending in the past is answered from its own
+        newest rows, not from the run's, and a period older than everything
+        retained converts nothing.
 
         ``None`` is an instrument this run is not trading, which is a different
         answer from an instrument it is trading and has not analysed yet: that
@@ -2441,7 +2445,7 @@ class LiveStrategyDriver:
         captured before conversion and a tick replaces its analysis rather than
         editing it, so offloading cannot read a half-updated one.
 
-        ``since`` has to name an instant, but not in UTC: any offset is compared
+        ``since`` and ``until`` have to name an instant, but not in UTC: any offset is compared
         as the moment it denotes. A naive one is refused rather than guessed at,
         for the reason the published instants are -- not knowing when something
         happened is different from it not having happened -- and refused here
@@ -2456,6 +2460,8 @@ class LiveStrategyDriver:
         # a naive `since` reads as "no such instrument" for everything else.
         if since is not None and (since.tzinfo is None or since.utcoffset() is None):
             raise ValueError("analysed rows since must name a timezone")
+        if until is not None and (until.tzinfo is None or until.utcoffset() is None):
+            raise ValueError("analysed rows until must name a timezone")
         if limit < 0:
             raise ValueError("analysed rows limit cannot be negative")
         if instrument_id not in self._strategy_by_instrument:
@@ -2465,6 +2471,8 @@ class LiveStrategyDriver:
             return []
         if since is not None:
             frame = frame.loc[frame.index >= pd.Timestamp(since)]
+        if until is not None:
+            frame = frame.loc[frame.index < pd.Timestamp(until)]
         if limit:
             frame = frame.iloc[-limit:]
         return [

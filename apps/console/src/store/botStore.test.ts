@@ -225,6 +225,16 @@ describe('selectBot', () => {
         expect(useBotStore.getState().selectedBotCandles).toBe(candles);
     });
 
+    it('draws a new selection from a short first window rather than the whole opening one', async () => {
+        getBotDetail.mockResolvedValue({ status: { pair: 'BTC/USDT:USDT', config_name: 'breakout' } });
+        getCandles.mockResolvedValue([]);
+
+        await useBotStore.getState().selectBot('fast', 'ETH/USDT:USDT', 'breakout');
+
+        // [connection, pair, limit, since, ...]: 300 bars to draw from, and no `since`.
+        expect(getCandles.mock.calls.at(-1)?.slice(1, 4)).toEqual(['ETH/USDT:USDT', 300, 0]);
+    });
+
     it('does not start another full candle request during the initial selection', async () => {
         const pendingCandles = deferred<import('../types').Candle[]>();
         getBotDetail.mockResolvedValue({ status: { pair: 'BTC/USDT:USDT', config_name: 'breakout' } });
