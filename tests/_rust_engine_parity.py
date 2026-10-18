@@ -181,6 +181,12 @@ class StrategyRules:
     # The stake scales by the close over the open of the last candle the
     # strategy sees closed when it enters -- read through its data view.
     stake_by_bar: bool = False
+    # ``custom_exit`` closes a position whose unrealized profit at the rate it
+    # is asked at is over this fraction.
+    exit_above_profit: float | None = None
+    # Asked again, the target moves to this fraction beyond the rate it is
+    # asked at.
+    moving_take_profit_fraction: float | None = None
 
 
 @dataclass(frozen=True)
@@ -1190,6 +1196,67 @@ SCENARIOS += (
             ),
         ),
     ),
+    # The same session candles, filling at the close and managing what they
+    # hold there: a trailing stop moves, a losing position adds, a profitable
+    # one exits and the target moves on the fill row after the close -- and
+    # none of them again at the next session's open, which reads the same
+    # candle. One stop is watched by the strategy, the other rests at the venue.
+    Scenario(
+        name="session_candles_managed_at_the_close",
+        description=(
+            "nyse_rth session candles of perpetuals filling at the close, adding to a losing "
+            "position and trailing its stop once per session candle."
+        ),
+        rules=_session_rules,
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=1440,
+        seed=23,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.1,
+        base_timeframe="30m",
+        runs=(
+            # Held over several sessions by its stop alone.
+            Run(
+                "local_stop",
+                "1d",
+                ("AAA/USDT:USDT",),
+                replace(
+                    _session_rules,
+                    stop_fraction=0.25,
+                    trailing_fraction=0.05,
+                    take_profit_fraction=None,
+                ),
+                capital_weight=0.5,
+                calendar="nyse_rth",
+                session_bars_from="30m",
+                after_close_fill="immediate",
+            ),
+            Run(
+                "venue_stop",
+                "1d",
+                ("BBB/USDT:USDT",),
+                replace(
+                    _session_rules,
+                    stop_fraction=0.25,
+                    trailing_fraction=0.05,
+                    take_profit_fraction=None,
+                    add_below_profit=0.0,
+                    add_stake=150.0,
+                    max_additions=3,
+                    exit_above_profit=0.03,
+                    moving_take_profit_fraction=0.04,
+                ),
+                capital_weight=0.5,
+                calendar="nyse_rth",
+                stop_loss_placement="venue",
+                session_bars_from="30m",
+                after_close_fill="immediate",
+            ),
+        ),
+    ),
     Scenario(
         name="market_closed_outside_its_session",
         description=(
@@ -1608,6 +1675,12 @@ def _parity_strategy(
             return None
 
         async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+            if (
+                context == StopLossTakeProfitContext.UPDATE
+                and rules.moving_take_profit_fraction is not None
+            ):
+                sign = 1.0 if side == PositionSide.LONG else -1.0
+                return current_rate * (1 + sign * rules.moving_take_profit_fraction)
             if context != StopLossTakeProfitContext.INITIAL_ENTRY:
                 return None
             if rules.take_profit_fraction is None:
@@ -1617,6 +1690,11 @@ def _parity_strategy(
             if rules.take_profit_percent is None:
                 return price
             return TakeProfitRequest(price=price, percent=rules.take_profit_percent)
+
+        async def custom_exit(self, current_time, pair, trade, current_rate, **kwargs):
+            if rules.exit_above_profit is None:
+                return False
+            return trade.calculate_unrealized_pnl_pct(current_rate) > rules.exit_above_profit
 
         async def adjust_trade_position(
             self, current_time, trade, current_rate, current_profit, **kwargs
@@ -1877,11 +1955,15 @@ def _kept_dates(columns, calendar: str, market_calendar: str, timeframe: str) ->
 def _sessions(scenario, candles, funding) -> dict[str, Any]:
     """The calendars' order windows and each strategy's kept candles, as a provider sends them."""
 
+    # Every instant the Rust loop steps on: a session strategy's candles are
+    # built from, and priced on, the finer ones.
     instants = [
         stamp
         for run in scenario.strategy_runs()
         for pair in run.pairs
-        for stamp in candles[run.timeframe][pair]["date"]
+        for timeframe in (run.timeframe, run.session_bars_from)
+        if timeframe is not None
+        for stamp in candles[timeframe][pair]["date"]
     ]
     instants += [stamp for series in funding.values() for stamp in series["date"]]
     if scenario.stock_pairs:
@@ -2084,6 +2166,16 @@ def _rules(rules: StrategyRules) -> dict[str, Any]:
         "grid_stake": rules.grid_stake,
         "informative": rules.informative,
         **({"stake_by_bar": True} if rules.stake_by_bar else {}),
+        **(
+            {"exit_above_profit": rules.exit_above_profit}
+            if rules.exit_above_profit is not None
+            else {}
+        ),
+        **(
+            {"moving_take_profit_fraction": rules.moving_take_profit_fraction}
+            if rules.moving_take_profit_fraction is not None
+            else {}
+        ),
     }
 
 

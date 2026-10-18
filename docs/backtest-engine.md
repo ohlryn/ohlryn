@@ -425,6 +425,15 @@ only whether one may be made, and the evidence hashes pin the data, so a hole
 filled later forces full. An ended series that reappears beyond the cursor forces
 full because the previous `pair_inactive` transition may no longer be valid.
 
+A strategy on session candles (`session_bars_from`) is checkpointed on the finer
+candles they are built from as well: those price the instrument around the
+clock, so they are evidence and their holes are the ones judged (`source_gaps`
+names them by that timeframe), while a session missing its candle is not a hole
+of its own. A resume reads them from the open of the first session it warms up
+on. A checkpoint made inside a session -- its run had no candle for that session
+yet -- is not resumed over once the session has closed: the candle now under
+the cursor is a revision of that evidence, and the run goes full.
+
 Identity, producer, schema, compatibility, checksum, generation, cursor, data and
 restore mismatches discard the attempted continuation and rebuild a fresh engine
 for full execution. If full input completeness or active execution fails, the

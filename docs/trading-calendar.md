@@ -195,8 +195,12 @@ any timeframe:
 - `immediate`: on the first market candle at or after the close, at its open --
   the 16:00 half hour for a session candle, the 17:00 New York candle for a
   `cme_globex` 15m strategy. The next session's first candle does not act on that
-  decision again. Refused for a stock, whose exchange takes no orders until it
-  opens, and for a portfolio target, which orders on its own schedule.
+  decision again. A held position is managed there too -- `custom_stop_loss`,
+  `adjust_trade_position`, `custom_exit` and `custom_take_profit` are asked on
+  that fill row -- and not again on the next session's first candle, which reads
+  the same closed candle; its stop and target levels are still held to the
+  price. Refused for a stock, whose exchange takes no orders until it opens, and
+  for a portfolio target, which orders on its own schedule.
 
 Python and Rust backtests run both fields alike, and so does a live run. It
 reads the source candles from the venue, builds the session candles with the

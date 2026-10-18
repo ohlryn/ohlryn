@@ -1270,7 +1270,9 @@ class StrategyDataProxy:
                 parse_timeframe(self._session_bars[1]),
                 get_calendar(cast(str, self._calendar)),
             )
-            self.missing_sessions[pair] = missing
+            # Added to, not replaced: a resume reads its window again, and the
+            # sessions before it are the checkpoint's to name.
+            self.missing_sessions[pair] = sorted({*self.missing_sessions.get(pair, ()), *missing})
             dataframe, trusted = _canonical_raw_frame(built), True
         else:
             dataframe, trusted = load_canonical_ohlcv(self._delegate, pair, timeframe)

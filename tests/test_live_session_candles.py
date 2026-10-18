@@ -23,6 +23,7 @@ from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
 from ohlryn.application.live.driver import CANDLE_CLOSE_GRACE
 from ohlryn.calendar import get_calendar, session_bounds
 from ohlryn.data import CandleFrame, session_candles
+from ohlryn.models.trade import StopLossTakeProfitContext
 
 NYSE = get_calendar("nyse_rth")
 HALF_HOUR = timedelta(minutes=30)
@@ -626,3 +627,285 @@ async def test_an_entry_filled_after_the_close_is_protected_at_once(placement) -
     venue.now = later
     venue.price_override = 80.0
     assert await driver.protect_position(replace(context, now=later), PAIR) == ()
+
+
+# Where each session closes in its range, in percent, in turn: an entry, two
+# adds, an exit; then an entry, adds up to the cap and one past it, an exit.
+_PLACES = [50, 10, 15, 50, 12, 85, 50, 8, 9, 7, 6, 5, 90, 50]
+
+
+def _placed(start: str, end: str) -> pd.DataFrame:
+    """Half hours whose sessions close at `_PLACES` of their range in turn; flat outside them."""
+
+    dates = pd.date_range(start, end, freq="30min", tz="UTC", inclusive="left").as_unit("ns")
+    closes = pd.Series(float("nan"), index=dates)
+    price, k = 200.0, 0
+    for day in pd.date_range(start, end, freq="D"):
+        bounds = session_bounds(NYSE, day.date())
+        if bounds is None:
+            continue
+        opens_at, closes_at = pd.Timestamp(bounds.opens_at), pd.Timestamp(bounds.closes_at)
+        session = dates[(dates >= opens_at) & (dates < closes_at)]
+        n = len(session)
+        if not n:
+            continue
+        low, high = price - 4.0, price + 4.0
+        close = low + _PLACES[k % len(_PLACES)] / 100 * (high - low)
+        top, bottom = max(1, n // 3), max(2, 2 * n // 3)
+        path = (
+            pd.Series([price, high, low, close], index=[0, top, bottom, n], dtype=float)
+            .reindex(range(n + 1))
+            .interpolate()
+        )
+        closes[session] = path.iloc[1:].to_numpy()
+        closes[dates >= closes_at] = close
+        price, k = close, k + 1
+    closes = closes.fillna(200.0)
+    opens = closes.shift(1).fillna(closes.iloc[0])
+    frame = pd.DataFrame(
+        {
+            "date": dates,
+            "open": opens,
+            "high": pd.concat([opens, closes], axis=1).max(axis=1),
+            "low": pd.concat([opens, closes], axis=1).min(axis=1),
+            "close": closes,
+            "volume": 10.0,
+        }
+    )
+    frame.index = pd.DatetimeIndex(frame["date"])
+    frame.index.name = None
+    return frame
+
+
+class _Averaging(CrossoverStrategy):
+    """Buys a session closing near its low, adds on each later one, leaves on one near its high.
+
+    It keeps no note of the candles it was asked about: asked twice about one
+    candle, it adds twice. Every management question is recorded with the
+    candle it read.
+    """
+
+    position_adjustment_enable = True
+    max_position_adjustments = 3
+    asked: list[tuple[str, datetime]] = []
+
+    async def calculate_indicators(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["place"] = (frame["close"] - frame["low"]) / (frame["high"] - frame["low"])
+        return frame
+
+    async def calculate_entry_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["enter_long"] = (frame["place"] < 0.2).astype(int)
+        return frame
+
+    async def calculate_exit_trend(self, pair, dataframe):
+        frame = dataframe.copy()
+        frame["exit_long"] = 0
+        return frame
+
+    def _read(self, callback: str, pair: str, current_time: datetime) -> pd.Series:
+        bar = self.dp.get_latest_bar(pair, "1d", current_time)
+        type(self).asked.append((callback, pd.Timestamp(bar["date"]).to_pydatetime()))
+        return bar
+
+    async def adjust_trade_position(
+        self,
+        current_time,
+        trade,
+        current_rate,
+        current_profit,
+        min_stake=None,
+        max_stake=None,
+        **kwargs,
+    ):
+        bar = self._read("adjust", trade.pair, current_time)
+        if pd.Timestamp(bar["date"]) < pd.Timestamp(trade.entry_date):
+            # The candle it entered on: that one's low close was the entry.
+            return None
+        place = (bar["close"] - bar["low"]) / (bar["high"] - bar["low"])
+        return self.stake if place < 0.2 else None
+
+    async def custom_exit(self, current_time, pair, trade, current_rate, **kwargs):
+        bar = self._read("exit", pair, current_time)
+        return (bar["close"] - bar["low"]) / (bar["high"] - bar["low"]) > 0.8
+
+    async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
+        if context is StopLossTakeProfitContext.UPDATE:
+            self._read("stop", trade.pair, current_time)
+        return None
+
+    async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+        if context is StopLossTakeProfitContext.UPDATE:
+            self._read("target", trade.pair, current_time)
+        return None
+
+
+def _averaging_backtester(frame: pd.DataFrame, start: datetime, strategy_cls=None):
+    """The backtest of ``strategy_cls`` (`_Averaging`) over ``frame``'s half hours."""
+
+    from test_live_strategy_driver import _FrameSource
+
+    from ohlryn.backtest.engine import Backtester, StrategyRun
+    from ohlryn.backtest.engine.market import MarketType
+
+    end = frame.index[-1].to_pydatetime() + HALF_HOUR
+    sessions = {PAIR: "always_open"}
+    return Backtester(
+        start - HALF_HOUR,
+        end,
+        [
+            StrategyRun(
+                timeframe="1d",
+                pairs=[PAIR],
+                strategy_cls=strategy_cls or _Averaging,
+                strategy_id=STRATEGY_ID,
+                calendar="nyse_rth",
+                session_bars_from="30m",
+                after_close_fill="immediate",
+                required_history_bars={"1d": 1},
+            )
+        ],
+        data_dir="/nonexistent",
+        market_type="crypto",
+        exchange="example-venue",
+        initial_capital=1_000.0,
+        commission_rate=0.0,
+        slippage_rate=0.0,
+        margin_mode="cross",
+        maintenance_margin_rate=0.01,
+        apply_funding_fee=False,
+        pair_session_map=sessions,
+        data_provider=_FrameSource(
+            frame,
+            start_date=start - timedelta(days=30),
+            end_date=end,
+            data_dir="/nonexistent",
+            market_type=MarketType.CRYPTO,
+            exchange="example-venue",
+            pair_session_map=sessions,
+        ),
+    )
+
+
+async def _backtest_orders(frame: pd.DataFrame, start: datetime) -> list[tuple[str, datetime]]:
+    from ohlryn.models.trade import PositionEffect
+
+    trades, _equity = await _averaging_backtester(frame, start).run_async()
+    orders = [
+        (
+            "buy" if order.position_effect in (PositionEffect.OPEN, PositionEffect.ADD) else "sell",
+            pd.Timestamp(order.timestamp).tz_convert(UTC).to_pydatetime(),
+        )
+        for trade in trades
+        for order in trade.orders
+        if order.tag != "end_of_data"
+    ]
+    return sorted(orders, key=lambda order: order[1])
+
+
+async def _live_orders(frame: pd.DataFrame, start: datetime) -> list[tuple[str, datetime]]:
+    from _live_driver_fixtures import (
+        FixedClock,
+        MemoryEventSink,
+        MemoryRepository,
+        MemoryTradeStore,
+    )
+
+    from ohlryn.application.live import LiveContext, LiveOrderBook
+    from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
+    from ohlryn.live import LiveExecutionCoordinator, OrderSide, StrategyRisk
+
+    venue = ReplayVenue(frame, step=HALF_HOUR)
+    clock = FixedClock(start)
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    coordinator = LiveExecutionCoordinator(
+        venue,
+        MemoryRepository(),
+        LedgerFedSink(ledger, MemoryEventSink(), {STRATEGY_ID: 1}),
+        clock=clock,
+    )
+    driver = LiveStrategyDriver(
+        strategy_id=STRATEGY_ID,
+        strategy_type=_Averaging,
+        params={},
+        instrument_ids=(PAIR,),
+        requirements=StrategyDataRequirements(
+            primary_timeframe="1d",
+            required_history_bars=1,
+            session_bars_from="30m",
+            after_close_fill="immediate",
+        ),
+        capital_weight=1.0,
+        calendar=NYSE,
+    )
+    orders: list[tuple[str, datetime]] = []
+    started = False
+
+    async def submit(commands, at: datetime) -> bool:
+        grew = False
+        for command in commands:
+            await coordinator.submit(command.intent)
+            orders.append(("buy" if command.intent.side is OrderSide.BUY else "sell", at))
+            grew |= command.intent.logical_risk is StrategyRisk.INCREASE
+        return grew
+
+    # One tick a second into every half hour, and the runner's fill event
+    # after an entry or an add fills: the grown position is protected and
+    # managed at once.
+    for opened in frame.index[frame.index >= pd.Timestamp(start)]:
+        now = opened.to_pydatetime() + CANDLE_CLOSE_GRACE
+        venue.now = now
+        clock.set(now)
+        context = LiveContext(
+            now=now,
+            market=venue,
+            order_book=LiveOrderBook(coordinator),
+            orders_enabled=True,
+            store=store,
+            ledger=ledger,
+        )
+        if not started:
+            await driver.start(context)
+            # The backtest's capital, which an add is sized and refused against.
+            driver.follow_account(1_000.0, at=now)
+            started = True
+        if await submit(await driver.on_candle_close(context), opened.to_pydatetime()):
+            await submit(await driver.protect_position(context, PAIR), opened.to_pydatetime())
+    await driver.stop()
+    return orders
+
+
+async def test_live_adds_to_a_session_candle_position_when_its_backtest_does() -> None:
+    # A strategy filling after the close manages what it holds then too: an add
+    # its backtest buys at a session's close is bought live at that close, and
+    # not again at the next open -- over the clocks going back and
+    # Thanksgiving's early close.
+    frame = _placed("2025-10-13", "2025-12-12")
+    start = _open("2025-10-16")
+
+    backtest = await _backtest_orders(frame, start)
+    live = await _live_orders(frame, start)
+
+    closes = {
+        _close(str(day.date()))
+        for day in pd.date_range("2025-10-13", "2025-12-12", freq="D")
+        if session_bounds(NYSE, day.date()) is not None
+    }
+    assert [kind for kind, _at in backtest].count("buy") >= 8
+    assert all(at in closes for _kind, at in backtest)
+    assert live == backtest
+
+
+async def test_each_management_callback_is_asked_once_per_session_candle() -> None:
+    # The backtest's fill row after a close and the next session's opening row
+    # read the same candle; its position is managed on the first of them only.
+    frame = _placed("2025-10-13", "2025-12-12")
+    _Averaging.asked = []
+
+    await _backtest_orders(frame, _open("2025-10-16"))
+
+    asked = _Averaging.asked
+    assert {callback for callback, _bar in asked} == {"adjust", "exit", "stop", "target"}
+    assert len(asked) == len(set(asked))

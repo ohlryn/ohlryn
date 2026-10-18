@@ -20,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from ohlryn.backtest._validation import SpecValidationError
-from ohlryn.backtest.engine.candle_cache import AFTER_CLOSE, build_candle_cache
+from ohlryn.backtest.engine.candle_cache import AFTER_CLOSE, CandleCache, build_candle_cache
 from ohlryn.backtest.engine.data import (
     HistoricalDataSource,
     StrategyDataProxy,
@@ -181,6 +181,17 @@ def _after_close_fills(
     result = pd.concat([frame, added]).sort_index(kind="stable")
     result[AFTER_CLOSE] = result[AFTER_CLOSE].astype("boolean").fillna(False).astype(bool)
     return result
+
+
+def _managed_after_close(cache: CandleCache, key: tuple[str, str], index: int) -> bool:
+    """Whether the candle row ``index`` reads was managed on a fill row after its close.
+
+    That row and this one read the same closed candle, and a management
+    callback is asked once per closed candle, as the live driver asks it.
+    """
+
+    previous = cache.prev_valid[key][index]
+    return previous >= 0 and bool(cache.after_close[key][previous])
 
 
 def _resolve_entry_target_fill_price(
@@ -1045,17 +1056,8 @@ class Backtester:
     ) -> bool:
         """Answer whether the stop was hit and the position closed."""
         strategy_id = self._resolve_strategy_id(current_position.pair, strategy_id)
-        strategy = self._get_strategy(current_position.pair, strategy_id)
         if refresh:
-            custom_stop_loss = await strategy.custom_stop_loss(
-                current_time=current_time,
-                trade=current_position,
-                current_rate=target_price,
-                side=current_position.side,
-                context=StopLossTakeProfitContext.UPDATE,
-            )
-            if custom_stop_loss:
-                current_position.stop_loss = custom_stop_loss
+            await self._refresh_stop_loss(current_time, current_position, target_price, strategy_id)
 
         stop_loss = current_position.stop_loss
         # A non-positive stop never triggers. Guard here because the canonical
@@ -1081,6 +1083,25 @@ class Backtester:
             tag="stop_loss",
         )
         return True
+
+    async def _refresh_stop_loss(
+        self,
+        current_time: datetime,
+        current_position: Trade,
+        target_price: float,
+        strategy_id: str,
+    ) -> None:
+        """Ask the strategy for the position's stop, without acting on it."""
+        strategy = self._get_strategy(current_position.pair, strategy_id)
+        custom_stop_loss = await strategy.custom_stop_loss(
+            current_time=current_time,
+            trade=current_position,
+            current_rate=target_price,
+            side=current_position.side,
+            context=StopLossTakeProfitContext.UPDATE,
+        )
+        if custom_stop_loss:
+            current_position.stop_loss = custom_stop_loss
 
     async def _handle_take_profit(
         self,
@@ -2016,11 +2037,28 @@ class Backtester:
                     if market_key is None:
                         continue
                     in_session = order_eligible(self.strategy_session_map[key], current_utc)
+                    # The stop is asked on the strategy's own candle, once: on
+                    # the fill row after a close (``after_close_fill:
+                    # immediate``), and not again on the row after it, which
+                    # reads the same closed candle.
+                    asks = (
+                        key in cache.valid
+                        and cache.valid[key][ci]
+                        and (in_session or cache.after_close[key][ci])
+                        and not _managed_after_close(cache, key, ci)
+                    )
+                    current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                     if self._watched_stop[key] and not in_session:
                         # A stop the strategy watches itself does not act while
                         # its session is closed; one resting at the venue does.
+                        if asks and current_position is not None:
+                            await self._refresh_stop_loss(
+                                current_time,
+                                current_position,
+                                float(cache.open[market_key][ci]),
+                                strategy_id,
+                            )
                         continue
-                    current_position = self.executor.get_position(pair, strategy_id=strategy_id)
                     if current_position is not None:
                         if await self._settle_pending_daily_protection(
                             current_position,
@@ -2036,7 +2074,7 @@ class Backtester:
                             high_price=float(cache.high[market_key][ci]),
                             target_price=float(cache.open[market_key][ci]),
                             strategy_id=strategy_id,
-                            refresh=key in cache.valid and cache.valid[key][ci] and in_session,
+                            refresh=asks,
                         )
 
             # Candidates collected for ranking strategies this candle.
@@ -2050,6 +2088,7 @@ class Backtester:
             )
             ranking_candidates: dict[str, list[EntryCandidate]] = {}
             candle_inputs: dict[tuple[str, str], tuple[float, float, float]] = {}
+            managed_keys: set[tuple[str, str]] = set()
 
             for pair in self.pairs:
                 for strategy_id in self.pair_strategies.get(pair, []):
@@ -2084,6 +2123,11 @@ class Backtester:
                     pi = cache.prev_valid[key][ci]
                     if pi < 0:
                         continue
+                    # The candle this row reads was managed on the fill row
+                    # after its close: its callbacks are not asked again here.
+                    managed = _managed_after_close(cache, key, ci)
+                    if managed:
+                        managed_keys.add(key)
 
                     strategy = self.strategy_map[key]
                     if key in liquidated_this_candle or account_liquidated:
@@ -2284,7 +2328,11 @@ class Backtester:
 
                     # Position adjustment resolves before exits.
                     current_position = self.executor.get_position(pair, strategy_id=strategy_id)
-                    if current_position is not None and strategy.position_adjustment_enable:
+                    if (
+                        current_position is not None
+                        and strategy.position_adjustment_enable
+                        and not managed
+                    ):
                         adjusted_position = await self._handle_position_adjustment(
                             current_time=current_time,
                             current_position=current_position,
@@ -2340,7 +2388,7 @@ class Backtester:
                         )
 
                     current_position = self.executor.get_position(pair, strategy_id=strategy_id)
-                    if current_position is not None:
+                    if current_position is not None and not managed:
                         custom_exit_res = await strategy.custom_exit(
                             current_time=current_time,
                             pair=pair,
@@ -2539,6 +2587,7 @@ class Backtester:
                         high_price=high_price,
                         target_price=target_price,
                         strategy_id=strategy_id,
+                        submitted_only=(pair, strategy_id) in managed_keys,
                     )
 
             # A submitted target stays live on market candles even when the

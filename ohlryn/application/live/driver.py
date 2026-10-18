@@ -1682,6 +1682,17 @@ class LiveStrategyDriver:
         opened = self._shut_after(symbol)
         return opened is not None and self._decided_through.get(symbol) != opened
 
+    def _manages_now(self, symbol: str) -> bool:
+        """Whether a held position's resize and exit may be asked about now.
+
+        Inside the strategy's session; or, filling after the close, in the hours
+        after a session's last candle, where its backtest manages the position
+        on the fill row it decides that candle on. Its callers ask there only
+        on that decision and on the fill it makes.
+        """
+
+        return is_order_eligible(self._calendar, self._now) or self._shut_after(symbol) is not None
+
     def _missed_after_close(self, opened: datetime) -> bool:
         """Whether a session's last candle was left undecided until the next session opened."""
 
@@ -3840,7 +3851,7 @@ class LiveStrategyDriver:
             self._unask(symbol, "adjust")
             self._defer_close(symbol, _AWAIT_BLOCKING)
             return ()
-        if not is_order_eligible(self._calendar, self._now):
+        if not self._manages_now(symbol):
             return ()
         raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
         if raw.empty:
@@ -3872,7 +3883,7 @@ class LiveStrategyDriver:
             self._unask(symbol, "exit")
             self._defer_close(symbol, _AWAIT_BLOCKING)
             return ()
-        if not is_order_eligible(self._calendar, self._now):
+        if not self._manages_now(symbol):
             return ()
         raw = view.load_ohlcv_data(symbol, self._requirements.primary_timeframe)
         if raw.empty:

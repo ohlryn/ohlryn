@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Sentinel for cache indices of pairs with no data (skipped in main loop)
 const MISSING_CACHE_IDX: usize = usize::MAX;
@@ -339,6 +339,51 @@ fn schedule_analyzed_keys(strategy: &dyn IStrategy, schedule: &[ParamScheduleEnt
     strategy.analyzed_param_keys(&candidate_keys)
 }
 
+/// Whether the candle row `step` reads was managed on a fill row after its
+/// close (canonical `_managed_after_close`): that row and this one read the
+/// same closed candle, and a management callback is asked once per closed
+/// candle.
+fn managed_after_close(cache: &CandleCache, idx: usize, step: usize) -> bool {
+    let previous = cache.prev_valid[idx][step];
+    previous >= 0 && cache.after_close[idx][previous as usize]
+}
+
+/// Asks the strategy for the position's stop, without acting on it --
+/// canonical `_refresh_stop_loss`.
+fn refresh_stop_loss(
+    pm: &mut PositionManager,
+    strategy: &dyn IStrategy,
+    global_pi: usize,
+    current_time: i64,
+    target_price: f64,
+    df: &DataFrame,
+    df_pi: usize,
+) {
+    if let Some(position) = pm.get_position(global_pi) {
+        let weighted_capital = pm.get_weighted_capital();
+        let update_ctx = StopLossContext {
+            current_time,
+            trade: position,
+            current_rate: target_price,
+            side: position.side,
+            context: StopLossTakeProfitContext::Update,
+            dataframe: df,
+            candle_index: df_pi,
+            current_capital: weighted_capital,
+        };
+        if let Some(sl_result) = strategy.custom_stop_loss(&update_ctx) {
+            if let Some(t) = pm.position_slot_mut(global_pi) {
+                if let Some(sl_price) = sl_result.price {
+                    t.stop_loss = Some(sl_price);
+                }
+                for (k, v) in sl_result.custom_data {
+                    t.custom_data.insert(k, v);
+                }
+            }
+        }
+    }
+}
+
 /// Handles one position's stop loss within a candle — trailing UPDATE, then hit
 /// detection and closing.
 ///
@@ -362,29 +407,7 @@ pub(crate) fn handle_stop_loss(
     refresh: bool,
 ) -> bool {
     if refresh {
-        if let Some(position) = pm.get_position(global_pi) {
-            let weighted_capital = pm.get_weighted_capital();
-            let update_ctx = StopLossContext {
-                current_time,
-                trade: position,
-                current_rate: target_price,
-                side: position.side,
-                context: StopLossTakeProfitContext::Update,
-                dataframe: df,
-                candle_index: df_pi,
-                current_capital: weighted_capital,
-            };
-            if let Some(sl_result) = strategy.custom_stop_loss(&update_ctx) {
-                if let Some(t) = pm.position_slot_mut(global_pi) {
-                    if let Some(sl_price) = sl_result.price {
-                        t.stop_loss = Some(sl_price);
-                    }
-                    for (k, v) in sl_result.custom_data {
-                        t.custom_data.insert(k, v);
-                    }
-                }
-            }
-        }
+        refresh_stop_loss(pm, strategy, global_pi, current_time, target_price, df, df_pi);
     }
 
     let Some(position) = pm.get_position(global_pi) else {
@@ -1395,13 +1418,40 @@ impl Backtester {
                         continue;
                     }
                     let (strategy, entry) = &strategies[si];
+                    let pair = entry.pairs[local_pi].as_str();
+                    let cache_idx = strategy_cache_indices[si][local_pi];
+                    let own = cache_idx != MISSING_CACHE_IDX && cache.valid[cache_idx][ci];
+                    let prev_i = if own { cache.prev_valid[cache_idx][ci] } else { -1 };
+                    // The stop is asked on the strategy's own candle, once: on
+                    // the fill row after a close, and not again on the row
+                    // after it, which reads the same closed candle.
+                    let refresh = own
+                        && prev_i >= 0
+                        && (strategy_open[si] || cache.after_close[cache_idx][ci])
+                        && !managed_after_close(&cache, cache_idx, ci);
+                    let df_pi = if refresh {
+                        cache.df_indices[cache_idx][prev_i as usize].unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    pm.set_current_strategy(si);
+                    if !pm.has_position(global_pi) {
+                        continue;
+                    }
                     // A stop the strategy watches itself does not act while
                     // its session is closed; one resting at the venue does.
                     if entry.watched_stop && !strategy_open[si] {
-                        continue;
-                    }
-                    pm.set_current_strategy(si);
-                    if !pm.has_position(global_pi) {
+                        if refresh {
+                            refresh_stop_loss(
+                                &mut pm,
+                                *strategy,
+                                global_pi,
+                                current_time,
+                                cache.open[market_idx][ci],
+                                strategy_dfs[si][local_pi],
+                                df_pi,
+                            );
+                        }
                         continue;
                     }
                     if let Some((opened, stop)) = daily_pending.remove(&(global_pi, si)) {
@@ -1434,16 +1484,6 @@ impl Backtester {
                             continue;
                         }
                     }
-                    let pair = entry.pairs[local_pi].as_str();
-                    let cache_idx = strategy_cache_indices[si][local_pi];
-                    let own = cache_idx != MISSING_CACHE_IDX && cache.valid[cache_idx][ci];
-                    let prev_i = if own { cache.prev_valid[cache_idx][ci] } else { -1 };
-                    let refresh = own && prev_i >= 0 && strategy_open[si];
-                    let df_pi = if refresh {
-                        cache.df_indices[cache_idx][prev_i as usize].unwrap_or(0)
-                    } else {
-                        0
-                    };
                     handle_stop_loss(
                         &mut pm,
                         *strategy,
@@ -1487,6 +1527,7 @@ impl Backtester {
             // (global_pi, si, local_pi, target_price, low, high, df_pi)
             let mut candle_inputs: Vec<(usize, usize, usize, f64, f64, f64, usize)> = Vec::new();
             let mut candle_input_index: HashMap<(usize, usize), usize> = HashMap::new();
+            let mut managed_keys: HashSet<(usize, usize)> = HashSet::new();
 
             // Per-pair × per-strategy simulation.
             for global_pi in 0..n_all_pairs {
@@ -1543,6 +1584,12 @@ impl Backtester {
                         continue;
                     }
                     let prev_i = prev_i as usize;
+                    // The candle this row reads was managed on the fill row
+                    // after its close: its callbacks are not asked again here.
+                    let managed = managed_after_close(&cache, cache_idx, ci);
+                    if managed {
+                        managed_keys.insert((global_pi, si));
+                    }
 
                     let df_pi = cache.df_indices[cache_idx][prev_i].unwrap_or(0);
 
@@ -1834,7 +1881,7 @@ impl Backtester {
                     }
 
                     // --- DCA handling ---
-                    if strategy.position_adjustment_enable() {
+                    if strategy.position_adjustment_enable() && !managed {
                         if let Some(position) = pm.get_position(global_pi) {
                             // max_position_adjustments guard.
                             let skip_dca = if let Some(max_adj) = strategy.max_position_adjustments() {
@@ -1974,7 +2021,7 @@ impl Backtester {
                     }
 
                     // --- Custom exit ---
-                    if let Some(position) = pm.get_position(global_pi) {
+                    if let Some(position) = pm.get_position(global_pi).filter(|_| !managed) {
                         let exit_ctx = ExitContext {
                             current_time,
                             pair,
@@ -2334,7 +2381,7 @@ impl Backtester {
                 let pair = entry.pairs[local_pi].as_str();
                 handle_take_profit(
                     &mut pm, *strategy, global_pi, pair, current_time, target, low, high,
-                    strategy_dfs[si][local_pi], df_pi, false,
+                    strategy_dfs[si][local_pi], df_pi, managed_keys.contains(&(global_pi, si)),
                 );
             }
 

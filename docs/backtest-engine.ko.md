@@ -371,6 +371,13 @@ fallback). 예외는 caller가 `source_gaps`로 밝힌 공백이다. 형식은
 cursor 전에 종료된 series가 다시 나타나면 과거 `pair_inactive` 판단이 달라질 수 있어
 full로 되돌린다.
 
+세션 봉(`session_bars_from`) 전략은 세션 봉을 만드는 더 짧은 원천 봉도 checkpoint에
+넣는다. 원천 봉이 상품의 24시간 가격이므로 증거이고, 빠진 봉도 원천 봉에서 판정한다
+(`source_gaps`도 그 timeframe으로 적는다). 봉이 없는 세션은 따로 빠진 봉으로 보지
+않는다. 재개는 warmup 첫 세션의 개장부터 원천 봉을 읽는다. 세션 안에서 만든
+checkpoint는 그 실행에 그 세션 봉이 아직 없었으므로, 세션이 닫힌 뒤에는 cursor 아래
+봉이 증거와 달라져 재개하지 않고 full로 실행한다.
+
 identity·producer·schema·compatibility·checksum·generation·cursor·과거 데이터·복원 검증
 실패는 시도한 상태를 버리고 새 엔진에서 full로 fallback한다. full도 completeness나 실행에
 실패하면 예외를 전달한다. checksum은 우발적 손상 검사이며 서명이 아니다. caller가 producer와

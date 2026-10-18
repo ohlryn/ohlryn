@@ -750,7 +750,7 @@ class CheckpointSession:
 
     def _prepare_resume_window(self):
         """Validate old raw inputs one series at a time, then retain only warmup."""
-        from ohlryn.backtest.engine.data import StrategyDataProxy
+        from ohlryn.backtest.engine.data import StrategyDataProxy, load_canonical_ohlcv
 
         engine = self.engine
         through = pd.Timestamp(self.saved["processed_event_cursor"]["timestamp"])
@@ -773,6 +773,7 @@ class CheckpointSession:
                     dividends=run.dividends,
                     macro=run.macro,
                     signal_inputs=run.signal_inputs,
+                    session_bars_from=run.session_bars_from,
                 )
                 primary_dates = None
                 for timeframe, target in budget.items():
@@ -812,6 +813,32 @@ class CheckpointSession:
                             ].copy()
                     shared = None
                     reader._view._pending_raw.clear()
+                    engine.data_provider.dataframes.pop(source_key, None)
+                    del frame
+                if run.session_bars_from is not None:
+                    # The finer candles its session candles were built from,
+                    # which price the instrument too: pinned to the cursor, and
+                    # read again from the first warmup session's open.
+                    timeframe = run.session_bars_from
+                    source_key = (pair, timeframe)
+                    frame, _trusted = load_canonical_ohlcv(engine.data_provider, pair, timeframe)
+                    key = _json([pair, sid, timeframe])
+                    self._resume_through_by_key[key] = through
+                    evidence, hasher = _frame_digest_with_hasher(frame, through)
+                    if evidence != self.saved["evidence"]["candles"].get(key):
+                        raise CheckpointError("restore_failed:data_or_indicator_revision")
+                    self._prefix_evidence[key] = evidence
+                    self._prefix_hashers[key] = hasher
+                    start = strategy.dp._resume_windows[(pair, run.timeframe)][0]
+                    starts[source_key] = min(starts.get(source_key, start), start)
+                    shared = engine.data_provider.dataframes.get(source_key)
+                    if shared is not None:
+                        previous = runtime_frames.get(source_key)
+                        if previous is None or starts[source_key] < previous["date"].iloc[0]:
+                            runtime_frames[source_key] = shared.loc[
+                                shared["date"] >= starts[source_key]
+                            ].copy()
+                    shared = None
                     engine.data_provider.dataframes.pop(source_key, None)
                     del frame
         if starts:
@@ -854,6 +881,19 @@ class CheckpointSession:
         self.warmup = []
         self.raw_frames = {}
 
+    @staticmethod
+    def _validate_sessions(frame, key):
+        """One candle per session, at its open, built here from finer candles.
+
+        A session missing one is a hole in those, which are checked as a series
+        of their own.
+        """
+
+        dates = _utc(frame["date"])
+        if dates.empty or not dates.is_monotonic_increasing or dates.duplicated().any():
+            raise CheckpointDataError(f"invalid_candle_series:{key}")
+        return dates
+
     def _validate_frame(self, frame, key, pair, timeframe, calendar):
         from ohlryn.backtest.engine.data import filter_calendar_overlaps
         from ohlryn.calendar import get_calendar
@@ -885,6 +925,8 @@ class CheckpointSession:
         return dates
 
     def prepare_frames(self):
+        from ohlryn.backtest.engine.data import load_canonical_ohlcv
+
         engine = self.engine
         if self.windowed:
             self._prepare_resume_window()
@@ -903,8 +945,12 @@ class CheckpointSession:
                     frame = strategy.dp.load_ohlcv_data(pair, timeframe)
                     key = _json([pair, sid, timeframe])
                     self.raw_frames[key] = frame.copy()
-                    dates = self._validate_frame(
-                        frame, key, pair, timeframe, engine.strategy_session_map[(pair, sid)]
+                    dates = (
+                        self._validate_sessions(frame, key)
+                        if run.session_bars_from is not None and timeframe == run.timeframe
+                        else self._validate_frame(
+                            frame, key, pair, timeframe, engine.strategy_session_map[(pair, sid)]
+                        )
                     )
                     if primary_dates is None:
                         primary_dates = dates
@@ -932,6 +978,15 @@ class CheckpointSession:
                             else None,
                         }
                     )
+                if run.session_bars_from is not None:
+                    # The finer candles its session candles are built from
+                    # price the instrument around the clock: evidence too, and
+                    # where a session candle's holes are judged.
+                    timeframe = run.session_bars_from
+                    frame, _trusted = load_canonical_ohlcv(engine.data_provider, pair, timeframe)
+                    key = _json([pair, sid, timeframe])
+                    self.raw_frames[key] = frame.copy()
+                    self._validate_frame(frame, key, pair, timeframe, engine.pair_session_map[pair])
 
     async def analyze(self, strategy, pair, frame):
         from ohlryn.strategy import analyze_signals
@@ -1110,6 +1165,18 @@ class CheckpointSession:
                     "started": started,
                     "grid": _encode(s._grid_cache_entries),
                     "market_time": _encode(s.dp._market_time),
+                    # The sessions its source left without a candle, which a
+                    # resume reading only its warmup window cannot see again.
+                    **(
+                        {
+                            "missing_sessions": {
+                                pair: [day.isoformat() for day in days]
+                                for pair, days in sorted(s.dp.missing_sessions.items())
+                            }
+                        }
+                        if s.dp.missing_sessions
+                        else {}
+                    ),
                 }
                 for s, started in zip(engine.strategies, self.started_state, strict=True)
             ],
@@ -1140,6 +1207,19 @@ class CheckpointSession:
         for strategy, saved in zip(engine.strategies, state["strategies"], strict=True):
             strategy._grid_cache_entries = _decode(saved["grid"])
             strategy.dp._market_time = _decode(saved["market_time"])
+            for pair, days in saved.get("missing_sessions", {}).items():
+                # Before its window from the run that made the checkpoint;
+                # inside it, as this run built them.
+                window = strategy.dp._resume_windows.get((pair, strategy.timeframe))
+                opens = None if window is None else pd.Timestamp(window[0]).date()
+                earlier = {
+                    dt.date.fromisoformat(day)
+                    for day in days
+                    if opens is None or dt.date.fromisoformat(day) < opens
+                }
+                strategy.dp.missing_sessions[pair] = sorted(
+                    earlier | set(strategy.dp.missing_sessions.get(pair, ()))
+                )
             # The full run holds its admitted target from admission on, and a
             # cycle the strategy decides to keep is followed from that copy.
             document = engine.repository._kv_store.get(target_document_key(strategy.strategy_id))

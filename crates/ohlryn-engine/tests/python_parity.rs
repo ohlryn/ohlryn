@@ -23,7 +23,7 @@ use ohlryn_engine::data::{merge_informative_pair, DataFrame, FundingRateData};
 use ohlryn_engine::portfolio::{PortfolioContext, PortfolioData, PortfolioWeight, RebalanceSchedule, TargetDecision};
 use ohlryn_engine::quantity::QuantityRule;
 use ohlryn_engine::strategy::{
-    AdjustPositionContext, AdjustPositionResult, EntryCandidate, IStrategy, ParamScheduleEntry, ScheduleEffect,
+    AdjustPositionContext, AdjustPositionResult, EntryCandidate, ExitContext, ExitResult, IStrategy, ParamScheduleEntry, ScheduleEffect,
     ScheduledParam, StopLossContext, StopLossResult, TakeProfitContext, TradeContext,
 };
 use ohlryn_engine::trade::{
@@ -61,6 +61,8 @@ struct Rules {
     grid_stake: f64,
     informative: Option<String>,
     stake_by_bar: bool,
+    exit_above_profit: Option<f64>,
+    moving_take_profit_fraction: Option<f64>,
 }
 
 impl Rules {
@@ -84,6 +86,8 @@ impl Rules {
             grid_stake: rules["grid_stake"].as_f64().unwrap(),
             informative: rules["informative"].as_str().map(str::to_string),
             stake_by_bar: rules["stake_by_bar"].as_bool().unwrap_or(false),
+            exit_above_profit: rules["exit_above_profit"].as_f64(),
+            moving_take_profit_fraction: rules["moving_take_profit_fraction"].as_f64(),
         }
     }
 }
@@ -263,15 +267,27 @@ impl IStrategy for ParityStrategy {
     }
 
     fn custom_take_profit(&self, ctx: &TakeProfitContext) -> Option<TakeProfitResult> {
+        let sign = side_sign(ctx.side);
+        if ctx.context == StopLossTakeProfitContext::Update {
+            let fraction = self.rules.moving_take_profit_fraction?;
+            return Some(TakeProfitResult::FullExit(ctx.current_rate * (1.0 + sign * fraction)));
+        }
         if ctx.context != StopLossTakeProfitContext::InitialEntry {
             return None;
         }
         let fraction = self.rules.take_profit_fraction?;
-        let sign = side_sign(ctx.side);
         let price = ctx.trade.entry_price * (1.0 + sign * fraction);
         Some(match self.rules.take_profit_percent {
             None => TakeProfitResult::FullExit(price),
             Some(percent) => TakeProfitResult::Partial { price, percent, tag: None },
+        })
+    }
+
+    fn custom_exit(&self, ctx: &ExitContext) -> Option<ExitResult> {
+        let threshold = self.rules.exit_above_profit?;
+        Some(ExitResult {
+            should_exit: ctx.trade.calculate_unrealized_pnl_pct(ctx.current_rate) > threshold,
+            tag: None,
         })
     }
 

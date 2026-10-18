@@ -2291,3 +2291,144 @@ def test_an_intermediate_checkpoint_is_made_only_by_a_full_run_that_reaches_it()
             _build(ResumableBuyer, values).run_checkpointed(
                 producer_fingerprint="p", generation_id="a", intermediate_checkpoint_lead=wrong
             )
+
+
+def _session_backtester(frame, start):
+    from test_live_session_candles import _Averaging, _averaging_backtester
+
+    class _Unrecorded(_Averaging):
+        """Keeps no record of what it was asked, so it owns nothing that changes."""
+
+        def _read(self, callback, pair, current_time):
+            return self.dp.get_latest_bar(pair, "1d", current_time)
+
+    return _averaging_backtester(frame, start, _Unrecorded)
+
+
+def _session_resume(cut: str):
+    """A session-candle strategy's half hours, its start, and its run up to ``cut``."""
+
+    from test_live_session_candles import _open, _placed
+
+    frame = _placed("2025-10-13", "2025-12-12")
+    start = _open("2025-10-16")
+    prefix = frame[frame.index < pd.Timestamp(cut)]
+    first = _session_backtester(prefix, start).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix"
+    )
+    return frame, start, first
+
+
+def test_a_session_candle_strategy_resumes_as_its_full_run():
+    # Its candles are one per NYSE session, built from half hours that also
+    # price it around the clock, and it fills and manages after the close.
+    # Made between sessions, a position held over them.
+    from test_live_session_candles import PAIR, _open
+
+    frame, start, first = _session_resume("2025-11-13T23:00:00Z")
+    assert first.checkpoint is not None, first.reason
+
+    engine = _session_backtester(frame, start)
+    resumed = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full = _session_backtester(frame, start).run_checkpointed(
+        producer_fingerprint="p", generation_id="final"
+    )
+
+    assert resumed.mode == "resume", resumed.reason
+    assert resumed.active_events < full.active_events
+    # The half hours are read from the open of the one session it warms up on.
+    assert engine.data_provider.dataframes[(PAIR, "30m")]["date"].iloc[0] == _open("2025-11-13")
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+    pd.testing.assert_frame_equal(resumed.equity, full.equity)
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+
+
+def test_a_resume_reports_the_sessions_missing_before_its_window_too():
+    # A session whose half hours have a hole the venue attested has no candle;
+    # the run's manifest names it. The resume reads only its warmup window, and
+    # still names the ones before it, as the full run does.
+    from test_live_session_candles import PAIR, _open, _placed
+
+    from ohlryn.backtest.engine.artifact import missing_sessions
+
+    frame = _placed("2025-10-13", "2025-12-12")
+    hole = pd.Timestamp("2025-10-21T15:00:00Z")
+    frame = frame.drop(hole)
+    gaps = {(PAIR, "30m"): [(hole, hole)]}
+    start = _open("2025-10-16")
+    prefix = frame[frame.index < pd.Timestamp("2025-11-13T23:00:00Z")]
+    first = _session_backtester(prefix, start).run_checkpointed(
+        producer_fingerprint="p", generation_id="prefix", source_gaps=gaps
+    )
+    assert first.checkpoint is not None, first.reason
+
+    engine = _session_backtester(frame, start)
+    resumed = engine.run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+        source_gaps=gaps,
+    )
+    full_engine = _session_backtester(frame, start)
+    full = full_engine.run_checkpointed(
+        producer_fingerprint="p", generation_id="final", source_gaps=gaps
+    )
+
+    assert resumed.mode == "resume", resumed.reason
+    assert missing_sessions(full_engine) == {PAIR: ["2025-10-21"]}
+    assert missing_sessions(engine) == missing_sessions(full_engine)
+    assert resumed.checkpoint.to_dict() == full.checkpoint.to_dict()
+    # A strategy reading its candles again reads only the window: it adds what
+    # it finds there and keeps the rest.
+    (strategy,) = engine.strategies
+    strategy.dp.load_ohlcv_data(PAIR, "1d")
+    assert missing_sessions(engine) == missing_sessions(full_engine)
+
+
+def test_a_checkpoint_made_inside_a_session_is_not_resumed_over():
+    # Its run had no candle for the session it stopped in, which is still
+    # being written, and so did nothing on that session's opening row; a run
+    # over the whole session has that candle and acts there. The data differ
+    # under the cursor, and the run goes full.
+    frame, start, first = _session_resume("2025-11-25T17:00:00Z")
+    assert first.checkpoint is not None, first.reason
+
+    resumed = _session_backtester(frame, start).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+    full = _session_backtester(frame, start).run_checkpointed(
+        producer_fingerprint="p", generation_id="final"
+    )
+
+    assert resumed.mode == "fallback_full"
+    assert resumed.reason == "restore_failed:data_or_indicator_revision"
+    assert [t.to_dict() for t in resumed.trades] == [t.to_dict() for t in full.trades]
+
+
+def test_a_revised_half_hour_under_a_session_candle_strategy_forces_full():
+    # The half hours price the position as well as building its candles, so
+    # the checkpoint pins them: a revised one the prefix read is not resumed over.
+    frame, start, first = _session_resume("2025-11-13T23:00:00Z")
+    revised = frame.copy()
+    # Outside any session: no session candle reads it, only the price does.
+    at = pd.Timestamp("2025-11-08T03:00:00Z")
+    revised.loc[at, ["open", "high", "low", "close"]] *= 1.01
+
+    resumed = _session_backtester(revised, start).run_checkpointed(
+        producer_fingerprint="p",
+        generation_id="final",
+        checkpoint=first.checkpoint,
+        expected_generation_id="prefix",
+    )
+
+    assert resumed.mode == "fallback_full"
+    assert resumed.reason == "restore_failed:data_or_indicator_revision"
