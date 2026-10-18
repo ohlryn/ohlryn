@@ -195,3 +195,67 @@ def test_a_window_of_negative_zero_volumes_sums_to_positive_zero() -> None:
 
     assert result is not None
     assert _bits(result.volume.tolist()) == _bits([sum([-0.0] * 5)]) == _bits([0.0])
+
+
+def _half_hours(start: str, end: str, *, drop: tuple[str, ...] = ()):
+    import pandas as pd
+
+    dates = pd.date_range(start, end, freq="30min", tz="UTC")
+    frame = pd.DataFrame(
+        {
+            "date": dates,
+            "open": np.arange(len(dates), dtype=float),
+            "high": np.arange(len(dates)) + 0.5,
+            "low": np.arange(len(dates)) - 0.5,
+            "close": np.arange(len(dates)) + 0.25,
+            "volume": 0.1,
+        }
+    )
+    return frame[~frame["date"].isin(pd.DatetimeIndex(drop))].reset_index(drop=True)
+
+
+def test_session_candles_follow_holidays_early_closes_and_daylight_saving() -> None:
+    import pandas as pd
+
+    from ohlryn.data.pipeline import session_candles
+
+    # Thanksgiving week 2025: closed on the 27th, closing at 13:00 on the 28th.
+    built, missing = session_candles(
+        _half_hours("2025-11-24", "2025-12-02 23:30"),
+        timedelta(minutes=30),
+        get_calendar(CalendarId.NYSE_RTH),
+    )
+    assert missing == []
+    assert list(built["date"]) == [
+        pd.Timestamp(f"2025-11-{day}T14:30Z") for day in (24, 25, 26, 28)
+    ] + [pd.Timestamp("2025-12-01T14:30Z"), pd.Timestamp("2025-12-02T14:30Z")]
+    friday = built.iloc[3]
+    # Seven half hours from 09:30 to 13:00 New York time.
+    assert (friday["open"], friday["close"]) == (221.0, 227.25)
+    assert (friday["low"], friday["high"]) == (220.5, 227.5)
+    assert friday["volume"] == sum([0.1] * 7)
+    # The session after the clocks change opens an hour earlier in UTC.
+    built, _ = session_candles(
+        _half_hours("2025-03-07", "2025-03-11"),
+        timedelta(minutes=30),
+        get_calendar(CalendarId.NYSE_RTH),
+    )
+    assert list(built["date"]) == [
+        pd.Timestamp("2025-03-07T14:30Z"),
+        pd.Timestamp("2025-03-10T13:30Z"),
+    ]
+
+
+def test_a_session_missing_a_source_candle_has_no_candle_and_is_reported() -> None:
+    from datetime import date
+
+    from ohlryn.data.pipeline import session_candles
+
+    built, missing = session_candles(
+        # The run's data begins and ends mid-session: neither edge is missing.
+        _half_hours("2025-11-24T16:00", "2025-11-26T18:00", drop=("2025-11-25T15:00Z",)),
+        timedelta(minutes=30),
+        get_calendar(CalendarId.NYSE_RTH),
+    )
+    assert built.empty
+    assert missing == [date(2025, 11, 25)]

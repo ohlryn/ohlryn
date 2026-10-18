@@ -490,3 +490,20 @@ def test_the_manual_owner_is_not_a_strategy_id_a_config_may_declare(tmp_path: Pa
 
     with pytest.raises(LiveConfigError, match="reserved for the operator's manual holdings"):
         _resolved(tmp_path, id="manual")
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        (
+            {"calendar": "nyse_rth", "timeframe": "1d", "session_bars_from": "30m"},
+            "does not build session candles",
+        ),
+        ({"calendar": "cme_globex", "after_close_fill": "immediate"}, "not run live yet"),
+    ],
+)
+def test_what_a_live_run_does_not_run_yet_is_refused(tmp_path, changes, message) -> None:
+    # A backtest of the document runs these; a live run would trade other
+    # candles, or at another time, than the run that verified it.
+    with pytest.raises(LiveConfigError, match=message):
+        _resolved(tmp_path, **changes)

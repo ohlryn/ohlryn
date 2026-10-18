@@ -158,6 +158,49 @@ with `nyse_rth` and a stock on `1d` with `off_us_rth` are refused. Stock `1d`
 with `us_rth` or `nyse_rth`, `cme_globex` on intraday or daily candles, and any
 intraday timeframe with opens inside the session still run.
 
+## Session candles and fills after the close
+
+A 24-hour market's stored daily candle is its UTC day. A strategy on such a
+market that wants one candle per exchange session declares `session_bars_from`,
+a finer timeframe, beside `timeframe: "1d"` and `calendar: "nyse_rth"`:
+
+```json
+{"timeframe": "1d", "calendar": "nyse_rth", "session_bars_from": "30m", "after_close_fill": "immediate"}
+```
+
+- Each NYSE session -- early closes included, holidays left out, across
+  daylight-saving changes -- becomes one candle, built by
+  `ohlryn.data.session_candles`: the first source candle's open, the highest
+  high, the lowest low, the last close and the summed volume. Its `date` is the
+  session open, where it executes, as a stock's daily candle does.
+- A session missing any source candle has no candle, because a range read from
+  part of a session is not the session's range. The run's manifest lists those
+  sessions under `missing_sessions`, by instrument; the key is absent when there
+  are none.
+- The source candles are the instrument's market candles: it is marked, funded
+  and liquidated on each of them around the clock, and a stop or target is
+  judged on them -- one the strategy watches itself only inside the session.
+- `required_history_bars` counts session candles.
+- Refused before running: a stock, whose daily candles already are its
+  sessions; a timeframe other than `1d`; a calendar other than `nyse_rth`, the
+  profile with session bounds; and a source that does not split 09:30, 13:00 and
+  16:00 New York time (`1h`, for example; `30m`, `15m` and `5m` do).
+
+`after_close_fill` says when a decision on a session's last candle fills, on
+any timeframe:
+
+- `next_session_open`, the default: at the next candle, which is the next
+  session's open -- what a stock's daily candle does. A session candle closing
+  at 16:00 fills at the next 09:30.
+- `immediate`: on the first market candle at or after the close, at its open --
+  the 16:00 half hour for a session candle, the 17:00 New York candle for a
+  `cme_globex` 15m strategy. The next session's first candle does not act on that
+  decision again. Refused for a stock, whose exchange takes no orders until it
+  opens, and for a portfolio target, which orders on its own schedule.
+
+Python and Rust backtests run both fields alike. A live run refuses either
+until it builds session candles and fills after the close itself.
+
 ## Compatibility boundary
 
 The migrated baseline measured a closed-session gap in local wall minutes and

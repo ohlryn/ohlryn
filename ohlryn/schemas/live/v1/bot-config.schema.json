@@ -129,6 +129,8 @@
         },
         "informative_timeframes": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/informative_timeframes"},
         "event_timing": {"const": "closed-candle-only"},
+        "session_bars_from": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/session_bars_from"},
+        "after_close_fill": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/after_close_fill"},
         "dividends": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/dividends"},
         "signal_inputs": {"$ref": "../../backtest/v1/common.schema.json#/$defs/strategyPayload/properties/signal_inputs"},
         "timeframe": {"$ref": "../../shared/v1/shared-contracts.schema.json#/$defs/timeframe"},

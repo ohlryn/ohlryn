@@ -120,6 +120,9 @@ def test_live_backtest_and_candidate_use_the_same_series(tmp_path):
         ({"required_history_bars": True}, "non-negative integer"),
         ({"required_history_bars": {"15m": 1, "1h": -1, "4h": 0}}, "non-negative integer"),
         ({"event_timing": "forming-candle"}, "closed-candle-only"),
+        ({"session_bars_from": "15m"}, "must be finer than the timeframe"),
+        ({"session_bars_from": "5 m"}, "must be spelled"),
+        ({"after_close_fill": "later"}, "after_close_fill must be one of"),
     ],
 )
 def test_live_and_backtest_refuse_invalid_or_duplicate_declarations(tmp_path, change, message):

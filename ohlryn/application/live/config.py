@@ -39,6 +39,7 @@ from ohlryn.application.live.stored_candles import LocalCandleStore
 from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.calendar import require_order_eligible_decisions
+from ohlryn.strategy_data import NEXT_SESSION_OPEN
 
 #: The absolute run directory a deployed unit names as the verified run of every
 #: strategy in its bot document. See ``_with_environment_verified_run``.
@@ -280,6 +281,20 @@ def _strategies(
         )
         if settings.strategy_id in seen:
             raise LiveConfigError(f"bot config repeats strategy id {settings.strategy_id!r}")
+        # A backtest runs these; a live run that accepted them would trade
+        # other candles, or at another time, than the run that verified it.
+        requirements = settings.requirements
+        if requirements.session_bars_from is not None:
+            raise LiveConfigError(
+                f"strategy {settings.strategy_id!r}: a live run does not build session candles "
+                "from session_bars_from yet"
+            )
+        if requirements.after_close_fill != NEXT_SESSION_OPEN:
+            raise LiveConfigError(
+                f"strategy {settings.strategy_id!r}: a live run fills a decision on a session's "
+                f"last candle at the next open; after_close_fill {requirements.after_close_fill!r} "
+                "is not run live yet"
+            )
         # The check a backtest of this document makes while it is assembled. A
         # live run would not trade nothing: it holds each decision for the next
         # open and trades the 24-hour candle there, which no backtest verified.

@@ -60,6 +60,7 @@ struct Rules {
     grid_fractions: Vec<f64>,
     grid_stake: f64,
     informative: Option<String>,
+    stake_by_bar: bool,
 }
 
 impl Rules {
@@ -82,6 +83,7 @@ impl Rules {
             grid_fractions: floats(&rules["grid_fractions"]),
             grid_stake: rules["grid_stake"].as_f64().unwrap(),
             informative: rules["informative"].as_str().map(str::to_string),
+            stake_by_bar: rules["stake_by_bar"].as_bool().unwrap_or(false),
         }
     }
 }
@@ -186,7 +188,12 @@ impl IStrategy for ParityStrategy {
     }
 
     fn custom_stake_amount(&self, ctx: &TradeContext, _side: PositionSide) -> Option<f64> {
-        Some(self.get_capital(ctx, false) * self.scheduled().stake_fraction)
+        let mut stake = self.get_capital(ctx, false) * self.scheduled().stake_fraction;
+        if self.rules.stake_by_bar {
+            // The last candle closed when it enters, as the Python data view shows it.
+            stake *= ctx.dataframe.close[ctx.candle_index] / ctx.dataframe.open[ctx.candle_index];
+        }
+        Some(stake)
     }
 
     fn scheduled_params(&self) -> &'static [ScheduledParam] {
@@ -521,6 +528,11 @@ fn run(scenario: &Value, with_sessions: bool) -> BacktestResult {
                         frame = frame.within(&runs);
                         market_frames.insert((pair.clone(), timeframe.clone()), candles(columns));
                     }
+                    // Session candles are priced on the finer candles they were built from.
+                    if let Some(source) = run["session_bars_from"].as_str() {
+                        let rows = candles(&scenario["candles"][source][pair.as_str()]);
+                        market_frames.insert((pair.clone(), source.to_string()), rows);
+                    }
                     (pair.clone(), frame)
                 })
                 .collect::<HashMap<String, DataFrame>>(),
@@ -544,6 +556,10 @@ fn run(scenario: &Value, with_sessions: bool) -> BacktestResult {
         )
         .with_timeframe(timeframe)
         .with_param_schedule(schedule);
+        if let Some(fills) = run.get("after_close_fills") {
+            let source = run["session_bars_from"].as_str().map(str::to_string);
+            entry = entry.with_session_fills(source, serde_json::from_value(fills.clone()).unwrap());
+        }
         if let Some(calendar) = run["calendar"].as_str() {
             entry = entry.with_calendar(
                 calendar.to_string(),

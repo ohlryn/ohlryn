@@ -8,6 +8,7 @@ pair is allowed to create or increase exposure.
 """
 
 import asyncio
+import functools
 import logging
 import time
 from collections.abc import Mapping, Sequence
@@ -19,7 +20,7 @@ import numpy as np
 import pandas as pd
 
 from ohlryn.backtest._validation import SpecValidationError
-from ohlryn.backtest.engine.candle_cache import build_candle_cache
+from ohlryn.backtest.engine.candle_cache import AFTER_CLOSE, build_candle_cache
 from ohlryn.backtest.engine.data import (
     HistoricalDataSource,
     StrategyDataProxy,
@@ -72,6 +73,7 @@ from ohlryn.strategy.schedule_metadata import (
     resolve_parameter_contracts,
     runtime_only_schedule_keys,
 )
+from ohlryn.strategy_data import IMMEDIATE, NEXT_SESSION_OPEN
 from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
 logger = logging.getLogger(__name__)
@@ -87,16 +89,20 @@ def _runtime_candle_frame(
     pair: str,
     timeframe: str,
     pair_market_map: Mapping[str, tuple[MarketType, str]],
+    *,
+    session_bars: bool = False,
 ) -> pd.DataFrame:
-    """Map a stock daily date label to the actual next executable session open.
+    """Map a daily session candle to the session open it executes at.
 
-    The source frame and its fingerprint keep the vendor's original date. This
-    copy is only the simulation clock. Its signal is consumed from the prior
-    row, after that row's session has closed.
+    A stock's daily date label, or a candle built per NYSE session from finer
+    ones (``session_bars``). The source frame and its fingerprint keep their
+    original date. This copy is only the simulation clock. Its signal is
+    consumed from the prior row, after that row's session has closed.
     """
-    if frame.empty or pair_market_map[pair][0] is not MarketType.STOCK:
+    if frame.empty:
         return frame
-    if parse_timeframe(timeframe) != timedelta(days=1):
+    stock = pair_market_map[pair][0] is MarketType.STOCK
+    if not session_bars and (not stock or parse_timeframe(timeframe) != timedelta(days=1)):
         return frame
     calendar = get_calendar("nyse_rth")
     kept: list[int] = []
@@ -120,6 +126,60 @@ def _runtime_candle_frame(
     result["date"] = pd.DatetimeIndex(opens, tz="UTC")
     result.index = pd.DatetimeIndex(result["date"])
     result.index.name = None
+    return result
+
+
+def _after_close_fills(
+    frame: pd.DataFrame, *, market: pd.DataFrame, calendar: TradingCalendar, timeframe: str
+) -> pd.DataFrame:
+    """Add a fill row where a candle closes after its calendar does.
+
+    A decision on such a candle -- the last of a session -- would otherwise
+    wait for the next candle, at the next session's open. With
+    ``after_close_fill: immediate`` it fills on the first market candle at or
+    after the close, before that next candle: the row opens there at that
+    candle's open, carries no signal of its own, and is where the strategy acts
+    on the candle that closed. The next candle reads this row's empty signal,
+    so nothing is acted on twice.
+    """
+
+    if frame.empty or market.empty:
+        return frame
+    opens = pd.DatetimeIndex(frame["date"])
+    closes = (
+        pd.DatetimeIndex(frame["available_at"])
+        if "available_at" in frame.columns
+        else opens + parse_timeframe(timeframe)
+    )
+    market_opens = pd.DatetimeIndex(market["date"])
+    market_prices = market["open"].to_numpy(dtype=np.float64)
+    fills: list[tuple[pd.Timestamp, float]] = []
+    for row, close in enumerate(closes):
+        following = opens[row + 1] if row + 1 < len(opens) else None
+        if following is not None and close >= following:
+            continue
+        if is_order_eligible(calendar, close.to_pydatetime()):
+            continue
+        at = int(market_opens.searchsorted(close))
+        if at == len(market_opens) or (following is not None and market_opens[at] >= following):
+            continue
+        fills.append((market_opens[at], float(market_prices[at])))
+    if not fills:
+        return frame
+    prices = [price for _at, price in fills]
+    added = pd.DataFrame(
+        {
+            "date": [at for at, _price in fills],
+            "open": prices,
+            "high": prices,
+            "low": prices,
+            "close": prices,
+            AFTER_CLOSE: True,
+        },
+        index=pd.DatetimeIndex([at for at, _price in fills]),
+    )
+    result = pd.concat([frame, added]).sort_index(kind="stable")
+    result[AFTER_CLOSE] = result[AFTER_CLOSE].astype("boolean").fillna(False).astype(bool)
     return result
 
 
@@ -233,6 +293,13 @@ class StrategyRun:
     macro: tuple[str, ...] = ()
     # Closed candles it reads from another market store and does not trade.
     signal_inputs: tuple[SignalCandles, ...] = ()
+    # Finer candles its daily candles are built from, one per session of its
+    # calendar, on a market that trades around the clock. They price the
+    # instrument too.
+    session_bars_from: str | None = None
+    # When a decision on the last candle of a session fills: the next
+    # session's open, or the first market candle after the close.
+    after_close_fill: str = NEXT_SESSION_OPEN
 
 
 def _stake_for_quantity(quantity: float, position: Trade, price: float) -> float:
@@ -354,6 +421,19 @@ class Backtester:
             for index, run in enumerate(strategy_runs)
             for pair in run.pairs
         }
+        # The strategies whose decisions on a session's last candle fill after
+        # the close rather than at the next session's open.
+        self._fills_after_close = {
+            run.strategy_id or f"strategy_{index}"
+            for index, run in enumerate(strategy_runs)
+            if run.after_close_fill == IMMEDIATE
+        }
+        # The finer candles each session-candle strategy is built from.
+        self._session_sources = {
+            run.strategy_id or f"strategy_{index}": run.session_bars_from
+            for index, run in enumerate(strategy_runs)
+            if run.session_bars_from is not None
+        }
         self._watched_target = {
             (pair, run.strategy_id or f"strategy_{index}"): run.take_profit_placement == "local"
             for index, run in enumerate(strategy_runs)
@@ -420,6 +500,7 @@ class Backtester:
                 dividends=strategy_run.dividends,
                 macro=strategy_run.macro,
                 signal_inputs=strategy_run.signal_inputs,
+                session_bars_from=strategy_run.session_bars_from,
             )
 
             strategy_instance = strategy_run.strategy_cls(
@@ -440,6 +521,14 @@ class Backtester:
                 strategy_run.strategy_params or {}
             )
             pair_params = strategy_run.pair_params or {}
+            if (
+                strategy_run.after_close_fill == IMMEDIATE
+                and strategy_instance.portfolio_rebalance_enable
+            ):
+                raise ValueError(
+                    f"strategy {strategy_id!r}: after_close_fill 'immediate' fills a decision on "
+                    "a session's last candle; a portfolio target orders on its own schedule"
+                )
             if pair_params and strategy_instance.portfolio_rebalance_enable:
                 raise ValueError("portfolio targets require one strategy configuration")
             base_used = False
@@ -454,6 +543,7 @@ class Backtester:
                         dividends=strategy_run.dividends,
                         macro=strategy_run.macro,
                         signal_inputs=strategy_run.signal_inputs,
+                        session_bars_from=strategy_run.session_bars_from,
                     )
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,
@@ -1502,7 +1592,11 @@ class Backtester:
                         else analyze_signals(strategy, pair, raw_dataframe)
                     )
                     _indicator_dfs[(strategy_id, pair, set_key)] = _runtime_candle_frame(
-                        analyzed_variant, pair, strategy.timeframe, self.pair_market_map
+                        analyzed_variant,
+                        pair,
+                        strategy.timeframe,
+                        self.pair_market_map,
+                        session_bars=strategy_id in self._session_sources,
                     )
                 for key, value in original_values.items():
                     setattr(strategy, key, value)
@@ -1517,7 +1611,11 @@ class Backtester:
 
             strategy.dp.dataframes[(pair, strategy.timeframe)] = dataframe
             dataframes[(pair, strategy_id)] = _runtime_candle_frame(
-                dataframe, pair, strategy.timeframe, self.pair_market_map
+                dataframe,
+                pair,
+                strategy.timeframe,
+                self.pair_market_map,
+                session_bars=strategy_id in self._session_sources,
             )
             if progress_callback:
                 progress_callback(i + 1, len(keys), "Loading data and calculating indicators...")
@@ -1547,7 +1645,10 @@ class Backtester:
         market_dataframes: dict[tuple[str, str], pd.DataFrame] = {}
         market_keys_by_pair: dict[str, list[tuple[str, str]]] = {}
         for pair, strategy_id in keys:
-            timeframe = self.strategy_map[(pair, strategy_id)].timeframe
+            # Session candles are built from finer ones; those price the instrument.
+            timeframe = self._session_sources.get(
+                strategy_id, self.strategy_map[(pair, strategy_id)].timeframe
+            )
             market_key = (pair, f"__market__:{timeframe}")
             if market_key in market_dataframes:
                 continue
@@ -1558,6 +1659,22 @@ class Backtester:
             market_keys_by_pair.setdefault(pair, []).append(market_key)
         for pair_keys in market_keys_by_pair.values():
             pair_keys.sort(key=lambda key: parse_timeframe(key[1].split(":", 1)[1]))
+
+        # A decision on a session's last candle fills after the close for a
+        # strategy that asks for it: its candles gain a fill row there.
+        for (pair, strategy_id), frame in list(dataframes.items()):
+            if strategy_id not in self._fills_after_close:
+                continue
+            fill = functools.partial(
+                _after_close_fills,
+                market=market_dataframes[market_keys_by_pair[pair][0]],
+                calendar=get_calendar(self.strategy_session_map[(pair, strategy_id)]),
+                timeframe=self.strategy_map[(pair, strategy_id)].timeframe,
+            )
+            dataframes[(pair, strategy_id)] = fill(frame)
+            for ind_key, variant in list(_indicator_dfs.items()):
+                if ind_key[:2] == (strategy_id, pair):
+                    _indicator_dfs[ind_key] = fill(variant)
 
         # A daily stock row is known at its session close. Publish its close
         # as a valuation event without creating another executable candle.
@@ -1958,7 +2075,10 @@ class Backtester:
                         continue
                     if pair not in active_market_keys:
                         continue
-                    if not order_eligible(self.strategy_session_map[key], current_utc):
+                    if (
+                        not order_eligible(self.strategy_session_map[key], current_utc)
+                        and not cache.after_close[key][ci]
+                    ):
                         continue
 
                     pi = cache.prev_valid[key][ci]

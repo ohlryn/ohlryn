@@ -14,6 +14,11 @@ from ohlryn.timeframes import parse_timeframe
 from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
 CLOSED_CANDLE_ONLY = "closed-candle-only"
+#: When a decision on a session's last candle fills: at the next session's
+#: open, as a stock's does, or as soon as the venue takes the order.
+NEXT_SESSION_OPEN = "next_session_open"
+IMMEDIATE = "immediate"
+AFTER_CLOSE_FILLS = (NEXT_SESSION_OPEN, IMMEDIATE)
 _TIMEFRAME = re.compile(r"[1-9][0-9]*[smhdw]\Z")
 #: A ticker as the store files it, the schema's ``dividends`` item pattern.
 _DIVIDEND_SYMBOL = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*")
@@ -68,6 +73,11 @@ class StrategyDataRequirements:
     #: such as the daily closes of the funds a crypto future tracks. Read, never
     #: traded: a symbol here is not an instrument unless also declared as one.
     signal_inputs: tuple[SignalCandles, ...] = ()
+    #: The finer candles a 24-hour market's daily candles are built from, one
+    #: per exchange session of the strategy's calendar. None reads the stored
+    #: daily candles, which are UTC days.
+    session_bars_from: str | None = None
+    after_close_fill: str = NEXT_SESSION_OPEN
 
     def __post_init__(self) -> None:
         parse_timeframe(self.primary_timeframe)
@@ -113,6 +123,19 @@ class StrategyDataRequirements:
             )
         if len(set(self.macro)) != len(self.macro):
             raise ValueError("macro must not repeat a series")
+        if self.session_bars_from is not None:
+            if parse_timeframe(self.session_bars_from) >= parse_timeframe(self.primary_timeframe):
+                raise ValueError(
+                    f"session_bars_from {self.session_bars_from!r} must be finer than the "
+                    f"timeframe {self.primary_timeframe!r} it builds"
+                )
+            if self.session_bars_from in self.informative_timeframes:
+                raise ValueError(
+                    f"session_bars_from {self.session_bars_from!r} is read whole to price the "
+                    "instrument; it cannot also be an informative timeframe"
+                )
+        if self.after_close_fill not in AFTER_CLOSE_FILLS:
+            raise ValueError(f"after_close_fill must be one of {list(AFTER_CLOSE_FILLS)}")
         if self.event_timing != CLOSED_CANDLE_ONLY:
             raise ValueError(
                 f"this driver runs {CLOSED_CANDLE_ONLY!r} strategies; "
@@ -202,6 +225,7 @@ def strategy_data_requirements(
     if not isinstance(macro, (list, tuple)):
         raise ValueError(f"{label} macro must be an array of SOURCE:CODE:CADENCE series")
     signal_inputs = parse_signal_inputs(entry.get("signal_inputs", []), label=label)
+    session_bars_from = entry.get("session_bars_from")
     return StrategyDataRequirements(
         primary_timeframe=primary,
         informative_timeframes=tuple(timeframe(v, "informative_timeframes") for v in informative),
@@ -210,4 +234,8 @@ def strategy_data_requirements(
         dividends=tuple(dividends),
         macro=tuple(macro),
         signal_inputs=signal_inputs,
+        session_bars_from=(
+            None if session_bars_from is None else timeframe(session_bars_from, "session_bars_from")
+        ),
+        after_close_fill=entry.get("after_close_fill", NEXT_SESSION_OPEN),
     )

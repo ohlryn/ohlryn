@@ -224,6 +224,8 @@ _ENTRY_FIELDS = frozenset(
         "required_history_bars",
         "informative_timeframes",
         "event_timing",
+        "session_bars_from",
+        "after_close_fill",
         "dividends",
         "macro",
         "signal_inputs",

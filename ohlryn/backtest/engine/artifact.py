@@ -271,10 +271,21 @@ def _build_manifest(
             schedule_sources=_schedule_sources(spec),
             series_fingerprints=_series_fingerprints(engine),
             input_sources=dict(getattr(engine.data_provider, "input_receipts", {})),
+            missing_sessions=missing_sessions(engine),
             build_attestation=current_build_attestation(),
         )
     except SpecValidationError as exc:
         raise EngineArtifactError(f"invalid run provenance: {exc}") from exc
+
+
+def missing_sessions(engine: Backtester) -> dict[str, list[str]]:
+    """Each instrument's sessions its session candles were not built for, as ISO dates."""
+
+    found: dict[str, set[str]] = {}
+    for strategy in engine.strategy_map.values():
+        for pair, dates in getattr(strategy.dp, "missing_sessions", {}).items():
+            found.setdefault(pair, set()).update(day.isoformat() for day in dates)
+    return {pair: sorted(dates) for pair, dates in sorted(found.items()) if dates}
 
 
 def _require_same_membership(label: str, *, stated: set[str], executed: set[str]) -> None:

@@ -61,7 +61,7 @@ from ohlryn.backtest.spec import (
     MarkPolicy,
 )
 from ohlryn.backtest.universe import resolve_historical_universe as _resolve_historical_universe
-from ohlryn.calendar import get_calendar, require_order_eligible_decisions
+from ohlryn.calendar import get_calendar, require_session_execution
 from ohlryn.data.equity_store import DataSources, parse_data_sources
 from ohlryn.data.signal_inputs import (
     SignalInputUnavailable,
@@ -114,6 +114,10 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         # send the author back to keeping two of them.
         "informative_timeframes",
         "event_timing",
+        # Daily candles built per exchange session, and when a decision on a
+        # session's last candle fills.
+        "session_bars_from",
+        "after_close_fill",
         # The dividends a strategy reads from the store; kept current by a
         # live run's reference refresh and read by the strategy itself.
         "dividends",
@@ -315,10 +319,12 @@ def build_engine(
                 f"strategy {run.strategy_id!r} declares a calendar that cannot be resolved: {exc}"
             ) from exc
         try:
-            require_order_eligible_decisions(
+            require_session_execution(
                 calendar,
                 run.timeframe,
                 stock=(run.market_type or market_type) is MarketType.STOCK,
+                session_bars_from=run.session_bars_from,
+                after_close_fill=run.after_close_fill,
             )
         except ValueError as exc:
             raise EngineAssemblyError(f"strategy {run.strategy_id!r}: {exc}") from exc
@@ -674,6 +680,8 @@ def _strategy_run(
         dividends=requirements.dividends,
         macro=requirements.macro,
         signal_inputs=requirements.signal_inputs,
+        session_bars_from=requirements.session_bars_from,
+        after_close_fill=requirements.after_close_fill,
     )
 
 

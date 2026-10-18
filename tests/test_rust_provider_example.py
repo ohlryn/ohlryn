@@ -608,3 +608,89 @@ def test_portfolio_inputs_are_read_in_the_strategy_calendar(installed, tmp_path,
     opens = pd.DatetimeIndex(read["frame"]["date"])
     assert len(opens)
     assert intervals_overlap_open(get_calendar("us_rth"), opens, timedelta(hours=1)).all()
+
+
+@pytest.mark.parametrize("fill", ["next_session_open", "immediate"])
+def test_session_candles_of_a_24_hour_market_run_alike_on_both_engines(installed, tmp_path, fill):
+    # The perp trades around the clock in 30-minute candles. The strategy
+    # reads one candle per NYSE session built from them and decides on each at
+    # the close: it fills at the next session's open, or at the close itself.
+    # A session missing a source candle has no candle and is reported.
+    import shutil
+
+    import pandas as pd
+
+    from ohlryn.calendar import get_calendar, is_order_eligible, session_bounds
+
+    data = tmp_path / "data"
+    shutil.copytree(DATA, data)
+    rng = np.random.default_rng(7)
+    halves = pd.date_range("2026-01-01", "2026-06-29 23:30", freq="30min", tz="UTC")
+    closes = 43.31 * np.exp(np.cumsum(rng.normal(0.0, 0.004, len(halves))))
+    opens = np.concatenate([[43.31], closes[:-1]])
+    spread = np.abs(rng.normal(0.0, 0.002, len(halves)))
+    frame = pd.DataFrame(
+        {
+            "date": halves,
+            "open": opens,
+            "high": np.maximum(opens, closes) * (1 + spread),
+            "low": np.minimum(opens, closes) * (1 - spread),
+            "close": closes,
+            "volume": 1000.0,
+        }
+    )
+    gap = pd.Timestamp("2026-03-12T15:00Z")
+    frame[frame["date"] != gap].reset_index(drop=True).to_feather(
+        data / "demo-venue/futures/DEMOPERP_USDT_USDT-30m-futures.feather"
+    )
+    document = _document()
+    document["strategies"] = [
+        {
+            **_PERP,
+            "id": "perp-session",
+            "timeframe": "1d",
+            "calendar": "nyse_rth",
+            "session_bars_from": "30m",
+            "after_close_fill": fill,
+            "required_history_bars": 20,
+            "strategy_params": {"fast": 3, "slow": 10, "stake_amount": 3000.0},
+        }
+    ]
+
+    def run(engine):
+        return run_backtest(
+            load_backtest_spec(json.dumps(document)),
+            config_root=EXAMPLE,
+            data_dir=data,
+            output_root=tmp_path / engine,
+            engine=engine,
+            run_id="parity",
+            created_at=CREATED,
+        ).artifact
+
+    python, native = run("python"), run("rust")
+    for name in ("trades", "equity", "orders", "costs", "liquidations"):
+        actual = getattr(native, name).records
+        expected = getattr(python, name).records
+        assert len(actual) == len(expected), name
+        for left, right in zip(actual, expected, strict=True):
+            assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8), name
+    for artifact in (python, native):
+        assert artifact.manifest.missing_sessions == {"DEMOPERP/USDT:USDT": ("2026-03-12",)}
+    # Every half hour marks the perp; fills land at session opens, or at closes.
+    marks = pd.DatetimeIndex([record["timestamp"] for record in python.equity.records])
+    steps = pd.Series(marks[1:] - marks[:-1], index=marks[1:])
+    assert set(steps.drop(gap + pd.Timedelta(minutes=30))) == {pd.Timedelta(minutes=30)}
+    nyse = get_calendar("nyse_rth")
+    fills = [
+        datetime.fromisoformat(order["timestamp"].replace("Z", "+00:00"))
+        for order in python.orders.records
+    ][:-1]
+    assert fills
+    for moment in fills:
+        bounds = session_bounds(nyse, moment.astimezone(nyse.timezone).date())
+        if fill == "immediate":
+            assert bounds is not None and moment == bounds.closes_at
+            assert not is_order_eligible(nyse, moment)
+        else:
+            assert bounds is not None and moment == bounds.opens_at

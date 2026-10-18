@@ -73,6 +73,14 @@ struct Entry {
     /// price the instrument; the strategy neither reads nor decides on them.
     #[serde(default)]
     session_bars: HashMap<String, Vec<[i64; 2]>>,
+    /// The finer timeframe the base candles were built from, one per session.
+    /// Its candles arrive in the informative slot and price the instrument;
+    /// the strategy does not read them.
+    #[serde(default)]
+    session_bars_from: Option<String>,
+    /// Per instrument, `[instant, price]` fill rows after the calendar's close.
+    #[serde(default)]
+    after_close_fills: HashMap<String, Vec<(i64, f64)>>,
 }
 
 fn held_locally() -> bool {
@@ -533,26 +541,61 @@ fn session_frame(
     }
     let kept = base.within(runs);
     if let Some(markets) = markets {
-        let key = (pair.to_string(), timeframe.to_string());
-        match markets.get(&key) {
-            Some(known)
-                if known.timestamps != base.timestamps
-                    || known.open != base.open
-                    || known.high != base.high
-                    || known.low != base.low
-                    || known.close != base.close =>
-            {
-                return Err(Error::input(format!(
-                    "conflicting {timeframe} market candles for {pair}"
-                )));
-            }
-            Some(_) => {}
-            None => {
-                markets.insert(key, base);
-            }
-        }
+        record_market(markets, pair, timeframe, base)?;
     }
     Ok(kept)
+}
+
+/// The finer candles session candles were built from, taken out of the
+/// informative slot they travel in: the instrument's market candles, recorded
+/// in `markets` under their own timeframe.
+fn session_source(
+    supplied: &mut BTreeMap<String, Candles>,
+    source: Option<&str>,
+    pair: &str,
+    markets: Option<&mut MarketFrames>,
+) -> Result<Option<Vec<u8>>> {
+    let Some(source) = source else {
+        return Ok(None);
+    };
+    let market = supplied
+        .remove(source)
+        .ok_or_else(|| Error::input(format!("no {source} candles for {pair}")))?
+        .into_frame()?;
+    let digest = frame_digest(&market);
+    if let Some(markets) = markets {
+        record_market(markets, pair, source, market)?;
+    }
+    Ok(Some(digest))
+}
+
+/// Record an instrument's market candles at one timeframe; every strategy that
+/// sends them must send the same candles.
+fn record_market(
+    markets: &mut MarketFrames,
+    pair: &str,
+    timeframe: &str,
+    frame: DataFrame,
+) -> Result<()> {
+    let key = (pair.to_string(), timeframe.to_string());
+    match markets.get(&key) {
+        Some(known)
+            if known.timestamps != frame.timestamps
+                || known.open != frame.open
+                || known.high != frame.high
+                || known.low != frame.low
+                || known.close != frame.close =>
+        {
+            Err(Error::input(format!(
+                "conflicting {timeframe} market candles for {pair}"
+            )))
+        }
+        Some(_) => Ok(()),
+        None => {
+            markets.insert(key, frame);
+            Ok(())
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -562,6 +605,7 @@ fn prepare_raw(
     configured: &[String],
     declared: &[&str],
     bars: &HashMap<String, Vec<[i64; 2]>>,
+    source: Option<&str>,
     mut markets: Option<&mut MarketFrames>,
     mut candles: HashMap<String, EntryCandles>,
     mut series: HashMap<String, BTreeMap<String, Series>>,
@@ -590,6 +634,10 @@ fn prepare_raw(
         input_hash.update(frame_digest(&base));
         let mut informative = BTreeMap::new();
         let mut supplied = input.informative;
+        if let Some(digest) = session_source(&mut supplied, source, pair, markets.as_deref_mut())? {
+            input_hash.update(b"session-source\0");
+            input_hash.update(digest);
+        }
         let resampled = strategy.resampled_informative_timeframes();
         let mut timeframes = configured.to_vec();
         for tf in &resampled {
@@ -687,8 +735,13 @@ fn strategy_configs(run: &ResolvedRun) -> Vec<StrategyConfig> {
         .collect()
 }
 
-/// The entry's calendar and protection placement, when it has a calendar.
+/// The entry's calendar, protection placement, session candles and fills after
+/// the close.
 fn with_calendar(config: StrategyConfig, entry: &Entry) -> StrategyConfig {
+    let config = config.with_session_fills(
+        entry.session_bars_from.clone(),
+        entry.after_close_fills.clone(),
+    );
     match &entry.calendar {
         Some(calendar) => {
             config.with_calendar(calendar.clone(), entry.watched_stop, entry.watched_target)
@@ -823,6 +876,7 @@ pub fn analyze_resolved(
             &run.entries[index].informative_timeframes,
             declared,
             &run.entries[index].session_bars,
+            run.entries[index].session_bars_from.as_deref(),
             None,
             candles,
             std::mem::take(&mut series[index]),
@@ -931,6 +985,7 @@ pub fn run_resolved_with_charts(
             &run.entries[si].informative_timeframes,
             declared_series[si],
             &run.entries[si].session_bars,
+            run.entries[si].session_bars_from.as_deref(),
             markets.as_mut(),
             candles,
             std::mem::take(&mut series[si]),
@@ -1127,6 +1182,12 @@ pub fn run_resolved_variants(
             series.remove(pair).unwrap_or_default(),
         )?;
         let mut supplied = input.informative;
+        session_source(
+            &mut supplied,
+            entry.session_bars_from.as_deref(),
+            pair,
+            markets.as_mut(),
+        )?;
         let mut informative = BTreeMap::new();
         for tf in &informative_timeframes {
             let inf = supplied

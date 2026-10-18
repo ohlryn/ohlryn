@@ -14,6 +14,8 @@ import numpy as np
 import pandas as pd
 
 _SIGNAL_COLS = ("enter_long", "enter_short", "exit_long", "exit_short")
+#: The runtime-frame column marking a fill row added after a calendar's close.
+AFTER_CLOSE = "_after_close"
 
 Key = tuple[str, str]  # (pair, strategy_id)
 IndicatorKey = tuple[str, str, tuple]  # (strategy_id, pair, set_key)
@@ -45,6 +47,10 @@ class CandleCache:
     # Index of the previous valid step -- int32[n_steps], -1 when there is none
     prev_valid: dict[Key, np.ndarray] = field(default_factory=dict)
 
+    # Whether the step is a fill after its calendar closed -- bool[n_steps]
+    # (``after_close_fill: immediate``), where the strategy acts anyway.
+    after_close: dict[Key, np.ndarray] = field(default_factory=dict)
+
     # Indicator variants a parameter schedule switches between:
     # ind_key -> {column: array}
     indicator_cache: dict[IndicatorKey, dict[str, np.ndarray]] = field(default_factory=dict)
@@ -62,6 +68,7 @@ class CandleCache:
         self.enter_tag[key] = ind["enter_tag"]
         self.valid[key] = ind["valid"]
         self.prev_valid[key] = ind["prev_valid"]
+        self.after_close[key] = ind["after_close"]
 
 
 def _convert_df(
@@ -80,6 +87,7 @@ def _convert_df(
             "enter_tag": np.empty(n_steps, dtype=object),
             "valid": np.zeros(n_steps, dtype=bool),
             "prev_valid": np.full(n_steps, -1, dtype=np.int32),
+            "after_close": np.zeros(n_steps, dtype=bool),
         }
 
     reindexed = df.reindex(timestamps)
@@ -122,6 +130,11 @@ def _convert_df(
 
     arrays["valid"] = valid_mask
     arrays["prev_valid"] = prev_valid
+    arrays["after_close"] = (
+        reindexed[AFTER_CLOSE].fillna(False).to_numpy(dtype=bool)
+        if AFTER_CLOSE in reindexed.columns
+        else np.zeros(n_steps, dtype=bool)
+    )
 
     return arrays
 
@@ -154,6 +167,7 @@ def build_candle_cache(
         cache.enter_tag[key] = arrays["enter_tag"]
         cache.valid[key] = arrays["valid"]
         cache.prev_valid[key] = arrays["prev_valid"]
+        cache.after_close[key] = arrays["after_close"]
 
     if indicator_dfs:
         for ind_key, df in indicator_dfs.items():
@@ -162,4 +176,4 @@ def build_candle_cache(
     return cache
 
 
-__all__ = ["CandleCache", "build_candle_cache"]
+__all__ = ["AFTER_CLOSE", "CandleCache", "build_candle_cache"]

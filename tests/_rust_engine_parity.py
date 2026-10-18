@@ -41,16 +41,20 @@ import random
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import pandas as pd
 
 from ohlryn.backtest.engine import Backtester, StrategyRun
+from ohlryn.backtest.engine.candle_cache import AFTER_CLOSE
 from ohlryn.backtest.engine.data import HistoricalDataSource, strategy_calendar_frame
+from ohlryn.backtest.engine.loop import _after_close_fills, _runtime_candle_frame
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.positions import _proportional_component
 from ohlryn.backtest.engine.sessions import instant_runs, order_windows
 from ohlryn.backtest.spec import CostModelSpec, FundingCostSpec, InstrumentSpec, InstrumentType
+from ohlryn.calendar import get_calendar
+from ohlryn.data.pipeline import session_candles
 from ohlryn.models.trade import (
     GridEntry,
     PositionSide,
@@ -83,6 +87,7 @@ _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _TIMEFRAME = "1h"
 _TIMEFRAME_STEPS = {
     "15m": timedelta(minutes=15),
+    "30m": timedelta(minutes=30),
     "1h": timedelta(hours=1),
     "2h": timedelta(hours=2),
     "4h": timedelta(hours=4),
@@ -173,6 +178,9 @@ class StrategyRules:
     # Longs enter only while the informative candle merged onto the candle rose
     # (its close over its open), shorts only while it fell.
     informative: str | None = None
+    # The stake scales by the close over the open of the last candle the
+    # strategy sees closed when it enters -- read through its data view.
+    stake_by_bar: bool = False
 
 
 @dataclass(frozen=True)
@@ -228,6 +236,10 @@ class Run:
     calendar: str | None = None
     stop_loss_placement: str = "local"
     take_profit_placement: str = "local"
+    # When a decision on a session's last candle fills.
+    after_close_fill: str = "next_session_open"
+    # The finer timeframe its daily candles are built from, one per session.
+    session_bars_from: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1083,6 +1095,101 @@ SCENARIOS += (
             ),
         ),
     ),
+    # CME closes 22:00-23:00 UTC each weekday and from Friday 22:00 to Sunday
+    # 23:00. A decision on the last hour before a close fills at the close on
+    # the perpetual's own candle, and the next session's first candle does
+    # not act on it again; the strategy beside it waits for the reopening.
+    Scenario(
+        name="fills_after_the_close",
+        description=(
+            "A cme_globex strategy filling decisions on a session's last candle at the "
+            "close, beside one filling them at the next session's open."
+        ),
+        rules=_session_rules,
+        pairs=("AAA/USDT:USDT",),
+        candles=480,
+        seed=11,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.3,
+        runs=(
+            Run(
+                "close",
+                "1h",
+                ("AAA/USDT:USDT",),
+                _session_rules,
+                capital_weight=0.5,
+                calendar="cme_globex",
+                after_close_fill="immediate",
+            ),
+            Run(
+                "open",
+                "1h",
+                ("AAA/USDT:USDT",),
+                replace(_session_rules, stop_fraction=0.03),
+                capital_weight=0.5,
+                calendar="cme_globex",
+            ),
+        ),
+    ),
+    # Daily candles built per NYSE session from the perpetual's half hours,
+    # which mark it around the clock. A session candle executes at its open,
+    # where its own range is not known yet: a stop or target is judged on the
+    # half hours. One pair fills at the next session's open, the other at
+    # the close. New Year's Day and Martin Luther King Jr. Day have no session.
+    Scenario(
+        name="session_candles_from_half_hours",
+        description=(
+            "nyse_rth session candles of perpetuals built from 30m candles, filled at the "
+            "next session's open and at the close."
+        ),
+        rules=_session_rules,
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=1440,
+        seed=13,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.3,
+        base_timeframe="30m",
+        runs=(
+            Run(
+                "open",
+                "1d",
+                ("AAA/USDT:USDT",),
+                replace(
+                    _session_rules, stop_fraction=0.02, take_profit_fraction=0.02, stake_by_bar=True
+                ),
+                capital_weight=0.4,
+                calendar="nyse_rth",
+                session_bars_from="30m",
+            ),
+            Run(
+                "close",
+                "1d",
+                ("BBB/USDT:USDT",),
+                replace(
+                    _session_rules, stop_fraction=0.02, take_profit_fraction=0.02, stake_by_bar=True
+                ),
+                capital_weight=0.4,
+                calendar="nyse_rth",
+                session_bars_from="30m",
+                after_close_fill="immediate",
+            ),
+            # Beside a session strategy, an hourly one on the same perpetual:
+            # the half hours still price it first.
+            Run(
+                "hourly",
+                "1h",
+                ("BBB/USDT:USDT",),
+                replace(_session_rules, signal_lag=0),
+                capital_weight=0.2,
+            ),
+        ),
+    ),
     Scenario(
         name="market_closed_outside_its_session",
         description=(
@@ -1334,9 +1441,15 @@ def build_inputs(scenario: Scenario) -> tuple[dict, dict]:
     candles: dict[str, dict[str, dict[str, list]]] = {}
     for run in runs:
         for pair in run.pairs:
-            candles.setdefault(run.timeframe, {})[pair] = aggregate(
-                base[pair], scenario.base_timeframe, run.timeframe
+            candles.setdefault(run.timeframe, {})[pair] = (
+                _session_columns(base[pair], run)
+                if run.session_bars_from is not None
+                else aggregate(base[pair], scenario.base_timeframe, run.timeframe)
             )
+            if run.session_bars_from is not None:
+                candles.setdefault(run.session_bars_from, {})[pair] = aggregate(
+                    base[pair], scenario.base_timeframe, run.session_bars_from
+                )
             if run.rules.informative is not None:
                 candles.setdefault(run.rules.informative, {})[pair] = aggregate(
                     base[pair], scenario.base_timeframe, run.rules.informative
@@ -1389,6 +1502,21 @@ def build_inputs(scenario: Scenario) -> tuple[dict, dict]:
                     signals[run.strategy_id][pair], held_at // steps_per_candle, "enter_long"
                 )
     return candles, signals
+
+
+def _session_columns(columns: dict[str, list], run: Run) -> dict[str, list]:
+    """A run's session candles, built from its finer candles as its data view builds them."""
+
+    frame = pd.DataFrame(
+        {"date": _datetimes(columns["date"]), **{n: columns[n] for n in _CANDLE_COLUMNS[1:]}}
+    )
+    built, _missing = session_candles(
+        frame, _TIMEFRAME_STEPS[cast(str, run.session_bars_from)], get_calendar("nyse_rth")
+    )
+    return {
+        "date": [int(at.timestamp() * 1000) for at in built["date"]],
+        **{name: built[name].tolist() for name in _CANDLE_COLUMNS[1:]},
+    }
 
 
 def _datetimes(milliseconds: list[int]) -> pd.DatetimeIndex:
@@ -1457,7 +1585,11 @@ def _parity_strategy(
             return rows
 
         async def custom_stake_amount(self, current_time, pair, current_rate, side):
-            return self.get_capital() * self.stake_fraction
+            stake = self.get_capital() * self.stake_fraction
+            if rules.stake_by_bar:
+                bar = self.dp.get_latest_bar(pair, timeframe, current_time)
+                stake *= bar["close"] / bar["open"]
+            return stake
 
         async def custom_stop_loss(self, current_time, trade, current_rate, side, context):
             sign = 1.0 if side == PositionSide.LONG else -1.0
@@ -1678,6 +1810,8 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
                 calendar=run.calendar,
                 stop_loss_placement=run.stop_loss_placement,
                 take_profit_placement=run.take_profit_placement,
+                after_close_fill=run.after_close_fill,
+                session_bars_from=run.session_bars_from,
             )
             for run in runs
         ],
@@ -1761,7 +1895,7 @@ def _sessions(scenario, candles, funding) -> dict[str, Any]:
     calendars = {run.calendar for run in scenario.strategy_runs() if run.calendar is not None}
     bars: dict[str, dict[str, list[list[int]]]] = {}
     for run in scenario.strategy_runs():
-        if run.calendar is None:
+        if run.calendar is None or run.session_bars_from is not None:
             continue
         for pair in run.pairs:
             dates = candles[run.timeframe][pair]["date"]
@@ -1772,11 +1906,63 @@ def _sessions(scenario, candles, funding) -> dict[str, Any]:
                 bars.setdefault(run.strategy_id, {})[pair] = instant_runs(
                     dates, (stamp in kept for stamp in dates)
                 )
+    # Fill rows after the close, from the loop's own function: each pair is
+    # priced on its finest candles.
+    fills: dict[str, dict[str, list[list[float]]]] = {}
+    for run in scenario.strategy_runs():
+        if run.after_close_fill != "immediate":
+            continue
+        for pair in run.pairs:
+            finest = min(
+                (
+                    other.session_bars_from or other.timeframe
+                    for other in scenario.strategy_runs()
+                    if pair in other.pairs
+                ),
+                key=lambda timeframe: _TIMEFRAME_STEPS[timeframe],
+            )
+            kept = (
+                None
+                if run.session_bars_from is not None
+                else _kept_dates(
+                    candles[run.timeframe][pair], run.calendar, pairs[pair], run.timeframe
+                )
+            )
+            filled = _after_close_fills(
+                _runtime_candle_frame(
+                    _frame(candles[run.timeframe][pair], kept),
+                    pair,
+                    run.timeframe,
+                    {pair: (MarketType.CRYPTO, _VENUE)},
+                    session_bars=run.session_bars_from is not None,
+                ),
+                market=_frame(candles[finest][pair], None),
+                calendar=get_calendar(run.calendar or pairs[pair]),
+                timeframe=run.timeframe,
+            )
+            rows = filled[filled[AFTER_CLOSE]] if AFTER_CLOSE in filled.columns else filled[:0]
+            fills.setdefault(run.strategy_id, {})[pair] = [
+                [int(at.timestamp() * 1000), float(price)]
+                for at, price in zip(rows["date"], rows["open"], strict=True)
+            ]
     return {
         "pairs": pairs,
         "windows": order_windows({*pairs.values(), *calendars}, instants),
         "bars": bars,
+        "fills": fills,
     }
+
+
+def _frame(columns, kept: set[int] | None) -> pd.DataFrame:
+    """A pair's candles as the loop holds them, only those ``kept`` when given."""
+
+    frame = pd.DataFrame(
+        {"date": _datetimes(columns["date"]), **{n: columns[n] for n in _CANDLE_COLUMNS[1:]}}
+    )
+    if kept is not None:
+        frame = frame[[int(at.timestamp() * 1000) in kept for at in frame["date"]]]
+    frame.index = pd.DatetimeIndex(frame["date"])
+    return frame
 
 
 def run_scenario(scenario: Scenario) -> dict[str, Any]:
@@ -1846,6 +2032,8 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
                             "watched_stop": run.stop_loss_placement == "local",
                             "watched_target": run.take_profit_placement == "local",
                             "session_bars": sessions["bars"].get(run.strategy_id, {}),
+                            "after_close_fills": sessions["fills"].get(run.strategy_id, {}),
+                            "session_bars_from": run.session_bars_from,
                         }
                         if run.calendar is not None
                         else {}
@@ -1895,6 +2083,7 @@ def _rules(rules: StrategyRules) -> dict[str, Any]:
         "grid_fractions": list(rules.grid_fractions),
         "grid_stake": rules.grid_stake,
         "informative": rules.informative,
+        **({"stake_by_bar": True} if rules.stake_by_bar else {}),
     }
 
 

@@ -109,6 +109,15 @@ pub struct StrategyConfig {
     /// takes orders; one resting at the venue fills on any market candle.
     pub watched_stop: bool,
     pub watched_target: bool,
+    /// The finer timeframe its candles are built from, one per exchange session
+    /// (canonical `session_bars_from`). Those finer candles are its
+    /// instrument's market candles; a session candle executes at its session's
+    /// open, when its own range is not known yet, so it reads its open as its
+    /// low and high.
+    pub session_bars_from: Option<String>,
+    /// Per pair, the `(instant, price)` fill rows after its calendar's close
+    /// (canonical `_after_close_fills`), where it acts on the candle that closed.
+    pub after_close_fills: HashMap<String, Vec<(i64, f64)>>,
 }
 
 impl StrategyConfig {
@@ -136,7 +145,20 @@ impl StrategyConfig {
             calendar: None,
             watched_stop: true,
             watched_target: true,
+            session_bars_from: None,
+            after_close_fills: HashMap::new(),
         }
+    }
+
+    /// Candles built one per exchange session, and the fill rows after a close.
+    pub fn with_session_fills(
+        mut self,
+        session_bars_from: Option<String>,
+        after_close_fills: HashMap<String, Vec<(i64, f64)>>,
+    ) -> Self {
+        self.session_bars_from = session_bars_from;
+        self.after_close_fills = after_close_fills;
+        self
     }
 
     /// Decides only while `calendar` takes orders; `watched_stop` and
@@ -809,10 +831,17 @@ impl Backtester {
                 sessions
                     .validate(strategies.iter().filter_map(|(_, entry)| entry.calendar.clone()))
                     .map_err(invalid)?;
-                for (_, entry) in strategies {
+                for (si, (_, entry)) in strategies.iter().enumerate() {
                     for pair in &entry.pairs {
                         if !sessions.pairs.contains_key(pair) {
                             return Err(invalid(format!("no market calendar for {pair}")));
+                        }
+                        if let Some(source) = &entry.session_bars_from {
+                            if all_dataframes[si].contains_key(pair)
+                                && !self.market_frames.contains_key(&(pair.clone(), source.clone()))
+                            {
+                                return Err(invalid(format!("no {source} market candles for {pair}")));
+                            }
                         }
                     }
                 }
@@ -930,7 +959,7 @@ impl Backtester {
         let mut cache = CandleCache::new();
         for (si, (_, entry)) in strategies.iter().enumerate() {
             let dfs = &all_dataframes[si];
-            self.build_cache_for_strategy(&mut cache, dfs, &entry.pairs, &entry.strategy_id, &common_timestamps);
+            self.build_cache_for_strategy(&mut cache, dfs, entry, &common_timestamps);
         }
 
         // The last valid candle index for each cache_idx (used to judge true data end,
@@ -969,12 +998,15 @@ impl Backtester {
         // step — canonical `market_keys_by_pair`, sorted by duration. A coarse
         // strategy's own candle spans later fine steps, so pricing a fine step
         // from it would read prices that have not happened yet.
-        let strategy_minutes: Vec<i64> = strategies
+        // A session-candle strategy's market candles are the finer ones its
+        // candles are built from.
+        let market_timeframes: Vec<&str> = strategies
             .iter()
             .map(|(_, entry)| {
-                data::timeframe_to_minutes(
-                    entry.timeframe.as_deref().unwrap_or(&self.config.timeframe),
-                )
+                entry
+                    .session_bars_from
+                    .as_deref()
+                    .unwrap_or_else(|| entry.timeframe.as_deref().unwrap_or(&self.config.timeframe))
             })
             .collect();
         // A strategy's own candles price its instrument, unless its calendar
@@ -983,14 +1015,14 @@ impl Backtester {
         for (global_pi, candidates) in global_pair_strategies.iter().enumerate() {
             let pair = &all_pairs_ordered[global_pi];
             let mut sorted = candidates.clone();
-            sorted.sort_by_key(|&(si, _)| strategy_minutes[si]);
+            sorted.sort_by_key(|&(si, _)| data::timeframe_to_minutes(market_timeframes[si]));
             for (si, local_pi) in sorted {
-                let timeframe = strategies[si].1.timeframe.as_deref().unwrap_or(&self.config.timeframe);
+                let timeframe = market_timeframes[si];
                 let cache_idx = match self.market_frames.get(&(pair.clone(), timeframe.to_string())) {
                     Some(df) => {
                         let key = format!("__market__:{timeframe}");
                         if cache.get_index(pair, &key).is_none() {
-                            self.add_cache_key(&mut cache, pair, df, &key, &common_timestamps);
+                            self.add_cache_key(&mut cache, pair, df, &key, &common_timestamps, false);
                         }
                         cache.get_index(pair, &key).expect("just added")
                     }
@@ -1501,7 +1533,9 @@ impl Backtester {
                     }
                     // A strategy decides on its own candle only where the
                     // market takes orders and its calendar does.
-                    if market_cache[global_pi].is_none() || !strategy_open[si] {
+                    if market_cache[global_pi].is_none()
+                        || !(strategy_open[si] || cache.after_close[cache_idx][ci])
+                    {
                         continue;
                     }
                     let prev_i = cache.prev_valid[cache_idx][ci];
@@ -2522,15 +2556,23 @@ impl Backtester {
         &self,
         cache: &mut CandleCache,
         dataframes: &HashMap<String, DataFrame>,
-        pairs: &[String],
-        strategy_id: &str,
+        entry: &StrategyConfig,
         common_timestamps: &[i64],
     ) {
-        for pair in pairs {
+        for pair in &entry.pairs {
             let Some(df) = dataframes.get(pair) else {
                 continue; // Skip pairs with no data (same as Python)
             };
-            self.add_cache_key(cache, pair, df, strategy_id, common_timestamps);
+            self.add_cache_key(cache, pair, df, &entry.strategy_id, common_timestamps, entry.session_bars_from.is_some());
+            if let Some(fills) = entry.after_close_fills.get(pair) {
+                // A fill row off the run's timeline is one the canonical cache drops too.
+                let steps: Vec<(usize, f64)> = fills
+                    .iter()
+                    .filter_map(|&(at, price)| common_timestamps.binary_search(&at).ok().map(|step| (step, price)))
+                    .collect();
+                let idx = cache.get_index(pair, &entry.strategy_id).expect("just added");
+                cache.add_after_close_fills(idx, &steps);
+            }
         }
     }
 
@@ -2542,6 +2584,7 @@ impl Backtester {
         df: &DataFrame,
         key: &str,
         common_timestamps: &[i64],
+        opening_range: bool,
     ) {
         let n = common_timestamps.len();
         let mut open = vec![0.0f64; n];
@@ -2572,7 +2615,7 @@ impl Backtester {
                 open[ci] = df.open[di];
                 high[ci] = df.high[di];
                 low[ci] = df.low[di];
-                if self.daily_candles.contains_key(pair) {
+                if opening_range || self.daily_candles.contains_key(pair) {
                     high[ci] = open[ci];
                     low[ci] = open[ci];
                 }

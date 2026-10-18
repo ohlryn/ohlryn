@@ -543,3 +543,54 @@ def test_a_calendar_open_at_some_decision_is_accepted(calendar_id, timeframe, st
     from ohlryn.calendar import require_order_eligible_decisions
 
     require_order_eligible_decisions(get_calendar(calendar_id), timeframe, stock=stock)
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "timeframe", "stock", "source", "fill", "message"),
+    [
+        ("nyse_rth", "1d", True, "30m", "next_session_open", "already are its exchange sessions"),
+        ("nyse_rth", "4h", False, "30m", "next_session_open", "timeframe must be 1d"),
+        ("us_rth", "1d", False, "30m", "next_session_open", "needs nyse_rth"),
+        ("nyse_rth", "1d", False, "1h", "next_session_open", "split the NYSE session at 09:30"),
+        # 13:00, an early close, is the only edge a 2h grid misses.
+        ("nyse_rth", "1d", False, "4h", "next_session_open", "split the NYSE session at"),
+        ("nyse_rth", "1d", True, None, "immediate", "until its next session opens"),
+        ("nyse_rth", "1d", False, None, "next_session_open", "declare session_bars_from"),
+    ],
+)
+def test_session_execution_the_calendar_cannot_give_is_refused(
+    calendar_id, timeframe, stock, source, fill, message
+) -> None:
+    from ohlryn.calendar import require_session_execution
+
+    with pytest.raises(ValueError, match=message):
+        require_session_execution(
+            get_calendar(calendar_id),
+            timeframe,
+            stock=stock,
+            session_bars_from=source,
+            after_close_fill=fill,
+        )
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "timeframe", "stock", "source", "fill"),
+    [
+        ("nyse_rth", "1d", False, "30m", "immediate"),
+        ("nyse_rth", "1d", False, "5m", "next_session_open"),
+        ("cme_globex", "15m", False, None, "immediate"),
+        ("nyse_rth", "1d", True, None, "next_session_open"),
+    ],
+)
+def test_session_execution_the_calendar_can_give_is_accepted(
+    calendar_id, timeframe, stock, source, fill
+) -> None:
+    from ohlryn.calendar import require_session_execution
+
+    require_session_execution(
+        get_calendar(calendar_id),
+        timeframe,
+        stock=stock,
+        session_bars_from=source,
+        after_close_fill=fill,
+    )

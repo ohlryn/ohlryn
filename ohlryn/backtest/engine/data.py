@@ -11,14 +11,14 @@ from __future__ import annotations
 import logging
 import weakref
 from collections.abc import Iterator, Mapping, MutableMapping
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 
 import numpy as np
 import pandas as pd
 
-from ohlryn.backtest.candle_adapter import filter_calendar_overlaps
+from ohlryn.backtest.candle_adapter import filter_calendar_overlaps, session_candles
 from ohlryn.backtest.data_paths import (
     _DERIVATIVE_SERIES_DIR,
     _pair_to_filename,
@@ -1144,9 +1144,19 @@ class StrategyDataProxy:
         dividends: tuple[str, ...] = (),
         macro: tuple[str, ...] = (),
         signal_inputs: tuple[SignalCandles, ...] = (),
+        session_bars_from: str | None = None,
     ) -> None:
         self._delegate = delegate
         self._source = source
+        # The finer candles this strategy's primary candles are built from,
+        # one per session of its calendar, and the sessions each instrument's
+        # source left incomplete -- which therefore have no candle.
+        self._session_bars = (
+            None
+            if session_bars_from is None or not timeframes
+            else (timeframes[0], session_bars_from)
+        )
+        self.missing_sessions: dict[str, list[date]] = {}
         self._macro = frozenset(macro)
         # Each signal input symbol's declaration: where its dividends are read.
         self._signal_inputs = {
@@ -1167,6 +1177,12 @@ class StrategyDataProxy:
             timeframes=timeframes,
             signal_inputs=signal_inputs,
             signal_reader=getattr(delegate, "signal_candles", None),
+            # A session candle is known at its session's close.
+            session_calendars=(
+                {}
+                if self._session_bars is None or self._calendar is None
+                else {self._session_bars[0]: get_calendar(self._calendar)}
+            ),
         )
         self._raw_keys: set[tuple[str, str]] = set()
         self._resume_windows: dict[tuple[str, str], tuple[datetime, int]] = {}
@@ -1245,8 +1261,20 @@ class StrategyDataProxy:
         # and that frame is not done again. Anything else -- a frame this proxy
         # reshapes for its own calendar, or one a loader stood in for the
         # source's returned -- is normalized and validated here.
-        dataframe, trusted = load_canonical_ohlcv(self._delegate, pair, timeframe)
-        if self._calendar is not None:
+        sessions = self._session_bars is not None and timeframe == self._session_bars[0]
+        if sessions:
+            assert self._session_bars is not None
+            source, _trusted = load_canonical_ohlcv(self._delegate, pair, self._session_bars[1])
+            built, missing = session_candles(
+                normalize_ohlcv_dates_for_calendar(source.copy()),
+                parse_timeframe(self._session_bars[1]),
+                get_calendar(cast(str, self._calendar)),
+            )
+            self.missing_sessions[pair] = missing
+            dataframe, trusted = _canonical_raw_frame(built), True
+        else:
+            dataframe, trusted = load_canonical_ohlcv(self._delegate, pair, timeframe)
+        if self._calendar is not None and not sessions:
             narrowed = strategy_calendar_frame(
                 dataframe,
                 self._calendar,

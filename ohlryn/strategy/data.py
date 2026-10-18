@@ -12,6 +12,7 @@ import pandas as pd
 from pandas.api.types import is_bool_dtype, is_numeric_dtype
 
 from ohlryn._validation import require_utc_datetime
+from ohlryn.calendar import TradingCalendar, session_close
 from ohlryn.data.candles import CandleFrame
 from ohlryn.data.frames import (
     STRATEGY_CANDLE_COLUMNS,
@@ -37,11 +38,17 @@ class _AnalyzedSnapshot:
     buffers they live and die with this snapshot.
     """
 
-    __slots__ = ("_columns", "_open_times", "duration", "frame")
+    __slots__ = ("_columns", "_open_times", "closes", "duration", "frame")
 
-    def __init__(self, frame: pd.DataFrame, duration: timedelta) -> None:
+    def __init__(
+        self, frame: pd.DataFrame, duration: timedelta, closes: np.ndarray | None = None
+    ) -> None:
         self.frame = frame
         self.duration = duration
+        # When each row's interval ends, in UTC microseconds, for a series whose
+        # candles are exchange sessions; None when each ends ``duration`` after
+        # it opens.
+        self.closes = closes
         self._columns: tuple[Mapping[str, int], tuple[Any, ...]] | None = None
         self._open_times: tuple[np.ndarray, str, int] | None = None
 
@@ -206,9 +213,14 @@ class StrategyDataView:
         auxiliary: AuxiliaryReads | None = None,
         signal_inputs: tuple[SignalCandles, ...] = (),
         signal_reader: SignalCandleReader | None = None,
+        session_calendars: Mapping[str, TradingCalendar] | None = None,
     ) -> None:
         self._reader = reader
         self._clock = clock
+        # Timeframes whose candles are the sessions of a calendar: each closes
+        # at its session's close -- an early one included -- rather than a
+        # fixed duration after it opens.
+        self._session_calendars = dict(session_calendars or {})
         # The dividends and macro series the strategy declared, read from the
         # run's store. Absent, a strategy that reads them is told so.
         self._auxiliary = auxiliary
@@ -400,8 +412,12 @@ class StrategyDataView:
                 "strategy data clock",
             )
         )
-        latest_complete_open = cutoff - pd.Timedelta(duration)
-        stop = _complete_prefix_stop(validated.index, latest_complete_open)
+        closes = self._session_closes(timeframe, validated.index)
+        stop = (
+            _complete_prefix_stop(validated.index, cutoff - pd.Timedelta(duration))
+            if closes is None
+            else _closed_stop(closes, cutoff.to_pydatetime())
+        )
         canonical = (
             validated.iloc[:stop].loc[:, STRATEGY_CANDLE_COLUMNS].copy(deep=False)
             if stop
@@ -428,7 +444,9 @@ class StrategyDataView:
             mismatch = _raw_candle_mismatch(validated, raw)
             if mismatch is not None:
                 raise ValueError(mismatch)
-        self._analyzed[key] = _AnalyzedSnapshot(validated, duration)
+        self._analyzed[key] = _AnalyzedSnapshot(
+            validated, duration, self._session_closes(timeframe, validated.index)
+        )
         # The remembered answer names the replaced snapshot and could never
         # match again; dropping it also stops it keeping that frame alive.
         self._latest_bars.pop(key, None)
@@ -477,10 +495,27 @@ class StrategyDataView:
         if visible is None:
             return empty_strategy_frame(), 0
         snapshot, stop = visible
-        opened = _visible_stop(
-            snapshot, require_utc_datetime(opened_by, "opened_by") + snapshot.duration
+        opened_by = require_utc_datetime(opened_by, "opened_by")
+        opened = (
+            _visible_stop(snapshot, opened_by + snapshot.duration)
+            if snapshot.closes is None
+            else int(snapshot.frame.index.searchsorted(pd.Timestamp(opened_by), side="right"))
         )
         return snapshot.frame, min(stop, opened)
+
+    def _session_closes(self, timeframe: str, opens: pd.DatetimeIndex) -> np.ndarray | None:
+        """When each candle of a session timeframe closes, in UTC microseconds."""
+
+        calendar = self._session_calendars.get(timeframe)
+        if calendar is None:
+            return None
+        return np.array(
+            [
+                (session_close(calendar, opened.to_pydatetime()) - _EPOCH) // _MICROSECOND
+                for opened in opens
+            ],
+            dtype=np.int64,
+        )
 
     def _visible_analyzed(
         self,
@@ -560,6 +595,8 @@ def _visible_stop(analyzed: _AnalyzedSnapshot, cutoff: datetime) -> int:
     everything, as the pandas fallback does.
     """
 
+    if analyzed.closes is not None:
+        return _closed_stop(analyzed.closes, cutoff)
     opens, unit, duration = analyzed.open_times()
     if not len(opens):
         return 0
@@ -577,6 +614,12 @@ def _visible_stop(analyzed: _AnalyzedSnapshot, cutoff: datetime) -> int:
     elif unit != "us":
         raise ValueError(f"analyzed index has unsupported datetime unit {unit!r}")
     return int(opens.searchsorted(through, side="right"))
+
+
+def _closed_stop(closes: np.ndarray, cutoff: datetime) -> int:
+    """How many rows whose intervals end at ``closes`` have closed at ``cutoff``."""
+
+    return int(closes.searchsorted((cutoff - _EPOCH) // _MICROSECOND, side="right"))
 
 
 __all__ = ["StrategyDataView"]

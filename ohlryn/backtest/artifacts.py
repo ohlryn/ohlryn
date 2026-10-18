@@ -171,6 +171,10 @@ class RunManifest:
     # what filling layers disagreed about, and how the bars were adjusted.
     # Omitted for a run that named no sources, which keeps it byte-identical.
     input_sources: Mapping[str, Any] = field(default_factory=dict, kw_only=True)
+    # The sessions an instrument's session candles were not built for, because
+    # the finer candles they come from were incomplete there: instrument id ->
+    # ISO session dates. Omitted when none were, which keeps a run byte-identical.
+    missing_sessions: Mapping[str, Sequence[str]] = field(default_factory=dict, kw_only=True)
     # Absence preserves the v1 built-in Python representation byte for byte.
     # External producers must name themselves; this field is content-hashed.
     backend: BackendIdentity | None = None
@@ -239,6 +243,14 @@ class RunManifest:
         input_sources = _freeze_json(self.input_sources, "run manifest input_sources")
         if not isinstance(input_sources, Mapping):
             raise SpecValidationError("run manifest input_sources must be an object")
+        missing_sessions = _freeze_json(self.missing_sessions, "run manifest missing_sessions")
+        if not isinstance(missing_sessions, Mapping) or any(
+            not isinstance(dates, tuple) or not all(isinstance(day, str) for day in dates)
+            for dates in missing_sessions.values()
+        ):
+            raise SpecValidationError(
+                "run manifest missing_sessions must map instruments to session dates"
+            )
         _validate_provenance_coverage(
             spec,
             strategy_fingerprints,
@@ -256,6 +268,7 @@ class RunManifest:
         object.__setattr__(self, "series_fingerprints", series_fingerprints)
         object.__setattr__(self, "price_inputs", price_inputs)
         object.__setattr__(self, "input_sources", input_sources)
+        object.__setattr__(self, "missing_sessions", missing_sessions)
         object.__setattr__(self, "spec_fingerprint", spec.fingerprint())
         # Asked of the spec once, here, and written into the artifact. The
         # reader used to reach into `spec.account.settlement_currency` for it,
@@ -428,6 +441,11 @@ class RunArtifact:
                 else {}
             ),
             **(
+                {"missing_sessions": _thaw_json(self.manifest.missing_sessions)}
+                if self.manifest.missing_sessions
+                else {}
+            ),
+            **(
                 {
                     "build_attestation": {
                         "capsule_digest": self.manifest.build_attestation.capsule_digest,
@@ -557,6 +575,7 @@ def _copy_manifest(value: RunManifest) -> RunManifest:
         series_fingerprints=value.series_fingerprints,
         price_inputs=value.price_inputs,
         input_sources=value.input_sources,
+        missing_sessions=value.missing_sessions,
         backend=value.backend,
         build_attestation=value.build_attestation,
     )

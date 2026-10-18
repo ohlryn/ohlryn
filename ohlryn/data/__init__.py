@@ -23,6 +23,7 @@ from ohlryn.data.pipeline import (
     filter_calendar_overlaps,
     filter_candles_by_calendar,
     reaggregate_candles,
+    session_candles,
 )
 from ohlryn.data.providers import (
     AsyncCandleSource,
@@ -78,6 +79,7 @@ __all__ = [
     "load_local_tabular_market_series",
     "parse_timeframe",
     "reaggregate_candles",
+    "session_candles",
     "to_strategy_frame",
     "validate_macro_series_frame",
     "validate_market_series_frame",

@@ -198,6 +198,8 @@
           "uniqueItems": true
         },
         "event_timing": {"const": "closed-candle-only"},
+        "session_bars_from": {"$ref": "#/$defs/timeframe"},
+        "after_close_fill": {"enum": ["next_session_open", "immediate"]},
         "dividends": {
           "type": "array",
           "items": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*$"},

@@ -22,8 +22,27 @@ pub struct CandleCache {
     pub prev_valid: Vec<Vec<i32>>,
     /// cache index -> original DataFrame row index mapping
     pub df_indices: Vec<Vec<Option<usize>>>,
+    /// Fill rows after a calendar's close (canonical `after_close`), where the
+    /// strategy acts although its calendar takes no orders.
+    pub after_close: Vec<Vec<bool>>,
     /// key -> index mapping (single String in "pair\0strategy_id" format)
     key_index: HashMap<String, usize>,
+}
+
+/// The previous valid step of each step. As in the canonical
+/// `candle_cache._convert_df`, index 0 is never visited as the "current candle",
+/// so it is excluded from the candidates — the first step has no earlier
+/// candle to read a signal from.
+fn previous_valid(valid: &[bool]) -> Vec<i32> {
+    let mut previous = vec![-1i32; valid.len()];
+    let mut last_valid: i32 = -1;
+    for i in 1..valid.len() {
+        previous[i] = last_valid;
+        if valid[i] {
+            last_valid = i as i32;
+        }
+    }
+    previous
 }
 
 /// Combine two strings into one for use as a HashMap key (single allocation).
@@ -51,6 +70,7 @@ impl CandleCache {
             valid: Vec::new(),
             prev_valid: Vec::new(),
             df_indices: Vec::new(),
+            after_close: Vec::new(),
             key_index: HashMap::new(),
         }
     }
@@ -91,21 +111,32 @@ impl CandleCache {
         self.exit_short.push(xs);
         self.enter_tag.push(tag);
 
-        // Precompute prev_valid. As in the canonical `candle_cache._convert_df`, index 0
-        // is never visited as the "current candle", so it is excluded from the
-        // candidates — the first step has no earlier candle to read a signal from.
-        let mut pv = vec![-1i32; n];
-        let mut last_valid: i32 = -1;
-        for i in 1..n {
-            pv[i] = last_valid;
-            if valid[i] {
-                last_valid = i as i32;
-            }
-        }
-
+        self.prev_valid.push(previous_valid(&valid));
         self.valid.push(valid);
-        self.prev_valid.push(pv);
         self.df_indices.push(df_idx);
+        self.after_close.push(vec![false; n]);
+    }
+
+    /// Add fill rows after a calendar's close (canonical `_after_close_fills`):
+    /// at each `(step, price)` the row opens at the market candle's price,
+    /// carries no signal of its own and reads the candle before it.
+    pub fn add_after_close_fills(&mut self, idx: usize, fills: &[(usize, f64)]) {
+        for &(step, price) in fills {
+            let before = (0..step).rev().find(|&i| self.valid[idx][i]);
+            self.open[idx][step] = price;
+            self.high[idx][step] = price;
+            self.low[idx][step] = price;
+            self.close[idx][step] = price;
+            self.enter_long[idx][step] = 0;
+            self.enter_short[idx][step] = 0;
+            self.exit_long[idx][step] = 0;
+            self.exit_short[idx][step] = 0;
+            self.enter_tag[idx][step] = String::new();
+            self.valid[idx][step] = true;
+            self.after_close[idx][step] = true;
+            self.df_indices[idx][step] = before.and_then(|i| self.df_indices[idx][i]);
+        }
+        self.prev_valid[idx] = previous_valid(&self.valid[idx]);
     }
 
     /// Replace only the signal arrays for an existing cache_key_idx.

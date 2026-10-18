@@ -181,6 +181,17 @@ def session_bounds(
     return _nyse_schedule_for(session_date)
 
 
+def session_close(calendar: TradingCalendar, opened_at: datetime) -> datetime:
+    """When the session that opens at ``opened_at`` closes, an early close included."""
+
+    _require_aware(opened_at)
+    local = opened_at.astimezone(calendar.timezone)
+    bounds = session_bounds(calendar, local.date())
+    if bounds is None or bounds.opens_at != local:
+        raise ValueError(f"{opened_at.isoformat()} is not a {calendar.id.value} session open")
+    return bounds.closes_at.astimezone(UTC)
+
+
 def is_order_eligible(
     calendar: TradingCalendar,
     at: datetime,
@@ -337,11 +348,73 @@ def require_order_eligible_decisions(
         if stock
         else "a 24-hour market's daily candle is its UTC day, "
         f"not a {calendar.id.value} session candle -- "
+        + (
+            "declare session_bars_from to build session candles from finer ones, or "
+            if calendar.id is CalendarId.NYSE_RTH and step == timedelta(days=1)
+            else ""
+        )
     )
     raise ValueError(
         f"its {timeframe} candles open at {described}, when {calendar.id.value} never takes "
         f"orders, so it would never decide; {regrouped}declare a timeframe whose candles open "
         "inside the session, or a calendar open when they do"
+    )
+
+
+def require_session_execution(
+    calendar: TradingCalendar,
+    timeframe: str,
+    *,
+    stock: bool,
+    session_bars_from: str | None = None,
+    after_close_fill: str = "next_session_open",
+) -> None:
+    """Refuse a strategy whose candles or fills its calendar cannot give it.
+
+    Session candles are built from finer candles one per exchange session, so
+    they need a 24-hour market, a daily timeframe, the one profile with session
+    bounds, and finer candles that split every session's open and close --
+    including an early close. A fill as soon as the venue takes the order needs
+    a venue open after the session closes, which a stock's exchange is not.
+    Whatever passes still has to decide somewhere its calendar takes orders
+    (`require_order_eligible_decisions`); session candles, like a stock's daily
+    ones, open at the NYSE session open.
+    """
+
+    if session_bars_from is not None:
+        if stock:
+            raise ValueError(
+                "session_bars_from builds session candles for a 24-hour market; a stock's "
+                "daily candles already are its exchange sessions"
+            )
+        if parse_timeframe(timeframe) != timedelta(days=1):
+            raise ValueError(
+                f"session_bars_from builds one candle per session, so the timeframe must be "
+                f"1d, not {timeframe!r}"
+            )
+        if calendar.id is not CalendarId.NYSE_RTH:
+            raise ValueError(
+                "session_bars_from needs nyse_rth, the calendar that knows each session's "
+                f"open and close, not {calendar.id.value}"
+            )
+        step = int(parse_timeframe(session_bars_from).total_seconds())
+        year_start = datetime(_DECISION_PROBE_YEAR, 1, 1, tzinfo=UTC)
+        for offset in range(365):
+            bounds = session_bounds(calendar, year_start.date() + timedelta(days=offset))
+            for edge in () if bounds is None else (bounds.opens_at, bounds.closes_at):
+                if int(edge.timestamp()) % step:
+                    raise ValueError(
+                        f"session_bars_from {session_bars_from!r} does not split the NYSE "
+                        f"session at {edge.strftime('%H:%M')} New York time; use candles that "
+                        "split 09:30, 13:00 and 16:00, such as 30m"
+                    )
+    if after_close_fill == "immediate" and stock:
+        raise ValueError(
+            "after_close_fill 'immediate' fills when the venue takes the order; a stock's "
+            "exchange takes none until its next session opens"
+        )
+    require_order_eligible_decisions(
+        calendar, timeframe, stock=stock or session_bars_from is not None
     )
 
 
@@ -498,5 +571,7 @@ __all__ = [
     "next_open",
     "order_session",
     "require_order_eligible_decisions",
+    "require_session_execution",
     "session_bounds",
+    "session_close",
 ]

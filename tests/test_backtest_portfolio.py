@@ -376,3 +376,33 @@ async def test_native_portfolio_budget_uses_callback_capital_path(
         await rebalance_portfolios(
             engine, EPOCH + timedelta(hours=1), prices, prices, prices, set()
         )
+
+
+def test_a_portfolio_cannot_fill_after_the_close():
+    # Its target orders on its own schedule, so the option would do nothing.
+    sessions = dict.fromkeys(PAIRS, "always_open")
+    with pytest.raises(ValueError, match="portfolio target orders on its own schedule"):
+        Backtester(
+            EPOCH,
+            EPOCH + timedelta(hours=6),
+            [
+                StrategyRun(
+                    "1h",
+                    list(PAIRS),
+                    RotatingPortfolio,
+                    strategy_id="portfolio",
+                    calendar="cme_globex",
+                    after_close_fill="immediate",
+                )
+            ],
+            data_dir="/nonexistent",
+            market_type="crypto",
+            exchange="fixture",
+            initial_capital=1000,
+            commission_rate=0,
+            slippage_rate=0,
+            margin_mode="isolated",
+            maintenance_margin_rate=0.01,
+            apply_funding_fee=False,
+            pair_session_map=sessions,
+        )

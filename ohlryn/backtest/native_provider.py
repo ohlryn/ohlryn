@@ -41,6 +41,7 @@ from ohlryn.backtest.backends import (
     candidate_run_id,
 )
 from ohlryn.backtest.engine.artifact import (
+    missing_sessions,
     native_strategy_fingerprint,
     strategy_source_fingerprint,
 )
@@ -50,7 +51,9 @@ from ohlryn.backtest.engine.assembly import (
     build_engine,
     load_workspace_catalog,
 )
+from ohlryn.backtest.engine.candle_cache import AFTER_CLOSE
 from ohlryn.backtest.engine.data import strategy_calendar_frame
+from ohlryn.backtest.engine.loop import _after_close_fills, _runtime_candle_frame
 from ohlryn.backtest.engine.schedule_params import ScheduleContractError, build_parameter_schedule
 from ohlryn.backtest.engine.sessions import instant_runs, order_windows, strategy_history_start
 from ohlryn.backtest.spec import (
@@ -63,9 +66,11 @@ from ohlryn.backtest.spec import (
     MarkPolicySpec,
     plain_spec_mapping,
 )
+from ohlryn.calendar import get_calendar
 from ohlryn.data import format_timeframe, parse_timeframe
 from ohlryn.data.series import MarketSeriesFrame
 from ohlryn.strategy import DiagnosticStatus
+from ohlryn.strategy_data import IMMEDIATE
 
 # Attest the adapter loaded into this interpreter as well as the compiled code.
 _ADAPTER_DIGEST = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
@@ -285,6 +290,7 @@ class NativeBackend:
                 series_fingerprints=native.series_fingerprints,
                 price_inputs=native.price_inputs,
                 input_sources=dict(getattr(native.assembled.data_provider, "input_receipts", {})),
+                missing_sessions=missing_sessions(native.assembled),
             ),
             trades=ArtifactDataset.present(_trades(request.run_id, trades)),
             equity=_artifact_equity(raw["equity"]),
@@ -559,6 +565,9 @@ class NativeBackend:
             )
         assembled.data_provider.start_date = history_start
         entries: list[dict[str, Any]] = []
+        fill_after_close = {
+            run.strategy_id for run in assembled.strategy_runs if run.after_close_fill == IMMEDIATE
+        }
         for run in assembled.strategy_runs:
             # Match canonical pair-parameter expansion without parsing a config
             # dialect. The assembled instances carry validated/narrowed values.
@@ -595,6 +604,11 @@ class NativeBackend:
                         "watched_stop": run.stop_loss_placement == "local",
                         "watched_target": run.take_profit_placement == "local",
                         "session_bars": {},
+                        # Candles built per session from these finer ones, which
+                        # travel beside them and price the instrument.
+                        "session_bars_from": run.session_bars_from,
+                        # Per pair, the fill rows after the calendar's close.
+                        "after_close_fills": {},
                     },
                 )
                 entry["instrument_ids"].append(pair)
@@ -647,12 +661,29 @@ class NativeBackend:
             reads: dict[str, DataFrame] = {}
             for pair in list(entry["instrument_ids"]):
                 # The instrument's market candles: they price it, and the
-                # strategy reads those its calendar keeps.
-                base = assembled.data_provider.load_ohlcv_data(pair, entry["timeframe"])
+                # strategy reads those its calendar keeps. Session candles are
+                # built by the strategy's own view, from finer market candles.
+                session = entry["session_bars_from"]
+                base = (
+                    assembled.strategy_map[(pair, entry["id"])].dp.load_ohlcv_data(
+                        pair, entry["timeframe"]
+                    )
+                    if session
+                    else assembled.data_provider.load_ohlcv_data(pair, entry["timeframe"])
+                )
                 market_calendar = assembled.pair_session_map[pair]
+                if (
+                    session
+                    and base.empty
+                    and not (assembled.data_provider.load_ohlcv_data(pair, session).empty)
+                ):
+                    _unsupported(
+                        f"{entry['id']} builds no {entry['calendar']} session candle of {pair} "
+                        "in the run window"
+                    )
                 kept = (
                     None
-                    if base.empty
+                    if base.empty or session
                     else strategy_calendar_frame(
                         base, entry["calendar"], market_calendar, entry["timeframe"]
                     )
@@ -671,7 +702,6 @@ class NativeBackend:
                     # visible candles; the adapter attests its empty stored input.
                     entry["instrument_ids"].remove(pair)
                     continue
-                from ohlryn.backtest.engine.loop import _runtime_candle_frame
                 from ohlryn.backtest.engine.market import MarketType
 
                 if assembled.pair_market_map[pair][0] is MarketType.STOCK:
@@ -701,6 +731,10 @@ class NativeBackend:
                     )
                 frames.append((pair, None, base))
                 reads[pair] = base if kept is None else kept
+                if session:
+                    frames.append(
+                        (pair, session, assembled.data_provider.load_ohlcv_data(pair, session))
+                    )
                 for tf in stored:
                     frame = assembled.data_provider.load_ohlcv_data(pair, tf)
                     narrowed = (
@@ -723,6 +757,39 @@ class NativeBackend:
         if not kept:
             raise BackendError("execution_failed", "no instrument has candles in the run window")
         entries = [entry for entry, _, _ in kept]
+        # Fill rows after the close, from the same function and frames as the
+        # canonical loop: its runtime candles and the pair's finest market ones.
+        market_timeframes: dict[str, set[str]] = {}
+        for entry in entries:
+            for pair in entry["instrument_ids"]:
+                market_timeframes.setdefault(pair, set()).add(
+                    entry["session_bars_from"] or entry["timeframe"]
+                )
+        for entry, _frames, reads in kept:
+            if entry["id"] not in fill_after_close:
+                continue
+            for pair in entry["instrument_ids"]:
+                finest = min(market_timeframes[pair], key=parse_timeframe)
+                filled = _after_close_fills(
+                    _runtime_candle_frame(
+                        reads[pair],
+                        pair,
+                        entry["timeframe"],
+                        assembled.pair_market_map,
+                        session_bars=entry["session_bars_from"] is not None,
+                    ),
+                    market=assembled.data_provider.load_ohlcv_data(pair, finest),
+                    calendar=get_calendar(entry["calendar"]),
+                    timeframe=entry["timeframe"],
+                )
+                if AFTER_CLOSE in filled.columns:
+                    rows = filled[filled[AFTER_CLOSE]]
+                    entry["after_close_fills"][pair] = [
+                        [int(at), float(price)]
+                        for at, price in zip(
+                            _millis_column(rows["date"]), rows["open"], strict=True
+                        )
+                    ]
         resolved_input_fingerprints: dict[str, str] = {}
         for entry, frames, reads in kept:
             instance = assembled.strategy_map[(entry["instrument_ids"][0], entry["id"])]

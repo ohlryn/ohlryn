@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -142,6 +142,68 @@ def filter_calendar_overlaps(
     return result
 
 
+def session_candles(
+    frame: pd.DataFrame,
+    source: timedelta,
+    calendar: TradingCalendar,
+    *,
+    open_time_column: str = "date",
+) -> tuple[pd.DataFrame, list[date]]:
+    """One candle per exchange session of ``calendar``, built from finer candles.
+
+    A session's candle opens at the session open: the first source candle's
+    open, the extremes of their highs and lows, the last one's close and the
+    sum of their volumes. It needs every source candle of the session --
+    `require_session_execution` refuses a source that does not split the
+    session's open and close. A session missing any of them has no candle,
+    because a range read from part of a session is not the session's range;
+    its date is returned with the candles. A session the frame does not wholly
+    span is neither built nor counted missing.
+    """
+
+    from ohlryn.calendar import session_bounds
+
+    columns = [open_time_column, *_PRICES]
+    if frame.empty:
+        return frame.loc[:, columns].iloc[0:0].copy(), []
+    opens = pd.DatetimeIndex(pd.to_datetime(frame[open_time_column], utc=True))
+    stamps = opens.as_unit("us").asi8
+    step = _positive_timedelta_microseconds(source)
+    first, last = stamps[0], stamps[-1] + step
+    local = opens.tz_convert(calendar.timezone)
+    rows: list[tuple[int, int, int]] = []
+    missing: list[date] = []
+    day = local[0].date()
+    while day <= local[-1].date():
+        bounds = session_bounds(calendar, day)
+        day += timedelta(days=1)
+        if bounds is None:
+            continue
+        start = int(bounds.opens_at.timestamp() * 1_000_000)
+        end = int(bounds.closes_at.timestamp() * 1_000_000)
+        if start < first or end > last:
+            continue
+        lo, hi = np.searchsorted(stamps, [start, end])
+        expected = (end - start) // step
+        if hi - lo == expected and stamps[hi - 1] == start + (expected - 1) * step:
+            rows.append((start, lo, hi))
+        else:
+            missing.append(bounds.opens_at.date())
+    prices = {name: frame[name].to_numpy(dtype=np.float64) for name in _PRICES}
+    built = pd.DataFrame(
+        {
+            open_time_column: pd.to_datetime([start for start, _, _ in rows], unit="us", utc=True),
+            "open": [prices["open"][lo] for _, lo, _ in rows],
+            "high": [prices["high"][lo:hi].max() for _, lo, hi in rows],
+            "low": [prices["low"][lo:hi].min() for _, lo, hi in rows],
+            "close": [prices["close"][hi - 1] for _, _, hi in rows],
+            # Python's float sum, as `reaggregate_candles` adds a window's volume.
+            "volume": [sum(prices["volume"][lo:hi].tolist()) for _, lo, hi in rows],
+        }
+    )
+    return built, missing
+
+
 def _positive_timedelta_microseconds(value: timedelta) -> int:
     if not isinstance(value, timedelta) or value <= timedelta(0):
         raise SpecValidationError("candle timeframe must be a positive timedelta")
@@ -156,4 +218,5 @@ __all__ = [
     "filter_calendar_overlaps",
     "filter_candles_by_calendar",
     "reaggregate_candles",
+    "session_candles",
 ]

@@ -80,6 +80,7 @@ _V1_OPTIONAL_MANIFEST_KEYS = {
     "build_attestation",
     "schedule_sources",
     "input_sources",
+    "missing_sessions",
 }
 # Artifacts written before the format versions were dropped carry
 # ``schema_version`` at the root and ``record_schema_version`` on each present
