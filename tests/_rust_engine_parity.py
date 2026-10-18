@@ -1281,6 +1281,106 @@ SCENARIOS += (
 )
 
 
+# Cash uses the same sizing, fills and costs. These copies keep the asymmetric
+# account/portfolio workloads while asking only for paid-for long exposure.
+for _source_name in (
+    "weighted_additions_from_capital",
+    "portfolio_retries_under_its_own_costs",
+    "portfolio_beside_a_signal_strategy",
+):
+    _source = next(s for s in SCENARIOS if s.name == _source_name)
+    SCENARIOS += (
+        replace(
+            _source,
+            name="cash_" + _source_name,
+            description="Cash account: " + _source.description,
+            margin_mode="cash",
+            maintenance_margin_rate=0.0,
+            apply_funding_fee=False,
+            rules=replace(_source.rules, leverage=1),
+            runs=tuple(
+                replace(
+                    run,
+                    rules=replace(run.rules, leverage=1),
+                    costs=None if run.costs is None else (*run.costs[:2], False),
+                    portfolio=None
+                    if run.portfolio is None
+                    else replace(run.portfolio, leverage=1, long_count=2, short_count=0),
+                )
+                for run in _source.runs
+            ),
+        ),
+    )
+SCENARIOS += tuple(
+    replace(
+        s,
+        name="cash_" + s.name,
+        margin_mode="cash",
+        maintenance_margin_rate=0.0,
+        rules=replace(s.rules, leverage=1),
+    )
+    for s in STOP_SCENARIOS
+    if s.entry_side == "long"
+)
+SCENARIOS += (
+    Scenario(
+        name="cash_increase_retries_only_its_round_trip_quantity",
+        initial_capital=1000.0,
+        description="An increase exceeds ledger free margin by one ulp: one retry keeps "
+        "the order's requested fee, rewrites filled quantity and stake, and "
+        "debits only the actual filled commission from account capital.",
+        rules=StrategyRules(
+            1,
+            0.5468352088856309,
+            1.0,
+            None,
+            None,
+            add_below_profit=-1.0,
+            add_stake=452.6179559054834,
+            max_additions=1,
+        ),
+        pairs=("AAA/USDT",),
+        candles=6,
+        seed=0,
+        margin_mode="cash",
+        maintenance_margin_rate=0.0,
+        commission_rate=0.001,
+        slippage_rate=0.0005,
+        apply_funding_fee=False,
+        signal_probability=0.0,
+        scripted_bars=((121.64724219333291, 122, 121, 121.64724219333291),) * 3
+        + ((94.54791499234807, 95, 94, 94.54791499234807),) * 3,
+    ),
+    Scenario(
+        name="cash_all_in_crash_and_fee_negative_free_cash",
+        description="Both strategies and pairs compete for cash; the all-in entry's fee "
+        "leaves negative free cash and a crash cannot liquidate the paid holding.",
+        rules=StrategyRules(1, 1.0, 1.0, None, None),
+        pairs=("AAA/USDT", "BBB/USDT"),
+        candles=5,
+        seed=0,
+        margin_mode="cash",
+        maintenance_margin_rate=0.0,
+        commission_rate=0.001,
+        slippage_rate=0.0005,
+        apply_funding_fee=False,
+        signal_probability=0.0,
+        scripted_bars=(
+            (100, 101, 99, 100),
+            (100, 101, 99, 100),
+            (100, 101, 99, 100),
+            (100, 101, 0.05, 100),
+            (100, 101, 99, 100),
+        ),
+        scripted_entry_index=1,
+        runs=(
+            Run("first", "1h", ("AAA/USDT", "BBB/USDT"), StrategyRules(1, 1.0, 1.0, None, None)),
+            Run("second", "1h", ("AAA/USDT", "BBB/USDT"), StrategyRules(1, 1.0, 1.0, None, None)),
+        ),
+    ),
+)
+
+
 @dataclass(frozen=True)
 class HistoryCase:
     """One strategy's warm-up budget: what it reads and what its setting asks."""
@@ -1549,6 +1649,7 @@ def build_inputs(scenario: Scenario) -> tuple[dict, dict]:
             signals.setdefault(run.strategy_id, {})[pair] = (
                 {name: list(base[pair][name]) for name in _SIGNALS}
                 if not scenario.runs
+                or (scenario.scripted_bars and run.timeframe == scenario.base_timeframe)
                 else {
                     name: [int(rng.random() < scenario.signal_probability) for _ in dates]
                     for name in _SIGNALS
@@ -1571,6 +1672,12 @@ def build_inputs(scenario: Scenario) -> tuple[dict, dict]:
                 _hold_into(
                     signals[run.strategy_id][pair], held_at // steps_per_candle, "enter_long"
                 )
+    if scenario.margin_mode == "cash":
+        # Valid cash result scenarios request longs. Permission failures have
+        # separate public-provider tests, so no cash fixture masks an error.
+        for pairs in signals.values():
+            for columns in pairs.values():
+                columns["enter_short"] = [0] * len(columns["enter_short"])
     return candles, signals
 
 

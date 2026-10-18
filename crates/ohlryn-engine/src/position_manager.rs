@@ -63,6 +63,9 @@ pub struct PositionManager {
     book_order: Vec<u64>,
     /// Last book entry issued.
     book_seq: u64,
+    /// Canonical ledger reservations, distinct from the trade mirror's stake.
+    /// Adds accumulate notional; reductions release it proportionally.
+    reserved_margin: Vec<f64>,
 }
 
 impl PositionManager {
@@ -99,6 +102,7 @@ impl PositionManager {
             strategy_costs: vec![(commission_rate, slippage_rate); n_strategies],
             book_order: vec![0; n_pairs * n_strategies],
             book_seq: 0,
+            reserved_margin: vec![0.0; n_pairs * n_strategies],
         }
     }
 
@@ -327,6 +331,22 @@ impl PositionManager {
         positions.into_iter().map(|(_, trade)| trade).collect()
     }
 
+    /// Canonical `_ledger_open` / `_ledger_increase`: only a round-trip
+    /// notional exceeding free margin retries once with 1e-9 less quantity.
+    /// The trade mirror keeps its requested stake, whereas the ledger reserves
+    /// actual filled notional. Sum its reservations in successful-open order;
+    /// reconstructing them from a weighted average can change the last bit.
+    fn admitted_quantity(&self, quantity: f64, fill_price: f64, leverage: f64) -> Option<f64> {
+        let mut held: Vec<_> = self.positions.iter().enumerate()
+            .filter_map(|(slot, trade)| trade.as_ref().filter(|trade| trade.is_open)
+                .map(|trade| (trade.orders[0].order_id, self.reserved_margin[slot]))).collect();
+        held.sort_by_key(|(order, _)| *order);
+        let used = held.into_iter().fold(0.0, |sum, (_, margin)| sum + margin);
+        let free = self.current_capital - used;
+        [quantity, quantity * (1.0 - 1e-9)].into_iter()
+            .find(|amount| fill_price.abs() * amount / leverage <= free)
+    }
+
     /// Open a position
     ///
     /// Capital management, same as the canonical Python engine:
@@ -363,11 +383,11 @@ impl PositionManager {
 
         // Apply slippage
         let slipped_price = match side {
-            PositionSide::Long => price * (1.0 + slippage_rate),
-            PositionSide::Short => price * (1.0 - slippage_rate),
+            PositionSide::Long => price + price.abs() * slippage_rate,
+            PositionSide::Short => price - price.abs() * slippage_rate,
         };
 
-        let amount = actual_stake * leverage as f64 / slipped_price;
+        let amount = self.admitted_quantity(actual_stake / slipped_price * leverage as f64, slipped_price, leverage as f64)?;
         let position_value = slipped_price * amount;
         let commission = position_value * commission_rate;
 
@@ -425,6 +445,7 @@ impl PositionManager {
         self.current_capital -= commission;
 
         let slot_idx = self.slot_idx(pair_idx);
+        self.reserved_margin[slot_idx] = position_value / leverage as f64;
         self.positions[slot_idx] = Some(trade);
         self.take_profit_requests[slot_idx] = None;
         self.positions[slot_idx].as_ref().filter(|t| t.is_open)
@@ -451,8 +472,8 @@ impl PositionManager {
 
         // Apply slippage (exit direction)
         let slipped_price = match trade.side {
-            PositionSide::Long => price * (1.0 - slippage_rate),
-            PositionSide::Short => price * (1.0 + slippage_rate),
+            PositionSide::Long => price - price.abs() * slippage_rate,
+            PositionSide::Short => price + price.abs() * slippage_rate,
         };
 
         // Realized PnL
@@ -507,6 +528,7 @@ impl PositionManager {
         let closed_trade = self.positions[slot_idx].take().unwrap();
         self.take_profit_requests[slot_idx] = None;
         self.book_order[slot_idx] = 0;
+        self.reserved_margin[slot_idx] = 0.0;
         self.trades.push(closed_trade);
 
         true
@@ -535,13 +557,14 @@ impl PositionManager {
             return None;
         }
         let slipped_price = match side {
-            PositionSide::Long => price * (1.0 + slippage_rate),
-            PositionSide::Short => price * (1.0 - slippage_rate),
+            PositionSide::Long => price + price.abs() * slippage_rate,
+            PositionSide::Short => price - price.abs() * slippage_rate,
         };
         let stake = quantity * slipped_price / leverage as f64;
         if stake > self.current_capital - self.get_used_margin() || stake <= 0.0 {
             return None;
         }
+        let quantity = self.admitted_quantity(quantity, slipped_price, leverage as f64)?;
         let commission = slipped_price * quantity * commission_rate;
         let entry_slippage = (slipped_price - price).abs() / price * stake * leverage as f64;
         let order = Order {
@@ -591,6 +614,7 @@ impl PositionManager {
         };
         self.current_capital -= commission;
         let slot_idx = self.slot_idx(pair_idx);
+        self.reserved_margin[slot_idx] = slipped_price * quantity / leverage as f64;
         self.positions[slot_idx] = Some(trade);
         self.take_profit_requests[slot_idx] = None;
         self.positions[slot_idx].as_ref()
@@ -621,7 +645,7 @@ impl PositionManager {
         };
         let (side, leverage) = (trade.side, trade.leverage as f64);
         let buying = (side == PositionSide::Long) == increase;
-        let slipped_price = if buying { price * (1.0 + slippage_rate) } else { price * (1.0 - slippage_rate) };
+        let slipped_price = if buying { price + price.abs() * slippage_rate } else { price - price.abs() * slippage_rate };
         let stake = quantity * slipped_price / leverage;
         let slot_idx = self.slot_idx(pair_idx);
 
@@ -654,7 +678,13 @@ impl PositionManager {
             }
             let commission = slipped_price * quantity * commission_rate;
             let add_slippage = (slipped_price - price).abs() / price * stake * leverage;
+            let Some(quantity) = self.admitted_quantity(quantity, slipped_price, leverage) else { return AdjustResult::Failed; };
+            // Canonical increase orders keep fees computed before a retry;
+            // the ledger debits the fee on the smaller actual fill.
+            let ledger_commission = slipped_price * quantity * commission_rate;
+            let filled_stake = (quantity / leverage) * slipped_price;
             let order_id = self.next_order_id();
+            self.reserved_margin[slot_idx] += slipped_price * quantity / leverage;
             let trade = self.positions[slot_idx].as_mut().unwrap();
             let total_value = trade.current_average_price * trade.current_amount + slipped_price * quantity;
             trade.current_amount = quantity_sum(trade.current_amount, quantity);
@@ -671,7 +701,7 @@ impl PositionManager {
                 side: "buy".to_string(),
                 price: slipped_price,
                 amount: quantity,
-                cost: stake,
+                cost: filled_stake,
                 tag: tag.map(|s| s.to_string()),
                 order_id,
                 effect: OrderEffect::Add,
@@ -680,7 +710,7 @@ impl PositionManager {
                 slippage: add_slippage,
                 realized_pnl: 0.0,
             });
-            self.current_capital -= commission;
+            self.current_capital -= ledger_commission;
             return AdjustResult::Ok;
         }
 
@@ -698,6 +728,8 @@ impl PositionManager {
         let average = if trade.current_average_price > 0.0 { trade.current_average_price } else { trade.entry_price };
         let realized_pnl = (slipped_price - average) * side.value() * quantity;
         trade.pnl += realized_pnl;
+        let margin = self.reserved_margin[slot_idx];
+        self.reserved_margin[slot_idx] = margin - margin * (quantity / trade.current_amount);
         trade.current_amount = quantity_sum(trade.current_amount, -quantity);
         // Canonical Trade.add_order(REDUCE) keeps remaining cost on the entry basis.
         trade.current_stake_amount = average * trade.current_amount / leverage;
@@ -766,17 +798,21 @@ impl PositionManager {
             let side = trade.side;
 
             let slipped_price = match side {
-                PositionSide::Long => price * (1.0 + slippage_rate),
-                PositionSide::Short => price * (1.0 - slippage_rate),
+                PositionSide::Long => price + price.abs() * slippage_rate,
+                PositionSide::Short => price - price.abs() * slippage_rate,
             };
 
-            let add_amount = actual_stake * leverage as f64 / slipped_price;
-            let position_value = slipped_price * add_amount;
-            let commission = position_value * commission_rate;
+            let requested_amount = actual_stake / slipped_price * leverage as f64;
+            let commission = slipped_price * requested_amount * commission_rate;
             let add_slippage =
                 (slipped_price - price).abs() / price * actual_stake * leverage as f64;
+            let Some(add_amount) = self.admitted_quantity(requested_amount, slipped_price, leverage as f64) else { return AdjustResult::Failed; };
+            let position_value = slipped_price * add_amount;
+            let ledger_commission = position_value * commission_rate;
+            let filled_stake = (add_amount / leverage as f64) * slipped_price;
 
             let order_id = self.next_order_id();
+            self.reserved_margin[slot_idx] += position_value / leverage as f64;
             // Recompute the average price (same as the canonical Python engine)
             {
                 let trade = self.positions[slot_idx].as_mut().unwrap();
@@ -786,7 +822,7 @@ impl PositionManager {
                 let new_avg = (old_avg * old_amount + slipped_price * add_amount) / new_total_amount;
 
                 trade.current_amount = new_total_amount;
-                trade.current_stake_amount += actual_stake;
+                trade.current_stake_amount = new_avg * new_total_amount / leverage as f64;
                 if trade.current_stake_amount > trade.max_stake_amount {
                     trade.max_stake_amount = trade.current_stake_amount;
                 }
@@ -799,7 +835,7 @@ impl PositionManager {
                     side: "buy".to_string(),
                     price: slipped_price,
                     amount: add_amount,
-                    cost: actual_stake,
+                    cost: filled_stake,
                     tag: tag.map(|s| s.to_string()),
                     order_id,
                     effect: OrderEffect::Add,
@@ -811,7 +847,7 @@ impl PositionManager {
             }
 
             // Deduct only the entry commission from capital (same as the canonical Python engine)
-            self.current_capital -= commission;
+            self.current_capital -= ledger_commission;
 
             AdjustResult::Ok
         } else {
@@ -824,8 +860,8 @@ impl PositionManager {
             let current_amount = trade.current_amount;
 
             let slipped_price = match side {
-                PositionSide::Long => price * (1.0 - slippage_rate),
-                PositionSide::Short => price * (1.0 + slippage_rate),
+                PositionSide::Long => price - price.abs() * slippage_rate,
+                PositionSide::Short => price + price.abs() * slippage_rate,
             };
 
             let requested_amount = abs_stake * leverage as f64 / slipped_price;
@@ -844,6 +880,8 @@ impl PositionManager {
                 (slipped_price - price).abs() / price * abs_stake * leverage as f64;
 
             let order_id = self.next_order_id();
+            let margin = self.reserved_margin[slot_idx];
+            self.reserved_margin[slot_idx] = margin - margin * (requested_amount / current_amount);
             {
                 let trade = self.positions[slot_idx].as_mut().unwrap();
                 trade.current_amount -= requested_amount;
@@ -1375,5 +1413,40 @@ mod tests {
         let prices = vec![90.0f64];
         let equity = pm.get_total_equity(&prices);
         assert!(equity < 1000.0, "equity={}", equity);
+    }
+    #[test]
+    fn a_round_trip_over_free_margin_retries_only_that_quantity() {
+        let mut pm = PositionManager::new(1000.0, 0.001, 0.0005, 1, 1, vec![]);
+        let trade = pm.open_position(0, "BTC", PositionSide::Short, 80.0, 0, 1, Some(1000.0), None, None).unwrap();
+        // Python's 80 - 80*0.0005 and not 80*(1-0.0005): the latter
+        // rounds the other way and hides this admission retry.
+        assert_eq!(trade.entry_price, 79.96);
+        let expected = (1000.0 / 79.96) * (1.0 - 1e-9);
+        assert_eq!(trade.amount, expected);
+        assert_eq!(trade.stake_amount, 1000.0);
+        assert_eq!(trade.orders[0].cost, 1000.0);
+        assert_eq!(trade.orders[0].amount, expected);
+        assert_eq!(trade.orders[0].fees, 79.96 * expected * 0.001);
+        let mut spare = PositionManager::new(2000.0, 0.0, 0.0005, 1, 1, vec![]);
+        let trade = spare.open_position(0, "BTC", PositionSide::Short, 80.0, 0, 1, Some(1000.0), None, None).unwrap();
+        assert_eq!(trade.amount, 1000.0 / 79.96, "spare margin must not shave any quantity");
+    }
+
+    #[test]
+    fn an_increase_retry_keeps_mirror_fees_but_debits_the_actual_fill() {
+        let mut pm = PositionManager::new(1000.0, 0.001, 0.0005, 1, 1, vec![]);
+        pm.open_position(0, "BTC", PositionSide::Long, 121.64724219333291, 0, 1,
+            Some(546.8352088856309), None, None).unwrap();
+        let available = pm.current_capital - pm.get_used_margin();
+        assert_eq!(available, 452.6179559054834);
+        let before = pm.current_capital;
+        assert!(matches!(pm.adjust_position(0, available, 94.54791499234807, 1, 1, None), AdjustResult::Ok));
+        let order = &pm.get_position(0).unwrap().orders[1];
+        assert_eq!(order.amount, 4.784788322510251);
+        assert_eq!(order.cost, 452.6179554528655);
+        assert_eq!(order.fees, 0.4526179559054835);
+        let actual_fee = 94.59518894984424 * order.amount * 0.001;
+        assert!(actual_fee < order.fees);
+        assert_eq!(pm.current_capital, before - actual_fee);
     }
 }

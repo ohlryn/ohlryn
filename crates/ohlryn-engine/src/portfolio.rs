@@ -423,7 +423,6 @@ impl<'a> PortfolioBook<'a> {
         let is_cross = engine.is_cross_margin();
         let slippage = pm.slippage_rate;
         let leverage = strategy.custom_leverage();
-        engine.validate_leverage(leverage)?;
 
         // A cycle that could not be decided is asked again only at the next
         // rebalance: nothing it reads changes before then.
@@ -571,6 +570,8 @@ impl<'a> PortfolioBook<'a> {
                         break;
                     }
                     let local = run.local(slot.pair);
+                    engine.validate_entry_side(slot.side)?;
+                    engine.validate_leverage(leverage)?;
                     let opened = pm
                         .open_position_quantity(
                             slot.pair,
@@ -996,7 +997,7 @@ fn protect_entry(
     });
     if let Some(stop) = stop {
         if let Some(trade) = pm.position_slot_mut(pair) {
-            if let Some(level) = stop.price {
+            if let Some(level) = stop.price.filter(|price| *price != 0.0) {
                 trade.stop_loss = Some(level);
                 trade.initial_stop_loss = Some(level);
             }
@@ -1047,7 +1048,7 @@ fn reprotect(
     });
     if let Some(stop) = stop {
         if let Some(trade) = pm.position_slot_mut(pair) {
-            if let Some(level) = stop.price {
+            if let Some(level) = stop.price.filter(|price| *price != 0.0) {
                 trade.stop_loss = Some(level);
             }
             for (key, value) in stop.custom_data {

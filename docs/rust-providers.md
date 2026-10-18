@@ -183,7 +183,7 @@ reaching them. Results come back as a canonical `RunArtifact`.
 
 What the Rust loop cannot honour is refused before the port runs:
 
-- **Account and market limits.** Cash margin, venue order policies, a mark policy
+- **Account and market limits.** Venue order policies, a mark policy
   other than `position_worst`, non-unit contracts or contracts settled in another
   currency, and storage other than crypto or daily stocks. `max_leverage` is
   enforced as the canonical per-position ceiling.
@@ -195,11 +195,16 @@ What the Rust loop cannot honour is refused before the port runs:
   Daily stock source timestamps are resolved to session opens for
   execution and closes for valuation. Close-only protection triggers execute at
   the next open; a closed terminal session retains open positions.
-- **Short entries under `short_enabled: false`.** The Rust loop has no account
-  short permission, so a strategy that can go short is refused there.
 - **Inputs it would have to invent.** Missing stored candles, an
   a series Ohlryn cannot load, or timestamps finer than
   a millisecond.
+
+Cash accounts run with the same shared cash budget, fills and costs as Python:
+leverage defaults to one, actual short entries are refused, funding must be off
+for every strategy, and paid holdings never liquidate. A strategy that can
+signal shorts may still run when it only requests longs; `short_enabled` gates
+actual fills under cross and isolated margin too. Each strategy's funding model
+overrides the run-wide default, including when every strategy disables it.
 
 ## Portfolio inputs and execution
 

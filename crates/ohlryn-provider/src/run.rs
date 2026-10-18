@@ -115,6 +115,10 @@ struct ResolvedRun {
     margin_policy: String,
     #[serde(default)]
     max_leverage: Option<f64>,
+    // Old margin payloads omit this permission. None preserves their policy
+    // default: margin permits shorts, cash forbids them.
+    #[serde(default)]
+    short_enabled: Option<bool>,
     #[serde(default)]
     daily_candles: HashMap<String, Vec<ohlryn_engine::daily::DailyCandle>>,
     #[serde(default)]
@@ -446,6 +450,7 @@ fn frame_digest(df: &DataFrame) -> Vec<u8> {
 
 fn margin_mode_of(policy: &str) -> Result<MarginMode> {
     match policy {
+        "cash" => Ok(MarginMode::Cash),
         "cross" => Ok(MarginMode::Cross),
         "isolated" => Ok(MarginMode::Isolated),
         other => Err(Error::input(format!("unsupported margin {other}"))),
@@ -494,7 +499,7 @@ fn backtester(
     timeframe: String,
     markets: MarketFrames,
 ) -> Result<Backtester> {
-    let backtester = Backtester::new(BacktestConfig {
+    let mut backtester = Backtester::new(BacktestConfig {
         timeframe,
         strategies,
         start_date: run.start_ms,
@@ -510,6 +515,9 @@ fn backtester(
     .with_daily_candles(run.daily_candles.clone())
     .with_strict_market_orders(run.strict_market_orders)
     .with_max_leverage(run.max_leverage);
+    if let Some(enabled) = run.short_enabled {
+        backtester = backtester.with_short_enabled(enabled);
+    }
     Ok(match &run.sessions {
         Some(sessions) => backtester.with_sessions(sessions.clone(), markets),
         None => backtester,

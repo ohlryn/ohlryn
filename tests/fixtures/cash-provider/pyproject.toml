@@ -1,0 +1,12 @@
+[project]
+name = "ohlryn-cash-parity-provider"
+version = "0.1.0"
+requires-python = ">=3.12"
+dependencies = ["ohlryn"]
+
+[build-system]
+requires = ["ohlryn[provider]"]
+build-backend = "ohlryn.provider_backend"
+
+[tool.ohlryn.provider]
+name = "cash_parity"

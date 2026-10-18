@@ -487,8 +487,6 @@ class NativeBackend:
             self._require_same_portfolio_mode(class_name, values, probe)
             if _portfolio_execution(probe) != entry["portfolio_execution"]:
                 _unsupported("research variants need identical capital basis and execution policy")
-            if not cast(MarginSpec, cast(AccountSpec, request.spec.account).margin).short_enabled:
-                self._require_long_only(class_name, values)
             # History comes from the document's required_history_bars, the same for every
             # variant; only the informative timeframes a variant reads can differ.
             if (
@@ -517,8 +515,6 @@ class NativeBackend:
         account = cast(AccountSpec, spec.account)
         margin = cast(MarginSpec, account.margin)
         costs = cast(CostModelSpec, spec.cost_model)
-        if margin.policy.value not in {"cross", "isolated"}:
-            _unsupported("Rust provider requires cross or isolated margin")
         for strategy in spec.strategies:
             name = strategy.payload["class_name"]
             if name not in self._parameters:
@@ -819,9 +815,6 @@ class NativeBackend:
             resolved_input_fingerprints[f"{entry['id']}:native_portfolio_inputs"] = hashlib.sha256(
                 encoded.encode()
             ).hexdigest()
-        if not margin.short_enabled:
-            for entry in entries:
-                self._require_long_only(entry["class_name"], entry["parameters"])
         candles = [
             (index, pair, tf, *_candles(frame, pair, tf or entry["timeframe"]))
             for index, (entry, frames, _reads) in enumerate(kept)
@@ -895,6 +888,7 @@ class NativeBackend:
             "slippage_rate": _rate(costs.slippage),
             "margin_policy": margin.policy.value,
             "max_leverage": margin.max_leverage,
+            "short_enabled": margin.short_enabled,
             "daily_candles": daily_candles,
             "strict_market_orders": assembled._strict_market_orders,
             "maintenance_margin_rate": cast(
@@ -968,17 +962,6 @@ class NativeBackend:
                     )
             except PortfolioTargetError as exc:
                 _unsupported(f"{class_name}: {exc}")
-
-    def _require_long_only(self, class_name: str, params: Mapping[str, Any]) -> None:
-        """Under `short_enabled: false` run only a strategy that never goes short.
-
-        The Rust loop has no account short permission; Python refuses a short
-        entry under it. That never arises when the strategy cannot go short.
-        """
-        if self._native.native_can_short(class_name, json.dumps(dict(params))):
-            _unsupported(
-                f"Rust provider cannot refuse {class_name}'s short entries (short_enabled: false)"
-            )
 
     def _schedule(
         self, class_name: str, params: dict[str, Any], instance: Any

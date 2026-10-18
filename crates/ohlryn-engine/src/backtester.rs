@@ -19,6 +19,8 @@ use crate::trade::{EquityPoint, FundingEvent, GridEntry, PositionSide, StopLossT
 /// Margin mode — same as the canonical Python engine's `MarginMode`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MarginMode {
+    /// Paid-for long positions, without borrowing or forced liquidation.
+    Cash,
     /// Liquidation based on portfolio-wide equity (default).
     Cross,
     /// Liquidation based on each position's independent liquidation price.
@@ -273,6 +275,8 @@ pub struct Backtester {
     auxiliary_frames: HashMap<(String, String), DataFrame>,
     /// Per-position leverage ceiling, matching the canonical account margin.
     max_leverage: Option<f64>,
+    /// Account permission, independent of a strategy's ability to signal shorts.
+    short_enabled: Option<bool>,
     daily_candles: HashMap<String, Vec<crate::daily::DailyCandle>>,
     strict_market_orders: bool,
     /// Trading calendars, when the run has any: who may act at each instant.
@@ -373,7 +377,7 @@ fn refresh_stop_loss(
         };
         if let Some(sl_result) = strategy.custom_stop_loss(&update_ctx) {
             if let Some(t) = pm.position_slot_mut(global_pi) {
-                if let Some(sl_price) = sl_result.price {
+                if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) {
                     t.stop_loss = Some(sl_price);
                 }
                 for (k, v) in sl_result.custom_data {
@@ -608,7 +612,7 @@ fn handle_take_profit(
                         };
                         if let Some(sl_result) = strategy.custom_stop_loss(&pa_sl_ctx) {
                             if let Some(t) = pm.position_slot_mut(global_pi) {
-                                if let Some(sl_price) = sl_result.price { t.stop_loss = Some(sl_price); }
+                                if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.stop_loss = Some(sl_price); }
                                 for (k, v) in sl_result.custom_data {
                                     t.custom_data.insert(k, v);
                                 }
@@ -672,6 +676,7 @@ impl Backtester {
             quantity_rules: HashMap::new(),
             auxiliary_frames: HashMap::new(),
             max_leverage: None,
+            short_enabled: None,
             daily_candles: HashMap::new(),
             strict_market_orders: false,
             sessions: None,
@@ -683,6 +688,30 @@ impl Backtester {
     pub fn with_max_leverage(mut self, limit: Option<f64>) -> Self {
         self.max_leverage = limit;
         self
+    }
+
+    /// A cash account always forbids shorts; other accounts use this permission.
+    pub fn with_short_enabled(mut self, enabled: bool) -> Self {
+        self.short_enabled = Some(enabled);
+        self
+    }
+
+    pub(crate) fn validate_entry_side(&self, side: PositionSide) -> Result<(), std::io::Error> {
+        if side == PositionSide::Short && (self.short_enabled == Some(false) || matches!(self.config.margin_mode, MarginMode::Cash)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "short entry requires short_enabled account permission"));
+        }
+        Ok(())
+    }
+
+    // Canonical checks permission only once an entry has finite size and cash
+    // to spend. A declined/zero stake is not an attempted short fill.
+    fn validate_staked_entry(&self, pm: &PositionManager, side: PositionSide, leverage: i32, stake: Option<f64>) -> Result<(), std::io::Error> {
+        if stake.is_some_and(|value| value.is_finite() && value.min(pm.current_capital - pm.get_used_margin()) > 0.0) {
+            self.validate_entry_side(side)?;
+            self.validate_leverage(leverage)?;
+        }
+        Ok(())
     }
 
     pub fn with_daily_candles(mut self, candles: HashMap<String, Vec<crate::daily::DailyCandle>>) -> Self {
@@ -710,7 +739,8 @@ impl Backtester {
     }
 
     pub(crate) fn validate_leverage(&self, leverage: i32) -> Result<(), std::io::Error> {
-        if self.max_leverage.is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || f64::from(leverage) > limit) {
+        if (matches!(self.config.margin_mode, MarginMode::Cash) && leverage > 1)
+            || self.max_leverage.is_some_and(|limit| !limit.is_finite() || limit <= 0.0 || f64::from(leverage) > limit) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "fill leverage exceeds the account max_leverage limit",
@@ -833,6 +863,29 @@ impl Backtester {
         variants: HashMap<(usize, String, String), DataFrame>,
     ) -> Result<BacktestResult, Box<dyn std::error::Error>> {
         let n_strategies = strategies.len();
+        // Account validity is independent of whether any market data arrives.
+        // Each strategy's model overrides the run-wide funding default.
+        let strategy_funding: Vec<bool> = strategies.iter()
+            .map(|(_, entry)| entry.apply_funding_fee.unwrap_or(self.config.apply_funding_fee))
+            .collect();
+        let any_funding = strategy_funding.iter().any(|enabled| *enabled);
+        if matches!(self.config.margin_mode, MarginMode::Cash) && any_funding {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "a cash account settles no funding; disable funding in its cost model").into());
+        }
+        if matches!(self.config.margin_mode, MarginMode::Cash) && self.short_enabled == Some(true) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "cash margin rejects short_enabled").into());
+        }
+        if self.max_leverage.is_some_and(|limit| !limit.is_finite() || limit <= 0.0) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "account max_leverage must be finite and greater than zero").into());
+        }
+        if matches!(self.config.margin_mode, MarginMode::Cash)
+            && self.max_leverage.is_some_and(|limit| limit > 1.0) {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput,
+                "cash margin rejects max_leverage greater than 1").into());
+        }
 
         for (pair, rows) in &self.daily_candles {
             if rows.iter().any(|r| r.open_ms >= r.close_ms || ![r.close, r.low, r.high].iter().all(|v| v.is_finite() && *v > 0.0))
@@ -879,7 +932,6 @@ impl Backtester {
         // runtime doesn't leak into the next run's Original computation.
         for (strategy, _) in strategies {
             strategy.restore_schedule_params();
-            self.validate_leverage(strategy.custom_leverage())?;
         }
 
         // Validate the schedule contract before loading data, and pin down the
@@ -1064,14 +1116,6 @@ impl Backtester {
         // canonical `_cross_liquidation_pending`: a cross liquidation that could
         // not close every position yet, carried across steps until it has.
         let mut cross_pending = false;
-
-        // canonical `funding_enabled_for`: each strategy's own setting, else the
-        // run's; the series are loaded when any strategy accrues funding.
-        let strategy_funding: Vec<bool> = strategies
-            .iter()
-            .map(|(_, entry)| entry.apply_funding_fee.unwrap_or(self.config.apply_funding_fee))
-            .collect();
-        let any_funding = strategy_funding.iter().any(|enabled| *enabled);
 
         // 6. Load funding fee data (indexed by global pair_idx).
         let mut funding_data: Vec<Option<FundingRateData>> = vec![None; n_all_pairs];
@@ -1719,6 +1763,7 @@ impl Backtester {
                                             }
                                         });
                                         let entry_capital = pm.get_weighted_capital();
+                                        self.validate_staked_entry(&pm, PositionSide::Long, leverage, stake)?;
                                         if let Some(trade) = stake.filter(|s| s.is_finite()).and_then(|stake| pm.open_position(
                                             global_pi,
                                             pair,
@@ -1744,8 +1789,8 @@ impl Backtester {
                                             };
                                             if let Some(sl_result) = strategy.custom_stop_loss(&sl_ctx) {
                                                 if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                    if let Some(sl_price) = sl_result.price { t.stop_loss = Some(sl_price); }
-                                                    if let Some(sl_price) = sl_result.price { t.initial_stop_loss = Some(sl_price); }
+                                                    if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.stop_loss = Some(sl_price); }
+                                                    if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.initial_stop_loss = Some(sl_price); }
                                                     for (k, v) in sl_result.custom_data {
                                                         t.custom_data.insert(k, v);
                                                     }
@@ -1809,6 +1854,7 @@ impl Backtester {
                                             }
                                         });
                                         let entry_capital = pm.get_weighted_capital();
+                                        self.validate_staked_entry(&pm, PositionSide::Short, leverage, stake)?;
                                         if let Some(trade) = stake.filter(|s| s.is_finite()).and_then(|stake| pm.open_position(
                                             global_pi,
                                             pair,
@@ -1834,8 +1880,8 @@ impl Backtester {
                                             };
                                             if let Some(sl_result) = strategy.custom_stop_loss(&sl_ctx) {
                                                 if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                    if let Some(sl_price) = sl_result.price { t.stop_loss = Some(sl_price); }
-                                                    if let Some(sl_price) = sl_result.price { t.initial_stop_loss = Some(sl_price); }
+                                                    if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.stop_loss = Some(sl_price); }
+                                                    if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.initial_stop_loss = Some(sl_price); }
                                                     for (k, v) in sl_result.custom_data {
                                                         t.custom_data.insert(k, v);
                                                     }
@@ -1944,7 +1990,7 @@ impl Backtester {
                                         };
                                         if let Some(sl_result) = strategy.custom_stop_loss(&pa_sl_ctx) {
                                             if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                if let Some(sl_price) = sl_result.price { t.stop_loss = Some(sl_price); }
+                                                if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.stop_loss = Some(sl_price); }
                                                 for (k, v) in sl_result.custom_data {
                                                     t.custom_data.insert(k, v);
                                                 }
@@ -2113,6 +2159,7 @@ impl Backtester {
                                     all_pair_data: &strategy_pair_maps[si],
                                 };
                                 let stake = strategy.custom_stake_amount(&ctx, grid_entry.position_side);
+                                self.validate_staked_entry(&pm, grid_entry.position_side, leverage, stake)?;
                                 if let Some(trade) = stake.filter(|s| s.is_finite()).and_then(|stake| pm.open_position(
                                     global_pi,
                                     pair,
@@ -2136,7 +2183,7 @@ impl Backtester {
                                     };
                                     if let Some(sl_result) = strategy.custom_stop_loss(&sl_ctx) {
                                         if let Some(t) = pm.position_slot_mut(global_pi) {
-                                            if let Some(sl_price) = sl_result.price {
+                                            if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) {
                                                 if !sl_price.is_nan() {
                                                     t.stop_loss = Some(sl_price);
                                                     t.initial_stop_loss = Some(sl_price);
@@ -2196,7 +2243,7 @@ impl Backtester {
                                         };
                                         if let Some(sl_result) = strategy.custom_stop_loss(&pa_sl_ctx) {
                                             if let Some(t) = pm.position_slot_mut(global_pi) {
-                                                if let Some(sl_price) = sl_result.price {
+                                                if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) {
                                                     if !sl_price.is_nan() {
                                                         t.stop_loss = Some(sl_price);
                                                     }
@@ -2300,6 +2347,7 @@ impl Backtester {
                         }
                         let stake = strategy.custom_stake_amount(&ctx, candidate.side);
                         let entry_capital = pm.get_weighted_capital();
+                        self.validate_staked_entry(&pm, candidate.side, leverage, stake)?;
                         if let Some(trade) = stake.filter(|s| s.is_finite()).and_then(|stake| pm.open_position(
                             global_pi,
                             pair,
@@ -2323,8 +2371,8 @@ impl Backtester {
                             };
                             if let Some(sl_result) = strategy.custom_stop_loss(&sl_ctx) {
                                 if let Some(t) = pm.position_slot_mut(global_pi) {
-                                    if let Some(sl_price) = sl_result.price { t.stop_loss = Some(sl_price); }
-                                    if let Some(sl_price) = sl_result.price { t.initial_stop_loss = Some(sl_price); }
+                                    if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.stop_loss = Some(sl_price); }
+                                    if let Some(sl_price) = sl_result.price.filter(|price| *price != 0.0) { t.initial_stop_loss = Some(sl_price); }
                                     for (k, v) in sl_result.custom_data {
                                         t.custom_data.insert(k, v);
                                     }
@@ -2504,6 +2552,9 @@ impl Backtester {
         cross_pending: &mut bool,
         current_time: i64,
     ) -> Vec<(usize, usize)> {
+        if matches!(self.config.margin_mode, MarginMode::Cash) {
+            return Vec::new();
+        }
         let open: Vec<(usize, usize, PositionSide, f64, f64)> = pm
             .get_all_positions()
             .iter()
@@ -2527,6 +2578,7 @@ impl Backtester {
         let high_of = |pi: usize| if high_prices[pi] > 0.0 { high_prices[pi] } else { prices[pi] };
         let mut closing: Vec<(usize, usize, f64)> = Vec::new();
         match self.config.margin_mode {
+            MarginMode::Cash => unreachable!("cash accounts do not liquidate"),
             MarginMode::Cross => {
                 let mut worst_prices = prices.to_vec();
                 for &(pi, _, side, _, _) in &open {
@@ -3234,6 +3286,31 @@ mod tests {
     }
 
     #[test]
+    fn a_zero_stop_is_absent_instead_of_a_recorded_price() {
+        struct ZeroStop;
+        impl crate::strategy::IStrategy for ZeroStop {
+            fn name(&self) -> &str { "zero_stop" }
+            fn calculate_indicators(&self, _: &str, _: &mut crate::data::DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut crate::data::DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut crate::data::DataFrame) {}
+            fn custom_stop_loss(&self, _: &StopLossContext) -> Option<crate::strategy::StopLossResult> {
+                Some(crate::strategy::StopLossResult::price_only(-0.0))
+            }
+        }
+        let pair = "BTC".to_string();
+        let entry = StrategyConfig::new("zero_stop".into(), serde_json::json!({}), vec![pair.clone()], 1.0, "s".into());
+        let config = BacktestConfig::single("zero_stop".into(), serde_json::json!({}), vec![pair.clone()],
+            "1h".into(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false);
+        let mut frame = make_test_dataframe(5);
+        frame.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+        let result = Backtester::new(config)
+            .run_with_analyzed_data(&[(&ZeroStop, &entry)], &[HashMap::from([(pair, frame)])]).unwrap();
+        assert_eq!(result.trades.len(), 1);
+        assert_eq!(result.trades[0].initial_stop_loss, None);
+        assert_eq!(result.trades[0].stop_loss, None);
+    }
+
+    #[test]
     fn strict_account_keeps_funding_only_events_and_open_terminal_positions() {
         // Strictness remains explicit even when a declared stock has no rows.
         // A per-strategy funding override also works with the account default off.
@@ -3273,6 +3350,80 @@ mod tests {
             } else {
                 assert!(result.err().unwrap().to_string().contains("max_leverage"));
             }
+        }
+    }
+
+    #[test]
+    fn cash_account_permissions_hold_without_the_python_adapter() {
+        let pair = "BTC".to_string();
+        let entry = StrategyConfig::new("hold_long".into(), serde_json::json!({}), vec![pair.clone()], 1.0, "s".into());
+        // A strategy may support shorts but never request one: it still runs.
+        for (short, limit, expected) in [
+            (false, None, None),
+            (true, None, Some("short_enabled")),
+            (false, Some(2.0), Some("cash margin rejects max_leverage")),
+            (false, Some(0.5), Some("max_leverage")),
+        ] {
+            let mut config = BacktestConfig::single("hold_long".into(), serde_json::json!({}), vec![pair.clone()],
+                "1h".into(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false);
+            config.margin_mode = MarginMode::Cash;
+            config.maintenance_margin_rate = 0.0;
+            let mut frame = make_test_dataframe(5);
+            frame.add_column(if short { "enter_short" } else { "enter_long" }, vec![0.0, 1.0, 0.0, 0.0, 0.0]);
+            let result = Backtester::new(config).with_max_leverage(limit)
+                .run_with_analyzed_data(&[(&HoldLong, &entry)], &[HashMap::from([(pair.clone(), frame)])]);
+            match expected {
+                Some(message) => assert!(result.err().expect("cash permission must fail").to_string().contains(message)),
+                None => assert_eq!(result.unwrap().trades.len(), 1),
+            }
+        }
+    }
+
+    #[test]
+    fn cash_account_checks_effective_funding_not_an_unused_default() {
+        let pair = "BTC".to_string();
+        for (default, own, allowed) in [(false, None, true), (true, None, false), (false, Some(true), false), (true, Some(false), true)] {
+            let mut config = BacktestConfig::single("hold_long".into(), serde_json::json!({}), vec![pair.clone()],
+                "1h".into(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, default);
+            config.margin_mode = MarginMode::Cash;
+            config.maintenance_margin_rate = 0.0;
+            let mut entry = StrategyConfig::new("hold_long".into(), serde_json::json!({}), vec![pair.clone()], 1.0, "s".into());
+            entry.apply_funding_fee = own;
+            let frame = make_test_dataframe(5);
+            let result = Backtester::new(config)
+                .run_with_analyzed_data(&[(&HoldLong, &entry)], &[HashMap::from([(pair.clone(), frame)])]);
+            if allowed {
+                assert!(result.unwrap().funding_events.is_empty());
+            } else {
+                assert!(result.err().unwrap().to_string().contains("settles no funding"));
+            }
+        }
+    }
+
+    #[test]
+    fn cash_intrinsic_leverage_limit_is_checked_when_a_fill_is_attempted() {
+        struct Levered;
+        impl crate::strategy::IStrategy for Levered {
+            fn name(&self) -> &str { "levered" }
+            fn custom_leverage(&self) -> i32 { 2 }
+            fn calculate_indicators(&self, _: &str, _: &mut crate::data::DataFrame) {}
+            fn calculate_entry_trend(&self, _: &str, _: &mut crate::data::DataFrame) {}
+            fn calculate_exit_trend(&self, _: &str, _: &mut crate::data::DataFrame) {}
+        }
+        let pair = "BTC".to_string();
+        let entry = StrategyConfig::new("levered".into(), serde_json::json!({}), vec![pair.clone()], 1.0, "s".into());
+        for entering in [false, true] {
+            let mut config = BacktestConfig::single("levered".into(), serde_json::json!({}), vec![pair.clone()],
+                "1h".into(), 0, 4 * 3_600_000, 1_000.0, 0.0, 0.0, false);
+            config.margin_mode = MarginMode::Cash;
+            config.maintenance_margin_rate = 0.0;
+            let mut frame = make_test_dataframe(5);
+            if entering { frame.add_column("enter_long", vec![0.0, 1.0, 0.0, 0.0, 0.0]); }
+            // No explicit max_leverage builder: cash itself imposes the cap.
+            let result = Backtester::new(config)
+                .run_with_analyzed_data(&[(&Levered, &entry)], &[HashMap::from([(pair.clone(), frame)])]);
+            if entering { assert!(result.err().unwrap().to_string().contains("max_leverage")); }
+            else { assert!(result.unwrap().trades.is_empty()); }
         }
     }
 

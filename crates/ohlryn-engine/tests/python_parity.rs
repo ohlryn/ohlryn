@@ -479,6 +479,7 @@ fn dataframe(columns: &Value, signals: &Value, raw: bool) -> DataFrame {
 fn run(scenario: &Value, with_sessions: bool) -> BacktestResult {
     let config = &scenario["config"];
     let margin_mode = match config["margin_mode"].as_str().unwrap() {
+        "cash" => MarginMode::Cash,
         "cross" => MarginMode::Cross,
         "isolated" => MarginMode::Isolated,
         other => panic!("unknown margin mode {other}"),

@@ -1,0 +1,11 @@
+[package]
+name = "cash-parity-strategies"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+ohlryn-provider = { path = "../../../crates/ohlryn-provider" }
+serde_json = "1"
+
+[workspace]
