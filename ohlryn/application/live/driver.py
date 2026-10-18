@@ -71,6 +71,7 @@ from ohlryn.application.live.handler import CancelOrder, LiveContext, OrderComma
 from ohlryn.application.live.monitoring import StrategyMarketState
 from ohlryn.application.live.position_ledger import NET_TOLERANCE
 from ohlryn.application.live.selection_state import load_selection, save_selection
+from ohlryn.application.live.session_candles import SessionCandles
 from ohlryn.application.live.shared_config import (
     PROTECTIVE_PLACEMENTS,
     InstrumentUniverse,
@@ -106,6 +107,8 @@ from ohlryn.calendar import (
     is_order_eligible,
     next_open,
     order_session,
+    session_bounds,
+    session_close,
 )
 from ohlryn.data import parse_timeframe
 from ohlryn.data.signal_inputs import SignalCandleReader
@@ -163,6 +166,7 @@ from ohlryn.strategy.schedule_metadata import (
     resolve_parameter_contracts,
     runtime_only_schedule_keys,
 )
+from ohlryn.strategy_data import IMMEDIATE
 from ohlryn.warmup import resolve_warmup_budget
 
 logger = logging.getLogger("ohlryn.live")
@@ -370,10 +374,29 @@ class LiveStrategyDriver:
         self.strategy_id = strategy_id
         self._requirements = requirements
         self._signal_reader = signal_reader
+        # The series read from the venue: a strategy's session candles are
+        # built from finer ones, which are read in their place.
+        self._series_timeframes = tuple(
+            requirements.session_bars_from
+            if timeframe == requirements.primary_timeframe
+            and requirements.session_bars_from is not None
+            else timeframe
+            for timeframe in requirements.timeframes
+        )
         self._timeframe_labels = MappingProxyType(
-            {parse_timeframe(timeframe): timeframe for timeframe in self._requirements.timeframes}
+            {parse_timeframe(timeframe): timeframe for timeframe in self._series_timeframes}
         )
         self._calendar = calendar or get_calendar("always_open")
+        # When the strategy's candles open and close: on the UTC grid of its
+        # timeframe, or one per session of its calendar.
+        self._clock: _GridClock | _SessionClock = (
+            _GridClock(parse_timeframe(requirements.primary_timeframe))
+            if requirements.session_bars_from is None
+            else _SessionClock(self._calendar)
+        )
+        # A decision on a session's last candle fills after the close, before
+        # the next session opens, rather than at that open.
+        self._fills_after_close = requirements.after_close_fill == IMMEDIATE
         # Sorted, as the backtest sorts its pairs. A strategy whose callbacks
         # carry state from one instrument to the next would otherwise be walked
         # in one order by the research run and another by the live one, and the
@@ -521,7 +544,7 @@ class LiveStrategyDriver:
         # at start, so the history every strategy declares is known before any
         # of them reads: the first read of a shared series is then long enough
         # for all of them. A driver built on its own reads a cache of its own.
-        self._candles: StrategyCandles = (candle_cache or LiveCandleCache()).subscribe(
+        candles = (candle_cache or LiveCandleCache()).subscribe(
             calendar=self._calendar,
             labels=self._timeframe_labels,
             history={
@@ -529,6 +552,17 @@ class LiveStrategyDriver:
                 for duration, timeframe in self._timeframe_labels.items()
             },
             store=candle_store,
+        )
+        self._candles: StrategyCandles | SessionCandles = (
+            candles
+            if requirements.session_bars_from is None
+            else SessionCandles(
+                candles,
+                primary=self._candle,
+                source=parse_timeframe(requirements.session_bars_from),
+                calendar=self._calendar,
+                strategy_id=strategy_id,
+            )
         )
         self._candle_store = candle_store
         self._candles.hold(self._instrument_ids)
@@ -663,6 +697,11 @@ class LiveStrategyDriver:
         Twice that, so a clock that is a little behind does not land in the gap.
         """
 
+        if isinstance(self._clock, _SessionClock) or self._fills_after_close:
+            # The next session candle can close days later, over a holiday
+            # weekend; and a candle filled after the close is decided anywhere
+            # in the shut hours that follow it, a restart included.
+            return 2 * _LONGEST_SESSION_GAP
         return 2 * parse_timeframe(self._requirements.primary_timeframe)
 
     # ---- the handler port ---------------------------------------------------
@@ -686,6 +725,12 @@ class LiveStrategyDriver:
             ),
             signal_inputs=self._requirements.signal_inputs,
             signal_reader=self._signal_reader,
+            # A session candle is known at its session's close.
+            session_calendars=(
+                {}
+                if self._requirements.session_bars_from is None
+                else {self._requirements.primary_timeframe: self._calendar}
+            ),
         )
         for strategy in self._strategies:
             strategy.dp = self._view  # type: ignore[assignment]
@@ -704,6 +749,11 @@ class LiveStrategyDriver:
         if self._default_strategy.portfolio_rebalance_enable:
             if self._override_strategies:
                 raise LiveConfigError("portfolio targets require one strategy configuration")
+            if self._requirements.session_bars_from is not None:
+                raise LiveConfigError(
+                    "a portfolio target does not run on session candles live; it orders on its "
+                    "own schedule"
+                )
             if (
                 self._order_policy is not None
                 and self._order_policy.order_type is not OrderType.MARKET
@@ -1181,12 +1231,19 @@ class LiveStrategyDriver:
         signal nothing, on a run that reports success.
         """
 
-        declared = resolve_warmup_budget(
+        source = self._requirements.session_bars_from
+        budget = resolve_warmup_budget(
             self._requirements.primary_timeframe,
             self._requirements.informative_timeframes,
             self._requirements.required_history_bars,
-        )[timeframe]
-        return declared + 1
+        )
+        if timeframe == source:
+            # Session candles are counted in sessions; each takes as many
+            # source candles as the longest session spans, and one more
+            # session stands for the one still being written.
+            per_session = -(-_LONGEST_SESSION // parse_timeframe(source))
+            return (budget[self._requirements.primary_timeframe] + 1) * per_session + 1
+        return budget[timeframe] + 1
 
     async def _prefetch(self) -> None:
         """Fill every declared timeframe once, and refuse one the venue lacks.
@@ -1199,7 +1256,7 @@ class LiveStrategyDriver:
         """
 
         for symbol in self._instrument_ids:
-            for timeframe in self._requirements.timeframes:
+            for timeframe in self._series_timeframes:
                 duration = parse_timeframe(timeframe)
                 # Another strategy of this run may have read it at this same
                 # start; its answer is this one's.
@@ -1212,7 +1269,7 @@ class LiveStrategyDriver:
                         "is absent is not the same as one that is empty"
                     )
             self._candles.pin(symbol)
-            for timeframe in self._requirements.timeframes:
+            for timeframe in self._series_timeframes:
                 self._report_shortfall(symbol, timeframe, parse_timeframe(timeframe))
 
     async def on_candle_close(self, context: LiveContext) -> Sequence[OrderCommand]:
@@ -1318,8 +1375,7 @@ class LiveStrategyDriver:
         if not self._entry_lead or self._default_strategy.portfolio_rebalance_enable:
             return ()
         self._now = context.now
-        step = self._candle
-        self._lead_window_asked = _candle_start(self._now, step) + step
+        self._lead_window_asked = self._clock.forming_close(self._now)
         self._leading = True
         try:
             view = self._view
@@ -1369,7 +1425,7 @@ class LiveStrategyDriver:
                 # The close does not decide this candle again for an entry:
                 # what it asked for has been placed, and a second look would
                 # be a second position on one signal.
-                self._decided_through[symbol] = self._lead_window_asked - step
+                self._decided_through[symbol] = self._clock.opening(self._lead_window_asked)
             return tuple(commands)
         finally:
             self._leading = False
@@ -1581,6 +1637,54 @@ class LiveStrategyDriver:
         refused = self._protective_refusals.get((symbol, decision))
         return refused is not None and self._now < refused[1]
 
+    def _acting_at(self, symbol: str, opened: datetime) -> datetime:
+        """When a decision on the candle that opened at ``opened`` transacts.
+
+        The open of the next candle, as the backtest asks it -- or, for a
+        strategy filling after the close, the close of a session's last candle
+        while the run is between that close and the next session.
+        """
+
+        if self._shut_after(symbol) is not None:
+            return self._clock.close_of(opened)
+        return self._clock.following(opened)
+
+    def _shut_after(self, symbol: str) -> datetime | None:
+        """The open of a session's last candle, while the hours shut after it last.
+
+        Only for a strategy filling after the close: its backtest fills that
+        candle's decision on the first market candle after the close, and
+        protects what it filled there, although its calendar takes no orders.
+        """
+
+        if not self._fills_after_close:
+            return None
+        opened = self._closing_candle_open(symbol)
+        if opened is None:
+            return None
+        closed = self._clock.close_of(opened)
+        return opened if closed <= self._now < next_open(self._calendar, closed) else None
+
+    def _after_close(self, symbol: str) -> bool:
+        """Whether the candle that closed into shut hours is still to be decided in them.
+
+        Once it is decided its backtest does nothing more until the next
+        session -- no stop, no target, no exit is held there.
+        """
+
+        opened = self._shut_after(symbol)
+        return opened is not None and self._decided_through.get(symbol) != opened
+
+    def _missed_after_close(self, opened: datetime) -> bool:
+        """Whether a session's last candle was left undecided until the next session opened."""
+
+        if not self._fills_after_close:
+            return False
+        closed = self._clock.close_of(opened)
+        if is_order_eligible(self._calendar, closed):
+            return False
+        return self._now >= next_open(self._calendar, closed)
+
     def next_decision_at(self, context: LiveContext, now: datetime) -> datetime:
         """When this strategy next wants `on_candle_close`.
 
@@ -1590,8 +1694,7 @@ class LiveStrategyDriver:
         closed session is asked when the session opens.
         """
 
-        step = self._candle
-        due = _candle_start(now, step) + step + CANDLE_CLOSE_GRACE
+        due = self._clock.forming_close(now) + CANDLE_CLOSE_GRACE
         for symbol in self._instrument_ids:
             retry = self._decision_retry_at.get(symbol)
             if retry is not None:
@@ -1614,10 +1717,9 @@ class LiveStrategyDriver:
 
         if not self._entry_lead or self._default_strategy.portfolio_rebalance_enable:
             return None
-        step = self._candle
-        closes_at = _candle_start(now, step) + step
+        closes_at = self._clock.forming_close(now)
         if self._lead_window_asked is not None and self._lead_window_asked >= closes_at:
-            closes_at += step
+            closes_at = self._clock.forming_close(closes_at)
         return closes_at - self._entry_lead
 
     def lead_window_closing(self, now: datetime) -> datetime | None:
@@ -1629,8 +1731,7 @@ class LiveStrategyDriver:
 
         if not self._entry_lead:
             return None
-        step = self._candle
-        closes_at = _candle_start(now, step) + step
+        closes_at = self._clock.forming_close(now)
         return closes_at if now >= closes_at - self._entry_lead else None
 
     def next_universe_refresh_at(self) -> datetime | None:
@@ -1834,7 +1935,14 @@ class LiveStrategyDriver:
         self._leading = False
         self._strategy = strategy
         self._executor.observe(symbol, held)
-        if not is_order_eligible(self._calendar, self._now):
+        if not is_order_eligible(self._calendar, self._now) and (
+            self._shut_after(symbol) is None
+            or _sl_tp_context(held, "stop_loss")[0] is not StopLossTakeProfitContext.INITIAL_ENTRY
+        ):
+            # An entry filled after the close is protected at once, as its
+            # backtest registers the stop on the fill row: one resting at the
+            # venue holds over the shut hours, one watched here waits for them.
+            # Nothing else filling in those hours is asked about until they end.
             return ()
         price = float(await context.market.get_current_price(symbol))
         # The backtest's order on the candle a fill lands in: the stop and the
@@ -1943,7 +2051,7 @@ class LiveStrategyDriver:
             return None
         opened = completed.open_time_at(-1)
         if ahead:
-            opened += self._candle
+            opened = self._clock.following(opened)
         return opened
 
     async def _portfolio_tick(self, context: LiveContext) -> Sequence[OrderCommand]:
@@ -2263,7 +2371,6 @@ class LiveStrategyDriver:
     def signal_observation(self, context: LiveContext, symbol: str) -> dict[str, Any]:
         """What the last decided candle asked for here, and what came of it."""
 
-        candle = self._candle
         recorded = self._signals.get(symbol)
         if recorded is None:
             return {"state": "unknown", "next_decision_at": None}
@@ -2294,7 +2401,7 @@ class LiveStrategyDriver:
                         "side": "long" if side is OrderSide.BUY else "short",
                         "price": price,
                         "order_type": order_type.value,
-                        "valid_until": (closed_at + candle).isoformat(),
+                        "valid_until": self._clock.close_of(closed_at).isoformat(),
                     }
         return {
             "state": "known",
@@ -2303,7 +2410,7 @@ class LiveStrategyDriver:
             "result": result,
             "reason": reason,
             "plan": plan,
-            "next_decision_at": (closed_at + candle).isoformat(),
+            "next_decision_at": self._clock.close_of(closed_at).isoformat(),
         }
 
     def operator_observation(self, context: LiveContext) -> dict[str, Any]:
@@ -2657,7 +2764,7 @@ class LiveStrategyDriver:
 
         if not self._in_lead_window(self._candle):
             return self._now
-        return _candle_start(self._now, self._candle) + self._candle
+        return self._clock.forming_close(self._now)
 
     def _in_lead_window(self, step: timedelta) -> bool:
         """Whether this run is inside the stretch it decides a candle early in.
@@ -2670,7 +2777,12 @@ class LiveStrategyDriver:
 
         if not self._entry_lead:
             return False
-        closes_at = _candle_start(self._now, step) + step
+        # Session candles close when their session does, whichever series is read.
+        closes_at = (
+            self._clock.forming_close(self._now)
+            if isinstance(self._clock, _SessionClock)
+            else _candle_start(self._now, step) + step
+        )
         return self._now >= closes_at - self._entry_lead
 
     def _is_current(self, symbol: str, step: timedelta) -> bool:
@@ -2733,7 +2845,7 @@ class LiveStrategyDriver:
         due = [
             (symbol, step)
             for symbol in self._instrument_ids
-            for step in map(parse_timeframe, self._requirements.timeframes)
+            for step in map(parse_timeframe, self._series_timeframes)
             if not self._is_current(symbol, step)
         ]
 
@@ -2763,7 +2875,7 @@ class LiveStrategyDriver:
         failure is this instrument's alone.
         """
 
-        for timeframe in self._requirements.timeframes:
+        for timeframe in self._series_timeframes:
             step = parse_timeframe(timeframe)
             if (symbol, step) not in self._refreshed and not self._is_current(symbol, step):
                 await self._candles.refresh(symbol, step, now=self._now)
@@ -2876,7 +2988,11 @@ class LiveStrategyDriver:
                 self._unask(symbol, callback)
                 raise
 
-        if held is not None and not is_order_eligible(self._calendar, self._now):
+        if (
+            held is not None
+            and not is_order_eligible(self._calendar, self._now)
+            and not self._after_close(symbol)
+        ):
             # Outside the strategy's session nothing about a held position is
             # decided -- no stop or target it watches, no exit, no resize, no
             # ladder -- which is what a backtest does with the candles it never
@@ -2962,7 +3078,10 @@ class LiveStrategyDriver:
 
         opened = self._closing_candle_open(symbol, ahead=ahead)
         if opened is not None:
-            return opened + self._candle
+            if ahead and self._fills_after_close:
+                # Entered early on a candle its backtest fills at the close.
+                return self._clock.close_of(opened)
+            return self._acting_at(symbol, opened)
         return self._now
 
     def _callback_now(self) -> datetime:
@@ -2982,8 +3101,10 @@ class LiveStrategyDriver:
         opens_at: datetime | None = None
         closed = self._candles.read_candles(symbol, step, as_of=self._now)
         if closed is not None and len(closed):
-            opens_at = closed.open_time_at(-1) + step
-            held = self._candles.held(symbol, step)
+            opens_at = self._acting_at(symbol, closed.open_time_at(-1))
+            # The bar that opens then is a source candle for session candles.
+            series = parse_timeframe(self._series_timeframes[0])
+            held = self._candles.held(symbol, series)
             if held is not None and len(held) and held.open_time_at(-1) == opens_at:
                 rate = float(held.open[-1])
                 self._next_open[symbol] = (opens_at, rate)
@@ -3031,8 +3152,8 @@ class LiveStrategyDriver:
             and order.role is ExecutionOrderRole.PRIMARY
             and order.logical_risk is StrategyRisk.INCREASE
             and order.status is not ExecutionStatus.CANCEL_PENDING
-            and order.created_at < closed_at + self._candle
-            and order.created_at < _candle_start(self._now, self._candle)
+            and order.created_at < self._clock.following(closed_at)
+            and order.created_at < self._clock.opening(self._clock.forming_close(self._now))
         )
 
     def _abandoned_protection(self, context: LiveContext, symbol: str) -> tuple[OrderCommand, ...]:
@@ -3815,7 +3936,7 @@ class LiveStrategyDriver:
         # same moment it answered before, not the wall clock of the refusal.
         previous_time = self._callback_time
         working_before = self._working.get(decrease.symbol)
-        self._callback_time = decrease.closed_at + self._candle
+        self._callback_time = self._acting_at(decrease.symbol, decrease.closed_at)
         try:
             if decrease.kind == _ADJUST:
                 commands = await self._adjust(
@@ -3959,7 +4080,20 @@ class LiveStrategyDriver:
         if row is None:  # pragma: no cover - a published prefix always has a last row
             return ()
 
-        if not is_order_eligible(self._calendar, self._now):
+        if self._missed_after_close(closed_at):
+            # A strategy filling after the close decides a session's last
+            # candle then or not at all: its backtest never acts on it at the
+            # next session's open, which is where this run now is.
+            logger.warning(
+                "strategy %s: the %s candle of %s was not decided before the next session "
+                "opened; filling after the close, it is not decided at the open",
+                self.strategy_id,
+                closed_at.isoformat(),
+                symbol,
+            )
+            self._decided_through[symbol] = closed_at
+            return ()
+        if not is_order_eligible(self._calendar, self._now) and not self._after_close(symbol):
             # Outside this strategy's own sessions. A deferral rather than an
             # answer: the candle is left undecided, so the standing signal is
             # acted on when the session opens instead of being walked past.
@@ -4942,6 +5076,19 @@ class LiveStrategyDriver:
                 continue
             decision = _ENTRY_LONG if side is PositionSide.LONG else _ENTRY_SHORT
             order_side = OrderSide.BUY if side is PositionSide.LONG else OrderSide.SELL
+            if target.trigger is not None and self._after_close(symbol):
+                # After the close the backtest judges the level once, at the
+                # close's own price: reached, it has entered already above; not
+                # reached, nothing rests into the hours its session is shut.
+                logger.info(
+                    "strategy %s: %s has not reached its %s entry level %g after the close; "
+                    "it is not left resting",
+                    self.strategy_id,
+                    symbol,
+                    side.name.lower(),
+                    target.trigger,
+                )
+                continue
             if target.trigger is not None and not self.entry_target_at_venue:
                 # The venue is not holding this level, so the engine watches
                 # it on the price stream for the length of this candle.
@@ -5018,7 +5165,7 @@ class LiveStrategyDriver:
         )
         if reached is None:
             return ()
-        if self._now >= watch.closed_at + 2 * self._candle:
+        if self._now >= self._clock.close_of(self._clock.following(watch.closed_at)):
             # The candle that asked for it (the one after `closed_at`) has
             # ended: the level is withdrawn, as the venue order's deadline
             # would have been. Judged by the clock, not by the candles held --
@@ -5571,6 +5718,64 @@ class LiveStrategyDriver:
         """
 
         return context.ledger.position(symbol, self.strategy_id)
+
+
+class _GridClock:
+    """Candles on the UTC grid of their timeframe."""
+
+    def __init__(self, step: timedelta) -> None:
+        self.step = step
+
+    def forming_close(self, now: datetime) -> datetime:
+        """When the candle being written at ``now`` closes."""
+
+        return _candle_start(now, self.step) + self.step
+
+    def opening(self, closes_at: datetime) -> datetime:
+        """When the candle closing at ``closes_at`` opened."""
+
+        return closes_at - self.step
+
+    def close_of(self, opened: datetime) -> datetime:
+        return opened + self.step
+
+    def following(self, opened: datetime) -> datetime:
+        """When the candle after the one that opened at ``opened`` opens."""
+
+        return opened + self.step
+
+
+class _SessionClock:
+    """Candles one per session of an exchange calendar, as session candles are built."""
+
+    def __init__(self, calendar: TradingCalendar) -> None:
+        self.calendar = calendar
+
+    def forming_close(self, now: datetime) -> datetime:
+        """When the session in progress at ``now`` closes, or the next one if none is."""
+
+        closes_at = order_session(self.calendar, now).closes_at
+        assert closes_at is not None  # a session calendar's sessions close
+        return closes_at.astimezone(UTC)
+
+    def opening(self, closes_at: datetime) -> datetime:
+        local = closes_at.astimezone(self.calendar.timezone).date()
+        bounds = session_bounds(self.calendar, local)
+        if bounds is None:  # pragma: no cover - only a session's close is asked
+            raise LiveConfigError(f"{closes_at.isoformat()} closes no session")
+        return bounds.opens_at.astimezone(UTC)
+
+    def close_of(self, opened: datetime) -> datetime:
+        return session_close(self.calendar, opened)
+
+    def following(self, opened: datetime) -> datetime:
+        return next_open(self.calendar, self.close_of(opened)).astimezone(UTC)
+
+
+#: The longest a session runs, and the longest from one session's close to the
+#: next one's -- a holiday on either side of a weekend.
+_LONGEST_SESSION = timedelta(hours=6, minutes=30)
+_LONGEST_SESSION_GAP = timedelta(days=5)
 
 
 def _candle_start(moment: datetime, step: timedelta) -> datetime:

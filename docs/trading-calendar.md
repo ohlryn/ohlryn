@@ -198,8 +198,14 @@ any timeframe:
   decision again. Refused for a stock, whose exchange takes no orders until it
   opens, and for a portfolio target, which orders on its own schedule.
 
-Python and Rust backtests run both fields alike. A live run refuses either
-until it builds session candles and fills after the close itself.
+Python and Rust backtests run both fields alike, and so does a live run. It
+reads the source candles from the venue, builds the session candles with the
+same function, and decides each at its session's close plus the usual grace --
+an early close included. With `immediate` it decides a session's last candle
+any time before the next session opens, a restart included; a decision still
+missing at that open is not taken there, as its backtest never takes it there.
+A session the source candles leave incomplete signals nothing and is reported
+as an error.
 
 ## Compatibility boundary
 

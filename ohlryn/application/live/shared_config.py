@@ -40,11 +40,12 @@ from ohlryn.strategy_data import (
     CLOSED_CANDLE_ONLY as CLOSED_CANDLE_ONLY,
 )
 from ohlryn.strategy_data import (
-    StrategyDataRequirements as StrategyDataRequirements,
-)
-from ohlryn.strategy_data import (
+    IMMEDIATE,
     strategy_data_requirements,
     strategy_historical_exchange,
+)
+from ohlryn.strategy_data import (
+    StrategyDataRequirements as StrategyDataRequirements,
 )
 
 logger = logging.getLogger(__name__)
@@ -351,9 +352,7 @@ def strategy_settings(
         entry_target_placement=_placement(
             stated("entry_target"), label, "entry_target", default="venue"
         ),
-        entry_lead_seconds=_entry_lead(
-            stated("entry_lead_seconds"), label, requirements.primary_timeframe
-        ),
+        entry_lead_seconds=_entry_lead(stated("entry_lead_seconds"), label, requirements),
         capital_weight=_capital_weight(entry.get("capital_weight"), label),
         safety_limits=_safety_limits(live.get("safety_limits"), label),
         verified_run=_verified_run(live.get("verified_run"), label, root),
@@ -494,13 +493,17 @@ def _verified_run(value: object, label: str, config_path: Path) -> Path | None:
     return (config_path.parent / candidate).resolve()
 
 
-def _entry_lead(value: object, label: str, timeframe: str) -> float:
+def _entry_lead(value: object, label: str, requirements: StrategyDataRequirements) -> float:
     """How early a candle may be decided on, refusing what cannot mean anything.
 
     Bounded by the timeframe below it, because a lead as long as the candle is
     a run deciding on a candle that has barely started -- which is not an early
     decision, it is a different strategy. Absent means zero, which is the
     behaviour of every run that does not ask for this.
+
+    Refused for session candles filled at the next session's open: their
+    backtest fills at the next open, so a lead before the close fills the
+    evening before and holds a night no backtest held.
     """
 
     if value is None:
@@ -510,7 +513,13 @@ def _entry_lead(value: object, label: str, timeframe: str) -> float:
     lead = float(value)
     if lead < 0:
         raise LiveConfigError(f"{label} live entry_lead_seconds must not be negative")
-    candle = parse_timeframe(timeframe).total_seconds()
+    if lead and requirements.session_bars_from and requirements.after_close_fill != IMMEDIATE:
+        raise LiveConfigError(
+            f"{label} live entry_lead_seconds fills a session candle's entry before the close, "
+            "while its backtest fills it at the next session's open; declare "
+            'after_close_fill: "immediate" to enter at the close'
+        )
+    candle = parse_timeframe(requirements.primary_timeframe).total_seconds()
     if lead >= candle:
         raise LiveConfigError(
             f"{label} live entry_lead_seconds is {lead:g}s on a {candle:g}s candle; a lead as "

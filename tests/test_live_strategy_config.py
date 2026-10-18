@@ -493,17 +493,49 @@ def test_the_manual_owner_is_not_a_strategy_id_a_config_may_declare(tmp_path: Pa
 
 
 @pytest.mark.parametrize(
-    ("changes", "message"),
+    "changes",
     [
-        (
-            {"calendar": "nyse_rth", "timeframe": "1d", "session_bars_from": "30m"},
-            "does not build session candles",
-        ),
-        ({"calendar": "cme_globex", "after_close_fill": "immediate"}, "not run live yet"),
+        {"calendar": "nyse_rth", "timeframe": "1d", "session_bars_from": "30m"},
+        {
+            "calendar": "nyse_rth",
+            "timeframe": "1d",
+            "session_bars_from": "30m",
+            "after_close_fill": "immediate",
+        },
+        {"calendar": "cme_globex", "after_close_fill": "immediate"},
     ],
 )
-def test_what_a_live_run_does_not_run_yet_is_refused(tmp_path, changes, message) -> None:
-    # A backtest of the document runs these; a live run would trade other
-    # candles, or at another time, than the run that verified it.
+def test_session_candles_and_fills_after_the_close_run_live(tmp_path, changes) -> None:
+    resolved = _resolved(tmp_path, **changes)
+    assert resolved.requirements.session_bars_from == changes.get("session_bars_from")
+    assert resolved.requirements.after_close_fill == changes.get(
+        "after_close_fill", "next_session_open"
+    )
+
+
+@pytest.mark.parametrize(
+    ("changes", "message"),
+    [
+        ({"calendar": "us_rth", "timeframe": "1d", "session_bars_from": "30m"}, "needs nyse_rth"),
+        (
+            {"calendar": "nyse_rth", "timeframe": "1d", "session_bars_from": "1h"},
+            "does not split the NYSE session",
+        ),
+    ],
+)
+def test_live_refuses_the_session_candles_a_backtest_refuses(tmp_path, changes, message) -> None:
     with pytest.raises(LiveConfigError, match=message):
         _resolved(tmp_path, **changes)
+
+
+def test_a_session_candle_filled_at_the_next_open_is_not_entered_early(tmp_path) -> None:
+    # Its backtest fills at the next session's open; a lead fills the evening
+    # before and holds a night no backtest held.
+    session = {"calendar": "nyse_rth", "timeframe": "1d", "session_bars_from": "30m"}
+    with pytest.raises(LiveConfigError, match='after_close_fill: "immediate"'):
+        _resolved(tmp_path, entry_lead_seconds=5, **session)
+
+    entered_at_the_close = _resolved(
+        tmp_path, entry_lead_seconds=5, after_close_fill="immediate", **session
+    )
+    assert entered_at_the_close.entry_lead_seconds == pytest.approx(5.0)
