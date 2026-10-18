@@ -754,6 +754,12 @@ class LiveStrategyDriver:
                     "a portfolio target does not run on session candles live; it orders on its "
                     "own schedule"
                 )
+            if self._fills_after_close:
+                # Refused by its backtest too, so neither verifies what the other runs.
+                raise LiveConfigError(
+                    "a portfolio target does not fill after the close; it orders on its own "
+                    "schedule"
+                )
             if (
                 self._order_policy is not None
                 and self._order_policy.order_type is not OrderType.MARKET

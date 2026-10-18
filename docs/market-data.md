@@ -152,6 +152,9 @@ evaluation policies belong to downstream adapters.
 emits complete epoch-aligned windows, uses first/max/min/last/sum OHLCV
 aggregation, preserves gaps, and does not synthesize partial windows.
 Calendar-overlap filtering is also owned by the source-neutral data pipeline.
+So is `session_candles`, which builds one candle per NYSE session from finer
+ones and leaves out a session missing any of them; see
+[Session candles](trading-calendar.md#session-candles-and-fills-after-the-close).
 
 `CandleQueryService` is the transport-neutral application seam. A future server
 may project its result into a versioned API DTO, while a monitor remains an API

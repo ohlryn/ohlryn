@@ -153,7 +153,7 @@ typical case is a perpetual on `1d` with `nyse_rth` (or `us_rth`): 00:00 UTC is
 19:00-20:00 in New York, outside regular hours; Python used to succeed with no
 trades while live traded the 24-hour candle at the next open. A 24-hour
 market's daily candle is its UTC day; declaring a calendar does not turn it
-into a regular-session daily candle. For the same reason a perpetual on `12h`
+into a regular-session daily candle -- `session_bars_from`, below, does. For the same reason a perpetual on `12h`
 with `nyse_rth` and a stock on `1d` with `off_us_rth` are refused. Stock `1d`
 with `us_rth` or `nyse_rth`, `cme_globex` on intraday or daily candles, and any
 intraday timeframe with opens inside the session still run.
@@ -235,3 +235,112 @@ order-eligible instants and the candles each strategy's calendar keeps -- and
 follows them, so strategies on one instrument with different calendars, venue
 protections, and candles that overlap a session but open before it run alike
 on both engines.
+
+## Reading a configuration
+
+What a configuration does follows from three things: the instrument -- a stock
+trades in NYSE regular sessions, anything else around the clock -- the
+strategy's `timeframe` and `calendar`, and where its stop and target are
+enforced. Those two are stated as `live.stop_loss` and `live.take_profit`, and a
+backtest reads them as well: `local`, the default, is a level the strategy
+watches itself and works only while its calendar takes orders; `venue` rests at
+the exchange and fills on any market candle.
+
+| Configuration | Candles the strategy reads | Decides on a candle | A session's last candle fills | `local` stop or target | `venue` stop or target | Marked, funded and liquidated |
+|---|---|---|---|---|---|---|
+| 24-hour market, `always_open` | every candle, on the UTC grid | at its close | no session closes: every decision fills at the next candle's open | at any time | at any time | on every candle |
+| 24-hour market, intraday timeframe, `cme_globex`, `nyse_rth` or `us_rth` | those overlapping the calendar | at its close, inside the session | `next_session_open`: the next session's first candle. `immediate`: the first market candle at or after the close | while the calendar takes orders | on any market candle | on every candle, around the clock |
+| 24-hour market, `1d` + `nyse_rth` + `session_bars_from` | one per NYSE session, built from the source candles | at the session's close | `next_session_open`: the next session's open. `immediate`: at the close | inside the session | on any source candle | on every source candle, around the clock |
+| Stock, `1d` + `us_rth` or `nyse_rth` | the vendor's daily candle, one per NYSE session | at the session's close | at the next session's open | inside the session | inside the session: a stock has no candle outside it | inside the session |
+
+Refused before running, by backtests and live runs alike:
+
+- **No decision instant takes orders.** A 24-hour market's `12h`, `1d` or
+  longer candle with `nyse_rth` or `us_rth` and no `session_bars_from`; a stock's
+  `1d` with `off_us_rth`, and its candles longer than a day with `nyse_rth` or
+  `us_rth`.
+- **Session candles that cannot be built.** `session_bars_from` on a stock, on a
+  timeframe other than `1d`, on a calendar other than `nyse_rth`, or from a
+  source that does not split 09:30, 13:00 and 16:00 New York time.
+- **A fill nothing takes.** `after_close_fill: immediate` for a stock, whose
+  exchange takes no orders until it opens, and for a portfolio target, which
+  orders on its own schedule.
+- **A level in two places.** `stop_loss` or `take_profit` of `both`.
+
+A live run also refuses a portfolio target on session candles.
+
+`us_rth` is Monday to Friday, 09:30-16:00 New York time, and nothing else: it
+knows no holiday and no early close. A stock's `1d` does not notice -- its
+candles are NYSE sessions whichever of the two it declares. A 24-hour market on
+an intraday timeframe with `us_rth` decides, and works its `local` stops, on
+Thanksgiving and until 16:00 on the Friday after it, as on any weekday. Declare
+`nyse_rth` to follow the exchange's schedule.
+
+### A week, configuration by configuration
+
+Thanksgiving week 2025: Thursday 27 November is a NYSE holiday, Friday closes
+at 13:00, and New York is five hours behind UTC. Each line is a strategy
+entering on that one candle: `tests/test_trading_calendar_timeline.py` runs it
+through the engine for the fill and takes the candle and its decision from the
+calendar, and fails when a timeline here differs.
+
+A session candle of a 24-hour market. With `next_session_open`, Wednesday's
+decision waits over Thanksgiving and Friday's over the weekend; `immediate`
+fills each at its close, and the position is then held while the exchange is
+shut.
+
+```text
+24-hour market, 1d + nyse_rth + session_bars_from 30m, New York time
+candle                  decided           next_session_open immediate
+Mon 11-24 09:30-16:00   Mon 11-24 16:00   Tue 11-25 09:30   Mon 11-24 16:00
+Wed 11-26 09:30-16:00   Wed 11-26 16:00   Fri 11-28 09:30   Wed 11-26 16:00
+Thu 11-27               closed for Thanksgiving: no candle
+Fri 11-28 09:30-13:00   Fri 11-28 13:00   Mon 12-01 09:30   Fri 11-28 13:00
+```
+
+The same candle across the change to summer time on 8 March 2026, in UTC: the
+16:00 close is 21:00 UTC on the Friday before and 20:00 UTC on the Monday after.
+
+```text
+24-hour market, 1d + nyse_rth + session_bars_from 30m, UTC
+candle                  decided           immediate
+Fri 03-06 14:30-21:00   Fri 03-06 21:00   Fri 03-06 21:00
+Mon 03-09 13:30-20:00   Mon 03-09 20:00   Mon 03-09 20:00
+```
+
+The last quarter hour before `cme_globex` breaks, from 17:00 to 18:00 each day
+and from Friday 17:00 to Sunday 18:00. The instrument trades through the break,
+so `immediate` fills at 17:00. The profile knows no CME holiday: Thanksgiving
+runs as any Thursday.
+
+```text
+24-hour market, 15m + cme_globex, New York time
+candle                  decided           next_session_open immediate
+Mon 11-24 16:45-17:00   Mon 11-24 17:00   Mon 11-24 18:00   Mon 11-24 17:00
+Thu 11-27 16:45-17:00   Thu 11-27 17:00   Thu 11-27 18:00   Thu 11-27 17:00
+Fri 11-28 16:45-17:00   Fri 11-28 17:00   Sun 11-30 18:00   Fri 11-28 17:00
+```
+
+A stock's daily candle, dated at its session's date by the vendor and moved to
+the session's open. Every decision fills at the next session's open.
+
+```text
+stock, 1d + us_rth or nyse_rth, New York time
+candle                  decided           fills
+Mon 11-24 09:30-16:00   Mon 11-24 16:00   Tue 11-25 09:30
+Wed 11-26 09:30-16:00   Wed 11-26 16:00   Fri 11-28 09:30
+Thu 11-27               closed for Thanksgiving: no candle
+Fri 11-28 09:30-13:00   Fri 11-28 13:00   Mon 12-01 09:30
+```
+
+A 24-hour market's daily candle is its UTC day, decided at midnight UTC -- 19:00
+the evening before in New York -- and filled at once, holidays and weekends
+alike.
+
+```text
+24-hour market, 1d + always_open, UTC
+candle                  decided           fills
+Wed 11-26 00:00-24:00   Thu 11-27 00:00   Thu 11-27 00:00
+Thu 11-27 00:00-24:00   Fri 11-28 00:00   Fri 11-28 00:00
+Sat 11-29 00:00-24:00   Sun 11-30 00:00   Sun 11-30 00:00
+```

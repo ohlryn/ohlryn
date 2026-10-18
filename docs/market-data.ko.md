@@ -140,6 +140,9 @@ settlement.date <= as_of
 윈도우를 내보내고, first/max/min/last/sum OHLCV 집계를 쓰고, 공백을 보존하며,
 부분 윈도우를 합성하지 않습니다. 캘린더 겹침 필터링도 소스 중립 데이터
 파이프라인이 소유합니다.
+더 짧은 캔들로 NYSE 세션마다 캔들 하나를 만들고 원천 캔들이 하나라도 빠진 세션은
+빼는 `session_candles`도 마찬가지입니다.
+[세션 일봉](trading-calendar.md#세션-일봉과-마감-뒤-체결)을 참고하세요.
 
 `CandleQueryService`는 전송 방식에 중립인 애플리케이션 seam입니다. 향후 서버가
 그 결과를 버전이 매겨진 API DTO로 투영할 수 있고, monitor는 API 클라이언트로

@@ -3042,3 +3042,23 @@ async def test_net_zero_owner_close_requires_real_account_margin(direction, free
     else:
         assert run.ledger.position(pair, "portfolio") is None
         assert run.venue.positions[pair].position_amount == 10
+
+
+async def test_a_portfolio_target_does_not_fill_after_the_close_live():
+    # Refused by its backtest too: neither would verify what the other runs.
+    from ohlryn.application.live.errors import LiveConfigError
+
+    run = Run()
+    driver = LiveStrategyDriver(
+        strategy_id="portfolio",
+        strategy_type=PortfolioStrategy,
+        params={},
+        instrument_ids=PAIRS,
+        capital_weight=0.95,
+        requirements=StrategyDataRequirements(
+            primary_timeframe="1h", required_history_bars=18, after_close_fill="immediate"
+        ),
+    )
+
+    with pytest.raises(LiveConfigError, match="does not fill after the close"):
+        await driver.start(run.context())

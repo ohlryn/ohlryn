@@ -134,10 +134,13 @@ _OPTIONAL_STRATEGY_FIELDS = frozenset(
         # a venue. Named here so the one document a bot is authored in still
         # loads for the mode that cannot act on them.
         "entry_lead_seconds",
-        "stop_loss",
-        "take_profit",
         "entry_target",
         "execution_policy",
+        # Where a stop and a target are enforced, which a simulation does read
+        # (`_placement`): one the strategy watches itself fires only while its
+        # calendar takes orders, one resting at the venue on every market candle.
+        "stop_loss",
+        "take_profit",
     }
 )
 

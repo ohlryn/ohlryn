@@ -142,7 +142,7 @@ rate의 비례 비용 활성화) 또는 `false`, `funding`은 `true`/`false`입�
 
 | Field | 필수 | 허용값 | Runtime 지원과 의미 |
 |---|---:|---|---|
-| `calendar` | 예 | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, `off_us_rth` | **실행 반영.** 전략의 거래 session입니다. 전략은 이 session과 겹치는 candle만 읽고, 판단과 직접 감시하는 손절·익절은 이 session이 주문을 받을 때만 합니다. 24시간 상품은 그래도 모든 candle에서 평가·펀딩·청산되고, 거래소에 걸어 둔 손절·익절(`live.stop_loss`/`live.take_profit`이 `venue`)은 어느 candle에서나 체결됩니다. 주식은 항상 거래소의 session을 따릅니다 |
+| `calendar` | 예 | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, `off_us_rth` | **실행 반영.** 전략의 거래 session입니다. 전략은 이 session과 겹치는 candle만 읽고, 판단과 직접 감시하는 손절·익절은 이 session이 주문을 받을 때만 합니다. 24시간 상품은 그래도 모든 candle에서 평가·펀딩·청산되고, 거래소에 걸어 둔 손절·익절(`live.stop_loss`/`live.take_profit`이 `venue`)은 어느 candle에서나 체결됩니다. 주식은 항상 거래소의 session을 따릅니다. [설정 읽기](trading-calendar.md#설정-읽기) 참고 |
 | `session_bars_from` | 아니요 | `timeframe`보다 짧고 뉴욕 시각 09:30·13:00·16:00을 나누는 timeframe(예: `30m`) | **실행 반영.** `nyse_rth`·`1d`인 24시간 상품 전략이 이 봉으로 NYSE 세션마다 일봉을 만들고, 이 봉이 상품을 평가합니다. 원천 봉이 빠진 세션은 봉이 없고 manifest `missing_sessions`에 남습니다. [세션 일봉](trading-calendar.md#세션-일봉과-마감-뒤-체결) 참고. 주식, 다른 timeframe·캘린더는 거부합니다. 라이브도 같은 방식으로 세션 봉을 만듭니다 |
 | `after_close_fill` | 아니요 | `next_session_open`(기본값) 또는 `immediate` | **실행 반영.** 세션 마지막 봉의 판단을 다음 세션 개장에 체결할지, 마감 뒤 첫 시장 봉에 체결할지 정합니다. `immediate`는 주식·포트폴리오 목표에서 거부합니다. 라이브도 같은 시각에 판단합니다 |
 | `execution_policy.event_order` | 예 | `candle_event_order_v1` | **실행 반영.** 유일하게 지원하는 candle 내부 event 순서 |
