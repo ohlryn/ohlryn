@@ -752,3 +752,58 @@ async def test_a_skipped_window_is_announced_once_across_restarts(tmp_path, monk
     finally:
         adapter._journal.close()
         store.close()
+
+
+def test_a_retired_requoted_order_does_not_inflate_the_filled_denominator():
+    from ohlryn.application.live.portfolio_notifications import _render
+
+    state = {
+        "status": "COMPLETE",
+        "target": {"weights": []},
+        "result_snapshot": {"held": [], "unrealized_pnl": 0.0},
+        "orders": [
+            # Blocked at admission, then retired and replanned under a new
+            # client_order_id once the phase's other orders had settled.
+            {
+                "client_order_id": "a-1",
+                "phase": "OPEN",
+                "symbol": "BTC/USDT",
+                "status": "blocked",
+                "filled_quantity": 0.0,
+                "retired": True,
+            },
+            {
+                "client_order_id": "a-2",
+                "phase": "OPEN",
+                "symbol": "BTC/USDT",
+                "status": "filled",
+                "filled_quantity": 1.0,
+            },
+        ],
+    }
+
+    summary = _render(state, "portfolio", 0.0, 0.0, 0)
+
+    assert "체결 1/1" in summary
+    assert "신규 1" in summary
+
+
+def test_holdings_match_ignores_source_order_but_not_real_changes():
+    from ohlryn.application.live.portfolio_notifications import _holdings_match
+
+    a = [
+        {"trade_id": 1, "symbol": "SPY/USDT", "side": 1, "amount": 0.11},
+        {"trade_id": 2, "symbol": "PAXG/USDT", "side": 1, "amount": 0.016},
+    ]
+    # Same two holdings, read back in a different order (as the engine's
+    # pair-sorted snapshot and the store's entry-date-sorted read would).
+    b = [
+        {"trade_id": 2, "symbol": "PAXG/USDT", "side": 1, "amount": 0.016},
+        {"trade_id": 1, "symbol": "SPY/USDT", "side": 1, "amount": 0.11},
+    ]
+    assert _holdings_match(a, b)
+
+    c = [
+        {"trade_id": 2, "symbol": "PAXG/USDT", "side": 1, "amount": 0.016},
+    ]
+    assert not _holdings_match(a, c)

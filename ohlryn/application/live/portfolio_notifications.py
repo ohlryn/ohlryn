@@ -70,6 +70,20 @@ def _money(value, currency="USDT"):
     return "미확인" if value is None else number(round(value, 8)) + " " + escape(currency)
 
 
+def _holdings_match(a, b):
+    """Same holdings, regardless of the read order of their two sources.
+
+    The engine's own snapshot is ordered by (pair, strategy); the store this
+    module reads from orders by (entry_date, id). Comparing the raw lists
+    flags every multi-leg completion as a late composition change.
+    """
+
+    def key(holding):
+        return holding["trade_id"]
+
+    return sorted(a, key=key) == sorted(b, key=key)
+
+
 def _render(
     state, name, realized, fee, sl_ready, *, followup=False, currency="USDT", cash_account=False
 ):
@@ -128,7 +142,9 @@ def _render(
         lines.append(
             "비중 기준: 전략 배정 자본 · " + ("목표 금액" if cash_account else "목표 증거금")
         )
-    planned = state.get("orders", [])
+    # A blocked/requoted order is retired and replanned under a new identity;
+    # the retired row must not also count toward how many legs this phase has.
+    planned = [e for e in state.get("orders", []) if not e.get("retired")]
     counts = {
         phase: sum(e["phase"] == phase and e["filled_quantity"] > 0 for e in planned)
         for phase in ("CLOSE", "OPEN", "REDUCE", "INCREASE")
@@ -286,7 +302,7 @@ async def process_results(
             {"trade_id": t.id, "symbol": t.pair, "side": t.side.value, "amount": t.current_amount}
             for t in held
         ]
-        state["composition_changed"] = actual != prior
+        state["composition_changed"] = not _holdings_match(actual, prior)
         state["result_snapshot"] = {
             "held": actual,
             "captured_at": now.isoformat(),
