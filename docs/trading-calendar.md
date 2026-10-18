@@ -166,10 +166,23 @@ that can shift the true next opening by one hour. Ohlryn intentionally corrects
 this behavior; fixture cases classify the divergence as `vector-bug` rather
 than preserving it as compatibility.
 
-The event-driven engine executes all five public profiles. It applies
-them the way the migrated historical path does: interval-overlap filtering at
-load time, never an instant check inside the execution loop. `is_order_eligible`
-stays a live-trading judgement. An excluded candle is absent from the run
-entirely, so it carries no equity mark, no fill, and no liquidation
-evaluation — that consequence follows from the filter rather than from a
-separate session rule.
+## Market candles and strategy calendars
+
+The event-driven engine executes all five public profiles and reads candles
+at two levels. An instrument's market candles are the NYSE regular session's
+for a stock and every candle for anything else, which trades around the
+clock. The instrument is marked, funded and liquidated on each of them, and a
+stop or take profit resting at the venue (`venue`) can fill on any of them.
+A strategy's calendar decides what the strategy itself sees and when it acts:
+it reads only the candles whose interval overlaps the calendar, and at each
+event the loop asks `is_order_eligible` whether that calendar takes orders,
+skipping the strategy's decisions and the stops and targets it watches itself
+(`local`) when it does not. A perpetual traded by a `cme_globex` strategy is
+therefore still marked and liquidated over the weekend and the daily break,
+while the strategy neither decides then nor fires a local stop.
+
+The Rust provider takes the same answers from Python -- each calendar's
+order-eligible instants and the candles each strategy's calendar keeps -- and
+follows them, so strategies on one instrument with different calendars, venue
+protections, and candles that overlap a session but open before it run alike
+on both engines.

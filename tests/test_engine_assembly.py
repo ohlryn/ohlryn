@@ -2399,8 +2399,10 @@ def test_strategies_on_different_instruments_may_state_different_sessions(
     engine = _build(workspace, document)
     sessions = engine.pair_session_map
     assert sessions[first["instruments"][0]["id"]] == "always_open"
-    # Loaded only for the session the one strategy trading it declares.
-    assert sessions["ETH/USDT:USDT"] == "us_rth"
+    # A 24-hour instrument is priced around the clock whatever calendar the
+    # one strategy trading it declares; that calendar bounds the strategy.
+    assert sessions["ETH/USDT:USDT"] == "always_open"
+    assert engine.strategy_session_map[("ETH/USDT:USDT", "second")] == "us_rth"
 
 
 def _build_from(root: Path, document: dict, **options):
@@ -2514,21 +2516,19 @@ def test_a_catalog_records_the_workspace_it_was_read_from(workspace: Path) -> No
 
 
 @pytest.mark.parametrize(
-    ("live", "session", "stopped"),
+    ("live", "stopped"),
     [
-        ({"stop_loss": "local"}, "us_rth", False),
-        ({"stop_loss": "venue"}, "always_open", True),
-        # The target rests at the venue, so the market's candles are loaded;
-        # the watched stop still does not act on the ones outside the session.
-        ({"stop_loss": "local", "take_profit": "venue"}, "always_open", False),
+        ({"stop_loss": "local"}, False),
+        ({"stop_loss": "venue"}, True),
+        ({"stop_loss": "local", "take_profit": "venue"}, False),
     ],
 )
 async def test_a_crypto_stop_acts_outside_the_strategy_calendar_only_at_the_venue(
-    workspace: Path, live: dict, session: str, stopped: bool
+    workspace: Path, live: dict, stopped: bool
 ) -> None:
-    # PAXG trades around the clock while its strategy keeps CME hours. A stop
-    # the strategy watches does not see the wick after the session closes --
-    # the candle is not even loaded -- while one resting at the venue fills.
+    # PAXG trades around the clock while its strategy keeps CME hours. The
+    # wick after the session closes marks the position either way; a stop the
+    # strategy watches does not act on it, while one resting at the venue fills.
     candles = workspace / "data" / "example-venue"
     hours = pd.date_range("2026-01-02T14:00", periods=10, freq="1h", tz="UTC")
     lows = [99.0] * 10
@@ -2561,7 +2561,7 @@ async def test_a_crypto_stop_acts_outside_the_strategy_calendar_only_at_the_venu
     await engine.run_async()
 
     trade = engine.repository.trades[0]
-    assert engine.pair_session_map[_PAIR] == session
+    assert engine.pair_session_map[_PAIR] == "always_open"
     assert (trade.get_custom_data("exit_tag") == "stop_loss") is stopped
 
 

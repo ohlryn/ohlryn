@@ -355,7 +355,7 @@ def build_engine(
                 f"strategy {run.strategy_id!r} reads signal inputs whose stored sessions end "
                 f"before the run starts at {start.isoformat()}: {', '.join(behind)}"
             )
-    pair_session_map = _pair_sessions(pair_market_map, strategy_runs)
+    pair_session_map = _pair_sessions(pair_market_map)
 
     cost_model = spec.cost_model
     strategy_cost_models = {
@@ -677,36 +677,20 @@ def _strategy_run(
     )
 
 
-def _pair_sessions(
-    pair_market_map: Mapping[str, tuple[MarketType, str]], strategy_runs: list[StrategyRun]
-) -> dict[str, str]:
+def _pair_sessions(pair_market_map: Mapping[str, tuple[MarketType, str]]) -> dict[str, str]:
     """The sessions each instrument's candles are loaded for.
 
     A stock follows its exchange: a strategy cannot make a closed exchange
-    tradable. Anything else is loaded only for the calendar its strategies
-    trade in, so nothing -- a stop, a mark, a fill -- happens outside it. The
-    exceptions need the market's own candles: strategies on one instrument
-    that disagree about their calendar, and a stop or target resting at the
-    venue, which the venue fills whether or not the strategy's session is open.
+    tradable. Anything else trades around the clock, so it is marked, funded and
+    liquidated around the clock whatever its strategies' calendars say; those
+    calendars bound when each strategy reads candles and decides, and a stop or
+    target it watches itself acts only inside its own.
     """
 
-    sessions: dict[str, str] = {}
-    for pair, (source_market_type, _source_exchange) in pair_market_map.items():
-        if source_market_type is MarketType.STOCK:
-            sessions[pair] = "nyse_rth"
-            continue
-        runs = [run for run in strategy_runs if pair in run.pairs]
-        calendars = {run.calendar for run in runs}
-        rests_at_venue = any(
-            run.stop_loss_placement != "local" or run.take_profit_placement != "local"
-            for run in runs
-        )
-        sessions[pair] = (
-            str(next(iter(calendars)))
-            if len(calendars) == 1 and None not in calendars and not rests_at_venue
-            else "always_open"
-        )
-    return sessions
+    return {
+        pair: "nyse_rth" if source_market_type is MarketType.STOCK else "always_open"
+        for pair, (source_market_type, _source_exchange) in pair_market_map.items()
+    }
 
 
 _PLACEMENTS = ("local", "venue")

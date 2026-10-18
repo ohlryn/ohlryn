@@ -8,3 +8,4 @@ pub mod data;
 pub mod quantity;
 pub mod portfolio;
 pub mod daily;
+pub mod session;

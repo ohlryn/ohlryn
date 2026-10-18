@@ -257,6 +257,8 @@ pub(crate) struct PortfolioCandle<'a> {
     pub lows: &'a [f64],
     pub highs: &'a [f64],
     pub market: &'a [Option<usize>],
+    /// Whether each strategy's calendar takes orders this step.
+    pub strategy_open: &'a [bool],
     pub current_time: i64,
     /// Each strategy's analyzed frame per local pair, as the loop now reads them.
     pub frames: &'a [Vec<&'a DataFrame>],
@@ -290,7 +292,10 @@ impl PortfolioCandle<'_> {
 
     fn can_order(&self, strategy: usize, local: usize, pair: usize) -> bool {
         let index = self.cache_indices[strategy][local];
-        self.market[pair].is_some() && index != usize::MAX && self.cache.valid[index][self.step]
+        self.market[pair].is_some()
+            && self.strategy_open[strategy]
+            && index != usize::MAX
+            && self.cache.valid[index][self.step]
     }
 }
 

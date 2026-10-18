@@ -453,7 +453,7 @@ fn dataframe(columns: &Value, signals: &Value, raw: bool) -> DataFrame {
     frame
 }
 
-fn run(scenario: &Value) -> BacktestResult {
+fn run(scenario: &Value, with_sessions: bool) -> BacktestResult {
     let config = &scenario["config"];
     let margin_mode = match config["margin_mode"].as_str().unwrap() {
         "cross" => MarginMode::Cross,
@@ -493,6 +493,8 @@ fn run(scenario: &Value) -> BacktestResult {
     let mut entries = Vec::new();
     let mut strategies: Vec<Box<dyn IStrategy>> = Vec::new();
     let mut frames = Vec::new();
+    // A pair's candles where a strategy's calendar keeps fewer of them.
+    let mut market_frames: HashMap<(String, String), DataFrame> = HashMap::new();
     for run in runs {
         let strategy_id = run["strategy_id"].as_str().unwrap().to_string();
         let timeframe = run["timeframe"].as_str().unwrap().to_string();
@@ -511,6 +513,13 @@ fn run(scenario: &Value) -> BacktestResult {
                         // makes it in `calculate_indicators` with the same helper.
                         let rows = candles(&scenario["candles"][informative][pair.as_str()]);
                         merge_informative_pair(&mut frame, &rows, &timeframe, informative);
+                    }
+                    // The candles the strategy's calendar keeps, and the market's
+                    // beside them, as a provider sends them.
+                    if let Some(runs) = run["session_bars"].get(pair.as_str()) {
+                        let runs: Vec<[i64; 2]> = serde_json::from_value(runs.clone()).unwrap();
+                        frame = frame.within(&runs);
+                        market_frames.insert((pair.clone(), timeframe.clone()), candles(columns));
                     }
                     (pair.clone(), frame)
                 })
@@ -535,6 +544,13 @@ fn run(scenario: &Value) -> BacktestResult {
         )
         .with_timeframe(timeframe)
         .with_param_schedule(schedule);
+        if let Some(calendar) = run["calendar"].as_str() {
+            entry = entry.with_calendar(
+                calendar.to_string(),
+                run["watched_stop"].as_bool().unwrap(),
+                run["watched_target"].as_bool().unwrap(),
+            );
+        }
         entry.portfolio_execution = ohlryn_engine::portfolio::PortfolioExecution {
             include_unrealized: run["portfolio"]["capital_basis"].as_str() != Some("realized"),
             limit_ceiling_bps: run["portfolio"]["limit_ceiling_bps"].as_f64(),
@@ -589,12 +605,17 @@ fn run(scenario: &Value) -> BacktestResult {
         }
         strategy.restore_schedule_params();
     }
-    Backtester::new(backtest_config)
+    let mut backtester = Backtester::new(backtest_config)
         .with_daily_candles(serde_json::from_value(config.get("daily_candles").cloned().unwrap_or(serde_json::json!({}))).unwrap())
         .with_funding_series(funding)
-        .with_quantity_rules(quantity_rules)
-        .run_analyzed(&pairing, &analyzed, variants)
-        .expect("the scenario runs")
+        .with_quantity_rules(quantity_rules);
+    if with_sessions {
+        let sessions = &config["sessions"];
+        backtester = backtester
+            .with_sessions(serde_json::from_value(sessions.clone()).unwrap(), market_frames)
+            .with_strict_market_orders(config["strict_market_orders"].as_bool().unwrap());
+    }
+    backtester.run_analyzed(&pairing, &analyzed, variants).expect("the scenario runs")
 }
 
 fn project_trade(trade: &Trade, fields: &[String], open_only: &[String]) -> serde_json::Map<String, Value> {
@@ -712,7 +733,7 @@ fn strings(value: &Value) -> Vec<String> {
 #[test]
 fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 7, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 8, "the fixture format changed; update this test with it");
     let trade_fields = strings(&fixture["trade_fields"]);
     let open_only = strings(&fixture["open_only_trade_fields"]);
     let equity_fields = strings(&fixture["equity_fields"]);
@@ -722,14 +743,24 @@ fn rust_loop_reproduces_every_python_trade_and_equity_bar() {
     assert!(!scenarios.is_empty());
 
     let mut failures = Vec::new();
-    for scenario in scenarios {
-        let name = scenario["name"].as_str().unwrap();
+    // A provider gates every run by its sessions, so a scenario without a
+    // calendar of its own must land on the same records either way.
+    let replays = scenarios.iter().flat_map(|scenario| {
+        let gated = scenario["config"]["gated"].as_bool().unwrap();
+        [(scenario, true), (scenario, false)].into_iter().filter(move |(_, sessions)| *sessions || !gated)
+    });
+    for (scenario, with_sessions) in replays {
+        let name = format!(
+            "{}{}",
+            scenario["name"].as_str().unwrap(),
+            if with_sessions { " (sessions)" } else { "" }
+        );
         let expected = &scenario["expected"];
         assert!(
             !expected["trades"].as_array().unwrap().is_empty(),
             "{name}: a scenario without trades guards nothing"
         );
-        let result = run(scenario);
+        let result = run(scenario, with_sessions);
 
         let trades: Vec<_> = result
             .trades
@@ -802,7 +833,7 @@ impl IStrategy for ReadsHistoryOnly {
 #[test]
 fn history_start_is_the_python_engines_for_every_budget_case() {
     let fixture = fixture();
-    assert_eq!(fixture["version"], 7, "the fixture format changed; update this test with it");
+    assert_eq!(fixture["version"], 8, "the fixture format changed; update this test with it");
     let cases = fixture["history_cases"].as_array().unwrap();
     assert!(!cases.is_empty());
 

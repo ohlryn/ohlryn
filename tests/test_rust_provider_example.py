@@ -474,3 +474,137 @@ def test_one_venue_across_timeframes_walks_the_union_on_both_engines(installed, 
     # Held past its last candle, the perp is closed at the next step of the run.
     assert perp_trades[-1]["exit_reason"] == "pair_inactive"
     assert perp_trades[-1]["exit_time"] == "2026-06-02T00:00:00.000000Z"
+
+
+def _hourly_perp(tmp_path: Path, seed: int) -> tuple[Path, object]:
+    """The guide's data with hourly perp candles, so a calendar has hours to keep and drop."""
+    import shutil
+
+    import pandas as pd
+
+    data = tmp_path / "data"
+    shutil.copytree(DATA, data)
+    rng = np.random.default_rng(seed)
+    hours = pd.date_range("2026-01-01", "2026-06-29 23:00", freq="1h", tz="UTC")
+    closes = 43.31 * np.exp(np.cumsum(rng.normal(0.0, 0.006, len(hours))))
+    opens = np.concatenate([[43.31], closes[:-1]])
+    spread = np.abs(rng.normal(0.0, 0.003, len(hours)))
+    pd.DataFrame(
+        {
+            "date": hours,
+            "open": opens,
+            "high": np.maximum(opens, closes) * (1 + spread),
+            "low": np.minimum(opens, closes) * (1 - spread),
+            "close": closes,
+            "volume": 1000.0,
+        }
+    ).to_feather(data / "demo-venue/futures/DEMOPERP_USDT_USDT-1h-futures.feather")
+    return data, hours
+
+
+_PERP = {
+    "class_name": "CrossoverStrategy",
+    "instruments": ["DEMOPERP/USDT:USDT"],
+    "timeframe": "1h",
+    "strategy_params": {"fast": 5, "slow": 20, "stake_amount": 3000.0},
+}
+
+
+@pytest.mark.parametrize("both", [False, True], ids=["one_calendar", "two_calendars"])
+def test_a_session_calendar_on_a_24_hour_market_runs_alike_on_both_engines(
+    installed, tmp_path, both
+):
+    # The perp trades around the clock and is priced, funded and liquidated on
+    # every hourly candle. A us_rth strategy reads and decides only on the
+    # candles that overlap US hours -- not on the 14:00 UTC one, which overlaps
+    # but opens before the session -- and an always-open one beside it on the
+    # same instrument decides on all of them.
+    data, hours = _hourly_perp(tmp_path, 20261018)
+    document = _document()
+    document["strategies"] = [{**_PERP, "id": "perp-rth", "calendar": "us_rth"}]
+    if both:
+        document["strategies"].append(
+            {
+                **_PERP,
+                "id": "perp-clock",
+                "calendar": "always_open",
+                "strategy_params": {"fast": 10, "slow": 40, "stake_amount": 3000.0},
+            }
+        )
+
+    def run(engine):
+        return run_backtest(
+            load_backtest_spec(json.dumps(document)),
+            config_root=EXAMPLE,
+            data_dir=data,
+            output_root=tmp_path / engine,
+            engine=engine,
+            run_id="parity",
+            created_at=CREATED,
+        ).artifact
+
+    python, native = run("python"), run("rust")
+    for name in ("trades", "equity", "orders", "costs", "liquidations"):
+        actual = getattr(native, name).records
+        expected = getattr(python, name).records
+        assert len(actual) == len(expected), name
+        for left, right in zip(actual, expected, strict=True):
+            assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8), name
+    # Every hour is priced, and the session strategy traded only in session
+    # but for the close at the end of the data.
+    from ohlryn.calendar import get_calendar, is_order_eligible
+
+    assert len(python.equity.records) == len(hours)
+    session = {
+        trade["trade_id"]
+        for trade in python.trades.records
+        if trade["strategy_id"] == "perp-rth" and trade["exit_reason"] != "end_of_data"
+    }
+    fills = [
+        datetime.fromisoformat(order["timestamp"].replace("Z", "+00:00"))
+        for order in python.orders.records
+        if order["trade_id"] in session
+    ]
+    assert fills
+    assert all(is_order_eligible(get_calendar("us_rth"), moment) for moment in fills)
+
+
+def test_portfolio_inputs_are_read_in_the_strategy_calendar(installed, tmp_path, monkeypatch):
+    # A Rust portfolio's resolved inputs are prepared in Python from the
+    # candles the strategy reads -- those its calendar keeps -- not from the
+    # instrument's market candles around the clock.
+    from datetime import timedelta
+
+    import pandas as pd
+
+    from ohlryn.backtest import native_provider
+    from ohlryn.calendar import get_calendar, intervals_overlap_open
+    from ohlryn.strategy import IStrategy
+
+    data, _hours = _hourly_perp(tmp_path, 1)
+    document = _document()
+    document["strategies"] = [{**_PERP, "id": "portfolio", "calendar": "us_rth"}]
+    # The example port is not a portfolio; stand one in up to the preparation.
+    for check in ("_require_same_portfolio_mode", "_require_native_instance"):
+        monkeypatch.setattr(native_provider.NativeBackend, check, lambda *args: None)
+    read = {}
+
+    def prepare(self, start, end, pairs):
+        read["frame"] = self.dp.dataframes[(pairs[0], "1h")]
+        raise ValueError("prepared")
+
+    monkeypatch.setattr(IStrategy, "native_portfolio_inputs", prepare, raising=False)
+    monkeypatch.setattr(IStrategy, "portfolio_rebalance_enable", True)
+    with pytest.raises(BackendError, match="prepared"):
+        run_backtest(
+            load_backtest_spec(json.dumps(document)),
+            config_root=EXAMPLE,
+            data_dir=data,
+            output_root=tmp_path,
+            engine="rust",
+            run_id="parity",
+            created_at=CREATED,
+        )
+    opens = pd.DatetimeIndex(read["frame"]["date"])
+    assert len(opens)
+    assert intervals_overlap_open(get_calendar("us_rth"), opens, timedelta(hours=1)).all()

@@ -151,7 +151,7 @@ fields those scalars resolve to.
 
 | Field | Required | Accepted value | Runtime status and meaning |
 |---|---:|---|---|
-| `calendar` | yes | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, or `off_us_rth` | **Executed.** Strategy trading session. An instrument's candles are loaded only for it, so nothing -- a stop, a mark, a fill -- happens outside it. The market's own candles are loaded instead when strategies on one instrument declare different sessions or a stop or target rests at the venue (`live.stop_loss`/`live.take_profit` of `venue`); a protection the strategy watches locally still acts only inside its session. A stock always follows its exchange's session |
+| `calendar` | yes | `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, or `off_us_rth` | **Executed.** Strategy trading session: the strategy reads the candles that overlap it, and decides and works a stop or target it watches itself only while it takes orders. A 24-hour instrument is still marked, funded and liquidated on every candle, and a stop or target resting at the venue (`live.stop_loss`/`live.take_profit` of `venue`) fills on any of them. A stock always follows its exchange's session |
 | `execution_policy.event_order` | yes | `candle_event_order_v1` | **Executed.** The only supported within-candle event sequence |
 | `mark_policy.policy` | yes | `position_worst` or `underlying_netting` | **Executed.** `isolated` margin requires `position_worst`; `cash` also permits only `position_worst` structurally |
 | `liquidation_policy.maintenance_margin_rate` | yes | finite number `>= 0` and `< 1` | **Executed.** Must be `> 0` for `cross`/`isolated`; must be `0` for `cash` |

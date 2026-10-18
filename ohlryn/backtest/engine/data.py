@@ -296,6 +296,27 @@ DELISTED_AFTER = timedelta(days=1)
 _TRIM_COLUMNS = ["date", "open", "high", "low", "close", "volume"]
 
 
+def strategy_calendar_frame(
+    frame: pd.DataFrame, calendar_id: str, market_calendar_id: str, timeframe: str
+) -> pd.DataFrame | None:
+    """The candles a strategy trading ``calendar_id`` reads of an instrument's market candles.
+
+    Those whose interval overlaps one of its sessions; ``None`` when it is the
+    market's own calendar, which already bounded the frame.
+    """
+
+    if calendar_id == market_calendar_id:
+        return None
+    return _canonical_raw_frame(
+        filter_calendar_overlaps(
+            normalize_ohlcv_dates_for_calendar(frame.copy()),
+            get_calendar(calendar_id),
+            parse_timeframe(timeframe),
+            open_time_column="date",
+        )
+    )
+
+
 def trim_settled_tail(frame: pd.DataFrame) -> pd.DataFrame:
     """End a settled contract's series at its last traded candle.
 
@@ -1225,18 +1246,15 @@ class StrategyDataProxy:
         # reshapes for its own calendar, or one a loader stood in for the
         # source's returned -- is normalized and validated here.
         dataframe, trusted = load_canonical_ohlcv(self._delegate, pair, timeframe)
-        if self._calendar is not None and self._calendar != self._delegate.pair_session_map.get(
-            pair, "always_open"
-        ):
-            dataframe = _canonical_raw_frame(
-                filter_calendar_overlaps(
-                    normalize_ohlcv_dates_for_calendar(dataframe.copy()),
-                    get_calendar(self._calendar),
-                    parse_timeframe(timeframe),
-                    open_time_column="date",
-                )
+        if self._calendar is not None:
+            narrowed = strategy_calendar_frame(
+                dataframe,
+                self._calendar,
+                self._delegate.pair_session_map.get(pair, "always_open"),
+                timeframe,
             )
-            trusted = True
+            if narrowed is not None:
+                dataframe, trusted = narrowed, True
         window = self._resume_windows.get((pair, timeframe))
         if window is not None:
             dataframe = dataframe.loc[dataframe["date"] >= window[0]].copy()
@@ -1390,6 +1408,7 @@ __all__ = [
     "get_data_end_date",
     "get_data_start_date",
     "normalize_ohlcv_dates_for_calendar",
+    "strategy_calendar_frame",
     "resolve_data_file",
     "has_candle_file",
     "load_macro_series",

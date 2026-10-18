@@ -187,9 +187,12 @@ What the Rust loop cannot honour is refused before the port runs:
   other than `position_worst`, non-unit contracts or contracts settled in another
   currency, and storage other than crypto or daily stocks. `max_leverage` is
   enforced as the canonical per-position ceiling.
-- **Calendars the loop cannot gate.** A trading calendar runs only where every
-  strategy on the instrument shares it and every candle opens while orders are
-  accepted. Daily stock source timestamps are resolved to session opens for
+- **A calendar that keeps none of a strategy's candles.** The loop gates each
+  strategy by the order-eligible instants and kept candles Python sends, so it
+  runs every calendar the Python loop does -- several on one instrument, venue
+  protections, candles that open before their session -- except where a
+  strategy's calendar keeps none of an instrument's candles in the run window.
+  Daily stock source timestamps are resolved to session opens for
   execution and closes for valuation. Close-only protection triggers execute at
   the next open; a closed terminal session retains open positions.
 - **Short entries under `short_enabled: false`.** The Rust loop has no account

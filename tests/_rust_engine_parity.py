@@ -46,9 +46,10 @@ from typing import Annotated, Any
 import pandas as pd
 
 from ohlryn.backtest.engine import Backtester, StrategyRun
-from ohlryn.backtest.engine.data import HistoricalDataSource
+from ohlryn.backtest.engine.data import HistoricalDataSource, strategy_calendar_frame
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.engine.positions import _proportional_component
+from ohlryn.backtest.engine.sessions import instant_runs, order_windows
 from ohlryn.backtest.spec import CostModelSpec, FundingCostSpec, InstrumentSpec, InstrumentType
 from ohlryn.models.trade import (
     GridEntry,
@@ -76,13 +77,14 @@ FIXTURE_PATH = (
     / "fixtures"
     / "python_parity.json"
 )
-FIXTURE_VERSION = 7
+FIXTURE_VERSION = 8
 
 _EPOCH = datetime(2026, 1, 1, tzinfo=UTC)
 _TIMEFRAME = "1h"
 _TIMEFRAME_STEPS = {
     "15m": timedelta(minutes=15),
     "1h": timedelta(hours=1),
+    "2h": timedelta(hours=2),
     "4h": timedelta(hours=4),
     "1d": timedelta(days=1),
 }
@@ -221,6 +223,11 @@ class Run:
     # (start hour, end hour, parameters): half-open windows from the epoch in
     # which the schedule moves ``stake_fraction`` and ``signal_lag``.
     schedule: tuple[tuple[int, int, dict[str, Any]], ...] = ()
+    # The calendar the strategy reads candles and decides in, and where its
+    # stop and target rest. A 24-hour pair is still priced around the clock.
+    calendar: str | None = None
+    stop_loss_placement: str = "local"
+    take_profit_placement: str = "local"
 
 
 @dataclass(frozen=True)
@@ -268,6 +275,16 @@ class Scenario:
     entry_side: str = "long"
     scripted_entry_index: int = 1
     stock_pairs: tuple[str, ...] = ()
+    # (pair, calendar): a market that closes. Its candles are those overlapping
+    # the calendar, and it is priced only while the calendar takes orders.
+    pair_sessions: tuple[tuple[str, str], ...] = ()
+
+    def pair_calendars(self) -> dict[str, str]:
+        sessions = dict(self.pair_sessions)
+        return {
+            pair: "nyse_rth" if pair in self.stock_pairs else sessions.get(pair, "always_open")
+            for pair in self.pairs
+        }
 
     def strategy_runs(self) -> tuple[Run, ...]:
         return self.runs or (Run(_STRATEGY_ID, self.base_timeframe, self.pairs, self.rules),)
@@ -953,6 +970,140 @@ for _partial in (False, True):
     )
 
 
+# A 24-hour pair whose strategy keeps US regular hours: it reads and decides
+# only on the hourly candles that overlap 14:30-21:00 UTC, the 14:00 one too,
+# though it opens before the session and so decides nothing. The pair is still
+# priced, funded and liquidated around the clock; a stop or target the strategy
+# watches acts only in session, one resting at the venue on any candle.
+_session_rules = StrategyRules(
+    leverage=3,
+    stake_fraction=0.3,
+    stop_fraction=0.015,
+    trailing_fraction=0.02,
+    take_profit_fraction=0.03,
+)
+SCENARIOS += tuple(
+    Scenario(
+        name=f"session_calendar_{placement}_protections",
+        description=(
+            "A us_rth strategy on a perpetual priced around the clock, its stop and "
+            f"target held {'by the strategy' if placement == 'local' else 'at the venue'}."
+        ),
+        rules=_session_rules,
+        pairs=("AAA/USDT:USDT",),
+        candles=480,
+        seed=20261018,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.2,
+        runs=(
+            Run(
+                "rth",
+                "1h",
+                ("AAA/USDT:USDT",),
+                _session_rules,
+                calendar="us_rth",
+                stop_loss_placement=placement,
+                take_profit_placement=placement,
+            ),
+        ),
+    )
+    for placement in ("local", "venue")
+)
+SCENARIOS += (
+    Scenario(
+        name="calendars_differ_on_one_pair",
+        description=(
+            "Three strategies share a perpetual: one around the clock, one in CME hours, "
+            "one on 4h candles in US hours with a stop at the venue. Each decides in its "
+            "own calendar on the pair's one market."
+        ),
+        rules=_session_rules,
+        pairs=("AAA/USDT:USDT", "BBB/USDT:USDT"),
+        candles=480,
+        seed=99,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=True,
+        signal_probability=0.08,
+        runs=(
+            Run("clock", "1h", ("AAA/USDT:USDT",), _session_rules, capital_weight=0.3),
+            Run(
+                "cme",
+                "1h",
+                ("AAA/USDT:USDT", "BBB/USDT:USDT"),
+                replace(_session_rules, stop_fraction=0.03),
+                capital_weight=0.3,
+                calendar="cme_globex",
+            ),
+            Run(
+                "rth4h",
+                "4h",
+                ("AAA/USDT:USDT",),
+                replace(_session_rules, stop_fraction=0.02, take_profit_fraction=None),
+                capital_weight=0.4,
+                calendar="us_rth",
+                stop_loss_placement="venue",
+            ),
+        ),
+    ),
+    # Cycles at 14:00 UTC fall on a candle the calendar keeps but that opens
+    # before the session, so the portfolio decides there and cannot order.
+    replace(
+        _portfolio_base,
+        name="portfolio_in_a_session",
+        description="A portfolio whose calendar is US hours orders only while it takes orders.",
+        runs=(
+            replace(
+                _portfolio_base.runs[0],
+                calendar="us_rth",
+                portfolio=replace(_portfolio_base.runs[0].portfolio, anchor_hours=2),
+            ),
+            _portfolio_base.runs[1],
+        ),
+    ),
+    # CME's daily break is 22:00-23:00 UTC in winter. The 22:00 two-hour
+    # candle overlaps the reopening, so the calendar keeps it, but it opens in
+    # the break: the cycle decided there waits to order.
+    replace(
+        _portfolio_base,
+        name="portfolio_decides_in_a_break",
+        description="A portfolio deciding on a candle that opens in its calendar's break.",
+        base_timeframe="2h",
+        candles=120,
+        runs=(
+            replace(
+                _portfolio_base.runs[0],
+                timeframe="2h",
+                calendar="cme_globex",
+                portfolio=replace(_portfolio_base.runs[0].portfolio, interval_hours=2),
+            ),
+        ),
+    ),
+    Scenario(
+        name="market_closed_outside_its_session",
+        description=(
+            "A market that closes outside US hours: no price, stop or decision on the "
+            "candle that overlaps the session but opens before it."
+        ),
+        rules=_session_rules,
+        pairs=("AAA/USDT:USDT",),
+        candles=480,
+        seed=5,
+        margin_mode="cross",
+        commission_rate=0.0005,
+        slippage_rate=0.0002,
+        apply_funding_fee=False,
+        signal_probability=0.2,
+        runs=(Run("rth", "1h", ("AAA/USDT:USDT",), _session_rules),),
+        pair_sessions=(("AAA/USDT:USDT", "us_rth"),),
+    ),
+)
+
+
 @dataclass(frozen=True)
 class HistoryCase:
     """One strategy's warm-up budget: what it reads and what its setting asks."""
@@ -1194,6 +1345,19 @@ def build_inputs(scenario: Scenario) -> tuple[dict, dict]:
         columns = candles[scenario.base_timeframe][pair]
         for name in _CANDLE_COLUMNS:
             del columns[name][index]
+    # A closing market's stored candles, as its source loads them.
+    for pair, calendar in scenario.pair_sessions:
+        for timeframe, pairs in candles.items():
+            if pair in pairs:
+                kept = _kept_dates(pairs[pair], calendar, "always_open", timeframe)
+                pairs[pair] = {
+                    name: [
+                        value
+                        for stamp, value in zip(pairs[pair]["date"], pairs[pair][name], strict=True)
+                        if stamp in kept
+                    ]
+                    for name in _CANDLE_COLUMNS
+                }
     signals: dict[str, dict[str, dict[str, list]]] = {}
     for index, run in enumerate(runs):
         rng = random.Random(scenario.seed + 7919 * (index + 1))
@@ -1459,10 +1623,7 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
     step = _TIMEFRAME_STEPS[scenario.base_timeframe]
     first = _EPOCH
     last = _EPOCH + (scenario.candles - 1) * step
-    session_map = {
-        pair: "nyse_rth" if pair in scenario.stock_pairs else "always_open"
-        for pair in scenario.pairs
-    }
+    session_map = scenario.pair_calendars()
     market_map = {
         pair: (MarketType.STOCK if pair in scenario.stock_pairs else MarketType.CRYPTO, _VENUE)
         for pair in scenario.pairs
@@ -1514,6 +1675,9 @@ def simulate(scenario: Scenario) -> tuple[Backtester, list, pd.DataFrame]:
                 strategy_id=run.strategy_id,
                 capital_weight=run.capital_weight,
                 informative_timeframes=(run.rules.informative,) if run.rules.informative else (),
+                calendar=run.calendar,
+                stop_loss_placement=run.stop_loss_placement,
+                take_profit_placement=run.take_profit_placement,
             )
             for run in runs
         ],
@@ -1566,6 +1730,55 @@ def _daily_candles(scenario, candles):
     return result
 
 
+def _kept_dates(columns, calendar: str, market_calendar: str, timeframe: str) -> set[int] | None:
+    """The open times of the candles ``calendar`` keeps; None when it is the market's own."""
+
+    frame = pd.DataFrame(
+        {"date": _datetimes(columns["date"]), **{n: columns[n] for n in _CANDLE_COLUMNS[1:]}}
+    )
+    kept = strategy_calendar_frame(frame, calendar, market_calendar, timeframe)
+    return None if kept is None else {int(stamp.timestamp() * 1000) for stamp in kept["date"]}
+
+
+def _sessions(scenario, candles, funding) -> dict[str, Any]:
+    """The calendars' order windows and each strategy's kept candles, as a provider sends them."""
+
+    instants = [
+        stamp
+        for run in scenario.strategy_runs()
+        for pair in run.pairs
+        for stamp in candles[run.timeframe][pair]["date"]
+    ]
+    instants += [stamp for series in funding.values() for stamp in series["date"]]
+    if scenario.stock_pairs:
+        instants += [
+            row[key]
+            for rows in _daily_candles(scenario, candles).values()
+            for row in rows
+            for key in ("open_ms", "close_ms")
+        ]
+    pairs = scenario.pair_calendars()
+    calendars = {run.calendar for run in scenario.strategy_runs() if run.calendar is not None}
+    bars: dict[str, dict[str, list[list[int]]]] = {}
+    for run in scenario.strategy_runs():
+        if run.calendar is None:
+            continue
+        for pair in run.pairs:
+            dates = candles[run.timeframe][pair]["date"]
+            kept = _kept_dates(
+                candles[run.timeframe][pair], run.calendar, pairs[pair], run.timeframe
+            )
+            if kept is not None:
+                bars.setdefault(run.strategy_id, {})[pair] = instant_runs(
+                    dates, (stamp in kept for stamp in dates)
+                )
+    return {
+        "pairs": pairs,
+        "windows": order_windows({*pairs.values(), *calendars}, instants),
+        "bars": bars,
+    }
+
+
 def run_scenario(scenario: Scenario) -> dict[str, Any]:
     """Run one scenario through the Python engine and project its results."""
 
@@ -1576,16 +1789,24 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
     first = _EPOCH
     last = _EPOCH + (scenario.candles - 1) * step
     backtester, trades, equity = simulate(scenario)
+    # A provider gates every run by its sessions. A scenario without a
+    # calendar of its own replays both with and without them.
+    sessions = _sessions(scenario, candles, funding)
+    gated = bool(scenario.pair_sessions) or any(run.calendar is not None for run in runs)
     return {
         "name": scenario.name,
         "description": scenario.description,
         "config": {
             "timeframe": scenario.base_timeframe,
             "start_ms": _milliseconds(first),
-            "end_ms": _milliseconds(last + step if scenario.stock_pairs else last),
+            # A strict run also steps on funding settlements, through the run's end.
+            "end_ms": _milliseconds(last + step if scenario.stock_pairs or gated else last),
             **(
                 {"daily_candles": _daily_candles(scenario, candles)} if scenario.stock_pairs else {}
             ),
+            "gated": gated,
+            "sessions": {"pairs": sessions["pairs"], "windows": sessions["windows"]},
+            "strict_market_orders": backtester._strict_market_orders,
             "initial_capital": scenario.initial_capital,
             "commission_rate": scenario.commission_rate,
             "slippage_rate": scenario.slippage_rate,
@@ -1619,6 +1840,16 @@ def run_scenario(scenario: Scenario) -> dict[str, Any]:
                         "slippage_rate": run.costs[1],
                         "apply_funding_fee": run.costs[2],
                     },
+                    **(
+                        {
+                            "calendar": run.calendar,
+                            "watched_stop": run.stop_loss_placement == "local",
+                            "watched_target": run.take_profit_placement == "local",
+                            "session_bars": sessions["bars"].get(run.strategy_id, {}),
+                        }
+                        if run.calendar is not None
+                        else {}
+                    ),
                 }
                 for run in runs
             ],

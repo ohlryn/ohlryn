@@ -15,6 +15,7 @@ use ohlryn_engine::{
     },
     data::{self, DataFrame, FundingRateData},
     quantity::QuantityRule,
+    session::{Sessions, ordered},
     strategy::{IStrategy, ParamScheduleEntry},
     trade::EquityPoint,
 };
@@ -58,6 +59,24 @@ struct Entry {
     portfolio_execution: ohlryn_engine::portfolio::PortfolioExecution,
     #[serde(default)]
     resolved_portfolio: Option<ohlryn_engine::portfolio::ResolvedPortfolio>,
+    /// The calendar the strategy decides in, looked up in the run's `sessions`.
+    #[serde(default)]
+    calendar: Option<String>,
+    /// Whether the strategy holds its stop and target itself (`local`), so they
+    /// act only while its calendar takes orders.
+    #[serde(default = "held_locally")]
+    watched_stop: bool,
+    #[serde(default = "held_locally")]
+    watched_target: bool,
+    /// Per instrument, `[first, last]` runs of the base candles the strategy's
+    /// calendar keeps (canonical `filter_calendar_overlaps`). The rest still
+    /// price the instrument; the strategy neither reads nor decides on them.
+    #[serde(default)]
+    session_bars: HashMap<String, Vec<[i64; 2]>>,
+}
+
+fn held_locally() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -92,6 +111,8 @@ struct ResolvedRun {
     daily_candles: HashMap<String, Vec<ohlryn_engine::daily::DailyCandle>>,
     #[serde(default)]
     strict_market_orders: bool,
+    #[serde(default)]
+    sessions: Option<Sessions>,
     maintenance_margin_rate: f64,
     funding_enabled: bool,
     /// `[quantity_step, min_quantity, min_notional]` per instrument that has any;
@@ -463,8 +484,9 @@ fn backtester(
     run: &ResolvedRun,
     strategies: Vec<StrategyConfig>,
     timeframe: String,
+    markets: MarketFrames,
 ) -> Result<Backtester> {
-    Ok(Backtester::new(BacktestConfig {
+    let backtester = Backtester::new(BacktestConfig {
         timeframe,
         strategies,
         start_date: run.start_ms,
@@ -479,16 +501,68 @@ fn backtester(
     .with_quantity_rules(quantity_rules_of(&run.quantity_rules)?)
     .with_daily_candles(run.daily_candles.clone())
     .with_strict_market_orders(run.strict_market_orders)
-    .with_max_leverage(run.max_leverage))
+    .with_max_leverage(run.max_leverage);
+    Ok(match &run.sessions {
+        Some(sessions) => backtester.with_sessions(sessions.clone(), markets),
+        None => backtester,
+    })
 }
 
 type RawFrames = Vec<(String, DataFrame, BTreeMap<String, DataFrame>)>;
 
+/// Each instrument's market candles per timeframe, keyed `(pair, timeframe)`.
+type MarketFrames = HashMap<(String, String), DataFrame>;
+
+/// The base candles a strategy reads: those its calendar keeps (`runs`), or
+/// all of them. Where it keeps fewer, the whole frame is recorded in `markets`
+/// as the instrument's market candles.
+fn session_frame(
+    base: DataFrame,
+    pair: &str,
+    timeframe: &str,
+    runs: Option<&Vec<[i64; 2]>>,
+    markets: Option<&mut MarketFrames>,
+) -> Result<DataFrame> {
+    let Some(runs) = runs else {
+        return Ok(base);
+    };
+    if !ordered(runs) {
+        return Err(Error::input(format!(
+            "session bars of {pair} must be ordered and disjoint"
+        )));
+    }
+    let kept = base.within(runs);
+    if let Some(markets) = markets {
+        let key = (pair.to_string(), timeframe.to_string());
+        match markets.get(&key) {
+            Some(known)
+                if known.timestamps != base.timestamps
+                    || known.open != base.open
+                    || known.high != base.high
+                    || known.low != base.low
+                    || known.close != base.close =>
+            {
+                return Err(Error::input(format!(
+                    "conflicting {timeframe} market candles for {pair}"
+                )));
+            }
+            Some(_) => {}
+            None => {
+                markets.insert(key, base);
+            }
+        }
+    }
+    Ok(kept)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn prepare_raw(
     strategy: &dyn IStrategy,
     entry: &StrategyConfig,
     configured: &[String],
     declared: &[&str],
+    bars: &HashMap<String, Vec<[i64; 2]>>,
+    mut markets: Option<&mut MarketFrames>,
     mut candles: HashMap<String, EntryCandles>,
     mut series: HashMap<String, BTreeMap<String, Series>>,
 ) -> Result<(RawFrames, Vec<(String, String, Vec<u8>)>)> {
@@ -548,6 +622,13 @@ fn prepare_raw(
             format!("{}:{timeframe}", entry.strategy_id),
             input_hash.finalize().to_vec(),
         ));
+        let base = session_frame(
+            base,
+            pair,
+            timeframe,
+            bars.get(pair),
+            markets.as_deref_mut(),
+        )?;
         raw.push((pair.clone(), base, informative));
     }
     if !candles.is_empty() || !series.is_empty() {
@@ -575,7 +656,7 @@ fn strategy_configs(run: &ResolvedRun) -> Vec<StrategyConfig> {
     run.entries
         .iter()
         .map(|entry| {
-            StrategyConfig::new(
+            let config = StrategyConfig::new(
                 entry.class_name.clone(),
                 entry.parameters.clone(),
                 entry.instrument_ids.clone(),
@@ -600,9 +681,20 @@ fn strategy_configs(run: &ResolvedRun) -> Vec<StrategyConfig> {
                 entry.costs.commission_rate,
                 entry.costs.slippage_rate,
                 entry.costs.funding_enabled,
-            )
+            );
+            with_calendar(config, entry)
         })
         .collect()
+}
+
+/// The entry's calendar and protection placement, when it has a calendar.
+fn with_calendar(config: StrategyConfig, entry: &Entry) -> StrategyConfig {
+    match &entry.calendar {
+        Some(calendar) => {
+            config.with_calendar(calendar.clone(), entry.watched_stop, entry.watched_target)
+        }
+        None => config,
+    }
 }
 
 fn numeric_column<'a>(frame: &'a DataFrame, name: &str) -> Option<&'a [f64]> {
@@ -730,6 +822,8 @@ pub fn analyze_resolved(
             entry,
             &run.entries[index].informative_timeframes,
             declared,
+            &run.entries[index].session_bars,
+            None,
             candles,
             std::mem::take(&mut series[index]),
         )?;
@@ -825,36 +919,46 @@ pub fn run_resolved_with_charts(
                 .map_err(Error::Input)
         })
         .collect::<Result<_>>()?;
-    let timeframe = entries[0]
-        .timeframe
-        .clone()
-        .expect("every entry has a timeframe");
-    let backtester = backtester(&run, entries, timeframe)?.with_funding_series(funding_series);
-    let strategy_pairs: Vec<_> = strategies
-        .iter()
-        .zip(backtester.config_strategies())
-        .map(|(strategy, entry)| (strategy.as_ref(), entry))
-        .collect();
     let mut fingerprints: BTreeMap<String, Vec<(String, Vec<u8>)>> = BTreeMap::new();
-    let mut analyzed: Vec<HashMap<String, DataFrame>> = Vec::new();
-    let mut variants: HashMap<(usize, String, String), DataFrame> = HashMap::new();
-    for (si, ((strategy, entry), candles)) in strategy_pairs.iter().zip(inputs).enumerate() {
-        let timeframe = entry
-            .timeframe
-            .as_deref()
-            .expect("every entry has a timeframe");
+    let mut markets = run.sessions.as_ref().map(|_| MarketFrames::new());
+    let mut raws = Vec::with_capacity(entries.len());
+    for (si, ((strategy, entry), candles)) in
+        strategies.iter().zip(&entries).zip(inputs).enumerate()
+    {
         let (raw, receipts) = prepare_raw(
-            *strategy,
+            strategy.as_ref(),
             entry,
             &run.entries[si].informative_timeframes,
             declared_series[si],
+            &run.entries[si].session_bars,
+            markets.as_mut(),
             candles,
             std::mem::take(&mut series[si]),
         )?;
         for (pair, label, digest) in receipts {
             fingerprints.entry(pair).or_default().push((label, digest));
         }
-        let build = |strategy: &dyn IStrategy| analyzed_frames(strategy, &raw, timeframe);
+        raws.push(raw);
+    }
+    let timeframe = entries[0]
+        .timeframe
+        .clone()
+        .expect("every entry has a timeframe");
+    let backtester = backtester(&run, entries, timeframe, markets.unwrap_or_default())?
+        .with_funding_series(funding_series);
+    let strategy_pairs: Vec<_> = strategies
+        .iter()
+        .zip(backtester.config_strategies())
+        .map(|(strategy, entry)| (strategy.as_ref(), entry))
+        .collect();
+    let mut analyzed: Vec<HashMap<String, DataFrame>> = Vec::new();
+    let mut variants: HashMap<(usize, String, String), DataFrame> = HashMap::new();
+    for (si, ((strategy, entry), raw)) in strategy_pairs.iter().zip(&raws).enumerate() {
+        let timeframe = entry
+            .timeframe
+            .as_deref()
+            .expect("every entry has a timeframe");
+        let build = |strategy: &dyn IStrategy| analyzed_frames(strategy, raw, timeframe);
         let scheduled =
             schedule_variant_params(*strategy, &entry.param_schedule).map_err(Error::Input)?;
         strategy.restore_schedule_params();
@@ -1010,6 +1114,7 @@ pub fn run_resolved_variants(
         .collect();
 
     let mut raw: RawFrames = Vec::new();
+    let mut markets = run.sessions.as_ref().map(|_| MarketFrames::new());
     for pair in &entry.instrument_ids {
         let input = candles
             .remove(pair)
@@ -1033,6 +1138,13 @@ pub fn run_resolved_variants(
         if !supplied.is_empty() {
             return Err(Error::input("unused informative frames"));
         }
+        let base = session_frame(
+            base,
+            pair,
+            &entry.timeframe,
+            entry.session_bars.get(pair),
+            markets.as_mut(),
+        )?;
         raw.push((pair.clone(), base, informative));
     }
     if !candles.is_empty() || !series.is_empty() {
@@ -1071,8 +1183,14 @@ pub fn run_resolved_variants(
         entry.costs.slippage_rate,
         entry.costs.funding_enabled,
     );
-    let backtester =
-        backtester(&run, vec![base_config], timeframe.clone())?.with_funding_series(funding_series);
+    let base_config = with_calendar(base_config, &entry);
+    let backtester = backtester(
+        &run,
+        vec![base_config],
+        timeframe.clone(),
+        markets.unwrap_or_default(),
+    )?
+    .with_funding_series(funding_series);
 
     let variants = input.variants;
     let mut groups: BTreeMap<String, &serde_json::Map<String, serde_json::Value>> = BTreeMap::new();

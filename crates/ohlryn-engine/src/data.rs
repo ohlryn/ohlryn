@@ -86,6 +86,14 @@ impl DataFrame {
         self.take_indices(&indices)
     }
 
+    /// The rows whose open time is inside one of the ordered `[first, last]` runs.
+    pub fn within(&self, runs: &[[i64; 2]]) -> DataFrame {
+        let indices: Vec<usize> = (0..self.len())
+            .filter(|&i| crate::session::covers(runs, self.timestamps[i]))
+            .collect();
+        self.take_indices(&indices)
+    }
+
     /// Extract rows by an index array
     fn take_indices(&self, indices: &[usize]) -> DataFrame {
         let mut df = DataFrame {

@@ -50,8 +50,9 @@ from ohlryn.backtest.engine.assembly import (
     build_engine,
     load_workspace_catalog,
 )
+from ohlryn.backtest.engine.data import strategy_calendar_frame
 from ohlryn.backtest.engine.schedule_params import ScheduleContractError, build_parameter_schedule
-from ohlryn.backtest.engine.sessions import strategy_history_start
+from ohlryn.backtest.engine.sessions import instant_runs, order_windows, strategy_history_start
 from ohlryn.backtest.spec import (
     AccountSpec,
     CostModelSpec,
@@ -62,7 +63,6 @@ from ohlryn.backtest.spec import (
     MarkPolicySpec,
     plain_spec_mapping,
 )
-from ohlryn.calendar import get_calendar, is_order_eligible
 from ohlryn.data import format_timeframe, parse_timeframe
 from ohlryn.data.series import MarketSeriesFrame
 from ohlryn.strategy import DiagnosticStatus
@@ -559,11 +559,7 @@ class NativeBackend:
             )
         assembled.data_provider.start_date = history_start
         entries: list[dict[str, Any]] = []
-        calendars: dict[str, str] = {}
         for run in assembled.strategy_runs:
-            calendars[cast(str, run.strategy_id)] = cast(str, run.calendar)
-            if run.calendar != "always_open":
-                _require_session_candles(run, assembled.pair_session_map)
             # Match canonical pair-parameter expansion without parsing a config
             # dialect. The assembled instances carry validated/narrowed values.
             grouped: dict[int, dict[str, Any]] = {}
@@ -593,11 +589,20 @@ class NativeBackend:
                         # The strategy's own cost model, as the canonical loop
                         # prices its fills and funding with it.
                         "costs": _entry_costs(spec.cost_model_for(cast(str, run.strategy_id))),
+                        # The loop gates the strategy by these, at the instants
+                        # `sessions` below answers for.
+                        "calendar": run.calendar,
+                        "watched_stop": run.stop_loss_placement == "local",
+                        "watched_target": run.take_profit_placement == "local",
+                        "session_bars": {},
                     },
                 )
                 entry["instrument_ids"].append(pair)
             entries.extend(grouped.values())
         loaded: list[list[tuple[str, str | None, DataFrame]]] = []
+        # Per entry, the base candles the strategy itself reads: those its
+        # calendar keeps of the market candles `loaded` carries.
+        read: list[dict[str, DataFrame]] = []
         daily_candles: dict[str, list[dict[str, Any]]] = {}
         price_inputs: list[dict[str, Any]] = []
         for entry in entries:
@@ -639,8 +644,26 @@ class NativeBackend:
             # strategy also computes internally from its base frame.
             stored = configured
             frames: list[tuple[str, str | None, DataFrame]] = []
+            reads: dict[str, DataFrame] = {}
             for pair in list(entry["instrument_ids"]):
+                # The instrument's market candles: they price it, and the
+                # strategy reads those its calendar keeps.
                 base = assembled.data_provider.load_ohlcv_data(pair, entry["timeframe"])
+                market_calendar = assembled.pair_session_map[pair]
+                kept = (
+                    None
+                    if base.empty
+                    else strategy_calendar_frame(
+                        base, entry["calendar"], market_calendar, entry["timeframe"]
+                    )
+                )
+                if kept is not None and kept.empty:
+                    # Python still prices the instrument on its market candles
+                    # then; the Rust loop takes those only beside a strategy's.
+                    _unsupported(
+                        f"{entry['id']}'s {entry['calendar']} calendar keeps none of {pair}'s "
+                        f"{entry['timeframe']} candles in the run window"
+                    )
                 if base.empty:
                     # The canonical loop skips a pair with no candles in the run ("No data
                     # for pair, skipping"): it is never analyzed, priced or traded. A
@@ -657,7 +680,6 @@ class NativeBackend:
                     runtime = _runtime_candle_frame(
                         base, pair, entry["timeframe"], assembled.pair_market_map
                     )
-                    _require_order_eligible_opens(runtime, pair, calendars[entry["id"]])
                     rows = [
                         {
                             "source_ms": _millis(row.source_timestamp),
@@ -672,25 +694,37 @@ class NativeBackend:
                     if pair in daily_candles and daily_candles[pair] != rows:
                         _unsupported(f"conflicting daily stock candles for {pair}")
                     daily_candles[pair] = rows
-                else:
-                    _require_order_eligible_opens(base, pair, calendars[entry["id"]])
+                if kept is not None:
+                    opens = _millis_column(base["date"])
+                    entry["session_bars"][pair] = instant_runs(
+                        opens.tolist(), np.isin(opens, _millis_column(kept["date"])).tolist()
+                    )
                 frames.append((pair, None, base))
+                reads[pair] = base if kept is None else kept
                 for tf in stored:
                     frame = assembled.data_provider.load_ohlcv_data(pair, tf)
+                    narrowed = (
+                        None
+                        if frame.empty
+                        else strategy_calendar_frame(frame, entry["calendar"], market_calendar, tf)
+                    )
+                    if narrowed is not None:
+                        frame = narrowed
                     if frame.empty:
                         _unsupported(f"missing informative candles for {pair} {tf}")
                     frames.append((pair, tf, frame))
             loaded.append(frames)
+            read.append(reads)
         kept = [
-            (entry, frames)
-            for entry, frames in zip(entries, loaded, strict=True)
+            (entry, frames, reads)
+            for entry, frames, reads in zip(entries, loaded, read, strict=True)
             if entry["instrument_ids"]
         ]
         if not kept:
             raise BackendError("execution_failed", "no instrument has candles in the run window")
-        entries = [entry for entry, _ in kept]
+        entries = [entry for entry, _, _ in kept]
         resolved_input_fingerprints: dict[str, str] = {}
-        for entry, frames in kept:
+        for entry, frames, reads in kept:
             instance = assembled.strategy_map[(entry["instrument_ids"][0], entry["id"])]
             prepare = getattr(instance, "native_portfolio_inputs", None)
             if prepare is None:
@@ -702,7 +736,9 @@ class NativeBackend:
             # A data adapter reads canonical source rows, never Python targets
             # or analyzed indicators. The Rust strategy makes every decision.
             for pair, tf, frame in frames:
-                cast(Any, instance.dp).dataframes[(pair, tf or entry["timeframe"])] = frame
+                cast(Any, instance.dp).dataframes[(pair, tf or entry["timeframe"])] = (
+                    frame if tf is not None else reads[pair]
+                )
             try:
                 resolved = prepare(
                     assembled.start_date, assembled.end_date, tuple(entry["instrument_ids"])
@@ -721,7 +757,7 @@ class NativeBackend:
                 self._require_long_only(entry["class_name"], entry["parameters"])
         candles = [
             (index, pair, tf, *_candles(frame, pair, tf or entry["timeframe"]))
-            for index, (entry, frames) in enumerate(kept)
+            for index, (entry, frames, _reads) in enumerate(kept)
             for pair, tf, frame in frames
         ]
         funding: list[tuple] = []
@@ -758,8 +794,33 @@ class NativeBackend:
                 series_fingerprints[f"{pair}:funding:{format_timeframe(duration)}"] = (
                     MarketSeriesFrame(pair, "funding", duration, frame).fingerprint()
                 )
+        # Every instant the Rust loop can step on, so each calendar is answered
+        # at each of them exactly as the canonical loop asks it.
+        reached = [
+            opens
+            for _index, pair, tf, opens, *_ in candles
+            if tf is None and pair not in daily_candles
+        ]
+        reached.extend(
+            np.array([row[key] for row in rows for key in ("open_ms", "close_ms")], dtype=np.int64)
+            for rows in daily_candles.values()
+        )
+        reached.extend(settlements for _pair, settlements, _rates in funding)
+        instants = np.unique(np.concatenate(reached)).tolist() if reached else []
+        pair_calendars = {
+            pair: assembled.pair_session_map[pair]
+            for entry in entries
+            for pair in entry["instrument_ids"]
+        }
+        sessions = {
+            "pairs": pair_calendars,
+            "windows": order_windows(
+                {*pair_calendars.values(), *(entry["calendar"] for entry in entries)}, instants
+            ),
+        }
         resolved = {
             "entries": entries,
+            "sessions": sessions,
             "start_ms": _millis(assembled.start_date),
             "end_ms": _millis(assembled.end_date),
             "initial_cash": account.initial_cash,
@@ -906,42 +967,6 @@ def _portfolio_execution(instance: Any) -> dict[str, Any]:
         }
     except PortfolioTargetError as exc:
         _unsupported(str(exc))
-
-
-def _require_session_candles(run: Any, pair_sessions: Mapping[str, str]) -> None:
-    """Run a trading calendar natively only where its closed hours have no candles.
-
-    The Rust candle loop has no calendar: every candle it gets is an event. The
-    Python loop loads an instrument's candles for one calendar only when every
-    strategy on it trades that calendar and keeps its stops and targets local;
-    otherwise it loads all of the market's candles and gates each strategy's
-    events by session, which the Rust loop cannot do.
-    """
-    for pair in run.pairs:
-        if pair_sessions.get(pair) != run.calendar:
-            _unsupported(
-                f"Rust provider runs calendar {run.calendar!r} only when {pair} trades on it "
-                "alone: every strategy on the instrument shares the calendar and keeps stops "
-                "and targets local"
-            )
-
-
-def _require_order_eligible_opens(frame: DataFrame, pair: str, calendar_id: str) -> None:
-    """Every candle the calendar kept must open while orders are accepted.
-
-    The Python loop acts on a candle only if its open instant is order-eligible.
-    A candle kept because its interval overlaps the session, but opening while
-    it is closed, would be an event in the Rust loop and none in Python.
-    """
-    if calendar_id == "always_open" or frame.empty:
-        return
-    calendar = get_calendar(calendar_id)
-    for moment in DatetimeIndex(frame["date"]).to_pydatetime():
-        if not is_order_eligible(calendar, moment):
-            _unsupported(
-                f"{pair} has a {calendar_id} candle opening at {moment.isoformat()} while orders "
-                "are not accepted; the Rust loop cannot skip it"
-            )
 
 
 def _schedule_fingerprints(assembled: Any) -> dict[str, str]:
