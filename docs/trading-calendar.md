@@ -155,8 +155,9 @@ trades while live traded the 24-hour candle at the next open. A 24-hour
 market's daily candle is its UTC day; declaring a calendar does not turn it
 into a regular-session daily candle -- `session_bars_from`, below, does. For the same reason a perpetual on `12h`
 with `nyse_rth` and a stock on `1d` with `off_us_rth` are refused. Stock `1d`
-with `us_rth` or `nyse_rth`, `cme_globex` on intraday or daily candles, and any
-intraday timeframe with opens inside the session still run.
+with `us_rth` or `nyse_rth` and `cme_globex` on daily candles still run; an
+intraday timeframe must also split every session edge, as
+[Reading a configuration](#reading-a-configuration) lists.
 
 ## Session candles and fills after the close
 
@@ -236,9 +237,8 @@ while the strategy neither decides then nor fires a local stop.
 
 The Rust provider takes the same answers from Python -- each calendar's
 order-eligible instants and the candles each strategy's calendar keeps -- and
-follows them, so strategies on one instrument with different calendars, venue
-protections, and candles that overlap a session but open before it run alike
-on both engines.
+follows them, so strategies on one instrument with different calendars and
+venue protections run alike on both engines.
 
 ## Reading a configuration
 
@@ -253,7 +253,7 @@ the exchange and fills on any market candle.
 | Configuration | Candles the strategy reads | Decides on a candle | A session's last candle fills | `local` stop or target | `venue` stop or target | Marked, funded and liquidated |
 |---|---|---|---|---|---|---|
 | 24-hour market, `always_open` | every candle, on the UTC grid | at its close | no session closes: every decision fills at the next candle's open | at any time | at any time | on every candle |
-| 24-hour market, intraday timeframe, `cme_globex`, `nyse_rth` or `us_rth` | those overlapping the calendar | at its close, inside the session | `next_session_open`: the next session's first candle. `immediate`: the first market candle at or after the close | while the calendar takes orders | on any market candle | on every candle, around the clock |
+| 24-hour market, intraday timeframe splitting every session edge: one dividing `30m` on `nyse_rth`, `us_rth` or `off_us_rth`, one dividing `1h` on `cme_globex` | those overlapping the calendar | at its close, inside the session | `next_session_open`: the next session's first candle. `immediate`: the first market candle at or after the close | while the calendar takes orders | on any market candle | on every candle, around the clock |
 | 24-hour market, `1d` + `nyse_rth` + `session_bars_from` | one per NYSE session, built from the source candles | at the session's close | `next_session_open`: the next session's open. `immediate`: at the close | inside the session | on any source candle | on every source candle, around the clock |
 | Stock, `1d` + `us_rth` or `nyse_rth` | the vendor's daily candle, one per NYSE session | at the session's close | at the next session's open | inside the session | inside the session: a stock has no candle outside it | inside the session |
 
@@ -269,9 +269,22 @@ Refused before running, by backtests and live runs alike:
 - **A fill nothing takes.** `after_close_fill: immediate` for a stock, whose
   exchange takes no orders until it opens, and for a portfolio target, which
   orders on its own schedule.
+- **An intraday candle across a session edge.** A 24-hour market's timeframe
+  shorter than a day whose candles a session opens or closes inside: `1h` and
+  longer on `nyse_rth`, `us_rth` and `off_us_rth`, whose 09:30 open is half
+  past the hour in UTC, and `2h` and longer on `cme_globex`. Such a candle holds
+  prices from outside the session, and which candle it is moves when the clocks
+  change. The error names the edge and the coarsest timeframe that splits them
+  all.
 - **A level in two places.** `stop_loss` or `take_profit` of `both`.
 
 A live run also refuses a portfolio target on session candles.
+
+Two things are not checked. The informative timeframes a strategy reads beside
+its own are read as context: a `4h` or `1d` candle among them may run across a
+session edge. And a 24-hour market has no regular-session hourly candle, one cut
+from the session's open at 09:30; building one would extend `session_bars_from`
+and is a separate design.
 
 `us_rth` is Monday to Friday, 09:30-16:00 New York time, and nothing else: it
 knows no holiday and no early close. A stock's `1d` does not notice -- its

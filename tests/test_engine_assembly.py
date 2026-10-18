@@ -824,8 +824,20 @@ def test_one_instrument_cannot_silently_select_two_sources(workspace: Path) -> N
 def test_first_strategys_calendar_does_not_trim_shared_instrument_for_others(
     workspace: Path,
 ) -> None:
+    # Friday afternoon into the evening: cme_globex closes for the weekend at
+    # 17:00 New York, 22:00 UTC, three hours in.
+    pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-02T19:00", periods=6, freq="1h", tz="UTC"),
+            "open": [100.0] * 6,
+            "high": [101.0] * 6,
+            "low": [99.0] * 6,
+            "close": [100.0] * 6,
+            "volume": [10.0] * 6,
+        }
+    ).to_feather(workspace / "data" / "example-venue" / "EXAMPLE_USDT-1h.feather")
     document = _spec_document()
-    document["strategies"][0]["calendar"] = "us_rth"
+    document["strategies"][0]["calendar"] = "cme_globex"
     second = dict(document["strategies"][0])
     second["id"] = "always-open"
     second["calendar"] = "always_open"
@@ -834,7 +846,7 @@ def test_first_strategys_calendar_does_not_trim_shared_instrument_for_others(
     engine = _build(workspace, document)
 
     assert len(engine.strategy_map[(_PAIR, "always-open")].dp.load_ohlcv_data(_PAIR, "1h")) == 6
-    assert engine.strategy_map[(_PAIR, "example")].dp.load_ohlcv_data(_PAIR, "1h").empty
+    assert len(engine.strategy_map[(_PAIR, "example")].dp.load_ohlcv_data(_PAIR, "1h")) == 3
 
 
 def test_missing_override_candle_is_refused_before_simulation(workspace: Path) -> None:
@@ -1453,6 +1465,18 @@ def test_a_24_hour_daily_strategy_on_a_session_calendar_is_refused_before_its_ca
         _build(workspace, document)
 
 
+def test_an_hourly_strategy_across_the_session_open_is_refused(workspace: Path) -> None:
+    # A 24-hour market's 14:00 UTC candle holds the half hour before the 09:30
+    # open, and in summer it is the 13:00 one that does.
+    document = _spec_document()
+    document["strategies"][0]["calendar"] = "nyse_rth"
+
+    with pytest.raises(
+        EngineAssemblyError, match="strategy 'example': its 1h candles run across the nyse_rth"
+    ):
+        _build(workspace, document)
+
+
 def test_a_run_wide_calendar_is_refused_so_one_field_has_one_home(workspace: Path) -> None:
     # The field moved onto the strategy. A document still stating it for the run
     # is told where it went rather than having one of the two quietly win.
@@ -1477,13 +1501,13 @@ def test_two_strategies_may_work_one_instrument_on_their_own_calendars(
     document = _spec_document()
     second = dict(document["strategies"][0])
     second["id"] = "second"
-    second["calendar"] = "us_rth"
+    second["calendar"] = "cme_globex"
     document["strategies"] = [document["strategies"][0], second]
 
     engine = _build(workspace, document)
     pair = document["strategies"][0]["instruments"][0]["id"]
     assert engine.strategy_session_map[(pair, "example")] == "always_open"
-    assert engine.strategy_session_map[(pair, "second")] == "us_rth"
+    assert engine.strategy_session_map[(pair, "second")] == "cme_globex"
     # 공유 소스는 가장 넓은 집합을 서빙하고, 좁히는 일은 각 전략이 한다.
     assert engine.data_provider.pair_session_map[pair] == "always_open"
 
@@ -2384,7 +2408,7 @@ def test_strategies_on_different_instruments_may_state_different_sessions(
     first = document["strategies"][0]
     second = dict(first)
     second["id"] = "second"
-    second["calendar"] = "us_rth"
+    second["calendar"] = "cme_globex"
     second["instruments"] = [
         {
             "id": "ETH/USDT:USDT",
@@ -2402,7 +2426,7 @@ def test_strategies_on_different_instruments_may_state_different_sessions(
     # A 24-hour instrument is priced around the clock whatever calendar the
     # one strategy trading it declares; that calendar bounds the strategy.
     assert sessions["ETH/USDT:USDT"] == "always_open"
-    assert engine.strategy_session_map[("ETH/USDT:USDT", "second")] == "us_rth"
+    assert engine.strategy_session_map[("ETH/USDT:USDT", "second")] == "cme_globex"
 
 
 def _build_from(root: Path, document: dict, **options):
@@ -2532,7 +2556,7 @@ async def test_a_crypto_stop_acts_outside_the_strategy_calendar_only_at_the_venu
     candles = workspace / "data" / "example-venue"
     hours = pd.date_range("2026-01-02T14:00", periods=10, freq="1h", tz="UTC")
     lows = [99.0] * 10
-    lows[8] = 50.0  # 22:00, after the us_rth session closed at 21:00
+    lows[8] = 50.0  # Friday 22:00, after cme_globex closed for the weekend at 17:00 New York
     pd.DataFrame(
         {
             "date": hours,
@@ -2544,7 +2568,7 @@ async def test_a_crypto_stop_acts_outside_the_strategy_calendar_only_at_the_venu
         }
     ).to_feather(candles / "EXAMPLE_USDT-1h.feather")
     document = _spec_document()
-    document["strategies"][0]["calendar"] = "us_rth"
+    document["strategies"][0]["calendar"] = "cme_globex"
     document["strategies"][0]["live"] = live
 
     engine = _build(workspace, document)

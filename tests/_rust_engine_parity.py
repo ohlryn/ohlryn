@@ -993,6 +993,9 @@ for _partial in (False, True):
 # though it opens before the session and so decides nothing. The pair is still
 # priced, funded and liquidated around the clock; a stop or target the strategy
 # watches acts only in session, one resting at the venue on any candle.
+# Built here rather than assembled: a document declaring an hourly us_rth
+# strategy on a 24-hour market is refused before it runs, since its candles run
+# across the session open. These scenarios pin what the loop does underneath.
 _session_rules = StrategyRules(
     leverage=3,
     stake_fraction=0.3,

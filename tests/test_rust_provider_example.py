@@ -515,13 +515,13 @@ def test_a_session_calendar_on_a_24_hour_market_runs_alike_on_both_engines(
     installed, tmp_path, both
 ):
     # The perp trades around the clock and is priced, funded and liquidated on
-    # every hourly candle. A us_rth strategy reads and decides only on the
-    # candles that overlap US hours -- not on the 14:00 UTC one, which overlaps
-    # but opens before the session -- and an always-open one beside it on the
-    # same instrument decides on all of them.
+    # every hourly candle. A cme_globex strategy reads and decides only on the
+    # candles inside CME hours -- not in the daily break or over the weekend --
+    # and an always-open one beside it on the same instrument decides on all
+    # of them.
     data, hours = _hourly_perp(tmp_path, 20261018)
     document = _document()
-    document["strategies"] = [{**_PERP, "id": "perp-rth", "calendar": "us_rth"}]
+    document["strategies"] = [{**_PERP, "id": "perp-cme", "calendar": "cme_globex"}]
     if both:
         document["strategies"].append(
             {
@@ -558,7 +558,7 @@ def test_a_session_calendar_on_a_24_hour_market_runs_alike_on_both_engines(
     session = {
         trade["trade_id"]
         for trade in python.trades.records
-        if trade["strategy_id"] == "perp-rth" and trade["exit_reason"] != "end_of_data"
+        if trade["strategy_id"] == "perp-cme" and trade["exit_reason"] != "end_of_data"
     }
     fills = [
         datetime.fromisoformat(order["timestamp"].replace("Z", "+00:00"))
@@ -566,7 +566,7 @@ def test_a_session_calendar_on_a_24_hour_market_runs_alike_on_both_engines(
         if order["trade_id"] in session
     ]
     assert fills
-    assert all(is_order_eligible(get_calendar("us_rth"), moment) for moment in fills)
+    assert all(is_order_eligible(get_calendar("cme_globex"), moment) for moment in fills)
 
 
 def test_portfolio_inputs_are_read_in_the_strategy_calendar(installed, tmp_path, monkeypatch):
@@ -583,7 +583,7 @@ def test_portfolio_inputs_are_read_in_the_strategy_calendar(installed, tmp_path,
 
     data, _hours = _hourly_perp(tmp_path, 1)
     document = _document()
-    document["strategies"] = [{**_PERP, "id": "portfolio", "calendar": "us_rth"}]
+    document["strategies"] = [{**_PERP, "id": "portfolio", "calendar": "cme_globex"}]
     # The example port is not a portfolio; stand one in up to the preparation.
     for check in ("_require_same_portfolio_mode", "_require_native_instance"):
         monkeypatch.setattr(native_provider.NativeBackend, check, lambda *args: None)
@@ -607,7 +607,7 @@ def test_portfolio_inputs_are_read_in_the_strategy_calendar(installed, tmp_path,
         )
     opens = pd.DatetimeIndex(read["frame"]["date"])
     assert len(opens)
-    assert intervals_overlap_open(get_calendar("us_rth"), opens, timedelta(hours=1)).all()
+    assert intervals_overlap_open(get_calendar("cme_globex"), opens, timedelta(hours=1)).all()
 
 
 @pytest.mark.parametrize("fill", ["next_session_open", "immediate"])

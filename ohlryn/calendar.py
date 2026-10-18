@@ -416,6 +416,61 @@ def require_session_execution(
     require_order_eligible_decisions(
         calendar, timeframe, stock=stock or session_bars_from is not None
     )
+    if not stock:
+        require_session_aligned_candles(calendar, timeframe)
+
+
+#: Timeframes offered as the one to declare instead, coarsest first.
+_ALIGNED_SUGGESTIONS = ("4h", "2h", "1h", "30m", "15m", "5m", "1m")
+
+
+def require_session_aligned_candles(calendar: TradingCalendar, timeframe: str) -> None:
+    """Refuse a 24-hour market's intraday candles that run across its calendar's edges.
+
+    The strategy decides on the UTC grid candles overlapping its calendar. One
+    a session opens or closes inside holds prices from outside the session, and
+    which candle that is moves when the clocks change. So every open and close
+    of the probe year must fall on a candle boundary. A daily or longer candle
+    is not asked: a 24-hour market's is its UTC day by definition, and one that
+    never decides is refused by `require_order_eligible_decisions`. Nor are the
+    informative timeframes a strategy reads beside it, as context rather than
+    as the candle it decides on.
+    """
+
+    step = int(parse_timeframe(timeframe).total_seconds())
+    if step >= 24 * 60 * 60:
+        return
+    edges = _session_edges(calendar.id)
+    split = next((edge for edge in edges if edge % step), None)
+    if split is not None:
+        local = datetime.fromtimestamp(split, tz=UTC).astimezone(calendar.timezone)
+        instead = next(
+            spelling
+            for spelling in _ALIGNED_SUGGESTIONS
+            if not any(edge % int(parse_timeframe(spelling).total_seconds()) for edge in edges)
+        )
+        raise ValueError(
+            f"its {timeframe} candles run across the {calendar.id.value} session edge at "
+            f"{local:%H:%M} {calendar.timezone} on {local:%Y-%m-%d}, so a candle it decides "
+            "on mixes prices from outside the session and shifts when the clocks change; "
+            f"declare a timeframe that splits every session, such as {instead}, or always_open "
+            "to read the market around the clock"
+        )
+
+
+@cache
+def _session_edges(calendar_id: CalendarId) -> tuple[int, ...]:
+    """Every instant of the probe year the calendar opens or closes, in UTC seconds."""
+
+    import numpy as np
+    import pandas as pd
+
+    minutes = pd.date_range(
+        datetime(_DECISION_PROBE_YEAR, 1, 1, tzinfo=UTC), periods=366 * 24 * 60, freq="1min"
+    )
+    open_ = intervals_overlap_open(get_calendar(calendar_id), minutes, timedelta(minutes=1))
+    changed = np.flatnonzero(open_[1:] != open_[:-1]) + 1
+    return tuple(int(moment.timestamp()) for moment in minutes[changed])
 
 
 def intervals_overlap_open(

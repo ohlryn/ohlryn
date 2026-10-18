@@ -594,3 +594,54 @@ def test_session_execution_the_calendar_can_give_is_accepted(
         session_bars_from=source,
         after_close_fill=fill,
     )
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "timeframe", "edge", "instead"),
+    [
+        # The 14:30 UTC (13:30 in summer) open falls inside an hourly candle.
+        ("nyse_rth", "1h", "09:30", "30m"),
+        ("nyse_rth", "4h", "09:30", "30m"),
+        ("nyse_rth", "5h", "09:30", "30m"),
+        ("us_rth", "1h", "09:30", "30m"),
+        ("off_us_rth", "2h", "09:30", "30m"),
+        # The 17:00 close and 18:00 reopen fall on the hour, but in winter the
+        # reopen, 23:00 UTC, is off a two-hour grid.
+        ("cme_globex", "2h", "18:00", "1h"),
+        ("cme_globex", "4h", "17:00", "1h"),
+        ("cme_globex", "12h", "17:00", "1h"),
+    ],
+)
+def test_a_24_hour_markets_candles_across_a_session_edge_are_refused(
+    calendar_id, timeframe, edge, instead
+) -> None:
+    from ohlryn.calendar import require_session_execution
+
+    with pytest.raises(ValueError, match=f"session edge at {edge} America/New_York") as refused:
+        require_session_execution(get_calendar(calendar_id), timeframe, stock=False)
+
+    assert f"such as {instead}, or always_open" in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "timeframe", "stock"),
+    [
+        ("nyse_rth", "30m", False),
+        ("nyse_rth", "5m", False),
+        ("us_rth", "15m", False),
+        ("off_us_rth", "30m", False),
+        ("cme_globex", "1h", False),
+        ("cme_globex", "15m", False),
+        # A 24-hour market's daily candle is its UTC day: not a session candle,
+        # and not asked to be one.
+        ("cme_globex", "1d", False),
+        ("off_us_rth", "1d", False),
+        ("always_open", "4h", False),
+        # A stock trades only inside its session, so no candle runs across it.
+        ("nyse_rth", "1h", True),
+    ],
+)
+def test_candles_that_split_every_session_edge_are_accepted(calendar_id, timeframe, stock) -> None:
+    from ohlryn.calendar import require_session_execution
+
+    require_session_execution(get_calendar(calendar_id), timeframe, stock=stock)

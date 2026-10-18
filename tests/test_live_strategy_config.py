@@ -379,9 +379,9 @@ def test_a_strategy_declares_the_sessions_it_trades_in(tmp_path: Path) -> None:
 
     assert _resolved(tmp_path).calendar.id is (CalendarId.ALWAYS_OPEN)
 
-    session_bound = _resolved(tmp_path, calendar="nyse_rth")
+    session_bound = _resolved(tmp_path, calendar="cme_globex")
 
-    assert session_bound.calendar.id is CalendarId.NYSE_RTH
+    assert session_bound.calendar.id is CalendarId.CME_GLOBEX
 
 
 def test_a_calendar_this_engine_does_not_ship_is_refused_while_it_is_read(
@@ -521,6 +521,7 @@ def test_session_candles_and_fills_after_the_close_run_live(tmp_path, changes) -
             {"calendar": "nyse_rth", "timeframe": "1d", "session_bars_from": "1h"},
             "does not split the NYSE session",
         ),
+        ({"calendar": "nyse_rth", "timeframe": "1h"}, "session edge at 09:30"),
     ],
 )
 def test_live_refuses_the_session_candles_a_backtest_refuses(tmp_path, changes, message) -> None:

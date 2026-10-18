@@ -475,7 +475,7 @@ def test_live_order_policy_is_not_part_of_the_backtest_attestation(tmp_path: Pat
 @pytest.mark.parametrize(
     ("change", "refused"),
     [
-        ({"calendar": "us_rth"}, True),
+        ({"calendar": "cme_globex"}, True),
         ({"data_requirements": {"primary_timeframe": "4h", "required_history_bars": 200}}, True),
         ({"data_requirements": {"primary_timeframe": "1h", "required_history_bars": 400}}, True),
         (

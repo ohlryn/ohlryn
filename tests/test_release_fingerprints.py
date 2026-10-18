@@ -155,7 +155,7 @@ def test_parameter_contracts_are_part_of_what_the_source_attests(tmp_path: Path)
             "data",
             id="timeframe",
         ),
-        pytest.param({"calendar": "us_rth"}, "execution", id="calendar"),
+        pytest.param({"calendar": "cme_globex"}, "execution", id="calendar"),
     ],
 )
 def test_every_resolved_component_moves_the_aggregate(

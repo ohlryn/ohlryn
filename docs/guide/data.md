@@ -508,16 +508,19 @@ instrument whose data stops early is treated.
 
 ## Calendars
 
-Ohlryn filters candles once, when loading them. It keeps a candle if any
-order-eligible time overlaps its interval `[open_time, open_time + timeframe)`.
-The opening instant is included and the ending instant is excluded.
-Removed candles do not take part in valuation, fills, or liquidation checks.
+A strategy's `calendar` decides which candles it reads and when it acts. It
+reads a candle if any order-eligible time overlaps its interval
+`[open_time, open_time + timeframe)`; the opening instant is included and the
+ending instant is excluded. The instrument itself is valued, funded and
+liquidated on every candle it has: a stock's are its regular sessions, and
+anything else trades around the clock.
 
-Check the **interval**, not just the timestamp. A daily candle covers a whole
-day. Setting `nyse_rth` on 24-hour data therefore filters nothing at daily
-resolution. To filter sessions, use data finer than a session. The
-[trading calendar contract](../trading-calendar.md) describes all five profiles
-and their exact boundaries.
+Check the **interval**, not just the timestamp. A 24-hour market's daily candle
+covers its whole UTC day, so it is not a regular-session candle: `nyse_rth` on
+such a candle is refused, and `session_bars_from` builds one per session from
+finer candles instead. A 24-hour market's intraday candle must split every
+session open and close. The [trading calendar contract](../trading-calendar.md) describes all
+five profiles, their exact boundaries and which configurations it refuses.
 
 ## Non-price series (OI · taker volume · observed funding)
 
