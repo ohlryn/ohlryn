@@ -22,6 +22,7 @@ import pytest
 
 from ohlryn.backtest import backends
 from ohlryn.backtest.backends import BackendError, BacktestRequest, run_backtest
+from ohlryn.backtest.engine.assembly import EngineAssemblyError
 from ohlryn.config import load_backtest_spec, parse_jsonc
 from ohlryn.provider_build import build
 
@@ -193,6 +194,24 @@ def test_what_the_port_cannot_run_is_refused_before_it_runs(installed, tmp_path,
     assert failure.value.code == "unsupported_spec"
     assert expected in str(failure.value)
     assert not (tmp_path / "parity").exists()
+
+
+def test_a_calendar_closed_at_every_daily_decision_is_refused_alike_by_both_engines(
+    installed, tmp_path
+):
+    # Python would otherwise run it to no trades, and Rust refuse it only later
+    # for a candle opening outside the session.
+    document = _document()
+    document["strategies"][1]["calendar"] = "nyse_rth"
+    refusals = []
+    for engine in ("python", "rust"):
+        with pytest.raises((BackendError, EngineAssemblyError)) as failure:
+            _run(document, tmp_path / engine, engine)
+        refusals.append(str(failure.value))
+    python, rust = refusals
+    assert "strategy 'crossover-perp': its 1d candles open at 00:00 UTC" in python
+    assert python in rust
+    assert not (tmp_path / "rust" / "parity").exists()
 
 
 def test_declared_informative_series_are_required_on_both_engines(installed, tmp_path):

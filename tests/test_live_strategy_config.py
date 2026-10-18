@@ -393,6 +393,34 @@ def test_a_calendar_this_engine_does_not_ship_is_refused_while_it_is_read(
         _resolved(tmp_path, calendar="tokyo_lunch")
 
 
+def test_a_calendar_closed_at_every_decision_is_refused_as_its_backtest_refuses_it(
+    tmp_path: Path,
+) -> None:
+    """A perpetual's daily candle opens at 00:00 UTC, outside regular hours.
+
+    Live would not stay idle: it holds each decision for the next open and
+    trades the 24-hour candle there, which no backtest of the document ran.
+    """
+
+    with pytest.raises(LiveConfigError, match="its 1d candles open at 00:00 UTC"):
+        _resolved(tmp_path, calendar="nyse_rth", timeframe="1d")
+
+
+def test_a_stock_daily_strategy_decides_at_the_session_open_it_is_moved_to(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    (workspace / "strategies").mkdir(parents=True)
+    (workspace / "strategies" / "crossover.py").write_text(_CROSSOVER_SOURCE, encoding="utf-8")
+    document = with_strategy(class_name="Crossover", calendar="nyse_rth", timeframe="1d")
+    document["workspace"] = {"source": "external", "path": str(workspace)}
+    document["venue"]["market"] = "stock"
+
+    [strategy] = load_live_run_config(write_bot(tmp_path, document)).strategies
+
+    assert strategy.calendar.id.value == "nyse_rth"
+
+
 @pytest.mark.parametrize("placement", ["local", "venue"])
 @pytest.mark.parametrize("field", ["stop_loss", "take_profit"])
 def test_where_protection_is_enforced_is_stated_by_the_strategy_config(

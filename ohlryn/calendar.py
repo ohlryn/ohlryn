@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from enum import StrEnum
 from functools import cache
 from typing import TYPE_CHECKING, Never, cast
 from zoneinfo import ZoneInfo
 
 from ohlryn.backtest.spec import CalendarKind, TradingCalendarSpec
+from ohlryn.timeframes import parse_timeframe
 
 if TYPE_CHECKING:
     import numpy as np
@@ -287,6 +288,63 @@ def order_session(calendar: TradingCalendar, at: datetime) -> OrderSession:
     return OrderSession(key=local.date().isoformat(), closes_at=closes_at, next_opens_at=following)
 
 
+#: The year decision instants are probed over: every weekday on both sides of a
+#: daylight-saving change, which is everything a weekly profile does to a grid.
+#: Fixed, so a backtest and a live run reading one document get one answer.
+_DECISION_PROBE_YEAR = 2025
+
+
+def require_order_eligible_decisions(
+    calendar: TradingCalendar, timeframe: str, *, stock: bool
+) -> None:
+    """Refuse a strategy whose decisions never fall where its calendar takes orders.
+
+    A strategy decides at its candles' opens: a 24-hour market's candles open
+    on the UTC grid of their timeframe, and a stock's daily candle at the NYSE
+    session open it is moved to (``loop._runtime_candle_frame``). A calendar
+    open at none of those instants leaves a strategy that is never asked
+    anything -- a backtest that succeeds with no trades. Whether it is open at
+    any of them is a property of the declaration, not of a run's window, so it
+    is answered before any candle is read.
+    """
+
+    step = parse_timeframe(timeframe)
+    year_start = datetime(_DECISION_PROBE_YEAR, 1, 1, tzinfo=UTC)
+    days = [year_start.date() + timedelta(days=offset) for offset in range(365)]
+    instants: Iterable[datetime]
+    if stock and step == timedelta(days=1):
+        nyse = get_calendar(CalendarId.NYSE_RTH)
+        opens = (session_bounds(nyse, day) for day in days)
+        instants = (bounds.opens_at for bounds in opens if bounds is not None)
+        described = "the NYSE session open"
+    elif step % timedelta(days=1) == timedelta(0):
+        # Whichever day a multi-day grid is anchored to, it opens at midnight.
+        instants = (datetime.combine(day, time(0), tzinfo=UTC) for day in days)
+        described = "00:00 UTC"
+    else:
+        seconds = int(step.total_seconds())
+        first = -(-int(year_start.timestamp()) // seconds) * seconds
+        last = int(year_start.timestamp()) + 365 * 24 * 60 * 60
+        instants = (
+            datetime.fromtimestamp(moment, tz=UTC) for moment in range(first, last, seconds)
+        )
+        described = "its UTC grid"
+    if any(is_order_eligible(calendar, instant) for instant in instants):
+        return
+    # What a session calendar on a 24-hour market is usually taken to mean.
+    regrouped = (
+        ""
+        if stock
+        else "a 24-hour market's daily candle is its UTC day, "
+        f"not a {calendar.id.value} session candle -- "
+    )
+    raise ValueError(
+        f"its {timeframe} candles open at {described}, when {calendar.id.value} never takes "
+        f"orders, so it would never decide; {regrouped}declare a timeframe whose candles open "
+        "inside the session, or a calendar open when they do"
+    )
+
+
 def intervals_overlap_open(
     calendar: TradingCalendar,
     starts: pd.DatetimeIndex,
@@ -439,5 +497,6 @@ __all__ = [
     "is_order_eligible",
     "next_open",
     "order_session",
+    "require_order_eligible_decisions",
     "session_bounds",
 ]

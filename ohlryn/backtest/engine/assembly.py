@@ -61,7 +61,7 @@ from ohlryn.backtest.spec import (
     MarkPolicy,
 )
 from ohlryn.backtest.universe import resolve_historical_universe as _resolve_historical_universe
-from ohlryn.calendar import get_calendar
+from ohlryn.calendar import get_calendar, require_order_eligible_decisions
 from ohlryn.data.equity_store import DataSources, parse_data_sources
 from ohlryn.data.signal_inputs import (
     SignalInputUnavailable,
@@ -306,6 +306,28 @@ def build_engine(
                     f"instrument {pair!r} has conflicting data sources: {previous} and {source}"
                 )
 
+    resolved_runs: list[StrategyRun] = []
+    for declaration, run in zip(payloads, strategy_runs, strict=True):
+        try:
+            calendar = get_calendar(declaration.get("calendar", spec.calendar))
+        except (ValueError, LookupError) as exc:
+            raise EngineAssemblyError(
+                f"strategy {run.strategy_id!r} declares a calendar that cannot be resolved: {exc}"
+            ) from exc
+        try:
+            require_order_eligible_decisions(
+                calendar,
+                run.timeframe,
+                stock=(run.market_type or market_type) is MarketType.STOCK,
+            )
+        except ValueError as exc:
+            raise EngineAssemblyError(f"strategy {run.strategy_id!r}: {exc}") from exc
+        # The strategy carries what it declared. Two strategies on one instrument
+        # may declare different sessions -- one working a market's regular hours
+        # and another what is left of the same day -- and each then reads only
+        # its own candles.
+        resolved_runs.append(replace(run, calendar=calendar.id.value))
+    strategy_runs = resolved_runs
     try:
         data_sources = (
             parse_data_sources(data["sources"], label="data sources") if "sources" in data else None
@@ -333,20 +355,6 @@ def build_engine(
                 f"strategy {run.strategy_id!r} reads signal inputs whose stored sessions end "
                 f"before the run starts at {start.isoformat()}: {', '.join(behind)}"
             )
-    resolved_runs: list[StrategyRun] = []
-    for declaration, run in zip(payloads, strategy_runs, strict=True):
-        try:
-            calendar_id = get_calendar(declaration.get("calendar", spec.calendar)).id.value
-        except (ValueError, LookupError) as exc:
-            raise EngineAssemblyError(
-                f"strategy {run.strategy_id!r} declares a calendar that cannot be resolved: {exc}"
-            ) from exc
-        # The strategy carries what it declared. Two strategies on one instrument
-        # may declare different sessions -- one working a market's regular hours
-        # and another what is left of the same day -- and each then reads only
-        # its own candles.
-        resolved_runs.append(replace(run, calendar=calendar_id))
-    strategy_runs = resolved_runs
     pair_session_map = _pair_sessions(pair_market_map, strategy_runs)
 
     cost_model = spec.cost_model

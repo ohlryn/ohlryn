@@ -38,6 +38,7 @@ from ohlryn.application.live.shared_config import SharedStrategyConfig, strategy
 from ohlryn.application.live.stored_candles import LocalCandleStore
 from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.backtest.engine.market import MarketType
+from ohlryn.calendar import require_order_eligible_decisions
 
 #: The absolute run directory a deployed unit names as the verified run of every
 #: strategy in its bot document. See ``_with_environment_verified_run``.
@@ -154,6 +155,7 @@ def load_live_run_config(
                     data_directory = source_project.data
     live_document, live_root = document, root
     execution_policy = read_execution_policy(document)
+    venue = read_venue(live_document)
     return LiveRunConfig(
         config_path=path.resolve(),
         live_path=None,
@@ -161,7 +163,7 @@ def load_live_run_config(
         workspace_layout=_workspace_layout(document.get("workspace")),
         account=read_account(document),
         runtime=read_runtime(live_document, live_root, runtime_directory),
-        venue=read_venue(live_document),
+        venue=venue,
         execution_policy=execution_policy,
         candle_store=_candle_store(
             document.get("data"),
@@ -174,6 +176,7 @@ def load_live_run_config(
             root=root,
             config_path=path.resolve(),
             default_execution_policy=execution_policy,
+            stock=venue.market == "stock",
         ),
     )
 
@@ -253,6 +256,7 @@ def _strategies(
     root: Path,
     config_path: Path,
     default_execution_policy: LiveOrderPolicy | None,
+    stock: bool,
 ) -> tuple[SharedStrategyConfig, ...]:
     declared = document.get("strategies")
     if not isinstance(declared, list) or not declared:
@@ -276,6 +280,15 @@ def _strategies(
         )
         if settings.strategy_id in seen:
             raise LiveConfigError(f"bot config repeats strategy id {settings.strategy_id!r}")
+        # The check a backtest of this document makes while it is assembled. A
+        # live run would not trade nothing: it holds each decision for the next
+        # open and trades the 24-hour candle there, which no backtest verified.
+        try:
+            require_order_eligible_decisions(
+                settings.calendar, settings.requirements.primary_timeframe, stock=stock
+            )
+        except ValueError as exc:
+            raise LiveConfigError(f"strategy {settings.strategy_id!r}: {exc}") from exc
         if settings.strategy_id == MANUAL_OWNER:
             raise LiveConfigError(
                 f"strategy id {MANUAL_OWNER!r} is reserved for the operator's manual holdings"

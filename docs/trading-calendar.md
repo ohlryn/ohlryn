@@ -139,6 +139,25 @@ predicate, which preserves exact decisions over spring and fall DST
 transitions. It does not read candle files, infer a timeframe, aggregate bars,
 fill gaps, or mutate the input frame.
 
+## Decision instants that never take orders
+
+A strategy decides at the instants its candles open. A 24-hour market's candles
+open on the UTC grid of their timeframe; a stock's `1d` candle opens at the NYSE
+regular-session open it is moved to. When the declared calendar accepts orders
+at none of those instants, the strategy never gets to decide, so backtests
+(Python and Rust) and live runs refuse the configuration before running it,
+through one function, `require_order_eligible_decisions`. The answer comes from
+the declaration -- calendar, timeframe, whether the instrument is a stock --
+not from a run's window, so it is given before any candle file is read. The
+typical case is a perpetual on `1d` with `nyse_rth` (or `us_rth`): 00:00 UTC is
+19:00-20:00 in New York, outside regular hours; Python used to succeed with no
+trades while live traded the 24-hour candle at the next open. A 24-hour
+market's daily candle is its UTC day; declaring a calendar does not turn it
+into a regular-session daily candle. For the same reason a perpetual on `12h`
+with `nyse_rth` and a stock on `1d` with `off_us_rth` are refused. Stock `1d`
+with `us_rth` or `nyse_rth`, `cme_globex` on intraday or daily candles, and any
+intraday timeframe with opens inside the session still run.
+
 ## Compatibility boundary
 
 The migrated baseline measured a closed-session gap in local wall minutes and

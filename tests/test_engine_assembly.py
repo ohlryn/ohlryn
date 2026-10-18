@@ -1438,6 +1438,21 @@ def test_an_unknown_calendar_is_refused(workspace: Path) -> None:
         _build(workspace, document)
 
 
+def test_a_24_hour_daily_strategy_on_a_session_calendar_is_refused_before_its_candles(
+    workspace: Path,
+) -> None:
+    # Its decisions open at 00:00 UTC, which regular hours never contain: run,
+    # it would succeed with no trades. No 1d candles exist here, so the refusal
+    # comes from the declaration rather than from anything read.
+    document = _spec_document()
+    document["strategies"][0].update({"timeframe": "1d", "calendar": "nyse_rth"})
+
+    with pytest.raises(
+        EngineAssemblyError, match="strategy 'example': its 1d candles open at 00:00 UTC"
+    ):
+        _build(workspace, document)
+
+
 def test_a_run_wide_calendar_is_refused_so_one_field_has_one_home(workspace: Path) -> None:
     # The field moved onto the strategy. A document still stating it for the run
     # is told where it went rather than having one of the two quietly win.

@@ -492,3 +492,54 @@ def test_a_profile_without_a_close_counts_each_local_date_as_a_session():
     assert session.key == "2026-10-15"
     assert session.closes_at is None
     assert session.next_opens_at == datetime(2026, 10, 16, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "timeframe", "stock"),
+    [
+        # A 24-hour market's daily candle opens at 00:00 UTC: 19:00 or 20:00 in
+        # New York, outside regular hours every day of the year.
+        ("nyse_rth", "1d", False),
+        ("us_rth", "1d", False),
+        # Any whole-day timeframe opens at midnight, whatever day it starts on.
+        ("nyse_rth", "7d", False),
+        # 00:00 and 12:00 UTC: 07:00 or 08:00 in New York at the latest.
+        ("nyse_rth", "12h", False),
+        # A stock's daily candle is moved to the 09:30 open, which this profile
+        # is the complement of.
+        ("off_us_rth", "1d", True),
+    ],
+)
+def test_a_calendar_closed_at_every_decision_is_refused(calendar_id, timeframe, stock) -> None:
+    from ohlryn.calendar import require_order_eligible_decisions
+
+    with pytest.raises(ValueError, match=f"{calendar_id} never takes orders") as refused:
+        require_order_eligible_decisions(get_calendar(calendar_id), timeframe, stock=stock)
+
+    # A 24-hour market is told why declaring the session made no session candles.
+    assert ("daily candle is its UTC day" in str(refused.value)) is not stock
+
+
+@pytest.mark.parametrize(
+    ("calendar_id", "timeframe", "stock"),
+    [
+        # Stock IBS (us_rth) and LT (nyse_rth): decided at the session open.
+        ("us_rth", "1d", True),
+        ("nyse_rth", "1d", True),
+        # PAXG on CME hours.
+        ("cme_globex", "15m", False),
+        # 00:00 UTC is a Sunday-to-Thursday evening CME session.
+        ("cme_globex", "1d", False),
+        ("always_open", "1d", False),
+        # Some hourly opens fall inside regular hours, in winter and in summer.
+        ("nyse_rth", "1h", False),
+        ("us_rth", "4h", False),
+        ("nyse_rth", "1m", False),
+        # A grid that does not divide the day still reaches the session.
+        ("nyse_rth", "5h", False),
+    ],
+)
+def test_a_calendar_open_at_some_decision_is_accepted(calendar_id, timeframe, stock) -> None:
+    from ohlryn.calendar import require_order_eligible_decisions
+
+    require_order_eligible_decisions(get_calendar(calendar_id), timeframe, stock=stock)
