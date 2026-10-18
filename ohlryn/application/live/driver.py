@@ -104,6 +104,7 @@ from ohlryn.backtest.spec import InstrumentSpec
 from ohlryn.calendar import (
     TradingCalendar,
     get_calendar,
+    intervals_overlap_open,
     is_order_eligible,
     next_open,
     order_session,
@@ -2913,9 +2914,21 @@ class LiveStrategyDriver:
         await self._publish_analysis(symbol, view, raw, _as_utc(raw.index[-1]))
 
     def _require_fresh_universe(self, symbol: str, newest: datetime) -> None:
-        if self._default_strategy.portfolio_rebalance_enable and newest < (
-            _candle_start(self._now, self._candle) - self._candle
-        ):
+        if not self._default_strategy.portfolio_rebalance_enable:
+            return
+        expected = _candle_start(self._now, self._candle) - self._candle
+        if newest >= expected:
+            return
+        # Preserve the data view's interval-complete cutoff. A stock daily bar
+        # is labeled by UTC date here; this does not make it visible at the
+        # exchange close. Only missing intervals that overlapped a session
+        # prove staleness, so weekends and exchange holidays need no new bar.
+        missing = pd.date_range(
+            start=_candle_start(newest, self._candle) + self._candle,
+            end=expected,
+            freq=self._candle,
+        )
+        if intervals_overlap_open(self._calendar, missing, self._candle).any():
             raise LiveConfigError(f"portfolio universe has stale candles for {symbol}")
 
     async def _instrument_close(

@@ -1054,3 +1054,34 @@ async def test_a_plain_text_state_alert_is_escaped_for_telegrams_html(tmp_path, 
     assert telegram.payloads[0]["text"] == (
         "[fixture-server]\n⚠️ PUMP/USDT:USDT: ledger holds -1 &lt; venue 0 &amp; more"
     )
+
+
+def test_a_timeout_alert_preserves_the_timeout_instead_of_its_internal_cancellation():
+    import asyncio
+
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    transport = _RecordingTransport()
+    handler = TelegramLoggingHandler(transport)  # type: ignore[arg-type]
+    try:
+        try:
+            raise asyncio.CancelledError()
+        except asyncio.CancelledError as cancelled:
+            raise TimeoutError("timed out during opening handshake") from cancelled
+    except TimeoutError as exc:
+        timed_out = exc
+    handler.emit(_error_record("websocket connection failed", at=0.0, exc=timed_out))
+    assert transport.sent == [
+        "websocket connection failed\nCause: TimeoutError: timed out during opening handshake",
+    ]
+
+
+def test_an_actual_cancelled_operation_is_reported_as_cancelled():
+    import asyncio
+
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    transport = _RecordingTransport()
+    handler = TelegramLoggingHandler(transport)  # type: ignore[arg-type]
+    handler.emit(_error_record("cancelled", at=0.0, exc=asyncio.CancelledError()))
+    assert transport.sent == ["cancelled\nCause: CancelledError"]

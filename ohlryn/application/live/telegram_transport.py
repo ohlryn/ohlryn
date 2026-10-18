@@ -514,6 +514,7 @@ def _root_cause(exc_info: object) -> str | None:
 
     Follows the chain Python would print: an explicit ``__cause__``, else an
     implicit ``__context__`` unless it was suppressed with ``from None``.
+    A timeout's internal task cancellation is how it timed out, not its cause.
     """
 
     if not isinstance(exc_info, tuple) or len(exc_info) < 2:
@@ -527,7 +528,9 @@ def _root_cause(exc_info: object) -> str | None:
         nested = exc.__cause__
         if nested is None and not exc.__suppress_context__:
             nested = exc.__context__
-        if nested is None:
+        if nested is None or (
+            isinstance(exc, TimeoutError) and isinstance(nested, asyncio.CancelledError)
+        ):
             break
         exc = nested
     text = " ".join(str(exc).split())

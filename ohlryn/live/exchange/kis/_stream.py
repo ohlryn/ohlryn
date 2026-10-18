@@ -28,8 +28,10 @@ those for free.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
@@ -136,6 +138,8 @@ _NOTICE_COLUMNS: Final[tuple[str, ...]] = (
 
 _SUBSCRIBED: Final = "OPSP0000"
 _UNSUBSCRIBED: Final = "OPSP0002"
+_INVALID_APPROVAL: Final = "OPSP0011"
+_SUBSCRIPTION_TIMEOUT = 30.0
 
 
 class KisSubscriptionLimitReached(RuntimeError):
@@ -167,11 +171,20 @@ def price_stream_name(realtime_symbol: str) -> str:
 class KisStreamManager(BaseStreamManager):
     """Keeps one KIS price socket connected and its subscriptions agreeing."""
 
-    def __init__(self, *, approval_key: str, testnet: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        approval_key: str,
+        testnet: bool = False,
+        approval_key_provider: Callable[[str | None], Awaitable[str]] | None = None,
+    ) -> None:
         if not approval_key:
             raise ValueError("a kis websocket needs an approval key")
         super().__init__(stream_type=StreamType.SPOT)
         self._approval_key = approval_key
+        self._approval_key_provider = approval_key_provider
+        self._rejected_key: str | None = None
+        self._subscription_deadline: float | None = None
         self._endpoint = (_DEMO_WS_URL if testnet else _REAL_WS_URL) + _WS_PATH
         self._notice_tr_id = NOTICE_TR_ID["demo" if testnet else "real"]
         self._subscribed: set[str] = set()
@@ -183,6 +196,58 @@ class KisStreamManager(BaseStreamManager):
 
     async def start(self) -> None:
         await self._start(self._endpoint)
+
+    @property
+    def connected(self) -> bool:
+        # KIS authenticates in SUBSCRIBE, not in the WebSocket handshake.
+        return super().connected and self._subscriptions_ready()
+
+    def _subscriptions_ready(self) -> bool:
+        return (
+            bool(self._subscribed)
+            and self._subscribed <= self.subscription_manager.active_subscriptions.keys()
+            and (
+                not any(stream.startswith(f"{self._notice_tr_id}:") for stream in self._subscribed)
+                or (self._notice_key is not None and self._notice_iv is not None)
+            )
+        )
+
+    async def _reconnect(self, endpoint: str) -> bool:
+        if self._approval_key_provider is not None:
+            try:
+                self._approval_key = await self._approval_key_provider(self._rejected_key)
+            except Exception as exc:
+                logger.warning("kis approval renewal failed (%s)", type(exc).__name__)
+                return False
+        elif self._rejected_key is not None:
+            # A directly constructed manager has no issuer. Retry policy still
+            # bounds it, but never resend a credential the venue rejected.
+            return False
+        self._rejected_key = None
+        self._notice_key = self._notice_iv = None
+        self._subscription_deadline = None
+        return await super()._reconnect(endpoint)
+
+    async def _receive_message(self) -> str | None:
+        # A deadline belongs to the subscribe batch, so keepalives cannot
+        # extend it. No deadline means an idle private stream can stay quiet.
+        while self.running:
+            remaining = (
+                max(0.001, self._subscription_deadline - time.monotonic())
+                if self._subscription_deadline is not None
+                else _SUBSCRIPTION_TIMEOUT
+            )
+            try:
+                return await asyncio.wait_for(
+                    self.connection_manager.receive_message(),
+                    timeout=remaining,
+                )
+            except TimeoutError:
+                if self._subscription_deadline is not None:
+                    logger.warning("kis subscription acknowledgement timed out")
+                    await self.connection_manager.disconnect()
+                    return None
+        return None
 
     # ---- framing ---------------------------------------------------------
 
@@ -272,8 +337,14 @@ class KisStreamManager(BaseStreamManager):
                 logger.debug("kis stream acknowledged %s with nothing pending for it", stream)
                 return
             await self.subscription_manager.confirm_subscription(request_id, success=True)
+            if self._subscriptions_ready():
+                self._subscription_deadline = None
             return
-        logger.warning("kis stream refused %s: [%s] %s", stream, code, body.get("msg1", ""))
+        # KIS may echo approval_key inside msg1; never log that free text.
+        logger.warning("kis stream refused %s: [%s]", stream, code)
+        if code == _INVALID_APPROVAL:
+            self._rejected_key = self._approval_key
+            await self.connection_manager.disconnect()
 
     async def _handle_price(self, body: str) -> None:
         fields = body.split("^")
@@ -339,6 +410,16 @@ class KisStreamManager(BaseStreamManager):
         if request_id == -1:
             return -1
 
+        # Publish intent before send yields: the read task can receive ACK
+        # before the transport's send coroutine has returned.
+        if subscribing:
+            if self._subscription_deadline is None:
+                self._subscription_deadline = time.monotonic() + _SUBSCRIPTION_TIMEOUT
+            self._subscribed.add(stream)
+        else:
+            self._subscribed.discard(stream)
+            if not self._subscribed:
+                self._subscription_deadline = None
         await self.connection_manager.send_message(
             {
                 "header": {
@@ -350,10 +431,6 @@ class KisStreamManager(BaseStreamManager):
                 "body": {"input": {"tr_id": transaction, "tr_key": key}},
             }
         )
-        if subscribing:
-            self._subscribed.add(stream)
-        else:
-            self._subscribed.discard(stream)
         return request_id
 
     # ---- what a push means -----------------------------------------------

@@ -32,6 +32,7 @@ order's cumulative fill and average price, not the individual executions.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -454,6 +455,7 @@ class KisUsStockClient(IExchange):
         # operator screen would otherwise rebuild twelve thousand rows per key.
         self._catalog: InstrumentCatalogSnapshot | None = None
         self._stream_approval_key: str | None = None
+        self._stream_approval_lock = asyncio.Lock()
         self.async_session: Any = None
         # The per-second budget and the backoff after a rate refusal both wait
         # on this clock, so a test can let a second pass without spending one.
@@ -1600,6 +1602,17 @@ class KisUsStockClient(IExchange):
 
     # ---- streams ---------------------------------------------------------
 
+    async def _stream_key(self, rejected_key: str | None = None) -> str:
+        """Share one metered renewal between price and execution streams."""
+
+        async with self._stream_approval_lock:
+            if self._stream_approval_key is not None and self._stream_approval_key != rejected_key:
+                return self._stream_approval_key
+            await self._claim_budget("/oauth2/Approval", wait=True)
+            key = await self._auth.approval_key(self.async_session, rejected_key=rejected_key)
+            self._stream_approval_key = key
+            return key
+
     def order_stream(self) -> OrderStreamBinding:
         """The account's execution notices, which need the account's HTS id.
 
@@ -1627,6 +1640,7 @@ class KisUsStockClient(IExchange):
         return OrderStreamBinding(
             manager=KisStreamManager(
                 approval_key=self._stream_approval_key,
+                approval_key_provider=self._stream_key,
                 testnet=self.environment is KisEnvironment.DEMO,
             ),
             order_events=(transaction,),
@@ -1657,6 +1671,7 @@ class KisUsStockClient(IExchange):
         return MarketStreamBinding(
             manager=KisStreamManager(
                 approval_key=self._stream_approval_key,
+                approval_key_provider=self._stream_key,
                 testnet=self.environment is KisEnvironment.DEMO,
             ),
             mark_price_streams=streams,

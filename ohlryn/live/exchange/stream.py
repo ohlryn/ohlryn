@@ -53,6 +53,8 @@ logger = logging.getLogger(__name__)
 MAX_CONSECUTIVE_FAILURES = 10
 RECONNECT_BASE_DELAY = 2
 RECONNECT_MAX_DELAY = 60
+# A private feed may be silent for hours; a sustained session is evidence too.
+_RECONNECT_STABLE_AFTER = 60.0
 
 
 def require_websockets() -> Any:
@@ -473,6 +475,10 @@ class SubscriptionManager:
         """Drop socket-bound state, keeping what the caller asked for."""
 
         async with self._lock:
+            for request in self.pending_subscriptions.values():
+                if request.method == "UNSUBSCRIBE":
+                    self.registered_streams.discard(request.stream)
+                    self.failed_subscriptions.pop(request.stream, None)
             self.active_subscriptions.clear()
             self.pending_subscriptions.clear()
             logger.info("cleared active and pending subscriptions for reconnection")
@@ -583,6 +589,7 @@ class BaseStreamManager(ABC):
         self._subscription_retry_counts: dict[str, int] = {}
         self._last_health_check: float = 0
         self._connection_listeners: list[Callable[[int], None]] = []
+        self._restoring_connection = False
 
     # ---- lifecycle -------------------------------------------------------
 
@@ -702,7 +709,18 @@ class BaseStreamManager(ABC):
         back by itself however long the socket state says what it last was.
         """
 
-        return self.running and self.connection_manager.state == ConnectionState.CONNECTED
+        subscriptions = self.subscription_manager
+        return (
+            self.running
+            and not self._restoring_connection
+            and self.connection_manager.state == ConnectionState.CONNECTED
+            and subscriptions.registered_streams <= subscriptions.active_subscriptions.keys()
+            and not any(
+                request.method == "SUBSCRIBE"
+                for request in subscriptions.pending_subscriptions.values()
+            )
+            and not subscriptions.failed_subscriptions
+        )
 
     async def get_subscription_status(self) -> dict[str, Any]:
         """What is subscribed and what the connection state is."""
@@ -744,19 +762,40 @@ class BaseStreamManager(ABC):
     async def _message_loop(self, endpoint: str) -> None:
         reconnect_failures = 0
         handler_failures = 0
+        healthy_since = time.monotonic() if self.connected else None
+        awaiting_reconnection = False
 
         while self.running:
             try:
-                message = await self.connection_manager.receive_message()
+                message = await self._receive_message()
                 if message:
                     data = self._parse_message(message)
                     if data:
                         await self._handle_exchange_message(data)
-                    reconnect_failures = 0
-                    handler_failures = 0
+                        handler_failures = 0
+                        if self.connected:
+                            reconnect_failures = 0
+                            if healthy_since is None:
+                                healthy_since = time.monotonic()
+                            if awaiting_reconnection:
+                                self._announce_reconnection()
+                                awaiting_reconnection = False
                 elif await self.connection_manager.get_state() == ConnectionState.DISCONNECTED:
+                    # Quiet private streams need no data to remain healthy, but
+                    # a handshake followed by an immediate close proves nothing.
+                    if (
+                        healthy_since is not None
+                        and time.monotonic() - healthy_since >= _RECONNECT_STABLE_AFTER
+                    ):
+                        reconnect_failures = 0
+                    healthy_since = None
+                    self._restoring_connection = True
                     reconnected = False
                     while self.running and not reconnected:
+                        # Recover a single dropped socket immediately. Failed
+                        # recovery and repeated short sessions share backoff.
+                        if reconnect_failures and await self._backoff_or_stop(reconnect_failures):
+                            break
                         reconnect_failures += 1
                         logger.warning(
                             "connection lost, reconnecting (failure #%d)", reconnect_failures
@@ -766,14 +805,16 @@ class BaseStreamManager(ABC):
                             logger.info("reconnected, restoring subscriptions")
                             if await self._on_reconnect():
                                 await self._restore_subscriptions()
-                                reconnect_failures = 0
-                                self._announce_reconnection()
+                                self._restoring_connection = False
+                                awaiting_reconnection = True
+                                if self.connected:
+                                    healthy_since = time.monotonic()
+                                    self._announce_reconnection()
+                                    awaiting_reconnection = False
                             else:
                                 logger.warning("post-reconnect setup failed, retrying")
                                 reconnected = False
 
-                        if not reconnected and await self._backoff_or_stop(reconnect_failures):
-                            break
             except asyncio.CancelledError:
                 break
             except Exception as exc:
@@ -785,6 +826,11 @@ class BaseStreamManager(ABC):
                 if await self._backoff_or_stop(handler_failures):
                     break
 
+    async def _receive_message(self) -> str | None:
+        """Read a frame; venues may bound their subscription handshake here."""
+
+        return await self.connection_manager.receive_message()
+
     async def _reconnect(self, endpoint: str) -> bool:
         """Reconnect, allowing a venue to renew credentials before opening a socket."""
 
@@ -793,7 +839,19 @@ class BaseStreamManager(ABC):
     async def _restore_subscriptions(self) -> None:
         """Re-ask for everything the caller registered."""
 
-        streams_to_restore = await self.subscription_manager.get_registered_streams()
+        streams_to_restore = set(await self.subscription_manager.get_registered_streams())
+        # The first socket may die before acknowledging the first subscribe.
+        streams_to_restore.update(
+            request.stream
+            for request in self.subscription_manager.pending_subscriptions.values()
+            if request.method == "SUBSCRIBE"
+        )
+        # The caller may cancel even that first, still-unacknowledged request.
+        streams_to_restore.difference_update(
+            request.stream
+            for request in self.subscription_manager.pending_subscriptions.values()
+            if request.method == "UNSUBSCRIBE"
+        )
         await self.subscription_manager.clear_for_reconnection()
         self._subscription_retry_counts.clear()
 

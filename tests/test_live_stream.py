@@ -688,3 +688,18 @@ async def test_a_stale_failure_cannot_undo_a_reconnect_that_finished_first(
     await asyncio.wait_for(failing, timeout=5)
 
     assert await manager.get_state() is ConnectionState.CONNECTED
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_reconnection_does_not_restore_a_subscription_the_caller_cancelled(confirmed) -> None:
+    manager = RecordingStreamManager()
+    await manager.subscribe("a@stream")
+    if confirmed:
+        await _confirm_all(manager)
+    await manager.unsubscribe("a@stream")
+    manager.subscribed.clear()
+
+    await manager._restore_subscriptions()
+
+    assert manager.subscribed == []
+    assert await manager.subscription_manager.get_registered_streams() == []

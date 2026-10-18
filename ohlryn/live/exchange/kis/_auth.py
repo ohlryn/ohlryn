@@ -98,14 +98,16 @@ class KisAuth:
             logger.info("kis access token acquired, stated expiry %s", expires_at.isoformat())
             return token
 
-    async def approval_key(self, session: Any) -> str:
+    async def approval_key(self, session: Any, *, rejected_key: str | None = None) -> str:
         """The websocket's own credential, which the REST token cannot stand in for.
 
-        Minted once and kept: unlike the access token it carries no stated
-        expiry, so there is nothing to renew against.
+        Kept until rejected: there is no stated expiry to renew against.
+        A late rejection of a replaced key must not invalidate its replacement.
         """
 
         async with self._approval_lock:
+            if rejected_key is not None and self._approval_key == rejected_key:
+                self._approval_key = None
             if self._approval_key is not None:
                 return self._approval_key
             payload = {
@@ -151,10 +153,7 @@ class KisAuth:
         async with session.post(f"{self._base_url}{path}", json=payload) as response:
             body = await response.read()
             if response.status != 200:
-                raise KisAuthError(
-                    f"kis {path} refused with status {response.status}: "
-                    f"{body.decode(errors='replace')[:200]}"
-                )
+                raise KisAuthError(f"kis {path} refused with status {response.status}")
             return dict(json.loads(body))
 
     @staticmethod

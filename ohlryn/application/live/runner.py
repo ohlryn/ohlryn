@@ -1127,6 +1127,9 @@ class LiveApplication:
             async with _venue_phase("setting the account's margin and leverage"):
                 await self._bind_margin(venue)
 
+            # Only an already acknowledged subscription can be covered by
+            # these reads. An ACK arriving during recovery needs a later audit.
+            recovery_stream_epoch = self._order_stream_epoch() if self._stream_connected() else None
             async with _venue_phase("reading the orders already resting"):
                 await self._recover(
                     coordinator, venue, store=store, ledger=ledger, checkpoint_restored=True
@@ -1153,7 +1156,11 @@ class LiveApplication:
             # The full reconciliation just done is what the stream's socket is
             # measured against from here on, and what a run without a stream
             # answers "may I add exposure" from until its first audit.
-            self._account_audited_stream_epoch = self._order_stream_epoch()
+            self._account_audited_stream_epoch = (
+                recovery_stream_epoch
+                if self._stream_connected() and self._order_stream_epoch() == recovery_stream_epoch
+                else None
+            )
             self._account_audited_at = time.monotonic()
             self._orders_audited_at = self._account_audited_at
             self._audit_ok = True
@@ -2986,7 +2993,7 @@ class LiveApplication:
 
         coordinator = self._coordinator
         context = self._live_context
-        if coordinator is None or context is None:
+        if coordinator is None or context is None or not self._stream_connected():
             return
         # The socket now, not the one that was announced: a flapping stream
         # announces several, and the reconciliation covers whichever is up.
@@ -3025,6 +3032,10 @@ class LiveApplication:
                 label="stream reconnection",
                 payload=epoch,
             )
+            return
+        # A replacement or lost subscription during the reads leaves another
+        # gap. Its ACK/listener or the epoch sweep will request the next audit.
+        if not self._stream_connected() or self._order_stream_epoch() != epoch:
             return
         self._account_audited_stream_epoch = epoch
         self._account_audited_at = time.monotonic()
@@ -3302,7 +3313,11 @@ class LiveApplication:
         """Catch a socket that was replaced without the manager announcing it."""
 
         epoch = self._order_stream_epoch()
-        if epoch is None or epoch == self._account_audited_stream_epoch:
+        if (
+            not self._stream_connected()
+            or epoch is None
+            or epoch == self._account_audited_stream_epoch
+        ):
             return
         if self._scheduler.timer_at(("reconnect-retry",)) is not None:
             return
