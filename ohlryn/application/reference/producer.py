@@ -1074,7 +1074,7 @@ def _refresh_strategy(
             pairs = sorted(
                 item if isinstance(item, str) else item["id"] for item in strategy["instruments"]
             )
-        timeframes = sorted(requirements.timeframes)
+        timeframes = sorted(requirements.stored_timeframes)
         rows, starts, closes, funding_rows = [], {}, [], []
         pair_ends = {}
         # (pair, timeframe) -> the holes the venue answered for, which the

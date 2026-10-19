@@ -626,17 +626,12 @@ def test_portfolio_inputs_are_read_in_the_strategy_calendar(installed, tmp_path,
     assert intervals_overlap_open(get_calendar("cme_globex"), opens, timedelta(hours=1)).all()
 
 
-@pytest.mark.parametrize("fill", ["next_session_open", "immediate"])
-def test_session_candles_of_a_24_hour_market_run_alike_on_both_engines(installed, tmp_path, fill):
-    # The perp trades around the clock in 30-minute candles. The strategy
-    # reads one candle per NYSE session built from them and decides on each at
-    # the close: it fills at the next session's open, or at the close itself.
-    # A session missing a source candle has no candle and is reported.
+def _half_hourly_perp(tmp_path):
+    """The guide's data, with the perp's 30-minute candles -- one of them missing."""
+
     import shutil
 
     import pandas as pd
-
-    from ohlryn.calendar import get_calendar, is_order_eligible, session_bounds
 
     data = tmp_path / "data"
     shutil.copytree(DATA, data)
@@ -659,6 +654,12 @@ def test_session_candles_of_a_24_hour_market_run_alike_on_both_engines(installed
     frame[frame["date"] != gap].reset_index(drop=True).to_feather(
         data / "demo-venue/futures/DEMOPERP_USDT_USDT-30m-futures.feather"
     )
+    return data, gap
+
+
+def _session_document(fill: str) -> dict:
+    """A strategy on one candle per NYSE session of the perp, built from 30-minute ones."""
+
     document = _document()
     document["strategies"] = [
         {
@@ -672,6 +673,21 @@ def test_session_candles_of_a_24_hour_market_run_alike_on_both_engines(installed
             "strategy_params": {"fast": 3, "slow": 10, "stake_amount": 3000.0},
         }
     ]
+    return document
+
+
+@pytest.mark.parametrize("fill", ["next_session_open", "immediate"])
+def test_session_candles_of_a_24_hour_market_run_alike_on_both_engines(installed, tmp_path, fill):
+    # The perp trades around the clock in 30-minute candles. The strategy
+    # reads one candle per NYSE session built from them and decides on each at
+    # the close: it fills at the next session's open, or at the close itself.
+    # A session missing a source candle has no candle and is reported.
+    import pandas as pd
+
+    from ohlryn.calendar import get_calendar, is_order_eligible, session_bounds
+
+    data, gap = _half_hourly_perp(tmp_path)
+    document = _session_document(fill)
 
     def run(engine):
         return run_backtest(
@@ -710,3 +726,41 @@ def test_session_candles_of_a_24_hour_market_run_alike_on_both_engines(installed
             assert not is_order_eligible(nyse, moment)
         else:
             assert bounds is not None and moment == bounds.opens_at
+
+
+def test_a_session_candle_candidate_runs_from_its_snapshot_on_both_engines(installed, tmp_path):
+    # The candidate's snapshot is all a verification run reads: it holds the
+    # 30-minute candles the session candles are built from, and both engines
+    # run on it as they do on the store it was taken from.
+    from ohlryn.application.live.candidate_data import prepare_candidate_data
+
+    data, _gap = _half_hourly_perp(tmp_path)
+    document = _session_document("immediate")
+    document["workspace"]["path"] = str(EXAMPLE.parent / "guide-walkthrough" / "workspace")
+    config = tmp_path / "candidate.json"
+    config.write_text(json.dumps(document))
+    snapshot = tmp_path / "snapshot"
+    prepared = prepare_candidate_data(config, data_dir=data, snapshot_dir=snapshot, acquire=False)
+    assert "demo-venue/futures/DEMOPERP_USDT_USDT-30m-futures.feather" in prepared["files"]
+
+    def run(engine, source):
+        return run_backtest(
+            load_backtest_spec(json.dumps(document)),
+            config_root=EXAMPLE,
+            data_dir=source,
+            output_root=tmp_path / f"{engine}-{source.name}",
+            engine=engine,
+            run_id="candidate",
+            created_at=CREATED,
+        ).artifact
+
+    store = run("python", data)
+    assert store.trades.records
+    for engine in ("python", "rust"):
+        frozen = run(engine, snapshot)
+        for name in ("trades", "equity", "orders"):
+            actual = getattr(frozen, name).records
+            expected = getattr(store, name).records
+            assert len(actual) == len(expected), (engine, name)
+            for left, right in zip(actual, expected, strict=True):
+                assert dict(left) == pytest.approx(dict(right), rel=1e-9, abs=1e-8), (engine, name)

@@ -264,7 +264,7 @@ def build_engine(
                         market_type=market_type,
                     )
                 )
-                for tf in sorted(requirements.timeframes)
+                for tf in sorted(requirements.stored_timeframes)
             )
             if tuple(paths) != expected_paths:
                 raise EngineAssemblyError(

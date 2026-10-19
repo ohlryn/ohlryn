@@ -21,7 +21,8 @@ strategy IDs must be safe single path components. The document contains:
 - `data_start` and `data_end` describe the actual candle coverage used by the run.
   `data_end` is the UTC **close boundary** of the last fully covered primary bar,
   never the time of the last trade. Per-series coverage records include venue,
-  pair, timeframe, last open/close and completeness, including informative bars.
+  pair, timeframe, last open/close and completeness, including informative bars
+  and the finer candles session candles are built from (`session_bars_from`).
 - `generated_at` is publication time. `coverage` records acquisition/validation
   evidence and the requested as-of boundary; it cannot be inferred from trades.
 - `trades`, `equity_curve` and `trade_mdd` retain their existing shapes. A flat,
@@ -44,7 +45,9 @@ completed boundary, not generated time, trade count or requested history length.
 The Console allows the hourly producer one hour plus fifteen minutes of completion
 time: calculate the required close boundary from `now - 75 minutes`, floored to
 each timeframe. A future boundary or a forming candle is invalid. Longer outages
-remain stale even when the producer rewrites a file.
+remain stale even when the producer rewrites a file. The candles session candles
+are built from are the exception: refreshed on the session candles' cadence,
+they need only reach `data_end`.
 
 Already complete closed data requires no candle download. Missing tails/interior
 holes are requested through Ohlryn acquisition; HTTP/API failures and unresolved

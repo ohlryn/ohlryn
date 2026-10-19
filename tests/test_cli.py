@@ -371,6 +371,25 @@ def test_doctor_names_the_candle_file_a_config_points_at_but_does_not_have(
     assert "status: error" in out
 
 
+def test_doctor_names_the_candles_session_candles_are_built_from(
+    tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """세션 봉 전략은 일봉 파일 말고 세션 봉을 만드는 원천 봉 파일도 읽는다."""
+
+    def sessions(document: dict) -> None:
+        for strategy in document["strategies"]:
+            strategy.update(calendar="nyse_rth", session_bars_from="30m")
+
+    config = _walkthrough_config(tmp_path, sessions)
+    monkeypatch.setenv(OHLRYN_ROOT_ENV, str(config.parent))
+
+    assert main(["doctor", "--config", str(config)]) == 1
+
+    out = capsys.readouterr().out
+    assert "ok      DEMO/USDT" in out and "DEMO_USDT-1d.feather" in out
+    assert "MISSING DEMO/USDT" in out and "DEMO_USDT-30m.feather" in out
+
+
 def test_doctor_reports_a_refusal_the_run_would_have_reached(
     tmp_path: Path, capsys, monkeypatch: pytest.MonkeyPatch
 ) -> None:

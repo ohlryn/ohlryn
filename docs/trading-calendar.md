@@ -182,6 +182,11 @@ a finer timeframe, beside `timeframe: "1d"` and `calendar: "nyse_rth"`:
   and liquidated on each of them around the clock, and a stop or target is
   judged on them -- one the strategy watches itself only inside the session.
 - `required_history_bars` counts session candles.
+- Preparing data gathers the source candles beside the declared timeframes:
+  `ohlryn download --config`, a candidate's data snapshot, a reference refresh
+  and the coverage it is checked against, and the files `ohlryn doctor` lists.
+  The stored `1d` candles stay in that list -- a run that states no `data.start`
+  and `data.end` reads its window from them.
 - Refused before running: a stock, whose daily candles already are its
   sessions; a timeframe other than `1d`; a calendar other than `nyse_rth`, the
   profile with session bounds; and a source that does not split 09:30, 13:00 and

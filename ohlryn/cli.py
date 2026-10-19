@@ -1683,7 +1683,7 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
         strategy_market_type = "stock" if strategy_exchange == "us" else "crypto"
         print(f"  strategy {payload.get('id')!r} -> {payload.get('class_name')} @ {timeframe}")
         for instrument in payload.get("instrument_ids") or ():
-            for timeframe in requirements.timeframes:
+            for timeframe in requirements.stored_timeframes:
                 if sources is not None and strategy_market_type == "stock":
                     main = sources.main(str(instrument), "bars", timeframe)
                     layers = layer_files(

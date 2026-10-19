@@ -109,7 +109,7 @@ def _requirements(
             raise ValueError("candidate data preparation requires fixed strategy instruments")
         requirements = strategy_data_requirements(entry)
         live = entry.get("live") or {}
-        timeframes = requirements.timeframes
+        timeframes = requirements.stored_timeframes
         pairs = (
             {_instrument_id(item) for item in entry["instruments"]}
             if "instruments" in entry

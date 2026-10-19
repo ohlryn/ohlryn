@@ -631,6 +631,34 @@ def test_download_config_reads_spot_perp_and_their_required_timeframes(tmp_path,
     assert recorded[0]["end"] == datetime(2025, 4, 1, tzinfo=UTC)
 
 
+def test_download_config_reads_the_candles_session_candles_are_built_from(tmp_path, calls):
+    import json
+
+    document = {
+        "data": {"exchange": "binance", "start": "2025-03-01", "end": "2025-04-01"},
+        "cost_model": {"funding": False},
+        "strategies": [
+            {
+                "id": "session",
+                "instruments": ["ETH/USDT:USDT"],
+                "timeframe": "1d",
+                "informative_timeframes": ["4h"],
+                "calendar": "nyse_rth",
+                "session_bars_from": "30m",
+            },
+        ],
+    }
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps(document))
+    recorded, _ = calls
+    assert main(["download", "--config", str(path), "--data", str(tmp_path / "data")]) == 0
+    assert [(c["pair"], c["timeframe"]) for c in recorded] == [
+        ("ETH/USDT:USDT", "1d"),
+        ("ETH/USDT:USDT", "4h"),
+        ("ETH/USDT:USDT", "30m"),
+    ]
+
+
 def test_config_funding_download_uses_actual_settlements_once_per_perpetual(
     tmp_path, calls, monkeypatch
 ):

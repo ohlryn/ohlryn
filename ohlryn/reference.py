@@ -131,7 +131,7 @@ def _assess_reference(document, expected_identity, *, now=None):
     strategy = expected_identity["settings"]["strategy"]
     requirements = strategy_data_requirements(strategy)
     primary = requirements.primary_timeframe
-    timeframes = set(requirements.timeframes)
+    timeframes = set(requirements.stored_timeframes)
     pairs = {v if isinstance(v, str) else v["id"] for v in strategy.get("instruments", [])}
     universe = coverage.get("universe")
     if "instrument_universe" in strategy:
@@ -190,6 +190,13 @@ def _assess_reference(document, expected_identity, *, now=None):
         if row["pair"] in delisted:
             if closed != timestamp(row.get("historical_end", "")):
                 return "unavailable", "reference-historical-end-missing"
+            continue
+        if row["timeframe"] == requirements.session_bars_from:
+            # Read as far as the session candles built from them reach, and
+            # refreshed on their cadence: it is theirs, not this row's, that
+            # says how fresh the reference is.
+            if closed < data_end:
+                return "unavailable", "reference-data-end-inconsistent"
             continue
         required = (moment - timedelta(minutes=75)).timestamp()
         required_close = datetime.fromtimestamp(

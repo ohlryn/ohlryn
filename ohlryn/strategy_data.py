@@ -149,6 +149,19 @@ class StrategyDataRequirements:
 
         return (self.primary_timeframe, *self.informative_timeframes)
 
+    @property
+    def stored_timeframes(self) -> tuple[str, ...]:
+        """Every timeframe of stored candles a run of this strategy reads.
+
+        Its own, and the finer ones its session candles are built from: what a
+        download, a candidate snapshot or a reference has to hold for the run
+        to find them.
+        """
+
+        if self.session_bars_from is None:
+            return self.timeframes
+        return (*self.timeframes, self.session_bars_from)
+
     def history_bars_for(self, timeframe: str) -> int:
         """The declared history depth for one of this strategy's timeframes."""
 

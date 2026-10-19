@@ -519,8 +519,8 @@ no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 
 ## 설정으로 다운로드하기
 
-Vector의 config 다운로드처럼 Ohlryn 전략 설정에서도 종목, 기본·보조 timeframe,
-source, 기간과 funding 비용 설정을 읽습니다. 전략 클래스를 import하거나 기존
+Vector의 config 다운로드처럼 Ohlryn 전략 설정에서도 종목, 기본·보조 timeframe(세션
+봉을 만드는 원천 봉 포함), source, 기간과 funding 비용 설정을 읽습니다. 전략 클래스를 import하거나 기존
 candle 파일을 요구하지 않으므로 빈 데이터 폴더에서도 준비할 수 있습니다.
 
 ```sh

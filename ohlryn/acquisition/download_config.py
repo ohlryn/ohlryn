@@ -103,7 +103,7 @@ def config_batches(
                     raise ValueError(f"data.exchange {source!r} has no candle downloader")
                 venue = args.venue or source
                 requirements = strategy_data_requirements(strategy)
-                timeframes = tuple(args.timeframe or requirements.timeframes)
+                timeframes = tuple(args.timeframe or requirements.stored_timeframes)
                 declared = args.pair or strategy.get("instruments", document.get("instruments"))
                 selector = (strategy.get("live") or {}).get("instrument_universe")
                 if args.all or (declared is None and selector is not None):

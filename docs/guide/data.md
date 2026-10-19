@@ -572,8 +572,8 @@ yet. A missing file cannot establish that.
 ## Download from a config
 
 Like Vector's config download, Ohlryn reads instruments, primary/informative
-candle timeframes, sources, dates and the funding cost switch from strategy
-configs. It imports no strategy classes and requires no existing candle files,
+candle timeframes -- and the finer ones a strategy's session candles are built
+from -- sources, dates and the funding cost switch from strategy configs. It imports no strategy classes and requires no existing candle files,
 so a fresh data directory can be prepared.
 
 ```sh

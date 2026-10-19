@@ -302,6 +302,59 @@ def test_missing_required_timeframe_is_an_error_not_a_smaller_cohort(tmp_path):
         load_backtest_spec(json.dumps(document), data_dir=DATA)
 
 
+def test_a_member_without_the_candles_its_session_candles_are_built_from_is_an_error(tmp_path):
+    import pytest
+
+    from ohlryn.config import SpecValidationError, load_backtest_spec
+
+    document = dynamic_document()
+    document["strategies"][0].update(calendar="nyse_rth", session_bars_from="30m")
+    with pytest.raises(
+        SpecValidationError, match="instrument_universe.*missing required candle timeframe"
+    ):
+        load_backtest_spec(json.dumps(document), data_dir=DATA)
+
+
+def test_a_selector_attests_and_runs_on_the_candles_its_session_candles_are_built_from(tmp_path):
+    import shutil
+    from datetime import UTC, datetime
+
+    import pandas as pd
+
+    from ohlryn.backtest.backends import run_backtest
+    from ohlryn.config import load_backtest_spec
+
+    data = tmp_path / "data"
+    shutil.copytree(DATA, data)
+    # Each day's candle, every half hour of it: enough to build sessions from.
+    futures = data / "demo-venue/futures"
+    daily = pd.read_feather(futures / "DEMOPERP_USDT_USDT-1d-futures.feather")
+    halves = pd.date_range(daily["date"].min(), daily["date"].max(), freq="30min")
+    daily.set_index("date").reindex(halves.floor("1D")).assign(date=halves).reset_index(
+        drop=True
+    ).to_feather(futures / "DEMOPERP_USDT_USDT-30m-futures.feather")
+    document = dynamic_document()
+    document["strategies"][0].update(
+        calendar="nyse_rth", session_bars_from="30m", required_history_bars=5
+    )
+    spec = load_backtest_spec(json.dumps(document), data_dir=data)
+    (files,) = spec.universe_sources[document["strategies"][0]["id"]]["files"].values()
+    assert [Path(path).name for path in files] == [
+        "DEMOPERP_USDT_USDT-1d-futures.feather",
+        "DEMOPERP_USDT_USDT-30m-futures.feather",
+    ]
+    run = run_backtest(
+        spec,
+        config_root=EXAMPLE,
+        data_dir=data,
+        output_root=tmp_path / "out",
+        engine="python",
+        run_id="sessions",
+        created_at=datetime(2026, 10, 5, tzinfo=UTC),
+    )
+    assert run.artifact.equity.records
+
+
 def test_same_source_timeframes_do_not_merge_strategy_membership(tmp_path):
     import shutil
 

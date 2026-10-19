@@ -143,7 +143,7 @@ def discover_universes(
                         exchange=exchange,
                         market_type="crypto",
                     )
-                    for tf in sorted(requirements.timeframes)
+                    for tf in sorted(requirements.stored_timeframes)
                 ]
                 if not all(candidate.is_file() for candidate in inputs):
                     raise SpecValidationError(
