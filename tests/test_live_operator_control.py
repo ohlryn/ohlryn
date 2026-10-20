@@ -398,6 +398,45 @@ async def test_manual_entry_uses_default_stake_and_owned_add_reduce_are_sized(tm
         store.close()
 
 
+async def test_manual_entry_takes_a_default_stake_as_the_strategys_own_entries_do(tmp_path):
+    import numpy as np
+
+    from ohlryn.application.live.control_runner import ControlRejection
+    from ohlryn.live import OrderSide, OrderStatus
+
+    store, ledger, venue, coordinator, admission, context, inbox, control = await setup_control(
+        tmp_path
+    )
+    try:
+        strategy = control.strategies[0]
+        await coordinator.on_exchange_update(venue_order(status=OrderStatus.CANCELED, executed=0))
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id="strategy-a",
+            side=OrderSide.SELL,
+            quantity=1,
+            price=100,
+            at=NOW,
+            order_id="flatten",
+            client_order_id="flatten",
+        )
+        entry = {"action": "manual_entry", "instrument_id": PAIR, "side": "long"}
+        # A stake read off an indicator frame is a numpy scalar.
+        for stake in (np.float64(42.0), np.int64(42)):
+            strategy.manual_entry_stake = AsyncMock(return_value=stake)
+            planned = await control._plan(
+                parse_command({"request_id": f"numpy-{stake.dtype}", **entry}), context
+            )
+            assert planned[0][1].intent.amount == 0.42
+            assert type(planned[0][1].intent.amount) is float
+        # A strategy that sizes nothing declines the entry, as it declines its own.
+        strategy.manual_entry_stake = AsyncMock(return_value=None)
+        with pytest.raises(ControlRejection, match="^strategy_default_stake_unavailable$"):
+            await control._plan(parse_command({"request_id": "declined", **entry}), context)
+    finally:
+        store.close()
+
+
 async def test_managed_grid_and_all_cancellation_exclude_external_orders(tmp_path):
     from ohlryn.live import OrderIntent, OrderSide, is_compact_grid_order_id
     from ohlryn.live._order_identity import compact_grid_order_id

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import math
+import numbers
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, nullcontext
 from dataclasses import dataclass, replace
@@ -673,20 +674,31 @@ class OperatorControl:
                 stake = None
             elif stake is None:
                 sizing = getattr(strategy, "manual_entry_stake", None)
-                if not callable(sizing):
+                if callable(sizing):
+                    stake = await sizing(
+                        context,
+                        instrument,
+                        PositionSide.LONG if direction == "long" else PositionSide.SHORT,
+                        sizing_price,
+                    )
+                # A strategy that sizes nothing declines this entry as it
+                # declines its own; the operator states the stake instead.
+                if stake is None:
                     raise ControlRejection(
                         "amount_required" if manual else "strategy_default_stake_unavailable"
                     )
-                stake = await sizing(
-                    context,
-                    instrument,
-                    PositionSide.LONG if direction == "long" else PositionSide.SHORT,
-                    sizing_price,
-                )
-            if stake is not None and (
-                type(stake) not in (int, float) or not math.isfinite(stake) or stake <= 0
-            ):
-                raise ControlRejection("invalid_stake")
+            if stake is not None:
+                # ``numbers.Real`` rather than ``(int, float)``: a default
+                # stake computed off a frame column is a numpy scalar, which
+                # the strategy's own entries take (see ``_entry_amount``).
+                if (
+                    type(stake) is bool
+                    or not isinstance(stake, numbers.Real)
+                    or not math.isfinite(stake)
+                    or stake <= 0
+                ):
+                    raise ControlRejection("invalid_stake")
+                stake = float(stake)
             amount = request["amount"] if stake is None else stake * leverage / sizing_price
             attached = _attached_exits(request, direction, sizing_price) if manual else []
             if request.get("exits") and not manual:
