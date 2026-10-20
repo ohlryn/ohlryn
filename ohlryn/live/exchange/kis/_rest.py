@@ -71,6 +71,7 @@ from ohlryn.live.exchange.kis._master import (
 )
 from ohlryn.live.exchange.kis._stream import (
     NOTICE_TR_ID,
+    PRICE_TR_ID,
     KisStreamManager,
     price_stream_name,
 )
@@ -454,6 +455,7 @@ class KisUsStockClient(IExchange):
         # Built once from the master, which is loaded once: a search on the
         # operator screen would otherwise rebuild twelve thousand rows per key.
         self._catalog: InstrumentCatalogSnapshot | None = None
+        self._shared_stream: KisStreamManager | None = None
         self._stream_approval_key: str | None = None
         self._stream_approval_lock = asyncio.Lock()
         self.async_session: Any = None
@@ -565,6 +567,8 @@ class KisUsStockClient(IExchange):
         )
 
     async def close(self) -> None:
+        if self._shared_stream is not None:
+            await self._shared_stream.stop()
         if self.async_session is not None:
             await self.async_session.close()
             self.async_session = None
@@ -1613,12 +1617,24 @@ class KisUsStockClient(IExchange):
             self._stream_approval_key = key
             return key
 
+    def _stream_transport(self) -> KisStreamManager:
+        if self._shared_stream is None:
+            if self._stream_approval_key is None:
+                raise UnsupportedOperation("kis websocket needs initialize() first")
+            self._shared_stream = KisStreamManager(
+                approval_key=self._stream_approval_key,
+                approval_key_provider=self._stream_key,
+                testnet=self.environment is KisEnvironment.DEMO,
+            )
+        return self._shared_stream
+
     def order_stream(self) -> OrderStreamBinding:
         """The account's execution notices, which need the account's HTS id.
 
         Subscribed with that id rather than with an instrument, so one
-        subscription covers every order on the account and costs one slot of the
-        socket's cap rather than one per instrument.
+        subscription covers the HTS login's linked accounts and costs one slot
+        of the socket's cap rather than one per instrument. The logical feed
+        passes only notices matching this client's full account identity.
 
         Refused rather than skipped when the id is absent. A stream is an
         accelerator and a run without one is correct, so the caller catches
@@ -1638,11 +1654,7 @@ class KisUsStockClient(IExchange):
             )
         transaction = NOTICE_TR_ID[self.environment.value]
         return OrderStreamBinding(
-            manager=KisStreamManager(
-                approval_key=self._stream_approval_key,
-                approval_key_provider=self._stream_key,
-                testnet=self.environment is KisEnvironment.DEMO,
-            ),
+            manager=self._stream_transport().consumer(transaction, account_ids=self._account()),
             order_events=(transaction,),
             subscriptions=(f"{transaction}:{self._hts_id.reveal()}",),
         )
@@ -1669,11 +1681,7 @@ class KisUsStockClient(IExchange):
             instrument = self._instrument(symbol)
             streams[symbol] = price_stream_name(instrument.realtime_symbol)
         return MarketStreamBinding(
-            manager=KisStreamManager(
-                approval_key=self._stream_approval_key,
-                approval_key_provider=self._stream_key,
-                testnet=self.environment is KisEnvironment.DEMO,
-            ),
+            manager=self._stream_transport().consumer(PRICE_TR_ID),
             mark_price_streams=streams,
         )
 

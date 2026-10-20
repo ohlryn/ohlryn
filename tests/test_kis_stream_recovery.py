@@ -100,7 +100,7 @@ async def test_two_streams_rejected_on_the_old_key_share_one_renewal(
     restored = [asyncio.Event(), asyncio.Event()]
 
     async def connect(endpoint: str) -> ApprovalSocket:
-        socket = ApprovalSocket(reject=len(sockets) < 2)
+        socket = ApprovalSocket(reject=not sockets)
         sockets.append(socket)
         return socket
 
@@ -109,8 +109,8 @@ async def test_two_streams_rejected_on_the_old_key_share_one_renewal(
         return False
 
     monkeypatch.setattr(websockets, "connect", connect)
+    monkeypatch.setattr(connector._shared_stream, "_backoff_or_stop", no_wait)
     for index, manager in enumerate(managers):
-        monkeypatch.setattr(manager, "_backoff_or_stop", no_wait)
         manager.add_connection_listener(lambda epoch, i=index: restored[i].set())
     try:
         # Open both before either can process the refusal.
@@ -124,10 +124,8 @@ async def test_two_streams_rejected_on_the_old_key_share_one_renewal(
         assert all(manager.connected for manager in managers)
         assert len([r for r in session.requests if r["path"] == "/oauth2/Approval"]) == 1
         assert [s.sent_keys for s in sockets] == [
-            ["test-approval-key"],
-            ["test-approval-key"],
-            ["fake-renewed-key"],
-            ["fake-renewed-key"],
+            ["test-approval-key", "test-approval-key"],
+            ["fake-renewed-key", "fake-renewed-key"],
         ]
         assert "test-approval-key" not in caplog.text
         assert "fake-renewed-key" not in caplog.text
@@ -148,7 +146,9 @@ async def test_unrecoverable_subscriptions_stop_with_a_bounded_budget(
     from ohlryn.live.exchange.stream import BaseStreamManager
 
     connector, session = await initialized_client()
-    manager = connector.market_stream(("AAPL",)).manager
+    connector.market_stream(("AAPL",))
+    manager = connector._shared_stream
+    assert manager is not None
     session.always("/oauth2/Approval", FakeResponse({}, status=503))
     monkeypatch.setattr(_stream, "_SUBSCRIPTION_TIMEOUT", 0.005)
     failures: list[int] = []

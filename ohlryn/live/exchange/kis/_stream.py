@@ -1,4 +1,4 @@
-"""KIS's overseas real-time price websocket.
+"""KIS's shared overseas price and execution-notice websocket.
 
 Checked against the vendor's own ``open-trading-api`` on 2026-09-17:
 ``examples_llm/overseas_stock/delayed_ccnl`` for the frame's fields and
@@ -17,7 +17,7 @@ one is a place a borrowed assumption would be wrong:
 - **The keepalive is answered with a pong frame**, not with a JSON message.
   KIS sends a ``PINGPONG`` transaction and the vendor's own client replies with
   ``ws.pong(raw)``.
-- **Subscriptions are capped at 40 per connection**, and the cap belongs to the
+- **Subscriptions are capped at 41 per connection**, and the cap belongs to the
   connection rather than to any one instrument.
 
 What it publishes is *not* candles. Ohlryn reads those over REST, and this
@@ -36,8 +36,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Final
 
 from ohlryn.live.exchange.kis._crypto import decrypt_notice
-from ohlryn.live.exchange.stream import BaseStreamManager, _loads
+from ohlryn.live.exchange.stream import BaseStreamManager, SubscriptionManager, _loads
 from ohlryn.live.models import (
+    ConnectionState,
     ExchangeOrder,
     ExchangePositionSide,
     MarkPrice,
@@ -62,12 +63,13 @@ _WS_PATH: Final = "/tryitout"
 PRICE_TR_ID: Final = "HDFSCNT0"
 
 #: Overseas execution notice, per environment. Subscribed with the account's
-#: HTS id rather than with an instrument, so one subscription covers the whole
-#: account -- and costs one slot of the cap rather than one per instrument.
+#: HTS id rather than an instrument. Notices may cover multiple linked accounts;
+#: the logical order feed filters ACNT_NO before handing any event to its caller.
+#: This costs one slot of the cap rather than one per instrument.
 NOTICE_TR_ID: Final = {"real": "H0GSCNI0", "demo": "H0GSCNI9"}
 
-#: Per connection, and the vendor's own client raises rather than truncating.
-MAX_SUBSCRIPTIONS: Final = 40
+#: Per account connection: KIS service notice of 2026-04-20 permits 41 registrations.
+MAX_SUBSCRIPTIONS: Final = 41
 
 #: Field order of an ``HDFSCNT0`` body, measured against a live frame on
 #: 2026-09-17 rather than taken from the vendor's column list.
@@ -168,8 +170,26 @@ def price_stream_name(realtime_symbol: str) -> str:
     return f"{PRICE_TR_ID}:D{realtime_symbol.upper()}"
 
 
+class _KisSubscriptions(SubscriptionManager):
+    @staticmethod
+    async def _dispatch(callbacks: list[Callable], stream_data: StreamData) -> None:
+        for callback in callbacks:
+            try:
+                if asyncio.iscoroutinefunction(callback):
+                    await callback(stream_data)
+                else:
+                    callback(stream_data)
+            except Exception as exc:
+                # A callback may put account fields in its exception text.
+                logger.error("KIS stream handler failed (%s)", type(exc).__name__)
+
+    def _loggable_stream(self, stream: str) -> str:
+        transaction, _, _key = stream.partition(":")
+        return f"{transaction}:<private>" if transaction in NOTICE_TR_ID.values() else stream
+
+
 class KisStreamManager(BaseStreamManager):
-    """Keeps one KIS price socket connected and its subscriptions agreeing."""
+    """Keeps one KIS account socket and its logical feeds agreeing."""
 
     def __init__(
         self,
@@ -181,6 +201,10 @@ class KisStreamManager(BaseStreamManager):
         if not approval_key:
             raise ValueError("a kis websocket needs an approval key")
         super().__init__(stream_type=StreamType.SPOT)
+        self.subscription_manager = _KisSubscriptions()
+        self._consumer_lock = asyncio.Lock()
+        self._subscription_change_lock = asyncio.Lock()
+        self._consumers: dict[str, _KisStreamConsumer] = {}
         self._approval_key = approval_key
         self._approval_key_provider = approval_key_provider
         self._rejected_key: str | None = None
@@ -194,8 +218,38 @@ class KisStreamManager(BaseStreamManager):
         self._notice_key: str | None = None
         self._notice_iv: str | None = None
 
+    def consumer(
+        self, transaction: str, *, account_ids: tuple[str, str] | None = None
+    ) -> _KisStreamConsumer:
+        """Return a stable logical feed backed by this account socket."""
+
+        if transaction not in self._consumers:
+            self._consumers[transaction] = _KisStreamConsumer(self, transaction, account_ids)
+        elif self._consumers[transaction]._account_ids != account_ids:
+            raise ValueError("a KIS feed cannot change its account identity")
+        return self._consumers[transaction]
+
+    def _announce_reconnection(self) -> None:
+        super()._announce_reconnection()
+        for consumer in self._consumers.values():
+            consumer._announce_if_ready()
+
     async def start(self) -> None:
+        if self._rejected_key is not None:
+            if self._approval_key_provider is None:
+                raise RuntimeError(
+                    "kis stream cannot restart without renewing its rejected approval"
+                )
+            try:
+                renewed = await self._approval_key_provider(self._rejected_key)
+            except Exception:
+                raise RuntimeError("kis approval renewal failed before stream start") from None
+            if not renewed or renewed == self._rejected_key:
+                raise RuntimeError("kis approval renewal did not replace the rejected credential")
+            self._approval_key = renewed
+            self._rejected_key = None
         await self._start(self._endpoint)
+        self._restoring_connection = False
 
     @property
     def connected(self) -> bool:
@@ -317,31 +371,61 @@ class KisStreamManager(BaseStreamManager):
     async def _handle_control(self, data: dict) -> None:
         header = data.get("header", {})
         body = data.get("body") or {}
-        # The notice stream's cipher arrives here and nowhere else.
-        output = body.get("output") or {}
-        if output.get("key"):
-            self._notice_key = str(output["key"])
-        if output.get("iv"):
-            self._notice_iv = str(output["iv"])
         code = str(body.get("msg_cd", ""))
         stream = f"{header.get('tr_id', '')}:{header.get('tr_key', '')}"
+        # Cipher material belongs only to the requested notice subscription.
+        output = body.get("output") or {}
+        if (
+            code == _SUBSCRIBED
+            and stream in self._subscribed
+            and header.get("tr_id") == self._notice_tr_id
+        ):
+            if output.get("key"):
+                self._notice_key = str(output["key"])
+            if output.get("iv"):
+                self._notice_iv = str(output["iv"])
         if code in (_SUBSCRIBED, _UNSUBSCRIBED):
             # KIS acknowledges by naming the stream, not by echoing the id the
             # request was made under, so the pending request is found by what it
             # was for.
             pending = self.subscription_manager.pending_subscriptions
             request_id = next(
-                (key for key, request in pending.items() if request.stream == stream), None
+                (
+                    key
+                    for key, request in pending.items()
+                    if request.stream == stream
+                    and request.method == ("SUBSCRIBE" if code == _SUBSCRIBED else "UNSUBSCRIBE")
+                ),
+                None,
             )
             if request_id is None:
-                logger.debug("kis stream acknowledged %s with nothing pending for it", stream)
+                if self._subscriptions_ready():
+                    self._subscription_deadline = None
+                logger.debug(
+                    "kis stream acknowledged %s with nothing pending for it",
+                    self.subscription_manager._loggable_stream(stream),
+                )
+                for consumer in self._consumers.values():
+                    consumer._announce_if_ready()
                 return
-            await self.subscription_manager.confirm_subscription(request_id, success=True)
+            active = self.subscription_manager.active_subscriptions.get(stream)
+            if code == _UNSUBSCRIBED and active is not None and active.id > request_id:
+                # A newer subscribe already won: this ACK closes the old request,
+                # not the replacement subscription on the same socket.
+                pending.pop(request_id, None)
+            elif code == _SUBSCRIBED and stream not in self._subscribed:
+                pending.pop(request_id, None)
+            else:
+                await self.subscription_manager.confirm_subscription(request_id, success=True)
             if self._subscriptions_ready():
                 self._subscription_deadline = None
+            for consumer in self._consumers.values():
+                consumer._announce_if_ready()
             return
         # KIS may echo approval_key inside msg1; never log that free text.
-        logger.warning("kis stream refused %s: [%s]", stream, code)
+        logger.warning(
+            "kis stream refused %s: [%s]", self.subscription_manager._loggable_stream(stream), code
+        )
         if code == _INVALID_APPROVAL:
             self._rejected_key = self._approval_key
             await self.connection_manager.disconnect()
@@ -391,9 +475,13 @@ class KisStreamManager(BaseStreamManager):
         return await self._change_subscription(stream, subscribing=False)
 
     async def _change_subscription(self, stream: str, *, subscribing: bool) -> int:
+        async with self._subscription_change_lock:
+            return await self._send_subscription(stream, subscribing=subscribing)
+
+    async def _send_subscription(self, stream: str, *, subscribing: bool) -> int:
         transaction, _, key = stream.partition(":")
         if not transaction or not key:
-            raise ValueError(f"a kis stream is spelled 'TR_ID:KEY', not {stream!r}")
+            raise ValueError("a kis stream must be spelled 'TR_ID:KEY'")
         if subscribing and stream not in self._subscribed:
             if len(self._subscribed) >= MAX_SUBSCRIPTIONS:
                 raise KisSubscriptionLimitReached(
@@ -402,12 +490,17 @@ class KisStreamManager(BaseStreamManager):
                     "without the stream rather than with part of it"
                 )
 
+        if subscribing and any(
+            request.stream == stream and request.method == "UNSUBSCRIBE"
+            for request in self.subscription_manager.pending_subscriptions.values()
+        ):
+            self.subscription_manager.active_subscriptions.pop(stream, None)
         request_id = await (
             self.subscription_manager.subscribe(stream)
             if subscribing
             else self.subscription_manager.unsubscribe(stream)
         )
-        if request_id == -1:
+        if request_id == -1 and subscribing:
             return -1
 
         # Publish intent before send yields: the read task can receive ACK
@@ -418,8 +511,19 @@ class KisStreamManager(BaseStreamManager):
             self._subscribed.add(stream)
         else:
             self._subscribed.discard(stream)
-            if not self._subscribed:
+            subscriptions = self.subscription_manager
+            for pending_id, request in tuple(subscriptions.pending_subscriptions.items()):
+                if request.stream == stream and request.method == "SUBSCRIBE":
+                    subscriptions.pending_subscriptions.pop(pending_id, None)
+            subscriptions.active_subscriptions.pop(stream, None)
+            subscriptions.registered_streams.discard(stream)
+            subscriptions.failed_subscriptions.pop(stream, None)
+            if transaction == self._notice_tr_id:
+                self._notice_key = self._notice_iv = None
+            if not self._subscribed or self._subscriptions_ready():
                 self._subscription_deadline = None
+        if request_id == -1:
+            return -1
         await self.connection_manager.send_message(
             {
                 "header": {
@@ -432,6 +536,35 @@ class KisStreamManager(BaseStreamManager):
             }
         )
         return request_id
+
+    async def _restore_subscriptions(self) -> None:
+        # ACKs describe the old socket, while this set records caller intent.
+        # In particular a late subscribe ACK must not resurrect a cancellation.
+        streams = tuple(self._subscribed)
+        await self.subscription_manager.clear_for_reconnection()
+        self._subscription_retry_counts.clear()
+        for stream in streams:
+            async with self._subscription_change_lock:
+                if stream in self._subscribed:
+                    await self._send_subscription(stream, subscribing=True)
+
+    async def _retry_failed_subscriptions(self, max_retries: int = 3) -> None:
+        # A timed-out cancellation is not permission to subscribe again. Keep
+        # this check and send atomic with caller intent changes.
+        for stream in tuple(self.subscription_manager.failed_subscriptions):
+            async with self._subscription_change_lock:
+                request = self.subscription_manager.failed_subscriptions.get(stream)
+                if request is None:
+                    continue
+                if stream not in self._subscribed or request.method != "SUBSCRIBE":
+                    self.subscription_manager.failed_subscriptions.pop(stream, None)
+                    continue
+                retries = self._subscription_retry_counts.get(stream, 0)
+                if retries >= max_retries:
+                    continue
+                self._subscription_retry_counts[stream] = retries + 1
+                self.subscription_manager.failed_subscriptions.pop(stream, None)
+                await self._send_subscription(stream, subscribing=True)
 
     # ---- what a push means -----------------------------------------------
 
@@ -513,6 +646,186 @@ class KisStreamManager(BaseStreamManager):
                 last_fill_price=price,
             )
         ]
+
+
+class _KisStreamConsumer:
+    """Subscription ownership and readiness for one feed on an account socket.
+
+    The transport owns recovery and cipher material. Consumers own start/stop,
+    handlers and health, so refreshing prices cannot unsubscribe account notices.
+    """
+
+    def __init__(
+        self, transport: KisStreamManager, transaction: str, account_ids: tuple[str, str] | None
+    ) -> None:
+        self._account_ids = account_ids
+        self._transport = transport
+        self._transaction = transaction
+        self._started = False
+        self._streams: set[str] = set()
+        self._listeners: list[Callable[[int], None]] = []
+        self._announced_epoch = 0
+        self._feed_epoch = 0
+        self._transport_epoch = 0
+        self._ever_started = False
+        self._handlers: dict[tuple[str, Callable], Callable] = {}
+
+    @property
+    def connection_epoch(self) -> int:
+        # A notice gap also exists when its consumer restarts while prices
+        # retain the socket. The runner must audit that gap before exposure.
+        transport_epoch = self._transport.connection_epoch
+        if transport_epoch != self._transport_epoch:
+            self._feed_epoch += transport_epoch - self._transport_epoch
+            self._transport_epoch = transport_epoch
+        return self._feed_epoch
+
+    @property
+    def connected(self) -> bool:
+        transport = self._transport
+        subscriptions = transport.subscription_manager
+        return (
+            self._started
+            and transport.running
+            and not transport._restoring_connection
+            and transport.connection_manager.state == ConnectionState.CONNECTED
+            and bool(self._streams)
+            and self._streams <= subscriptions.active_subscriptions.keys()
+            and not any(
+                request.stream in self._streams and request.method == "SUBSCRIBE"
+                for request in subscriptions.pending_subscriptions.values()
+            )
+            and not self._streams.intersection(subscriptions.failed_subscriptions)
+            and (
+                self._transaction == PRICE_TR_ID
+                or (transport._notice_key is not None and transport._notice_iv is not None)
+            )
+        )
+
+    async def start(self) -> None:
+        transport = self._transport
+        async with transport._consumer_lock:
+            if self._started:
+                return
+            if not any(consumer._started for consumer in transport._consumers.values()):
+                await transport.start()
+            self._started = True
+            current_epoch = self.connection_epoch
+            if self._ever_started:
+                self._feed_epoch += 1
+            else:
+                # Only the first start is covered by the startup audit.
+                self._announced_epoch = current_epoch
+                self._ever_started = True
+
+    async def stop(self) -> None:
+        transport = self._transport
+        async with transport._consumer_lock:
+            if not self._started:
+                return
+            self._started = False
+            for stream in tuple(self._streams):
+                await self.unsubscribe(stream)
+            if not any(consumer._started for consumer in transport._consumers.values()):
+                await transport.stop()
+                await transport.subscription_manager.clear_for_reconnection()
+                transport._subscribed.clear()
+                transport._notice_key = transport._notice_iv = None
+                transport._subscription_deadline = None
+
+    async def subscribe(self, stream: str) -> int:
+        if stream.partition(":")[0] != self._transaction:
+            raise ValueError("subscription belongs to another KIS feed")
+        if stream in self._streams:
+            return -1
+        self._streams.add(stream)
+        try:
+            return await self._transport.subscribe(stream)
+        except BaseException:
+            self._streams.discard(stream)
+            raise
+
+    async def unsubscribe(self, stream: str) -> int:
+        if stream not in self._streams:
+            return -1
+        self._streams.discard(stream)
+        return await self._transport.unsubscribe(stream)
+
+    def add_connection_listener(self, callback: Callable[[int], None]) -> None:
+        if callback not in self._listeners:
+            self._listeners.append(callback)
+
+    def _announce_if_ready(self) -> None:
+        if not self.connected or self.connection_epoch <= self._announced_epoch:
+            return
+        self._announced_epoch = self.connection_epoch
+        for callback in tuple(self._listeners):
+            try:
+                callback(self.connection_epoch)
+            except Exception as exc:
+                logger.error("a KIS feed connection listener failed (%s)", type(exc).__name__)
+
+    def add_stream_data_handler(self, stream: str, callback: Callable) -> None:
+        key = (stream, callback)
+        if key not in self._handlers:
+
+            async def deliver(event: StreamData) -> None:
+                if self._started and event.stream in self._streams:
+                    await _KisSubscriptions._dispatch([callback], event)
+
+            self._handlers[key] = deliver
+            self._transport.add_stream_data_handler(stream, deliver)
+
+    def add_user_stream_event_handler(self, event_type: str, callback: Callable) -> None:
+        key = (event_type, callback)
+        if key not in self._handlers:
+
+            async def deliver(event: StreamData) -> None:
+                if self._started and self._streams and self._owns_notice(event):
+                    await _KisSubscriptions._dispatch([callback], event)
+
+            self._handlers[key] = deliver
+            self._transport.add_user_stream_event_handler(event_type, deliver)
+
+    def parse_mark_price_stream(self, stream_data: StreamData) -> MarkPrice | None:
+        return self._transport.parse_mark_price_stream(stream_data)
+
+    def _owns_notice(self, event: StreamData) -> bool:
+        if self._account_ids is None or not isinstance(event.data, dict):
+            return False
+        account = event.data.get("ACNT_NO")
+        if not isinstance(account, str):
+            return False
+        account = account.strip()
+        if len(account) == 11 and account[8] == "-":
+            account = account[:8] + account[9:]
+        # The official sample names ACNT_NO but does not document omission of
+        # the product code. Bare CANO is ambiguous and must fall back to REST.
+        return (
+            len(account) == 10
+            and account.isascii()
+            and account.isdigit()
+            and account == "".join(self._account_ids)
+        )
+
+    def parse_order_streams(self, stream_data: StreamData) -> list[ExchangeOrder]:
+        if not self._owns_notice(stream_data):
+            return []
+        return self._transport.parse_order_streams(stream_data)
+
+    async def get_subscription_status(self) -> dict[str, Any]:
+        status = await self._transport.get_subscription_status()
+        status["connection_epoch"] = self.connection_epoch
+        for field in ("active", "pending", "registered"):
+            status[field] = [
+                stream for stream in status[field] if stream.partition(":")[0] == self._transaction
+            ]
+        status["failed"] = {
+            stream: request
+            for stream, request in status["failed"].items()
+            if stream.partition(":")[0] == self._transaction
+        }
+        return status
 
 
 def _number(value: Any) -> float:

@@ -296,6 +296,11 @@ class SubscriptionManager:
         self._lock = asyncio.Lock()
         self._id_counter = int(time.time())
 
+    def _loggable_stream(self, stream: str) -> str:
+        """A subscription name safe for logs; venues may hide private identities."""
+
+        return stream
+
     def _generate_id(self) -> int:
         self._id_counter += 1
         return self._id_counter
@@ -305,7 +310,7 @@ class SubscriptionManager:
 
         async with self._lock:
             if stream in self.active_subscriptions:
-                logger.warning("stream already active: %s", stream)
+                logger.warning("stream already active: %s", self._loggable_stream(stream))
                 return -1
 
             # An earlier unconfirmed subscribe for the same stream would
@@ -325,7 +330,9 @@ class SubscriptionManager:
                 method="SUBSCRIBE",
                 timestamp=int(time.time() * 1000),
             )
-            logger.info("subscribe requested: %s (id %d)", stream, request_id)
+            logger.info(
+                "subscribe requested: %s (id %d)", self._loggable_stream(stream), request_id
+            )
             return request_id
 
     async def unsubscribe(self, stream: str) -> int:
@@ -339,7 +346,7 @@ class SubscriptionManager:
             if stream not in self.active_subscriptions and not pending_subscribe:
                 self.failed_subscriptions.pop(stream, None)
                 self.registered_streams.discard(stream)
-                logger.warning("stream not active: %s", stream)
+                logger.warning("stream not active: %s", self._loggable_stream(stream))
                 return -1
 
             request_id = self._generate_id()
@@ -349,7 +356,9 @@ class SubscriptionManager:
                 method="UNSUBSCRIBE",
                 timestamp=int(time.time() * 1000),
             )
-            logger.info("unsubscribe requested: %s (id %d)", stream, request_id)
+            logger.info(
+                "unsubscribe requested: %s (id %d)", self._loggable_stream(stream), request_id
+            )
             return request_id
 
     async def confirm_subscription(
@@ -369,18 +378,23 @@ class SubscriptionManager:
             stream = request.stream
             if not success:
                 self.failed_subscriptions[stream] = request
-                logger.error("request failed: %s (id %d) %s", stream, request_id, error_message)
+                logger.error(
+                    "request failed: %s (id %d) %s",
+                    self._loggable_stream(stream),
+                    request_id,
+                    error_message,
+                )
                 return
 
             if request.method == "SUBSCRIBE":
                 self.active_subscriptions[stream] = request
                 self.failed_subscriptions.pop(stream, None)
                 self.registered_streams.add(stream)
-                logger.info("subscription confirmed: %s", stream)
+                logger.info("subscription confirmed: %s", self._loggable_stream(stream))
             elif request.method == "UNSUBSCRIBE":
                 self.active_subscriptions.pop(stream, None)
                 self.registered_streams.discard(stream)
-                logger.info("unsubscription confirmed: %s", stream)
+                logger.info("unsubscription confirmed: %s", self._loggable_stream(stream))
 
     def add_stream_data_handler(self, stream: str, callback: Callable) -> None:
         """Register ``callback`` for a market stream, at most once."""
@@ -861,7 +875,10 @@ class BaseStreamManager(ABC):
                 if await self.subscribe(stream) != -1:
                     restored += 1
             except Exception:
-                logger.exception("error restoring subscription %s", stream)
+                logger.exception(
+                    "error restoring subscription %s",
+                    self.subscription_manager._loggable_stream(stream),
+                )
         logger.info("restored %d/%d subscriptions", restored, len(streams_to_restore))
 
     async def _retry_failed_subscriptions(self, max_retries: int = 3) -> None:
@@ -876,7 +893,7 @@ class BaseStreamManager(ABC):
             self._subscription_retry_counts[stream] = retry_count + 1
             logger.info(
                 "retrying failed subscription %s (attempt %d/%d)",
-                stream,
+                self.subscription_manager._loggable_stream(stream),
                 retry_count + 1,
                 max_retries,
             )
@@ -885,7 +902,10 @@ class BaseStreamManager(ABC):
             try:
                 await self.subscribe(stream)
             except Exception:
-                logger.exception("error retrying subscription %s", stream)
+                logger.exception(
+                    "error retrying subscription %s",
+                    self.subscription_manager._loggable_stream(stream),
+                )
 
     async def _subscription_health_check(self) -> None:
         """Re-subscribe anything registered that is neither active nor pending."""
@@ -902,9 +922,15 @@ class BaseStreamManager(ABC):
             for stream in missing:
                 try:
                     await self.subscribe(stream)
-                    logger.info("health check: re-subscribed to %s", stream)
+                    logger.info(
+                        "health check: re-subscribed to %s",
+                        self.subscription_manager._loggable_stream(stream),
+                    )
                 except Exception:
-                    logger.exception("health check: failed to re-subscribe %s", stream)
+                    logger.exception(
+                        "health check: failed to re-subscribe %s",
+                        self.subscription_manager._loggable_stream(stream),
+                    )
         elif failed:
             logger.warning("health check: %d failed streams", len(failed))
         else:

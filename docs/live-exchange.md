@@ -715,15 +715,11 @@ socket stays open and says nothing. Both were found by comparing a real frame
 against `LOW <= LAST <= HIGH` and `PBID < PASK`, not by reading either
 document again.
 
-### One socket, forty instruments
+### One account socket for prices and execution notices
 
-The price stream carries at most 40 subscriptions per connection, and the
-execution-notice stream takes one more — it is subscribed with the account's
-HTS id rather than per instrument, so one subscription covers every order and
-leaves 39 for prices. Asking for more raises
-`KisSubscriptionLimitReached`. A universe larger than that runs without the
-stream rather than with part of it: half the instruments pushed and the rest
-silently stale is indistinguishable, downstream, from a quiet market.
+The same KIS client shares one physical connection between its price and execution-notice feeds. Each feed becomes healthy only after its own subscriptions are acknowledged; notices also need their cipher key and IV. Refreshing the price universe or closing one feed leaves the other feed connected, and the last feed closes the socket. Restarting notices on a retained price socket creates a new feed epoch, so the runner reconciles the account before admitting exposure just as it does after a socket reconnect.
+
+The [KIS service notice of 2026-04-20](https://apiportal.koreainvestment.com/community/10000000-0000-0011-0000-000000000001/post/d0d1a83f-6f8d-4437-9700-6d26702fd989) permits 41 registrations on one account connection. Execution notices use one HTS-ID subscription that may cover multiple linked accounts, leaving 40 slots for prices. The connector forwards a notice only when its full account identity (10 digits or 8-2 notation) matches the configured account exactly. An eight-digit account prefix, a missing or malformed identity, and another account are rejected; REST account reads remain the fallback. The live notice account format has not yet been verified. Exceeding the combined cap raises `KisSubscriptionLimitReached`. Without an HTS ID the client uses the price feed alone and learns fills through REST polling. HTS IDs, approval credentials, cipher keys/IVs and account payloads are kept out of stream logs.
 
 ## Related
 

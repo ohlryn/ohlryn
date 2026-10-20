@@ -2234,15 +2234,14 @@ def test_an_instrument_with_no_realtime_name_cannot_be_subscribed() -> None:
 
 
 def test_one_socket_carries_the_number_the_vendor_documents() -> None:
-    # 40, and the vendor's own client raises above it. 41 was an off-by-one in
-    # the implementation this connector was ported away from.
-    assert _stream.MAX_SUBSCRIPTIONS == 40
+    # KIS's 2026-04-20 account-session notice permits 41 registrations total.
+    assert _stream.MAX_SUBSCRIPTIONS == 41
 
 
 async def test_more_instruments_than_one_socket_carries_is_a_refusal() -> None:
     manager = _manager()
     manager.connection_manager.send_message = _noop  # type: ignore[method-assign]
-    for index in range(40):
+    for index in range(_stream.MAX_SUBSCRIPTIONS):
         await manager.subscribe(f"HDFSCNT0:DNAS{index:04d}")
 
     # Not a log line and a dropped instrument: that would leave some prices
@@ -2255,7 +2254,7 @@ async def test_more_instruments_than_one_socket_carries_is_a_refusal() -> None:
 async def test_resubscribing_what_is_already_on_does_not_consume_the_cap() -> None:
     manager = _manager()
     manager.connection_manager.send_message = _noop  # type: ignore[method-assign]
-    for index in range(40):
+    for index in range(_stream.MAX_SUBSCRIPTIONS):
         await manager.subscribe(f"HDFSCNT0:DNAS{index:04d}")
 
     await manager.subscribe("HDFSCNT0:DNAS0000")
@@ -2334,7 +2333,7 @@ def _notice_body(**overrides: str) -> str:
     row.update(
         {
             "CUST_ID": "hts-id",
-            "ACNT_NO": "12345678",
+            "ACNT_NO": "1234567801",
             "ODER_NO": "0000000009",
             "SELN_BYOV_CLS": "02",
             "STCK_SHRN_ISCD": "SPY",
@@ -2382,6 +2381,7 @@ def _notice_manager() -> KisStreamManager:
 def test_the_cipher_arrives_in_the_subscription_response() -> None:
     manager = KisStreamManager(approval_key="test-approval-key")
     assert manager._notice_key is None
+    manager._subscribed.add("H0GSCNI0:hts-id")
 
     frame = manager._parse_message(
         '{"header":{"tr_id":"H0GSCNI0","tr_key":"hts-id"},'
