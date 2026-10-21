@@ -1,3 +1,5 @@
+import { ChartTools } from './ChartTools';
+import { useManualChartData, useChartSettings, useChartCalculation } from './useManualChart';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
@@ -25,7 +27,6 @@ import { ExitLevelDialog, type LevelEdit } from './ExitLevelDialog';
 import { useVenue } from '../hooks/useVenue';
 import { figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, wouldFireNow, type EditedLevel, type Side, type TicketState } from './model';
 
-const TIMEFRAMES = ['15m', '1h', '4h', '1d'];
 
 const blankTicket = (tpsl: boolean): TicketState => ({
     side: null, orderType: 'limit', price: '', size: '', unit: 'usdt', leverage: 1, tpsl,
@@ -71,8 +72,16 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
     // Resolved against what the bot reports, so a fresh screen opens on something real.
     const [fallback, setFallback] = useState('');
     const instrument = chosen ?? fallback;
-    const data = useManualData(connection, instrument, timeframe);
-    const { section, quote, candles, blocks } = data;
+    const data = useManualData(connection, instrument);
+    const { section, quote, blocks } = data;
+    const chartData = useManualChartData(connection, instrument, timeframe);
+    const {candles} = chartData;
+    const {settings,save:saveSettings} = useChartSettings(connection?.id ?? '', instrument);
+    const [visibleWindow,setVisibleWindow] = useState<{key:string;start:number;end:number}|null>(null);
+    const chartKey = `${connection?.id}:${instrument}:${timeframe}`;
+    const visible = visibleWindow?.key === chartKey ? visibleWindow : undefined;
+    const indicators = useChartCalculation(connection,instrument,timeframe,candles,settings,chartData.mode==='ready',visible);
+    const chartWindow = useCallback((start:number,end:number)=>setVisibleWindow(current=>current?.key===chartKey&&current.start===start&&current.end===end?current:{key:chartKey,start,end}),[chartKey]);
     if (!chosen && section && !fallback) {
         const first = section.holdings[0]?.instrument_id ?? section.watchlist?.[0] ?? section.instruments[0] ?? '';
         if (first) setFallback(first);
@@ -279,11 +288,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                         <div className="shrink-0 z-20 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50 gap-3 flex-wrap">
                             <div className="flex items-center gap-3 flex-wrap">
                                 <span className="font-bold text-white">{instrument || '—'}</span>
-                                <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
-                                    {TIMEFRAMES.map(tf => (
-                                        <button key={tf} type="button" onClick={() => setTimeframe(tf)} className={`px-2.5 py-0.5 rounded-md text-xs transition-all ${timeframe === tf ? 'bg-surface-overlay text-white' : 'text-gray-500 hover:text-gray-300'}`}>{tf}</button>
-                                    ))}
-                                </div>
+                                <ChartTools capabilities={chartData.capabilities} timeframe={timeframe} onTimeframe={setTimeframe} settings={settings} onSettings={saveSettings} unavailable={chartData.mode==='legacy'} calculationError={indicators.error} />
                                 <span className="text-[11px] text-gray-500 flex gap-3 font-mono">
                                     <span>Mark <span className="text-gray-300">{fmt(quote?.mark_price ?? holding?.mark_price, quote?.price_precision ?? 2)}</span></span>
                                     {!venue.cashAccount && (
@@ -312,11 +317,26 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                             </div>
                         </div>
                         <div className="flex-1 min-h-0 relative">
+                            <div className="absolute top-1 left-3 z-20 text-[10px] text-gray-500 flex gap-2 items-center" role="status" aria-label="Chart status">
+                                {chartData.mode==='legacy'?'Indicators and history unavailable on this server':chartData.loadingMore?'Loading older candles…':chartData.page?.has_more===false?'History boundary confirmed':chartData.historyPaused?'No candles in recent windows. Retry older history.':''}
+                                {chartData.mode==='legacy'||chartData.mode==='ready'?null:chartData.mode==='loading'?'Loading chart…':<button onClick={chartData.retry}>Retry chart</button>}
+                                {chartData.error&&<span className="text-red-300">{chartData.error} <button onClick={chartData.mode==='error'?chartData.retry:()=>void chartData.loadMore()}>Retry</button></span>}
+                                {chartData.historyPaused&&<button className="text-blue-300" onClick={()=>void chartData.loadMore()}>Retry history</button>}
+                                {indicators.loading&&'Recalculating indicators…'}
+                                {indicators.error&&<span className="text-red-300">{indicators.error}</span>}
+                                {indicators.calculation&&<span title="Uses this calculation origin with up to 5,000 seed candles; recursive values may change after loading history.">{indicators.calculation.status==='ready'?'Indicators':'Insufficient seed history'} · origin {indicators.calculation.calculation_origin?new Date(indicators.calculation.calculation_origin*1000).toISOString().slice(0,16):'—'}</span>}
+                            </div>
                             {instrument ? (
                                 <ManualChart
+                                    key={chartKey}
                                     instrument={instrument}
+                                    timeframe={timeframe}
+                                    onLoadMore={chartData.mode==='ready'&&!chartData.loadingMore&&!chartData.historyPaused&&!chartData.error&&chartData.page?.has_more!==false?chartData.loadMore:undefined}
+                                    onWindow={chartWindow}
+                                    calculation={indicators.calculation}
+                                    settings={settings}
                                     candles={candles}
-                                    candleSeconds={({ '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 } as Record<string, number>)[timeframe]}
+                                    candleSeconds={timeframe==='1M'?0:Number.parseInt(timeframe)*({m:60,h:3600,d:86400,w:604800}[timeframe.at(-1)!] ?? 3600)}
                                     precision={quote?.price_precision ?? 2}
                                     mark={quote?.mark_price ?? holding?.mark_price ?? quote?.price ?? null}
                                     holding={holding}

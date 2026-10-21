@@ -1,3 +1,4 @@
+import type { ChartCapabilities, ChartPage, ChartCalculation, ChartSpec } from '../types';
 import axios, { type AxiosInstance } from 'axios';
 import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest, CapitalPageData, CostReconcileStatus, ManualSection, ManualInstrumentRow, ManualQuote, ManualRiskEvent, ManualClosedPosition, EntryBlock, Candle } from '../types';
 import type { ManualCashFlowEventInput } from './operatorCommands';
@@ -557,5 +558,18 @@ export interface UniverseResponse {
 export const getUniverse = async (connection: BotConnection, signal?: AbortSignal, config?: string): Promise<UniverseResponse> => {
     const api = getApi(connection);
     const response = await api.get('/universe', { signal, params: config ? { config } : undefined });
+    return response.data;
+};
+
+export const getManualChartCapabilities = async (connection: BotConnection, instrument: string, signal?: AbortSignal): Promise<ChartCapabilities> => {
+    const response = await getApi(connection).get('/manual/chart/capabilities', { params: { instrument }, signal });
+    return response.data;
+};
+export const getManualChartPage = async (connection: BotConnection, instrument: string, timeframe: string, before?: number, signal?: AbortSignal): Promise<ChartPage> => {
+    const response = await getApi(connection).get('/manual/chart/candles', { params: { instrument, timeframe, before, limit: 300 }, signal });
+    return response.data;
+};
+export const getManualChartIndicators = async (connection: BotConnection, instrument: string, timeframe: string, start: number, end: number, specs: ChartSpec[], signal?: AbortSignal): Promise<ChartCalculation> => {
+    const response = await getApi(connection).get('/manual/chart/indicators', { params: { instrument, timeframe, start, end, specs: JSON.stringify(specs) }, signal, timeout: 30_000 });
     return response.data;
 };

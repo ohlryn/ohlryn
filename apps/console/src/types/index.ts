@@ -599,3 +599,60 @@ export interface ManualSummary {
     review: number;
     sl_risk: number;
 }
+
+/** Optional Manual chart reads, negotiated independently of the order screen. */
+export interface ChartParameter {
+    name: string;
+    type: 'boolean' | 'enum' | 'integer' | 'number';
+    default: number | string | boolean;
+    min?: number;
+    max?: number;
+    choices?: string[];
+}
+export interface ChartIndicator {
+    id: string;
+    params: ChartParameter[];
+    outputs: { column: string; pane: 'main' | 'separate'; style: 'line' | 'histogram' | 'candle' }[];
+    default_pane: 'main' | 'separate';
+    output_variants?: Record<string, string[]>;
+    constraints?: string[];
+    warmup: string;
+}
+export interface ChartSpec {
+    instance_id: string;
+    id: string;
+    params: Record<string, number | string | boolean>;
+    pane?: 'main' | 'separate';
+}
+export interface ChartSetting extends ChartSpec {
+    visible: boolean;
+    hiddenColumns: string[];
+}
+export interface ChartCapabilities {
+    version: number;
+    timeframes: { id: string; label: string; supported: boolean; reason?: string | null; interval_kind: string }[];
+    indicators: ChartIndicator[];
+    limits: { instances: number; series: number; window_bars: number };
+}
+export interface ChartPage {
+    candles: Candle[];
+    next_before: number | null;
+    has_more: boolean | null;
+    boundary_reason: string;
+}
+export interface ChartIndicatorSeries {
+    instance_id: string;
+    column: string;
+    pane: 'main' | 'separate';
+    style: 'line' | 'histogram' | 'candle';
+    points: { time: number; value: number | null }[];
+    status: string;
+    null_reason?: string | null;
+}
+export interface ChartCalculation {
+    spec_hash: string;
+    calculation_origin: number | null;
+    input_end: number | null;
+    series: ChartIndicatorSeries[];
+    status: string;
+}

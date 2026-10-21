@@ -1,23 +1,21 @@
 import { useCallback, useState } from 'react';
 import type { BotConnection } from '../store/connectionStore';
-import type { Candle, EntryBlock, ManualQuote, ManualSection } from '../types';
-import { getEntryBlocks, getManual, getManualCandles, getManualQuote } from '../services/api';
+import type { EntryBlock, ManualQuote, ManualSection } from '../types';
+import { getEntryBlocks, getManual, getManualQuote } from '../services/api';
 import { usePolling } from '../hooks/usePolling';
 import { getErrorMessage, isAbortError } from '../utils/errors';
 
 const SECTION_MS = 5_000;
 const QUOTE_MS = 5_000;
-const CANDLES_MS = 15_000;
 
 /** Everything the Manual screen reads, kept fresh while it is open. */
-export function useManualData(connection: BotConnection | undefined, instrument: string, timeframe: string) {
+export function useManualData(connection: BotConnection | undefined, instrument: string) {
     const [section, setSection] = useState<ManualSection | null>(null);
     const [blocks, setBlocks] = useState<EntryBlock[]>([]);
     const [unavailable, setUnavailable] = useState<string | null>(null);
     // Each held with the instrument (and timeframe) it is for, so a switch never
     // shows the last instrument's numbers under the new one's name.
     const [quoteState, setQuote] = useState<{ key: string; quote: ManualQuote | null }>({ key: '', quote: null });
-    const [candleState, setCandles] = useState<{ key: string; rows: Candle[] }>({ key: '', rows: [] });
 
     const loadSection = useCallback(async () => {
         if (!connection) return;
@@ -45,20 +43,8 @@ export function useManualData(connection: BotConnection | undefined, instrument:
     }, [connection, instrument]);
     usePolling(loadQuote, QUOTE_MS, !!connection && !!instrument, true);
 
-    const loadCandles = useCallback(async () => {
-        if (!connection || !instrument) return;
-        const key = `${instrument}:${timeframe}`;
-        try {
-            setCandles({ key, rows: await getManualCandles(connection, instrument, timeframe, 300) });
-        } catch (error) {
-            if (!isAbortError(error)) setCandles(current => (current.key === key ? current : { key, rows: [] }));
-        }
-    }, [connection, instrument, timeframe]);
-    usePolling(loadCandles, CANDLES_MS, !!connection && !!instrument, true);
-
     const quote = quoteState.key === instrument ? quoteState.quote : null;
-    const candles = candleState.key === `${instrument}:${timeframe}` ? candleState.rows : [];
-    return { section, blocks, quote, candles, unavailable, refresh: loadSection, refreshQuote: loadQuote };
+    return { section, blocks, quote, unavailable, refresh: loadSection, refreshQuote: loadQuote };
 }
 
 export type CommandStatus = { key: string; state: 'sending' } | { key: string; state: 'failed'; message: string };

@@ -872,6 +872,55 @@ class BybitFuturesClient(IExchange):
             ]
         )
 
+    async def fetch_chart_candles(
+        self, symbol: str, timeframe: str, *, limit: int, before: int | None
+    ) -> dict:
+        """One reverse chart page. Exclusive UTC-second cursor, no interval arithmetic."""
+        intervals = {
+            "1m": "1",
+            "3m": "3",
+            "5m": "5",
+            "15m": "15",
+            "30m": "30",
+            "1h": "60",
+            "2h": "120",
+            "4h": "240",
+            "6h": "360",
+            "12h": "720",
+            "1d": "D",
+            "1w": "W",
+            "1M": "M",
+        }
+        params = {
+            "category": "linear",
+            "symbol": self.clean_symbol(symbol),
+            "interval": intervals[timeframe],
+            "limit": limit,
+        }
+        if before is not None:
+            params["end"] = before * 1000 - 1
+        response = await self._request_async("GET", "/v5/market/kline", params=params)
+        raw = response["result"]["list"]
+        rows = [
+            {
+                "time": int(row[0]) // 1000,
+                "open": float(row[1]),
+                "high": float(row[2]),
+                "low": float(row[3]),
+                "close": float(row[4]),
+                "volume": float(row[5]),
+            }
+            for row in raw
+        ]
+        # These reverse endpoints state an empty page before a cursor as a boundary.
+        return {
+            "candles": rows,
+            "has_more": False if not rows and before is not None else None,
+            "boundary_reason": "venue_history_boundary"
+            if not rows and before is not None
+            else "unconfirmed",
+        }
+
     async def get_current_price(self, symbol: str) -> float:
         response = await self._request_async(
             "GET",

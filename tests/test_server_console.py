@@ -3576,3 +3576,52 @@ async def test_the_bot_list_carries_the_manual_summary_and_the_blocks_in_force(r
     assert bots["manual"] == {"positions": 2, "orders": 1, "review": 0, "sl_risk": 20.0}
     assert [block["block_id"] for block in bots["entry_blocks"]] == [1]
     assert [block["block_id"] for block in blocks] == [1, 0]
+
+
+async def test_manual_chart_routes_are_optional_validated_reads(runtime):
+    from ohlryn.application.live.manual_chart import ManualChartRead
+
+    path, _, _ = runtime
+    market = _ManualMarket()
+
+    class Venue:
+        async def fetch_chart_candles(self, instrument, timeframe, *, limit, before):
+            return {"candles": [], "has_more": False, "boundary_reason": "fixture_start"}
+
+    market.chart = ManualChartRead(Venue(), venue_id="bybit", canonical=str)
+    async with client_for(path, registered=registered_for(path, manual_market=market)) as client:
+        cap = await client.get(
+            "/api/v1/console/manual/chart/capabilities", params={"instrument": "BTC"}
+        )
+        assert cap.status_code == 200
+        assert len(cap.json()["indicators"]) == 102
+        candles = await client.get(
+            "/api/v1/console/manual/chart/candles",
+            params={"instrument": "BTC", "timeframe": "1M", "before": 1800000000},
+        )
+        assert candles.status_code == 200
+        assert candles.json()["has_more"] is False
+        bad = await client.get(
+            "/api/v1/console/manual/chart/candles", params={"instrument": "BTC", "timeframe": "10m"}
+        )
+        assert bad.status_code == 422
+        assert bad.json()["detail"]["code"] == "unsupported_timeframe"
+        invalid = await client.get(
+            "/api/v1/console/manual/chart/indicators",
+            params={
+                "instrument": "BTC",
+                "start": 1,
+                "end": 10,
+                "specs": json.dumps([{"id": "sma", "instance_id": "x", "params": {"length": 0}}]),
+            },
+        )
+        assert invalid.status_code == 422
+    del market.chart
+    async with client_for(path, registered=registered_for(path, manual_market=market)) as client:
+        missing = await client.get(
+            "/api/v1/console/manual/chart/capabilities", params={"instrument": "BTC"}
+        )
+        assert missing.status_code == 404
+        assert (
+            await client.get("/api/v1/console/manual/candles", params={"instrument": "BTC"})
+        ).status_code == 200

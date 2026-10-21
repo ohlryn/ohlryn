@@ -28,11 +28,12 @@ import logging
 import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 
 from ohlryn.application.live.bot_config import load_bot_document, load_live_document
 from ohlryn.application.live.capital import read_account_capital, read_capital_page
@@ -854,6 +855,75 @@ def create_router(
         market = runtime.manual_market()
         return await _asked_of_the_venue(
             "manual_candles", market.candles(instrument, timeframe, limit)
+        )
+
+    def chart_read():
+        chart = getattr(runtime.manual_market(), "chart", None)
+        if chart is None:
+            raise HTTPException(404, detail={"code": "manual_chart_unavailable"})
+        return chart
+
+    async def chart_answer(answer, request: Request | None = None):
+        from ohlryn.application.live.chart_catalog import ChartQueryError
+
+        task = asyncio.create_task(answer)
+
+        async def disconnect():
+            while request is not None and not await request.is_disconnected():
+                await asyncio.sleep(0.1)
+
+        watcher = asyncio.create_task(disconnect()) if request is not None else None
+        try:
+            if watcher is not None:
+                done, _ = await asyncio.wait((task, watcher), return_when=asyncio.FIRST_COMPLETED)
+                if task not in done:
+                    task.cancel()
+                    raise HTTPException(499, detail={"code": "chart_request_cancelled"})
+            return await task
+        except ChartQueryError as exc:
+            raise HTTPException(
+                429 if exc.code == "chart_busy_retry" else 422, detail={"code": exc.code}
+            ) from None
+
+        finally:
+            if watcher is not None:
+                watcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await watcher
+            if not task.done():
+                task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await task
+
+    @router.get("/manual/chart/capabilities")
+    async def manual_chart_capabilities(instrument: str = Query(..., min_length=1, max_length=64)):
+        return await chart_answer(chart_read().capabilities(instrument))
+
+    @router.get("/manual/chart/candles")
+    async def manual_chart_candles(
+        request: Request,
+        instrument: str = Query(..., min_length=1, max_length=64),
+        timeframe: str = Query("1h", min_length=1, max_length=8),
+        limit: int = Query(300, ge=1, le=1000),
+        before: int | None = Query(None, gt=0, le=4102444800),
+    ):
+        return await _asked_of_the_venue(
+            "manual_chart",
+            chart_answer(chart_read().candles(instrument, timeframe, limit, before), request),
+        )
+
+    @router.get("/manual/chart/indicators")
+    async def manual_chart_indicators(
+        request: Request,
+        instrument: str = Query(..., min_length=1, max_length=64),
+        timeframe: str = Query("1h", min_length=1, max_length=8),
+        start: int = Query(..., gt=0, le=4102444800),
+        end: int = Query(..., gt=0, le=4102444800),
+        specs: str = Query(..., max_length=8192),
+    ):
+        return await _asked_of_the_venue(
+            "manual_chart",
+            chart_answer(chart_read().calculate(instrument, timeframe, start, end, specs), request),
         )
 
     @router.get("/manual/risk")

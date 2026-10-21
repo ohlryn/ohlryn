@@ -1,7 +1,8 @@
+import { addChartLayers } from './chartLayers';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { CandlestickSeries, ColorType, CrosshairMode, createChart, createSeriesMarkers } from 'lightweight-charts';
 import type { AutoscaleInfo, IChartApi, IPriceLine, ISeriesApi, ISeriesMarkersPluginApi, Time, UTCTimestamp } from 'lightweight-charts';
-import type { Candle, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
+import type { ChartCalculation, ChartSetting, Candle, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
 import { fmt, qty, wouldFireNow, type Side, type TicketState } from './model';
 import { useToast } from './feedback';
 
@@ -30,6 +31,11 @@ interface Line { price: number; color: string; title: string; dashed: boolean; m
 
 interface Props {
     instrument: string;
+    timeframe?: string;
+    onLoadMore?: () => Promise<void>;
+    onWindow?: (start:number,end:number) => void;
+    calculation?: ChartCalculation|null;
+    settings?: ChartSetting[];
     candles: Candle[];
     candleSeconds: number;
     precision: number;
@@ -51,7 +57,7 @@ interface Props {
 const SIZE_STEP = 5;
 
 /** The instrument's candles, with every price the operator has an order or a draft at. */
-export const ManualChart = ({ instrument, candles, candleSeconds, precision, mark, holding, orders, ticket, onTicket, clickMode, onClickMode, onLevel, onExit, onOrder }: Props) => {
+export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calculation=null, settings=[], candles, candleSeconds, precision, mark, holding, orders, ticket, onTicket, clickMode, onClickMode, onLevel, onExit, onOrder }: Props) => {
     const container = useRef<HTMLDivElement>(null);
     const chips = useRef<HTMLDivElement>(null);
     const chartRef = useRef<IChartApi | null>(null);
@@ -63,6 +69,10 @@ export const ManualChart = ({ instrument, candles, candleSeconds, precision, mar
     const [message, setMessage] = useState<{ text: string; bad: boolean } | null>(null);
     const [, redraw] = useState(0);
     const toast = useToast();
+    const history = useRef({onLoadMore,onWindow,candles});
+    useEffect(() => {history.current={onLoadMore,onWindow,candles};});
+    const previousFirst = useRef<number|null>(null);
+    const changingData = useRef(false);
     const latest = useRef({ ticket, onTicket, clickMode, onClickMode, onLevel });
     useEffect(() => { latest.current = { ticket, onTicket, clickMode, onClickMode, onLevel }; });
 
@@ -144,7 +154,7 @@ export const ManualChart = ({ instrument, candles, candleSeconds, precision, mar
         markersRef.current = createSeriesMarkers(series);
         chart.subscribeClick(param => {
             if (justDragged.current) { justDragged.current = false; return; }
-            if (!param.point) return;
+            if (!param.point || (param.paneIndex ?? 0) !== 0) return;
             const price = series.coordinateToPrice(param.point.y);
             if (price == null) return;
             const value = Number(price).toFixed(precision);
@@ -159,7 +169,25 @@ export const ManualChart = ({ instrument, candles, candleSeconds, precision, mar
             // One price selection per click; size is chosen in the editor.
             setMode(null);
         });
+        let rangeTimer: ReturnType<typeof setTimeout> | undefined;
+        const onRange = () => {
+            if (changingData.current) return;
+            clearTimeout(rangeTimer);
+            rangeTimer=setTimeout(()=>{
+                const range=chart.timeScale().getVisibleLogicalRange();
+                const {candles:rows,onLoadMore:load,onWindow:window}=history.current;
+                if (!range || !rows.length) return;
+                const from=Math.max(0,Math.floor(range.from)-100);
+                const to=Math.min(rows.length-1,Math.ceil(range.to)+100,from+4999);
+                if (rows[from]&&rows[to]) window?.(rows[from].time,rows[to].time);
+                if (range.from < 30) void load?.();
+            },150);
+        };
+        chart.timeScale().subscribeVisibleLogicalRangeChange(onRange);
         return () => {
+            clearTimeout(rangeTimer);
+            chart.timeScale().unsubscribeVisibleLogicalRangeChange(onRange);
+            previousFirst.current=null;
             markersRef.current?.detach();
             markersRef.current = null;
             chart.remove();
@@ -172,14 +200,34 @@ export const ManualChart = ({ instrument, candles, candleSeconds, precision, mar
     useEffect(() => {
         const series = seriesRef.current;
         if (!series) return;
+        const chart=chartRef.current!;
+        const range=chart.timeScale().getVisibleLogicalRange();
+        const added=previousFirst.current==null?0:candles.findIndex(candle=>candle.time===previousFirst.current);
+        changingData.current=true;
         series.setData(candles.map(candle => ({ time: candle.time as UTCTimestamp, open: candle.open, high: candle.high, low: candle.low, close: candle.close })));
+        if (added>0&&range) chart.timeScale().setVisibleLogicalRange({from:Number(range.from)+added,to:Number(range.to)+added});
+        if (previousFirst.current==null&&candles.length) chart.timeScale().fitContent();
+        previousFirst.current=candles[0]?.time ?? null;
+        changingData.current=false;
     }, [instrument, precision, candles]);
+
+    useEffect(() => {
+        const chart=chartRef.current;
+        if (!chart) return;
+        changingData.current=true;
+        const cleanup=addChartLayers(chart,calculation,settings);
+        changingData.current=false;
+        return () => { if (chartRef.current === chart) cleanup(); };
+    },[instrument,precision,calculation,settings]);
 
     const openedSeconds = opened.getTime() / 1000;
     useEffect(() => {
         // Attach to the containing candle only; never snap an out-of-range
         // entry to the first/last visible candle or invent a fill price.
-        const candle = candles.find(item => openedSeconds >= item.time && openedSeconds < item.time + candleSeconds);
+        const candle = candles.find(item => {
+            const next=timeframe==='1M'?Date.UTC(new Date(item.time*1000).getUTCFullYear(),new Date(item.time*1000).getUTCMonth()+1,1)/1000:item.time+candleSeconds;
+            return openedSeconds>=item.time&&openedSeconds<next;
+        });
         markersRef.current?.setMarkers(holding && candle ? [{
             time: candle.time as UTCTimestamp,
             position: holding.side === 'long' ? 'belowBar' : 'aboveBar',
@@ -187,7 +235,7 @@ export const ManualChart = ({ instrument, candles, candleSeconds, precision, mar
             color: holding.side === 'long' ? '#22c55e' : '#ef4444',
             text: holding.side === 'long' ? 'BUY' : 'SELL',
         }] : []);
-    }, [instrument, precision, candles, candleSeconds, openedSeconds, holding]);
+    }, [instrument, precision, candles, candleSeconds, timeframe, openedSeconds, holding]);
 
     // Price lines: redrawn whenever what they show changes.
     const signature = lines.map(line => `${line.price}:${line.title}`).join('|');
@@ -209,6 +257,7 @@ export const ManualChart = ({ instrument, candles, candleSeconds, precision, mar
             const series = seriesRef.current;
             const box = chips.current;
             if (series && box) {
+                box.style.height=`${chartRef.current!.paneSize(0).height}px`;
                 box.querySelectorAll<HTMLElement>('[data-chip]').forEach(element => {
                     const line = linesRef.current[Number(element.dataset.chip)];
                     const y = line ? series.priceToCoordinate(line.price) : null;

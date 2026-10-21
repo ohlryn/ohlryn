@@ -4714,7 +4714,17 @@ class LiveApplication:
     def manual_market(self) -> ManualMarket:
         """What the operator screen reads about any instrument, asked when it is open."""
 
+        from ohlryn.application.live.manual_chart import ManualChartRead
+
+        # Runtime registration normally calls this once; preserve the cache if asked again.
+        if not hasattr(self, "_manual_chart_read"):
+            self._manual_chart_read = ManualChartRead(
+                self._composition.venue,
+                venue_id=self._composition.config.venue.exchange,
+                canonical=self._instrument_symbols.canonical,
+            )
         return ManualMarket(
+            chart=self._manual_chart_read,
             search=self._manual_search,
             quote=self._manual_quote,
             candles=self._manual_candles,

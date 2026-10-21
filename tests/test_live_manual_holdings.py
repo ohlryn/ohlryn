@@ -744,6 +744,7 @@ async def _anywhere_setup(tmp_path):
     app._composition.declarations = SimpleNamespace(
         margin_supported=True, instrument_id_grammar=LINEAR_PERPETUAL_ID
     )
+    app._composition.config.venue = SimpleNamespace(exchange="binance")
     app._composition.config.account = SimpleNamespace(margin_policy="cross")
     control.manual_instruments = ManualInstruments(
         refusal=app._manual_instrument_refusal,
@@ -1545,5 +1546,23 @@ async def test_a_difference_is_registered_only_to_a_strategy_that_trades_it(
         assert inbox.get("adopt")["error"]["code"] == code
         assert ledger.position(PAIR, "strategy-a").current_amount == pytest.approx(1.0)
         assert ledger.manual_positions() == ()
+    finally:
+        store.close()
+
+
+async def test_manual_market_registers_chart_reads_without_changing_legacy_candles(tmp_path):
+    store, _, _, _, _, _, _, app, _, _ = await _anywhere_setup(tmp_path)
+    try:
+        venue = app._composition.venue
+        venue.fetch_chart_candles = AsyncMock(
+            return_value={"candles": [], "has_more": False, "boundary_reason": "fixture_start"}
+        )
+        market = app.manual_market()
+        capabilities = await market.chart.capabilities(PAIR)
+        assert len(capabilities["indicators"]) == 102
+        assert next(tf for tf in capabilities["timeframes"] if tf["id"] == "1M")["supported"]
+        await market.chart.candles(PAIR, "1M", before=1800000000)
+        venue.fetch_chart_candles.assert_awaited_once_with(PAIR, "1M", limit=300, before=1800000000)
+        assert app.manual_market().chart is market.chart
     finally:
         store.close()

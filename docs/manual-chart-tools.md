@@ -1,0 +1,60 @@
+# Manual chart tools
+
+Manual keeps chart reads separate from order commands. The optional authenticated
+console endpoints are:
+
+- `GET /api/v1/console/manual/chart/capabilities?instrument=…`
+- `GET /api/v1/console/manual/chart/candles?instrument=…&timeframe=…&limit=300&before=…`
+- `GET /api/v1/console/manual/chart/indicators?instrument=…&timeframe=…&start=…&end=…&specs=…`
+
+Times are UTC seconds; `before` is exclusive. `has_more: false` means a confirmed
+venue boundary. `null` means unknown, including a session gap; three empty pages
+pause automatic loading and expose Retry. A failed request retains its cursor.
+The legacy recent-candle endpoint is unchanged. A 404 capability endpoint keeps
+that chart working and labels the additional features unavailable.
+
+The catalog includes all 102 public `ohlryn.indicators` functions. Parameters use
+canonical annotations and defaults, allowlisted enums and individual numeric
+constraints. Fibonacci/Pascal weighted means have smaller maximum lengths because
+the canonical floating-point weights overflow above those limits. Settings are
+local to connection + instrument, independent of strategy configuration.
+
+Each calculation uses at most 5,000 output candles + 5,000 preceding seed candles,
+10 venue pages, 10 instances and 100 outputs. `calculation_origin` identifies the
+actual seed start; insufficient seed and null/warming columns are explicit.
+Recursive and cumulative values can change when that origin changes. Recalculation
+replaces an entire revision; it never joins old and new indicator values.
+Heikin Ashi uses its own candle series; selecting only some OHLC outputs displays
+those canonical values as lines. Order prices, chips and mark coordinates
+continue to use actual price candles in the main pane.
+
+Reads share a 64-key / 64MiB cache (retained Python object sizes), with a 2s TTL
+for current bars and 60s for closed pages. Venue reads are limited to two at once,
+calculation to one worker, and pending shared requests to 16. The calculation
+scratch + output estimate is capped at 256MiB; larger requests return an explicit
+budget error. A 15s budget is checked between canonical function calls. Running
+Python threads cannot be forcibly killed, so cancellation stops future pages,
+discards results and holds the calculation slot until the bounded worker exits.
+These are application budgets, not a process RSS or hard wall-clock guarantee.
+
+## Local verification without a venue or account
+
+Run a separate read-only fixture backend:
+
+```sh
+PYTHONPATH=. .venv/bin/python scripts/manual_chart_mock.py --port 19001
+npm --prefix apps/console run dev -- --host 127.0.0.1 --port 15173 --strictPort
+```
+
+Connect the console at `http://127.0.0.1:15173` to
+`http://127.0.0.1:19001`, without credentials. The backend generates deterministic
+candles, calls the canonical Python calculation service, refuses all writes and
+exposes write-attempt/history/calculation counts at `GET /metrics`. Its CORS
+allowlist is limited to that console origin. Do not load a live console login
+state into this verification session.
+
+Contract references checked 2026-10-21:
+[Lightweight Charts 5.2 panes](https://tradingview.github.io/lightweight-charts/docs/panes),
+[Bybit V5 Kline](https://bybit-exchange.github.io/docs/v5/market/kline),
+[Binance official connector Kline parameters](https://github.com/binance/binance-futures-connector-python/blob/main/binance/um_futures/market.py),
+[KIS official minute chart example](https://github.com/koreainvestment/open-trading-api/blob/main/examples_llm/overseas_stock/inquire_time_itemchartprice/inquire_time_itemchartprice.py).

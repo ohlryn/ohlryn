@@ -5,19 +5,23 @@ import { ManualChart } from './ManualChart';
 import { newLevel } from './model';
 
 // Keep the chart's real click routing; only its external canvas API is stubbed.
-const canvas = vi.hoisted(() => ({ click: null as null | ((event: { point: { y: number } }) => void), priceLine: vi.fn(), markers: vi.fn() }));
+const canvas = vi.hoisted(() => ({ click: null as null | ((event: { point: { y: number } }) => void), priceLine: vi.fn(), markers: vi.fn(), range:null as {from:number;to:number}|null, setRange:vi.fn(), fit:vi.fn() }));
 vi.mock('lightweight-charts', () => ({
-    CandlestickSeries: {}, ColorType: { Solid: 'solid' }, CrosshairMode: { Normal: 0 },
+    LineSeries: {}, HistogramSeries: {}, CandlestickSeries: {}, ColorType: { Solid: 'solid' }, CrosshairMode: { Normal: 0 },
     createSeriesMarkers: () => ({ setMarkers: canvas.markers, detach: vi.fn() }),
-    createChart: () => ({
+    createChart: () => {let removed=false; return ({
+        timeScale: () => ({getVisibleLogicalRange:()=>canvas.range,setVisibleLogicalRange:canvas.setRange,fitContent:canvas.fit,subscribeVisibleLogicalRangeChange:vi.fn(),unsubscribeVisibleLogicalRangeChange:vi.fn()}),
+        paneSize:()=>({height:400,width:800}),
         subscribeClick: (handler: typeof canvas.click) => { canvas.click = handler; },
         addSeries: () => ({
             coordinateToPrice: (y: number) => y, priceToCoordinate: (price: number) => price,
             setData: vi.fn(), createPriceLine: (options: unknown) => { canvas.priceLine(options); return { applyOptions: vi.fn() }; }, removePriceLine: vi.fn(),
         }),
-        priceScale: () => ({ applyOptions: vi.fn() }), remove: vi.fn(),
+        panes:()=>[{setStretchFactor:vi.fn()}],
+        removeSeries:()=>{if(removed)throw new Error('Value is undefined');},
+        priceScale: () => ({ applyOptions: vi.fn() }), remove:()=>{removed=true;},
         applyOptions: vi.fn(),
-    }),
+    });},
 }));
 
 const props = (): ComponentProps<typeof ManualChart> => ({
@@ -115,4 +119,23 @@ describe('ManualChart level editor', () => {
         await act(async()=>{fireEvent.pointerDown(line,{clientX:200,clientY:110});fireEvent.pointerMove(window,{clientX:200,clientY:95});fireEvent.pointerUp(window);});
         expect(state.onExit).toHaveBeenCalledWith(state.holding!.exits[0],{price:95});
     });
+});
+
+it('unmounting an indicator chart never removes a series from a destroyed canvas',()=>{
+    const setting={instance_id:'rsi',id:'rsi',params:{length:14},visible:true,hiddenColumns:[]};
+    const calculation={spec_hash:'x',calculation_origin:1,input_end:1,status:'ready',series:[{instance_id:'rsi',column:'rsi',pane:'separate' as const,style:'line' as const,points:[{time:1,value:50}],status:'ready'}]};
+    const view=render(<ManualChart {...props()} calculation={calculation} settings={[setting]} />);
+    expect(()=>view.unmount()).not.toThrow();
+});
+
+it('prepending candles preserves the visible timestamp position without refitting',()=>{
+    const candle=(time:number)=>({time,open:1,high:2,low:0,close:1,volume:1});
+    canvas.range={from:0,to:2};canvas.fit.mockClear();canvas.setRange.mockClear();
+    const state=props();
+    const view=render(<ManualChart {...state} candles={[candle(3),candle(4),candle(5)]}/>);
+    expect(canvas.fit).toHaveBeenCalledTimes(1);
+    view.rerender(<ManualChart {...state} candles={[1,2,3,4,5].map(candle)}/>);
+    expect(canvas.setRange).toHaveBeenLastCalledWith({from:2,to:4});
+    expect(canvas.fit).toHaveBeenCalledTimes(1);
+    canvas.range=null;
 });

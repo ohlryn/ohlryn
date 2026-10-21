@@ -7,6 +7,9 @@ import { ManualTrading } from './ManualTrading';
 import type { OrderMove } from './ManualChart';
 
 const api = vi.hoisted(() => ({
+    getManualChartCapabilities: vi.fn().mockRejectedValue({response:{status:404}}),
+    getManualChartPage: vi.fn(),
+    getManualChartIndicators: vi.fn(),
     getManual: vi.fn(),
     getEntryBlocks: vi.fn(),
     getManualQuote: vi.fn(),
@@ -183,7 +186,7 @@ describe('ManualTrading', () => {
         await userEvent.click(within(dialog).getByRole('button', { name: 'Save level' }));
         await waitFor(() => expect(api.setManualExit).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT', expect.objectContaining({exit_id: 'sl-1', role: 'sl', kind: 'market', price: 94})));
         expect(api.sendManualOrder).not.toHaveBeenCalled();
-        expect(await screen.findByRole('status')).toHaveTextContent('SL request accepted');
+        expect(await screen.findByRole('status', { name: '' })).toHaveTextContent('SL request accepted');
     });
 
     it.each(['Cancel', 'Escape'])('수량 창에서 %s하면 주문을 보내지 않는다', async action => {
@@ -470,7 +473,7 @@ describe('ManualTrading', () => {
         renderAt();
         await userEvent.click(await screen.findByRole('tab', { name: /Needs Review/ }));
         await userEvent.click(screen.getByRole('button', { name: /Entered for the strategy/ }));
-        expect(await screen.findByRole('status')).toHaveTextContent('No strategy of this run trades XRP/USDT:USDT');
+        expect(await screen.findByRole('status', { name: '' })).toHaveTextContent('No strategy of this run trades XRP/USDT:USDT');
         expect(screen.queryByRole('dialog', { name: 'Confirm' })).not.toBeInTheDocument();
         expect(api.adoptResidual).not.toHaveBeenCalled();
     });

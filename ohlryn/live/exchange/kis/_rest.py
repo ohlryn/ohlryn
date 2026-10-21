@@ -1211,6 +1211,82 @@ class KisUsStockClient(IExchange):
         window = [candle for candle in ordered if candle["date"] >= since][:limit]
         return pd.DataFrame(window, columns=columns)
 
+    async def fetch_chart_candles(
+        self, symbol: str, timeframe: str, *, limit: int, before: int | None
+    ) -> dict:
+        """A single bounded KIS cursor page; a session gap is not global EOF."""
+        instrument = self._instrument(symbol)
+        cursor = datetime.fromtimestamp(before, UTC) if before is not None else None
+        if timeframe == _DAILY_TIMEFRAME:
+            data, _ = await self._request(
+                _DAILY_PRICE_PATH,
+                _DAILY_PRICE_TR_ID,
+                params={
+                    "AUTH": "",
+                    "EXCD": instrument.market,
+                    "SYMB": instrument.symbol,
+                    "GUBN": "0",
+                    "BYMD": cursor.strftime("%Y%m%d") if cursor else "",
+                    "MODP": "1",
+                    "KEYB": "",
+                },
+            )
+            parser = _daily_candle
+        elif timeframe in _MINUTE_TIMEFRAMES:
+            data, _ = await self._request(
+                _MINUTE_PRICE_PATH,
+                _MINUTE_PRICE_TR_ID,
+                params={
+                    "AUTH": "",
+                    "EXCD": instrument.market,
+                    "SYMB": instrument.symbol,
+                    "NMIN": _MINUTE_TIMEFRAMES[timeframe],
+                    "PINC": "1",
+                    "NEXT": "1" if cursor else "",
+                    "NREC": str(_MINUTE_PAGE_SIZE),
+                    "FILL": "",
+                    "KEYB": cursor.astimezone(ET).strftime("%Y%m%d%H%M%S") if cursor else "",
+                },
+            )
+            parser = _minute_candle
+        else:
+            raise ValueError("unsupported KIS chart timeframe")
+        rows = []
+        for raw in _rows(data, "output2"):
+            candle = parser(raw)
+            if candle is not None:
+                stamp = int(candle["date"].timestamp())
+                if before is None or stamp < before:
+                    rows.append(
+                        {
+                            "time": stamp,
+                            **{
+                                key: float(candle[key])
+                                for key in ("open", "high", "low", "close", "volume")
+                            },
+                        }
+                    )
+        rows.sort(key=lambda row: row["time"])
+        meta = _rows(data, "output1")
+        confirmed = (
+            timeframe != _DAILY_TIMEFRAME
+            and bool(meta)
+            and str(meta[0].get("next", "")).strip() == "0"
+        )
+        # Daily empty windows and cursor stalls don't certify retention. Let the
+        # caller try an earlier window, bounded to three automatic attempts.
+        gap_cursor = int((cursor - timedelta(days=1)).timestamp()) if cursor and not rows else None
+        return {
+            "candles": rows[-limit:],
+            "has_more": False if confirmed else None,
+            "next_before": gap_cursor,
+            "boundary_reason": "venue_history_boundary"
+            if confirmed
+            else "empty_window"
+            if not rows
+            else "unconfirmed",
+        }
+
     async def fetch_daily_history(
         self, symbol: str, *, since: datetime, adjusted: bool
     ) -> list[dict[str, Any]]:

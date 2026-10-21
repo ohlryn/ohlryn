@@ -1203,6 +1203,34 @@ class BinanceFuturesClient(IExchange):
             df[col] = df[col].astype(float)
         return df[["date", "open", "high", "low", "close", "volume"]]
 
+    async def fetch_chart_candles(
+        self, symbol: str, timeframe: str, *, limit: int, before: int | None
+    ) -> dict:
+        """One reverse chart page. Exclusive UTC-second cursor, no interval arithmetic."""
+        params = {"symbol": self.clean_symbol(symbol), "interval": timeframe, "limit": limit}
+        if before is not None:
+            params["endTime"] = before * 1000 - 1
+        raw = await self._request_async("GET", "/fapi/v1/klines", params=params)
+        rows = [
+            {
+                "time": int(row[0]) // 1000,
+                "open": float(row[1]),
+                "high": float(row[2]),
+                "low": float(row[3]),
+                "close": float(row[4]),
+                "volume": float(row[5]),
+            }
+            for row in raw
+        ]
+        # These reverse endpoints state an empty page before a cursor as a boundary.
+        return {
+            "candles": rows,
+            "has_more": False if not rows and before is not None else None,
+            "boundary_reason": "venue_history_boundary"
+            if not rows and before is not None
+            else "unconfirmed",
+        }
+
     async def get_current_price(self, symbol: str) -> float:
         """Last traded price."""
 

@@ -26,6 +26,8 @@ class ManualMarket:
     #: run's own state: the part of `quote` that needs no venue, for a screen
     #: that shows only that and should not cost a venue request to open.
     leverage: Callable[[str], dict[str, Any]] | None = None
+    #: Optional independent read service; older registered runtimes keep working.
+    chart: Any = None
 
 
 __all__ = ["ManualMarket"]
