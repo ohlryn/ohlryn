@@ -159,7 +159,9 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
         setConnectionOrder(reordered);
     }, [sortedConnections, setConnectionOrder]);
 
+    const submitting = useRef(false);
     const handleAdd = async () => {
+        if (submitting.current) return;
         if (!name || !url) {
             setError("Name and URL are required.");
             return;
@@ -172,6 +174,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
         }
 
         setError(null);
+        submitting.current = true;
         setIsValidating(true);
 
         const tempConnection: BotConnection = {
@@ -207,12 +210,13 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
             }
         } finally {
             invalidateApiCache('temp');
+            submitting.current = false;
             setIsValidating(false);
         }
     };
 
     return (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in">
+        <div role="dialog" aria-label="Manage connections" className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in">
             <div className="bg-surface border border-border-subtle rounded-2xl shadow-card-hover w-full max-w-md animate-scale-in">
                 <div className="flex justify-between items-center p-5 border-b border-border-subtle">
                     <h2 className="text-lg font-bold text-white flex items-center gap-2">
@@ -253,7 +257,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                     </DndContext>
 
                     {isAdding && (
-                        <div className="mt-4 bg-surface-elevated p-4 rounded-xl border border-border-subtle space-y-3 animate-slide-up">
+                        <form aria-label="Add connection" onSubmit={event => { event.preventDefault(); void handleAdd(); }} onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault(); }} className="mt-4 bg-surface-elevated p-4 rounded-xl border border-border-subtle space-y-3 animate-slide-up">
                             {error && (
                                 <div className="bg-red-500/10 text-red-400 text-xs p-2.5 rounded-lg flex items-start gap-2 border border-red-500/20">
                                     <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
@@ -264,7 +268,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                                 <label className="block text-xs text-gray-500 mb-1.5 font-medium">Name</label>
                                 <input
                                     type="text"
-                                    value={name}
+                                    aria-label="Name" value={name}
                                     onChange={e => setName(e.target.value)}
                                     className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                     placeholder="Bot Server 1"
@@ -275,7 +279,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                                 <label className="block text-xs text-gray-500 mb-1.5 font-medium">URL</label>
                                 <input
                                     type="text"
-                                    value={url}
+                                    aria-label="URL" value={url}
                                     onChange={e => setUrl(e.target.value)}
                                     className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm font-mono focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                     placeholder="http://localhost:8000"
@@ -287,7 +291,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                                     <label className="block text-xs text-gray-500 mb-1.5 font-medium">Username (Optional)</label>
                                     <input
                                         type="text"
-                                        value={username}
+                                        aria-label="Username" value={username}
                                         onChange={e => setUsername(e.target.value)}
                                         className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                         disabled={isValidating}
@@ -297,7 +301,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                                     <label className="block text-xs text-gray-500 mb-1.5 font-medium">Password (Optional)</label>
                                     <input
                                         type="password"
-                                        value={password}
+                                        aria-label="Password" value={password}
                                         onChange={e => setPassword(e.target.value)}
                                         className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                         disabled={isValidating}
@@ -306,6 +310,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                             </div>
                             <div className="flex justify-end gap-2 mt-3">
                                 <button
+                                    type="button"
                                     onClick={() => { setIsAdding(false); setError(null); }}
                                     className="px-4 py-2 text-sm text-gray-500 hover:text-white rounded-lg hover:bg-surface-overlay transition-all"
                                     disabled={isValidating}
@@ -313,7 +318,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                                     Cancel
                                 </button>
                                 <button
-                                    onClick={handleAdd}
+                                    type="submit"
                                     className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-2 transition-all shadow-glow-sm hover:shadow-glow"
                                     disabled={isValidating}
                                 >
@@ -321,7 +326,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                                     {isValidating ? 'Verifying...' : 'Save'}
                                 </button>
                             </div>
-                        </div>
+                        </form>
                     )}
                 </div>
 

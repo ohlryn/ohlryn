@@ -39,7 +39,7 @@ const chart = vi.hoisted(() => ({ props: null as null | Record<string, unknown> 
 vi.mock('./ManualChart', () => ({
     ManualChart: (props: Record<string, unknown>) => {
         chart.props = props;
-        return <div data-testid="chart">{String(props.instrument)}</div>;
+        return <div data-testid="chart">{String(props.instrument)}<button onClick={() => (props.onLevel as (role: string, price: number) => void)('sl', 94)}>Pick SL 94</button><button onClick={() => (props.onLevel as (role: string, price: number) => void)('tp', 110)}>Pick TP 110</button><button onClick={() => (props.onLevel as (role: string, price: number, source: {exitId:string}) => void)('tp',95,{exitId:'tp-1'})}>Edit TP 95</button></div>;
     },
 }));
 
@@ -88,6 +88,7 @@ describe('ManualTrading', () => {
         api.sendManualOrder.mockResolvedValue({ result: { outcomes: [{ client_order_id: 'oh1_b' }] } });
         api.cancelManualOrder.mockResolvedValue({});
         api.adoptResidual.mockResolvedValue({});
+        api.setManualExit.mockResolvedValue({});
     });
 
     it('처음 열면 보유 중인 종목을 보이고 ?sym=은 그 종목으로 연다', async () => {
@@ -103,6 +104,7 @@ describe('ManualTrading', () => {
     it('레버리지가 잠긴 종목의 지정가 주문은 레버리지 없이 확인 뒤 보낸다', async () => {
         renderAt();
         const ticket = await screen.findByLabelText('Manual order');
+        await userEvent.selectOptions(within(ticket).getByLabelText('Size unit'), 'base');
         await waitFor(() => expect(within(ticket).getByTitle('Leverage is fixed for this symbol')).toHaveTextContent('3x'));
         await userEvent.type(within(ticket).getByRole('textbox', { name: 'Limit price' }), '98');
         await userEvent.type(within(ticket).getByRole('textbox', { name: 'Size' }), '1');
@@ -120,6 +122,7 @@ describe('ManualTrading', () => {
         api.getManualQuote.mockImplementation((_c: unknown, instrument: string) => Promise.resolve(quote(instrument, { leverage: null, leverage_fixed_by: null })));
         renderAt();
         const ticket = await screen.findByLabelText('Manual order');
+        await userEvent.selectOptions(within(ticket).getByLabelText('Size unit'), 'base');
         await waitFor(() => expect(screen.getByTestId('chart')).toHaveTextContent('ETH/USDT:USDT'));
         await userEvent.selectOptions(within(ticket).getByLabelText('Leverage'), '5');
         await userEvent.click(within(ticket).getByRole('button', { name: 'Market' }));
@@ -130,6 +133,227 @@ describe('ManualTrading', () => {
         expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(), 'ETH/USDT:USDT', {
             action: 'manual_entry', side: 'short', amount: 0.5, leverage: 5,
         });
+    });
+
+    it('주문 전 SL 손실과 계좌 비율은 입력을 따라 갱신되고 확인 단계에서도 유지된다', async () => {
+        renderAt();
+        const ticket = await screen.findByLabelText('Manual order');
+        await userEvent.selectOptions(within(ticket).getByLabelText('Size unit'), 'base');
+        const input = within(ticket);
+        await userEvent.type(input.getByRole('textbox', { name: 'Limit price' }), '100');
+        await userEvent.type(input.getByRole('textbox', { name: 'Size' }), '2');
+        await userEvent.click(input.getByRole('checkbox', { name: 'TP / SL' }));
+        await userEvent.type(input.getByLabelText('sl price 1'), '95');
+        expect(input.getByText('with new entry')).toBeInTheDocument();
+
+        const risk = within(input.getByRole('region', { name: 'SL risk preview' }));
+        const value = (label: string) => risk.getByText(label).nextElementSibling;
+        expect(value('Estimated loss at SL')).toHaveTextContent('10.00 USDT');
+        expect(value('Wallet balance risk')).toHaveTextContent('1.00%');
+        expect(value('Equity risk')).toHaveTextContent('1.00%');
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+
+        await userEvent.clear(input.getByLabelText('Limit price'));
+        await userEvent.type(input.getByLabelText('Limit price'), '105');
+        expect(value('Estimated loss at SL')).toHaveTextContent('20.00 USDT');
+        await userEvent.clear(input.getByRole('textbox', { name: 'Size' }));
+        await userEvent.type(input.getByRole('textbox', { name: 'Size' }), '3');
+        expect(value('Estimated loss at SL')).toHaveTextContent('30.00 USDT');
+        await userEvent.clear(input.getByLabelText('sl price 1'));
+        await userEvent.type(input.getByLabelText('sl price 1'), '100');
+        expect(value('Estimated loss at SL')).toHaveTextContent('15.00 USDT');
+        expect(value('Wallet balance risk')).toHaveTextContent('1.50%');
+        expect(value('Equity risk')).toHaveTextContent('1.49%');
+
+        await userEvent.click(input.getByRole('button', { name: 'Buy / Long' }));
+        expect(input.getByRole('button', { name: 'Place order' })).toBeEnabled();
+        expect(value('Estimated loss at SL')).toHaveTextContent('15.00 USDT');
+        expect(value('Wallet balance risk')).toHaveTextContent('1.50%');
+        expect(value('Equity risk')).toHaveTextContent('1.49%');
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+    });
+
+    it('보유 SL은 Full 기본이며 확인 후 기존 Full id를 갱신한다', async () => {
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', { name: 'Pick SL 94' }));
+        const dialog = screen.getByRole('dialog', { name: 'Edit TP / SL' });
+        expect(dialog).toHaveTextContent('Position #12');
+        expect(within(dialog).getByRole('button', { name: 'Full' })).toHaveAttribute('aria-pressed', 'true');
+        expect(api.setManualExit).not.toHaveBeenCalled();
+        await userEvent.click(within(dialog).getByRole('button', { name: 'Save level' }));
+        await waitFor(() => expect(api.setManualExit).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT', expect.objectContaining({exit_id: 'sl-1', role: 'sl', kind: 'market', price: 94})));
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+        expect(await screen.findByRole('status')).toHaveTextContent('SL request accepted');
+    });
+
+    it.each(['Cancel', 'Escape'])('수량 창에서 %s하면 주문을 보내지 않는다', async action => {
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', { name: 'Pick SL 94' }));
+        if (action === 'Cancel') await userEvent.click(within(screen.getByRole('dialog', {name:'Edit TP / SL'})).getByRole('button', {name:'Cancel'}));
+        else await userEvent.keyboard('{Escape}');
+        expect(screen.queryByRole('dialog', {name:'Edit TP / SL'})).not.toBeInTheDocument();
+        expect(api.setManualExit).not.toHaveBeenCalled();
+    });
+
+    it('TP는 수량을 직접 정해야 하며 기초자산 일부 수량을 비율로 등록한다', async () => {
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', { name: 'Pick TP 110' }));
+        const dialog = within(screen.getByRole('dialog', {name:'Edit TP / SL'}));
+        expect(dialog.getByLabelText('Exit size')).toHaveValue('');
+        expect(dialog.getByRole('button', {name:'Save level'})).toBeDisabled();
+        await userEvent.selectOptions(dialog.getByLabelText('Exit size unit'), 'base');
+        await userEvent.type(dialog.getByLabelText('Exit size'), '1');
+        await userEvent.click(dialog.getByRole('button', {name:'Save level'}));
+        expect(api.setManualExit).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT', {role:'tp', kind:'limit', price:110, size:0.25});
+    });
+
+    it('Full이 없으면 SL 일부 수량을 새 단계로 등록한다', async () => {
+        api.getManual.mockResolvedValue(section({holdings:[{...holding, exits:[]}]}));
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', {name:'Pick SL 94'}));
+        const dialog = within(screen.getByRole('dialog', {name:'Edit TP / SL'}));
+        await userEvent.click(dialog.getByRole('button', {name:'Partial'}));
+        await userEvent.clear(dialog.getByLabelText('Exit size'));
+        await userEvent.type(dialog.getByLabelText('Exit size'), '25');
+        await userEvent.click(dialog.getByRole('button', {name:'Save level'}));
+        expect(api.setManualExit).toHaveBeenCalledWith(expect.anything(), 'SOL/USDT:USDT', {role:'sl',kind:'market',price:94,size:0.25});
+    });
+
+    it('합계가 보유량을 넘는 단계는 API에 보내지 않는다', async () => {
+        api.getManual.mockResolvedValue(section({holdings:[{...holding, exits:[{...holding.exits[0],quantity:3}]}]}));
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', {name:'Pick SL 94'}));
+        const dialog = within(screen.getByRole('dialog', {name:'Edit TP / SL'}));
+        await userEvent.click(dialog.getByRole('button', {name:'Partial'}));
+        await userEvent.clear(dialog.getByLabelText('Exit size'));
+        await userEvent.type(dialog.getByLabelText('Exit size'), '50');
+        await userEvent.click(dialog.getByRole('button', {name:'Save level'}));
+        expect(await dialog.findByRole('alert')).toHaveTextContent('Sizes exceed');
+        expect(api.setManualExit).not.toHaveBeenCalled();
+    });
+
+    it('등록 거절을 수량 창에 남기고 성공으로 표시하지 않는다', async () => {
+        api.setManualExit.mockRejectedValueOnce(new Error('mock_refused'));
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', {name:'Pick SL 94'}));
+        const dialog=within(screen.getByRole('dialog', {name:'Edit TP / SL'}));
+        await userEvent.click(dialog.getByRole('button', {name:'Save level'}));
+        expect(await dialog.findByRole('alert')).toHaveTextContent('mock_refused');
+        expect(screen.queryByText(/request accepted/)).not.toBeInTheDocument();
+    });
+
+    it('확인 중 보유 id가 바뀌면 창을 닫고 다음 보유분에 등록하지 않는다', async () => {
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', {name:'Pick SL 94'}));
+        api.getManual.mockResolvedValue(section({holdings:[{...holding,position_id:13}]}));
+        document.dispatchEvent(new Event('visibilitychange'));
+        await waitFor(()=>expect(screen.queryByRole('dialog', {name:'Edit TP / SL'})).not.toBeInTheDocument());
+        expect(api.setManualExit).not.toHaveBeenCalled();
+    });
+
+    it('확인 중 마크 변경을 저장 직전에 다시 검사한다', async () => {
+        renderAt();
+        await userEvent.click(await screen.findByRole('button', {name:'Pick SL 94'}));
+        api.getManualQuote.mockImplementation((_c: unknown, instrument: string)=>Promise.resolve(quote(instrument,{mark_price:90})));
+        document.dispatchEvent(new Event('visibilitychange'));
+        await waitFor(()=>expect(chart.props?.mark).toBe(90));
+        const dialog=within(screen.getByRole('dialog', {name:'Edit TP / SL'}));
+        await userEvent.click(dialog.getByRole('button', {name:'Save level'}));
+        expect(await dialog.findByRole('alert')).toHaveTextContent('would fire');
+        expect(api.setManualExit).not.toHaveBeenCalled();
+    });
+
+    it('신규 진입 전 차트 설정은 USDT 주문에만 첨부하고 주문 후에도 USDT로 초기화한다', async () => {
+        api.getManual.mockResolvedValue(section({holdings:[],orders:[]}));
+        renderAt('/manual/conn-1?sym=SOL%2FUSDT%3AUSDT');
+        const input=within(await screen.findByLabelText('Manual order'));
+        expect(input.getByLabelText('Size unit')).toHaveValue('usdt');
+        await userEvent.type(input.getByLabelText('Limit price'),'100');
+        await userEvent.type(input.getByRole('textbox',{name:'Size'}),'200');
+        await userEvent.click(screen.getByRole('button',{name:'Pick SL 94'}));
+        const dialog=within(screen.getByRole('dialog',{name:'Edit TP / SL'}));
+        expect(dialog.getByText(/New entry/)).toBeInTheDocument();
+        await userEvent.click(dialog.getByRole('button',{name:'Use for entry'}));
+        expect(api.setManualExit).not.toHaveBeenCalled();
+        expect(input.getByRole('region',{name:'SL risk preview'})).toHaveTextContent('12.00 USDT');
+        await userEvent.click(input.getByRole('button',{name:'Buy / Long'}));
+        await userEvent.click(input.getByRole('button',{name:'Place order'}));
+        expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(),'SOL/USDT:USDT',expect.objectContaining({amount:2,exits:[{role:'sl',kind:'market',price:94}]}));
+        await waitFor(()=>expect(input.getByRole('textbox',{name:'Size'})).toHaveValue(''));
+        expect(input.getByLabelText('Size unit')).toHaveValue('usdt');
+    });
+
+    it('보유 SL 수정은 신규 주문 설정과 수량·리스크를 덮어쓰지 않는다', async () => {
+        renderAt();
+        const input=within(await screen.findByLabelText('Manual order'));
+        await userEvent.type(input.getByLabelText('Limit price'),'100');
+        await userEvent.type(input.getByRole('textbox',{name:'Size'}),'200');
+        await userEvent.click(input.getByRole('checkbox',{name:'TP / SL'}));
+        await userEvent.type(input.getByLabelText('sl price 1'),'96');
+        await userEvent.click(screen.getByRole('button',{name:'Pick SL 94'}));
+        await userEvent.click(within(screen.getByRole('dialog',{name:'Edit TP / SL'})).getByRole('button',{name:'Save level'}));
+        await waitFor(()=>expect(api.setManualExit).toHaveBeenCalledOnce());
+        expect(input.getByLabelText('sl price 1')).toHaveValue('96');
+        expect(input.getByRole('region',{name:'SL risk preview'})).toHaveTextContent('8.00 USDT');
+    });
+
+    it('종목 전환은 USDT 기본 단위로 돌아가며 미지정 TP/SL은 자동 첨부하지 않는다', async () => {
+        renderAt();
+        const input=within(await screen.findByLabelText('Manual order'));
+        await userEvent.selectOptions(input.getByLabelText('Size unit'), 'base');
+        await userEvent.click(screen.getByRole('button',{name:'ETH/USDT:USDT'}));
+        expect(input.getByLabelText('Size unit')).toHaveValue('usdt');
+        await userEvent.type(input.getByLabelText('Limit price'),'100');
+        await userEvent.type(input.getByRole('textbox',{name:'Size'}),'200');
+        await userEvent.click(input.getByRole('checkbox',{name:'TP / SL'}));
+        await userEvent.click(input.getByRole('button',{name:'Buy / Long'}));
+        await userEvent.click(input.getByRole('button',{name:'Place order'}));
+        expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(),'ETH/USDT:USDT', {
+            action:'manual_entry',side:'long',amount:2,order_type:'limit',price:100,
+        });
+    });
+
+    it('기존 TP 수정에는 신규 TP 진입가 방향 제한을 적용하지 않는다', async () => {
+        api.getManual.mockResolvedValue(section({holdings:[{...holding,mark_price:90,exits:[{...holding.exits[0],exit_id:'tp-1',role:'tp',kind:'limit',price:110}]}]}));
+        api.getManualQuote.mockImplementation((_c:unknown,instrument:string)=>Promise.resolve(quote(instrument,{mark_price:90})));
+        renderAt();await userEvent.click(await screen.findByRole('button',{name:'Edit TP 95'}));
+        await userEvent.click(within(screen.getByRole('dialog',{name:'Edit TP / SL'})).getByRole('button',{name:'Save level'}));
+        await waitFor(()=>expect(api.setManualExit).toHaveBeenCalledWith(expect.anything(),'SOL/USDT:USDT',expect.objectContaining({exit_id:'tp-1',role:'tp',price:95})));
+    });
+
+    it('처음과 종목 전환 후 도구는 none이며 선택된 도구를 다시 누르면 해제한다', async () => {
+        renderAt();await screen.findByLabelText('Manual order');expect(chart.props?.clickMode).toBeNull();
+        const group=within(screen.getByRole('group',{name:'Chart click sets'}));
+        await userEvent.click(group.getByRole('button',{name:'Limit'}));expect(chart.props?.clickMode).toBe('limit');
+        await userEvent.click(group.getByRole('button',{name:'Limit'}));expect(chart.props?.clickMode).toBeNull();
+        await userEvent.click(group.getByRole('button',{name:'SL'}));
+        await userEvent.click(screen.getByRole('button',{name:'ETH/USDT:USDT'}));expect(chart.props?.clickMode).toBeNull();
+    });
+
+    it('도구 선택 뒤 선 편집을 열고 취소해도 도구는 none으로 돌아간다', async () => {
+        renderAt();await screen.findByLabelText('Manual order');
+        await userEvent.click(within(screen.getByRole('group',{name:'Chart click sets'})).getByRole('button',{name:'Limit'}));
+        await userEvent.click(screen.getByRole('button',{name:'Pick SL 94'}));expect(chart.props?.clickMode).toBeNull();
+        await userEvent.click(within(screen.getByRole('dialog',{name:'Edit TP / SL'})).getByRole('button',{name:'Cancel'}));expect(chart.props?.clickMode).toBeNull();
+    });
+
+    it('NEW ENTRY에서 시작한 차트 SL 선택은 보유분이 있어도 주문 입력에만 반영한다', async () => {
+        renderAt();const input=within(await screen.findByLabelText('Manual order'));
+        await userEvent.type(input.getByLabelText('Limit price'),'100');await userEvent.type(input.getByRole('textbox',{name:'Size'}),'1000');
+        await userEvent.click(input.getByRole('checkbox',{name:'TP / SL'}));
+        await userEvent.click(input.getByRole('button',{name:'Pick SL 1 on chart'}));expect(chart.props?.clickMode).toBe('sl');
+        await userEvent.click(screen.getByRole('button',{name:'Pick SL 94'}));
+        const dialog=within(screen.getByRole('dialog',{name:'Edit TP / SL'}));expect(dialog.getByLabelText('Exit price')).toHaveValue('94');
+        await userEvent.click(dialog.getByRole('button',{name:'Use for entry'}));
+        expect(input.getByLabelText('sl price 1')).toHaveValue('94');expect(input.getByRole('region',{name:'SL risk preview'})).toHaveTextContent('60.00 USDT');expect(api.setManualExit).not.toHaveBeenCalled();expect(chart.props?.clickMode).toBeNull();
+    });
+
+    it('종목 전환 시 차트에 해당 보유분의 평균 진입가와 최초 진입 시각만 전달한다', async () => {
+        const btc={...holding,position_id:13,instrument_id:'BTC/USDT:USDT',average_price:250,opened_at:'2026-10-15T02:30:00Z'};
+        api.getManual.mockResolvedValue(section({holdings:[holding,btc]}));renderAt();
+        await userEvent.click(await screen.findByRole('button',{name:/L BTC\/USDT/}));
+        expect(chart.props?.holding).toEqual(btc);
+        await userEvent.click(screen.getByRole('button',{name:'ETH/USDT:USDT'}));expect(chart.props?.holding).toBeNull();
     });
 
     it('차트에서 대기 주문을 옮기면 취소 후 같은 단계로 다시 내고 새 주문 id를 돌려준다', async () => {

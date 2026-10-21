@@ -12,22 +12,24 @@ import {
     sendManualOrder,
     setManualExit,
     watchInstrument,
+    type ExitLevelInput,
 } from '../services/api';
 import type { OperatorReceipt } from '../services/operatorCommands';
 import { useCommands, useManualData } from './useManual';
 import { useConfirm, useToast } from './feedback';
 import { ManualSidebar } from './ManualSidebar';
 import { OrderTicket } from './OrderTicket';
-import { ManualChart, type ClickMode, type OrderMove } from './ManualChart';
+import { ManualChart, type ClickMode, type OrderMove, type LevelSource } from './ManualChart';
 import { ManualTabs, type ManualTab } from './ManualTabs';
+import { ExitLevelDialog, type LevelEdit } from './ExitLevelDialog';
 import { useVenue } from '../hooks/useVenue';
-import { figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, type EditedLevel, type Side, type TicketState } from './model';
+import { figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, wouldFireNow, type EditedLevel, type Side, type TicketState } from './model';
 
 const TIMEFRAMES = ['15m', '1h', '4h', '1d'];
 
 const blankTicket = (tpsl: boolean): TicketState => ({
-    side: null, orderType: 'limit', price: '', size: '', unit: 'base', leverage: 1, tpsl,
-    levels: tpsl ? [newLevel('tp'), newLevel('sl')] : [],
+    side: null, orderType: 'limit', price: '', size: '', unit: 'usdt', leverage: 1, tpsl,
+    levels: tpsl ? [{ ...newLevel('tp', false, 0), pct: '' }, newLevel('sl')] : [],
 });
 
 /** The connection's own trading screen: the operator's positions, beside and apart from every strategy. */
@@ -45,7 +47,9 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
     const [chosen, setChosen] = useState<string | null>(symbol);
     const [timeframe, setTimeframe] = useState('1h');
     const [ticket, setTicket] = useState<TicketState>(blankTicket(false));
-    const [clickMode, setClickMode] = useState<ClickMode>('limit');
+    const [clickMode, setClickMode] = useState<ClickMode>(null);
+    const [entryPick, setEntryPick] = useState<{ role: 'tp' | 'sl'; index: number } | null>(null);
+    const [levelEdit, setLevelEdit] = useState<LevelEdit | null>(null);
     const [tab, setTab] = useState<ManualTab>('positions');
     const confirm = useConfirm();
     const toast = useToast();
@@ -81,11 +85,15 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
     const wallet = section?.account?.wallet ?? null;
     const available = section?.account?.available ?? null;
     const unrealized = section?.account?.unrealized_pnl ?? null;
+    // An editor belongs to one observed holding, never its replacement.
+    if (levelEdit && (levelEdit.instrument !== instrument || (levelEdit.target.kind === 'position' && levelEdit.target.positionId !== holding?.position_id))) setLevelEdit(null);
 
     const select = (symbol: string) => {
         setChosen(symbol);
         setTicket(current => blankTicket(current.tpsl));
-        setClickMode('limit');
+        setClickMode(null);
+        setEntryPick(null);
+        setLevelEdit(null);
     };
 
     if (!connection) return <div className="p-8 text-white">Connection not found</div>;
@@ -129,6 +137,58 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
             price: change.price ?? level.price,
             ...(fraction == null || fraction >= 1 ? {} : { size: fraction }),
         }));
+    };
+
+    const requestLevel = (role: 'tp' | 'sl', price: number, source?: LevelSource) => {
+        setClickMode(null);
+        const selected = source ?? (entryPick?.role === role ? { index: entryPick.index } : undefined);
+        const entryIndex = selected && 'index' in selected ? selected.index : undefined;
+        const exitId = selected && 'exitId' in selected ? selected.exitId : undefined;
+        setEntryPick(null);
+        const existing = entryIndex != null ? ticket.levels[entryIndex] : exitId ? holding?.exits.find(level => level.exit_id === exitId) : null;
+        if (selected && (!existing || existing.role !== role)) return;
+        const position = entryIndex == null && holding;
+        const full = existing ? ('full' in existing ? existing.full : existing.quantity == null) : role === 'sl';
+        const percent = existing ? ('pct' in existing ? existing.pct : existing.quantity == null ? '100' : String(existing.quantity / (holding?.amount || 1) * 100)) : role === 'sl' ? '100' : '';
+        setLevelEdit({
+            instrument, role, price, full, percent, kind: existing?.kind ?? (role === 'sl' ? 'market' : 'limit'),
+            target: position ? { kind: 'position', positionId: position.position_id, ...(exitId ? { exitId } : {}) } : { kind: 'entry', ...(entryIndex != null ? { index: entryIndex } : {}) },
+        });
+    };
+    const saveLevel = async (level: ExitLevelInput): Promise<string | null> => {
+        if (!levelEdit || levelEdit.instrument !== instrument) return 'The selected instrument changed. Choose the level again.';
+        const fraction = level.size ?? 1;
+        if (!Number.isFinite(level.price) || level.price <= 0 || !Number.isFinite(fraction) || fraction <= 0 || fraction > 1) return 'Choose a valid price and size.';
+        const full = level.size == null || level.size >= 1;
+        if (levelEdit.target.kind === 'entry') {
+            const levels = [...ticket.levels];
+            const index = levelEdit.target.index ?? levels.findIndex(item => item.role === level.role && (!Number(item.price) || (full && item.full)));
+            const others = levels.filter((item, i) => i !== index && item.role === level.role && Number(item.price) > 0);
+            if (full && others.some(item => item.full)) return 'Only one Full level per TP / SL is allowed.';
+            if (!full && others.filter(item => !item.full).reduce((sum, item) => sum + Number(item.pct), 0) + fraction * 100 > 100 + 1e-9) return 'Sizes add up to more than 100%.';
+            const next = { role: level.role, kind: level.kind, price: String(level.price), full, pct: String(fraction * 100) };
+            if (index >= 0) levels[index] = next;
+            else levels.push(next);
+            setTicket({ ...ticket, side: null, tpsl: true, levels });
+            return null;
+        }
+        if (!holding || holding.position_id !== levelEdit.target.positionId) return 'The position changed. Choose the level again.';
+        const mark = quote?.mark_price ?? holding.mark_price ?? quote?.price ?? null;
+        if (wouldFireNow(holding.side, level.role, mark, level.price)) return `${level.role.toUpperCase()} would fire at the current mark ${fmt(mark, precision(instrument))}.`;
+        const same = holding.exits.filter(item => item.role === level.role);
+        let exitId = levelEdit.target.exitId;
+        if (exitId && !same.some(item => item.exit_id === exitId)) return 'This level changed or was removed. Choose it again.';
+        if (full && !exitId) exitId = same.find(item => item.quantity == null)?.exit_id;
+        if (!exitId && level.role === 'tp' && !onItsSide(holding.side, 'tp', holding.average_price, level.price)) return 'New TP must be on the profitable side of the entry.';
+        const others = same.filter(item => item.exit_id !== exitId);
+        if (full && others.some(item => item.quantity == null)) return 'Another Full level exists. Edit that level instead.';
+        const reserved = others.reduce((sum, item) => sum + (item.quantity ?? 0), 0);
+        if ((full && reserved >= holding.amount) || (!full && reserved + fraction * holding.amount > holding.amount + 1e-12)) return 'Sizes exceed the position. Adjust the other levels first.';
+        const failure = await commands.attempt(`level:${instrument}`, () => setManualExit(connection, instrument, {
+            ...(exitId ? { exit_id: exitId } : {}), ...level, ...(full ? { size: undefined } : {}),
+        }));
+        if (failure === null) toast.show(`${instrument} ${level.role.toUpperCase()} request accepted. Check Positions for venue status.`);
+        return failure;
     };
 
     const replaceOrder = async (order: ManualOrder, change: { price?: number; amount?: number }): Promise<OrderMove> => {
@@ -215,8 +275,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
             />
             <div className="flex-1 flex flex-col min-w-0 min-h-0">
                 <div className="flex-1 min-h-0 flex">
-                    <div className="flex-1 min-w-0 min-h-[300px] relative border-b border-border-subtle bg-surface-base">
-                        <div className="absolute top-0 left-0 right-0 z-20 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50 gap-3 flex-wrap">
+                    <div className="flex-1 min-w-0 min-h-[300px] relative border-b border-border-subtle bg-surface-base flex flex-col">
+                        <div className="shrink-0 z-20 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50 gap-3 flex-wrap">
                             <div className="flex items-center gap-3 flex-wrap">
                                 <span className="font-bold text-white">{instrument || '—'}</span>
                                 <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
@@ -241,21 +301,22 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                                 )}
                             </div>
                             <div className="flex items-center gap-3">
-                                <span className="text-[10.5px] text-gray-500">Click sets</span>
+                                <span className="text-[10.5px] text-gray-400">{entryPick ? 'New entry' : holding ? `Position #${holding.position_id}` : 'New entry'}</span>
                                 <div className="flex items-center bg-gray-800 rounded-lg p-0.5" role="group" aria-label="Chart click sets">
-                                    {([['limit', 'Limit price', 'text-yellow-300'], ['tp', 'TP', 'text-green-400'], ['sl', 'SL', 'text-red-400']] as const).map(([mode, label, color]) => (
-                                        <button key={mode} type="button" aria-pressed={clickMode === mode} onClick={() => setClickMode(mode)} className={`px-2.5 py-0.5 rounded-md text-xs font-medium ${clickMode === mode ? `bg-surface-overlay ${color}` : 'text-gray-500 hover:text-gray-300'}`}>{label}</button>
+                                    {([['limit', 'Limit', 'text-yellow-300'], ['tp', 'TP', 'text-green-400'], ['sl', 'SL', 'text-red-400']] as const).map(([mode, label, color]) => (
+                                        <button key={mode} type="button" aria-pressed={clickMode === mode} onClick={() => { setEntryPick(null); setClickMode(current => current === mode ? null : mode); }} className={`px-2.5 py-0.5 rounded-md text-xs font-medium ${clickMode === mode ? `bg-surface-overlay ${color}` : 'text-gray-500 hover:text-gray-300'}`}>{label}</button>
                                     ))}
                                 </div>
                                 <span className="text-[10.5px] text-gray-600 max-xl:hidden">· drag a chip ↕ price, ↔ size · Esc cancels · Undo after drop</span>
                                 <div className="font-mono text-white text-lg font-bold tabular-nums">{fmt(quote?.price, quote?.price_precision ?? 2)}</div>
                             </div>
                         </div>
-                        <div className="absolute inset-0 pt-11">
+                        <div className="flex-1 min-h-0 relative">
                             {instrument ? (
                                 <ManualChart
                                     instrument={instrument}
                                     candles={candles}
+                                    candleSeconds={({ '15m': 900, '1h': 3600, '4h': 14400, '1d': 86400 } as Record<string, number>)[timeframe]}
                                     precision={quote?.price_precision ?? 2}
                                     mark={quote?.mark_price ?? holding?.mark_price ?? quote?.price ?? null}
                                     holding={holding}
@@ -263,7 +324,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                                     ticket={ticket}
                                     onTicket={setTicket}
                                     clickMode={clickMode}
-                                    onClickMode={setClickMode}
+                                    onClickMode={mode => { setClickMode(mode); if (mode == null) setEntryPick(null); }}
+                                    onLevel={requestLevel}
                                     onExit={changeExit}
                                     onOrder={replaceOrder}
                                 />
@@ -271,20 +333,6 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                         </div>
                         {toast.element}
                     </div>
-                    <OrderTicket
-                        instrument={instrument}
-                        ticket={ticket}
-                        onChange={setTicket}
-                        quote={quote}
-                        available={available}
-                        wallet={wallet}
-                        equity={wallet != null && unrealized != null ? wallet + unrealized : null}
-                        marginPolicy={section.account?.margin_policy ?? null}
-                        blocks={blocks}
-                        onPlace={side => { void place(side); }}
-                        sending={commands.sending('order')}
-                        failure={commands.failure('order')}
-                    />
                 </div>
                 <ManualTabs
                     connection={connection}
@@ -306,8 +354,28 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                     onAdoptToStrategy={(symbol, residual) => { void adoptToStrategy(symbol, residual); }}
                 />
             </div>
+            <OrderTicket
+                instrument={instrument}
+                ticket={ticket}
+                onChange={next => { setTicket(next); setClickMode(null); setEntryPick(null); }}
+                onPickLevel={(role, index) => {
+                    const cancel = entryPick?.index === index && clickMode === role;
+                    setEntryPick(cancel ? null : { role, index });
+                    setClickMode(cancel ? null : role);
+                }}
+                quote={quote}
+                available={available}
+                wallet={wallet}
+                equity={wallet != null && unrealized != null ? wallet + unrealized : null}
+                marginPolicy={section.account?.margin_policy ?? null}
+                blocks={blocks}
+                onPlace={side => { void place(side); }}
+                sending={commands.sending('order')}
+                failure={commands.failure('order')}
+            />
             {confirm.element}
-            <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'watch:')} onDismiss={commands.clear} />
+            {levelEdit && <ExitLevelDialog edit={levelEdit} quantity={levelEdit.target.kind === 'position' ? holding?.amount ?? 0 : figures(ticket, quote?.price ?? null, available).quantity} precision={precision(instrument)} onSave={saveLevel} onClose={() => setLevelEdit(null)} />}
+            <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'watch:', 'level:')} onDismiss={commands.clear} />
         </div>
     );
 };

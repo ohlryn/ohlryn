@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { CandlestickSeries, ColorType, CrosshairMode, createChart } from 'lightweight-charts';
-import type { AutoscaleInfo, IChartApi, IPriceLine, ISeriesApi, UTCTimestamp } from 'lightweight-charts';
+import { CandlestickSeries, ColorType, CrosshairMode, createChart, createSeriesMarkers } from 'lightweight-charts';
+import type { AutoscaleInfo, IChartApi, IPriceLine, ISeriesApi, ISeriesMarkersPluginApi, Time, UTCTimestamp } from 'lightweight-charts';
 import type { Candle, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
-import { fmt, newLevel, qty, wouldFireNow, type Side, type TicketState } from './model';
+import { fmt, qty, wouldFireNow, type Side, type TicketState } from './model';
 import { useToast } from './feedback';
 
-export type ClickMode = 'limit' | 'tp' | 'sl';
+export type LevelSource = { exitId: string } | { index: number };
+
+export type ClickMode = 'limit' | 'tp' | 'sl' | null;
 
 /**
  * What came of moving a resting order: replaced (under a new id, when the bot
@@ -29,6 +31,7 @@ interface Line { price: number; color: string; title: string; dashed: boolean; m
 interface Props {
     instrument: string;
     candles: Candle[];
+    candleSeconds: number;
     precision: number;
     mark: number | null;
     holding: ManualHolding | null;
@@ -37,6 +40,8 @@ interface Props {
     onTicket: (next: TicketState) => void;
     clickMode: ClickMode;
     onClickMode: (mode: ClickMode) => void;
+    /** Propose a stop for the current holding; the parent confirms before sending. */
+    onLevel: (role: 'tp' | 'sl', price: number, source?: LevelSource) => void;
     /** Move or resize one closing level at once; resolves to whether the bot took it. */
     onExit: (level: ManualExitLevel, change: { price?: number; fraction?: number | null }) => Promise<boolean>;
     /** Re-place a resting order at a new price or size; resolves to the replacement's client id. */
@@ -46,24 +51,29 @@ interface Props {
 const SIZE_STEP = 5;
 
 /** The instrument's candles, with every price the operator has an order or a draft at. */
-export const ManualChart = ({ instrument, candles, precision, mark, holding, orders, ticket, onTicket, clickMode, onClickMode, onExit, onOrder }: Props) => {
+export const ManualChart = ({ instrument, candles, candleSeconds, precision, mark, holding, orders, ticket, onTicket, clickMode, onClickMode, onLevel, onExit, onOrder }: Props) => {
     const container = useRef<HTMLDivElement>(null);
     const chips = useRef<HTMLDivElement>(null);
     const chartRef = useRef<IChartApi | null>(null);
     const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
+    const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
     const priceLines = useRef<IPriceLine[]>([]);
     const dragging = useRef<{ index: number; axis: 'x' | 'y' | null; x0: number; y0: number; price0: number; pct0: number; price: number; pct: number } | null>(null);
     const justDragged = useRef(false);
     const [message, setMessage] = useState<{ text: string; bad: boolean } | null>(null);
     const [, redraw] = useState(0);
     const toast = useToast();
-    const latest = useRef({ ticket, onTicket, clickMode, onClickMode });
-    useEffect(() => { latest.current = { ticket, onTicket, clickMode, onClickMode }; });
+    const latest = useRef({ ticket, onTicket, clickMode, onClickMode, onLevel });
+    useEffect(() => { latest.current = { ticket, onTicket, clickMode, onClickMode, onLevel }; });
 
     const side: Side | null = holding ? holding.side : null;
+    const opened = new Date(holding?.opened_at || NaN);
+    const openedValid = Number.isFinite(opened.getTime());
+    const openedLocal = openedValid ? opened.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '—';
+    const entryLabel = holding ? `Avg entry ${fmt(holding.average_price, precision)} · ${holding.side === 'long' ? 'L' : 'S'} ${qty(holding.amount)} ${instrument.split('/')[0]} · ${openedLocal} (local)` : '';
     const lines: Line[] = [];
     if (holding) {
-        lines.push({ price: holding.average_price, color: '#a78bfa', title: `Manual ${holding.side === 'long' ? 'L' : 'S'} ${qty(holding.amount)}`, dashed: false, meta: { kind: 'static' } });
+        lines.push({ price: holding.average_price, color: '#a78bfa', title: entryLabel, dashed: false, meta: { kind: 'static' } });
         for (const role of ['tp', 'sl'] as const) {
             const levels = holding.exits.filter(level => level.role === role);
             levels.forEach((level, n) => lines.push({
@@ -82,12 +92,12 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
         }
     }
     if (ticket.orderType === 'limit' && Number(ticket.price) > 0) {
-        lines.push({ price: Number(ticket.price), color: '#facc15', title: 'Draft', dashed: true, meta: { kind: 'draft-price' } });
+        lines.push({ price: Number(ticket.price), color: '#facc15', title: 'Entry limit', dashed: true, meta: { kind: 'draft-price' } });
     }
     if (ticket.tpsl) {
         ticket.levels.forEach((level, index) => {
             if (Number(level.price) > 0) {
-                lines.push({ price: Number(level.price), color: level.role === 'tp' ? '#22c55e' : '#ef4444', title: `${level.role.toUpperCase()} ${level.full ? 'Full' : `${level.pct}%`} draft`, dashed: true, meta: { kind: 'draft-level', index } });
+                lines.push({ price: Number(level.price), color: level.role === 'tp' ? '#22c55e' : '#ef4444', title: `${level.role.toUpperCase()} ${level.full ? 'Full' : `${level.pct}%`} (new entry)`, dashed: true, meta: { kind: 'draft-level', index } });
             }
         });
     }
@@ -131,6 +141,7 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
         });
         chartRef.current = chart;
         seriesRef.current = series;
+        markersRef.current = createSeriesMarkers(series);
         chart.subscribeClick(param => {
             if (justDragged.current) { justDragged.current = false; return; }
             if (!param.point) return;
@@ -138,21 +149,19 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
             if (price == null) return;
             const value = Number(price).toFixed(precision);
             const { ticket: current, onTicket: change, clickMode: mode, onClickMode: setMode } = latest.current;
+            if (!mode) return;
             if (mode === 'limit') {
                 change({ ...current, side: null, orderType: 'limit', price: value });
+                setMode(null);
                 return;
             }
-            const levels = [...current.levels];
-            const same = levels.map((level, index) => ({ level, index })).filter(row => row.level.role === mode);
-            const empty = same.find(row => !Number(row.level.price));
-            if (empty) levels[empty.index] = { ...empty.level, price: value };
-            else if (same.length) levels[same[same.length - 1].index] = { ...same[same.length - 1].level, price: value };
-            else levels.push({ ...newLevel(mode), price: value });
-            change({ ...current, side: null, tpsl: true, levels });
-            // One placement per click: the next click sets a limit price again.
-            setMode('limit');
+            latest.current.onLevel(mode, Number(value));
+            // One price selection per click; size is chosen in the editor.
+            setMode(null);
         });
         return () => {
+            markersRef.current?.detach();
+            markersRef.current = null;
             chart.remove();
             chartRef.current = null;
             seriesRef.current = null;
@@ -164,7 +173,21 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
         const series = seriesRef.current;
         if (!series) return;
         series.setData(candles.map(candle => ({ time: candle.time as UTCTimestamp, open: candle.open, high: candle.high, low: candle.low, close: candle.close })));
-    }, [candles]);
+    }, [instrument, precision, candles]);
+
+    const openedSeconds = opened.getTime() / 1000;
+    useEffect(() => {
+        // Attach to the containing candle only; never snap an out-of-range
+        // entry to the first/last visible candle or invent a fill price.
+        const candle = candles.find(item => openedSeconds >= item.time && openedSeconds < item.time + candleSeconds);
+        markersRef.current?.setMarkers(holding && candle ? [{
+            time: candle.time as UTCTimestamp,
+            position: holding.side === 'long' ? 'belowBar' : 'aboveBar',
+            shape: holding.side === 'long' ? 'arrowUp' : 'arrowDown',
+            color: holding.side === 'long' ? '#22c55e' : '#ef4444',
+            text: holding.side === 'long' ? 'BUY' : 'SELL',
+        }] : []);
+    }, [instrument, precision, candles, candleSeconds, openedSeconds, holding]);
 
     // Price lines: redrawn whenever what they show changes.
     const signature = lines.map(line => `${line.price}:${line.title}`).join('|');
@@ -228,6 +251,7 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
         const meta = line.meta;
         const { ticket: current, onTicket: change } = latest.current;
         if (axis === 'y' && price !== price0) {
+            if (!Number.isFinite(price) || price <= 0) { say('Choose a positive price', true); redraw(n => n + 1); return; }
             if (meta.kind === 'draft-price') { change({ ...current, side: null, price: String(price) }); return; }
             if (meta.kind === 'draft-level') { change({ ...current, side: null, levels: current.levels.map((level, i) => (i === meta.index ? { ...level, price: String(price) } : level)) }); return; }
             if (meta.kind === 'exit' && side) {
@@ -278,6 +302,9 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
     }, [holding, mark, onExit, onOrder, precision, say, side, tell, toast]);
 
     useEffect(() => {
+        // Keep suppression for the entire pointer interaction. A delayed click
+        // after a drop or Escape must not reopen the editor.
+        const down = () => { justDragged.current = false; };
         const move = (event: PointerEvent) => {
             const drag = dragging.current;
             const series = seriesRef.current;
@@ -305,23 +332,27 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
             if (!drag) return;
             dragging.current = null;
             chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
-            justDragged.current = true;
-            window.setTimeout(() => { justDragged.current = false; }, 50);
+            justDragged.current = drag.axis != null;
             setMessage(null);
             void finish(drag.index, drag.axis, drag.price, drag.price0, drag.pct, drag.pct0);
         };
         const key = (event: KeyboardEvent) => {
+            if (event.key !== 'Escape') return;
+            latest.current.onClickMode(null);
             const drag = dragging.current;
-            if (event.key !== 'Escape' || !drag) return;
+            if (!drag) return;
             dragging.current = null;
+            justDragged.current = true;
             priceLines.current[drag.index]?.applyOptions({ price: drag.price0 });
             chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
             say('Drag cancelled');
         };
+        window.addEventListener('pointerdown', down);
         window.addEventListener('pointermove', move);
         window.addEventListener('pointerup', up);
         window.addEventListener('keydown', key);
         return () => {
+            window.removeEventListener('pointerdown', down);
             window.removeEventListener('pointermove', move);
             window.removeEventListener('pointerup', up);
             window.removeEventListener('keydown', key);
@@ -329,6 +360,8 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
     }, [finish, mark, precision, say, side]);
 
     const startDrag = (index: number, event: React.PointerEvent) => {
+        justDragged.current = false;
+        latest.current.onClickMode(null);
         const line = lines[index];
         event.preventDefault();
         event.stopPropagation();
@@ -357,11 +390,23 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
                             aria-valuenow={line.price}
                             tabIndex={0}
                             onPointerDown={event => startDrag(index, event)}
+                            onClick={event => {
+                                event.stopPropagation();
+                                if (justDragged.current) return;
+                                if (line.meta.kind === 'exit') onLevel(line.meta.level.role, line.price, { exitId: line.meta.level.exit_id });
+                                if (line.meta.kind === 'draft-level') onLevel(ticket.levels[line.meta.index].role, line.price, { index: line.meta.index });
+                            }}
+                            onKeyDown={event => {
+                                if (event.key !== 'Enter') return;
+                                if (line.meta.kind === 'exit') onLevel(line.meta.level.role, line.price, { exitId: line.meta.level.exit_id });
+                                if (line.meta.kind === 'draft-level') onLevel(ticket.levels[line.meta.index].role, line.price, { index: line.meta.index });
+                            }}
                             className={`pointer-events-auto absolute left-2 -translate-y-1/2 flex items-center gap-1 select-none rounded-md border bg-surface/90 backdrop-blur px-1.5 py-0.5 text-[10.5px] font-mono shadow cursor-grab ${tone}`}
                             title="Drag up or down to move the price, left or right to change the size"
                         >
                             <span className="opacity-60">⠿</span><span>{label}</span><span className="text-white">{fmt(line.price, precision)}</span>
                             {size && <span className="px-1 rounded bg-white/10 text-white">{size}</span>}
+                            {(line.meta.kind === 'draft-price' || line.meta.kind === 'draft-level') && <span className="text-gray-400">New entry</span>}
                         </div>
                     );
                 })}
@@ -375,7 +420,10 @@ export const ManualChart = ({ instrument, candles, precision, mark, holding, ord
                     <button type="button" aria-label="Dismiss" onClick={() => setStranded(null)} className="text-red-300/70 hover:text-white">×</button>
                 </div>
             )}
-            <span className="sr-only">Click mode {clickMode}</span>
+            <span className="sr-only">Click mode {clickMode ?? 'none'}</span>
+            {holding && <span className="sr-only" aria-label="Chart position entry" title={`First entry · Browser local time (${Intl.DateTimeFormat().resolvedOptions().timeZone})`}>
+                Avg entry {fmt(holding.average_price, precision)} · {qty(holding.amount)} {instrument.split('/')[0]} · Opened (local) <time dateTime={openedValid ? opened.toISOString() : undefined}>{openedLocal}</time>
+            </span>}
         </div>
     );
 };

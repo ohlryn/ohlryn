@@ -94,6 +94,8 @@ describe('levels', () => {
         expect(wouldFireNow('long', 'sl', 100, 101)).toBe(true);
         expect(wouldFireNow('long', 'tp', 100, 99)).toBe(true);
         expect(wouldFireNow('long', 'tp', 100, 101)).toBe(false);
+        expect(wouldFireNow('long', 'sl', 100, 100)).toBe(true);
+        expect(wouldFireNow('short', 'sl', 100, 100)).toBe(true);
     });
 
     it('추정 청산가는 증거금과 가용 금액이 버티는 만큼 떨어진 가격이다', () => {

@@ -75,6 +75,7 @@ export const onItsSide = (side: Side, role: 'tp' | 'sl', entry: number, price: n
 /** Whether a level moved to `price` would fire at once against the mark. */
 export const wouldFireNow = (side: Side, role: 'tp' | 'sl', mark: number | null, price: number): boolean => {
     if (mark == null || !(mark > 0)) return false;
+    if (price === mark) return true;
     const favourable = side === 'long' ? price > mark : price < mark;
     return (role === 'tp') !== favourable;
 };

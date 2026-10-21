@@ -19,15 +19,18 @@ interface AddModalProps {
     onClose: () => void;
 }
 
-const AddConnectionModal = ({ onClose }: AddModalProps) => {
+export const AddConnectionModal = ({ onClose }: AddModalProps) => {
     const { addConnection } = useConnectionStore();
     const [form, setForm] = useState({ name: '', url: 'http://localhost:8000', username: '', password: '' });
     const [error, setError] = useState<string | null>(null);
     const [isValidating, setIsValidating] = useState(false);
 
+    const submitting = useRef(false);
     const handleAdd = async () => {
+        if (submitting.current) return;
         if (!form.name || !form.url) { setError('Name and URL are required.'); return; }
         setError(null);
+        submitting.current = true;
         setIsValidating(true);
         const temp: BotConnection = { id: 'temp', ...form, username: form.username || undefined, password: form.password || undefined };
         try {
@@ -40,19 +43,21 @@ const AddConnectionModal = ({ onClose }: AddModalProps) => {
             else setError(`Connection failed: ${getErrorMessage(err, 'Unknown error')}`);
         } finally {
             invalidateApiCache('temp');
+            submitting.current = false;
             setIsValidating(false);
         }
     };
 
     return (
-        <div className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in">
+        <div role="dialog" aria-label="Add connection" className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in">
             <div className="bg-surface border border-border-subtle rounded-2xl shadow-card-hover w-full max-w-md animate-scale-in">
                 <div className="flex justify-between items-center p-5 border-b border-border-subtle">
                     <h2 className="text-lg font-bold text-white">Add Connection</h2>
-                    <button onClick={onClose} className="text-gray-500 hover:text-white p-1.5 rounded-lg hover:bg-surface-elevated transition-all">
+                    <button type="button" onClick={onClose} className="text-gray-500 hover:text-white p-1.5 rounded-lg hover:bg-surface-elevated transition-all">
                         <X className="w-5 h-5" />
                     </button>
                 </div>
+                <form aria-label="Add connection" onSubmit={event => { event.preventDefault(); void handleAdd(); }} onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault(); }}>
                 <div className="p-5 space-y-3">
                     {error && (
                         <div className="bg-red-500/10 text-red-400 text-xs p-2.5 rounded-lg flex items-start gap-2 border border-red-500/20">
@@ -63,7 +68,7 @@ const AddConnectionModal = ({ onClose }: AddModalProps) => {
                     <div>
                         <label className="block text-xs text-gray-500 mb-1.5 font-medium">Name</label>
                         <input
-                            type="text" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
+                            aria-label="Name" type="text" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
                             className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                             placeholder="Bot Server 1" disabled={isValidating} autoFocus
                         />
@@ -71,7 +76,7 @@ const AddConnectionModal = ({ onClose }: AddModalProps) => {
                     <div>
                         <label className="block text-xs text-gray-500 mb-1.5 font-medium">URL</label>
                         <input
-                            type="text" value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))}
+                            aria-label="URL" type="text" value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))}
                             className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm font-mono focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                             placeholder="http://localhost:8000" disabled={isValidating}
                         />
@@ -80,7 +85,7 @@ const AddConnectionModal = ({ onClose }: AddModalProps) => {
                         <div>
                             <label className="block text-xs text-gray-500 mb-1.5 font-medium">Username</label>
                             <input
-                                type="text" value={form.username} onChange={e => setForm(f => ({ ...f, username: e.target.value }))}
+                                aria-label="Username" type="text" value={form.username} onChange={e => setForm(f => ({ ...f, username: e.target.value }))}
                                 className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                 disabled={isValidating}
                             />
@@ -88,7 +93,7 @@ const AddConnectionModal = ({ onClose }: AddModalProps) => {
                         <div>
                             <label className="block text-xs text-gray-500 mb-1.5 font-medium">Password</label>
                             <input
-                                type="password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))}
+                                aria-label="Password" type="password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))}
                                 className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                 disabled={isValidating}
                             />
@@ -96,14 +101,15 @@ const AddConnectionModal = ({ onClose }: AddModalProps) => {
                     </div>
                 </div>
                 <div className="p-4 border-t border-border-subtle flex justify-end gap-2">
-                    <button onClick={onClose} disabled={isValidating} className="px-4 py-2 text-sm text-gray-500 hover:text-white rounded-lg hover:bg-surface-overlay transition-all">
+                    <button type="button" onClick={onClose} disabled={isValidating} className="px-4 py-2 text-sm text-gray-500 hover:text-white rounded-lg hover:bg-surface-overlay transition-all">
                         Cancel
                     </button>
-                    <button onClick={handleAdd} disabled={isValidating} className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-2 transition-all shadow-glow-sm hover:shadow-glow">
+                    <button type="submit" disabled={isValidating} className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-2 transition-all shadow-glow-sm hover:shadow-glow">
                         {isValidating && <Loader2 className="w-3 h-3 animate-spin" />}
                         {isValidating ? 'Verifying...' : 'Save'}
                     </button>
                 </div>
+                </form>
             </div>
         </div>
     );
