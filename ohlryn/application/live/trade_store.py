@@ -116,9 +116,28 @@ CREATE TABLE IF NOT EXISTS orders (
     reference_price REAL,
     is_filled INTEGER NOT NULL,
     realized_pnl REAL NOT NULL,
-    tag TEXT
+    tag TEXT,
+    provenance TEXT
 );
 CREATE INDEX IF NOT EXISTS orders_trade ON orders (trade_id, id);
+CREATE TABLE IF NOT EXISTS account_order_observations (
+    symbol TEXT NOT NULL,
+    order_family TEXT NOT NULL,
+    venue_order_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (symbol, order_family, venue_order_id)
+);
+CREATE TABLE IF NOT EXISTS external_manual_fills (
+    symbol TEXT NOT NULL,
+    execution_id TEXT NOT NULL,
+    event_at TEXT NOT NULL,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (symbol, execution_id)
+);
+CREATE INDEX IF NOT EXISTS external_manual_fills_pending
+    ON external_manual_fills (symbol, state, event_at);
 CREATE TABLE IF NOT EXISTS strategy_state (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -290,6 +309,7 @@ _ORDER_COLUMNS = (
     "is_filled",
     "realized_pnl",
     "tag",
+    "provenance",
 )
 
 _COLUMNS = (
@@ -1248,6 +1268,116 @@ class SqliteTradeStore:
             f"SELECT * FROM manual_risk_events{where} ORDER BY id", tuple(arguments)
         )
         return [{**dict(row), "stops": json.loads(row["stops"])} for row in rows]
+
+    async def confirmed_commissions(self, trade_ids: Sequence[int]) -> dict[int, float | None]:
+        def read() -> dict[int, float | None]:
+            result = {}
+            for trade_id in trade_ids:
+                costs = self._authoritative_trade_costs(trade_id)
+                result[trade_id] = None if costs is None else costs[0]
+            return result
+
+        async with self._lock:
+            return await asyncio.to_thread(self._held, read)
+
+    async def latest_manual_booking(self, symbol: str) -> datetime | None:
+        rows = await self._read(
+            "SELECT o.timestamp FROM orders o JOIN trades t ON t.id = o.trade_id "
+            "WHERE t.pair = ? AND t.strategy_id = 'manual' "
+            "AND o.tag IN ('manual_adopt', 'manual_release') ORDER BY o.timestamp DESC LIMIT 1",
+            (symbol,),
+        )
+        return _moment(rows[0]["timestamp"]) if rows else None
+
+    async def external_booking_rows(self, symbol: str, client_id: str) -> list[tuple[float, float]]:
+        prefix = client_id + ":"
+        rows = await self._read(
+            "SELECT o.amount, o.price FROM orders o JOIN trades t ON t.id = o.trade_id "
+            "WHERE t.pair = ? AND t.strategy_id = 'manual' "
+            "AND (o.client_order_id = ? OR substr(o.client_order_id, 1, ?) = ?)",
+            (symbol, client_id, len(prefix), prefix),
+        )
+        return [(row["amount"], row["price"]) for row in rows]
+
+    async def record_account_order(self, row: Mapping[str, Any]) -> None:
+        await self._write(
+            "INSERT INTO account_order_observations "
+            "(symbol, order_family, venue_order_id, updated_at, payload) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(symbol, order_family, venue_order_id) DO UPDATE SET "
+            "updated_at = excluded.updated_at, payload = excluded.payload "
+            "WHERE excluded.updated_at >= account_order_observations.updated_at",
+            (
+                row["instrument_id"],
+                row["order_family"],
+                row["venue_order_id"],
+                row["updated_at"],
+                json.dumps(row, allow_nan=False),
+            ),
+        )
+
+    async def account_order(self, symbol: str, family: str, order_id: str) -> dict[str, Any] | None:
+        rows = await self._read(
+            "SELECT payload FROM account_order_observations "
+            "WHERE symbol = ? AND order_family = ? AND venue_order_id = ?",
+            (symbol, family, order_id),
+        )
+        return json.loads(rows[0]["payload"]) if rows else None
+
+    async def account_orders(
+        self, symbol: str | None = None, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        where = "" if symbol is None else " WHERE symbol = ?"
+        rows = await self._read(
+            "SELECT payload FROM account_order_observations"
+            + where
+            + " ORDER BY updated_at DESC LIMIT ?",
+            (limit,) if symbol is None else (symbol, limit),
+        )
+        return [json.loads(row["payload"]) for row in rows]
+
+    async def external_manual_fill(self, symbol: str, execution_id: str) -> dict[str, Any] | None:
+        rows = await self._read(
+            "SELECT payload FROM external_manual_fills WHERE symbol = ? AND execution_id = ?",
+            (symbol, execution_id),
+        )
+        return json.loads(rows[0]["payload"]) if rows else None
+
+    async def pending_external_manual_fills(self, symbol: str) -> list[dict[str, Any]]:
+        rows = await self._read(
+            "SELECT payload FROM external_manual_fills WHERE symbol = ? "
+            "AND state IN ('pending', 'unresolved') "
+            "ORDER BY event_at, execution_id",
+            (symbol,),
+        )
+        return [json.loads(row["payload"]) for row in rows]
+
+    async def record_external_manual_fill(self, row: Mapping[str, Any]) -> None:
+        await self._write(
+            "INSERT INTO external_manual_fills (symbol, execution_id, event_at, state, payload) "
+            "VALUES (?, ?, ?, ?, ?) ON CONFLICT(symbol, execution_id) DO UPDATE SET "
+            "state = excluded.state, payload = excluded.payload",
+            (
+                row["instrument_id"],
+                row["execution_id"],
+                row.get("at") or row["collected_at"],
+                row["state"],
+                json.dumps(row, allow_nan=False),
+            ),
+        )
+
+    async def managed_venue_order(self, symbol: str, order_id: str) -> dict[str, Any] | None:
+        rows = await self._read(
+            "SELECT t.strategy_id, o.provenance FROM orders o JOIN trades t ON t.id = o.trade_id "
+            "WHERE t.pair = ? AND o.order_id = ? "
+            "AND o.client_order_id NOT LIKE 'external:%' LIMIT 1",
+            (symbol, order_id),
+        )
+        if not rows:
+            return None
+        return {
+            "owner": rows[0]["strategy_id"],
+            "origin": (json.loads(rows[0]["provenance"] or "{}")).get("origin", "unknown"),
+        }
 
     async def owns_venue_order(self, order_id: str) -> bool:
         """Whether a fill of this venue order is booked in this ledger, under any owner."""
@@ -2475,6 +2605,7 @@ def _order_row_of(order: Order, *, trade_id: int | None) -> dict[str, Any]:
         "is_filled": int(order.is_filled),
         "realized_pnl": float(order.realized_pnl),
         "tag": order.tag,
+        "provenance": json.dumps(order.provenance, allow_nan=False),
     }
 
 
@@ -2498,6 +2629,9 @@ def _order_of(row: sqlite3.Row) -> Order:
         is_filled=bool(row["is_filled"]),
         realized_pnl=row["realized_pnl"],
         tag=row["tag"],
+        provenance=json.loads(row["provenance"])
+        if "provenance" in row.keys() and row["provenance"]
+        else {},
     )
 
 

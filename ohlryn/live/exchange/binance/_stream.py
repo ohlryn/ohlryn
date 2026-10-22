@@ -152,8 +152,13 @@ def _parse_algo_stream_payload(
             if updated is None
             else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
         ),
+        order_family="algo",
+        actual_order_id=str(algo_data.get("ai") or algo_data.get("actualOrderId") or ""),
+        event_at=datetime.fromtimestamp(int(envelope["E"]) / 1000, tz=UTC)
+        if envelope.get("E")
+        else None,
         close_position=algo_data.get("cp") in (True, "true"),
-        conditional_triggered=str(algo_data.get("X")) in {"TRIGGERED", "FINISHED"},
+        conditional_triggered=str(algo_data.get("X")) in {"TRIGGERING", "TRIGGERED", "FINISHED"},
     )
 
 

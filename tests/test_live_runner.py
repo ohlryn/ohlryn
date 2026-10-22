@@ -2902,8 +2902,9 @@ async def test_unowned_venue_orders_are_announced_once_per_change_of_the_list(
     assert await audit() == []
     (first,) = await audit(stop)
     assert first.splitlines() == [
-        "⚠️ The venue lists 1 open order(s) this run does not own. They are left "
-        "untouched -- if one fills, the ledger will not know. "
+        "⚠️ The venue lists 1 open order(s) this run does not own. "
+        "Identified external user orders are tracked as Manual; "
+        "strategy and uncertain orders keep their ownership boundary. "
         "Exposure-increasing orders stay held on PUMP/USDT:USDT until a complete read "
         "confirms their conditional orders are gone.",
         "- PUMP/USDT:USDT STOP_MARKET (conditional) BUY 1234 @ 0.0051 (venue id algo-7)",

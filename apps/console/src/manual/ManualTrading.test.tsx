@@ -85,6 +85,7 @@ const renderAt = (path = '/manual/conn-1') => render(
 describe('ManualTrading', () => {
     beforeEach(() => {
         vi.clearAllMocks();
+        chart.props = null;
         api.getManual.mockResolvedValue(section());
         api.getEntryBlocks.mockResolvedValue([]);
         api.getManualQuote.mockImplementation((_c: unknown, instrument: string) => Promise.resolve(quote(instrument)));
@@ -95,6 +96,25 @@ describe('ManualTrading', () => {
         api.cancelVenueExit.mockResolvedValue({});
         api.adoptResidual.mockResolvedValue({});
         api.setManualExit.mockResolvedValue({});
+    });
+
+    it('shows mixed origins without guessing legacy authorship from its entry tag', async () => {
+        api.getManual.mockResolvedValue(section({holdings:[{...holding,origins:['manual_tab','venue_external']}]}));
+        renderAt();
+        expect(await screen.findByText('Mixed · Manual tab / Exchange external')).toBeInTheDocument();
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+    });
+
+    it('shows original fill sources and unknown fees in closed position history', async () => {
+        api.getManualRisk.mockResolvedValue([]);
+        api.getManualHistory.mockResolvedValue([{position_id:12,instrument_id:holding.instrument_id,side:'long',opened_at:holding.opened_at,closed_at:holding.updated_at,closed_by:'venue_app',max_risk_pct_capital:null,events:0,origins:['manual_tab','venue_external'],realized_pnl:10,fees:null,fills:[{timestamp:holding.updated_at,position_effect:'CLOSE',amount:1,avg_price:110,provenance:{origin:'venue_external'},fees:null}]}]);
+        renderAt();
+        await userEvent.click(await screen.findByRole('tab',{name:/Position History/}));
+        await userEvent.click(await screen.findByText('details'));
+        const dialog=screen.getByRole('dialog');
+        expect(dialog).toHaveTextContent('Mixed · Manual tab / Exchange external');
+        expect(dialog).toHaveTextContent('Unconfirmed');
+        expect(within(dialog).getByRole('region',{name:'Position executions'})).toHaveTextContent('Exchange external');
     });
 
     it('cancels the exact venue TP only after confirmation', async () => {

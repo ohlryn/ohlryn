@@ -22,6 +22,7 @@ def trade_order(order, costs_known):
     return {
         "order_id": order.order_id,
         "client_order_id": order.client_order_id,
+        "provenance": order.provenance or {"origin": "unknown"},
         "pair": order.symbol,
         "side": order.side.name,
         "type": order.order_type.name,

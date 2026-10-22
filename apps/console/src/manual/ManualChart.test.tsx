@@ -40,12 +40,13 @@ describe('ManualChart level editor', () => {
     it('shows grouped actual fill details on flag click, suppresses duplicate entry and restores it when off', () => {
         const state=props();state.clickMode=null;state.holding!.opened_at='1970-01-01T00:01:50Z';
         state.candles=[{time:100,open:100,high:101,low:99,close:100,volume:1}];state.candleSeconds=100;
-        const fills=[{id:'1',position_id:12,instrument_id:state.instrument,at:'1970-01-01T00:01:50Z',effect:'open' as const,side:'long' as const,price:100,quantity:4,realized_pnl:null},{id:'2',position_id:12,instrument_id:state.instrument,at:'1970-01-01T00:02:00Z',effect:'reduce' as const,side:'long' as const,price:105,quantity:1,realized_pnl:5}];
+        const fills=[{id:'1',position_id:12,instrument_id:state.instrument,at:'1970-01-01T00:01:50Z',effect:'open' as const,side:'long' as const,price:100,quantity:4,realized_pnl:null,provenance:{origin:'manual_tab' as const}},{id:'2',position_id:12,instrument_id:state.instrument,at:'1970-01-01T00:02:00Z',effect:'reduce' as const,side:'long' as const,price:105,quantity:1,realized_pnl:5,provenance:{origin:'venue_external' as const}}];
         const view=render(<ManualChart {...state} fills={fills}/>);
         expect(canvas.markers.mock.lastCall?.[0]).toEqual([expect.objectContaining({id:'fill:100',text:'2 fills'})]);
         act(()=>canvas.click?.({point:{y:100},hoveredObjectId:'fill:100'}));
         const detail=view.getByRole('region',{name:'Manual fill details'});
         expect(detail).toHaveTextContent('ENTRY LONG');expect(detail).toHaveTextContent('REDUCE LONG');
+        expect(detail).toHaveTextContent('Manual tab');expect(detail).toHaveTextContent('Exchange external');expect(detail).toHaveTextContent('Fees unconfirmed');
         expect(detail).toHaveTextContent('105.00');expect(detail).toHaveTextContent('Realized PnL +5.00 USDT');
         expect(state.onLevel).not.toHaveBeenCalled();expect(state.onTicket).not.toHaveBeenCalled();
         view.rerender(<ManualChart {...state} fills={null}/>);

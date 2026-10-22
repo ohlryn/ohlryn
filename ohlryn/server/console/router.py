@@ -977,6 +977,56 @@ def create_router(
                     "events": len(history),
                 }
             )
+        ledger_path = runtime.directory / "trades.db"
+        if ledger_path.exists():
+            from ohlryn.application.live.manual_risk import cause_of
+
+            by_id = {row["position_id"]: row for row in closed}
+            for trade, costs in await read_live_trade_snapshot(ledger_path):
+                if trade.strategy_id != "manual" or trade.is_open or trade.exit_date is None:
+                    continue
+                history = by_position.get(trade.id, [])
+                row = by_id.get(
+                    trade.id,
+                    {
+                        "position_id": trade.id,
+                        "instrument_id": trade.pair,
+                        "side": trade.side.name.lower(),
+                        "opened_at": trade.entry_date.isoformat(),
+                        "closed_at": trade.exit_date.isoformat(),
+                        "closed_by": cause_of(trade.orders[-1].tag) if trade.orders else "unknown",
+                        "max_risk_pct_capital": None,
+                        "events": len(history),
+                    },
+                )
+                actual = [
+                    o for o in trade.orders if o.tag not in {"manual_adopt", "manual_release"}
+                ]
+                row.update(
+                    {
+                        "origins": sorted(
+                            {o.provenance.get("origin", "unknown") for o in trade.orders}
+                        ),
+                        "fills": [
+                            {
+                                **o.to_dict(),
+                                "fees": o.fees
+                                if o.provenance.get("fee_status") == "confirmed"
+                                else None,
+                            }
+                            for o in actual
+                        ],
+                        "realized_pnl": trade.pnl,
+                        "fees": costs.commission
+                        if costs.commission is not None
+                        else sum(o.fees for o in actual)
+                        if actual
+                        and all(o.provenance.get("fee_status") == "confirmed" for o in trade.orders)
+                        else None,
+                    }
+                )
+                by_id[trade.id] = row
+            closed = list(by_id.values())
         return sorted(closed, key=lambda row: row["closed_at"], reverse=True)
 
     @router.get("/entry_blocks")

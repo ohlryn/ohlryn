@@ -153,6 +153,7 @@ class Order:
 
     #: Live measurement provenance; None does not certify legacy slippage (even zero).
     reference_price: float | None = None
+    provenance: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not self.order_id:
@@ -161,6 +162,7 @@ class Order:
     def to_dict(self) -> dict[str, Any]:
         return {
             "order_id": self.order_id,
+            **({"provenance": self.provenance} if self.provenance else {}),
             "client_order_id": self.client_order_id,
             "timestamp": self.timestamp.isoformat(),
             "position_effect": self.position_effect.value,
@@ -186,6 +188,7 @@ class Order:
     def from_dict(cls, data: dict[str, Any]) -> Order:
         return cls(
             order_id=data["order_id"],
+            provenance=data.get("provenance") or {},
             client_order_id=data["client_order_id"],
             timestamp=datetime.fromisoformat(data["timestamp"]),
             order_type=OrderType(data.get("order_type", OrderType.MARKET)),

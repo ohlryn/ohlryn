@@ -5,6 +5,8 @@ import type { ManualClosedPosition, ManualExitLevel, ManualHolding, ManualOrder,
 import { getManualHistory, getManualQuote, getManualRisk } from '../services/api';
 import { SOURCE_LABEL, managedExits, visibleExits, base, fmt, netPnl, qty, reduceCloses, sizeLabel, wouldFireNow, type EditedLevel, type Side } from './model';
 import { useVenue } from '../hooks/useVenue';
+import { AccountOrders } from './AccountOrders';
+import { originLabel, originSummary } from './provenance';
 
 export type ManualTab = 'positions' | 'orders' | 'closed' | 'review';
 
@@ -92,7 +94,7 @@ export const ManualTabs = (props: Props) => {
 
     const tabs: [ManualTab, string, number][] = [
         ['positions', 'Positions', section.holdings.length],
-        ['orders', 'Open Orders', orders.length],
+        ['orders', 'Open Orders', orders.length + (section.account_orders ?? []).filter(row => row.owner === 'manual' && row.origin === 'venue_external' && ['new','pending','partially_filled'].includes(row.status)).length],
         ['closed', 'Position History', closed.length],
         ['review', 'Needs Review', section.residuals.length],
     ];
@@ -139,7 +141,7 @@ export const ManualTabs = (props: Props) => {
                                     <RiskCell holding={h} />{' '}
                                     <button type="button" onClick={event => { event.stopPropagation(); setModal({ kind: 'detail', positionId: h.position_id, holding: h }); }} className="ml-1 text-[10px] text-blue-400 hover:text-blue-300">details</button>
                                 </td>
-                                <td className="px-3 py-1.5 text-gray-500">{SOURCE_LABEL[h.source] ?? h.source}</td>
+                                <td className="px-3 py-1.5 text-gray-500">{originSummary(h.origins)}</td>
                                 <td className="px-3 py-1.5 whitespace-nowrap">{new Date(h.opened_at).toLocaleString()}</td>
                                 <td className="px-3 py-1.5 whitespace-nowrap">
                                     <div className="flex gap-1">
@@ -158,6 +160,7 @@ export const ManualTabs = (props: Props) => {
         );
     } else if (tab === 'orders') {
         body = (
+            <>
             <table className="w-full text-left text-xs text-gray-400">
                 <thead className="text-[11px] uppercase text-gray-500 sticky top-0 bg-surface-elevated border-b border-border-subtle">
                     <tr>{['Pair', 'Side', 'Type', 'Price', 'Amount', 'Filled', 'Status', 'TP / SL', 'Placed', ''].map(h => <th key={h} className={th}>{h}</th>)}</tr>
@@ -165,7 +168,7 @@ export const ManualTabs = (props: Props) => {
                 <tbody>
                     {orders.length ? orders.map(order => (
                         <tr key={order.client_order_id} onClick={() => setModal({ kind: 'order', order })} className="border-b border-border-subtle table-row-hover cursor-pointer">
-                            <td className="px-3 py-1.5 text-gray-200">{order.instrument_id}</td>
+                            <td className="px-3 py-1.5 text-gray-200">{order.instrument_id}<div className="text-[10px] text-blue-300">{originLabel(order.origin)}</div></td>
                             <td className={`px-3 py-1.5 font-semibold ${sideCls(order.side)}`}>{order.side.toUpperCase()}</td>
                             <td className="px-3 py-1.5">{order.order_type}</td>
                             <td className="px-3 py-1.5 font-mono">{order.price == null ? 'market' : fmt(order.price, precision(order.instrument_id))}</td>
@@ -183,12 +186,14 @@ export const ManualTabs = (props: Props) => {
                     )) : <tr><td colSpan={10} className="px-4 py-10 text-center text-gray-600 text-sm">No open manual orders</td></tr>}
                 </tbody>
             </table>
+            <AccountOrders orders={section.account_orders ?? []} errors={section.external_tracking_errors ?? {}} />
+            </>
         );
     } else if (tab === 'closed') {
         body = (
             <table className="w-full text-left text-xs text-gray-400">
                 <thead className="text-[11px] uppercase text-gray-500 sticky top-0 bg-surface-elevated border-b border-border-subtle">
-                    <tr>{['Position', 'Pair', 'Side', 'Opened', 'Closed', 'How it closed', 'Max SL Risk', 'Events', ''].map(h => <th key={h} className={th}>{h}</th>)}</tr>
+                    <tr>{['Position', 'Pair', 'Side', 'Source', 'Opened', 'Closed', 'How it closed', 'Max SL Risk', 'Events', ''].map(h => <th key={h} className={th}>{h}</th>)}</tr>
                 </thead>
                 <tbody>
                     {closed.length ? closed.map(row => (
@@ -196,6 +201,7 @@ export const ManualTabs = (props: Props) => {
                             <td className="px-3 py-1.5 font-mono">#{row.position_id}</td>
                             <td className="px-3 py-1.5 text-gray-200">{row.instrument_id}</td>
                             <td className={`px-3 py-1.5 font-semibold ${sideCls(row.side)}`}>{row.side.toUpperCase()}</td>
+                            <td className="px-3 py-1.5 text-blue-300">{originSummary(row.origins)}</td>
                             <td className="px-3 py-1.5 font-mono">{new Date(row.opened_at).toLocaleString()}</td>
                             <td className="px-3 py-1.5 font-mono">{new Date(row.closed_at).toLocaleString()}</td>
                             <td className="px-3 py-1.5">{SOURCE_LABEL[row.closed_by] ?? row.closed_by}</td>
@@ -349,16 +355,24 @@ const ManualModal = ({ modal, setModal, connection, section, precision, onReduce
                         {!cashAccount && cell('Leverage', `${h.leverage}x`)}
                         {cell('Mark', fmt(h.mark_price, digits))}
                         {cell('Take profit', levelsSummary(h, 'tp', digits, onCancelExit))}
+                        {cell('Source', originSummary(h.origins))}
                         {cell('Stop loss', levelsSummary(h, 'sl', digits, onCancelExit))}
                         {cell(cashAccount ? 'PnL (net of fees)' : 'PnL (net of fees, funding)', fmt(netPnl(h)))}
                         {cell('SL risk now', <RiskCell holding={h} />)}
                     </> : row ? <>
+                        {cell('Source', originSummary(row.origins))}
+                        {cell('Realized PnL (before fees)', fmt(row.realized_pnl))}
+                        {cell('Fees', row.fees == null ? 'Unconfirmed' : fmt(row.fees))}
                         {cell('Opened', new Date(row.opened_at).toLocaleString())}
                         {cell('Closed', new Date(row.closed_at).toLocaleString())}
                         {cell('How it closed', SOURCE_LABEL[row.closed_by] ?? row.closed_by)}
                         {cell('Max SL risk', row.max_risk_pct_capital == null ? '—' : `${(row.max_risk_pct_capital * 100).toFixed(2)}%`)}
                     </> : null}
                 </div>
+                {row?.fills && <section aria-label="Position executions" className="text-xs text-gray-400 space-y-2">
+                    <h3 className="font-semibold text-gray-300">Executions</h3>
+                    {row.fills.map((fill,index)=><div key={index} className="flex gap-3 flex-wrap border-b border-border-subtle pb-1"><span className="text-blue-300">{originLabel(fill.provenance?.origin)}</span><span>{fill.position_effect} · {qty(fill.amount)} @ {fmt(fill.avg_price,digits)}</span><span>{new Date(fill.timestamp).toLocaleString()}</span></div>)}
+                </section>}
                 <div>
                     <h3 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-2">Events &amp; SL risk</h3>
                     <div className="rounded-lg border border-border-subtle overflow-x-auto">
@@ -377,6 +391,7 @@ const ManualModal = ({ modal, setModal, connection, section, precision, onReduce
                     {cell('Price', order.price == null ? 'market' : fmt(order.price, precision(order.instrument_id)))}
                     {cell('Amount', qty(order.amount))}
                     {cell('Filled', qty(order.filled))}
+                    {cell('Original source', originLabel(order.origin))}
                     {cell('Placed', new Date(order.created_at).toLocaleString())}
                 </div>
                 <div className="text-xs text-gray-500">Its TP/SL rest once it fills; the risk history starts when it becomes a position.</div>

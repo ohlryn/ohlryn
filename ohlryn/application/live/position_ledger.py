@@ -209,6 +209,7 @@ class LivePositionLedger:
         terminal: bool = False,
         entry_capital: EntryCapital | None = None,
         reference_price: float | None = None,
+        provenance: dict[str, Any] | None = None,
     ) -> Trade | None:
         """Apply one venue fill to the strategy that asked for it.
 
@@ -294,6 +295,7 @@ class LivePositionLedger:
                     tag=tag,
                     reference_price=reference_price,
                     multiplier=multiplier,
+                    provenance=provenance,
                 )
             )
             trade.slippage = trade.orders[0].slippage
@@ -359,6 +361,7 @@ class LivePositionLedger:
                 tag=tag,
                 reference_price=reference_price,
                 multiplier=held.multiplier,
+                provenance=provenance,
             )
         )
         if effect is PositionEffect.CLOSE:
@@ -483,6 +486,10 @@ class LivePositionLedger:
         cumulative_quote: float,
         at: datetime,
         leverage: int = 1,
+        execution_id: str | None = None,
+        provenance: dict[str, Any] | None = None,
+        fees: float = 0.0,
+        order_type: OrderType = OrderType.MARKET,
     ) -> float:
         """Book what a venue order placed outside Ohlryn has filled and is not yet booked.
 
@@ -493,6 +500,8 @@ class LivePositionLedger:
         """
 
         client_order_id = external_client_id(order_id)
+        if execution_id is not None:
+            client_order_id += ":fill:" + execution_id
         booked, booked_quote = await self._booked(pair, client_order_id)
         delta = quantity_difference(cumulative_quantity, booked)
         if delta <= NET_TOLERANCE:
@@ -509,6 +518,9 @@ class LivePositionLedger:
             tag="manual_external",
             leverage=leverage,
             order_id=order_id,
+            provenance=provenance,
+            fees=fees * delta / cumulative_quantity,
+            order_type=order_type,
         )
         return delta
 
@@ -518,15 +530,10 @@ class LivePositionLedger:
         return (await self._booked(pair, external_client_id(order_id)))[0]
 
     async def _booked(self, pair: str, client_order_id: str) -> tuple[float, float]:
-        quantity = quote = 0.0
-        for trade in await self._store.get_trades(pair=pair, strategy_id=MANUAL_OWNER):
-            for order in trade.orders:
-                if order.client_order_id == client_order_id or order.client_order_id.startswith(
-                    client_order_id + ":"
-                ):
-                    quantity = quantity_total((quantity, order.amount))
-                    quote += order.amount * order.price
-        return quantity, quote
+        rows = await self._store.external_booking_rows(pair, client_order_id)
+        return quantity_total(amount for amount, _ in rows), sum(
+            amount * price for amount, price in rows
+        )
 
     async def _book_signed(
         self,
@@ -540,6 +547,9 @@ class LivePositionLedger:
         leverage: int,
         order_id: str = "",
         owner: str = MANUAL_OWNER,
+        provenance: dict[str, Any] | None = None,
+        fees: float = 0.0,
+        order_type: OrderType = OrderType.MARKET,
     ) -> Trade:
         """Book a signed quantity to ``owner``'s holding as the account would hold it.
 
@@ -549,17 +559,42 @@ class LivePositionLedger:
 
         side = OrderSide.BUY if quantity > 0 else OrderSide.SELL
         remaining = abs(quantity)
+        total = remaining
         held = self.position(pair, owner)
         if held is not None and (held.side is PositionSide.LONG) != (quantity > 0):
             taken = min(remaining, held.current_amount)
             await self._book(
-                pair, side, taken, price, at, client_order_id, tag, leverage, order_id, owner
+                pair,
+                side,
+                taken,
+                price,
+                at,
+                client_order_id,
+                tag,
+                leverage,
+                order_id,
+                owner,
+                provenance=provenance,
+                fees=fees * taken / total,
+                order_type=order_type,
             )
             remaining = quantity_difference(remaining, taken)
             client_order_id += ":rest"
         if remaining > NET_TOLERANCE:
             await self._book(
-                pair, side, remaining, price, at, client_order_id, tag, leverage, order_id, owner
+                pair,
+                side,
+                remaining,
+                price,
+                at,
+                client_order_id,
+                tag,
+                leverage,
+                order_id,
+                owner,
+                provenance=provenance,
+                fees=fees * remaining / total,
+                order_type=order_type,
             )
         trade = self.position(pair, owner)
         if trade is None:
@@ -603,6 +638,10 @@ class LivePositionLedger:
         leverage: int,
         order_id: str = "",
         owner: str = MANUAL_OWNER,
+        *,
+        provenance: dict[str, Any] | None = None,
+        fees: float = 0.0,
+        order_type: OrderType = OrderType.MARKET,
     ) -> Trade | None:
         previous_last_fill = self._last_fill.get(pair)
         trade = await self.apply_fill(
@@ -616,6 +655,9 @@ class LivePositionLedger:
             client_order_id=client_order_id,
             leverage=leverage,
             tag=tag,
+            provenance=provenance,
+            fees=fees,
+            order_type=order_type,
         )
         # A booking is not a fill: no venue position endpoint is catching up
         # with it, so a gap seen right after one is not excused as lag.
@@ -792,6 +834,7 @@ def _order(
     tag: str | None,
     reference_price: float | None,
     multiplier: float,
+    provenance: dict[str, Any] | None = None,
 ) -> Order:
     if reference_price is not None and not all(
         math.isfinite(value) and value > 0
@@ -813,6 +856,7 @@ def _order(
         fees=fees,
         tag=tag,
         reference_price=reference_price,
+        provenance=dict(provenance or {}),
         slippage=(
             abs(price - reference_price) * quantity * multiplier
             if reference_price is not None
@@ -880,6 +924,7 @@ class LedgerFedSink:
         await self._ledger.apply_fill(
             pair=event.symbol,
             strategy_id=event.strategy_id,
+            provenance={"origin": "manual_tab"} if event.strategy_id == MANUAL_OWNER else {},
             side=event.side,
             quantity=event.fill_quantity,
             price=event.fill_price,

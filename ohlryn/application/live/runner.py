@@ -600,6 +600,10 @@ class LiveApplication:
         # symbol, and when. What the operator screen measures a difference
         # against; never what an order is sized from.
         self._cost_ledger: LiveCostLedger | None = None
+        self._external_account_orders: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._external_manual_instruments: set[str] = set()
+        self._external_tracking_symbols: set[str] = set()
+        self._external_tracking_errors: dict[str, str] = {}
         self._manual_exits: ManualExits | None = None
         # Instruments the operator keeps an eye on, held or not, per bot account.
         self._manual_watchlist: list[str] = []
@@ -931,6 +935,10 @@ class LiveApplication:
             ledger = LivePositionLedger(store)
             await ledger.restore()
             self._ledger = ledger
+            for row in await store.account_orders():
+                self._external_account_orders[
+                    (row["instrument_id"], row["order_family"], row["venue_order_id"])
+                ] = row
             self._entry_blocks = EntryBlocks(runtime.directory / "trades.db", self._clock.now)
             await self._entry_blocks.load()
 
@@ -1153,6 +1161,10 @@ class LiveApplication:
             # one moment where the two can be compared before anything acts.
             async with _venue_phase("reading the positions already open"):
                 observed = await venue.get_positions()
+            await self._bind_external_order_symbols([position.symbol for position in observed])
+            await self._collect_external_manual(
+                coordinator, ledger, observed, tuple(self._listed_external_orders.values())
+            )
             await self._reconcile_positions(coordinator, ledger, observed)
             self._report_undeclared_owners(coordinator, ledger, startup=True)
             # The full reconciliation just done is what the stream's socket is
@@ -1170,7 +1182,13 @@ class LiveApplication:
             costs = LiveCostLedger(
                 store,
                 venue,
-                symbols=instruments,
+                symbols=sorted(
+                    {
+                        *instruments,
+                        *self._external_manual_instruments,
+                        *(trade.pair for trade in ledger.manual_positions()),
+                    }
+                ),
                 funding=self._composition.declarations.margin_supported,
             )
             self._cost_ledger = costs
@@ -1715,7 +1733,11 @@ class LiveApplication:
 
         residual = ledger.external_residual(symbol, position)
         store = self._trade_store
-        if abs(residual) <= NET_TOLERANCE or store is None:
+        if (
+            abs(residual) <= NET_TOLERANCE
+            or store is None
+            or symbol in self._external_tracking_symbols
+        ):
             return False
         if _fills_unsettled(coordinator, ledger, symbol, now) is not None:
             # A strategy fill the ledger has not caught up with -- a market order
@@ -1960,6 +1982,7 @@ class LiveApplication:
         saved = await store.get_kv_by_prefix(_MANUAL_INSTRUMENT_PREFIX)
         symbols = {key.removeprefix(_MANUAL_INSTRUMENT_PREFIX) for key in saved}
         symbols.update(trade.pair for trade in ledger.manual_positions())
+        self._external_manual_instruments.update(symbols)
         if symbols:
             try:
                 instrument_symbols.add(sorted(symbols), venue.clean_symbol)
@@ -2215,7 +2238,8 @@ class LiveApplication:
             shown.append(f"... and {len(lines) - len(shown)} more")
         await self._alert(
             f"⚠️ The venue lists {len(lines)} {UNOWNED_VENUE_ORDERS_MARK}. "
-            "They are left untouched -- if one fills, the ledger will not know."
+            "Identified external user orders are tracked as Manual; "
+            "strategy and uncertain orders keep their ownership boundary."
             + held_note
             + "\n"
             + "\n".join(f"- {line}" for line in shown)
@@ -2523,6 +2547,9 @@ class LiveApplication:
         observed_orders = (
             list(await venue.get_open_orders(retry_rate_limit=False)) if orders else None
         )
+        await self._collect_external_manual(
+            coordinator, ledger, observed_positions, observed_orders
+        )
         await self._reconcile_positions(coordinator, ledger, observed_positions, advisory=advisory)
         if observed_orders is not None:
             unlisted = self._remember_external_orders(
@@ -2531,6 +2558,106 @@ class LiveApplication:
             await self._confirm_conditionals_gone(coordinator, unlisted)
             await self._announce_external_orders()
         self._report_undeclared_owners(coordinator, ledger)
+
+    async def _bind_external_order_symbols(self, symbols: Sequence[str]) -> None:
+        """Bind catalog aliases for observed instruments without changing venue settings."""
+        venue = self._composition.venue
+        unknown = {
+            symbol for symbol in symbols if self._instrument_symbols.canonical(symbol) == symbol
+        }
+        if not unknown:
+            return
+        try:
+            catalog = venue.get_instrument_catalog()
+        except (AttributeError, UnsupportedOperation):
+            return
+        added = [entry.instrument_id for entry in catalog.entries if entry.venue_symbol in unknown]
+        if added:
+            self._external_manual_instruments.update(added)
+            self._instrument_symbols.add(added, venue.clean_symbol)
+            if self._trade_store is not None:
+                await self._trade_store.set_kv_many(
+                    {_MANUAL_INSTRUMENT_PREFIX + symbol: True for symbol in added}
+                )
+            if self._cost_ledger is not None:
+                self._cost_ledger.add_symbols(added)
+
+    async def _collect_external_manual(
+        self,
+        coordinator: LiveExecutionCoordinator,
+        ledger: LivePositionLedger,
+        positions: Sequence[ExchangePosition],
+        orders: Sequence[ExchangeOrder] | None,
+    ) -> None:
+        from ohlryn.application.live.external_manual_orders import (
+            observe_account_order,
+            sync_external_manual_orders,
+        )
+
+        store, venue = self._trade_store, self._composition.venue
+        if store is None or not callable(getattr(venue, "get_account_order_history", None)):
+            return
+        symbols = {trade.pair for trade in ledger.positions()}
+        symbols.update(self._manual_watchlist)
+        symbols.update(self._external_manual_instruments)
+        symbols.update(
+            instrument
+            for strategy in self._composition.strategies
+            for instrument in getattr(strategy, "instrument_ids", ())
+        )
+        symbols.update(row["instrument_id"] for row in self._external_account_orders.values())
+        symbols.update(self._instrument_symbols.canonical(p.symbol) for p in positions)
+        symbols.update(self._instrument_symbols.canonical(o.symbol) for o in orders or ())
+        for order in orders or ():
+            symbol = self._instrument_symbols.canonical(order.symbol)
+            row = await observe_account_order(
+                store, ledger, coordinator, order, symbol, path="rest"
+            )
+            self._external_account_orders[(symbol, order.order_family, order.order_id)] = row
+        for symbol in sorted(symbols):
+            position = next(
+                (p for p in positions if self._instrument_symbols.canonical(p.symbol) == symbol),
+                None,
+            )
+            try:
+                rows = await sync_external_manual_orders(
+                    store,
+                    ledger,
+                    venue,
+                    coordinator,
+                    symbol,
+                    self._clock.now(),
+                    leverage=self._bound_leverage(symbol),
+                    residual=ledger.external_residual(symbol, position),
+                )
+            except UnsupportedOperation:
+                continue
+            except Exception:
+                self._external_tracking_symbols.add(symbol)
+                self._external_tracking_errors[symbol] = "history_incomplete"
+                logger.warning(
+                    "%s: external Manual history incomplete; cursor retained", symbol, exc_info=True
+                )
+                continue
+            self._external_tracking_symbols.add(symbol)
+            cursor = await store.get_kv("external_manual_cursor:" + symbol) or {}
+            if cursor.get("initialized") and not cursor.get("error"):
+                self._external_tracking_errors.pop(symbol, None)
+            else:
+                self._external_tracking_errors[symbol] = cursor.get("error", "bootstrap_unverified")
+            for row in rows:
+                self._external_account_orders[
+                    (symbol, row["order_family"], row["venue_order_id"])
+                ] = row
+        # The durable store keeps history; the observation cache serves the
+        # bounded current API page rather than growing for the run's lifetime.
+        self._external_account_orders = dict(
+            sorted(
+                self._external_account_orders.items(),
+                key=lambda item: item[1]["updated_at"],
+                reverse=True,
+            )[:200]
+        )
 
     # ---- the schedule ----------------------------------------------------
 
@@ -2816,6 +2943,24 @@ class LiveApplication:
 
         async def run(now: datetime, payloads: tuple[Any, ...]) -> None:
             await apply(update)
+            if (
+                self._trade_store is not None
+                and self._ledger is not None
+                and self._coordinator is not None
+            ):
+                from ohlryn.application.live.external_manual_orders import observe_account_order
+
+                await self._bind_external_order_symbols([update.symbol])
+                symbol = self._instrument_symbols.canonical(update.symbol)
+                row = await observe_account_order(
+                    self._trade_store,
+                    self._ledger,
+                    self._coordinator,
+                    update,
+                    symbol,
+                    path="ws",
+                )
+                self._external_account_orders[(symbol, update.order_family, update.order_id)] = row
 
         self._scheduler.post(
             ("order-update", self._order_update_sequence),
@@ -3655,6 +3800,15 @@ class LiveApplication:
             [] if self._order_binding is None else list(self._order_binding.subscriptions)
         )
         monitoring = await self._market.read()
+        if self._trade_store is not None and manual["holdings"]:
+            confirmed = await self._trade_store.confirmed_commissions(
+                [row["position_id"] for row in manual["holdings"]]
+            )
+            for row in manual["holdings"]:
+                fees = confirmed.get(row["position_id"])
+                if fees is not None:
+                    row["fees"] = fees
+                    row["fees_confirmed"] = True
         return {
             "strategies": strategies,
             "streams": {
@@ -3704,8 +3858,15 @@ class LiveApplication:
                         else None
                     ),
                     "fees": trade.fees,
+                    "fees_confirmed": bool(trade.orders)
+                    and all(
+                        order.provenance.get("fee_status") == "confirmed" for order in trade.orders
+                    ),
                     "funding_fee": trade.funding_fee,
                     "source": cause_of(trade.get_custom_data("enter_tag")),
+                    "origins": sorted(
+                        {order.provenance.get("origin", "unknown") for order in trade.orders}
+                    ),
                     "opened_at": trade.entry_date.isoformat(),
                     "updated_at": max(order.timestamp for order in trade.orders).isoformat()
                     if trade.orders
@@ -3734,6 +3895,7 @@ class LiveApplication:
                 continue
             orders.append(
                 {
+                    "origin": "manual_tab",
                     "client_order_id": order.client_order_id,
                     "instrument_id": order.symbol,
                     "side": order.side.value.lower(),
@@ -3792,6 +3954,10 @@ class LiveApplication:
             },
             "holdings": holdings,
             "orders": orders,
+            "account_orders": sorted(
+                self._external_account_orders.values(), key=lambda r: r["updated_at"], reverse=True
+            )[:200],
+            "external_tracking_errors": dict(self._external_tracking_errors),
             "residuals": residuals,
             "watchlist": list(self._manual_watchlist),
         }
@@ -5134,6 +5300,28 @@ class LiveApplication:
                 for known in exits.coordinator.orders(symbol)
             ):
                 raise ControlRejection("venue_exit_is_managed")
+
+            async def audit(status: str) -> None:
+                if self._trade_store is not None:
+                    from ohlryn.application.live.external_manual_orders import (
+                        record_manual_order_action,
+                    )
+
+                    row = await record_manual_order_action(
+                        self._trade_store,
+                        context.ledger,
+                        exits.coordinator,
+                        target,
+                        symbol,
+                        request_id=request["request_id"],
+                        at=context.now,
+                        status=status,
+                    )
+                    self._external_account_orders[
+                        (symbol, target.order_family, target.order_id)
+                    ] = row
+
+            await audit("attempted")
             try:
                 try:
                     await venue.cancel_algo_order(symbol=symbol, algo_id=target.order_id)
@@ -5148,6 +5336,7 @@ class LiveApplication:
                 logger.warning(
                     "could not confirm the selected venue exit cancellation", exc_info=True
                 )
+                await audit("uncertain")
                 return "uncertain", {
                     "outcomes": [
                         {
@@ -5168,6 +5357,7 @@ class LiveApplication:
                     if key[0] == symbol and key[2] == target.order_id:
                         cache.pop(key)
             self._sync_external_exits()
+            await audit("completed")
             self._cancelled += 1
             return "completed", {"venue_order_id": target.order_id}
 

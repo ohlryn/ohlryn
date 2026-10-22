@@ -236,8 +236,8 @@ export function estimatedLiquidation(side: Side, entry: number, quantity: number
  * Unrealized PnL after what the holding has cost so far. Fees and funding
  * follow the cost ledger's sign: positive was paid, negative received.
  */
-export const netPnl = (holding: Pick<ManualHolding, 'unrealized_pnl' | 'fees' | 'funding_fee'>): number | null =>
-    holding.unrealized_pnl == null ? null : holding.unrealized_pnl - holding.fees - holding.funding_fee;
+export const netPnl = (holding: Pick<ManualHolding, 'unrealized_pnl' | 'fees' | 'funding_fee' | 'fees_confirmed'>): number | null =>
+    holding.unrealized_pnl == null || holding.fees_confirmed === false ? null : holding.unrealized_pnl - holding.fees - holding.funding_fee;
 
 /** The margin the bot keeps over a venue's minimum order value (`decrease_sizing.NOTIONAL_HEADROOM`). */
 export const NOTIONAL_HEADROOM = 1.1;

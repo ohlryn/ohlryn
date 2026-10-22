@@ -207,6 +207,10 @@ class ExchangeOrder:
     #: order rebuilt from its fills, or one whose conditional parent could not
     #: be read. Nothing is decided from such an order's authorship.
     authorship_known: bool = True
+    order_family: str = "ordinary"
+    parent_order_id: str = ""
+    actual_order_id: str = ""
+    event_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -253,6 +257,19 @@ class ExchangeExecution:
     realized_pnl: float | None
     side: OrderSide
     is_maker: bool
+    executed_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AccountOrderHistory:
+    """Complete pages for a bounded read, including conditional identities.
+
+    Executions carry actual execution times, not an order's last update time.
+    A connector raises when pages/parents cannot be completely collected.
+    """
+
+    orders: tuple[ExchangeOrder, ...]
+    executions: tuple[ExchangeExecution, ...]
 
 
 @dataclass(frozen=True, slots=True)

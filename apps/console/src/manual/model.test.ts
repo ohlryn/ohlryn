@@ -219,3 +219,9 @@ describe('reduceCloses', () => {
         expect(reduceCloses(1, 2, null, null, 20)).toBe(false);
     });
 });
+
+
+it('does not report net PnL when venue fees are unconfirmed',()=>{
+    expect(netPnl({unrealized_pnl:10,fees:0,funding_fee:0,fees_confirmed:false})).toBeNull();
+    expect(netPnl({unrealized_pnl:10,fees:1,funding_fee:0,fees_confirmed:true})).toBe(9);
+});

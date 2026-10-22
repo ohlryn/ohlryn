@@ -86,6 +86,7 @@ from ohlryn.live.models import (
     AccountBalance,
     AccountCashFlow,
     AccountCashFlowKind,
+    AccountOrderHistory,
     ExchangeExecution,
     ExchangeOrder,
     ExchangePosition,
@@ -196,7 +197,17 @@ _TRIGGER_PRICE_ALGO_ORDER_TYPES: Final = frozenset({"stop_market", "take_profit_
 _ALGO_ORDER_TYPES: Final = _TRIGGER_PRICE_ALGO_ORDER_TYPES | {"trailing_stop_market"}
 _CLIENT_ORDER_ID_PATTERN: Final = re.compile(r"^[.A-Za-z0-9_:/-]{1,36}$")
 _KNOWN_ALGO_STATUSES: Final = frozenset(
-    {"NEW", "WORKING", "TRIGGERED", "FINISHED", "CANCELED", "CANCELLED", "EXPIRED", "REJECTED"}
+    {
+        "NEW",
+        "WORKING",
+        "TRIGGERING",
+        "TRIGGERED",
+        "FINISHED",
+        "CANCELED",
+        "CANCELLED",
+        "EXPIRED",
+        "REJECTED",
+    }
 )
 
 
@@ -282,8 +293,10 @@ def _parse_algo_order(row: Mapping[str, Any]) -> ExchangeOrder:
             if updated is None
             else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
         ),
+        order_family="algo",
+        actual_order_id=str(row.get("actualOrderId") or ""),
         close_position=row.get("closePosition") in (True, "true"),
-        conditional_triggered=str(row.get("algoStatus")) in {"TRIGGERED", "FINISHED"},
+        conditional_triggered=str(row.get("algoStatus")) in {"TRIGGERING", "TRIGGERED", "FINISHED"},
     )
 
 
@@ -1930,6 +1943,153 @@ class BinanceFuturesClient(IExchange):
             for order in result_by_id.values()
         ]
 
+    async def _account_order_pages(
+        self,
+        endpoint: str,
+        symbol: str,
+        start: datetime,
+        end: datetime,
+        *,
+        cursor_field: str,
+        id_field: str,
+    ) -> list[Mapping[str, Any]]:
+        result: dict[str, Mapping[str, Any]] = {}
+        for begin, finish in self._query_windows(start, end):
+            cursor = 1
+            while True:
+                rows = await self._request_async(
+                    "GET",
+                    endpoint,
+                    signed=True,
+                    retry_rate_limit=False,
+                    low_priority=True,
+                    params={
+                        "symbol": symbol,
+                        "startTime": begin,
+                        "endTime": finish,
+                        "limit": 1000,
+                        cursor_field: cursor,
+                    },
+                )
+                for row in rows:
+                    result[str(row[id_field])] = row
+                if len(rows) < 1000:
+                    break
+                advanced = max(int(row[id_field]) for row in rows) + 1
+                if advanced <= cursor:
+                    raise ValueError(f"binance {endpoint} history cannot advance")
+                cursor = advanced
+        return list(result.values())
+
+    async def get_account_order_history(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+    ) -> AccountOrderHistory:
+        """Complete ordinary/algo identities and actual executions in a window.
+
+        Execution pages drive accounting, including fills of orders created
+        before the window. Unknown identities remain unknown; they are never
+        inferred from the net account position. Existing get_orders semantics
+        stay available to connectors without this collector.
+        """
+        clean = self.clean_symbol(symbol)
+        executions: dict[str, ExchangeExecution] = {}
+        ordinary: dict[str, ExchangeOrder] = {}
+        for begin, finish in self._query_windows(start_date, end_date):
+            assert begin is not None and finish is not None
+            for fill in await self.get_executions_window(
+                symbol,
+                datetime.fromtimestamp(begin / 1000, tz=UTC),
+                datetime.fromtimestamp(finish / 1000, tz=UTC),
+            ):
+                executions[fill.execution_id] = fill
+        try:
+            rows = await self._account_order_pages(
+                "/fapi/v1/allOrders",
+                clean,
+                start_date,
+                end_date,
+                cursor_field="orderId",
+                id_field="orderId",
+            )
+        except BinanceAPIError as exc:
+            if exc.code != _UNKNOWN_ERROR:
+                raise
+            rows = []
+        ordinary.update((str(row["orderId"]), self._parse_rest_order(row)) for row in rows)
+        for order_id in {fill.order_id for fill in executions.values()} - ordinary.keys():
+            # A long-resting LIMIT can fill today and be absent from allOrders'
+            # creation-time window. Query its original author/type explicitly.
+            raw = await self._request_async(
+                "GET",
+                "/fapi/v1/order",
+                params={"symbol": clean, "orderId": order_id},
+                signed=True,
+                retry_rate_limit=False,
+                low_priority=True,
+            )
+            ordinary[order_id] = self._parse_rest_order(raw)
+        cache = getattr(self, "_manual_algo_history", {})
+        known = cache.get(clean)
+        algo_rows = await self._account_order_pages(
+            "/fapi/v1/allAlgoOrders",
+            clean,
+            end_date - timedelta(days=90) if known is None else start_date,
+            end_date,
+            cursor_field="algoId",
+            id_field="algoId",
+        )
+        algo_by_id = {} if known is None else dict(known)
+        refreshed = {str(row["algoId"]) for row in algo_rows}
+        if known is not None:
+            for algo_id, row in known.items():
+                if algo_id not in refreshed and row.get("algoStatus") in {
+                    "NEW",
+                    "WORKING",
+                    "TRIGGERING",
+                    "TRIGGERED",
+                }:
+                    current = await self._request_async(
+                        "GET",
+                        "/fapi/v1/algoOrder",
+                        params={"symbol": clean, "algoId": algo_id},
+                        signed=True,
+                        retry_rate_limit=False,
+                        low_priority=True,
+                    )
+                    algo_rows.append(current)
+        algo_by_id.update((str(row["algoId"]), row) for row in algo_rows)
+        cache[clean] = algo_by_id
+        self._manual_algo_history = cache
+        parents = {
+            str(row["actualOrderId"]): row
+            for row in algo_by_id.values()
+            if row.get("actualOrderId") not in (None, "", 0, "0")
+        }
+        for order_id, parent in parents.items():
+            if order_id in ordinary:
+                ordinary[order_id] = replace(
+                    ordinary[order_id],
+                    parent_order_id=str(parent["algoId"]),
+                    parent_client_order_id=str(parent.get("clientAlgoId") or ""),
+                    authorship_known=bool(parent.get("clientAlgoId")),
+                )
+        # Full executions for each touched order establish a cumulative legacy
+        # watermark even if its earliest partial predates this read window.
+        for order_id in {fill.order_id for fill in executions.values()}:
+            full = await self.get_executions(symbol, order_id)
+            if quantity_total(fill.amount for fill in full) + 1e-9 < ordinary[order_id].exec_qty:
+                raise ValueError(f"binance execution history incomplete for {clean}:{order_id}")
+            for fill in full:
+                if fill.executed_at is not None and fill.executed_at <= end_date:
+                    executions[fill.execution_id] = fill
+        return AccountOrderHistory(
+            tuple(ordinary.values()) + tuple(_parse_algo_order(row) for row in algo_by_id.values()),
+            tuple(executions.values()),
+        )
+
     async def _fired_algo_parents(
         self, clean_symbol: str, start_ms: int | None, end_ms: int | None
     ) -> dict[str, str] | None:
@@ -2046,6 +2206,7 @@ class BinanceFuturesClient(IExchange):
             realized_pnl=float(t["realizedPnl"]),
             side=OrderSide(t["side"]),
             is_maker=t["maker"],
+            executed_at=datetime.fromtimestamp(int(t["time"]) / 1000, tz=UTC),
         )
 
     async def _order_user_trades(

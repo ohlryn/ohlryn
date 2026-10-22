@@ -3808,3 +3808,41 @@ async def test_manual_fills_keep_partial_execution_identity_and_report_missing_v
     assert [row["price"] for row in result["fills"]] == [100, 101]
     assert len({row["id"] for row in result["fills"]}) == 2
     assert result["omitted"] == 1
+
+
+async def test_manual_history_uses_durable_fills_even_when_risk_events_were_not_written(runtime):
+    from datetime import timedelta
+
+    from _control_fixtures import NOW, PAIR
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+    from ohlryn.live import OrderSide
+
+    path, root, _ = runtime
+    store = SqliteTradeStore(root / "trades.db")
+    ledger = LivePositionLedger(store)
+    try:
+        for index, side, price in [(1, OrderSide.BUY, 100), (2, OrderSide.SELL, 110)]:
+            await ledger.attribute_external(
+                PAIR,
+                order_id=str(index),
+                execution_id=str(index),
+                side=side,
+                cumulative_quantity=0.2,
+                cumulative_quote=0.2 * price,
+                at=NOW - timedelta(minutes=3 - index),
+                provenance={
+                    "origin": "venue_external",
+                    "execution_id": str(index),
+                    "fee_status": "unknown",
+                },
+            )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        history = (await client.get("/api/v1/console/manual/history")).json()
+    assert len(history) == 1
+    assert history[0]["origins"] == ["venue_external"]
+    assert [o["provenance"]["origin"] for o in history[0]["fills"]] == ["venue_external"] * 2
+    assert history[0]["realized_pnl"] == pytest.approx(2)
+    assert history[0]["fees"] is None

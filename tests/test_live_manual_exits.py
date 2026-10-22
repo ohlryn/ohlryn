@@ -1166,6 +1166,17 @@ async def test_operator_can_cancel_one_external_tp_without_adopting_it(tmp_path)
         target.cancel_algo_order.assert_awaited_once_with(symbol=PAIR, algo_id="external-tp")
         assert coordinator.get_order("venue-app") is None
         assert app._manual_exits.observation(PAIR) == []
+        observed = await store.account_order(PAIR, external.order_family, external.order_id)
+        assert observed["origin"] == "venue_external"
+        assert observed["actions"] == [
+            {
+                "request_id": "cancel-external",
+                "action": "cancel",
+                "via": "manual_tab",
+                "at": NOW.isoformat(),
+                "status": "completed",
+            }
+        ]
     finally:
         store.close()
 

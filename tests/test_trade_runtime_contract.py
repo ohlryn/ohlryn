@@ -14,6 +14,35 @@ from ohlryn.models.trade import (
 )
 
 
+@pytest.mark.parametrize(
+    "provenance", [{}, {"origin": "unknown"}, {"origin": "venue_external", "execution_id": "42"}]
+)
+def test_order_provenance_round_trip_preserves_legacy_shape(provenance):
+    order = Order(
+        order_id="o1",
+        client_order_id="c1",
+        timestamp=datetime(2024, 1, 1),
+        order_type=OrderType.MARKET,
+        position_effect=PositionEffect.OPEN,
+        symbol="BTC/USDT",
+        side=PositionSide.LONG,
+        price=100,
+        avg_price=100,
+        amount=1,
+        stake_amount=100,
+        provenance=provenance,
+    )
+    payload = order.to_dict()
+    assert ("provenance" in payload) is bool(provenance)
+    assert Order.from_dict(payload) == order
+
+    from ohlryn.backtest.engine.checkpoint import _decode, _encode
+
+    checkpoint_value = _encode(order)
+    assert ("provenance" in checkpoint_value["fields"]) is bool(provenance)
+    assert _decode(checkpoint_value) == order
+
+
 def test_trade_add_order_updates_weighted_position_and_partial_reduce_pnl():
     trade = Trade(
         pair="BTC/USDT",

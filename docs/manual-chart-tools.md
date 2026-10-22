@@ -37,6 +37,27 @@ Python threads cannot be forcibly killed, so cancellation stops future pages,
 discards results and holds the calculation slot until the bounded worker exits.
 These are application budgets, not a process RSS or hard wall-clock guarantee.
 
+## Order and fill provenance
+
+Binance external user orders (ordinary LIMIT/MARKET and algo TP/SL) are tracked as
+Manual activity without being adopted by the execution coordinator. Strategy
+identities and venue liquidations/ADL keep their separate owners. Actual trade
+IDs drive fills, including partials and round trips with zero net change;
+position residuals alone never create fills.
+
+Manual API order/fill metadata distinguishes `manual_tab`, `venue_external`,
+`venue_system` and legacy `unknown`. Holdings expose all their `origins`; mixed
+sources remain visible. A subsequent Manual-tab cancellation records its route,
+time and result separately from the original source. Chart fill details and
+Position History retain per-fill source. Missing fees are unconfirmed, not zero.
+
+The activity snapshot contains up to 200 recently updated order observations;
+the durable ledger retains their executions. Collection uses configured, saved,
+currently observed and streamed instruments. Binance retention and complete
+parent/identity evidence bound backfill; unresolved evidence retains its cursor
+and appears as pending attribution. This does not promise recovery of every
+historical account trade or change the entry hold for conflicting account exits.
+
 ## Local verification without a venue or account
 
 Run a separate read-only fixture backend:

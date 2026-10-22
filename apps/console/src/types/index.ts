@@ -433,7 +433,48 @@ export interface ManualRiskNow {
 }
 
 /** The operator's own holding on one instrument, beside the strategies and never one of them. */
+export type OrderOrigin = 'manual_tab' | 'venue_external' | 'venue_system' | 'unknown';
+export interface OrderProvenance {
+    origin?: OrderOrigin;
+    execution_id?: string;
+    venue_client_order_id?: string;
+    parent_order_id?: string;
+    parent_client_order_id?: string;
+    collection_path?: string;
+    exchange_at?: string | null;
+    fee_status?: string;
+    commission?: number;
+    commission_asset?: string;
+}
+export interface AccountOrderObservation {
+    instrument_id: string;
+    venue_order_id: string;
+    client_order_id: string;
+    order_family: string;
+    origin: OrderOrigin;
+    owner: string;
+    order_type: string;
+    side: string;
+    status: string;
+    quantity: number;
+    filled_quantity: number;
+    price: number;
+    average_price: number;
+    updated_at: string;
+    event_at?: string | null;
+    collection_path: string;
+    collection_paths?: string[];
+    parent_order_id: string;
+    parent_client_order_id: string;
+    actual_order_id: string;
+    conditional_triggered: boolean;
+    close_position: boolean;
+    actions: {request_id: string; action: string; via: string; at: string; status: string}[];
+}
+
 export interface ManualHolding {
+    origins?: OrderOrigin[];
+    fees_confirmed?: boolean;
     position_id: number;
     instrument_id: string;
     side: 'long' | 'short';
@@ -466,6 +507,7 @@ export interface ManualAttachedExit {
 }
 
 export interface ManualOrder {
+    origin?: OrderOrigin;
     client_order_id: string;
     instrument_id: string;
     side: 'buy' | 'sell';
@@ -499,6 +541,8 @@ export interface ManualAccount {
 }
 
 export interface ManualSection {
+    account_orders?: AccountOrderObservation[];
+    external_tracking_errors?: Record<string, string>;
     owner: 'manual';
     /** Instruments this run's strategies trade. */
     instruments: string[];
@@ -558,6 +602,10 @@ export interface ManualRiskEvent {
 }
 
 export interface ManualClosedPosition {
+    origins?: OrderOrigin[];
+    realized_pnl?: number;
+    fees?: number | null;
+    fills?: {timestamp: string; position_effect: string; amount: number; avg_price: number; provenance?: OrderProvenance; fees: number | null}[];
     position_id: number;
     instrument_id: string;
     side: string;
@@ -662,6 +710,8 @@ export interface ChartCalculation {
 
 /** One recorded Manual execution; registration and release are excluded. */
 export interface ManualFill {
+    provenance?: OrderProvenance;
+    fees?: number | null;
     id: string;
     position_id: number;
     instrument_id: string;

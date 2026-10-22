@@ -287,6 +287,11 @@ def _encode(value: Any) -> Any:
                     )
                     and getattr(value, f.name) is None
                 )
+                and not (
+                    isinstance(value, trade.Order)
+                    and f.name == "provenance"
+                    and not value.provenance
+                )
             },
         }
     raise CheckpointError(f"unsupported_engine_state:{name}")
@@ -317,6 +322,7 @@ def _decode(value: Any) -> Any:
                 saved_fields.setdefault(key, None)
         if cls is trade.Order:
             saved_fields.setdefault("reference_price", None)
+            saved_fields.setdefault("provenance", {"mapping": []})
         if set(saved_fields) != {f.name for f in fields(cls)}:
             raise CheckpointError("engine_state_fields")
         decoded = {key: _decode(item) for key, item in saved_fields.items()}

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import sqlite3
 from pathlib import Path
-from typing import Literal, TypedDict
+from typing import Any, Literal, TypedDict
 
 
 class ManualFill(TypedDict):
@@ -19,6 +20,8 @@ class ManualFill(TypedDict):
     price: float
     quantity: float
     realized_pnl: float | None
+    provenance: dict[str, Any]
+    fees: float | None
 
 
 class ManualFillPage(TypedDict):
@@ -53,9 +56,12 @@ def _read(path: Path, instrument: str, start: int, end: int, limit: int) -> Manu
         # orders are append-only per-fill accounting records, including partial
         # fills of the same venue order. Registration/release also book orders;
         # neither is a venue execution. Never use risk snapshots as fills.
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(orders)")}
+        provenance_column = "o.provenance" if "provenance" in columns else "NULL"
         rows = connection.execute(
             "SELECT o.id, o.trade_id, o.timestamp, o.position_effect, t.side, "
-            "o.avg_price, o.amount, o.realized_pnl FROM orders o "
+            f"o.avg_price, o.amount, o.realized_pnl, o.fees, {provenance_column} AS provenance "
+            "FROM orders o "
             "JOIN trades t ON t.id = o.trade_id "
             "WHERE t.strategy_id = 'manual' AND t.pair = ? AND o.is_filled = 1 "
             "AND COALESCE(o.tag, '') NOT IN ('manual_adopt', 'manual_release') "
@@ -80,9 +86,15 @@ def _read(path: Path, instrument: str, start: int, end: int, limit: int) -> Manu
                 result["omitted"] += 1
                 continue
             pnl = row["realized_pnl"]
+            provenance = (
+                json.loads(row["provenance"]) if row["provenance"] else {"origin": "unknown"}
+            )
+            provenance.setdefault("origin", "unknown")
             result["fills"].append(
                 {
                     "id": str(row["id"]),
+                    "provenance": provenance,
+                    "fees": row["fees"] if provenance.get("fee_status") == "confirmed" else None,
                     "position_id": row["trade_id"],
                     "instrument_id": instrument,
                     "at": row["timestamp"],

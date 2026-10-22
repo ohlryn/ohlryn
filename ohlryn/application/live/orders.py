@@ -414,6 +414,11 @@ class ReadOnlyExchange(IExchange):
 
     # ---- fills and ledger ------------------------------------------------
 
+    async def get_account_order_history(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> Any:
+        return await self.__delegate.get_account_order_history(symbol, start_date, end_date)
+
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
         return await self.__delegate.get_executions(symbol, order_id)
 

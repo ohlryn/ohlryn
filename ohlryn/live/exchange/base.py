@@ -502,6 +502,12 @@ class IExchange(ABC):
 
     # ---- fills and ledger ------------------------------------------------
 
+    async def get_account_order_history(
+        self, symbol: str, start_date: datetime, end_date: datetime
+    ) -> Any:
+        """Order lifecycle and per-fill evidence for external Manual tracking."""
+        raise UnsupportedOperation(f"{self.name} does not support account order tracking")
+
     @abstractmethod
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
         """Every fill against one order, which is where its fees are."""

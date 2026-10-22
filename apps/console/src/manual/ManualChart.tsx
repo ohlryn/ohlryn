@@ -1,3 +1,4 @@
+import { originLabel, originSummary } from './provenance';
 import { useExitPlacement, type PlacementTarget } from './useExitPlacement';
 import { addChartLayers } from './chartLayers';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -558,7 +559,9 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
                 <div className="flex justify-between gap-2 mb-2"><strong>{instrument} · {fillDetail.fills.length} fill{fillDetail.fills.length===1?'':'s'}</strong><button type="button" aria-label="Close fill details" className="text-gray-400 hover:text-white" onClick={()=>setSelectedFill(null)}>×</button></div>
                 <div className="space-y-3">{fillDetail.fills.map(fill=><div key={fill.id}>
                     <div className="font-semibold text-gray-200">{fillEffect(fill)} {fill.side.toUpperCase()} · #{fill.position_id}</div>
+                    <div className="text-blue-300">{originLabel(fill.provenance?.origin)}</div>
                     <div className="text-gray-400">{new Date(fill.at).toLocaleString()} (local)</div>
+                    <div className="text-gray-500">Fees {fill.fees == null ? 'unconfirmed' : fmt(fill.fees)}{fill.provenance?.execution_id ? ` · fill ${fill.provenance.execution_id}` : ''}</div>
                     <div className="font-mono">{fmt(fill.price,precision)} {currency} · {qty(fill.quantity)} {base(instrument)}</div>
                     {(fill.effect==='reduce'||fill.effect==='close')&&<div className="text-gray-300">Realized PnL {fill.realized_pnl==null?'—':`${fill.realized_pnl>0?'+':''}${fmt(fill.realized_pnl)}`} {currency}</div>}
                 </div>)}</div>
@@ -569,7 +572,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
                     if (line.meta.kind === 'static') return null;
                     if (line.meta.kind === 'position' && holding) return <div key="position" data-chip={index} className="pointer-events-auto absolute left-2 z-20 -translate-y-1/2 flex items-center divide-x divide-green-500/30 rounded border border-green-500/60 bg-surface/95 text-[11px] font-mono shadow">
                         <span className="px-2 py-1 text-green-300">{holding.side.toUpperCase()} · {qty(holding.amount)} {base(instrument)}</span>
-                        <span className={`px-2 py-1 ${(holding.unrealized_pnl ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}`}>PnL {holding.unrealized_pnl == null ? '—' : `${holding.unrealized_pnl>=0?'+':''}${fmt(holding.unrealized_pnl)}`}</span>
+                        <span title={`Source: ${originSummary(holding.origins)}`} className={`px-2 py-1 ${(holding.unrealized_pnl ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}`}>PnL {holding.unrealized_pnl == null ? '—' : `${holding.unrealized_pnl>=0?'+':''}${fmt(holding.unrealized_pnl)}`}</span>
                         <span>{placementButton('tp','position')}{placementButton('sl','position')}</span>
                         {onClosePosition && <button type="button" aria-label="Close manual position" title="Close this manual position at market" onClick={event=>{event.stopPropagation();onClosePosition();}} className="px-2 py-1 text-gray-400 hover:text-red-400">×</button>}
                     </div>;
