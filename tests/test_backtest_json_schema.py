@@ -457,8 +457,8 @@ def test_the_three_time_in_force_vocabularies_do_not_drift() -> None:
     `ohlryn/live/__init__.py` 가 커넥터 전부를 끌어와 `live` extra 없이는
     backtest 가 import 되지 않는다. 그래서 유도 대신 여기서 대조한다.
 
-    갈리는 방향이 나쁘다. enum 에만 더하면 백테스트 config 가 그 값을 거절하고,
-    스키마에만 더하면 schema 는 통과한 문서를 `spec.py` 가 거절한다.
+    수신 전용 GTE_GTC 는 주문 정책 어휘에서 제외한다. 나머지는 enum 에만
+    더하면 백테스트 config 가 거절하고, 스키마에만 더하면 `spec.py` 가 거절한다.
     """
 
     import json
@@ -466,7 +466,7 @@ def test_the_three_time_in_force_vocabularies_do_not_drift() -> None:
 
     from ohlryn.live.models import TimeInForce
 
-    members = {member.value for member in TimeInForce}
+    members = {member.value for member in TimeInForce} - {TimeInForce.GTE_GTC.value}
 
     schema = json.loads(
         (

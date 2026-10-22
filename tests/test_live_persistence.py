@@ -101,7 +101,7 @@ def _event() -> ExecutionEvent:
     )
 
 
-def _checkpoint() -> ExecutionCheckpoint:
+def _checkpoint(tif: TimeInForce = TimeInForce.GTC) -> ExecutionCheckpoint:
     return ExecutionCheckpoint(
         revision=7,
         saved_at=_NOW,
@@ -122,7 +122,7 @@ def _checkpoint() -> ExecutionCheckpoint:
                     orig_qty=0.1,
                     exec_qty=0.0,
                     exec_quote=0.0,
-                    time_in_force=TimeInForce.GTC,
+                    time_in_force=tif,
                     updated_at=_NOW,
                 ),
             ),
@@ -132,16 +132,18 @@ def _checkpoint() -> ExecutionCheckpoint:
     )
 
 
-async def test_a_saved_checkpoint_reads_back_as_the_same_state(tmp_path: Path) -> None:
+@pytest.mark.parametrize("tif", [TimeInForce.GTC, TimeInForce.GTE_GTC])
+async def test_a_saved_checkpoint_reads_back_as_the_same_state(tmp_path: Path, tif) -> None:
     """재시작이 복구하는 것은 저장한 그 상태여야 한다."""
 
     repository = FileExecutionRepository(tmp_path / "checkpoint.json")
 
     assert await repository.load_checkpoint() is None
-    await repository.save_checkpoint(_checkpoint())
+    await repository.save_checkpoint(_checkpoint(tif))
 
     restored = await FileExecutionRepository(tmp_path / "checkpoint.json").load_checkpoint()
-    assert restored == _checkpoint()
+    assert restored == _checkpoint(tif)
+    assert restored.unmatched_updates[0].update.time_in_force is tif
 
 
 async def test_a_checkpoint_is_saved_without_a_format_version(tmp_path: Path) -> None:

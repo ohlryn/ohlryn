@@ -202,6 +202,8 @@ def _time_in_force_wire(value: Any) -> str:
     if value == "PostOnly":
         return "PostOnly"
     normalized = value if isinstance(value, TimeInForce) else TimeInForce(str(value).upper())
+    if normalized is TimeInForce.GTE_GTC:
+        raise ValueError("GTE_GTC is a Binance observation value, unsupported for Bybit orders")
     if normalized is TimeInForce.POST_ONLY:
         return "PostOnly"
     return normalized.value

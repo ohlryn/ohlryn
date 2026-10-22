@@ -1225,7 +1225,10 @@ def _time_in_force(value: object) -> TimeInForce:
     if value is None:
         return TimeInForce.GTC
     try:
-        return TimeInForce(str(getattr(value, "value", value)).upper())
+        normalized = TimeInForce(str(getattr(value, "value", value)).upper())
+        if normalized is TimeInForce.GTE_GTC:
+            raise ValueError("the paper book does not simulate Binance's GTE_GTC lifetime")
+        return normalized
     except ValueError:
         if str(value).upper() == "GTX":
             return TimeInForce.POST_ONLY

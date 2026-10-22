@@ -89,6 +89,11 @@ class TimeInForce(StrEnum):
 
     GTC = "GTC"
     """Good til canceled."""
+    GTE_GTC = "GTE_GTC"
+    """Binance conditional-order TIF, preserved as received rather than mapped to GTC.
+
+    This is an observation value, not an advertised order-submission capability.
+    """
     IOC = "IOC"
     """Immediate or cancel: fill what can fill now, cancel the rest."""
     FOK = "FOK"

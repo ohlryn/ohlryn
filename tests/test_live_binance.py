@@ -179,6 +179,66 @@ async def test_a_post_only_open_order_is_normalized_without_dropping_the_list() 
     assert order.time_in_force is TimeInForce.POST_ONLY
 
 
+@pytest.mark.parametrize("strict", [False, True])
+async def test_manual_gte_gtc_orders_do_not_break_the_open_order_observation(strict) -> None:
+    """Existing fixtures with the reported TIF, not captured account payloads."""
+
+    client, session = client_with(
+        [
+            order_row(order_id="1", status="NEW", executed_qty="0"),
+            order_row(
+                order_id="2",
+                status="PARTIALLY_FILLED",
+                executed_qty="0.4",
+                avg_price="20000",
+                cum_quote="8000",
+                timeInForce="GTE_GTC",
+                type="STOP",
+                clientOrderId="web-manual-2",
+            ),
+        ],
+        {
+            "orders": [
+                {
+                    "algoId": "77",
+                    "clientAlgoId": "web-manual-77",
+                    "symbol": "BTCUSDT",
+                    "side": "SELL",
+                    "orderType": "STOP_MARKET",
+                    "algoStatus": "NEW",
+                    "triggerPrice": "18000",
+                    "quantity": "1.0",
+                    "actualQty": "0",
+                    "timeInForce": "GTE_GTC",
+                    "updateTime": 1_700_000_000_000,
+                }
+            ]
+        },
+    )
+
+    orders = await (client.get_open_orders_strict() if strict else client.get_open_orders())
+
+    assert [order.order_id for order in orders] == ["1", "2", "77"]
+    ordinary, manual, conditional = orders
+    assert ordinary.time_in_force is TimeInForce.GTC
+    assert manual.time_in_force.value == conditional.time_in_force.value == "GTE_GTC"
+    assert manual.client_order_id == "web-manual-2"
+    assert manual.type is OrderType.STOP
+    assert manual.status is OrderStatus.PARTIALLY_FILLED
+    assert (manual.orig_qty, manual.exec_qty, manual.exec_quote, manual.avg_price) == (
+        1.0,
+        0.4,
+        8000.0,
+        20000.0,
+    )
+    assert conditional.client_order_id == "web-manual-77"
+    assert conditional.type is OrderType.STOP_MARKET
+    assert conditional.status is OrderStatus.PENDING
+    assert (conditional.orig_qty, conditional.exec_qty, conditional.price) == (1.0, 0, 18000)
+    assert conditional.updated_at == manual.updated_at
+    assert all(request["method"] == "GET" for request in session.requests)
+
+
 # ---------------------------------------------------------------------------
 # Orders: an acknowledgement is not a fill report
 # ---------------------------------------------------------------------------

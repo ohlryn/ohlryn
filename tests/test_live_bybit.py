@@ -47,6 +47,23 @@ _SUBMISSION_FIXTURES = json.loads(
 )
 
 
+async def test_binance_observation_tif_does_not_become_a_bybit_submission_option() -> None:
+    client, session = client_with()
+
+    with pytest.raises(OrderNotSent, match="GTE_GTC"):
+        await client.create_order(
+            "BTC/USDT:USDT",
+            "buy",
+            "limit",
+            1.0,
+            price=20000,
+            params={"timeInForce": "GTE_GTC"},
+        )
+
+    assert session.requests == []
+    assert TimeInForce.GTE_GTC not in client.supported_time_in_force(OrderType.LIMIT)
+
+
 def timestamp_error() -> FakeResponse:
     return FakeResponse(
         {

@@ -52,6 +52,21 @@ async def _venue(
     return venue
 
 
+@pytest.mark.parametrize("tif", ["GTE_GTC", TimeInForce.GTE_GTC])
+async def test_a_binance_observation_tif_is_not_simulated_as_a_gtc_order(
+    market, clock, tmp_path, tif
+) -> None:
+    venue = await _venue(market, clock, tmp_path / "book.db")
+    try:
+        with pytest.raises(OrderNotSent, match="GTE_GTC"):
+            await venue.create_order(
+                SYMBOL, "BUY", "LIMIT", 1.0, price=90.0, params={"timeInForce": tif}
+            )
+        assert await venue.get_open_orders() == []
+    finally:
+        await venue.close()
+
+
 def _cost_model(settings: PaperSettings):
     """The backtest's cost model at the paper book's taker fee and slippage."""
 

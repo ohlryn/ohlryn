@@ -528,7 +528,8 @@ def test_an_ordinary_order_event_is_still_read_as_one() -> None:
     assert order.status is OrderStatus.FILLED
 
 
-async def test_binance_ordinary_private_order_reaches_the_coordinator_canonically() -> None:
+@pytest.mark.parametrize("tif", ["GTC", "GTE_GTC"])
+async def test_binance_ordinary_private_order_reaches_the_coordinator_canonically(tif) -> None:
     coordinator = await _managed_doge()
     manager = _ParsingManager(_binance_manager())
     fills = StreamedFills(
@@ -544,6 +545,7 @@ async def test_binance_ordinary_private_order_reaches_the_coordinator_canonicall
                 "s": "DOGEUSDT",
                 "X": "FILLED",
                 "o": "MARKET",
+                "f": tif,
                 "S": "BUY",
                 "p": "0",
                 "ap": "0.2",
@@ -565,7 +567,8 @@ async def test_binance_ordinary_private_order_reaches_the_coordinator_canonicall
     assert snapshot.status is ExecutionStatus.FILLED
 
 
-async def test_binance_algo_private_order_reaches_the_coordinator_canonically() -> None:
+@pytest.mark.parametrize("tif", ["GTC", "GTE_GTC"])
+async def test_binance_algo_private_order_reaches_the_coordinator_canonically(tif) -> None:
     coordinator = await _managed_doge(OrderType.STOP_MARKET)
     manager = _ParsingManager(_binance_manager())
     fills = StreamedFills(
@@ -573,6 +576,7 @@ async def test_binance_algo_private_order_reaches_the_coordinator_canonically() 
     )
     frame = _algo_frame(
         "TRIGGERED",
+        f=tif,
         caid="client-doge",
         s="DOGEUSDT",
         S="BUY",

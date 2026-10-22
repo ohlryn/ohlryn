@@ -9,7 +9,7 @@ change when the venue changes a response.
 from __future__ import annotations
 
 import pytest
-from _live_fixtures import exchange_info, order_trade_update, with_instruments
+from _live_fixtures import exchange_info, order_row, order_trade_update, with_instruments
 
 from ohlryn.application.live.orders import ReadOnlyExchange
 from ohlryn.live import (
@@ -20,7 +20,12 @@ from ohlryn.live import (
     TimeInForce,
     UnsupportedOperation,
 )
-from ohlryn.live.exchange.binance._stream import _parse_order_stream_payload
+from ohlryn.live.exchange.binance._rest import _parse_algo_order
+from ohlryn.live.exchange.binance._stream import (
+    _parse_algo_stream_payload,
+    _parse_order_stream_payload,
+)
+from ohlryn.models.trade import OrderType
 
 # ---------------------------------------------------------------------------
 # Instrument constraints and quantization
@@ -192,6 +197,89 @@ def test_binance_good_til_date_wire_value_is_preserved() -> None:
     order = _parse_order_stream_payload(order_trade_update(f="GTD")["o"])
 
     assert order.time_in_force is TimeInForce.GTD
+
+
+def test_gte_gtc_is_received_without_advertising_a_new_binance_order_policy() -> None:
+    client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
+
+    assert client.supported_time_in_force(OrderType.LIMIT) == frozenset(
+        {
+            TimeInForce.GTC,
+            TimeInForce.IOC,
+            TimeInForce.FOK,
+            TimeInForce.POST_ONLY,
+            TimeInForce.RPI,
+        }
+    )
+    assert client.supported_time_in_force(OrderType.STOP_MARKET) == frozenset()
+
+
+@pytest.mark.parametrize("source", ["rest", "algo-rest", "ws", "algo-ws"])
+@pytest.mark.parametrize(
+    "wire, expected",
+    [(value, value) for value in ("GTC", "IOC", "FOK", "GTD", "RPI", "GTE_GTC")]
+    + [("GTX", "POST_ONLY"), (None, "GTC"), ("", "GTC")],
+)
+def test_binance_order_sources_preserve_time_in_force(source, wire, expected) -> None:
+    """GTE_GTC is the reported value inserted into existing schema fixtures."""
+
+    order = _order_from_source(source, wire)
+
+    assert order is not None
+    assert order.time_in_force is TimeInForce(expected)
+    assert order.time_in_force.value == expected
+    assert order.order_id == "1"
+    assert order.client_order_id == "client-1"
+    assert order.status is OrderStatus.FILLED
+    assert (order.orig_qty, order.exec_qty, order.avg_price) == (1.0, 1.0, 20100.0)
+
+
+@pytest.mark.parametrize("source", ["rest", "algo-rest", "ws", "algo-ws"])
+@pytest.mark.parametrize("wire", ["SOMETHING_NEW", "gte_gtc", 123])
+def test_unknown_binance_time_in_force_still_fails(source, wire) -> None:
+    with pytest.raises(ValueError):
+        _order_from_source(source, wire)
+
+
+def _order_from_source(source, wire):
+    if source == "rest":
+        client = BinanceFuturesClient(api_key=Secret("k"), secret_key=Secret("s"))
+        return client._parse_rest_order(order_row(avg_price="20100", timeInForce=wire))
+    if source == "algo-rest":
+        return _parse_algo_order(
+            {
+                "algoId": "1",
+                "clientAlgoId": "client-1",
+                "algoStatus": "FINISHED",
+                "quantity": "1",
+                "actualQty": "1",
+                "actualPrice": "20100",
+                "timeInForce": wire,
+            }
+        )
+    if source == "ws":
+        return _parse_order_stream_payload(
+            order_trade_update(
+                f=wire,
+                X="FILLED",
+                z="1",
+                ap="20100",
+                l="1",
+                L="20100",
+            )["o"]
+        )
+    assert source == "algo-ws"
+    return _parse_algo_stream_payload(
+        {
+            "aid": "1",
+            "caid": "client-1",
+            "X": "FINISHED",
+            "q": "1",
+            "aq": "1",
+            "ap": "20100",
+            "f": wire,
+        }
+    )
 
 
 def test_a_filled_order_event_reports_its_fee_and_last_fill() -> None:
