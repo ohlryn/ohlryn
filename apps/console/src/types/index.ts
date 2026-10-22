@@ -656,3 +656,22 @@ export interface ChartCalculation {
     series: ChartIndicatorSeries[];
     status: string;
 }
+
+/** One recorded Manual execution; registration and release are excluded. */
+export interface ManualFill {
+    id: string;
+    position_id: number;
+    instrument_id: string;
+    at: string;
+    effect: 'open' | 'add' | 'reduce' | 'close';
+    side: 'long' | 'short';
+    price: number;
+    quantity: number;
+    realized_pnl: number | null;
+}
+export interface ManualFillPage {
+    status: 'ready' | 'not-recorded';
+    fills: ManualFill[];
+    truncated: boolean;
+    omitted: number;
+}

@@ -1,12 +1,16 @@
 import { addChartLayers } from './chartLayers';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CandlestickSeries, ColorType, CrosshairMode, createChart, createSeriesMarkers } from 'lightweight-charts';
 import type { AutoscaleInfo, IChartApi, IPriceLine, ISeriesApi, ISeriesMarkersPluginApi, Time, UTCTimestamp } from 'lightweight-charts';
-import type { ChartCalculation, ChartSetting, Candle, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
-import { fmt, qty, wouldFireNow, type Side, type TicketState } from './model';
+import type { ChartCalculation, ChartSetting, Candle, ManualFill, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
+import { base, draftPnl, exitEstimates, exitPnl, fmt, pnlLabel, qty, wouldFireNow, type ExitEstimate, type Side, type TicketState } from './model';
+import { PnlEstimate } from './PnlEstimate';
+import { candleEnd, fillEffect, mapManualFills } from './tradeHistory';
 import { useToast } from './feedback';
 
 export type LevelSource = { exitId: string } | { index: number };
+
+export interface OrderChange { price?: number; amount?: number }
 
 export type ClickMode = 'limit' | 'tp' | 'sl' | null;
 
@@ -23,9 +27,20 @@ export type OrderMove =
 type LineMeta =
     | { kind: 'exit'; level: ManualExitLevel }
     | { kind: 'order'; order: ManualOrder }
+    | { kind: 'pending-exit'; order: ManualOrder; index: number }
     | { kind: 'draft-price' }
     | { kind: 'draft-level'; index: number }
     | { kind: 'static' };
+
+interface Drag {
+    line: Line; key: string; stamp: string; direct: boolean; pointerId: number;
+    axis: 'x' | 'y' | null; x0: number; y0: number; price0: number; pct0: number; price: number; pct: number;
+}
+const lineKey = (line: Line) => {
+    const meta = line.meta;
+    return meta.kind === 'exit' ? `exit:${meta.level.exit_id}` : meta.kind === 'order' ? `order:${meta.order.client_order_id}`
+        : meta.kind === 'pending-exit' ? `pending:${meta.order.client_order_id}:${meta.index}` : meta.kind === 'draft-level' ? `entry:${meta.index}` : meta.kind;
+};
 
 interface Line { price: number; color: string; title: string; dashed: boolean; meta: LineMeta }
 
@@ -37,9 +52,13 @@ interface Props {
     calculation?: ChartCalculation|null;
     settings?: ChartSetting[];
     candles: Candle[];
+    fills?: ManualFill[] | null;
     candleSeconds: number;
     precision: number;
     mark: number | null;
+    currency?: string;
+    entryLast?: number | null;
+    cashAccount?: boolean;
     holding: ManualHolding | null;
     orders: ManualOrder[];
     ticket: TicketState;
@@ -51,20 +70,22 @@ interface Props {
     /** Move or resize one closing level at once; resolves to whether the bot took it. */
     onExit: (level: ManualExitLevel, change: { price?: number; fraction?: number | null }) => Promise<boolean>;
     /** Re-place a resting order at a new price or size; resolves to the replacement's client id. */
-    onOrder: (order: ManualOrder, change: { price?: number; amount?: number }) => Promise<OrderMove>;
+    onOrder: (order: ManualOrder, change: OrderChange) => Promise<OrderMove>;
 }
 
 const SIZE_STEP = 5;
 
 /** The instrument's candles, with every price the operator has an order or a draft at. */
-export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calculation=null, settings=[], candles, candleSeconds, precision, mark, holding, orders, ticket, onTicket, clickMode, onClickMode, onLevel, onExit, onOrder }: Props) => {
+export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calculation=null, settings=[], candles, fills=null, candleSeconds, precision, mark, currency='USDT', entryLast=null, cashAccount=false, holding, orders, ticket, onTicket, clickMode, onClickMode, onLevel, onExit, onOrder }: Props) => {
     const container = useRef<HTMLDivElement>(null);
     const chips = useRef<HTMLDivElement>(null);
     const chartRef = useRef<IChartApi | null>(null);
     const seriesRef = useRef<ISeriesApi<'Candlestick'> | null>(null);
     const markersRef = useRef<ISeriesMarkersPluginApi<Time> | null>(null);
     const priceLines = useRef<IPriceLine[]>([]);
-    const dragging = useRef<{ index: number; axis: 'x' | 'y' | null; x0: number; y0: number; price0: number; pct0: number; price: number; pct: number } | null>(null);
+    const dragging = useRef<Drag | null>(null);
+    const [dragView, setDragView] = useState<Drag | null>(null);
+    const moving = useRef(false);
     const justDragged = useRef(false);
     const [message, setMessage] = useState<{ text: string; bad: boolean } | null>(null);
     const [, redraw] = useState(0);
@@ -75,6 +96,12 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
     const changingData = useRef(false);
     const latest = useRef({ ticket, onTicket, clickMode, onClickMode, onLevel });
     useEffect(() => { latest.current = { ticket, onTicket, clickMode, onClickMode, onLevel }; });
+
+    const fillGroups = useMemo(() => mapManualFills(fills ?? [],candles,candleSeconds,timeframe,instrument),[fills,candles,candleSeconds,timeframe,instrument]);
+    const fillGroupsRef = useRef(fillGroups);
+    useEffect(() => {fillGroupsRef.current=fillGroups;},[fillGroups]);
+    const [selectedFill,setSelectedFill] = useState<string|null>(null);
+    const fillDetail = fills == null ? undefined : fillGroups.find(group=>group.id===selectedFill);
 
     const side: Side | null = holding ? holding.side : null;
     const opened = new Date(holding?.opened_at || NaN);
@@ -97,8 +124,8 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
     }
     for (const order of orders) {
         if (order.price != null) lines.push({ price: order.price, color: '#3b82f6', title: `Limit ${order.side.toUpperCase()} ${qty(order.amount - order.filled)}`, dashed: false, meta: { kind: 'order', order } });
-        for (const level of order.exits) {
-            lines.push({ price: level.price, color: level.role === 'tp' ? '#22c55e' : '#ef4444', title: `${level.role.toUpperCase()} ${level.fraction == null ? 'Full' : `${Math.round(level.fraction * 100)}%`} (pending)`, dashed: true, meta: { kind: 'static' } });
+        for (const [index, level] of order.exits.entries()) {
+            lines.push({ price: level.price, color: level.role === 'tp' ? '#22c55e' : '#ef4444', title: `${level.role.toUpperCase()} ${level.fraction == null ? 'Full' : `${Math.round(level.fraction * 100)}%`} (pending)`, dashed: true, meta: { kind: 'pending-exit', order, index } });
         }
     }
     if (ticket.orderType === 'limit' && Number(ticket.price) > 0) {
@@ -111,6 +138,55 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             }
         });
     }
+    const stamp = (line: Line) => {
+        const meta = line.meta;
+        const target = meta.kind === 'exit'
+            ? [holding?.position_id, holding?.side, holding?.amount, holding?.average_price, meta.level.exit_id, meta.level.role, meta.level.kind, meta.level.price, meta.level.quantity, meta.level.covers, meta.level.client_order_id]
+            : meta.kind === 'order' || meta.kind === 'pending-exit'
+                ? [meta.order.client_order_id,meta.order.side,meta.order.status,meta.order.price,meta.order.amount,meta.order.filled,meta.order.exits]
+                : ticket;
+        return JSON.stringify([instrument,timeframe,precision,target]);
+    };
+    const estimateLine = (line: Line, drag: Drag | null): ExitEstimate | null => {
+        const meta = line.meta;
+        const selected = drag?.key === lineKey(line) ? drag : null;
+        const price = selected?.price ?? line.price;
+        const target = drag?.line.meta;
+        if (meta.kind === 'exit' && holding) {
+            if (target?.kind === 'exit' && drag?.axis === 'x') {
+                const levels = holding.exits.map(level => ({
+                    role:level.role, price:level.price,
+                    quantity:level.exit_id===target.level.exit_id ? drag.pct>=100 ? null : drag.pct/100*holding.amount : level.quantity,
+                }));
+                return exitEstimates(holding.side,holding.average_price,holding.amount,levels)[holding.exits.findIndex(level=>level.exit_id===meta.level.exit_id)];
+            }
+            const quantity = Number.isFinite(meta.level.covers) && meta.level.covers >= 0 ? meta.level.covers : null;
+            return {quantity,pnl:exitPnl(holding.side,holding.average_price,price,quantity)};
+        }
+        if (meta.kind === 'pending-exit') {
+            const movingEntry = target?.kind === 'order' && target.order.client_order_id===meta.order.client_order_id;
+            const total = (meta.order.amount-meta.order.filled) * (movingEntry && drag?.axis==='x' ? drag.pct/100 : 1);
+            const entry = movingEntry ? drag!.price : meta.order.price;
+            const levels = meta.order.exits.map((level,index)=>({role:level.role,price:index===meta.index?price:level.price,quantity:level.fraction==null?null:level.fraction*total}));
+            return exitEstimates(meta.order.side==='buy'?'long':'short',entry ?? NaN,total,levels)[meta.index];
+        }
+        if (meta.kind === 'draft-level') {
+            let preview = target?.kind === 'draft-price' ? {...ticket,price:String(drag!.price)} : ticket;
+            if (target?.kind === 'draft-level' && drag) {
+                preview = {...preview,levels:ticket.levels.map((level,index)=>index===target.index ? {
+                    ...level,price:String(drag.price),...(drag.axis==='x'?{full:drag.pct>=100,pct:String(drag.pct)}:{}),
+                }:level)};
+            }
+            return draftPnl(preview,entryLast,cashAccount).estimates[meta.index];
+        }
+        return null;
+    };
+    const displayLines = lines.map(line => {
+        const selected = dragView?.key===lineKey(line) ? dragView : null;
+        const title = selected?.axis==='x' && (line.meta.kind==='exit'||line.meta.kind==='draft-level')
+            ? line.title.replace(/Full|[\d.]+%/,selected.pct>=100?'Full':`${qty(selected.pct)}%`) : line.title;
+        return {...line,title,price:selected?.price??line.price,estimate:estimateLine(line,dragView)};
+    });
     const linesRef = useRef(lines);
     useEffect(() => { linesRef.current = lines; });
 
@@ -154,6 +230,8 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
         markersRef.current = createSeriesMarkers(series);
         chart.subscribeClick(param => {
             if (justDragged.current) { justDragged.current = false; return; }
+            const flag = fillGroupsRef.current.find(group=>group.id===param.hoveredObjectId);
+            if (flag) {setSelectedFill(flag.id);return;}
             if (!param.point || (param.paneIndex ?? 0) !== 0) return;
             const price = series.coordinateToPrice(param.point.y);
             if (price == null) return;
@@ -225,20 +303,20 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
         // Attach to the containing candle only; never snap an out-of-range
         // entry to the first/last visible candle or invent a fill price.
         const candle = candles.find(item => {
-            const next=timeframe==='1M'?Date.UTC(new Date(item.time*1000).getUTCFullYear(),new Date(item.time*1000).getUTCMonth()+1,1)/1000:item.time+candleSeconds;
+            const next=candleEnd(item.time,candleSeconds,timeframe);
             return openedSeconds>=item.time&&openedSeconds<next;
         });
-        markersRef.current?.setMarkers(holding && candle ? [{
+        markersRef.current?.setMarkers(fills != null ? fillGroups.map(group=>group.marker) : holding && candle ? [{
             time: candle.time as UTCTimestamp,
             position: holding.side === 'long' ? 'belowBar' : 'aboveBar',
             shape: holding.side === 'long' ? 'arrowUp' : 'arrowDown',
             color: holding.side === 'long' ? '#22c55e' : '#ef4444',
             text: holding.side === 'long' ? 'BUY' : 'SELL',
         }] : []);
-    }, [instrument, precision, candles, candleSeconds, timeframe, openedSeconds, holding]);
+    }, [instrument, precision, candles, candleSeconds, timeframe, openedSeconds, holding, fills, fillGroups]);
 
     // Price lines: redrawn whenever what they show changes.
-    const signature = lines.map(line => `${line.price}:${line.title}`).join('|');
+    const signature = lines.map(line => `${lineKey(line)}:${line.price}:${line.title}`).join('|');
     useEffect(() => {
         const series = seriesRef.current;
         if (!series) return;
@@ -248,7 +326,10 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
         }));
         // Lines alone do not rescale the chart; ask it to, so a new level comes into view.
         chartRef.current?.priceScale('right').applyOptions({ autoScale: true });
-    }, [signature]);
+    }, [instrument, precision, signature]);
+    useEffect(() => {
+        displayLines.forEach((line,index) => priceLines.current[index]?.applyOptions({price:line.price,title:line.title}));
+    });
 
     // Chips follow their lines as the chart scrolls and scales.
     useEffect(() => {
@@ -258,9 +339,11 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             const box = chips.current;
             if (series && box) {
                 box.style.height=`${chartRef.current!.paneSize(0).height}px`;
-                box.querySelectorAll<HTMLElement>('[data-chip]').forEach(element => {
-                    const line = linesRef.current[Number(element.dataset.chip)];
-                    const y = line ? series.priceToCoordinate(line.price) : null;
+                box.querySelectorAll<HTMLElement>('[data-chip], [data-line]').forEach(element => {
+                    const line = linesRef.current[Number(element.dataset.chip ?? element.dataset.line)];
+                    const drag = dragging.current;
+                    const y = line ? series.priceToCoordinate(drag?.key===lineKey(line)?drag.price:line.price) : null;
+                    if (element.dataset.line != null) element.style.width=`${chartRef.current!.paneSize(0).width}px`;
                     if (y == null) { element.style.display = 'none'; return; }
                     element.style.display = '';
                     element.style.top = `${y}px`;
@@ -294,9 +377,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
         }
     }, [toast]);
 
-    const finish = useCallback(async (index: number, axis: 'x' | 'y' | null, price: number, price0: number, pct: number, pct0: number) => {
-        const line = linesRef.current[index];
-        if (!line) return;
+    const finish = useCallback(async (line: Line, axis: 'x' | 'y' | null, price: number, price0: number, pct: number, pct0: number) => {
         const meta = line.meta;
         const { ticket: current, onTicket: change } = latest.current;
         if (axis === 'y' && price !== price0) {
@@ -350,95 +431,125 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
         }
     }, [holding, mark, onExit, onOrder, precision, say, side, tell, toast]);
 
+    const cancelDrag = useCallback((text = 'Drag cancelled') => {
+        const active = dragging.current !== null;
+        dragging.current = null;
+        justDragged.current = true;
+        setDragView(null);
+        chartRef.current?.applyOptions({ handleScroll:true,handleScale:true });
+        if (active) say(text);
+    }, [say]);
+    // Polling may reorder the lines, but a gesture never changes its captured target.
     useEffect(() => {
-        // Keep suppression for the entire pointer interaction. A delayed click
-        // after a drop or Escape must not reopen the editor.
-        const down = () => { justDragged.current = false; };
-        const move = (event: PointerEvent) => {
-            const drag = dragging.current;
-            const series = seriesRef.current;
-            const element = container.current;
-            if (!drag || !series || !element) return;
-            const dx = event.clientX - drag.x0;
-            const dy = event.clientY - drag.y0;
-            const line = linesRef.current[drag.index];
-            const sized = line && (line.meta.kind === 'exit' || line.meta.kind === 'draft-level' || line.meta.kind === 'order');
-            if (!drag.axis && Math.hypot(dx, dy) > 4) drag.axis = Math.abs(dx) > Math.abs(dy) && sized ? 'x' : 'y';
-            if (drag.axis === 'y') {
-                const price = series.coordinateToPrice(event.clientY - element.getBoundingClientRect().top);
-                if (price == null) return;
-                drag.price = Number(Number(price).toFixed(precision));
-                priceLines.current[drag.index]?.applyOptions({ price: drag.price });
-                const bad = line?.meta.kind === 'exit' && side ? wouldFireNow(side, line.meta.level.role, mark, drag.price) : false;
-                setMessage({ text: `${line?.title.split(' ')[0]} ${fmt(drag.price, precision)}`, bad });
-            } else if (drag.axis === 'x') {
-                drag.pct = Math.max(SIZE_STEP, Math.min(line?.meta.kind === 'order' ? 200 : 100, Math.round((drag.pct0 + dx / 3) / SIZE_STEP) * SIZE_STEP));
-                setMessage({ text: line?.meta.kind === 'order' ? `Order size ${drag.pct}%` : `${line?.title.split(' ')[0]} ${drag.pct >= 100 ? 'Full' : `${drag.pct}%`}`, bad: false });
-            }
-        };
-        const up = () => {
-            const drag = dragging.current;
-            if (!drag) return;
-            dragging.current = null;
-            chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
-            justDragged.current = drag.axis != null;
-            setMessage(null);
-            void finish(drag.index, drag.axis, drag.price, drag.price0, drag.pct, drag.pct0);
-        };
-        const key = (event: KeyboardEvent) => {
-            if (event.key !== 'Escape') return;
-            latest.current.onClickMode(null);
-            const drag = dragging.current;
-            if (!drag) return;
-            dragging.current = null;
-            justDragged.current = true;
-            priceLines.current[drag.index]?.applyOptions({ price: drag.price0 });
-            chartRef.current?.applyOptions({ handleScroll: true, handleScale: true });
-            say('Drag cancelled');
-        };
-        window.addEventListener('pointerdown', down);
-        window.addEventListener('pointermove', move);
-        window.addEventListener('pointerup', up);
-        window.addEventListener('keydown', key);
-        return () => {
-            window.removeEventListener('pointerdown', down);
-            window.removeEventListener('pointermove', move);
-            window.removeEventListener('pointerup', up);
-            window.removeEventListener('keydown', key);
-        };
-    }, [finish, mark, precision, say, side]);
+        const drag = dragging.current ?? dragView;
+        if (drag) {
+            const current = lines.find(line=>lineKey(line)===drag.key);
+            if (!current || stamp(current)!==drag.stamp) cancelDrag('Target changed — not moved');
+        }
+    });
+    useEffect(() => () => {
+        dragging.current=null;
+    }, [instrument,precision]);
 
-    const startDrag = (index: number, event: React.PointerEvent) => {
-        justDragged.current = false;
+    useEffect(() => {
+        const down = () => { justDragged.current=false; };
+        const move = (event: PointerEvent) => {
+            const drag=dragging.current, series=seriesRef.current, element=container.current;
+            if (!drag || !series || !element || event.pointerId!==drag.pointerId) return;
+            const dx=event.clientX-drag.x0,dy=event.clientY-drag.y0;
+            const meta=drag.line.meta;
+            const sized=meta.kind==='exit'||meta.kind==='draft-level'||meta.kind==='order';
+            if (!drag.axis && (drag.direct?Math.abs(dy)>4:Math.hypot(dx,dy)>4)) drag.axis=!drag.direct&&Math.abs(dx)>Math.abs(dy)&&sized?'x':'y';
+            if (drag.axis==='y') {
+                const price=series.coordinateToPrice(event.clientY-element.getBoundingClientRect().top);
+                if (price==null) return;
+                drag.price=Number(Number(price).toFixed(precision));
+                const bad=meta.kind==='exit'&&side?wouldFireNow(side,meta.level.role,mark,drag.price):!Number.isFinite(drag.price)||drag.price<=0;
+                const estimate=estimateLine(drag.line,drag);
+                setMessage({text:`${drag.line.title.split(' ')[0]} ${fmt(drag.price,precision)}${estimate?` · ${pnlLabel(estimate.pnl,currency)}`:''}`,bad});
+            } else if (drag.axis==='x') {
+                drag.pct=Math.max(SIZE_STEP,Math.min(meta.kind==='order'?200:100,Math.round((drag.pct0+dx/3)/SIZE_STEP)*SIZE_STEP));
+                if (meta.kind==='exit' && holding && drag.pct<100) {
+                    const reserved=holding.exits.filter(level=>level.role===meta.level.role && level.exit_id!==meta.level.exit_id).reduce((sum,level)=>sum+(level.quantity??0),0);
+                    drag.pct=Math.min(drag.pct,Math.max(0,(holding.amount-reserved)/holding.amount*100));
+                }
+                setMessage({text:meta.kind==='order'?`Order size ${drag.pct}%`:`${drag.line.title.split(' ')[0]} ${drag.pct>=100?'Full':`${drag.pct}%`}`,bad:false});
+            }
+            setDragView({...drag});
+        };
+        const up = (event: PointerEvent) => {
+            const drag=dragging.current;
+            if (!drag || event.pointerId!==drag.pointerId) return;
+            dragging.current=null;
+            chartRef.current?.applyOptions({handleScroll:true,handleScale:true});
+            justDragged.current=drag.axis!=null;
+            setDragView(null);setMessage(null);
+            const current=linesRef.current.find(line=>lineKey(line)===drag.key);
+            if (!current || stamp(current)!==drag.stamp) {say('Target changed — not moved',true);return;}
+            moving.current=true;
+            void finish(drag.line,drag.axis,drag.price,drag.price0,drag.pct,drag.pct0).finally(()=>{moving.current=false;});
+        };
+        const cancel = () => cancelDrag();
+        const key = (event: KeyboardEvent) => {if(event.key==='Escape'){latest.current.onClickMode(null);cancelDrag();}};
+        window.addEventListener('pointerdown',down);
+        window.addEventListener('pointermove',move);
+        window.addEventListener('pointerup',up);
+        window.addEventListener('pointercancel',cancel);
+        window.addEventListener('blur',cancel);
+        window.addEventListener('keydown',key);
+        return () => {
+            window.removeEventListener('pointerdown',down);window.removeEventListener('pointermove',move);window.removeEventListener('pointerup',up);
+            window.removeEventListener('pointercancel',cancel);window.removeEventListener('blur',cancel);window.removeEventListener('keydown',key);
+        };
+    });
+
+    const startDrag = (index: number, event: React.PointerEvent, direct=false) => {
+        if (event.button!==0 || dragging.current) return;
+        if (moving.current) {say('Waiting for the previous move');return;}
+        justDragged.current=false;
         latest.current.onClickMode(null);
-        const line = lines[index];
-        event.preventDefault();
-        event.stopPropagation();
-        const pct = line.meta.kind === 'order' ? 100 : sizeOf(line) ?? 100;
-        dragging.current = { index, axis: null, x0: event.clientX, y0: event.clientY, price0: line.price, pct0: pct, price: line.price, pct };
-        chartRef.current?.applyOptions({ handleScroll: false, handleScale: false });
+        const line=lines[index];
+        event.preventDefault();event.stopPropagation();
+        const pct=line.meta.kind==='order'?100:sizeOf(line)??100;
+        dragging.current={line,key:lineKey(line),stamp:stamp(line),direct,pointerId:event.pointerId,axis:null,x0:event.clientX,y0:event.clientY,price0:line.price,pct0:pct,price:line.price,pct};
+        chartRef.current?.applyOptions({handleScroll:false,handleScale:false});
     };
 
     return (
         <div className="relative w-full h-full">
             <div ref={container} className="absolute inset-0" data-testid="manual-chart" />
+            {fillDetail && <section aria-label="Manual fill details" className="absolute right-3 top-8 z-30 max-h-[65%] w-72 max-w-[85%] overflow-y-auto rounded-lg border border-gray-700 bg-surface/95 p-3 shadow-xl text-xs">
+                <div className="flex justify-between gap-2 mb-2"><strong>{instrument} · {fillDetail.fills.length} fill{fillDetail.fills.length===1?'':'s'}</strong><button type="button" aria-label="Close fill details" className="text-gray-400 hover:text-white" onClick={()=>setSelectedFill(null)}>×</button></div>
+                <div className="space-y-3">{fillDetail.fills.map(fill=><div key={fill.id}>
+                    <div className="font-semibold text-gray-200">{fillEffect(fill)} {fill.side.toUpperCase()} · #{fill.position_id}</div>
+                    <div className="text-gray-400">{new Date(fill.at).toLocaleString()} (local)</div>
+                    <div className="font-mono">{fmt(fill.price,precision)} {currency} · {qty(fill.quantity)} {base(instrument)}</div>
+                    {(fill.effect==='reduce'||fill.effect==='close')&&<div className="text-gray-300">Realized PnL {fill.realized_pnl==null?'—':`${fill.realized_pnl>0?'+':''}${fmt(fill.realized_pnl)}`} {currency}</div>}
+                </div>)}</div>
+                <p className="text-[10px] text-gray-500 mt-2">Recorded executions. Flags belong to the candle; details show actual fill prices. Realized PnL excludes fees and funding.</p>
+            </section>}
             <div ref={chips} className="absolute inset-0 pointer-events-none z-10 overflow-hidden">
-                {lines.map((line, index) => {
+                {displayLines.map((line, index) => {
                     if (line.meta.kind === 'static') return null;
-                    const size = line.meta.kind === 'order' ? qty(line.meta.order.amount - line.meta.order.filled) : (() => { const pct = sizeOf(line); return pct == null ? null : pct >= 100 ? 'Full' : `${pct}%`; })();
+                    const readOnly=line.meta.kind==='pending-exit';
+                    const shownPct=dragView?.key===lineKey(line)&&dragView.axis==='x'?dragView.pct:null;
+                    const size = line.meta.kind === 'order' ? qty(line.meta.order.amount - line.meta.order.filled) : (() => { const pct = shownPct ?? sizeOf(line); return pct == null ? null : pct >= 100 ? 'Full' : `${pct}%`; })();
                     const tone = line.meta.kind === 'order' ? 'border-blue-500/50 text-blue-300'
                         : line.meta.kind === 'draft-price' ? 'border-yellow-500/50 text-yellow-300'
                             : line.color === '#22c55e' ? 'border-green-500/50 text-green-300' : 'border-red-500/50 text-red-300';
                     const label = line.meta.kind === 'order' ? line.meta.order.side.toUpperCase() : line.meta.kind === 'draft-price' ? 'Limit' : line.title.split(' ')[0].replace(/\d+$/, '');
                     return (
+                        <div key={lineKey(line)}>
+                        {!readOnly && <div data-line={index} aria-label={`Move ${line.title} price line`} onPointerDown={event=>startDrag(index,event,true)}
+                            title="Drag the price line up or down. Esc cancels."
+                            className="pointer-events-auto absolute left-0 h-2 -translate-y-1/2 cursor-ns-resize hover:bg-white/10" style={{touchAction:'none'}} />}
                         <div
-                            key={`${index}:${line.title}`}
                             data-chip={index}
-                            role="slider"
+                            role={readOnly ? 'note' : 'slider'}
                             aria-label={`${line.title} at ${fmt(line.price, precision)}`}
                             aria-valuenow={line.price}
-                            tabIndex={0}
-                            onPointerDown={event => startDrag(index, event)}
+                            tabIndex={readOnly ? undefined : 0}
+                            onPointerDown={readOnly ? undefined : event => startDrag(index, event)}
                             onClick={event => {
                                 event.stopPropagation();
                                 if (justDragged.current) return;
@@ -450,12 +561,16 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
                                 if (line.meta.kind === 'exit') onLevel(line.meta.level.role, line.price, { exitId: line.meta.level.exit_id });
                                 if (line.meta.kind === 'draft-level') onLevel(ticket.levels[line.meta.index].role, line.price, { index: line.meta.index });
                             }}
-                            className={`pointer-events-auto absolute left-2 -translate-y-1/2 flex items-center gap-1 select-none rounded-md border bg-surface/90 backdrop-blur px-1.5 py-0.5 text-[10.5px] font-mono shadow cursor-grab ${tone}`}
-                            title="Drag up or down to move the price, left or right to change the size"
+                            style={{touchAction:'none'}}
+                            className={`pointer-events-auto absolute left-2 -translate-y-1/2 flex items-center gap-1 select-none rounded-md border bg-surface/90 backdrop-blur px-1.5 py-0.5 text-[10.5px] font-mono shadow ${readOnly?'cursor-default':'cursor-grab'} ${tone}`}
+                            title={readOnly ? 'Attached to the pending entry. Edit after it fills. Moving it now requires cancelling and re-entering; fills during cancellation can change the size.' : 'Drag up or down to move the price, left or right to change the size'}
                         >
                             <span className="opacity-60">⠿</span><span>{label}</span><span className="text-white">{fmt(line.price, precision)}</span>
                             {size && <span className="px-1 rounded bg-white/10 text-white">{size}</span>}
                             {(line.meta.kind === 'draft-price' || line.meta.kind === 'draft-level') && <span className="text-gray-400">New entry</span>}
+                            {line.meta.kind==='pending-exit' && <span className="text-gray-400">Pending · read only</span>}
+                            {line.estimate && <PnlEstimate estimate={line.estimate} currency={currency} asset={base(instrument)}/>}
+                        </div>
                         </div>
                     );
                 })}

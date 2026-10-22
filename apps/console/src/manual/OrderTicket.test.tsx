@@ -22,6 +22,13 @@ const show = (state = ticket(), wallet: number | null = 1000, equity: number | n
 };
 
 describe('OrderTicket SL preview', () => {
+    it('shows each TP and SL estimate using the Full remainder while keeping the SL aggregate', () => {
+        const {risk}=show(ticket({levels:[{...newLevel('tp',false,25),price:'110'},{...newLevel('tp'),price:'120'},{...newLevel('sl'),price:'95'}]}));
+        expect(screen.getByLabelText('TP 1 estimated PnL')).toHaveTextContent('+10.00 USDT');
+        expect(screen.getByLabelText('TP 2 estimated PnL')).toHaveTextContent('+60.00 USDT');
+        expect(screen.getByLabelText('SL 1 estimated PnL')).toHaveTextContent('-20.00 USDT');
+        expect(risk.getByText('Estimated loss at SL').nextElementSibling).toHaveTextContent('20.00 USDT');
+    });
     it.each([
         ['long', '95', 'Assumes LONG entry'],
         ['short', '105', 'Assumes SHORT entry'],
@@ -70,6 +77,7 @@ describe('OrderTicket SL preview', () => {
         venue.unit = 'KRW'; venue.cashAccount = true;
         const { value } = show();
         expect(value('Estimated loss at SL')).toHaveTextContent('20.00 KRW');
+        expect(screen.getByLabelText('SL 1 estimated PnL')).toHaveTextContent('-20.00 KRW');
         expect(screen.queryByRole('button', { name: 'Sell / Short' })).not.toBeInTheDocument();
         expect(screen.getByRole('option', { name: 'KRW' })).toBeInTheDocument();
     });

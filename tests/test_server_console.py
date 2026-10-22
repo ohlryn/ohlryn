@@ -3625,3 +3625,186 @@ async def test_manual_chart_routes_are_optional_validated_reads(runtime):
         assert (
             await client.get("/api/v1/console/manual/candles", params={"instrument": "BTC"})
         ).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_manual_chart_reads_actual_fills_apart_from_strategy_and_registration(runtime):
+    from ohlryn.models.trade import Order, OrderType, PositionEffect, PositionSide, Trade
+
+    path, root, now = runtime
+    store = SqliteTradeStore(root / "trades.db")
+    trade = Trade(
+        pair="SOL/USDT:USDT",
+        entry_date=now,
+        entry_price=100,
+        side=PositionSide.SHORT,
+        amount=4,
+        stake_amount=400,
+        leverage=1,
+        strategy_id="manual",
+    )
+    for index, (effect, price, amount, tag, filled) in enumerate(
+        [
+            (PositionEffect.OPEN, 100, 4, None, True),
+            (PositionEffect.ADD, 101, 1, None, True),
+            (PositionEffect.REDUCE, 98, 2, None, True),
+            (PositionEffect.CLOSE, 97, 3, None, True),
+            (PositionEffect.OPEN, 99, 1, "manual_adopt", True),
+            (PositionEffect.CLOSE, 99, 1, "manual_release", True),
+            (PositionEffect.ADD, 99, 1, None, False),
+        ]
+    ):
+        trade.orders.append(
+            Order(
+                order_id=f"venue-{index}",
+                client_order_id=f"manual-{index}",
+                timestamp=now + timedelta(seconds=index),
+                order_type=OrderType.LIMIT,
+                position_effect=effect,
+                symbol=trade.pair,
+                side=trade.side,
+                price=price - 1,
+                avg_price=price,
+                amount=amount,
+                stake_amount=amount * price,
+                tag=tag,
+                is_filled=filled,
+                realized_pnl=6 if effect is PositionEffect.REDUCE else 0,
+            )
+        )
+    trade.is_open = False
+    try:
+        await store.save_trade(trade)
+        strategy = Trade(
+            pair=trade.pair,
+            entry_date=now,
+            entry_price=100,
+            side=PositionSide.LONG,
+            amount=1,
+            stake_amount=100,
+            leverage=1,
+            strategy_id="fixture",
+            orders=[trade.orders[0]],
+        )
+        await store.save_trade(strategy)
+    finally:
+        store.close()
+    params = {
+        "instrument": trade.pair,
+        "start": int(now.timestamp()) - 1,
+        "end": int(now.timestamp()) + 10,
+    }
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/console/manual/chart/fills", params=params)
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["status"] == "ready"
+        assert [row["effect"] for row in result["fills"]] == ["open", "add", "reduce", "close"]
+        assert [row["price"] for row in result["fills"]] == [100, 101, 98, 97]
+        assert [row["quantity"] for row in result["fills"]] == [4, 1, 2, 3]
+        assert result["fills"][2]["realized_pnl"] == 6
+        assert result["fills"][0]["realized_pnl"] is None
+        assert result["fills"][0]["side"] == "short"
+        assert len({row["id"] for row in result["fills"]}) == 4
+        limited = (
+            await client.get("/api/v1/console/manual/chart/fills", params={**params, "limit": 2})
+        ).json()
+        assert len(limited["fills"]) == 2 and limited["truncated"]
+        window = (
+            await client.get(
+                "/api/v1/console/manual/chart/fills",
+                params={**params, "start": int(now.timestamp()) + 2},
+            )
+        ).json()
+        assert [row["effect"] for row in window["fills"]] == ["reduce", "close"]
+        other = (
+            await client.get(
+                "/api/v1/console/manual/chart/fills",
+                params={**params, "instrument": "BTC/USDT:USDT"},
+            )
+        ).json()
+        assert other["fills"] == [] and not other["truncated"]
+
+
+@pytest.mark.asyncio
+async def test_manual_fills_distinguish_empty_unrecorded_and_unreadable_and_validate_window(
+    runtime,
+):
+    path, root, now = runtime
+    params = {
+        "instrument": "SOL/USDT:USDT",
+        "start": int(now.timestamp()) - 1,
+        "end": int(now.timestamp()) + 1,
+    }
+    async with client_for(path) as client:
+        empty = await client.get("/api/v1/console/manual/chart/fills", params=params)
+        assert empty.json() == {"status": "ready", "fills": [], "truncated": False, "omitted": 0}
+        invalid = await client.get(
+            "/api/v1/console/manual/chart/fills", params={**params, "end": params["start"]}
+        )
+        assert invalid.status_code == 422
+        (root / "trades.db").unlink()
+        missing = await client.get("/api/v1/console/manual/chart/fills", params=params)
+        assert missing.json()["status"] == "not-recorded"
+        assert not (root / "trades.db").exists()  # The reader never creates a ledger.
+        (root / "trades.db").write_text("unreadable ledger")
+        broken = await client.get("/api/v1/console/manual/chart/fills", params=params)
+        assert broken.status_code == 503
+        assert broken.json()["detail"]["reason"] == "artifact-unreadable"
+
+
+@pytest.mark.asyncio
+async def test_manual_fills_keep_partial_execution_identity_and_report_missing_values(runtime):
+    from ohlryn.models.trade import Order, OrderType, PositionEffect, PositionSide, Trade
+
+    path, root, now = runtime
+    store = SqliteTradeStore(root / "trades.db")
+    trade = Trade(
+        pair="SOL/USDT:USDT",
+        entry_date=now,
+        entry_price=100,
+        side=PositionSide.LONG,
+        amount=2,
+        stake_amount=200,
+        leverage=1,
+        strategy_id="manual",
+    )
+    # Same venue/client/time is still two distinct partial fills.
+    for effect, price in [
+        (PositionEffect.OPEN, 100),
+        (PositionEffect.ADD, 101),
+        (PositionEffect.ADD, 0),
+    ]:
+        trade.orders.append(
+            Order(
+                order_id="same",
+                client_order_id="same",
+                timestamp=now,
+                order_type=OrderType.LIMIT,
+                position_effect=effect,
+                symbol=trade.pair,
+                side=trade.side,
+                price=price,
+                avg_price=price,
+                amount=1,
+                stake_amount=100,
+            )
+        )
+    try:
+        await store.save_trade(trade)
+        await store.save_trade(trade)
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        response = await client.get(
+            "/api/v1/console/manual/chart/fills",
+            params={
+                "instrument": trade.pair,
+                "start": int(now.timestamp()) - 1,
+                "end": int(now.timestamp()) + 1,
+            },
+        )
+    result = response.json()
+    assert [row["price"] for row in result["fills"]] == [100, 101]
+    assert len({row["id"] for row in result["fills"]}) == 2
+    assert result["omitted"] == 1

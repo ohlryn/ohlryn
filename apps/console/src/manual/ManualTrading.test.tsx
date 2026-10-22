@@ -1,14 +1,15 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ManualHolding, ManualOrder, ManualQuote, ManualSection } from '../types';
+import type { ManualExitLevel, ManualHolding, ManualOrder, ManualQuote, ManualSection } from '../types';
 import { ManualTrading } from './ManualTrading';
-import type { OrderMove } from './ManualChart';
+import type { OrderChange, OrderMove } from './ManualChart';
 
 const api = vi.hoisted(() => ({
     getManualChartCapabilities: vi.fn().mockRejectedValue({response:{status:404}}),
     getManualChartPage: vi.fn(),
+    getManualChartFills: vi.fn().mockResolvedValue({status:'ready',fills:[],truncated:false,omitted:0}),
     getManualChartIndicators: vi.fn(),
     getManual: vi.fn(),
     getEntryBlocks: vi.fn(),
@@ -92,6 +93,27 @@ describe('ManualTrading', () => {
         api.cancelManualOrder.mockResolvedValue({});
         api.adoptResidual.mockResolvedValue({});
         api.setManualExit.mockResolvedValue({});
+    });
+
+    it('keeps history off until requested and reports truncated and unavailable history without disturbing orders', async () => {
+        api.getManualCandles.mockResolvedValue([{time:100,open:100,high:101,low:99,close:100,volume:1}]);
+        api.getManualChartFills.mockResolvedValue({status:'ready',fills:[],truncated:true,omitted:2});
+        renderAt();
+        await screen.findByTestId('chart');
+        expect(api.getManualChartFills).not.toHaveBeenCalled();
+        const toggle=screen.getByRole('button',{name:'Trade history'});
+        await userEvent.click(toggle);
+        await waitFor(()=>expect(screen.getByLabelText('Trade history status')).toHaveTextContent('Latest 1,000 fills only'));
+        expect(screen.getByLabelText('Trade history status')).toHaveTextContent('2 incomplete records omitted');
+        await userEvent.click(toggle);
+        expect(screen.queryByLabelText('Trade history status')).not.toBeInTheDocument();
+        api.getManualChartFills.mockRejectedValue({response:{status:404}});
+        await userEvent.click(toggle);
+        await waitFor(()=>expect(screen.getByLabelText('Trade history status')).toHaveTextContent('unavailable on this server'));
+        expect(screen.getByTestId('chart')).toHaveTextContent('SOL/USDT:USDT');
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+        await userEvent.click(toggle);
+        api.getManualChartFills.mockResolvedValue({status:'ready',fills:[],truncated:false,omitted:0});
     });
 
     it('처음 열면 보유 중인 종목을 보이고 ?sym=은 그 종목으로 연다', async () => {
@@ -347,8 +369,22 @@ describe('ManualTrading', () => {
         await userEvent.click(input.getByRole('button',{name:'Pick SL 1 on chart'}));expect(chart.props?.clickMode).toBe('sl');
         await userEvent.click(screen.getByRole('button',{name:'Pick SL 94'}));
         const dialog=within(screen.getByRole('dialog',{name:'Edit TP / SL'}));expect(dialog.getByLabelText('Exit price')).toHaveValue('94');
+        expect(dialog.getByLabelText('Exit estimated PnL')).toHaveTextContent('-60.00 USDT');
         await userEvent.click(dialog.getByRole('button',{name:'Use for entry'}));
         expect(input.getByLabelText('sl price 1')).toHaveValue('94');expect(input.getByRole('region',{name:'SL risk preview'})).toHaveTextContent('60.00 USDT');expect(api.setManualExit).not.toHaveBeenCalled();expect(chart.props?.clickMode).toBeNull();
+    });
+
+    it('the held exit modal previews Full remainder and updates PnL for price and partial size', async () => {
+        api.getManual.mockResolvedValue(section({holdings:[{...holding,exits:[{...holding.exits[0],covers:3},{...holding.exits[0],exit_id:'sl-fixed',price:98,quantity:1,covers:1}]}]}));
+        renderAt();await userEvent.click(await screen.findByRole('button',{name:'Pick SL 94'}));
+        const dialog=within(screen.getByRole('dialog',{name:'Edit TP / SL'}));
+        expect(dialog.getByLabelText('Exit estimated PnL')).toHaveTextContent('-18.00 USDT');
+        expect(dialog.getByLabelText('Exit estimated PnL')).toHaveTextContent('3 SOL');
+        await userEvent.clear(dialog.getByLabelText('Exit price'));await userEvent.type(dialog.getByLabelText('Exit price'),'96');
+        expect(dialog.getByLabelText('Exit estimated PnL')).toHaveTextContent('-12.00 USDT');
+        await userEvent.click(dialog.getByRole('button',{name:'Partial'}));await userEvent.clear(dialog.getByLabelText('Exit size'));await userEvent.type(dialog.getByLabelText('Exit size'),'25');
+        expect(dialog.getByLabelText('Exit estimated PnL')).toHaveTextContent('-4.00 USDT');
+        expect(api.setManualExit).not.toHaveBeenCalled();
     });
 
     it('종목 전환 시 차트에 해당 보유분의 평균 진입가와 최초 진입 시각만 전달한다', async () => {
@@ -371,6 +407,25 @@ describe('ManualTrading', () => {
             exits: [{ role: 'sl', kind: 'market', price: 85 }],
         });
         expect(api.cancelManualOrder.mock.invocationCallOrder[0]).toBeLessThan(api.sendManualOrder.mock.invocationCallOrder[0]);
+    });
+
+    it('moves only the observed unfilled entry remainder and preserves every attached exit', async () => {
+        const partial={...restingOrder,amount:6,filled:2,exits:[...restingOrder.exits,{role:'tp' as const,kind:'limit' as const,price:110,fraction:.25}]};
+        api.getManual.mockResolvedValue(section({orders:[partial]}));renderAt();
+        await screen.findByLabelText('Manual order');
+        const move=chart.props!.onOrder as (order:ManualOrder,change:OrderChange)=>Promise<OrderMove>;
+        await act(async()=>{ await expect(move(partial,{price:92})).resolves.toMatchObject({ok:true}); });
+        expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(),partial.instrument_id,expect.objectContaining({amount:4,price:92,exits:[{role:'sl',kind:'market',price:85},{role:'tp',kind:'limit',price:110,size:.25}]}));
+    });
+
+    it('a move captured before a symbol switch cannot cancel or edit the new symbol', async () => {
+        renderAt();await screen.findByLabelText('Manual order');
+        const move=chart.props!.onOrder as (order:ManualOrder,change:OrderChange)=>Promise<OrderMove>;
+        const exit=chart.props!.onExit as (level:ManualExitLevel,change:{price:number})=>Promise<boolean>;
+        await userEvent.click(screen.getByRole('button',{name:'ETH/USDT:USDT'}));
+        await expect(move(restingOrder,{price:92})).resolves.toMatchObject({ok:false,cancelled:false});
+        await expect(exit(holding.exits[0],{price:97})).resolves.toBe(false);
+        expect(api.cancelManualOrder).not.toHaveBeenCalled();expect(api.setManualExit).not.toHaveBeenCalled();
     });
 
     it('붙은 단계가 새 가격의 반대쪽이 되는 이동은 거는 주문을 건드리지 않고 거절한다', async () => {

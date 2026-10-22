@@ -1,6 +1,7 @@
 import { ChartTools } from './ChartTools';
+import { useManualFills } from './useManualFills';
 import { useManualChartData, useChartSettings, useChartCalculation } from './useManualChart';
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
 import { useBotStore } from '../store/botStore';
@@ -21,11 +22,11 @@ import { useCommands, useManualData } from './useManual';
 import { useConfirm, useToast } from './feedback';
 import { ManualSidebar } from './ManualSidebar';
 import { OrderTicket } from './OrderTicket';
-import { ManualChart, type ClickMode, type OrderMove, type LevelSource } from './ManualChart';
+import { ManualChart, type ClickMode, type OrderMove, type OrderChange, type LevelSource } from './ManualChart';
 import { ManualTabs, type ManualTab } from './ManualTabs';
 import { ExitLevelDialog, type LevelEdit } from './ExitLevelDialog';
 import { useVenue } from '../hooks/useVenue';
-import { figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, wouldFireNow, type EditedLevel, type Side, type TicketState } from './model';
+import { draftPnl, exitEstimates, figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, wouldFireNow, type EditedLevel, type Side, type TicketState } from './model';
 
 
 const blankTicket = (tpsl: boolean): TicketState => ({
@@ -80,6 +81,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
     const [visibleWindow,setVisibleWindow] = useState<{key:string;start:number;end:number}|null>(null);
     const chartKey = `${connection?.id}:${instrument}:${timeframe}`;
     const visible = visibleWindow?.key === chartKey ? visibleWindow : undefined;
+    const candleSeconds = timeframe==='1M'?0:Number.parseInt(timeframe)*({m:60,h:3600,d:86400,w:604800}[timeframe.at(-1)!] ?? 3600);
+    const fills = useManualFills(connection,instrument,timeframe,candleSeconds,candles,visible);
     const indicators = useChartCalculation(connection,instrument,timeframe,candles,settings,chartData.mode==='ready',visible);
     const chartWindow = useCallback((start:number,end:number)=>setVisibleWindow(current=>current?.key===chartKey&&current.start===start&&current.end===end?current:{key:chartKey,start,end}),[chartKey]);
     if (!chosen && section && !fallback) {
@@ -90,6 +93,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
 
     const holding = section?.holdings.find(h => h.instrument_id === instrument) ?? null;
     const orders = useMemo(() => (section?.orders ?? []).filter(order => order.instrument_id === instrument), [section, instrument]);
+    const live = useRef({instrument,holding,orders});
+    useEffect(() => { live.current={instrument,holding,orders}; });
     const precision = useCallback((symbol: string) => (symbol === instrument ? quote?.price_precision : null) ?? 2, [instrument, quote]);
     const wallet = section?.account?.wallet ?? null;
     const available = section?.account?.available ?? null;
@@ -137,7 +142,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
     };
 
     const changeExit = async (level: ManualExitLevel, change: { price?: number; fraction?: number | null }) => {
-        if (!holding) return false;
+        if (!holding || live.current.instrument!==instrument || live.current.holding?.position_id!==holding.position_id || !live.current.holding.exits.some(item=>item.exit_id===level.exit_id)) return false;
         const fraction = change.fraction === undefined ? (level.quantity == null ? null : level.quantity / holding.amount) : change.fraction;
         return commands.run(`exit:${level.exit_id}`, () => setManualExit(connection, instrument, {
             exit_id: level.exit_id,
@@ -200,12 +205,36 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         return failure;
     };
 
-    const replaceOrder = async (order: ManualOrder, change: { price?: number; amount?: number }): Promise<OrderMove> => {
+    const estimateLevel = (price: number, size: number | null) => {
+        if (!levelEdit) return { quantity: null, pnl: null, side: null };
+        const full = size === null;
+        if (levelEdit.target.kind === 'position' && holding) {
+            const id = levelEdit.target.exitId ?? (full ? holding.exits.find(level => level.role === levelEdit.role && level.quantity === null)?.exit_id : undefined);
+            const levels = holding.exits.map(level => ({role:level.role,price:level.price,quantity:level.quantity}));
+            const index = id ? holding.exits.findIndex(level => level.exit_id === id) : levels.length;
+            levels[index] = {role:levelEdit.role,price,quantity:full ? null : size * holding.amount};
+            return {...exitEstimates(holding.side,holding.average_price,holding.amount,levels)[index],side:holding.side};
+        }
+        const levels = [...ticket.levels];
+        const target = levelEdit.target;
+        const found = target.kind === 'entry' ? target.index ?? levels.findIndex(level => level.role === levelEdit.role && (!Number(level.price) || (full && level.full))) : -1;
+        const index = found < 0 ? levels.length : found;
+        levels[index] = {role:levelEdit.role,kind:levelEdit.kind,price:String(price),full,pct:String((size ?? 1)*100)};
+        const preview = draftPnl({...ticket,levels},quote?.price ?? null,venue.cashAccount);
+        return {...preview.estimates[index],side:preview.side};
+    };
+
+    const replaceOrder = async (order: ManualOrder, change: OrderChange): Promise<OrderMove> => {
+        const current = live.current.orders.find(item=>item.client_order_id===order.client_order_id);
+        if (live.current.instrument!==order.instrument_id || !current || current.price!==order.price || current.amount!==order.amount || current.filled!==order.filled || current.side!==order.side || current.status!==order.status || JSON.stringify(current.exits)!==JSON.stringify(order.exits)) {
+            return {ok:false,cancelled:false,reason:'The order changed. Choose it again.'};
+        }
         const side: Side = order.side === 'buy' ? 'long' : 'short';
         const price = change.price ?? order.price;
         const amount = change.amount ?? order.amount - order.filled;
+        const exits = order.exits;
         // What the bot would refuse is refused here, before the order resting now is touched.
-        const wrong = price == null ? undefined : order.exits.find(level => !onItsSide(side, level.role, price, level.price));
+        const wrong = price == null ? undefined : exits.find(level => !onItsSide(side, level.role, price, level.price));
         if (wrong) {
             return { ok: false, cancelled: false, reason: `its ${wrong.role.toUpperCase()} at ${wrong.price} would be on the wrong side of ${price}` };
         }
@@ -215,7 +244,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         if (quote?.min_notional != null && price != null && amount * price + 1e-9 < quote.min_notional) {
             return { ok: false, cancelled: false, reason: `below the venue minimum order value of ${quote.min_notional}${venue.unit ? ` ${venue.unit}` : ''}` };
         }
-        const resend = async (at: number | null, size: number): Promise<OrderMove> => {
+        const resend = async (at: number | null, size: number, attached = exits): Promise<OrderMove> => {
+            if (live.current.instrument!==order.instrument_id) return {ok:false,cancelled:true,reason:'Selection changed after cancellation.',restore:()=>resend(order.price,order.amount-order.filled,order.exits)};
             let id: string | null = null;
             const failure = await commands.attempt(`order:${order.client_order_id}`, async () => {
                 const receipt = await sendManualOrder(connection, order.instrument_id, {
@@ -224,12 +254,12 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                     amount: size,
                     order_type: 'limit',
                     price: at ?? undefined,
-                    exits: order.exits.map(level => ({ role: level.role, kind: level.kind, price: level.price, ...(level.fraction == null ? {} : { size: level.fraction }) })),
+                    exits: attached.map(level => ({ role: level.role, kind: level.kind, price: level.price, ...(level.fraction == null ? {} : { size: level.fraction }) })),
                 }) as OperatorReceipt;
                 const outcome = receipt?.result?.outcomes?.[0] as { client_order_id?: string } | undefined;
                 id = outcome?.client_order_id ?? null;
             });
-            return failure === null ? { ok: true, id } : { ok: false, cancelled: true, reason: failure, restore: () => resend(order.price, order.amount - order.filled) };
+            return failure === null ? { ok: true, id } : { ok: false, cancelled: true, reason: failure, restore: () => resend(order.price, order.amount - order.filled, order.exits) };
         };
         const cancelled = await commands.attempt(`order:${order.client_order_id}`, () => cancelManualOrder(connection, order.client_order_id));
         if (cancelled !== null) return { ok: false, cancelled: false, reason: cancelled };
@@ -288,7 +318,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                         <div className="shrink-0 z-20 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50 gap-3 flex-wrap">
                             <div className="flex items-center gap-3 flex-wrap">
                                 <span className="font-bold text-white">{instrument || '—'}</span>
-                                <ChartTools capabilities={chartData.capabilities} timeframe={timeframe} onTimeframe={setTimeframe} settings={settings} onSettings={saveSettings} unavailable={chartData.mode==='legacy'} calculationError={indicators.error} />
+                                <ChartTools capabilities={chartData.capabilities} timeframe={timeframe} onTimeframe={setTimeframe} settings={settings} onSettings={saveSettings} unavailable={chartData.mode==='legacy'} calculationError={indicators.error} historyEnabled={fills.enabled} onHistory={fills.toggle} />
                                 <span className="text-[11px] text-gray-500 flex gap-3 font-mono">
                                     <span>Mark <span className="text-gray-300">{fmt(quote?.mark_price ?? holding?.mark_price, quote?.price_precision ?? 2)}</span></span>
                                     {!venue.cashAccount && (
@@ -312,7 +342,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                                         <button key={mode} type="button" aria-pressed={clickMode === mode} onClick={() => { setEntryPick(null); setClickMode(current => current === mode ? null : mode); }} className={`px-2.5 py-0.5 rounded-md text-xs font-medium ${clickMode === mode ? `bg-surface-overlay ${color}` : 'text-gray-500 hover:text-gray-300'}`}>{label}</button>
                                     ))}
                                 </div>
-                                <span className="text-[10.5px] text-gray-600 max-xl:hidden">· drag a chip ↕ price, ↔ size · Esc cancels · Undo after drop</span>
+                                <span className="text-[10.5px] text-gray-600 max-xl:hidden">· drag line ↕ price · chip ↔ size · Esc cancels · Undo after drop</span>
                                 <div className="font-mono text-white text-lg font-bold tabular-nums">{fmt(quote?.price, quote?.price_precision ?? 2)}</div>
                             </div>
                         </div>
@@ -322,6 +352,11 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                                 {chartData.mode==='legacy'||chartData.mode==='ready'?null:chartData.mode==='loading'?'Loading chart…':<button onClick={chartData.retry}>Retry chart</button>}
                                 {chartData.error&&<span className="text-red-300">{chartData.error} <button onClick={chartData.mode==='error'?chartData.retry:()=>void chartData.loadMore()}>Retry</button></span>}
                                 {chartData.historyPaused&&<button className="text-blue-300" onClick={()=>void chartData.loadMore()}>Retry history</button>}
+                                {fills.enabled&&<span aria-label="Trade history status">
+                                    {fills.loading?'Loading trade history…':fills.error?<>{fills.error} <button className="text-blue-300" onClick={fills.retry}>Retry trades</button></>:fills.page?.status==='not-recorded'?'Trade history not recorded':fills.page?`${fills.page.fills.length} fills in chart window`:''}
+                                    {fills.page?.truncated&&' · Latest 1,000 fills only; narrow the chart window'}
+                                    {!!fills.page?.omitted&&` · ${fills.page.omitted} incomplete records omitted`}
+                                </span>}
                                 {indicators.loading&&'Recalculating indicators…'}
                                 {indicators.error&&<span className="text-red-300">{indicators.error}</span>}
                                 {indicators.calculation&&<span title="Uses this calculation origin with up to 5,000 seed candles; recursive values may change after loading history.">{indicators.calculation.status==='ready'?'Indicators':'Insufficient seed history'} · origin {indicators.calculation.calculation_origin?new Date(indicators.calculation.calculation_origin*1000).toISOString().slice(0,16):'—'}</span>}
@@ -336,9 +371,13 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                                     calculation={indicators.calculation}
                                     settings={settings}
                                     candles={candles}
-                                    candleSeconds={timeframe==='1M'?0:Number.parseInt(timeframe)*({m:60,h:3600,d:86400,w:604800}[timeframe.at(-1)!] ?? 3600)}
+                                    candleSeconds={candleSeconds}
+                                    fills={fills.enabled ? fills.page?.fills ?? [] : null}
                                     precision={quote?.price_precision ?? 2}
                                     mark={quote?.mark_price ?? holding?.mark_price ?? quote?.price ?? null}
+                                    entryLast={quote?.price ?? null}
+                                    currency={venue.unit}
+                                    cashAccount={venue.cashAccount}
                                     holding={holding}
                                     orders={orders}
                                     ticket={ticket}
@@ -394,7 +433,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                 failure={commands.failure('order')}
             />
             {confirm.element}
-            {levelEdit && <ExitLevelDialog edit={levelEdit} quantity={levelEdit.target.kind === 'position' ? holding?.amount ?? 0 : figures(ticket, quote?.price ?? null, available).quantity} precision={precision(instrument)} onSave={saveLevel} onClose={() => setLevelEdit(null)} />}
+            {levelEdit && <ExitLevelDialog edit={levelEdit} quantity={levelEdit.target.kind === 'position' ? holding?.amount ?? 0 : figures(ticket, quote?.price ?? null, available).quantity} precision={precision(instrument)} estimate={estimateLevel} currency={venue.unit} onSave={saveLevel} onClose={() => setLevelEdit(null)} />}
             <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'watch:', 'level:')} onDismiss={commands.clear} />
         </div>
     );

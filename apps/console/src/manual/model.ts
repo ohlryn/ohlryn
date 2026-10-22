@@ -38,6 +38,56 @@ export const qty = (value: number | null | undefined): string =>
 
 export const base = (instrument: string) => instrument.split('/')[0];
 
+export interface ExitEstimate { quantity: number | null; pnl: number | null }
+export interface PricedExit { role: 'tp' | 'sl'; price: number; quantity: number | null }
+const validPositive = (value: number | null): value is number => value != null && Number.isFinite(value) && value > 0;
+
+/** Gross price-difference estimate in settlement currency, never leveraged twice. */
+export const exitPnl = (side: Side | null, entry: number | null, price: number | null, quantity: number | null): number | null => {
+    if (!side || !validPositive(entry) || !validPositive(price) || !validPositive(quantity)) return null;
+    const value = (price - entry) * (side === 'long' ? 1 : -1) * quantity;
+    return Number.isFinite(value) ? value : null;
+};
+
+/** Mirrors manual_exits.plan: fixed sizes nearest entry first, then Full remainder, per role. */
+export function exitEstimates(side: Side | null, entry: number, total: number, levels: PricedExit[]): ExitEstimate[] {
+    const result: ExitEstimate[] = levels.map(() => ({ quantity: null, pnl: null }));
+    if (!validPositive(entry) || !validPositive(total)) return result;
+    for (const role of ['tp', 'sl'] as const) {
+        const active = levels.map((level, index) => ({ ...level, index })).filter(level => level.role === role && level.price !== 0);
+        if (active.some(level => !validPositive(level.price) || (level.quantity !== null && !validPositive(level.quantity))) || active.filter(level => level.quantity === null).length > 1) continue;
+        let room = total;
+        const fixed = active.filter(level => level.quantity !== null).sort((a,b) => Math.abs(a.price-entry)-Math.abs(b.price-entry));
+        for (const level of [...fixed, ...active.filter(level => level.quantity === null)]) {
+            const quantity = Math.max(0, Math.min(level.quantity ?? room, room));
+            result[level.index] = { quantity, pnl: exitPnl(side, entry, level.price, quantity) };
+            room = Math.max(0, room - quantity);
+        }
+    }
+    return result;
+}
+
+/** The existing SL-risk direction assumption, shared by every new-entry estimate. */
+export function draftPnl(ticket: TicketState, last: number | null, cashAccount = false) {
+    const { price: entry, quantity } = figures(ticket, last, null);
+    const sl = ticket.levels.find(level => level.role === 'sl' && validPositive(Number(level.price)));
+    const tp = ticket.levels.find(level => level.role === 'tp' && validPositive(Number(level.price)));
+    const hint = sl ?? tp;
+    const side: Side | null = ticket.side ?? (cashAccount ? 'long' : !hint || !validPositive(entry) || Number(hint.price) === entry ? null : (hint.role === 'sl' ? Number(hint.price) < entry : Number(hint.price) > entry) ? 'long' : 'short');
+    const levels = ticket.levels.map(level => {
+        const price = Number(level.price);
+        const valid = side && validPositive(price) && price !== entry && onItsSide(side,level.role,entry,price);
+        return {role:level.role,price,quantity:!valid ? NaN : level.full ? null : Number(level.pct)>0 && Number(level.pct)<=100 ? quantity*Number(level.pct)/100 : NaN};
+    });
+    for (const role of ['tp', 'sl'] as const) {
+        const fixed = levels.filter(level => level.role === role && level.price !== 0 && level.quantity !== null);
+        if (fixed.reduce((sum, level) => sum + (level.quantity ?? 0), 0) > quantity + 1e-9) fixed.forEach(level => { level.quantity = NaN; });
+    }
+    return { side, entry, quantity, estimates: exitEstimates(side, entry, quantity, levels) };
+}
+
+export const pnlLabel = (pnl: number | null, unit: string) => `Est. PnL ${pnl != null && pnl > 0 ? '+' : ''}${fmt(pnl)}${unit ? ` ${unit}` : ''}`;
+
 /**
  * What the stops would cost if they fired. Fixed stops keep their quantity
  * nearest the entry first, and a Full stop takes what is left -- the same

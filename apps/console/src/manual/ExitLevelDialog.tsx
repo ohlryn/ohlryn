@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { base, fmt, qty } from './model';
+import { base, fmt, qty, type ExitEstimate, type Side } from './model';
+import { PnlEstimate } from './PnlEstimate';
 import type { ExitLevelInput } from '../services/api';
 
 export interface LevelEdit {
@@ -13,10 +14,12 @@ export interface LevelEdit {
     target: { kind: 'position'; positionId: number; exitId?: string } | { kind: 'entry'; index?: number };
 }
 
-export const ExitLevelDialog = ({ edit, quantity, precision, onSave, onClose }: {
+export const ExitLevelDialog = ({ edit, quantity, precision, estimate, currency, onSave, onClose }: {
     edit: LevelEdit;
     quantity: number;
     precision: number;
+    currency: string;
+    estimate: (price: number, size: number | null) => ExitEstimate & { side: Side | null };
     onSave: (level: ExitLevelInput) => Promise<string | null>;
     onClose: () => void;
 }) => {
@@ -30,6 +33,7 @@ export const ExitLevelDialog = ({ edit, quantity, precision, onSave, onClose }: 
     const fraction = full ? 1 : unit === 'percent' ? Number(size) / 100 : quantity > 0 ? Number(size) / quantity : NaN;
     const validPrice = Number.isFinite(Number(price)) && Number(price) > 0;
     const validSize = full || (size.trim() !== '' && Number.isFinite(fraction) && fraction > 0 && fraction <= 1);
+    const preview = estimate(Number(price), full ? null : validSize ? fraction : NaN);
     const save = async () => {
         if (busy || !validPrice || !validSize) return;
         setBusy(true);
@@ -68,7 +72,8 @@ export const ExitLevelDialog = ({ edit, quantity, precision, onSave, onClose }: 
                 </select>
             </div>}
             {edit.role === 'tp' && <label className="flex justify-between text-xs text-gray-400">Order type<select aria-label="Exit order type" disabled={busy} value={kind} onChange={event => setKind(event.target.value as 'limit' | 'market')} className="rounded bg-surface px-2 py-1 text-white"><option value="limit">Limit</option><option value="market">Market</option></select></label>}
-            <p className="text-xs text-gray-400">{full ? 'Full' : validSize ? `${fmt(fraction * 100)}%` : 'Choose a size from 0 to 100%'} · {validSize && quantity > 0 ? `${qty(quantity * fraction)} ${base(edit.instrument)}` : 'quantity —'} · {validPrice ? fmt(Number(price), precision) : 'price —'}</p>
+            <p className="text-xs text-gray-400">{full ? 'Full' : validSize ? `${fmt(fraction * 100)}%` : 'Choose a size from 0 to 100%'} · {preview.quantity != null ? `${qty(preview.quantity)} ${base(edit.instrument)}` : 'quantity —'} · {validPrice ? fmt(Number(price), precision) : 'price —'}</p>
+            <div><PnlEstimate label="Exit estimated PnL" estimate={preview} currency={currency} asset={base(edit.instrument)} />{edit.target.kind === 'entry' && preview.side && <span className="text-[10px] text-gray-500"> · Assumes {preview.side.toUpperCase()}</span>}</div>
             {failure && <p role="alert" className="text-xs text-red-300">{failure}</p>}
             <div className="flex justify-end gap-2">
                 <button type="button" disabled={busy || !validPrice || !validSize} onClick={() => { void save(); }} className="rounded bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-40">{busy ? 'Saving…' : edit.target.kind === 'position' ? 'Save level' : 'Use for entry'}</button>

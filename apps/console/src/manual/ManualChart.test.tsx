@@ -5,7 +5,7 @@ import { ManualChart } from './ManualChart';
 import { newLevel } from './model';
 
 // Keep the chart's real click routing; only its external canvas API is stubbed.
-const canvas = vi.hoisted(() => ({ click: null as null | ((event: { point: { y: number } }) => void), priceLine: vi.fn(), markers: vi.fn(), range:null as {from:number;to:number}|null, setRange:vi.fn(), fit:vi.fn() }));
+const canvas = vi.hoisted(() => ({ click: null as null | ((event: { point: { y: number }; hoveredObjectId?: string }) => void), priceLine: vi.fn(), markers: vi.fn(), range:null as {from:number;to:number}|null, setRange:vi.fn(), fit:vi.fn() }));
 vi.mock('lightweight-charts', () => ({
     LineSeries: {}, HistogramSeries: {}, CandlestickSeries: {}, ColorType: { Solid: 'solid' }, CrosshairMode: { Normal: 0 },
     createSeriesMarkers: () => ({ setMarkers: canvas.markers, detach: vi.fn() }),
@@ -37,6 +37,80 @@ const props = (): ComponentProps<typeof ManualChart> => ({
 });
 
 describe('ManualChart level editor', () => {
+    it('shows grouped actual fill details on flag click, suppresses duplicate entry and restores it when off', () => {
+        const state=props();state.clickMode=null;state.holding!.opened_at='1970-01-01T00:01:50Z';
+        state.candles=[{time:100,open:100,high:101,low:99,close:100,volume:1}];state.candleSeconds=100;
+        const fills=[{id:'1',position_id:12,instrument_id:state.instrument,at:'1970-01-01T00:01:50Z',effect:'open' as const,side:'long' as const,price:100,quantity:4,realized_pnl:null},{id:'2',position_id:12,instrument_id:state.instrument,at:'1970-01-01T00:02:00Z',effect:'reduce' as const,side:'long' as const,price:105,quantity:1,realized_pnl:5}];
+        const view=render(<ManualChart {...state} fills={fills}/>);
+        expect(canvas.markers.mock.lastCall?.[0]).toEqual([expect.objectContaining({id:'fill:100',text:'2 fills'})]);
+        act(()=>canvas.click?.({point:{y:100},hoveredObjectId:'fill:100'}));
+        const detail=view.getByRole('region',{name:'Manual fill details'});
+        expect(detail).toHaveTextContent('ENTRY LONG');expect(detail).toHaveTextContent('REDUCE LONG');
+        expect(detail).toHaveTextContent('105.00');expect(detail).toHaveTextContent('Realized PnL +5.00 USDT');
+        expect(state.onLevel).not.toHaveBeenCalled();expect(state.onTicket).not.toHaveBeenCalled();
+        view.rerender(<ManualChart {...state} fills={null}/>);
+        expect(view.queryByRole('region',{name:'Manual fill details'})).not.toBeInTheDocument();
+        expect(canvas.markers.mock.lastCall?.[0]).toEqual([expect.objectContaining({text:'BUY'})]);
+    });
+    it('shows PnL for a pending attached exit without offering an unsafe independent move', () => {
+        const state=props();state.orders=[{client_order_id:'pending',instrument_id:state.instrument,side:'buy',order_type:'limit',price:90,amount:6,filled:2,status:'NEW',risk:null,created_at:'',exits:[{role:'sl',kind:'market',price:85,fraction:null}]}];
+        const view=render(<ManualChart {...state}/>);
+        expect(view.queryByLabelText('Move SL Full (pending) price line')).not.toBeInTheDocument();
+        const note=view.getByRole('note',{name:'SL Full (pending) at 85.00'});
+        expect(note).toHaveTextContent('read only');expect(note).toHaveTextContent('-20.00 USDT');expect(note).toHaveTextContent('4 SOL');
+        fireEvent.pointerDown(note,{clientX:500,clientY:85});fireEvent.pointerMove(window,{clientX:500,clientY:80});fireEvent.pointerUp(window);
+        expect(state.onOrder).not.toHaveBeenCalled();
+    });
+    it('uses the entry last price and supplied settlement currency without borrowing the holding or mark', () => {
+        const state=props();state.ticket={...state.ticket,orderType:'market'};state.mark=101;
+        const view=render(<ManualChart {...state} currency="KRW" entryLast={null}/>);
+        expect(view.getByRole('slider',{name:'SL Full (new entry) at 96.00'})).toHaveTextContent('Est. PnL — KRW');
+        view.rerender(<ManualChart {...state} currency="KRW" entryLast={105}/>);
+        expect(view.getByRole('slider',{name:'SL Full (new entry) at 96.00'})).toHaveTextContent('-18.00 KRW');
+    });
+    it('grabs the price line itself and keeps price/chip/PnL synchronized before drop', async () => {
+        const state=props();state.holding!.exits=[{exit_id:'tp-1',role:'tp',kind:'limit',price:110,quantity:1,covers:1,client_order_id:null,refused:null,created_at:null,updated_at:null,order_status:'NEW',reduce_only:true,locks_profit:false}];
+        state.onExit=vi.fn().mockResolvedValue(false);
+        const view=render(<ManualChart {...state}/>);
+        const line=view.getByLabelText('Move TP 25% price line');
+        fireEvent.pointerDown(line,{clientX:500,clientY:110,pointerId:1});
+        fireEvent.pointerMove(window,{clientX:500,clientY:115,pointerId:1});
+        expect(view.getByRole('slider',{name:'TP 25% at 115.00'})).toHaveTextContent('+15.00 USDT');
+        expect(state.onExit).not.toHaveBeenCalled();
+        await act(async()=>fireEvent.pointerUp(window,{pointerId:1}));
+        expect(state.onExit).toHaveBeenCalledExactlyOnceWith(state.holding!.exits[0],{price:115});
+        expect(view.getByRole('slider',{name:'TP 25% at 110.00'})).toHaveTextContent('+10.00 USDT');
+    });
+    it('click, sub-threshold motion and pointercancel never submit a move', () => {
+        const state=props();const view=render(<ManualChart {...state}/>);const line=view.getByLabelText('Move Entry limit price line');
+        fireEvent.pointerDown(line,{clientX:500,clientY:100});fireEvent.pointerMove(window,{clientX:500,clientY:102});fireEvent.pointerUp(window);
+        fireEvent.pointerDown(line,{clientX:500,clientY:100});fireEvent.pointerMove(window,{clientX:500,clientY:90});fireEvent.pointerCancel(window);fireEvent.pointerUp(window);
+        expect(state.onTicket).not.toHaveBeenCalled();expect(state.onOrder).not.toHaveBeenCalled();expect(state.onExit).not.toHaveBeenCalled();
+        expect(view.getByRole('slider',{name:'Entry limit at 100.00'})).toBeInTheDocument();
+    });
+    it('keeps the captured exit identity when polling inserts a different line ahead of it', async () => {
+        const state=props();state.holding!.exits=[{exit_id:'sl-1',role:'sl',kind:'market',price:95,quantity:null,covers:4,client_order_id:null,refused:null,created_at:null,updated_at:null,order_status:'NEW',reduce_only:true,locks_profit:false}];
+        const view=render(<ManualChart {...state}/>);const chip=view.getByRole('slider',{name:'SL Full at 95.00'});
+        fireEvent.pointerDown(chip,{clientX:200,clientY:95});
+        view.rerender(<ManualChart {...state} holding={{...state.holding!,exits:[{...state.holding!.exits[0],exit_id:'tp-1',role:'tp',price:110},...state.holding!.exits]}}/>);
+        await act(async()=>{fireEvent.pointerMove(window,{clientX:200,clientY:90});fireEvent.pointerUp(window);});
+        expect(state.onExit).toHaveBeenCalledWith(state.holding!.exits[0],{price:90});
+    });
+    it('aborts a drag if the selected holding is replaced even when the exit id is reused', () => {
+        const state=props();const view=render(<ManualChart {...state}/>);const line=view.getByLabelText('Move Entry limit price line');
+        fireEvent.pointerDown(line,{clientX:500,clientY:100});fireEvent.pointerMove(window,{clientX:500,clientY:90});
+        view.rerender(<ManualChart {...state} instrument="BTC/USDT:USDT"/>);fireEvent.pointerUp(window);
+        expect(state.onTicket).not.toHaveBeenCalled();expect(state.onExit).not.toHaveBeenCalled();
+        expect(view.getByRole('slider',{name:'Entry limit at 100.00'})).toBeInTheDocument();
+    });
+    it('does not apply an old holding gesture to a replacement position with the same exit id', () => {
+        const state=props();state.holding!.exits=[{exit_id:'sl-1',role:'sl',kind:'market',price:95,quantity:null,covers:4,client_order_id:null,refused:null,created_at:null,updated_at:null,order_status:'NEW',reduce_only:true,locks_profit:false}];
+        const view=render(<ManualChart {...state}/>);const line=view.getByLabelText('Move SL Full price line');
+        fireEvent.pointerDown(line,{clientX:500,clientY:95});fireEvent.pointerMove(window,{clientX:500,clientY:90});
+        view.rerender(<ManualChart {...state} holding={{...state.holding!,position_id:99,exits:[{...state.holding!.exits[0],price:94}]}}/>);
+        fireEvent.pointerUp(window);expect(state.onExit).not.toHaveBeenCalled();
+        expect(view.getByRole('slider',{name:'SL Full at 94.00'})).toBeInTheDocument();
+    });
     it('평균 진입가 선 라벨은 캔들 범위 밖의 최초 진입 날짜와 현지 시각도 표시한다', () => {
         const state = props();
         state.holding!.opened_at = '2026-10-14T00:00:00Z';

@@ -1,7 +1,9 @@
 import { Crosshair, Lock, X } from 'lucide-react';
+import { PnlEstimate } from './PnlEstimate';
 import type { EntryBlock, ManualQuote } from '../types';
 import {
     base,
+    draftPnl,
     estimatedLiquidation,
     figures,
     fmt,
@@ -56,14 +58,8 @@ export const OrderTicket = ({ instrument, ticket, onChange, onPickLevel, quote, 
     const refusedShort = refusal('short', sizedTicket, now, quote, available, blocks, instrument, venue);
     const strategyNet = quote?.strategy_net ?? 0;
     const strategySide: Side | null = Math.abs(strategyNet) > 1e-12 ? (strategyNet > 0 ? 'long' : 'short') : null;
-    const guessSide = (): Side | null => {
-        const stop = Number(ticket.levels.find(level => level.role === 'sl' && positive(Number(level.price)))?.price);
-        const target = Number(ticket.levels.find(level => level.role === 'tp' && positive(Number(level.price)))?.price);
-        if (stop) return stop < now.price ? 'long' : 'short';
-        if (target) return target > now.price ? 'long' : 'short';
-        return null;
-    };
-    const previewSide = ticket.side ?? (cashAccount ? 'long' : guessSide());
+    const pnl = draftPnl(sizedTicket, last, cashAccount);
+    const previewSide = pnl.side;
     // Blank levels are omitted from the entry; any entered SL must be usable
     // before its plan can be described as a loss estimate.
     const stops = ticket.levels.filter(level => level.role === 'sl' && level.price.trim() !== '');
@@ -114,7 +110,8 @@ export const OrderTicket = ({ instrument, ticket, onChange, onPickLevel, quote, 
 
                 </div>
                 {rows.map(({ level, index }, n) => (
-                    <div key={index} className="flex items-center gap-1.5">
+                    <div key={index}>
+                    <div className="flex items-center gap-1.5">
                         {rows.length > 1 && <span className={`w-4 text-[10px] font-mono ${color} opacity-70`}>{n + 1}</span>}
                         <input
                             aria-label={`${role} price ${n + 1}`}
@@ -145,6 +142,8 @@ export const OrderTicket = ({ instrument, ticket, onChange, onPickLevel, quote, 
                             <X className="w-3 h-3" />
                         </button>
                     </div>
+                    <div className="text-right leading-4"><PnlEstimate label={`${role.toUpperCase()} ${n + 1} estimated PnL`} estimate={pnl.estimates[index]} currency={unit} asset={base(instrument)} /></div>
+                    </div>
                 ))}
                 {share > 100 && <div className="text-[10.5px] text-red-400">Sizes add up to {share}%</div>}
             </div>
@@ -160,7 +159,7 @@ export const OrderTicket = ({ instrument, ticket, onChange, onPickLevel, quote, 
                     {fixedLeverage != null ? <span className="ml-auto text-[11px] text-amber-400 flex items-center gap-1" title="Leverage is fixed for this symbol"><Lock className="w-3 h-3" />{fixedLeverage}x</span> : <select aria-label="Leverage" value={ticket.leverage} onChange={event => set({ leverage: Number(event.target.value) })} className="ml-auto bg-surface-overlay text-xs rounded px-1">{LEVERAGES.map(value => <option key={value} value={value}>{value}x</option>)}</select>}
                 </>}
             </div>
-            <div aria-label="Entry inputs" className="min-h-0 flex-1 overflow-y-auto p-3 space-y-2">
+            <div aria-label="Entry inputs" className="min-h-0 flex-1 overflow-y-auto p-3 space-y-1.5">
                 <div className="flex items-center bg-gray-800 rounded-lg p-0.5 text-sm">
                     {(['limit', 'market'] as const).map(type => (
                         <button key={type} type="button" onClick={() => set({ orderType: type })} className={`flex-1 px-3 py-1 rounded-md text-xs font-medium transition-all ${ticket.orderType === type ? 'bg-surface-overlay text-white shadow' : 'text-gray-500 hover:text-gray-300'}`}>

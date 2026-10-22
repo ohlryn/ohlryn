@@ -1,6 +1,34 @@
 import { describe, expect, it } from 'vitest';
 import type { EntryBlock, ManualExitLevel, ManualQuote } from '../types';
-import { estimatedLiquidation, figures, levelSteps, reduceCloses, levelsForOrder, netPnl, newLevel, onItsSide, refusal, stopRisk, wouldFireNow, type TicketState } from './model';
+import { estimatedLiquidation, figures, levelSteps, reduceCloses, levelsForOrder, netPnl, newLevel, onItsSide, refusal, stopRisk, wouldFireNow, exitPnl, exitEstimates, draftPnl, type TicketState } from './model';
+
+describe('per-exit estimated PnL', () => {
+    it('counts Full as the remainder independently for TP and SL without leverage', () => {
+        const levels = [{role:'tp' as const,price:110,quantity:1},{role:'tp' as const,price:120,quantity:null},{role:'sl' as const,price:95,quantity:2},{role:'sl' as const,price:90,quantity:null}];
+        expect(exitEstimates('long',100,4,levels)).toEqual([{quantity:1,pnl:10},{quantity:3,pnl:60},{quantity:2,pnl:-10},{quantity:2,pnl:-20}]);
+        expect(exitPnl('short',100,90,1.5)).toBe(15);
+        expect(exitPnl('short',100,105,2)).toBe(-10);
+    });
+    it.each([null,0,-1,NaN,Infinity])('unknown/invalid entry %s is not a zero estimate', entry => expect(exitPnl('long',entry,110,1)).toBeNull());
+    it('clips fixed coverage nearest entry first and leaves no imaginary Full coverage', () => {
+        expect(exitEstimates('long',100,2,[{role:'sl',price:90,quantity:2},{role:'sl',price:95,quantity:1},{role:'sl',price:85,quantity:null}])).toEqual([{quantity:1,pnl:-10},{quantity:1,pnl:-5},{quantity:0,pnl:null}]);
+    });
+    it('hides estimates for new-entry levels the directional submission guard would reject', () => {
+        const state=ticket({price:'100',size:'1',tpsl:true,levels:[{...newLevel('sl'),price:'95'},{...newLevel('tp'),price:'90'}]});
+        expect(draftPnl(state,null).estimates[1].pnl).toBeNull();
+        expect(draftPnl({...state,levels:[{...newLevel('sl'),price:'105'}]},null,true).estimates[0].pnl).toBeNull();
+        expect(draftPnl({...state,side:'long',levels:[{...newLevel('tp'),price:'100'}]},null).estimates[0].pnl).toBeNull();
+        expect(exitPnl('long',100,105,1)).toBe(5); // A held SL may legitimately lock profit.
+    });
+    it('sizes new-entry estimates from notional and labels the same inferred side as SL risk', () => {
+        const state=ticket({unit:'usdt',size:'1000',price:'100',leverage:20,tpsl:true,levels:[{...newLevel('tp',false,25),price:'110'},{...newLevel('tp'),price:'120'},{...newLevel('sl'),price:'95'}]});
+        expect(draftPnl(state,null).side).toBe('long');
+        expect(draftPnl(state,null).estimates.map(item=>item.pnl)).toEqual([25,150,-50]);
+        expect(draftPnl({...state,side:'short',levels:[{...newLevel('tp'),price:'90'}]},null).estimates[0].pnl).toBe(100);
+        expect(draftPnl({...state,size:''},null).estimates[0].pnl).toBeNull();
+        expect(draftPnl({...state,levels:[{...newLevel('tp',false,110),price:'110'}]},null).estimates[0].pnl).toBeNull();
+    });
+});
 
 const ticket = (overrides: Partial<TicketState> = {}): TicketState => ({
     side: null, orderType: 'limit', price: '100', size: '2', unit: 'base', leverage: 5, tpsl: false, levels: [], ...overrides,

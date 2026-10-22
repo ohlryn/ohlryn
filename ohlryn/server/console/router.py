@@ -47,6 +47,7 @@ from ohlryn.live import is_compact_grid_order_id
 from ohlryn.reference import build_reference_identity
 from ohlryn.server.console.capital import with_capital
 from ohlryn.server.console.files import event_logs, runtime_logs, strategy_sources
+from ohlryn.server.console.manual_fills import read_manual_fills
 from ohlryn.server.console.operator import (
     candles as operator_candles,
 )
@@ -925,6 +926,22 @@ def create_router(
             "manual_chart",
             chart_answer(chart_read().calculate(instrument, timeframe, start, end, specs), request),
         )
+
+    @router.get("/manual/chart/fills")
+    async def manual_chart_fills(
+        instrument: str = Query(..., min_length=1, max_length=64),
+        start: int = Query(..., gt=0, le=4102444800),
+        end: int = Query(..., gt=0, le=4102444800),
+        limit: int = Query(1000, ge=1, le=1000),
+    ):
+        if start >= end:
+            raise HTTPException(status_code=422, detail="start must be before end")
+        try:
+            return await read_manual_fills(
+                runtime.directory / "trades.db", instrument, start, end, limit
+            )
+        except (OSError, sqlite3.DatabaseError, ValueError):
+            raise _unavailable("manual_fills", "artifact-unreadable") from None
 
     @router.get("/manual/risk")
     async def manual_risk(position_id: int = Query(..., ge=1)):

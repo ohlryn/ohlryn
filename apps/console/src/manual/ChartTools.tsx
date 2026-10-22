@@ -15,6 +15,8 @@ export function ChartTools({
     onSettings,
     unavailable,
     calculationError,
+    historyEnabled=false,
+    onHistory,
 }: {
     capabilities: ChartCapabilities | null;
     timeframe: string;
@@ -23,6 +25,8 @@ export function ChartTools({
     onSettings: (settings: ChartSetting[]) => void;
     unavailable: boolean;
     calculationError?: string | null;
+    historyEnabled?: boolean;
+    onHistory?: () => void;
 }) {
     const [open, setOpen] = useState(false);
     const [search, setSearch] = useState('');
@@ -199,6 +203,7 @@ export function ChartTools({
             >
                 Indicators{settings.length ? ` (${settings.length})` : ''}
             </button>
+            {onHistory && <button type="button" className={`${button} ${historyEnabled?'border-blue-500 text-blue-300':''}`} aria-pressed={historyEnabled} onClick={onHistory} title="Show recorded Manual executions in the visible candle window">Trade history</button>}
             {open && capabilities && (
                 <div
                     role="dialog"

@@ -573,3 +573,8 @@ export const getManualChartIndicators = async (connection: BotConnection, instru
     const response = await getApi(connection).get('/manual/chart/indicators', { params: { instrument, timeframe, start, end, specs: JSON.stringify(specs) }, signal, timeout: 30_000 });
     return response.data;
 };
+
+export const getManualChartFills = async (connection: BotConnection, instrument: string, start: number, end: number, signal?: AbortSignal): Promise<import('../types').ManualFillPage> => {
+    const response = await getApi(connection).get('/manual/chart/fills', { params: { instrument, start, end, limit: 1000 }, signal });
+    return response.data;
+};
