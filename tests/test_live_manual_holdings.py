@@ -1489,7 +1489,9 @@ async def test_the_manual_timer_holds_every_operator_level_against_the_venue(tmp
 
     store, ledger, _, coordinator, _, _, _, control = await setup_control(tmp_path)
     app = control.route.__self__
-    exits = SimpleNamespace(instruments=lambda: [PAIR], converge=AsyncMock())
+    exits = SimpleNamespace(
+        instruments=lambda: [PAIR], cached=lambda _symbol: [], converge=AsyncMock()
+    )
     app._manual_exits, app._ledger = exits, ledger
     app._coordinator, app._safety = coordinator, control.safety
     try:

@@ -400,6 +400,9 @@ export interface RiskStatus {
 
 /** One closing level of a manual holding: a take profit or a stop loss, for the whole or a fixed amount. */
 export interface ManualExitLevel {
+    /** Venue observations belong to the account; explicit cancellation uses their venue identity. */
+    source?: 'managed' | 'venue';
+    venue_order_id?: string;
     exit_id: string;
     role: 'tp' | 'sl';
     /** TP: `limit` rests, `market` fires at a trigger. SL is always a stop market. */

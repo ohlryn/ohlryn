@@ -376,3 +376,14 @@ def test_a_liquidation_order_in_the_history_is_read_as_the_venues_market_order()
 
     assert order.type.value == "MARKET"
     assert order.created_by == "LIQUIDATION"
+
+
+@pytest.mark.parametrize("close_all", [True, False, "true", "false", None])
+def test_binance_close_all_algo_quantity_is_not_lost(close_all):
+    expected = close_all in (True, "true")
+    rest = _parse_algo_order(
+        {"algoId": 1, "algoStatus": "NEW", "side": "SELL", "closePosition": close_all}
+    )
+    pushed = _parse_algo_stream_payload({"aid": 1, "X": "NEW", "S": "SELL", "cp": close_all})
+    assert rest.close_position is expected
+    assert pushed is not None and pushed.close_position is expected

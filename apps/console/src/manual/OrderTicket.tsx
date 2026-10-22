@@ -190,7 +190,7 @@ export const OrderTicket = ({ instrument, ticket, onChange, onPickLevel, quote, 
                 </label>
                 <div>
                     <input
-                        type="range" min="0" max="100" step="25" defaultValue="0" aria-label={cashAccount ? 'Share of available cash' : 'Share of available margin'}
+                        type="range" min="0" max="100" step="1" defaultValue="0" aria-label={cashAccount ? 'Share of available cash' : 'Share of available margin'}
                         onChange={event => {
                             const share = Number(event.target.value);
                             set({ unit: 'base', size: now.max ? String(Number(((now.max * share) / 100).toPrecision(6))) : '' });

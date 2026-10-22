@@ -9,6 +9,7 @@ import type { ManualExitLevel, ManualHolding, ManualOrder } from '../types';
 import {
     adoptResidual,
     cancelManualOrder,
+    cancelVenueExit,
     releaseManual,
     removeManualExit,
     searchManualInstruments,
@@ -26,7 +27,7 @@ import { ManualChart, type ClickMode, type OrderMove, type OrderChange, type Lev
 import { ManualTabs, type ManualTab } from './ManualTabs';
 import { ExitLevelDialog, type LevelEdit } from './ExitLevelDialog';
 import { useVenue } from '../hooks/useVenue';
-import { draftPnl, exitEstimates, figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, wouldFireNow, type EditedLevel, type Side, type TicketState } from './model';
+import { managedExits, draftPnl, exitEstimates, figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, wouldFireNow, type EditedLevel, type Side, type TicketState } from './model';
 
 
 const blankTicket = (tpsl: boolean): TicketState => ({
@@ -93,8 +94,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
 
     const holding = section?.holdings.find(h => h.instrument_id === instrument) ?? null;
     const orders = useMemo(() => (section?.orders ?? []).filter(order => order.instrument_id === instrument), [section, instrument]);
-    const live = useRef({instrument,holding,orders});
-    useEffect(() => { live.current={instrument,holding,orders}; });
+    const live = useRef({instrument,holding,orders,section});
+    useEffect(() => { live.current={instrument,holding,orders,section}; });
     const precision = useCallback((symbol: string) => (symbol === instrument ? quote?.price_precision : null) ?? 2, [instrument, quote]);
     const wallet = section?.account?.wallet ?? null;
     const available = section?.account?.available ?? null;
@@ -142,6 +143,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
     };
 
     const changeExit = async (level: ManualExitLevel, change: { price?: number; fraction?: number | null }) => {
+        if (level.source === 'venue') return false;
         if (!holding || live.current.instrument!==instrument || live.current.holding?.position_id!==holding.position_id || !live.current.holding.exits.some(item=>item.exit_id===level.exit_id)) return false;
         const fraction = change.fraction === undefined ? (level.quantity == null ? null : level.quantity / holding.amount) : change.fraction;
         return commands.run(`exit:${level.exit_id}`, () => setManualExit(connection, instrument, {
@@ -160,8 +162,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         const exitId = selected && 'exitId' in selected ? selected.exitId : undefined;
         setEntryPick(null);
         const existing = entryIndex != null ? ticket.levels[entryIndex] : exitId ? holding?.exits.find(level => level.exit_id === exitId) : null;
-        if (selected && (!existing || existing.role !== role)) return;
-        const position = entryIndex == null && holding;
+        if (selected && ('index' in selected || 'exitId' in selected) && (!existing || existing.role !== role)) return;
+        const position = !(selected && 'entry' in selected) && entryIndex == null && holding;
         const full = existing ? ('full' in existing ? existing.full : existing.quantity == null) : role === 'sl';
         const percent = existing ? ('pct' in existing ? existing.pct : existing.quantity == null ? '100' : String(existing.quantity / (holding?.amount || 1) * 100)) : role === 'sl' ? '100' : '';
         setLevelEdit({
@@ -189,7 +191,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         if (!holding || holding.position_id !== levelEdit.target.positionId) return 'The position changed. Choose the level again.';
         const mark = quote?.mark_price ?? holding.mark_price ?? quote?.price ?? null;
         if (wouldFireNow(holding.side, level.role, mark, level.price)) return `${level.role.toUpperCase()} would fire at the current mark ${fmt(mark, precision(instrument))}.`;
-        const same = holding.exits.filter(item => item.role === level.role);
+        const same = managedExits(holding.exits).filter(item => item.role === level.role);
         let exitId = levelEdit.target.exitId;
         if (exitId && !same.some(item => item.exit_id === exitId)) return 'This level changed or was removed. Choose it again.';
         if (full && !exitId) exitId = same.find(item => item.quantity == null)?.exit_id;
@@ -209,9 +211,9 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         if (!levelEdit) return { quantity: null, pnl: null, side: null };
         const full = size === null;
         if (levelEdit.target.kind === 'position' && holding) {
-            const id = levelEdit.target.exitId ?? (full ? holding.exits.find(level => level.role === levelEdit.role && level.quantity === null)?.exit_id : undefined);
-            const levels = holding.exits.map(level => ({role:level.role,price:level.price,quantity:level.quantity}));
-            const index = id ? holding.exits.findIndex(level => level.exit_id === id) : levels.length;
+            const id = levelEdit.target.exitId ?? (full ? managedExits(holding.exits).find(level => level.role === levelEdit.role && level.quantity === null)?.exit_id : undefined);
+            const levels = managedExits(holding.exits).map(level => ({role:level.role,price:level.price,quantity:level.quantity}));
+            const index = id ? managedExits(holding.exits).findIndex(level => level.exit_id === id) : levels.length;
             levels[index] = {role:levelEdit.role,price,quantity:full ? null : size * holding.amount};
             return {...exitEstimates(holding.side,holding.average_price,holding.amount,levels)[index],side:holding.side};
         }
@@ -281,8 +283,39 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         );
     };
 
+    const cancelExit = (target: ManualHolding, level: ManualExitLevel) => {
+        confirm.ask(
+            <>Cancel {target.instrument_id} {level.role.toUpperCase()} at {fmt(level.price, precision(target.instrument_id))}{level.source === 'venue' ? ` · venue order ${level.venue_order_id}` : ''}?</>,
+            () => {
+                const current = live.current.section?.holdings.find(item=>item.instrument_id===target.instrument_id);
+                if (current?.position_id !== target.position_id || !current.exits.some(item => item.exit_id === level.exit_id && item.client_order_id === level.client_order_id && item.venue_order_id === level.venue_order_id)) {
+                    toast.show('The position or order changed. Choose it again.', [], 'bad'); return;
+                }
+                void commands.run(`cancel-exit:${level.exit_id}`, () => level.source === 'venue'
+                    ? cancelVenueExit(connection, target.instrument_id, level)
+                    : removeManualExit(connection, target.instrument_id, level.exit_id));
+            },
+            `Cancel ${level.role.toUpperCase()}`,
+        );
+    };
+    const closeFromChart = () => {
+        if (!holding) return;
+        const target = holding;
+        confirm.ask(
+            <>Close manual {target.side.toUpperCase()} {qty(target.amount)} {target.instrument_id} at market?</>,
+            () => {
+                const current = live.current.holding;
+                if (live.current.instrument !== target.instrument_id || current?.position_id !== target.position_id || current.side !== target.side || current.amount !== target.amount) {
+                    toast.show('The position changed. Review its size and choose Close again.', [], 'bad'); return;
+                }
+                void commands.run(`close:${target.instrument_id}`, () => sendManualOrder(connection, target.instrument_id, {action:'close_position'}));
+            },
+            'Close position',
+        );
+    };
+
     const saveLevels = async (target: ManualHolding, draft: EditedLevel[]): Promise<string | null> => {
-        const steps = levelSteps(target.exits, draft, target.amount);
+        const steps = levelSteps(managedExits(target.exits), draft, target.amount);
         let done = 0;
         const failure = await commands.attempt(`levels:${target.instrument_id}`, async () => {
             for (const step of steps) {
@@ -386,6 +419,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                                     onClickMode={mode => { setClickMode(mode); if (mode == null) setEntryPick(null); }}
                                     onLevel={requestLevel}
                                     onExit={changeExit}
+                                    onCancelExit={level=>{if(holding)cancelExit(holding,level);}}
+                                    onClosePosition={closeFromChart}
                                     onOrder={replaceOrder}
                                 />
                             ) : <div className="h-full grid place-items-center text-gray-600 text-sm">Search a symbol to trade</div>}
@@ -404,6 +439,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                     onClose={h => commands.attempt(`close:${h.instrument_id}`, () => sendManualOrder(connection, h.instrument_id, { action: 'close_position' }))}
                     onRelease={h => commands.attempt(`release:${h.instrument_id}`, () => releaseManual(connection, h.instrument_id))}
                     onSaveLevels={saveLevels}
+                    onCancelExit={cancelExit}
                     onCancelOrder={order => { void commands.run(`cancel:${order.client_order_id}`, () => cancelManualOrder(connection, order.client_order_id)); }}
                     onAdopt={(symbol, residual) => confirm.ask(
                         <>Record {symbol} {signed(residual)} as your manual position? No order is sent.</>,
@@ -434,7 +470,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
             />
             {confirm.element}
             {levelEdit && <ExitLevelDialog edit={levelEdit} quantity={levelEdit.target.kind === 'position' ? holding?.amount ?? 0 : figures(ticket, quote?.price ?? null, available).quantity} precision={precision(instrument)} estimate={estimateLevel} currency={venue.unit} onSave={saveLevel} onClose={() => setLevelEdit(null)} />}
-            <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'watch:', 'level:')} onDismiss={commands.clear} />
+            <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'cancel-exit:', 'close:', 'watch:', 'level:')} onDismiss={commands.clear} />
         </div>
     );
 };

@@ -22,6 +22,7 @@ const api = vi.hoisted(() => ({
     cancelManualOrder: vi.fn(),
     setManualExit: vi.fn(),
     removeManualExit: vi.fn(),
+    cancelVenueExit: vi.fn(),
     watchInstrument: vi.fn(),
     adoptResidual: vi.fn(),
     releaseManual: vi.fn(),
@@ -91,8 +92,77 @@ describe('ManualTrading', () => {
         api.getManualHistory.mockResolvedValue([]);
         api.sendManualOrder.mockResolvedValue({ result: { outcomes: [{ client_order_id: 'oh1_b' }] } });
         api.cancelManualOrder.mockResolvedValue({});
+        api.cancelVenueExit.mockResolvedValue({});
         api.adoptResidual.mockResolvedValue({});
         api.setManualExit.mockResolvedValue({});
+    });
+
+    it('cancels the exact venue TP only after confirmation', async () => {
+        const external: ManualExitLevel = {...holding.exits[0],source:'venue',exit_id:'venue:5501',venue_order_id:'5501',client_order_id:'venue-app',role:'tp',price:120};
+        api.getManual.mockResolvedValue(section({holdings:[{...holding,exits:[external]}]}));
+        renderAt();
+        await userEvent.click(await screen.findByRole('button',{name:'Cancel venue TP 120.00'}));
+        expect(api.cancelVenueExit).not.toHaveBeenCalled();
+        await userEvent.click(within(screen.getByRole('dialog',{name:'Confirm'})).getByRole('button',{name:'Cancel TP'}));
+        await waitFor(()=>expect(api.cancelVenueExit).toHaveBeenCalledWith(expect.anything(),holding.instrument_id,external));
+        expect(api.removeManualExit).not.toHaveBeenCalled();
+    });
+
+    it('closes only the manual holding from the chart after confirmation', async () => {
+        renderAt();await screen.findByTestId('chart');
+        act(()=>{(chart.props?.onClosePosition as ()=>void)();});
+        expect(api.sendManualOrder).not.toHaveBeenCalled();
+        await userEvent.click(within(screen.getByRole('dialog',{name:'Confirm'})).getByRole('button',{name:'Close position'}));
+        await waitFor(()=>expect(api.sendManualOrder).toHaveBeenCalledExactlyOnceWith(expect.anything(),holding.instrument_id,{action:'close_position'}));
+    });
+
+    it('cancels the holding named by its row and displays uncertain cancellation errors', async () => {
+        const external: ManualExitLevel={...holding.exits[0],source:'venue',exit_id:'venue:eth',venue_order_id:'eth-tp',client_order_id:'eth-app',role:'tp',price:2500};
+        const other: ManualHolding={...holding,position_id:13,instrument_id:'ETH/USDT:USDT',exits:[external]};
+        api.getManual.mockResolvedValue(section({holdings:[holding,other]}));
+        api.cancelVenueExit.mockRejectedValue(new Error('Cancellation uncertain; check venue'));
+        renderAt();
+        await userEvent.click(await screen.findByRole('button',{name:'Cancel venue TP 2,500.00'}));
+        const confirm=within(screen.getByRole('dialog',{name:'Confirm'}));
+        expect(confirm.getByText(/Cancel ETH\/USDT:USDT TP/)).toBeInTheDocument();
+        await userEvent.click(confirm.getByRole('button',{name:'Cancel TP'}));
+        await screen.findByText('Cancellation uncertain; check venue');
+        expect(api.cancelVenueExit).toHaveBeenCalledWith(expect.anything(),other.instrument_id,external);
+    });
+
+    it('an explicit position source overrides an unfinished new-entry picker', async () => {
+        renderAt();
+        const ticket=within(await screen.findByLabelText('Manual order'));
+        await userEvent.click(ticket.getByRole('checkbox',{name:'TP / SL'}));
+        await userEvent.click(ticket.getByRole('button',{name:'Pick TP 1 on chart'}));
+        act(()=>{(chart.props?.onLevel as (role:string,price:number,source:{position:true})=>void)('tp',110,{position:true});});
+        const dialog=screen.getByRole('dialog',{name:'Edit TP / SL'});
+        expect(dialog).toHaveTextContent('Position #12');
+        expect(within(dialog).getByRole('button',{name:'Save level'})).toBeInTheDocument();
+    });
+
+    it('shows a chart close failure after confirmation', async () => {
+        api.sendManualOrder.mockRejectedValue(new Error('Close could not be confirmed'));
+        renderAt();await screen.findByTestId('chart');
+        act(()=>{(chart.props?.onClosePosition as ()=>void)();});
+        await userEvent.click(within(screen.getByRole('dialog',{name:'Confirm'})).getByRole('button',{name:'Close position'}));
+        await screen.findByText('Close could not be confirmed');
+    });
+
+    it('shows venue exits read only and saves managed levels without canceling account orders', async () => {
+        const venue: ManualExitLevel = { ...holding.exits[0], exit_id:'venue:tp', role:'tp', price:120, quantity:1, source:'venue' };
+        const canceled: ManualExitLevel = { ...holding.exits[0], exit_id:'old-sl', price:93, order_status:'canceled' };
+        api.getManual.mockResolvedValue(section({holdings:[{...holding,exits:[...holding.exits, venue, canceled]}]}));
+        renderAt();
+        await screen.findByText('Venue · account');
+        expect(screen.queryByText('93.00')).not.toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button',{name:'Edit TP / SL'}));
+        const dialog=screen.getByRole('dialog',{name:/Edit TP \/ SL levels/});
+        expect(within(dialog).queryByDisplayValue('120')).not.toBeInTheDocument();
+        await userEvent.click(within(dialog).getByRole('button',{name:'Save levels'}));
+        await waitFor(()=>expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+        expect(api.removeManualExit).not.toHaveBeenCalled();
+        expect(api.setManualExit).not.toHaveBeenCalled();
     });
 
     it('keeps history off until requested and reports truncated and unavailable history without disturbing orders', async () => {

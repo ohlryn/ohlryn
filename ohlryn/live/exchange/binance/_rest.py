@@ -282,6 +282,7 @@ def _parse_algo_order(row: Mapping[str, Any]) -> ExchangeOrder:
             if updated is None
             else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
         ),
+        close_position=row.get("closePosition") in (True, "true"),
         conditional_triggered=str(row.get("algoStatus")) in {"TRIGGERED", "FINISHED"},
     )
 

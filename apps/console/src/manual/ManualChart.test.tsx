@@ -52,6 +52,59 @@ describe('ManualChart level editor', () => {
         expect(view.queryByRole('region',{name:'Manual fill details'})).not.toBeInTheDocument();
         expect(canvas.markers.mock.lastCall?.[0]).toEqual([expect.objectContaining({text:'BUY'})]);
     });
+    it('offers position close and drags TP from the position strip into the size editor', async () => {
+        const state=props();const close=vi.fn();
+        const view=render(<ManualChart {...state} onClosePosition={close}/>);
+        fireEvent.click(view.getByRole('button',{name:'Close manual position'}));
+        expect(close).toHaveBeenCalledOnce();
+        const button=view.getByRole('button',{name:'Add position TP'});
+        fireEvent.pointerDown(button,{clientX:300,clientY:100,pointerId:7,button:0});
+        fireEvent.pointerMove(window,{clientX:300,clientY:120,pointerId:7});
+        expect(state.onLevel).not.toHaveBeenCalled();
+        await act(async()=>fireEvent.pointerUp(window,{clientX:300,clientY:120,pointerId:7}));
+        expect(state.onLevel).toHaveBeenCalledExactlyOnceWith('tp',120,{position:true});
+        expect(state.onExit).not.toHaveBeenCalled();
+    });
+
+    it('keeps entry placement separate from a held position and cancels a gesture on Escape or target change', async () => {
+        const state=props();const view=render(<ManualChart {...state}/>);
+        fireEvent.click(view.getByRole('button',{name:'Add entry TP'}));
+        expect(state.onLevel).toHaveBeenCalledExactlyOnceWith('tp',101,{entry:true});
+        vi.mocked(state.onLevel).mockClear();
+        const button=view.getByRole('button',{name:'Add entry SL'});
+        fireEvent.pointerDown(button,{clientX:300,clientY:100,pointerId:8,button:0});
+        fireEvent.pointerMove(window,{clientX:300,clientY:90,pointerId:8});
+        fireEvent.keyDown(window,{key:'Escape'});
+        fireEvent.pointerUp(window,{clientX:300,clientY:90,pointerId:8});
+        expect(state.onLevel).not.toHaveBeenCalled();
+        fireEvent.pointerDown(button,{clientX:300,clientY:100,pointerId:9,button:0});
+        fireEvent.pointerMove(window,{clientX:300,clientY:90,pointerId:9});
+        view.rerender(<ManualChart {...state} instrument="BTC/USDT:USDT"/>);
+        fireEvent.pointerUp(window,{clientX:300,clientY:90,pointerId:9});
+        expect(state.onLevel).not.toHaveBeenCalled();
+        view.rerender(<ManualChart {...state}/>);
+        fireEvent.pointerDown(view.getByRole('button',{name:'Add entry SL'}),{clientX:300,clientY:100,pointerId:10,button:0});
+        fireEvent.pointerMove(window,{clientX:300,clientY:90,pointerId:10});
+        await act(async()=>fireEvent.pointerUp(window,{clientX:300,clientY:90,pointerId:10}));
+        expect(state.onLevel).toHaveBeenCalledExactlyOnceWith('sl',90,{entry:true});
+        expect(state.onTicket).not.toHaveBeenCalled();
+    });
+
+    it('draws venue TP as a read-only account observation and hides a canceled SL', () => {
+        const state=props();state.holding!.exits=[
+            {exit_id:'venue:tp',source:'venue',role:'tp',kind:'market',price:120,quantity:1,covers:0,client_order_id:'external',refused:null,created_at:null,updated_at:null,order_status:'pending',reduce_only:null,locks_profit:false},
+            {exit_id:'old-sl',role:'sl',kind:'market',price:95,quantity:null,covers:0,client_order_id:'old',refused:null,created_at:null,updated_at:null,order_status:'canceled',reduce_only:true,locks_profit:false},
+        ];
+        const view=render(<ManualChart {...state}/>);
+        const note=view.getByRole('note',{name:'TP Venue account mkt at 120.00'});
+        expect(note).toHaveTextContent('Venue · account');
+        expect(view.queryByLabelText('Move TP Venue account mkt price line')).not.toBeInTheDocument();
+        expect(view.queryByRole('slider',{name:'SL Full at 95.00'})).not.toBeInTheDocument();
+        fireEvent.click(note);fireEvent.keyDown(note,{key:'Enter'});
+        fireEvent.pointerDown(note,{clientX:500,clientY:120});fireEvent.pointerMove(window,{clientX:500,clientY:125});fireEvent.pointerUp(window);
+        expect(state.onLevel).not.toHaveBeenCalled();expect(state.onExit).not.toHaveBeenCalled();
+    });
+
     it('shows PnL for a pending attached exit without offering an unsafe independent move', () => {
         const state=props();state.orders=[{client_order_id:'pending',instrument_id:state.instrument,side:'buy',order_type:'limit',price:90,amount:6,filled:2,status:'NEW',risk:null,created_at:'',exits:[{role:'sl',kind:'market',price:85,fraction:null}]}];
         const view=render(<ManualChart {...state}/>);
@@ -166,14 +219,27 @@ describe('ManualChart level editor', () => {
         expect(state.onExit).not.toHaveBeenCalled();
     });
 
+    it.each([1,33,34,99,100])('resizes a managed TP to %i percent without 5-percent rounding', async percent => {
+        const state=props();state.onExit=vi.fn().mockResolvedValue(true);
+        state.holding!.exits=[{exit_id:'tp-1',role:'tp',kind:'limit',price:110,quantity:1,covers:1,client_order_id:'tp-1',refused:null,created_at:null,updated_at:null,order_status:'pending',reduce_only:true,locks_profit:false}];
+        const view=render(<ManualChart {...state}/>);
+        const chip=view.getByRole('slider',{name:'TP 25% at 110.00'});
+        fireEvent.pointerDown(chip,{clientX:200,clientY:110,pointerId:1});
+        fireEvent.pointerMove(window,{clientX:200+(percent-25)*3,clientY:110,pointerId:1});
+        expect(view.getByRole('slider',{name:`TP ${percent===100?'Full':`${percent}%`} at 110.00`})).toBeInTheDocument();
+        expect(state.onExit).not.toHaveBeenCalled();
+        await act(async()=>fireEvent.pointerUp(window,{pointerId:1}));
+        expect(state.onExit).toHaveBeenCalledExactlyOnceWith(state.holding!.exits[0],{fraction:percent===100?null:percent/100});
+    });
+
     it('신규 진입 chip을 수평 드래그하면 주문 패널 비율만 갱신한다', () => {
         const state=props();
         const view=render(<ManualChart {...state} />);
         const chip=view.getByRole('slider',{name:'SL Full (new entry) at 96.00'});
         fireEvent.pointerDown(chip,{clientX:200,clientY:96});
-        fireEvent.pointerMove(window,{clientX:50,clientY:96});
+        fireEvent.pointerMove(window,{clientX:-1,clientY:96});
         fireEvent.pointerUp(window);
-        expect(state.onTicket).toHaveBeenCalledWith({...state.ticket,levels:[{...state.ticket.levels[0],full:false,pct:'50'}]});
+        expect(state.onTicket).toHaveBeenCalledWith({...state.ticket,levels:[{...state.ticket.levels[0],full:false,pct:'33'}]});
         expect(state.onExit).not.toHaveBeenCalled();
     });
 

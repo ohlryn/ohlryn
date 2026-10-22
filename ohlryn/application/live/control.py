@@ -78,6 +78,7 @@ _ACTION_FIELDS = {
     # A closing level of the operator's holding: added, or moved or resized by id.
     "manual_exit_set": {"instrument_id", "exit_id", "role", "kind", "price", "size"},
     "manual_exit_remove": {"instrument_id", "exit_id"},
+    "manual_venue_exit_cancel": {"instrument_id", "venue_order_id", "client_order_id"},
     # A period of no new entries, for the bot, an instrument or a strategy.
     "block_entries": {
         "scope",
@@ -186,6 +187,11 @@ def parse_command(body: object) -> dict[str, Any]:
             not isinstance(command["exit_id"], str) or not command["exit_id"].strip()
         ):
             raise ValueError("exit_id must be a nonempty string")
+    if (
+        action == "manual_venue_exit_cancel"
+        and not {"instrument_id", "venue_order_id"} <= command.keys()
+    ):
+        raise ValueError("manual_venue_exit_cancel requires instrument_id and venue_order_id")
     if action == "manual_exit_remove" and "exit_id" not in command:
         raise ValueError("manual_exit_remove exit_id is required")
     if action == "manual_exit_set":

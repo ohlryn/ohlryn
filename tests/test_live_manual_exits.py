@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -22,6 +23,7 @@ from ohlryn.application.live.manual_exits import (
     validate_trigger,
 )
 from ohlryn.live import (
+    ExchangePositionSide,
     ExecutionOrderRole,
     ExecutionStatus,
     InstrumentSymbols,
@@ -278,7 +280,8 @@ async def test_a_partly_filled_level_keeps_its_order_and_covers_only_what_is_lef
         assert _resting(coordinator)["manual_exit:tp"].client_order_id == tp.client_order_id
         assert len(venue.created) == sent
 
-        # The venue drops the rest of the order: what goes back is the 0.3 left.
+        # An internal replacement cancels the rest: only the 0.3 left goes back.
+        await coordinator.cancel(tp.client_order_id)
         await coordinator.on_exchange_update(
             venue_order(
                 client_order_id=tp.client_order_id,
@@ -811,7 +814,7 @@ async def test_every_change_of_the_holding_appends_its_risk_and_the_history_outl
     try:
         app._manual_risk = ManualRiskRecorder(
             record=store.record_manual_risk_event,
-            levels=app._manual_exits.cached,
+            levels=app._manual_exits.working,
             account=lambda: (1000.0, 50.0),
             mark=lambda _symbol: 100.0,
         )
@@ -842,7 +845,7 @@ async def test_every_change_of_the_holding_appends_its_risk_and_the_history_outl
         assert first["risk_pct_capital"] == pytest.approx(0.01)
         assert first["risk_pct_equity"] == pytest.approx(10.0 / 1050.0)
         assert moved["risk"] == pytest.approx(5.0)
-        assert (grown["quantity"], grown["risk"]) == (pytest.approx(1.5), pytest.approx(7.5))
+        assert (grown["quantity"], grown["risk"]) == (pytest.approx(1.5), pytest.approx(5.0))
         assert closed["quantity"] == 0.0 and closed["risk"] is None
         # The next holding is a new position with its own history.
         await ledger.adopt(
@@ -877,3 +880,355 @@ def test_a_ledger_made_before_the_risk_history_gains_its_table_on_open(tmp_path)
         assert "manual_risk_events" in tables
     finally:
         reopened.close()
+
+
+@pytest.mark.parametrize("status", [OrderStatus.CANCELED, OrderStatus.EXPIRED])
+@pytest.mark.parametrize("executed", [0.0, 0.2])
+async def test_venue_canceled_level_is_forgotten_and_not_resubmitted_after_reload(
+    tmp_path, status, executed
+):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        inbox.accept(_set("sl", role="sl", kind="market", price=90.0))
+        await execute_accepted(control, context)
+        stop = _resting(coordinator)["manual_exit:sl"]
+        created = len(venue.created)
+        await coordinator.on_exchange_update(
+            venue_order(
+                client_order_id=stop.client_order_id,
+                order_id=stop.order_id,
+                status=status,
+                executed=executed,
+                original=stop.amount,
+            )
+        )
+        await app._converge_manual_exits(PAIR)
+        assert app._manual_exits.observation(PAIR) == []
+        assert len(venue.created) == created
+        app._manual_exits._cache.clear()
+        await app._manual_exits.load()
+        await app._converge_manual_exits(PAIR)
+        assert app._manual_exits.cached(PAIR) == []
+        assert len(venue.created) == created
+    finally:
+        store.close()
+
+
+async def test_external_tp_is_read_only_and_tracks_complete_venue_snapshots(tmp_path):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        external = replace(
+            venue_order(
+                client_order_id="venue-app",
+                order_id="external-tp",
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                side=OrderSide.SELL,
+                status=OrderStatus.PENDING,
+                executed=0,
+                original=0.4,
+            ),
+            price=120.0,
+            symbol=PAIR,
+        )
+        app._instrument_symbols = InstrumentSymbols.bind([PAIR], lambda _: "BTCUSDT")
+        external = replace(external, symbol="BTCUSDT")
+        before = len(venue.created)
+        app._remember_external_orders(coordinator, [external], complete=True)
+        rows = app._manual_exits.observation(PAIR)
+        assert [(row["role"], row["price"], row["quantity"], row["source"]) for row in rows] == [
+            ("tp", 120.0, 0.4, "venue")
+        ]
+        assert rows[0]["covers"] == 0  # account order, ownership not established
+        assert app._manual_exits.working(PAIR) == []
+        await app._converge_manual_exits(PAIR)
+        assert len(venue.created) == before
+        assert coordinator.get_order("venue-app") is None
+        app._remember_external_orders(coordinator, [], complete=False)
+        assert len(app._manual_exits.observation(PAIR)) == 1  # partial read is not absence
+        app._remember_external_orders(coordinator, [], complete=True)
+        assert app._manual_exits.observation(PAIR) == []
+    finally:
+        store.close()
+
+
+async def test_risk_uses_only_the_quantity_still_resting_on_the_venue(tmp_path):
+    from ohlryn.application.live.manual_risk import stop_risk
+
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        inbox.accept(_set("sl", role="sl", kind="market", price=90.0))
+        await execute_accepted(control, context)
+        holding = ledger.position(PAIR, MANUAL_OWNER)
+        assert stop_risk(holding, app._manual_exits.working(PAIR)).coverage == 1
+        stop = _resting(coordinator)["manual_exit:sl"]
+        await coordinator.on_exchange_update(
+            venue_order(
+                client_order_id=stop.client_order_id,
+                order_id=stop.order_id,
+                status=OrderStatus.CANCELED,
+                executed=0,
+                original=stop.amount,
+            )
+        )
+        assert stop_risk(holding, app._manual_exits.working(PAIR)).risk is None
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"side": OrderSide.BUY},
+        {"position_side": ExchangePositionSide.SHORT},
+        {"status": OrderStatus.CANCELED},
+        {"type": OrderType.LIMIT},
+        {"conditional_triggered": True},
+        {"symbol": "ETHUSDT"},
+        {"price": float("nan")},
+    ],
+)
+async def test_unrelated_or_ended_external_orders_are_not_manual_exit_observations(
+    tmp_path, changes
+):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        order = replace(
+            venue_order(
+                client_order_id="external",
+                order_id="external",
+                status=OrderStatus.PENDING,
+                executed=0,
+                original=0.4,
+            ),
+            **{"symbol": PAIR, **changes},
+        )
+        app._manual_exits.observe_venue_orders([order])
+        assert app._manual_exits.observation(PAIR) == []
+    finally:
+        store.close()
+
+
+async def test_close_all_venue_tp_is_visible_without_inventing_its_quantity(tmp_path):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        order = replace(
+            venue_order(
+                client_order_id="external",
+                order_id="external",
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                status=OrderStatus.PENDING,
+                executed=0,
+                original=0,
+            ),
+            symbol=PAIR,
+            close_position=True,
+        )
+        app._manual_exits.observe_venue_orders([order])
+        (row,) = app._manual_exits.observation(PAIR)
+        assert row["quantity"] is None
+        assert row["source"] == "venue" and row["covers"] == 0
+    finally:
+        store.close()
+
+
+async def test_advisory_audit_updates_tp_view_without_changing_entry_holds(tmp_path):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        order = replace(
+            venue_order(
+                client_order_id="external",
+                order_id="external",
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                status=OrderStatus.PENDING,
+                executed=0,
+                original=0.4,
+            ),
+            symbol=PAIR,
+            price=120,
+        )
+        app._remember_external_orders(coordinator, [order], advisory=True)
+        assert app._manual_exits.observation(PAIR)[0]["price"] == 120
+        assert app._unowned_conditionals == {}
+        app._remember_external_orders(coordinator, [replace(order, price=125)], advisory=True)
+        assert app._manual_exits.observation(PAIR)[0]["price"] == 125
+        unlisted = app._remember_external_orders(coordinator, [], advisory=True)
+        assert len(app._manual_exits.observation(PAIR)) == 1
+        app._composition.venue.get_open_orders_strict = AsyncMock(return_value=[])
+        app._composition.venue.get_open_orders_strict.side_effect = RuntimeError("offline")
+        await app._confirm_conditionals_gone(coordinator, unlisted)
+        assert app._manual_exits.observation(PAIR)[0]["price"] == 125
+        app._composition.venue.get_open_orders_strict.side_effect = None
+        await app._confirm_conditionals_gone(coordinator, unlisted)
+        assert app._manual_exits.observation(PAIR) == []
+    finally:
+        store.close()
+
+
+async def test_triggered_managed_stop_is_not_counted_as_resting_protection(tmp_path):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        inbox.accept(_set("sl", role="sl", kind="market", price=90))
+        await execute_accepted(control, context)
+        stop = _resting(coordinator)["manual_exit:sl"]
+        await coordinator.on_exchange_update(
+            replace(
+                venue_order(
+                    client_order_id=stop.client_order_id,
+                    order_id=stop.order_id,
+                    status=OrderStatus.PENDING,
+                    executed=0,
+                    original=stop.amount,
+                ),
+                conditional_triggered=True,
+            )
+        )
+        assert app._manual_exits.working(PAIR) == []
+    finally:
+        store.close()
+
+
+async def test_external_stop_cancellation_records_unprotected_risk(tmp_path, monkeypatch):
+    from ohlryn.application.live.manual_risk import ManualRiskRecorder
+
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        app._manual_risk = ManualRiskRecorder(
+            record=store.record_manual_risk_event,
+            levels=app._manual_exits.working,
+            account=lambda: (1000, 0),
+            mark=lambda _: 100,
+        )
+        inbox.accept(_set("sl", role="sl", kind="market", price=90))
+        await execute_accepted(control, context)
+        stop = _resting(coordinator)["manual_exit:sl"]
+        done = await coordinator.on_exchange_update(
+            venue_order(
+                client_order_id=stop.client_order_id,
+                order_id=stop.order_id,
+                status=OrderStatus.CANCELED,
+                executed=0,
+                original=stop.amount,
+            )
+        )
+        # A status may precede its fill projection. Neither the desired level
+        # nor its removal history changes until that projection has settled.
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinator, "has_pending_fill_projection", lambda _: True)
+            await app._converge_manual_exits(PAIR)
+            assert app._manual_exits.cached(PAIR)
+            events = await store.manual_risk_events(
+                position_id=ledger.position(PAIR, MANUAL_OWNER).id
+            )
+            assert len(events) == 1
+        await app._after_order_change(PAIR, done)
+        await app._after_order_change(PAIR, done)
+        events = await store.manual_risk_events(position_id=ledger.position(PAIR, MANUAL_OWNER).id)
+        assert [(event["kind"], event["cause"], event["risk"]) for event in events] == [
+            ("sl_set", "dashboard", 10),
+            ("sl_removed", "venue_app", None),
+        ]
+    finally:
+        store.close()
+
+
+async def test_operator_can_cancel_one_external_tp_without_adopting_it(tmp_path):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        external = replace(
+            venue_order(
+                client_order_id="venue-app",
+                order_id="external-tp",
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                status=OrderStatus.PENDING,
+                executed=0,
+                original=0.4,
+            ),
+            symbol=PAIR,
+            price=120,
+        )
+        app._remember_external_orders(coordinator, [external], complete=True)
+        target = app._composition.venue
+        target.get_open_orders_strict = AsyncMock(side_effect=[[external], []])
+        target.cancel_algo_order = AsyncMock(return_value={})
+        request = parse_command(
+            {
+                "request_id": "cancel-external",
+                "action": "manual_venue_exit_cancel",
+                "instrument_id": PAIR,
+                "venue_order_id": "external-tp",
+                "client_order_id": "venue-app",
+            }
+        )
+        control.handlers["manual_venue_exit_cancel"] = app._manual_venue_exit_cancel
+        inbox.accept(request)
+        await execute_accepted(control, context)
+        assert inbox.get("cancel-external")["status"] == "completed"
+        target.cancel_algo_order.assert_awaited_once_with(symbol=PAIR, algo_id="external-tp")
+        assert coordinator.get_order("venue-app") is None
+        assert app._manual_exits.observation(PAIR) == []
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "disabled",
+        "managed",
+        "wrong_id",
+        "wrong_side",
+        "triggered",
+        "read_failed",
+        "lost_ack",
+        "still_open",
+    ],
+)
+async def test_external_exit_cancel_is_exact_and_uncertain_attempts_are_not_retried(tmp_path, case):
+    store, ledger, venue, coordinator, context, inbox, control, app = await _exits_setup(tmp_path)
+    try:
+        external = replace(
+            venue_order(
+                client_order_id="external",
+                order_id="outside",
+                order_type=OrderType.TAKE_PROFIT_MARKET,
+                status=OrderStatus.PENDING,
+                executed=0,
+                original=0.4,
+            ),
+            symbol=PAIR,
+            price=120,
+        )
+        if case == "managed":
+            external = replace(external, client_order_id="protector")
+        if case == "wrong_side":
+            external = replace(external, side=OrderSide.BUY)
+        if case == "triggered":
+            external = replace(external, conditional_triggered=True)
+        target = app._composition.venue
+        target.get_open_orders_strict = AsyncMock(
+            side_effect=[[external], [external] if case == "still_open" else []]
+        )
+        if case == "read_failed":
+            target.get_open_orders_strict.side_effect = RuntimeError("offline")
+        target.cancel_algo_order = AsyncMock(
+            side_effect=TimeoutError() if case == "lost_ack" else None
+        )
+        request = parse_command(
+            {
+                "request_id": "cancel-once",
+                "action": "manual_venue_exit_cancel",
+                "instrument_id": PAIR,
+                "venue_order_id": "other" if case == "wrong_id" else "outside",
+                "client_order_id": external.client_order_id,
+            }
+        )
+        control.handlers["manual_venue_exit_cancel"] = app._manual_venue_exit_cancel
+        inbox.accept(request)
+        active_context = replace(context, orders_enabled=False) if case == "disabled" else context
+        await execute_accepted(control, active_context)
+        await control.execute("cancel-once", active_context)
+        attempted = case in ("lost_ack", "still_open")
+        assert inbox.get("cancel-once")["status"] == ("uncertain" if attempted else "rejected")
+        assert target.cancel_algo_order.await_count == (1 if attempted else 0)
+    finally:
+        store.close()

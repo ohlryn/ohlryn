@@ -1,14 +1,15 @@
+import { useExitPlacement, type PlacementTarget } from './useExitPlacement';
 import { addChartLayers } from './chartLayers';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { CandlestickSeries, ColorType, CrosshairMode, createChart, createSeriesMarkers } from 'lightweight-charts';
 import type { AutoscaleInfo, IChartApi, IPriceLine, ISeriesApi, ISeriesMarkersPluginApi, Time, UTCTimestamp } from 'lightweight-charts';
 import type { ChartCalculation, ChartSetting, Candle, ManualFill, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
-import { base, draftPnl, exitEstimates, exitPnl, fmt, pnlLabel, qty, wouldFireNow, type ExitEstimate, type Side, type TicketState } from './model';
+import { managedExits, visibleExits, base, draftPnl, exitEstimates, exitPnl, fmt, pnlLabel, qty, wouldFireNow, type ExitEstimate, type Side, type TicketState } from './model';
 import { PnlEstimate } from './PnlEstimate';
 import { candleEnd, fillEffect, mapManualFills } from './tradeHistory';
 import { useToast } from './feedback';
 
-export type LevelSource = { exitId: string } | { index: number };
+export type LevelSource = { exitId: string } | { index: number } | { entry: true } | { position: true };
 
 export interface OrderChange { price?: number; amount?: number }
 
@@ -26,10 +27,13 @@ export type OrderMove =
 
 type LineMeta =
     | { kind: 'exit'; level: ManualExitLevel }
+    | { kind: 'venue-exit'; level: ManualExitLevel }
     | { kind: 'order'; order: ManualOrder }
     | { kind: 'pending-exit'; order: ManualOrder; index: number }
     | { kind: 'draft-price' }
     | { kind: 'draft-level'; index: number }
+    | { kind: 'position' }
+    | { kind: 'placement' }
     | { kind: 'static' };
 
 interface Drag {
@@ -38,7 +42,7 @@ interface Drag {
 }
 const lineKey = (line: Line) => {
     const meta = line.meta;
-    return meta.kind === 'exit' ? `exit:${meta.level.exit_id}` : meta.kind === 'order' ? `order:${meta.order.client_order_id}`
+    return (meta.kind === 'exit' || meta.kind === 'venue-exit') ? `exit:${meta.level.exit_id}` : meta.kind === 'order' ? `order:${meta.order.client_order_id}`
         : meta.kind === 'pending-exit' ? `pending:${meta.order.client_order_id}:${meta.index}` : meta.kind === 'draft-level' ? `entry:${meta.index}` : meta.kind;
 };
 
@@ -71,12 +75,14 @@ interface Props {
     onExit: (level: ManualExitLevel, change: { price?: number; fraction?: number | null }) => Promise<boolean>;
     /** Re-place a resting order at a new price or size; resolves to the replacement's client id. */
     onOrder: (order: ManualOrder, change: OrderChange) => Promise<OrderMove>;
+    onCancelExit?: (level: ManualExitLevel) => void;
+    onClosePosition?: () => void;
 }
 
-const SIZE_STEP = 5;
+const SIZE_STEP = 1;
 
 /** The instrument's candles, with every price the operator has an order or a draft at. */
-export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calculation=null, settings=[], candles, fills=null, candleSeconds, precision, mark, currency='USDT', entryLast=null, cashAccount=false, holding, orders, ticket, onTicket, clickMode, onClickMode, onLevel, onExit, onOrder }: Props) => {
+export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calculation=null, settings=[], candles, fills=null, candleSeconds, precision, mark, currency='USDT', entryLast=null, cashAccount=false, holding, orders, ticket, onTicket, clickMode, onClickMode, onLevel, onExit, onOrder, onCancelExit, onClosePosition }: Props) => {
     const container = useRef<HTMLDivElement>(null);
     const chips = useRef<HTMLDivElement>(null);
     const chartRef = useRef<IChartApi | null>(null);
@@ -108,17 +114,34 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
     const openedValid = Number.isFinite(opened.getTime());
     const openedLocal = openedValid ? opened.toLocaleString(undefined, { dateStyle: 'short', timeStyle: 'short' }) : '—';
     const entryLabel = holding ? `Avg entry ${fmt(holding.average_price, precision)} · ${holding.side === 'long' ? 'L' : 'S'} ${qty(holding.amount)} ${instrument.split('/')[0]} · ${openedLocal} (local)` : '';
+    const placement = useExitPlacement({
+        instrument, precision, chart:chartRef, series:seriesRef, container,
+        binding:target => JSON.stringify(target === 'position' ? [instrument,precision,holding?.position_id,holding?.side,holding?.amount,holding?.average_price] : [instrument,precision,ticket]),
+        propose:(role,price,target) => onLevel(role,price,target === 'entry' ? {entry:true} : {position:true}),
+        clearClickMode:() => onClickMode(null),
+    });
+    const initialLevelPrice = (role: 'tp' | 'sl', target: PlacementTarget) => {
+        const anchor = target === 'position' ? mark ?? holding?.average_price : ticket.orderType === 'limit' && Number(ticket.price)>0 ? Number(ticket.price) : entryLast;
+        const direction = (target === 'position' ? holding?.side : ticket.side) === 'short' ? -1 : 1;
+        return Number(((anchor ?? 0) * (1 + direction * (role === 'tp' ? 0.01 : -0.01))).toFixed(precision));
+    };
+    const placementButton = (role: 'tp' | 'sl', target: PlacementTarget) => <button key={role} type="button"
+        aria-label={`Add ${target} ${role.toUpperCase()}`}
+        onPointerDown={event => { if (!dragging.current && !moving.current) placement.start(role,target,initialLevelPrice(role,target),event); }}
+        onClick={event => {event.stopPropagation();placement.click(role,target,initialLevelPrice(role,target));}}
+        style={{touchAction:'none'}} title="Click to choose price and size, or drag up/down to set the price"
+        className={`px-2 py-1 font-semibold hover:bg-white/10 ${role === 'tp' ? 'text-green-400' : 'text-red-400'}`}>{role.toUpperCase()}</button>;
     const lines: Line[] = [];
     if (holding) {
-        lines.push({ price: holding.average_price, color: '#a78bfa', title: entryLabel, dashed: false, meta: { kind: 'static' } });
+        lines.push({ price: holding.average_price, color: '#a78bfa', title: entryLabel, dashed: false, meta: { kind: 'position' } });
         for (const role of ['tp', 'sl'] as const) {
-            const levels = holding.exits.filter(level => level.role === role);
+            const levels = visibleExits(holding.exits).filter(level => level.role === role);
             levels.forEach((level, n) => lines.push({
                 price: level.price,
                 color: role === 'tp' ? '#22c55e' : '#ef4444',
-                title: `${role.toUpperCase()}${levels.length > 1 ? n + 1 : ''} ${level.quantity == null ? 'Full' : `${Math.round((level.quantity / holding.amount) * 100)}%`}${role === 'tp' && level.kind === 'market' ? ' mkt' : ''}`,
+                title: `${role.toUpperCase()}${levels.length > 1 ? n + 1 : ''} ${level.source === 'venue' ? 'Venue account' : level.quantity == null ? 'Full' : `${Math.round((level.quantity / holding.amount) * 100)}%`}${role === 'tp' && level.kind === 'market' ? ' mkt' : ''}`,
                 dashed: true,
-                meta: { kind: 'exit', level },
+                meta: { kind: level.source === 'venue' ? 'venue-exit' : 'exit', level },
             }));
         }
     }
@@ -138,6 +161,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             }
         });
     }
+    if (placement.preview?.moved) lines.push({price:placement.preview.price,color:placement.preview.role==='tp'?'#22c55e':'#ef4444',title:`New ${placement.preview.role.toUpperCase()} · choose size on drop`,dashed:true,meta:{kind:'placement'}});
     const stamp = (line: Line) => {
         const meta = line.meta;
         const target = meta.kind === 'exit'
@@ -154,11 +178,11 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
         const target = drag?.line.meta;
         if (meta.kind === 'exit' && holding) {
             if (target?.kind === 'exit' && drag?.axis === 'x') {
-                const levels = holding.exits.map(level => ({
+                const levels = managedExits(holding.exits).map(level => ({
                     role:level.role, price:level.price,
                     quantity:level.exit_id===target.level.exit_id ? drag.pct>=100 ? null : drag.pct/100*holding.amount : level.quantity,
                 }));
-                return exitEstimates(holding.side,holding.average_price,holding.amount,levels)[holding.exits.findIndex(level=>level.exit_id===meta.level.exit_id)];
+                return exitEstimates(holding.side,holding.average_price,holding.amount,levels)[managedExits(holding.exits).findIndex(level=>level.exit_id===meta.level.exit_id)];
             }
             const quantity = Number.isFinite(meta.level.covers) && meta.level.covers >= 0 ? meta.level.covers : null;
             return {quantity,pnl:exitPnl(holding.side,holding.average_price,price,quantity)};
@@ -214,7 +238,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             // its chip to drag: the scale stretches to the levels drawn.
             autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
                 const shown = original();
-                const prices = linesRef.current.map(line => line.price).filter(Number.isFinite);
+                const prices = linesRef.current.filter(line=>line.meta.kind!=='placement').map(line => line.price).filter(Number.isFinite);
                 if (!shown?.priceRange || !prices.length) return shown;
                 return {
                     ...shown,
@@ -316,7 +340,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
     }, [instrument, precision, candles, candleSeconds, timeframe, openedSeconds, holding, fills, fillGroups]);
 
     // Price lines: redrawn whenever what they show changes.
-    const signature = lines.map(line => `${lineKey(line)}:${line.price}:${line.title}`).join('|');
+    const signature = lines.map(line => `${lineKey(line)}:${line.meta.kind==='placement'?'preview':line.price}:${line.title}`).join('|');
     useEffect(() => {
         const series = seriesRef.current;
         if (!series) return;
@@ -339,6 +363,8 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             const box = chips.current;
             if (series && box) {
                 box.style.height=`${chartRef.current!.paneSize(0).height}px`;
+                const height = chartRef.current!.paneSize(0).height;
+                const placements: {element:HTMLElement;y:number;half:number}[] = [];
                 box.querySelectorAll<HTMLElement>('[data-chip], [data-line]').forEach(element => {
                     const line = linesRef.current[Number(element.dataset.chip ?? element.dataset.line)];
                     const drag = dragging.current;
@@ -346,8 +372,17 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
                     if (element.dataset.line != null) element.style.width=`${chartRef.current!.paneSize(0).width}px`;
                     if (y == null) { element.style.display = 'none'; return; }
                     element.style.display = '';
-                    element.style.top = `${y}px`;
+                    if (element.dataset.chip == null) {element.style.top=`${y}px`;return;}
+                    placements.push({element,y,half:Math.max(element.offsetHeight,24)/2});
                 });
+                // Nearby price lines keep their exact prices; stack their controls
+                // so a pending level cannot cover Close or another order's ×.
+                placements.sort((a,b)=>a.y-b.y);
+                let bottom=0;
+                for(const item of placements){item.y=Math.max(item.half,item.y,bottom+item.half+3);bottom=item.y+item.half;}
+                let top=height;
+                for(const item of placements.reverse()){item.y=Math.min(item.y,top-item.half-3);top=item.y-item.half;item.element.style.top=`${Math.max(item.half,item.y)}px`;}
+
             }
             frame = requestAnimationFrame(follow);
         };
@@ -407,7 +442,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             const full = pct >= 100;
             if (meta.kind === 'draft-level') { change({ ...current, side: null, levels: current.levels.map((level, i) => (i === meta.index ? { ...level, full, pct: String(full ? 100 : pct) } : level)) }); return; }
             if (meta.kind === 'exit' && holding) {
-                const others = holding.exits.filter(level => level.role === meta.level.role && level.exit_id !== meta.level.exit_id && level.quantity != null).reduce((sum, level) => sum + (level.quantity ?? 0), 0);
+                const others = managedExits(holding.exits).filter(level => level.role === meta.level.role && level.exit_id !== meta.level.exit_id && level.quantity != null).reduce((sum, level) => sum + (level.quantity ?? 0), 0);
                 let fraction: number | null = full ? null : pct / 100;
                 if (fraction != null && others + fraction * holding.amount > holding.amount + 1e-12) {
                     fraction = Math.max(0, (holding.amount - others) / holding.amount);
@@ -470,7 +505,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             } else if (drag.axis==='x') {
                 drag.pct=Math.max(SIZE_STEP,Math.min(meta.kind==='order'?200:100,Math.round((drag.pct0+dx/3)/SIZE_STEP)*SIZE_STEP));
                 if (meta.kind==='exit' && holding && drag.pct<100) {
-                    const reserved=holding.exits.filter(level=>level.role===meta.level.role && level.exit_id!==meta.level.exit_id).reduce((sum,level)=>sum+(level.quantity??0),0);
+                    const reserved=managedExits(holding.exits).filter(level=>level.role===meta.level.role && level.exit_id!==meta.level.exit_id).reduce((sum,level)=>sum+(level.quantity??0),0);
                     drag.pct=Math.min(drag.pct,Math.max(0,(holding.amount-reserved)/holding.amount*100));
                 }
                 setMessage({text:meta.kind==='order'?`Order size ${drag.pct}%`:`${drag.line.title.split(' ')[0]} ${drag.pct>=100?'Full':`${drag.pct}%`}`,bad:false});
@@ -518,6 +553,7 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
     return (
         <div className="relative w-full h-full">
             <div ref={container} className="absolute inset-0" data-testid="manual-chart" />
+            <div role="group" aria-label="New entry TP / SL" className="absolute right-16 top-2 z-20 flex items-center rounded border border-yellow-500/30 bg-surface/95 text-[11px] shadow"><span className="px-2 text-gray-400">New entry</span>{placementButton('tp','entry')}{placementButton('sl','entry')}</div>
             {fillDetail && <section aria-label="Manual fill details" className="absolute right-3 top-8 z-30 max-h-[65%] w-72 max-w-[85%] overflow-y-auto rounded-lg border border-gray-700 bg-surface/95 p-3 shadow-xl text-xs">
                 <div className="flex justify-between gap-2 mb-2"><strong>{instrument} · {fillDetail.fills.length} fill{fillDetail.fills.length===1?'':'s'}</strong><button type="button" aria-label="Close fill details" className="text-gray-400 hover:text-white" onClick={()=>setSelectedFill(null)}>×</button></div>
                 <div className="space-y-3">{fillDetail.fills.map(fill=><div key={fill.id}>
@@ -531,7 +567,14 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
             <div ref={chips} className="absolute inset-0 pointer-events-none z-10 overflow-hidden">
                 {displayLines.map((line, index) => {
                     if (line.meta.kind === 'static') return null;
-                    const readOnly=line.meta.kind==='pending-exit';
+                    if (line.meta.kind === 'position' && holding) return <div key="position" data-chip={index} className="pointer-events-auto absolute left-2 z-20 -translate-y-1/2 flex items-center divide-x divide-green-500/30 rounded border border-green-500/60 bg-surface/95 text-[11px] font-mono shadow">
+                        <span className="px-2 py-1 text-green-300">{holding.side.toUpperCase()} · {qty(holding.amount)} {base(instrument)}</span>
+                        <span className={`px-2 py-1 ${(holding.unrealized_pnl ?? 0) >= 0 ? 'text-green-400' : 'text-red-400'}`}>PnL {holding.unrealized_pnl == null ? '—' : `${holding.unrealized_pnl>=0?'+':''}${fmt(holding.unrealized_pnl)}`}</span>
+                        <span>{placementButton('tp','position')}{placementButton('sl','position')}</span>
+                        {onClosePosition && <button type="button" aria-label="Close manual position" title="Close this manual position at market" onClick={event=>{event.stopPropagation();onClosePosition();}} className="px-2 py-1 text-gray-400 hover:text-red-400">×</button>}
+                    </div>;
+                    if (line.meta.kind === 'placement') return <div key="placement" data-chip={index} role="note" className="pointer-events-none absolute left-2 -translate-y-1/2 rounded border border-violet-400/50 bg-surface/95 px-2 py-1 text-xs text-white">{line.title} · {fmt(line.price,precision)}</div>;
+                    const readOnly=line.meta.kind==='pending-exit' || line.meta.kind==='venue-exit';
                     const shownPct=dragView?.key===lineKey(line)&&dragView.axis==='x'?dragView.pct:null;
                     const size = line.meta.kind === 'order' ? qty(line.meta.order.amount - line.meta.order.filled) : (() => { const pct = shownPct ?? sizeOf(line); return pct == null ? null : pct >= 100 ? 'Full' : `${pct}%`; })();
                     const tone = line.meta.kind === 'order' ? 'border-blue-500/50 text-blue-300'
@@ -562,13 +605,15 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
                                 if (line.meta.kind === 'draft-level') onLevel(ticket.levels[line.meta.index].role, line.price, { index: line.meta.index });
                             }}
                             style={{touchAction:'none'}}
-                            className={`pointer-events-auto absolute left-2 -translate-y-1/2 flex items-center gap-1 select-none rounded-md border bg-surface/90 backdrop-blur px-1.5 py-0.5 text-[10.5px] font-mono shadow ${readOnly?'cursor-default':'cursor-grab'} ${tone}`}
-                            title={readOnly ? 'Attached to the pending entry. Edit after it fills. Moving it now requires cancelling and re-entering; fills during cancellation can change the size.' : 'Drag up or down to move the price, left or right to change the size'}
+                            className={`pointer-events-auto absolute left-2 z-10 -translate-y-1/2 flex items-center gap-1 select-none rounded-md border bg-surface/90 backdrop-blur px-1.5 py-0.5 text-[10.5px] font-mono shadow ${readOnly?'cursor-default':'cursor-grab'} ${tone}`}
+                            title={line.meta.kind === 'venue-exit' ? 'Account order on the venue. Not counted as manual SL risk.' : readOnly ? 'Attached to the pending entry. Edit after it fills. Moving it now requires cancelling and re-entering; fills during cancellation can change the size.' : 'Drag up or down to move the price, left or right to change the size'}
                         >
                             <span className="opacity-60">⠿</span><span>{label}</span><span className="text-white">{fmt(line.price, precision)}</span>
                             {size && <span className="px-1 rounded bg-white/10 text-white">{size}</span>}
                             {(line.meta.kind === 'draft-price' || line.meta.kind === 'draft-level') && <span className="text-gray-400">New entry</span>}
+                            {line.meta.kind==='venue-exit' && <span className="text-gray-400">Venue · account</span>}
                             {line.meta.kind==='pending-exit' && <span className="text-gray-400">Pending · read only</span>}
+                            {(line.meta.kind === 'exit' || line.meta.kind === 'venue-exit') && onCancelExit && <button type="button" aria-label={`Cancel ${line.meta.kind==='venue-exit'?'venue ':''}${line.meta.level.role.toUpperCase()} ${fmt(line.price,precision)}`} title="Cancel this TP / SL order" onPointerDown={event=>event.stopPropagation()} onClick={event=>{event.stopPropagation();if(line.meta.kind==='exit'||line.meta.kind==='venue-exit') onCancelExit(line.meta.level);}} className="ml-1 border-l border-current/30 px-1.5 py-0.5 text-gray-400 hover:text-red-400">×</button>}
                             {line.estimate && <PnlEstimate estimate={line.estimate} currency={currency} asset={base(instrument)}/>}
                         </div>
                         </div>

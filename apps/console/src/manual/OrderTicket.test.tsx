@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ManualQuote } from '../types';
 import { OrderTicket } from './OrderTicket';
@@ -22,6 +22,18 @@ const show = (state = ticket(), wallet: number | null = 1000, equity: number | n
 };
 
 describe('OrderTicket SL preview', () => {
+    it('uses one-percent steps for entry size without placing an order', () => {
+        const change=vi.fn();const place=vi.fn();
+        render(<OrderTicket instrument="SOL/USDT:USDT" ticket={ticket()} onChange={change} quote={null}
+            available={800} wallet={1000} equity={1200} marginPolicy="cross" blocks={[]}
+            onPlace={place} sending={false} failure={null}/>);
+        const slider=screen.getByRole('slider',{name:'Share of available margin'});
+        expect(slider).toHaveAttribute('step','1');
+        fireEvent.change(slider,{target:{value:'33'}});
+        expect(change).toHaveBeenCalledWith(expect.objectContaining({unit:'base',size:'2.64'}));
+        expect(place).not.toHaveBeenCalled();
+    });
+
     it('shows each TP and SL estimate using the Full remainder while keeping the SL aggregate', () => {
         const {risk}=show(ticket({levels:[{...newLevel('tp',false,25),price:'110'},{...newLevel('tp'),price:'120'},{...newLevel('sl'),price:'95'}]}));
         expect(screen.getByLabelText('TP 1 estimated PnL')).toHaveTextContent('+10.00 USDT');

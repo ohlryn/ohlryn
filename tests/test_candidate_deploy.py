@@ -527,6 +527,8 @@ async def test_the_runs_own_warnings_carry_the_words_a_deploy_names_them_by(
     application = LiveApplication.__new__(LiveApplication)
     application._external_order_ids = set()
     application._unowned_conditionals = {}
+    application._observed_external_conditionals = {}
+    application._manual_exits = None
     application._instrument_symbols = InstrumentSymbols.passthrough()
     application._unmanaged_orders = 0
     store = SqliteTradeStore(tmp_path / "trades.db")

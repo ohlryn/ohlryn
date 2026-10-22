@@ -1055,3 +1055,16 @@ async def test_a_pushed_update_is_handed_to_the_queue_when_the_run_has_one() -> 
     for apply, update in queued:
         await apply(update)
     assert [order.client_order_id for order in coordinator.applied] == ["first", "second"]
+
+
+@pytest.mark.parametrize("order_type", ["STOP_MARKET", "TAKE_PROFIT_MARKET"])
+def test_algo_event_preserves_type_and_outer_transaction_time(order_type):
+    from datetime import UTC, datetime
+
+    frame = _algo_frame("NEW", o=order_type, aq="0")
+    frame.data["o"].pop("T")
+    frame.data["T"] = 1700000000000
+    frame.data["E"] = 1700000001000
+    (order,) = _binance_manager().parse_order_streams(frame)
+    assert order.type is OrderType(order_type)
+    assert order.updated_at == datetime.fromtimestamp(1700000000, tz=UTC)

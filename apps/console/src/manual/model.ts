@@ -6,6 +6,12 @@
  */
 import type { EntryBlock, ManualExitLevel, ManualHolding, ManualQuote } from '../types';
 
+/** Old servers may still return terminal desired levels; never show them as protection. */
+export const visibleExits = (levels: ManualExitLevel[]) => levels.filter(level =>
+    !['canceled', 'cancelled', 'expired', 'filled', 'rejected'].includes(level.order_status?.toLowerCase() ?? ''),
+);
+export const managedExits = (levels: ManualExitLevel[]) => visibleExits(levels).filter(level => level.source !== 'venue');
+
 export type Side = 'long' | 'short';
 
 /** A closing level as the order panel drafts it, before the entry it rides on exists. */

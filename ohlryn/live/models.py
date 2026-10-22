@@ -193,6 +193,8 @@ class ExchangeOrder:
     fills: tuple[OrderFill, ...] = ()
     #: A conditional market order fired; its old trigger no longer rests.
     conditional_triggered: bool = False
+    #: Venue close-all conditional; quantity may legitimately be zero.
+    close_position: bool = False
     #: What placed the order, when the venue says so apart from the client id:
     #: Bybit's ``createType`` (``CreateByUser``, ``CreateByLiq``...), or
     #: ``LIQUIDATION`` for a Binance liquidation order. Empty when unpublished.

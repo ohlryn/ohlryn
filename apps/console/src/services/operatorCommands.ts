@@ -11,7 +11,7 @@ export interface OperatorCommand {
     action: 'start' | 'stop' | 'manual_entry' | 'manual_add' | 'manual_reduce' | 'close_position'
         | 'cancel_order' | 'cancel_all_orders' | 'cancel_grid_orders' | 'close_all_positions'
         | 'manual_cash_flow_add' | 'manual_cash_flow_edit' | 'manual_cash_flow_delete'
-        | 'adopt_residual' | 'release_manual' | 'manual_exit_set' | 'manual_exit_remove' | 'manual_watch'
+        | 'adopt_residual' | 'release_manual' | 'manual_exit_set' | 'manual_exit_remove' | 'manual_venue_exit_cancel' | 'manual_watch'
         | 'block_entries' | 'lift_entry_block' | 'resume_portfolio';
     instrument_id?: string;
     strategy_id?: string;

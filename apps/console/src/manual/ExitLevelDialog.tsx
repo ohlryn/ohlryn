@@ -34,6 +34,11 @@ export const ExitLevelDialog = ({ edit, quantity, precision, estimate, currency,
     const validPrice = Number.isFinite(Number(price)) && Number(price) > 0;
     const validSize = full || (size.trim() !== '' && Number.isFinite(fraction) && fraction > 0 && fraction <= 1);
     const preview = estimate(Number(price), full ? null : validSize ? fraction : NaN);
+    const chooseShare = (percent: number) => {
+        setFull(percent === 100);
+        setUnit('percent');
+        setSize(String(percent));
+    };
     const save = async () => {
         if (busy || !validPrice || !validSize) return;
         setBusy(true);
@@ -64,6 +69,17 @@ export const ExitLevelDialog = ({ edit, quantity, precision, estimate, currency,
                 <button type="button" aria-pressed={full} disabled={busy} onClick={() => setFull(true)} className={`rounded px-3 py-1.5 ${full ? 'bg-blue-600 text-white' : 'bg-surface text-gray-400'}`}>Full</button>
                 <button type="button" aria-pressed={!full} disabled={busy} onClick={() => setFull(false)} className={`rounded px-3 py-1.5 ${!full ? 'bg-blue-600 text-white' : 'bg-surface text-gray-400'}`}>Partial</button>
                 {full && <span className="self-center text-gray-400">100% · remaining size</span>}
+            </div>
+            <label className="block space-y-2 text-xs text-gray-400">
+                <span className="flex justify-between"><span>Share of position</span><output aria-label="Exit selected share" className="font-mono text-white">{full ? '100% · Full' : validSize ? `${qty(fraction * 100)}%` : 'Choose size'}</output></span>
+                <input type="range" aria-label="Exit percentage" min="0" max="100" step="1" disabled={busy}
+                    value={full ? 100 : validSize ? fraction * 100 : 0}
+                    aria-valuetext={full ? '100% · Full' : validSize ? `${qty(fraction * 100)}%` : 'No share selected'}
+                    onChange={event => chooseShare(Number(event.target.value))}
+                    title="Drag to choose the share in 1% steps" className="w-full accent-blue-500" />
+            </label>
+            <div role="group" aria-label="Exit share" className="flex gap-1">
+                {[25,50,75,100].map(percent=><button key={percent} type="button" disabled={busy} aria-pressed={full ? percent===100 : unit==='percent'&&Number(size)===percent} onClick={()=>chooseShare(percent)} className={`flex-1 rounded border px-2 py-1 text-xs ${(full?percent===100:unit==='percent'&&Number(size)===percent)?'border-blue-500 bg-blue-500/15 text-blue-200':'border-border-subtle text-gray-400 hover:text-white'}`}>{percent}%</button>)}
             </div>
             {!full && <div className="flex gap-2">
                 <input aria-label="Exit size" disabled={busy} value={size} onChange={event => setSize(event.target.value)} inputMode="decimal" placeholder="Choose size" className="min-w-0 flex-1 rounded border border-border-subtle bg-surface px-2 py-1.5 text-right font-mono" />

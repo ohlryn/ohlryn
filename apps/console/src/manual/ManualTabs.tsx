@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, Inbox, Pencil, X } from 'lucide-react';
 import type { BotConnection } from '../store/connectionStore';
-import type { ManualClosedPosition, ManualHolding, ManualOrder, ManualQuote, ManualRiskEvent, ManualSection } from '../types';
+import type { ManualClosedPosition, ManualExitLevel, ManualHolding, ManualOrder, ManualQuote, ManualRiskEvent, ManualSection } from '../types';
 import { getManualHistory, getManualQuote, getManualRisk } from '../services/api';
-import { SOURCE_LABEL, base, fmt, netPnl, qty, reduceCloses, sizeLabel, wouldFireNow, type EditedLevel, type Side } from './model';
+import { SOURCE_LABEL, managedExits, visibleExits, base, fmt, netPnl, qty, reduceCloses, sizeLabel, wouldFireNow, type EditedLevel, type Side } from './model';
 import { useVenue } from '../hooks/useVenue';
 
 export type ManualTab = 'positions' | 'orders' | 'closed' | 'review';
@@ -33,17 +33,17 @@ const NOT_SENT: Record<string, string> = {
     below_venue_minimum: 'smaller than the venue will trade',
 };
 
-const levelsSummary = (holding: ManualHolding, role: 'tp' | 'sl', digits: number) => {
-    const levels = holding.exits.filter(level => level.role === role);
+const levelsSummary = (holding: ManualHolding, role: 'tp' | 'sl', digits: number, onCancel?: (holding: ManualHolding, level: ManualExitLevel) => void) => {
+    const levels = visibleExits(holding.exits).filter(level => level.role === role);
     if (!levels.length) return '—';
     return levels.map(level => (
         <span
             key={level.exit_id}
-            title={level.refused ? `Not on the venue: ${level.refused}` : level.not_sent ? `Held back: ${NOT_SENT[level.not_sent] ?? level.not_sent}` : undefined}
+            title={level.source === 'venue' ? 'Account order on the venue. Not attributed to this position or counted as manual SL risk.' : level.refused ? `Not on the venue: ${level.refused}` : level.not_sent ? `Held back: ${NOT_SENT[level.not_sent] ?? level.not_sent}` : undefined}
             className={level.refused || level.not_sent ? 'line-through opacity-60' : undefined}
         >
             {fmt(level.price, digits)}
-            <span className="opacity-60">·{role === 'tp' ? (level.kind === 'limit' ? 'L ' : 'M ') : ''}{sizeLabel(level, holding.amount)}</span>{' '}
+            <span className="opacity-60">·{role === 'tp' ? (level.kind === 'limit' ? 'L ' : 'M ') : ''}{level.source === 'venue' ? (level.quantity == null ? 'Account full' : qty(level.quantity)) : sizeLabel(level, holding.amount)}</span>{level.source === 'venue' && <span className="text-[10px] text-blue-300"> Venue · account</span>}{onCancel && <button type="button" aria-label={`Cancel ${level.source === 'venue' ? 'venue ' : ''}${role.toUpperCase()} ${fmt(level.price, digits)}`} onClick={event => {event.stopPropagation(); onCancel(holding, level);}} className="ml-1 px-1 text-gray-500 hover:text-red-400">×</button>}{' '}
         </span>
     ));
 };
@@ -61,6 +61,7 @@ interface Props {
     onRelease: (holding: ManualHolding) => Promise<string | null>;
     onSaveLevels: (holding: ManualHolding, levels: EditedLevel[]) => Promise<string | null>;
     onCancelOrder: (order: ManualOrder) => void;
+    onCancelExit?: (holding: ManualHolding, level: ManualExitLevel) => void;
     onAdopt: (instrument: string, residual: number) => void;
     /** Book it to the strategy trading the instrument: entered by hand on the strategy's behalf. */
     onAdoptToStrategy: (instrument: string, residual: number) => void;
@@ -128,9 +129,9 @@ export const ManualTabs = (props: Props) => {
                                     {net != null && margin > 0 && <span className="opacity-60"> ({((net / margin) * 100).toFixed(2)}%)</span>}
                                 </td>
                                 <td className="px-3 py-1.5 font-mono whitespace-nowrap">
-                                    <span className="text-green-400">{levelsSummary(h, 'tp', digits)}</span> / <span className="text-red-400">{levelsSummary(h, 'sl', digits)}</span>
+                                    <span className="text-green-400">{levelsSummary(h, 'tp', digits, props.onCancelExit)}</span> / <span className="text-red-400">{levelsSummary(h, 'sl', digits, props.onCancelExit)}</span>
                                     {h.plain_exits && <span className="ml-1 text-[10px] px-1 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/25" title="A strategy holds the other side, so these go out as plain stop/limit orders sized to your amount">plain, not reduce-only</span>}
-                                    <button type="button" aria-label="Edit TP / SL" onClick={event => { event.stopPropagation(); setModal({ kind: 'levels', holding: h, draft: h.exits.map(level => ({ exit_id: level.exit_id, role: level.role, kind: level.kind, price: String(level.price), full: level.quantity == null, pct: level.quantity == null ? '100' : String(Math.round((level.quantity / h.amount) * 100)) })) }); }} className="ml-1 text-gray-500 hover:text-blue-400">
+                                    <button type="button" aria-label="Edit TP / SL" onClick={event => { event.stopPropagation(); setModal({ kind: 'levels', holding: h, draft: managedExits(h.exits).map(level => ({ exit_id: level.exit_id, role: level.role, kind: level.kind, price: String(level.price), full: level.quantity == null, pct: level.quantity == null ? '100' : String(Math.round((level.quantity / h.amount) * 100)) })) }); }} className="ml-1 text-gray-500 hover:text-blue-400">
                                         <Pencil className="w-3 h-3 inline" />
                                     </button>
                                 </td>
@@ -293,7 +294,7 @@ const RiskEvents = ({ events, digits }: { events: ManualRiskEvent[]; digits: num
     </table>
 );
 
-const ManualModal = ({ modal, setModal, connection, section, precision, onReduce, onClose, onRelease, onSaveLevels }: Props & { modal: Modal; setModal: (modal: Modal | null) => void }) => {
+const ManualModal = ({ modal, setModal, connection, section, precision, onReduce, onClose, onRelease, onSaveLevels, onCancelExit }: Props & { modal: Modal; setModal: (modal: Modal | null) => void }) => {
     const { unit, cashAccount } = useVenue(connection.id);
     const [events, setEvents] = useState<ManualRiskEvent[]>([]);
     const [amount, setAmount] = useState('');
@@ -347,8 +348,8 @@ const ManualModal = ({ modal, setModal, connection, section, precision, onReduce
                         {cell('Avg price', fmt(h.average_price, digits))}
                         {!cashAccount && cell('Leverage', `${h.leverage}x`)}
                         {cell('Mark', fmt(h.mark_price, digits))}
-                        {cell('Take profit', levelsSummary(h, 'tp', digits))}
-                        {cell('Stop loss', levelsSummary(h, 'sl', digits))}
+                        {cell('Take profit', levelsSummary(h, 'tp', digits, onCancelExit))}
+                        {cell('Stop loss', levelsSummary(h, 'sl', digits, onCancelExit))}
                         {cell(cashAccount ? 'PnL (net of fees)' : 'PnL (net of fees, funding)', fmt(netPnl(h)))}
                         {cell('SL risk now', <RiskCell holding={h} />)}
                     </> : row ? <>

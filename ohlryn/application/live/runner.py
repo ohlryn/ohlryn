@@ -589,6 +589,8 @@ class LiveApplication:
         # The unowned orders the latest book read listed, and the list the
         # operator was last told about. Only a change is news.
         self._listed_external_orders: dict[tuple[str, str, str], ExchangeOrder] = {}
+        # Read-only display observations are independent of entry admission holds.
+        self._observed_external_conditionals: dict[tuple[str, str, str], ExchangeOrder] = {}
         self._announced_external_orders: frozenset[tuple[str, str, str]] = frozenset()
         self._position_mismatch_symbols: set[str] = set()
         # What routine order polls have been announced as differing from the
@@ -1041,7 +1043,7 @@ class LiveApplication:
             )
             self._manual_risk = ManualRiskRecorder(
                 record=store.record_manual_risk_event,
-                levels=self._manual_exits.cached,
+                levels=self._manual_exits.working,
                 account=self._account_reading,
                 mark=self._observed_mark,
             )
@@ -1223,6 +1225,7 @@ class LiveApplication:
                         "restate_split": self._restate_split,
                         "manual_exit_set": self._manual_exit_set,
                         "manual_exit_remove": self._manual_exit_remove,
+                        "manual_venue_exit_cancel": self._manual_venue_exit_cancel,
                         "manual_watch": self._manual_watch,
                         "block_entries": self._block_entries,
                         "lift_entry_block": self._lift_entry_block,
@@ -1854,7 +1857,27 @@ class LiveApplication:
         )
         for instrument in symbols:
             try:
+                before = exits.cached(instrument)
                 await exits.converge(instrument)
+                remaining = {level.exit_id for level in exits.cached(instrument)}
+                removed_stops = [
+                    level
+                    for level in before
+                    if level.role == "sl" and level.exit_id not in remaining
+                ]
+                for level in removed_stops:
+                    order = (
+                        None
+                        if level.client_order_id is None
+                        else exits.coordinator.get_order(level.client_order_id)
+                    )
+                    if (
+                        order is not None
+                        and order.status in (ExecutionStatus.CANCELED, ExecutionStatus.EXPIRED)
+                        and order.cancel_requested_at is None
+                    ):
+                        await self._record_stop_change(instrument, "sl_removed", cause="venue_app")
+                        break
             except Exception:
                 logger.exception(
                     "%s: could not keep the manual closing levels on the venue", instrument
@@ -1873,14 +1896,14 @@ class LiveApplication:
         }.get(effect, "quantity")
         await self._manual_risk.changed(holding, kind=kind, cause=cause_of(tag), at=at)
 
-    async def _record_stop_change(self, symbol: str, kind: str) -> None:
+    async def _record_stop_change(
+        self, symbol: str, kind: str, *, cause: str = "dashboard"
+    ) -> None:
         """A stop of the operator's holding was set, moved, resized or removed."""
 
         holding = None if self._ledger is None else self._ledger.position(symbol, MANUAL_OWNER)
         if holding is not None and self._manual_risk is not None:
-            await self._manual_risk.changed(
-                holding, kind=kind, cause="dashboard", at=self._clock.now()
-            )
+            await self._manual_risk.changed(holding, kind=kind, cause=cause, at=self._clock.now())
 
     def _account_reading(self) -> tuple[float | None, float | None]:
         account: Any = self._capital_followed
@@ -2086,14 +2109,28 @@ class LiveApplication:
         # holds back entries on its symbol until a complete read drops it.
         self._external_order_ids.update(external_ids)
         for key, order in listed.items():
-            if order.type in CONDITIONAL_ORDER_TYPES and not advisory:
-                self._unowned_conditionals[key] = order
-        unlisted = set(self._unowned_conditionals) - external_ids
+            if order.type in CONDITIONAL_ORDER_TYPES:
+                self._observed_external_conditionals[key] = order
+                if not advisory:
+                    self._unowned_conditionals[key] = order
+        unlisted = (
+            set(self._unowned_conditionals) | set(self._observed_external_conditionals)
+        ) - external_ids
         if complete:
             for key in unlisted:
-                del self._unowned_conditionals[key]
+                self._unowned_conditionals.pop(key, None)
+                self._observed_external_conditionals.pop(key, None)
+            self._sync_external_exits()
             return set()
+        self._sync_external_exits()
         return unlisted
+
+    def _sync_external_exits(self) -> None:
+        if self._manual_exits is not None:
+            self._manual_exits.observe_venue_orders(
+                replace(order, symbol=key[0])
+                for key, order in self._observed_external_conditionals.items()
+            )
 
     async def _confirm_conditionals_gone(
         self,
@@ -2137,6 +2174,8 @@ class LiveApplication:
                 gone = held - still
             for key in gone:
                 self._unowned_conditionals.pop(key, None)
+                self._observed_external_conditionals.pop(key, None)
+        self._sync_external_exits()
 
     def _held_by_unowned_conditional(self, symbol: str) -> bool:
         return any(key[0] == symbol for key in self._unowned_conditionals)
@@ -3644,7 +3683,7 @@ class LiveApplication:
         for trade in ledger.manual_positions():
             position = observed.get(trade.pair)
             mark = position.mark_price if position is not None else None
-            levels = [] if exits is None else exits.cached(trade.pair)
+            levels = [] if exits is None else exits.working(trade.pair)
             assessed = stop_risk(trade, levels)
             strategies = ledger.strategy_net(trade.pair)
             holdings.append(
@@ -5042,6 +5081,7 @@ class LiveApplication:
             )
         except ExitRejection as exc:
             raise ControlRejection(exc.code) from None
+        await self._converge_manual_exits(symbol)
         if level.role == "sl":
             stops = [item for item in exits.cached(symbol) if item.role == "sl"]
             await self._record_stop_change(
@@ -5052,8 +5092,84 @@ class LiveApplication:
                 if len(stops) == 1
                 else "sl_added",
             )
-        await self._converge_manual_exits(symbol)
         return "completed", {"exit": level.to_dict()}
+
+    async def _manual_venue_exit_cancel(
+        self, request: dict[str, Any], context: LiveContext
+    ) -> tuple[str, dict[str, Any]]:
+        """Cancel the exact external exit the operator selected, without adopting it."""
+        from ohlryn.application.live.manual_exits import venue_exit_level
+
+        if not context.orders_enabled or not self._composition.gate.orders_enabled:
+            raise ControlRejection("orders_disabled")
+        exits = self._manual_exits
+        if exits is None:
+            raise ControlRejection("bot_not_running")
+        symbol = self._instrument_symbols.canonical(request["instrument_id"])
+        target_id = request["venue_order_id"]
+        venue = self._composition.venue
+        async with self._account_submission.hold():
+            holding = context.ledger.position(symbol, MANUAL_OWNER)
+            if holding is None:
+                raise ControlRejection("manual_position_not_found")
+            try:
+                observed = await venue.get_open_orders_strict(symbol)
+            except Exception:
+                raise ControlRejection("venue_orders_unavailable") from None
+            matches = [
+                replace(order, symbol=symbol)
+                for order in observed
+                if self._instrument_symbols.canonical(order.symbol) == symbol
+                and order.order_id == target_id
+                and (
+                    not request.get("client_order_id")
+                    or order.client_order_id == request["client_order_id"]
+                )
+            ]
+            if len(matches) != 1 or venue_exit_level(holding, matches[0]) is None:
+                raise ControlRejection("venue_exit_not_found_or_changed")
+            target = matches[0]
+            if any(
+                known.client_order_id == target.client_order_id or known.order_id == target.order_id
+                for known in exits.coordinator.orders(symbol)
+            ):
+                raise ControlRejection("venue_exit_is_managed")
+            try:
+                try:
+                    await venue.cancel_algo_order(symbol=symbol, algo_id=target.order_id)
+                except UnsupportedOperation:
+                    await venue.cancel_order(symbol=symbol, order_id=target.order_id)
+                remaining = await venue.get_open_orders_strict(symbol)
+                if any(order.order_id == target.order_id for order in remaining):
+                    raise RuntimeError("venue exit cancellation not confirmed")
+            except Exception:
+                # A timeout may follow a successful cancel. The durable receipt
+                # keeps this attempt uncertain; a repeated request never sends again.
+                logger.warning(
+                    "could not confirm the selected venue exit cancellation", exc_info=True
+                )
+                return "uncertain", {
+                    "outcomes": [
+                        {
+                            "status": "uncertain",
+                            "error": {
+                                "code": "venue_exit_cancel_uncertain",
+                                "message": "Check venue state; cancellation was attempted.",
+                            },
+                        }
+                    ]
+                }
+            for cache in (
+                self._observed_external_conditionals,
+                self._unowned_conditionals,
+                self._listed_external_orders,
+            ):
+                for key in tuple(cache):
+                    if key[0] == symbol and key[2] == target.order_id:
+                        cache.pop(key)
+            self._sync_external_exits()
+            self._cancelled += 1
+            return "completed", {"venue_order_id": target.order_id}
 
     async def _manual_exit_remove(
         self, request: dict[str, Any], context: LiveContext

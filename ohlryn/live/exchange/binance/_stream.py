@@ -103,7 +103,9 @@ def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
     )
 
 
-def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | None:
+def _parse_algo_stream_payload(
+    algo_data: Mapping[str, Any], envelope: Mapping[str, Any] | None = None
+) -> ExchangeOrder | None:
     """Read one ``ALGO_UPDATE`` ``o`` object into an order, or ``None``.
 
     A conditional order on Binance lives on its own endpoint, under its own
@@ -129,13 +131,14 @@ def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | 
         logger.debug("algo update with an unrecognised status: %r", algo_data.get("X"))
         return None
     average = _float_field(algo_data, "ap")
-    updated = algo_data.get("T") or algo_data.get("E")
+    envelope = envelope or {}
+    updated = envelope.get("T") or envelope.get("E") or algo_data.get("T") or algo_data.get("E")
     return ExchangeOrder(
         order_id=str(algo_data.get("aid", "")),
         client_order_id=str(algo_data.get("caid", "")),
         symbol=str(algo_data.get("s", "")),
         status=status,
-        type=OrderType.STOP_MARKET,
+        type=OrderType(str(algo_data.get("o", "STOP_MARKET"))),
         side=OrderSide(str(algo_data.get("S", "SELL"))),
         position_side=ExchangePositionSide(algo_data.get("ps") or "BOTH"),
         price=_float_field(algo_data, "tp"),
@@ -149,6 +152,7 @@ def _parse_algo_stream_payload(algo_data: Mapping[str, Any]) -> ExchangeOrder | 
             if updated is None
             else datetime.fromtimestamp(int(updated) / 1000, tz=UTC)
         ),
+        close_position=algo_data.get("cp") in (True, "true"),
         conditional_triggered=str(algo_data.get("X")) in {"TRIGGERED", "FINISHED"},
     )
 
@@ -382,7 +386,7 @@ class BinanceStreamManager(BaseStreamManager):
         if stream_data.stream == "ORDER_TRADE_UPDATE":
             return [_parse_order_stream_payload(stream_data.data["o"])]
         if stream_data.stream == "ALGO_UPDATE":
-            parsed = _parse_algo_stream_payload(stream_data.data["o"])
+            parsed = _parse_algo_stream_payload(stream_data.data["o"], stream_data.data)
             return [] if parsed is None else [parsed]
         logger.warning("not an order stream: %s", stream_data.stream)
         return []

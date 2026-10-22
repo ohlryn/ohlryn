@@ -1,6 +1,6 @@
 import type { ChartCapabilities, ChartPage, ChartCalculation, ChartSpec } from '../types';
 import axios, { type AxiosInstance } from 'axios';
-import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest, CapitalPageData, CostReconcileStatus, ManualSection, ManualInstrumentRow, ManualQuote, ManualRiskEvent, ManualClosedPosition, EntryBlock, Candle } from '../types';
+import type { BotDetail, ControlAction, ManualEntryRequest, ManualAddRequest, ManualReduceRequest, CapitalPageData, CostReconcileStatus, ManualSection, ManualExitLevel, ManualInstrumentRow, ManualQuote, ManualRiskEvent, ManualClosedPosition, EntryBlock, Candle } from '../types';
 import type { ManualCashFlowEventInput } from './operatorCommands';
 import type { BotConnection } from '../store/connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
@@ -433,6 +433,15 @@ export const setManualExit = async (
 
 export const removeManualExit = async (connection: BotConnection, pair: string, exitId: string): Promise<unknown> =>
     sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'manual_exit_remove', instrument_id: pair, exit_id: exitId });
+
+/** Cancel the exact observed account exit; the server rechecks identity and ownership. */
+export const cancelVenueExit = async (connection: BotConnection, pair: string, level: ManualExitLevel): Promise<unknown> => {
+    if (level.source !== 'venue' || !level.venue_order_id) throw new Error('Venue order identity is unavailable. Refresh the position.');
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, {
+        action: 'manual_venue_exit_cancel', instrument_id: pair,
+        venue_order_id: level.venue_order_id, client_order_id: level.client_order_id || undefined,
+    });
+};
 
 export const watchInstrument = async (connection: BotConnection, pair: string, watch: boolean): Promise<unknown> =>
     sendOperatorCommand(getApi(connection, 'engine'), connection, { action: 'manual_watch', instrument_id: pair, watch });

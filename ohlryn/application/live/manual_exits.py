@@ -45,11 +45,14 @@ from typing import Any, Literal, Protocol
 from ohlryn.application.live.config import MANUAL_OWNER
 from ohlryn.application.live.position_ledger import NET_TOLERANCE, LivePositionLedger
 from ohlryn.live import (
+    ExchangeOrder,
+    ExchangePositionSide,
     ExecutionOrderRole,
     ExecutionOrderSnapshot,
     ExecutionStatus,
     OrderIntent,
     OrderSide,
+    OrderStatus,
     StrategyRisk,
 )
 from ohlryn.live._order_identity import new_position_order_id
@@ -295,6 +298,59 @@ class ManualExits:
     _cache: dict[str, list[ManualExit]] = field(default_factory=dict)
     #: The levels each waiting entry carries, by its client order id.
     _attached: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    _venue_orders: tuple[ExchangeOrder, ...] = ()
+
+    def observe_venue_orders(self, orders: Iterable[ExchangeOrder]) -> None:
+        """Replace read-only account observations; never adopt their identities."""
+        self._venue_orders = tuple(orders)
+
+    def working(self, instrument: str) -> list[ManualExit]:
+        """Only proven resting managed quantity counts toward manual SL risk."""
+        levels = []
+        for level in self.cached(instrument):
+            order = (
+                None
+                if level.client_order_id is None
+                else self.coordinator.get_order(level.client_order_id)
+            )
+            if (
+                order is None
+                or order.conditional_triggered
+                or order.status
+                not in (
+                    ExecutionStatus.PENDING,
+                    ExecutionStatus.PARTIALLY_FILLED,
+                    ExecutionStatus.CANCEL_PENDING,
+                )
+            ):
+                continue
+            remaining = quantity_difference(order.amount, order.cumulative_filled_quantity)
+            if remaining > NET_TOLERANCE:
+                levels.append(replace(level, price=order.price or level.price, quantity=remaining))
+        return levels
+
+    def _venue_observation(self, instrument: str, holding: Trade | None) -> list[dict[str, Any]]:
+        if holding is None:
+            return []
+        rows = []
+        for order in self._venue_orders:
+            level = venue_exit_level(holding, order)
+            if level is None:
+                continue
+            rows.append(
+                {
+                    **level.to_dict(),
+                    "venue_order_id": order.order_id,
+                    "source": "venue",
+                    "covers": 0.0,
+                    "not_sent": None,
+                    "order_status": order.status.value.lower(),
+                    "reduce_only": None,
+                    "locks_profit": False,
+                }
+            )
+        return rows
 
     async def load(self) -> None:
         self._attached = {
@@ -552,7 +608,11 @@ class ManualExits:
             if client_order_id is not None
         ):
             return
-        spent = self._spend(levels)
+        # A venue cancellation is an operator/venue decision, not a request
+        # to recreate the old desired level. Our own replacement cancels carry
+        # cancel_requested_at and must keep the replacement plan instead.
+        active = [level for level in levels if not self._withdrawn_at_venue(level)]
+        spent = self._spend(active)
         if spent != levels:
             await self._save(instrument, spent)
             levels = spent
@@ -644,6 +704,18 @@ class ManualExits:
                 await self._cancel(current)
         if updates:
             await self._save(instrument, [updates.get(level.exit_id, level) for level in levels])
+
+    def _withdrawn_at_venue(self, level: ManualExit) -> bool:
+        order = (
+            None
+            if level.client_order_id is None
+            else self.coordinator.get_order(level.client_order_id)
+        )
+        return (
+            order is not None
+            and order.status in (ExecutionStatus.CANCELED, ExecutionStatus.EXPIRED)
+            and order.cancel_requested_at is None
+        )
 
     def _spend(self, levels: list[ManualExit]) -> list[ManualExit]:
         """Take what each level's orders have filled since the last pass off the level.
@@ -752,6 +824,8 @@ class ManualExits:
         planned = {item.level.exit_id: item.quantity for item in plan(holding, levels)[0]}
         rows = []
         for level in levels:
+            if self._withdrawn_at_venue(level):
+                continue
             order = (
                 None
                 if level.client_order_id is None
@@ -760,6 +834,7 @@ class ManualExits:
             rows.append(
                 {
                     **level.to_dict(),
+                    "source": "managed",
                     "covers": planned.get(level.exit_id, 0.0),
                     # Why this run holds the level back now, if it does.
                     "not_sent": self._reported.get(level.exit_id),
@@ -774,7 +849,36 @@ class ManualExits:
                     ),
                 }
             )
-        return rows
+        return rows + self._venue_observation(instrument, holding)
+
+
+def venue_exit_level(holding: Trade, order: ExchangeOrder) -> ManualExit | None:
+    """One actionable account exit, without assigning its ownership to manual."""
+    closing = OrderSide.SELL if holding.side is PositionSide.LONG else OrderSide.BUY
+    if (
+        order.symbol != holding.pair
+        or order.side is not closing
+        or order.position_side is not ExchangePositionSide.BOTH
+        or order.type not in (OrderType.STOP_MARKET, OrderType.TAKE_PROFIT_MARKET)
+        or order.status not in (OrderStatus.PENDING, OrderStatus.PARTIALLY_FILLED)
+        or order.conditional_triggered
+        or not order.order_id
+        or not math.isfinite(order.price)
+        or order.price <= 0
+    ):
+        return None
+    remaining = quantity_difference(order.orig_qty, order.exec_qty)
+    if not math.isfinite(remaining) or (remaining <= NET_TOLERANCE and not order.close_position):
+        return None
+    return ManualExit(
+        "venue:" + order.order_id,
+        "tp" if order.type is OrderType.TAKE_PROFIT_MARKET else "sl",
+        "market",
+        order.price,
+        None if order.close_position else remaining,
+        client_order_id=order.client_order_id,
+        updated_at=order.updated_at.isoformat(),
+    )
 
 
 def _signature(intent: OrderIntent) -> str:
