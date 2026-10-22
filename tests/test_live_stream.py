@@ -9,6 +9,7 @@ test here is one of those, because none of them raises on its own.
 from __future__ import annotations
 
 import asyncio
+import logging
 
 import pytest
 
@@ -304,6 +305,95 @@ async def test_an_endpoint_that_is_not_a_websocket_url_is_refused() -> None:
 
     with pytest.raises(ValueError, match="invalid websocket endpoint"):
         await manager.connect("https://fapi.binance.com")
+
+
+@pytest.fixture
+async def truncated_handshake_endpoint():
+    """Reproduce KIS closing an HTTP status line after exactly 113 bytes."""
+
+    async def respond(reader, writer):
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"x" * 113)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    async with server:
+        yield f"ws://127.0.0.1:{server.sockets[0].getsockname()[1]}/tryitout"
+
+
+@pytest.mark.parametrize("retrying", [True, False])
+async def test_truncated_handshake_alerts_only_when_not_retrying(
+    truncated_handshake_endpoint, retrying, caplog
+) -> None:
+    import websockets
+
+    manager = ConnectionManager()
+    with caplog.at_level(logging.WARNING, logger="ohlryn.live.exchange.stream"):
+        if retrying:
+            assert not await manager.reconnect(truncated_handshake_endpoint)
+        else:
+            with pytest.raises(websockets.exceptions.InvalidMessage):
+                await manager.connect(truncated_handshake_endpoint)
+
+    assert await manager.get_state() is ConnectionState.DISCONNECTED
+    assert manager.connection_epoch == 0
+    assert "stream ends after 113 bytes, before end of line" in caplog.text
+    alerts = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert bool(alerts) is not retrying
+
+
+async def test_exhausted_handshake_retries_still_alert(
+    truncated_handshake_endpoint, monkeypatch, caplog
+) -> None:
+    manager = RecordingStreamManager()
+    manager.running = True
+    original_sleep = asyncio.sleep
+
+    async def no_wait(delay):
+        await original_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", no_wait)
+    with caplog.at_level(logging.WARNING, logger="ohlryn.live.exchange.stream"):
+        await asyncio.wait_for(manager._message_loop(truncated_handshake_endpoint), timeout=5)
+
+    assert not manager.running
+    assert await manager.connection_manager.get_state() is ConnectionState.DISCONNECTED
+    alerts = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert len(alerts) == 1
+    assert "giving up after 10 consecutive failures" in alerts[0].getMessage()
+
+
+@pytest.mark.parametrize(
+    ("failure", "level"),
+    [
+        (OSError("connection reset"), logging.WARNING),
+        (TimeoutError("opening handshake timed out"), logging.WARNING),
+        (ValueError("invalid endpoint"), logging.ERROR),
+        (RuntimeError("unexpected connector failure"), logging.ERROR),
+    ],
+)
+async def test_reconnect_only_downgrades_transient_connection_errors(
+    failure, level, monkeypatch, caplog
+) -> None:
+    import websockets
+
+    async def fail(endpoint):
+        raise failure
+
+    monkeypatch.setattr(websockets, "connect", fail)
+    with caplog.at_level(logging.WARNING, logger="ohlryn.live.exchange.stream"):
+        assert not await ConnectionManager().reconnect("wss://example.invalid/stream")
+
+    failures = [
+        r for r in caplog.records if r.getMessage().startswith("websocket connection failed")
+    ]
+    assert len(failures) == 1
+    assert failures[0].levelno == level
+    assert failures[0].exc_info is not None
 
 
 # ---------------------------------------------------------------------------

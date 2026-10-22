@@ -142,6 +142,7 @@ class ConnectionManager:
 
         websockets = require_websockets()
         async with self._connection_lock:
+            reconnecting = self.state == ConnectionState.RECONNECTING
             try:
                 self.state = ConnectionState.CONNECTING
                 if not endpoint.startswith(("wss://", "ws://")):
@@ -159,8 +160,20 @@ class ConnectionManager:
                 self._connection_epoch += 1
                 self.state = ConnectionState.CONNECTED
                 logger.info("websocket connected")
-            except Exception:
-                logger.exception("websocket connection failed")
+            except Exception as exc:
+                from websockets.exceptions import InvalidMessage
+
+                # A dropped handshake is recoverable inside the reconnect
+                # budget. ERROR here pages the operator before the next attempt
+                # can succeed; the loop already alerts when that budget runs out.
+                # Keep initial failures and unexpected errors at ERROR.
+                transient = isinstance(exc, OSError) or (
+                    isinstance(exc, InvalidMessage) and isinstance(exc.__cause__, EOFError)
+                )
+                if reconnecting and transient:
+                    logger.warning("websocket connection failed while reconnecting", exc_info=True)
+                else:
+                    logger.exception("websocket connection failed")
                 self.state = ConnectionState.DISCONNECTED
                 raise
 
