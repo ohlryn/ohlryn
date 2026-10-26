@@ -2593,6 +2593,7 @@ class LiveApplication:
             observe_account_order,
             sync_external_manual_orders,
         )
+        from ohlryn.live.errors import HistoryReadDeferred
 
         store, venue = self._trade_store, self._composition.venue
         if store is None or not callable(getattr(venue, "get_account_order_history", None)):
@@ -2614,7 +2615,14 @@ class LiveApplication:
                 store, ledger, coordinator, order, symbol, path="rest"
             )
             self._external_account_orders[(symbol, order.order_family, order.order_id)] = row
-        for symbol in sorted(symbols):
+        begin = getattr(venue, "begin_account_order_history_batch", None)
+        if callable(begin):
+            begin()
+        ordered_symbols = sorted(symbols)
+        offset = getattr(self, "_external_history_rotation", 0) % max(len(ordered_symbols), 1)
+        self._external_history_rotation = offset + 1
+        ordered_symbols = ordered_symbols[offset:] + ordered_symbols[:offset]
+        for symbol in ordered_symbols:
             position = next(
                 (p for p in positions if self._instrument_symbols.canonical(p.symbol) == symbol),
                 None,
@@ -2631,6 +2639,13 @@ class LiveApplication:
                     residual=ledger.external_residual(symbol, position),
                 )
             except UnsupportedOperation:
+                continue
+            except HistoryReadDeferred as exc:
+                self._external_tracking_symbols.add(symbol)
+                reason = "history_deferred:" + str(exc)
+                if self._external_tracking_errors.get(symbol) != reason:
+                    logger.info("%s: external Manual %s; progress retained", symbol, reason)
+                self._external_tracking_errors[symbol] = reason
                 continue
             except Exception:
                 self._external_tracking_symbols.add(symbol)

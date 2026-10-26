@@ -33,7 +33,7 @@ prints that boundary rather than leaving a reader to assume the stronger one.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -418,6 +418,32 @@ class ReadOnlyExchange(IExchange):
         self, symbol: str, start_date: datetime, end_date: datetime
     ) -> Any:
         return await self.__delegate.get_account_order_history(symbol, start_date, end_date)
+
+    def begin_account_order_history_batch(self) -> None:
+        begin = getattr(self.__delegate, "begin_account_order_history_batch", None)
+        if callable(begin):
+            begin()
+
+    async def get_account_order_history_resumable(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+        store: Any,
+        *,
+        pending_order_ids: Sequence[str] = (),
+    ) -> Any:
+        read = getattr(self.__delegate, "get_account_order_history_resumable", None)
+        if callable(read):
+            return await read(
+                symbol, start_date, end_date, store, pending_order_ids=pending_order_ids
+            )
+        return await self.get_account_order_history(symbol, start_date, end_date)
+
+    async def commit_account_order_history(self, symbol: str, store: Any) -> None:
+        commit = getattr(self.__delegate, "commit_account_order_history", None)
+        if callable(commit):
+            await commit(symbol, store)
 
     async def get_executions(self, symbol: str, order_id: str) -> list[ExchangeExecution]:
         return await self.__delegate.get_executions(symbol, order_id)

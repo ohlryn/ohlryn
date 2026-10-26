@@ -147,13 +147,22 @@ async def sync_external_manual_orders(
 ) -> list[dict[str, Any]]:
     state = await store.get_kv(STATE_KEY + symbol) or {}
     cutoff = await store.latest_manual_booking(symbol)
-    if state.get("cursor"):
-        start = datetime.fromisoformat(state["cursor"]) - timedelta(minutes=5)
+    read_cursor = state.get("read_cursor") or state.get("cursor")
+    if read_cursor:
+        start = datetime.fromisoformat(read_cursor) - timedelta(minutes=5)
     else:
         began = await store.residual_episode_start(symbol)
         start = (cutoff or began or now - timedelta(days=7)) - timedelta(minutes=5)
     start = max(start, now - timedelta(days=89))
-    history = await venue.get_account_order_history(symbol, start, now)
+    resumable = getattr(venue, "get_account_order_history_resumable", None)
+    pending_ids = {
+        row["venue_order_id"] for row in await store.pending_external_manual_fills(symbol)
+    }
+    history = (
+        await resumable(symbol, start, now, store, pending_order_ids=sorted(pending_ids))
+        if callable(resumable)
+        else await venue.get_account_order_history(symbol, start, now)
+    )
     observations = {}
     for order in history.orders:
         row = await observe_account_order(
@@ -219,6 +228,14 @@ async def sync_external_manual_orders(
                 else 0.0,
             }
         )
+    # The complete facts are durable even when attribution still needs a
+    # parent. Keep retrying that journal without querying the same past again.
+    collected_until = getattr(history, "collected_until", None) or now
+    state = {**state, "read_cursor": collected_until.isoformat()}
+    await store.set_kv(STATE_KEY + symbol, state)
+    commit_history = getattr(venue, "commit_account_order_history", None)
+    if callable(commit_history):
+        await commit_history(symbol, store)
     pending = []
     unresolved = False
     for row in await store.pending_external_manual_fills(symbol):
@@ -274,7 +291,11 @@ async def sync_external_manual_orders(
             order_type=OrderType(row["order_type"]),
         )
         await store.record_external_manual_fill({**row, "state": "applied"})
-    await store.set_kv(STATE_KEY + symbol, {"initialized": True, "cursor": now.isoformat()})
+    state.pop("error", None)
+    await store.set_kv(
+        STATE_KEY + symbol,
+        {**state, "initialized": True, "cursor": collected_until.isoformat()},
+    )
     return await store.account_orders(symbol)
 
 

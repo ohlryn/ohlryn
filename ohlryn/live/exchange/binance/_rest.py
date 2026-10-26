@@ -66,6 +66,7 @@ from ohlryn.live.errors import (
     CredentialsNotGiven,
     DefinitiveOrderRejection,
     ExchangeRateLimited,
+    HistoryReadDeferred,
     InvalidClientOrderIdentity,
     LiveDependencyError,
     OrderNotSent,
@@ -76,9 +77,11 @@ from ohlryn.live.exchange.base import (
     UnsupportedOperation,
     floor_to_step,
 )
+from ohlryn.live.exchange.binance._history import HistoryBudget, HistorySession, HistoryStore
 from ohlryn.live.exchange.rate_limit import (
     AsyncRateLimiter,
     AsyncRequestAdmission,
+    LowPriorityRequestDeferred,
     UsedWeightAdmission,
 )
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding, _loads
@@ -425,6 +428,11 @@ class BinanceFuturesClient(IExchange):
             clock=_VenueClock(self),
         )
         self._rate_limit_until_ms = 0
+        self._history_admission = UsedWeightAdmission(
+            ceiling=int(_IP_WEIGHT_PER_MINUTE * 0.6), window=60.0, clock=_VenueClock(self)
+        )
+        self._history_budget = HistoryBudget(self._history_admission, _IP_WEIGHT_PER_MINUTE)
+        self._history_lock = asyncio.Lock()
         self._request_admission = AsyncRequestAdmission()
         self._all_orders_fallback_alerted_symbols: set[str] = set()
         self.last_rate_limit_headers: dict[str, str] = {}
@@ -535,6 +543,7 @@ class BinanceFuturesClient(IExchange):
         for key, value in rate_headers.items():
             if key.lower() == _USED_WEIGHT_HEADER and value.isdigit():
                 self._candle_admission.observe(int(value), sent_at=sent_at)
+                self._history_admission.observe(int(value), sent_at=sent_at)
 
     async def _request_async(
         self,
@@ -558,6 +567,16 @@ class BinanceFuturesClient(IExchange):
 
         url = f"{self.base_url}{endpoint}"
         params = params or {}
+        history = self._history_budget.context.get() if method.upper() == "GET" else None
+        if history is not None:
+            cached = (
+                None
+                if endpoint == _SERVER_TIME_ENDPOINT
+                else await history.cached(endpoint, params)
+            )
+            if cached is not None:
+                return cached
+            low_priority = True
 
         retry_delay_too_many_orders = 1.0
         timestamp_retry_used = False
@@ -584,6 +603,10 @@ class BinanceFuturesClient(IExchange):
                         status=429,
                         endpoint=endpoint,
                     )
+            if history is not None:
+                await self._history_budget.reserve(
+                    history.store, 1 if endpoint == _SERVER_TIME_ENDPOINT else 5
+                )
             # Capture the generation atomically with signing: an earlier attempt
             # may have waited while another caller completed a clock refresh.
             attempt_time_sync_generation = self._time_sync_generation
@@ -604,6 +627,7 @@ class BinanceFuturesClient(IExchange):
             sent_at = self._candle_admission.now()
             try:
                 async with (
+                    self._history_budget.request_time(enabled=history is not None),
                     self._request_admission.slot(low_priority=low_priority),
                     self.async_session.request(
                         method, request_url, params=transport_params
@@ -613,7 +637,7 @@ class BinanceFuturesClient(IExchange):
                     self._record_rate_limit_headers(response.headers, sent_at=sent_at)
                     if response.ok:
                         try:
-                            return _loads(content)
+                            data = _loads(content)
                         except Exception as exc:
                             raise BinanceAPIError(
                                 "INVALID_RESPONSE",
@@ -621,6 +645,9 @@ class BinanceFuturesClient(IExchange):
                                 status=response.status,
                                 endpoint=endpoint,
                             ) from exc
+                        if history is not None and endpoint != _SERVER_TIME_ENDPOINT:
+                            await history.save(endpoint, params, data)
+                        return data
 
                     try:
                         data = _loads(content)
@@ -679,6 +706,8 @@ class BinanceFuturesClient(IExchange):
                         elif error_code == _THROTTLED and retry_rate_limit:
                             delay = 2.0 * (2**attempt)
                         if delay is not None:
+                            if history is not None:
+                                raise error
                             logger.warning(
                                 "binance %s refused %s, retrying in %.1fs (attempt %d/%d)",
                                 error_code,
@@ -707,6 +736,8 @@ class BinanceFuturesClient(IExchange):
                     synchronized = await self._sync_server_time(
                         expected_generation=attempt_time_sync_generation
                     )
+                except HistoryReadDeferred:
+                    raise
                 except Exception:
                     logger.exception(
                         "failed to synchronize Binance server time after %s on %s",
@@ -719,6 +750,8 @@ class BinanceFuturesClient(IExchange):
                 timestamp_retry_used = True
                 continue
             except (TimeoutError, aiohttp.ClientError) as exc:
+                if history is not None:
+                    raise HistoryReadDeferred("network_deferred") from exc
                 if timestamp_retry_used or is_order_submission:
                     raise
                 if attempt < max_retries:
@@ -846,6 +879,8 @@ class BinanceFuturesClient(IExchange):
                 and limit["limit"] > 0
             ):
                 self._candle_admission.ceiling = max(int(limit["limit"] * _CANDLE_WEIGHT_SHARE), 1)
+                self._history_admission.ceiling = max(int(limit["limit"] * 0.6), 1)
+                self._history_budget.minute_weight = max(limit["limit"] // 10, 1)
         for symbol_data in data["symbols"]:
             prec: dict[str, str] = {
                 "quantity_step": "0",
@@ -1950,42 +1985,135 @@ class BinanceFuturesClient(IExchange):
         start: datetime,
         end: datetime,
         *,
-        cursor_field: str,
         id_field: str,
     ) -> list[Mapping[str, Any]]:
         result: dict[str, Mapping[str, Any]] = {}
-        for begin, finish in self._query_windows(start, end):
-            cursor = 1
-            while True:
-                rows = await self._request_async(
-                    "GET",
-                    endpoint,
-                    signed=True,
-                    retry_rate_limit=False,
-                    low_priority=True,
-                    params={
-                        "symbol": symbol,
-                        "startTime": begin,
-                        "endTime": finish,
-                        "limit": 1000,
-                        cursor_field: cursor,
+        windows = list(reversed(self._query_windows(start, end)))
+        while windows:
+            begin, finish = windows.pop()
+            assert begin is not None and finish is not None
+            rows = await self._request_async(
+                "GET",
+                endpoint,
+                signed=True,
+                retry_rate_limit=False,
+                low_priority=True,
+                params={"symbol": symbol, "startTime": begin, "endTime": finish, "limit": 1000},
+            )
+            if len(rows) >= 1000:
+                # Time-filtered reads may return the newest capped set. An ID on
+                # the same request is refused (-1106); subdivide instead of
+                # quietly accepting a truncated history or skipping old rows.
+                if begin >= finish:
+                    if self._history_budget.context.get() is not None:
+                        raise HistoryReadDeferred("window_saturated")
+                    raise ValueError(f"binance {endpoint} history saturated at one millisecond")
+                middle = (begin + finish) // 2
+                windows.extend(((middle + 1, finish), (begin, middle)))
+                continue
+            for row in rows:
+                result[str(row[id_field])] = row
+        return list(result.values())
+
+    def begin_account_order_history_batch(self) -> None:
+        """Reset only the per-audit budget; all symbols share the minute budget."""
+
+        self._history_budget.begin()
+
+    async def get_account_order_history_resumable(
+        self,
+        symbol: str,
+        start_date: datetime,
+        end_date: datetime,
+        store: HistoryStore,
+        *,
+        pending_order_ids: Sequence[str] = (),
+    ) -> AccountOrderHistory:
+        """Replay saved pages of one frozen window until all facts can be journaled."""
+
+        async with self._history_lock:
+            clean = self.clean_symbol(symbol)
+            prefix = f"binance_history_v1:{clean}:"
+            state = await store.get_kv(prefix + "state")
+            parent_key = f"binance_history_parents_v1:{clean}"
+            if state is None:
+                state = {
+                    "start": start_date.isoformat(),
+                    "end": end_date.isoformat(),
+                    "parents": await store.get_kv(parent_key),
+                    "pending_order_ids": sorted(set(pending_order_ids)),
+                }
+                await store.set_kv(prefix + "state", state)
+            if state.get("retry_after", 0) > self._history_admission.now():
+                raise HistoryReadDeferred(state.get("retry_reason", "validation_cooldown"))
+            # Freeze the parent baseline as well as time bounds: restarting in
+            # the middle must traverse the same request graph and saved pages.
+            parents = getattr(self, "_manual_algo_history", {})
+            if state["parents"] is None:
+                parents.pop(clean, None)
+            else:
+                parents[clean] = state["parents"]
+            self._manual_algo_history = parents
+            token = self._history_budget.context.set(HistorySession(store, prefix))
+            try:
+                end = datetime.fromisoformat(state["end"])
+                result = await self.get_account_order_history(
+                    symbol,
+                    datetime.fromisoformat(state["start"]),
+                    end,
+                    pending_order_ids=state["pending_order_ids"],
+                )
+                return replace(result, collected_until=end)
+            except BinanceAPIError as exc:
+                if exc.code in {-1106, -1102, -1130}:
+                    await store.set_kv(
+                        prefix + "state",
+                        {**state, "retry_after": self._history_admission.now() + 900},
+                    )
+                    raise HistoryReadDeferred(f"validation_refused:{exc.code}") from exc
+                raise
+            except LowPriorityRequestDeferred as exc:
+                raise HistoryReadDeferred("priority_yield") from exc
+            except HistoryReadDeferred as exc:
+                if str(exc) == "window_saturated":
+                    await store.set_kv(
+                        prefix + "state",
+                        {
+                            **state,
+                            "retry_after": self._history_admission.now() + 900,
+                            "retry_reason": "window_saturated",
+                        },
+                    )
+                raise
+            except (ValueError, KeyError, TypeError) as exc:
+                # A syntactically successful response may still be unusable.
+                # It must be replaceable rather than replayed forever. Known
+                # cumulative-fill gaps use narrower invalidation below.
+                await store.delete_kv_prefix(prefix + "page:")
+                await store.set_kv(
+                    prefix + "state",
+                    {
+                        **state,
+                        "retry_after": self._history_admission.now() + 60,
+                        "retry_reason": "invalid_evidence",
                     },
                 )
-                for row in rows:
-                    result[str(row[id_field])] = row
-                if len(rows) < 1000:
-                    break
-                advanced = max(int(row[id_field]) for row in rows) + 1
-                if advanced <= cursor:
-                    raise ValueError(f"binance {endpoint} history cannot advance")
-                cursor = advanced
-        return list(result.values())
+                raise HistoryReadDeferred("invalid_evidence") from exc
+            finally:
+                self._history_budget.context.reset(token)
+
+    async def commit_account_order_history(self, symbol: str, store: HistoryStore) -> None:
+        """Discard replay pages only after the application journals every fact."""
+
+        await store.delete_kv_prefix(f"binance_history_v1:{self.clean_symbol(symbol)}:")
 
     async def get_account_order_history(
         self,
         symbol: str,
         start_date: datetime,
         end_date: datetime,
+        *,
+        pending_order_ids: Sequence[str] = (),
     ) -> AccountOrderHistory:
         """Complete ordinary/algo identities and actual executions in a window.
 
@@ -2011,7 +2139,6 @@ class BinanceFuturesClient(IExchange):
                 clean,
                 start_date,
                 end_date,
-                cursor_field="orderId",
                 id_field="orderId",
             )
         except BinanceAPIError as exc:
@@ -2019,7 +2146,8 @@ class BinanceFuturesClient(IExchange):
                 raise
             rows = []
         ordinary.update((str(row["orderId"]), self._parse_rest_order(row)) for row in rows)
-        for order_id in {fill.order_id for fill in executions.values()} - ordinary.keys():
+        touched = {fill.order_id for fill in executions.values()} | set(pending_order_ids)
+        for order_id in sorted(touched - ordinary.keys()):
             # A long-resting LIMIT can fill today and be absent from allOrders'
             # creation-time window. Query its original author/type explicitly.
             raw = await self._request_async(
@@ -2038,7 +2166,6 @@ class BinanceFuturesClient(IExchange):
             clean,
             end_date - timedelta(days=90) if known is None else start_date,
             end_date,
-            cursor_field="algoId",
             id_field="algoId",
         )
         algo_by_id = {} if known is None else dict(known)
@@ -2063,6 +2190,9 @@ class BinanceFuturesClient(IExchange):
         algo_by_id.update((str(row["algoId"]), row) for row in algo_rows)
         cache[clean] = algo_by_id
         self._manual_algo_history = cache
+        session = self._history_budget.context.get()
+        if session is not None:
+            await session.store.set_kv(f"binance_history_parents_v1:{clean}", algo_by_id)
         parents = {
             str(row["actualOrderId"]): row
             for row in algo_by_id.values()
@@ -2078,9 +2208,12 @@ class BinanceFuturesClient(IExchange):
                 )
         # Full executions for each touched order establish a cumulative legacy
         # watermark even if its earliest partial predates this read window.
-        for order_id in {fill.order_id for fill in executions.values()}:
+        for order_id in sorted(touched):
             full = await self.get_executions(symbol, order_id)
             if quantity_total(fill.amount for fill in full) + 1e-9 < ordinary[order_id].exec_qty:
+                if session is not None:
+                    await session.invalidate("/fapi/v1/userTrades", symbol=clean, orderId=order_id)
+                    raise HistoryReadDeferred("execution_incomplete")
                 raise ValueError(f"binance execution history incomplete for {clean}:{order_id}")
             for fill in full:
                 if fill.executed_at is not None and fill.executed_at <= end_date:

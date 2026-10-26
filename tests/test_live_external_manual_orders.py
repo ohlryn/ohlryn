@@ -337,12 +337,40 @@ async def test_unknown_author_execution_is_durable_until_identity_is_resolved(tm
         await app._observe_account(coordinator, ledger)
         pending = await store.external_manual_fill(PAIR, "1")
         assert pending is not None and pending["state"] == "unresolved"
+        progress = await store.get_kv("external_manual_cursor:" + PAIR)
+        assert progress["read_cursor"] == NOW.isoformat()
+        assert "cursor" not in progress
         venue.get_account_order_history.return_value = SimpleNamespace(
             orders=(order,), executions=()
         )
         await app._observe_account(coordinator, ledger)
+        assert venue.get_account_order_history.await_args.args[1] == NOW - timedelta(minutes=5)
         assert ledger.position(PAIR, MANUAL_OWNER).current_amount == pytest.approx(0.3)
         assert (await store.external_manual_fill(PAIR, "1"))["state"] == "applied"
+    finally:
+        store.close()
+
+
+async def test_deferred_history_rotates_symbols_and_preserves_incomplete_state(tmp_path):
+    from ohlryn.live.errors import HistoryReadDeferred
+
+    store, ledger, _, coordinator, _, _, _, app = await _manual_setup(tmp_path, [])
+    app._trade_store = store
+    venue = app._composition.venue
+    venue.get_account_order_history = AsyncMock(side_effect=HistoryReadDeferred("batch_budget"))
+    venue.begin_account_order_history_batch = lambda: None
+    app._manual_watchlist.extend(["AAA/USDT:USDT", "ZZZ/USDT:USDT"])
+    try:
+        await app._collect_external_manual(coordinator, ledger, [], [])
+        first = [call.args[0] for call in venue.get_account_order_history.await_args_list]
+        venue.get_account_order_history.reset_mock()
+        await app._collect_external_manual(coordinator, ledger, [], [])
+        second = [call.args[0] for call in venue.get_account_order_history.await_args_list]
+        assert second == first[1:] + first[:1]
+        assert all(
+            app._external_tracking_errors[symbol] == "history_deferred:batch_budget"
+            for symbol in first
+        )
     finally:
         store.close()
 

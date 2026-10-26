@@ -527,6 +527,13 @@ class SqliteTradeStore:
     async def delete_kv(self, key: str) -> None:
         await self._write("DELETE FROM strategy_state WHERE key = ?", (key,))
 
+    async def delete_kv_prefix(self, prefix: str) -> None:
+        """Delete one literal namespace, including symbols containing SQL wildcards."""
+
+        await self._write(
+            "DELETE FROM strategy_state WHERE substr(key, 1, length(?)) = ?", (prefix, prefix)
+        )
+
     # ---- trades ----------------------------------------------------------
 
     async def save_trade(self, trade: Trade) -> None:

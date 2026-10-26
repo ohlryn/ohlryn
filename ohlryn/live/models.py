@@ -270,6 +270,7 @@ class AccountOrderHistory:
 
     orders: tuple[ExchangeOrder, ...]
     executions: tuple[ExchangeExecution, ...]
+    collected_until: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)

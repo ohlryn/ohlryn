@@ -28,6 +28,10 @@ class LiveError(Exception):
     """Base for every failure raised by ``ohlryn.live``."""
 
 
+class HistoryReadDeferred(LiveError):
+    """Background history yielded with its durable progress still incomplete."""
+
+
 class LiveDependencyError(LiveError):
     """Raised when the optional live transport dependency is not installed.
 

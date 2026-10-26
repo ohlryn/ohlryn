@@ -159,6 +159,17 @@ class UsedWeightAdmission:
             )
             await self._clock.sleep(remaining)
 
+    def try_acquire(self, weight: int) -> bool:
+        """Reserve headroom now without making background work sleep."""
+
+        window = int(self.now() // self.window)
+        if window != self._observed_window:
+            self._observed_window, self._used = window, 0
+        if self._used + weight > self.ceiling:
+            return False
+        self._used += weight
+        return True
+
 
 class AsyncRequestAdmission:
     """Serialize connector requests while giving account recovery first claim.

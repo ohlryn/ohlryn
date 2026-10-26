@@ -54,9 +54,42 @@ Position History retain per-fill source. Missing fees are unconfirmed, not zero.
 The activity snapshot contains up to 200 recently updated order observations;
 the durable ledger retains their executions. Collection uses configured, saved,
 currently observed and streamed instruments. Binance retention and complete
-parent/identity evidence bound backfill; unresolved evidence retains its cursor
-and appears as pending attribution. This does not promise recovery of every
+parent/identity evidence bound backfill. Collection progress is separate from
+attribution: a fully journaled read advances `read_cursor`, while unresolved
+fills remain pending and their order IDs are explicitly refreshed. This does not promise recovery of every
 historical account trade or change the entry hold for conflicting account exits.
+
+Binance background history uses time-only `allOrders`/`allAlgoOrders` requests;
+ID-plus-time queries were refused with `-1106` on the managed account. Full
+1000-row windows are bisected with inclusive, non-overlapping millisecond bounds
+until every leaf is below the cap. A saturated single millisecond stays incomplete.
+This partitioning is our collector policy, not a Binance pagination guarantee.
+The [official REST contract](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)
+documents the history endpoints, their weights, retention and query windows;
+`userTrades` continues to use mutually exclusive time and `fromId` modes.
+
+Each audit shares a background allowance across symbols: 200 reserved weight,
+40 attempts and 2 seconds of cumulative request waiting. The durable minute
+allowance is 10% of the venue's advertised minute limit (240 weight with the
+2400 fallback). History also yields when observed IP usage plus its reservation
+would exceed 60% of that limit. IP limits are shared with other clients; this
+headroom check cannot reserve capacity on their behalf. Ordinary/algo/fill
+requests conservatively reserve 5 each, including failed/replayed attempts;
+clock recovery reserves 1. Budget or priority contention yields without sleeping
+or completing the cursor, and symbol order rotates between audits.
+
+Frozen query bounds, successful pages and parent identities survive process
+restart in the existing SQLite KV store. Replay pages are deleted only after
+all collected facts are journaled. Parent identities remain available to later
+reads, including an empty completed baseline, so restart does not repeat the
+initial 90-day parent scan. Validation refusals `-1106`, `-1102`, `-1130` retain
+progress and impose a durable 15-minute retry cooldown. Deferred collection
+remains visible as `history_deferred:<reason>`; initial backfill may take several
+audits under these budgets.
+Incomplete cumulative fills invalidate only the affected order's fill pages for
+another bounded read. Malformed successful payloads discard replay pages and
+cool down for one minute. A cached incomplete response cannot permanently block
+healing when later venue evidence becomes complete.
 
 ## Local verification without a venue or account
 
