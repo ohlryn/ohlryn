@@ -17,8 +17,8 @@ export function useManualData(connection: BotConnection | undefined, instrument:
     // shows the last instrument's numbers under the new one's name.
     const [quoteState, setQuote] = useState<{ key: string; quote: ManualQuote | null }>({ key: '', quote: null });
 
-    const loadSection = useCallback(async () => {
-        if (!connection) return;
+    const observeSection = useCallback(async () => {
+        if (!connection) return undefined;
         try {
             const [manual, entryBlocks] = await Promise.all([
                 getManual(connection),
@@ -27,10 +27,13 @@ export function useManualData(connection: BotConnection | undefined, instrument:
             setSection(manual);
             setBlocks(entryBlocks);
             setUnavailable(null);
+            return manual;
         } catch (error) {
             if (!isAbortError(error)) setUnavailable(getErrorMessage(error, 'The bot has not reported its account yet.'));
+            return undefined;
         }
     }, [connection]);
+    const loadSection = useCallback(async () => { await observeSection(); }, [observeSection]);
     usePolling(loadSection, SECTION_MS, !!connection, true);
 
     const loadQuote = useCallback(async () => {
@@ -44,7 +47,7 @@ export function useManualData(connection: BotConnection | undefined, instrument:
     usePolling(loadQuote, QUOTE_MS, !!connection && !!instrument, true);
 
     const quote = quoteState.key === instrument ? quoteState.quote : null;
-    return { section, blocks, quote, unavailable, refresh: loadSection, refreshQuote: loadQuote };
+    return { section, blocks, quote, unavailable, refresh: observeSection, refreshQuote: loadQuote };
 }
 
 export type CommandStatus = { key: string; state: 'sending' } | { key: string; state: 'failed'; message: string };
@@ -54,11 +57,13 @@ export type CommandStatus = { key: string; state: 'sending' } | { key: string; s
  * receipt that comes back `completed` means the bot sent the order, not that
  * the venue filled it -- that shows up in the orders and positions it reads.
  */
-export function useCommands(after: () => Promise<void> | void) {
+export function useCommands<T = void>(after: () => Promise<T> | T) {
     const [statuses, setStatuses] = useState<Record<string, CommandStatus>>({});
-    /** Null when it went through, otherwise why not -- for a dialog that must say so itself. */
-    const attempt = useCallback(async (key: string, command: () => Promise<unknown>): Promise<string | null> => {
+    /** Runs a command and returns the observation used to refresh its status. */
+    const attemptWithRefresh = useCallback(async (key: string, command: () => Promise<unknown>): Promise<{ failure: string | null; refreshed: T | undefined }> => {
         setStatuses(current => ({ ...current, [key]: { key, state: 'sending' } }));
+        let failure: string | null = null;
+        let refreshed: T | undefined;
         try {
             await command();
             setStatuses(current => {
@@ -66,15 +71,17 @@ export function useCommands(after: () => Promise<void> | void) {
                 delete next[key];
                 return next;
             });
-            return null;
         } catch (error) {
             const message = getErrorMessage(error, 'Command failed.');
+            failure = message;
             setStatuses(current => ({ ...current, [key]: { key, state: 'failed', message } }));
-            return message;
         } finally {
-            await after();
+            refreshed = await after();
         }
+        return { failure, refreshed };
     }, [after]);
+    /** Null when it went through, otherwise why not -- for a dialog that must say so itself. */
+    const attempt = useCallback(async (key: string, command: () => Promise<unknown>): Promise<string | null> => (await attemptWithRefresh(key, command)).failure, [attemptWithRefresh]);
     const run = useCallback(async (key: string, command: () => Promise<unknown>): Promise<boolean> => (await attempt(key, command)) === null, [attempt]);
     const failure = (key: string) => {
         const status = statuses[key];
@@ -89,5 +96,5 @@ export function useCommands(after: () => Promise<void> | void) {
         delete next[key];
         return next;
     });
-    return { run, attempt, failure, failures, sending, clear };
+    return { run, attempt, attemptWithRefresh, failure, failures, sending, clear };
 }

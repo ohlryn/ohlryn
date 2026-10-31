@@ -508,6 +508,54 @@ describe('ManualTrading', () => {
         expect(api.sendManualOrder).toHaveBeenCalledWith(expect.anything(),partial.instrument_id,expect.objectContaining({amount:4,price:92,exits:[{role:'sl',kind:'market',price:85},{role:'tp',kind:'limit',price:110,size:.25}]}));
     });
 
+    it('uses the observed pending replacement for a partially-filled limit Undo', async () => {
+        const partial={...restingOrder,client_order_id:'old-6',amount:6,filled:2,status:'partially_filled'};
+        const replacement={...partial,client_order_id:'oh1_b',price:92,amount:4,filled:0,status:'pending'};
+        api.getManual.mockResolvedValueOnce(section({orders:[partial]})).mockResolvedValue(section({orders:[replacement]}));
+        renderAt();await screen.findByLabelText('Manual order');
+        const move=chart.props!.onOrder as (order:ManualOrder,change:OrderChange)=>Promise<OrderMove>;
+        await act(async()=>{ await expect(move(partial,{price:92})).resolves.toMatchObject({ok:true,id:'oh1_b',order:replacement}); });
+    });
+
+    it('does not provide Undo when the observed replacement has already filled', async () => {
+        const partial={...restingOrder,client_order_id:'old-6',amount:6,filled:2,status:'partially_filled'};
+        const replacement={...partial,client_order_id:'oh1_b',price:92,amount:4,filled:1,status:'partially_filled'};
+        api.getManual.mockResolvedValueOnce(section({orders:[partial]})).mockResolvedValue(section({orders:[replacement]}));
+        renderAt();await screen.findByLabelText('Manual order');
+        const move=chart.props!.onOrder as (order:ManualOrder,change:OrderChange)=>Promise<OrderMove>;
+        await act(async()=>{ await expect(move(partial,{price:92})).resolves.toEqual({ok:true,id:'oh1_b'}); });
+    });
+
+    it('can Undo a fully observed unfilled partial replacement through cancel and resend', async () => {
+        const partial={...restingOrder,client_order_id:'old-6',amount:6,filled:2,status:'partially_filled'};
+        const replacement={...partial,client_order_id:'new-4',price:92,amount:4,filled:0,status:'pending'};
+        const restored={...replacement,client_order_id:'restored-4',price:90};
+        api.getManual.mockResolvedValueOnce(section({orders:[partial]})).mockResolvedValueOnce(section({orders:[]})).mockResolvedValueOnce(section({orders:[replacement]})).mockResolvedValueOnce(section({orders:[]})).mockResolvedValue(section({orders:[restored]}));
+        api.sendManualOrder.mockResolvedValueOnce({result:{outcomes:[{client_order_id:'new-4'}]}}).mockResolvedValueOnce({result:{outcomes:[{client_order_id:'restored-4'}]}});
+        renderAt();await screen.findByLabelText('Manual order');
+        const move=chart.props!.onOrder as (order:ManualOrder,change:OrderChange)=>Promise<OrderMove>;
+        let moved: OrderMove | undefined;
+        await act(async()=>{ moved=await move(partial,{price:92}); });
+        expect(moved).toMatchObject({ok:true,id:'new-4',order:replacement});
+        const observed = moved;
+        if (!observed?.ok || !observed.order) throw new Error('expected an unfilled observed replacement');
+        const undoTarget = observed.order;
+        await act(async()=>{ await expect(move(undoTarget,{price:90})).resolves.toMatchObject({ok:true,id:'restored-4',order:restored}); });
+        expect(api.cancelManualOrder).toHaveBeenNthCalledWith(1,expect.anything(),'old-6');
+        expect(api.cancelManualOrder).toHaveBeenNthCalledWith(2,expect.anything(),'new-4');
+        expect(api.sendManualOrder).toHaveBeenNthCalledWith(2,expect.anything(),replacement.instrument_id,expect.objectContaining({amount:4,price:90}));
+    });
+
+    it('still rejects Undo when the observed replacement has filled again', async () => {
+        const replacement={...restingOrder,client_order_id:'oh1_b',price:92,amount:4,filled:0,status:'pending'};
+        const filledAgain={...replacement,filled:1,status:'partially_filled'};
+        api.getManual.mockResolvedValue(section({orders:[filledAgain]}));
+        renderAt();await screen.findByLabelText('Manual order');
+        const move=chart.props!.onOrder as (order:ManualOrder,change:OrderChange)=>Promise<OrderMove>;
+        await expect(move(replacement,{price:90})).resolves.toEqual({ok:false,cancelled:false,reason:'The order changed. Choose it again.'});
+        expect(api.cancelManualOrder).not.toHaveBeenCalled();
+    });
+
     it('a move captured before a symbol switch cannot cancel or edit the new symbol', async () => {
         renderAt();await screen.findByLabelText('Manual order');
         const move=chart.props!.onOrder as (order:ManualOrder,change:OrderChange)=>Promise<OrderMove>;

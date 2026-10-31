@@ -135,6 +135,20 @@ describe('ManualChart level editor', () => {
         expect(state.onExit).toHaveBeenCalledExactlyOnceWith(state.holding!.exits[0],{price:115});
         expect(view.getByRole('slider',{name:'TP 25% at 110.00'})).toHaveTextContent('+10.00 USDT');
     });
+    it('undoes a moved partially-filled limit with the observed replacement order', async () => {
+        const state=props();
+        const partial={client_order_id:'old-6',instrument_id:state.instrument,side:'buy' as const,order_type:'limit' as const,price:90,amount:6,filled:2,status:'partially_filled',risk:null,created_at:'',exits:[]};
+        const replacement={...partial,client_order_id:'new-4',price:96,amount:4,filled:0,status:'pending'};
+        state.orders=[partial];
+        state.onOrder=vi.fn().mockResolvedValueOnce({ok:true,id:replacement.client_order_id,order:replacement}).mockResolvedValueOnce({ok:true,id:'undo-4'});
+        const view=render(<ManualChart {...state}/>);
+        const line=view.getByLabelText('Move Limit BUY 4 price line');
+        fireEvent.pointerDown(line,{clientX:500,clientY:90,pointerId:1});
+        fireEvent.pointerMove(window,{clientX:500,clientY:96,pointerId:1});
+        await act(async()=>fireEvent.pointerUp(window,{pointerId:1}));
+        await act(async()=>fireEvent.click(view.getByRole('button',{name:'Undo'})));
+        expect(state.onOrder).toHaveBeenNthCalledWith(2,replacement,{price:90});
+    });
     it('click, sub-threshold motion and pointercancel never submit a move', () => {
         const state=props();const view=render(<ManualChart {...state}/>);const line=view.getByLabelText('Move Entry limit price line');
         fireEvent.pointerDown(line,{clientX:500,clientY:100});fireEvent.pointerMove(window,{clientX:500,clientY:102});fireEvent.pointerUp(window);

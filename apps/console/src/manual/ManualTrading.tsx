@@ -249,7 +249,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         const resend = async (at: number | null, size: number, attached = exits): Promise<OrderMove> => {
             if (live.current.instrument!==order.instrument_id) return {ok:false,cancelled:true,reason:'Selection changed after cancellation.',restore:()=>resend(order.price,order.amount-order.filled,order.exits)};
             let id: string | null = null;
-            const failure = await commands.attempt(`order:${order.client_order_id}`, async () => {
+            const { failure, refreshed } = await commands.attemptWithRefresh(`order:${order.client_order_id}`, async () => {
                 const receipt = await sendManualOrder(connection, order.instrument_id, {
                     action: 'manual_entry',
                     side,
@@ -261,7 +261,11 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                 const outcome = receipt?.result?.outcomes?.[0] as { client_order_id?: string } | undefined;
                 id = outcome?.client_order_id ?? null;
             });
-            return failure === null ? { ok: true, id } : { ok: false, cancelled: true, reason: failure, restore: () => resend(order.price, order.amount - order.filled, order.exits) };
+            if (failure !== null) return { ok: false, cancelled: true, reason: failure, restore: () => resend(order.price, order.amount - order.filled, order.exits) };
+            // The command receipt has only an id.  Read the replacement before
+            // offering Undo so its current venue state is the concurrency guard.
+            const observed = refreshed?.orders?.find(item => item.client_order_id === id);
+            return { ok: true, id, ...(observed?.filled === 0 ? { order: observed } : {}) };
         };
         const cancelled = await commands.attempt(`order:${order.client_order_id}`, () => cancelManualOrder(connection, order.client_order_id));
         if (cancelled !== null) return { ok: false, cancelled: false, reason: cancelled };

@@ -22,7 +22,7 @@ export type ClickMode = 'limit' | 'tp' | 'sl' | null;
  * second -- cancelled with its replacement refused, so nothing rests now.
  */
 export type OrderMove =
-    | { ok: true; id: string | null }
+    | { ok: true; id: string | null; order?: ManualOrder }
     | { ok: false; cancelled: false; reason: string }
     | { ok: false; cancelled: true; reason: string; restore: () => Promise<OrderMove> };
 
@@ -433,9 +433,10 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
                 const before = meta.order.price ?? price0;
                 const label = `${meta.order.instrument_id} order price ${fmt(before, precision)} → ${fmt(price, precision)}`;
                 const moved = await onOrder(meta.order, { price });
-                // What was placed: the order's remainder, nothing of it filled yet.
-                const placed = { ...meta.order, client_order_id: moved.ok ? moved.id ?? '' : '', price, amount: meta.order.amount - meta.order.filled, filled: 0 };
-                tell(label, moved, moved.ok && moved.id ? () => onOrder(placed, { price: before }) : null);
+                // Undo must replay the replacement the bot has actually reported,
+                // not a copy of the partially-filled order it replaced.
+                const replacement = moved.ok ? moved.order : undefined;
+                tell(label, moved, replacement ? () => onOrder(replacement, { price: before }) : null);
             }
             return;
         }
@@ -461,8 +462,8 @@ export const ManualChart = ({ instrument, timeframe, onLoadMore, onWindow, calcu
                 const amount0 = meta.order.amount - meta.order.filled;
                 const amount = Number((amount0 * pct / 100).toPrecision(8));
                 const moved = await onOrder(meta.order, { amount });
-                const placed = { ...meta.order, client_order_id: moved.ok ? moved.id ?? '' : '', amount, filled: 0 };
-                tell(`${meta.order.instrument_id} order size ${qty(amount0)} → ${qty(amount)}`, moved, moved.ok && moved.id ? () => onOrder(placed, { amount: amount0 }) : null);
+                const replacement = moved.ok ? moved.order : undefined;
+                tell(`${meta.order.instrument_id} order size ${qty(amount0)} → ${qty(amount)}`, moved, replacement ? () => onOrder(replacement, { amount: amount0 }) : null);
             }
         }
     }, [holding, mark, onExit, onOrder, precision, say, side, tell, toast]);
