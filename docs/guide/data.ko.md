@@ -634,6 +634,124 @@ version 1 record는 `source: binance`, UTC `observed_at`, raw `payload`를 보�
 봉과 이 파일들을 함께 보존합니다. 시각은 capture/import 시점이지 과거 거래 가능
 시점이 아닙니다. 현재 체결 제약을 과거 봉에 적용하는 것도 아닙니다.
 
+### 보관한 공식 공지
+
+입력한 현재 exchangeInfo에 없는 과거 USDⓈ-M USDT 무기한 상품은 공식 Binance 공지에
+대한 **운영자 판단**을 가져올 수 있습니다.
+
+```sh
+ohlryn download-universe-metadata --data /isolated/data --announcements assessment.json
+```
+
+`--announcements`와 `--input`은 함께 쓸 수 없습니다. 이 경로는 네트워크를 쓰지
+않습니다. 현재 exchangeInfo 원문과 공지 원문 파일을 준비하고, 파일이 선언한 공식
+URL에서 온 것인지 입력자가 확인해야 합니다. 상대 파일 경로는 manifest를 기준으로
+해석하며 절대 경로도 지원합니다. 각 source는 `path`, 공개 `url`, 실제 요청한
+`request_url`, UTC `retrieved_at`,
+JSON/HTML 처리 전 **원본 바이트**의 소문자 SHA-256을 가집니다.
+`current_exchange_info.url`은 `https://fapi.binance.com/fapi/v1/exchangeInfo`여야 합니다.
+공지 URL은 HTTPS `binance.com` 또는 `www.binance.com`의 support announcement detail
+주소만 허용합니다. CMS JSON은 대응하는 공개 공지를 `url`, 실제 요청한 CMS API
+주소를 `request_url`로 선언합니다. 요청 URL은 공개 공지 자체 또는 같은 공지 코드의
+공식 CMS `article/detail/query?articleCode=<article-code>` 주소여야 합니다.
+현재 exchangeInfo의 두 URL은 모두 위 공식 endpoint여야 합니다.
+importer는 URL을 다시 받거나 capture의 최신성을 확인하지 않습니다. hash는 무결성을
+확인하며 출처의 진위나 판단의 정확성을 인증하지 않습니다.
+
+manifest에는 `version: 1`, `current_exchange_info` source 하나와 비어 있지 않은
+`instruments` 배열을 둡니다. 각 instrument는 로컬 `pair`(예: `DOTECO/USDT:USDT`),
+공지 `sources` 배열, `assessment`만 가지며 그 밖의 instrument key는 거부합니다.
+각 판단은 `value`, `basis`, `rationale`,
+0부터 시작하는 source index 배열 `sources`로 구성합니다. 필드와 허용값은 다음과 같습니다.
+
+| 필드 | 값 |
+| --- | --- |
+| `asset_class` | `crypto` |
+| `product_type` | `perpetual` |
+| `underlying` | `crypto_asset` 또는 `crypto_index` |
+| `base_asset` | 로컬 base ticker. DOTECO는 독립 token이 아니라 basket입니다 |
+| `quote_asset` | `USDT` |
+| `settlement_asset` | `USDT` 또는 아래 방식의 명시적 unknown |
+| `listed_at` | 현재 capture보다 늦지 않은 UTC 시각 |
+| `delisted_at` (선택) | 상장 뒤, 현재 capture보다 늦지 않은 UTC 시각 |
+
+공지에 명시된 사실은 `basis: stated`, 운영자의 매핑은 `basis: interpreted`로 표시하고
+각각 이유와 source index를 하나 이상 남깁니다. DOTECO basket을 `crypto_index`로
+판단하는 것은 해석이며 exchangeInfo `underlyingType: INDEX`를 확보했다는 뜻이 아닙니다.
+보존한 원문에 결제자산이 명시되지 않았으면 빈틈을 그대로 보존합니다.
+`{"value": null, "basis": "unknown", "rationale": "Not specified in retained sources.", "sources": []}`.
+로컬 `:USDT` 파일명은 결제자산을 입증하는 공지 근거가 아닙니다.
+폐지 시각을 모르면 `delisted_at`을 생략하며 endpoint나 wire field를 지어내지 않습니다.
+이 판단은 경제적 상품 분류만 설명하며 거래 가능 시점·체결 제약·거래 권한은 정하지 않습니다.
+
+다음 Python 예시는 현재 디렉터리의 원문 두 개로 완전한 입력을 만듭니다.
+가져오기 전에 각 판단이 보존한 공지와 일치하는지 검토합니다.
+
+```python
+import hashlib
+import json
+from pathlib import Path
+
+
+def source(path, url, request_url, retrieved_at):
+    return {
+        "path": path, "url": url, "request_url": request_url, "retrieved_at": retrieved_at,
+        "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+    }
+
+
+def claim(value, basis, rationale):
+    return {"value": value, "basis": basis, "rationale": rationale, "sources": [0]}
+
+
+manifest = {
+    "version": 1,
+    "current_exchange_info": source(
+        "current-exchange-info.json", "https://fapi.binance.com/fapi/v1/exchangeInfo",
+        "https://fapi.binance.com/fapi/v1/exchangeInfo", "2026-10-31T17:42:23.364739+00:00",
+    ),
+    "instruments": [{
+        "pair": "MBL/USDT:USDT",
+        "sources": [source(
+            "official-mbl-launch.json",
+            "https://www.binance.com/en/support/announcement/detail/d7e84d0cbade4525bd55e61e7ee0f83a",
+            "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
+            "?articleCode=d7e84d0cbade4525bd55e61e7ee0f83a",
+            "2026-10-31T17:43:56.650955+00:00",
+        )],
+        "assessment": {
+            "asset_class": claim("crypto", "interpreted", "Crypto token perpetual."),
+            "product_type": claim("perpetual", "stated", "Launch names a perpetual contract."),
+            "underlying": claim("crypto_asset", "interpreted", "MBL token underlying."),
+            "base_asset": claim("MBL", "stated", "Underlying Asset MBL in the launch table."),
+            "quote_asset": claim("USDT", "interpreted", "USDT quote from MBLUSDT identity."),
+            "settlement_asset": claim("USDT", "stated", "Settlement Asset USDT in the table."),
+            "listed_at": claim("2023-11-14T15:00:00+00:00", "stated", "UTC launch time."),
+        },
+    }],
+}
+Path("assessment.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+```
+
+전체 batch 검증 뒤 한 번 기록하므로, 현재 멤버·비공식 URL·원문 변조·일치하지 않는
+pair·불완전한 판단이 있으면 일부 근거만 쓰지 않습니다. version-2 저장 record는
+`evidence_kind: announcement`로 종류를 명시하고 공지 원문 바이트(base64), 공개/요청
+URL, 취득 시각, hash, 판단을 자체 보존합니다. 현재 exchangeInfo 원문은
+`universe-metadata/current-exchange-info/<sha256>.json`에 한 번만 저장하고 각 공지
+record에는 hash·URL·취득 시각·metadata 폴더 기준 상대 `reference`만 남깁니다.
+이 capture는 부재 확인용이며 종목 분류 근거로 승격하지 않습니다.
+파일명은 canonical payload hash입니다. 읽을 때 파일명과 원문 hash 및 참조한 capture
+hash를 재검증합니다. 참조가 없거나 변조됐으면 실패하며 재수입으로 손상 파일을
+덮어쓰지 않습니다. 같은 유효 내용의 재수입은 모든 시각과 바이트를 유지합니다.
+candidate data snapshot은 record와 참조 capture를 함께 담으므로 원래 입력 디렉터리나
+네트워크 없이 같은 멤버를 해석할 수 있습니다. 둘 다 봉과 함께 보존합니다.
+
+같은 pair의 raw version-1 exchangeInfo가 있으면 import 순서와 무관하게 우선합니다.
+공지 판단과 다르거나 원본이 미분류여도 원본을 따릅니다. raw 관측끼리의 충돌은 계속
+거부합니다. 현재 라이브 exchange row를 분류하는 규칙은 바꾸지 않습니다.
+
+### 분류 규칙
+
 historical/live의 공통 분류는 Binance `PERPETUAL`과 `COIN`/`INDEX` underlying을
 암호화폐로 인정합니다. 오래된 응답의 underlying 생략도 지원합니다.
 `TRADIFI_PERPETUAL`은 기본 제외하며 asset_classes로 equity/commodity를 명시적으로
@@ -644,7 +762,8 @@ Crypto subtype이 없던 암호화폐 지수도 포함합니다. 낯설거나 �
 
 `download --all`이나 기존 체결제약 metadata로 준비한 캐시도 첫 selector-only 실행
 전에 bootstrap해야 합니다. 현재 응답에서 사라진 과거 종목은 authentic 과거
-exchangeInfo를 import해야 합니다. 이름이나 archive 존재로 crypto를 추정하지 않습니다.
+exchangeInfo 또는 위 공식 공지 판단을 import해야 합니다. 이름이나 archive 존재로
+crypto를 추정하지 않습니다.
 loader는 미분류 후보 전체를 보고하고 실행을 멈추며 조용히 cohort를 줄이지 않습니다.
 이전 crypto 증거는 새 snapshot에서 사라져도 보존하고 현재 non-TRADING 상태도 과거
 후보 제외에 쓰지 않습니다. 분류 충돌과 손상된 snapshot은 오류입니다.

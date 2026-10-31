@@ -154,7 +154,8 @@ def discover_universes(
                 raise SpecValidationError(
                     f"unclassified local instruments ({len(unknown)}): {', '.join(unknown)}; "
                     "prepare public evidence with ohlryn download-universe-metadata "
-                    "and import archived exchangeInfo for missing historical members; "
+                    "and import archived exchangeInfo or official announcements "
+                    "(--announcements) for missing historical members; "
                     "explicit instruments remain available for an intentional fixed cohort"
                 )
             if not files:

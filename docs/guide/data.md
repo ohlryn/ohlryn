@@ -698,6 +698,134 @@ readers recompute it. Keep these files with the candles for replay. The timestam
 records capture/import time, not historical trading eligibility. Product
 classification does not apply current execution constraints to past candles.
 
+### Archived official announcements
+
+When a historical USDⓈ-M USDT perpetual is absent from the supplied current
+exchangeInfo, import an **operator assessment** of official Binance announcements:
+
+```sh
+ohlryn download-universe-metadata --data /isolated/data --announcements assessment.json
+```
+
+`--announcements` and `--input` are mutually exclusive. This path is entirely
+offline. It requires a current raw exchangeInfo capture for the absence check,
+and the exact original announcement files. Source paths resolve relative to the
+manifest (absolute paths also work). Each source contains `path`, public `url`,
+actual `request_url`, UTC `retrieved_at`, and the lowercase SHA-256 of the original
+**bytes**, before JSON
+parsing or HTML processing. `current_exchange_info.url` must be
+`https://fapi.binance.com/fapi/v1/exchangeInfo`. Announcement URLs must be HTTPS
+`binance.com` or `www.binance.com` support announcement detail URLs; CMS JSON
+captures use the corresponding public announcement as `url` and the actual CMS
+API URL as `request_url`. The request URL must be the public URL itself or the
+matching Binance CMS `article/detail/query?articleCode=<article-code>` URL.
+For current exchangeInfo, both URLs must be the official endpoint above.
+The importer does not fetch URLs or verify capture freshness. The operator must supply the current
+capture and verify that each retained file belongs to its declared official URL.
+A hash checks integrity, not the origin or truth of an assessment.
+
+The manifest has `version: 1`, one `current_exchange_info` source, and a nonempty
+`instruments` array. Each instrument has a local `pair` (e.g. `DOTECO/USDT:USDT`),
+`sources` (the announcement sources), and `assessment`; other instrument keys are
+rejected. Every assessment field
+is an object with `value`, `basis`, `rationale`, and `sources` (zero-based source
+indices). Required fields and allowed values are:
+
+| Field | Value |
+| --- | --- |
+| `asset_class` | `crypto` |
+| `product_type` | `perpetual` |
+| `underlying` | `crypto_asset` or `crypto_index` |
+| `base_asset` | Local base ticker; DOTECO names a basket, not a separate token |
+| `quote_asset` | `USDT` |
+| `settlement_asset` | `USDT`, or explicit unknown as described below |
+| `listed_at` | UTC timestamp, no later than the current capture |
+| `delisted_at` (optional) | UTC timestamp after listing, no later than the current capture |
+
+Use `basis: stated` for explicit source facts and `basis: interpreted` for an
+operator's mapping, with a rationale and at least one source index for each.
+For example, mapping the DOTECO token basket to `crypto_index` is an
+interpretation; it does not assert an exchangeInfo `underlyingType: INDEX`.
+If settlement is not explicit in retained sources, preserve the gap:
+`{"value": null, "basis": "unknown", "rationale": "Not specified in retained sources.", "sources": []}`.
+The local `:USDT` identity is not a claim that a source proves settlement.
+Omit `delisted_at` when unknown; do not invent an endpoint or a wire field.
+These judgments establish economic product class only, never live eligibility,
+contract constraints, or permission to trade.
+
+For example, this Python snippet builds a complete input from two captures in
+the current directory. Review the assessment against the retained announcement
+before importing it:
+
+```python
+import hashlib
+import json
+from pathlib import Path
+
+
+def source(path, url, request_url, retrieved_at):
+    return {
+        "path": path, "url": url, "request_url": request_url, "retrieved_at": retrieved_at,
+        "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(),
+    }
+
+
+def claim(value, basis, rationale):
+    return {"value": value, "basis": basis, "rationale": rationale, "sources": [0]}
+
+
+manifest = {
+    "version": 1,
+    "current_exchange_info": source(
+        "current-exchange-info.json", "https://fapi.binance.com/fapi/v1/exchangeInfo",
+        "https://fapi.binance.com/fapi/v1/exchangeInfo", "2026-10-31T17:42:23.364739+00:00",
+    ),
+    "instruments": [{
+        "pair": "MBL/USDT:USDT",
+        "sources": [source(
+            "official-mbl-launch.json",
+            "https://www.binance.com/en/support/announcement/detail/d7e84d0cbade4525bd55e61e7ee0f83a",
+            "https://www.binance.com/bapi/composite/v1/public/cms/article/detail/query"
+            "?articleCode=d7e84d0cbade4525bd55e61e7ee0f83a",
+            "2026-10-31T17:43:56.650955+00:00",
+        )],
+        "assessment": {
+            "asset_class": claim("crypto", "interpreted", "Crypto token perpetual."),
+            "product_type": claim("perpetual", "stated", "Launch names a perpetual contract."),
+            "underlying": claim("crypto_asset", "interpreted", "MBL token underlying."),
+            "base_asset": claim("MBL", "stated", "Underlying Asset MBL in the launch table."),
+            "quote_asset": claim("USDT", "interpreted", "USDT quote from MBLUSDT identity."),
+            "settlement_asset": claim("USDT", "stated", "Settlement Asset USDT in the table."),
+            "listed_at": claim("2023-11-14T15:00:00+00:00", "stated", "UTC launch time."),
+        },
+    }],
+}
+Path("assessment.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+```
+
+The import validates the whole batch before writing. It rejects current members,
+unofficial URLs, altered source bytes, inconsistent pair identities and incomplete
+assessments. The stored version-2 record explicitly has
+`evidence_kind: announcement` and embeds each announcement's original bytes as
+base64, along with public/request URLs, retrieval times, hashes and judgments.
+Current exchangeInfo is stored once as original bytes at
+`universe-metadata/current-exchange-info/<sha256>.json`; each announcement record
+contains only its hash, URLs, retrieval time and a `reference` relative to the
+metadata folder. It is used for the absence check, not as classification evidence.
+The record filename hashes the canonical payload. Replay checks both the record
+fingerprint and source hashes, including the referenced capture. Missing or
+altered captures fail; reimport does not overwrite corrupt captures. Reimporting
+identical valid content preserves all timestamps and bytes. Keep the records
+and referenced captures with the candles: candidate data snapshots include both
+for offline replay without the original input directory.
+
+Raw version-1 exchangeInfo evidence always takes precedence for a pair, regardless
+of import order, even if it disagrees with the assessment or leaves the class
+unknown. Conflicting raw observations still fail as before. Announcements never
+change the classifier used for current live exchange rows.
+
+### Classification rules
+
 The common historical/live classifier accepts Binance `PERPETUAL` with `COIN`
 or `INDEX` underlying types (older responses may omit the underlying type).
 By default, `TRADIFI_PERPETUAL` products are excluded; equity/commodity are
@@ -710,8 +838,8 @@ policy is a separate decision.
 Existing caches need this bootstrap before their first selector-only backtest,
 including caches prepared by `download --all` or ordinary instrument-constraint
 acquisition. A current response cannot classify a historical symbol it no longer
-contains. Import authentic older exchangeInfo observations for those members;
-never infer crypto from names or archive presence. The loader lists every
+contains. Import authentic older exchangeInfo observations or an official
+announcement assessment for those members; never infer crypto from names or archive presence. The loader lists every
 unclassified local candidate and stops instead of shrinking the historical
 cohort. Earlier crypto observations survive absence in newer snapshots and
 current non-TRADING status. Conflicting preserved classifications and damaged

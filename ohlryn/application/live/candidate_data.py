@@ -612,7 +612,9 @@ def _prepare_candidate_data(
     if selector_only:
         from ohlryn.instrument_classification import universe_metadata_folder
 
-        paths.update(universe_metadata_folder(data_dir, venue).glob("*.json"))
+        # Announcement records reference a shared current exchangeInfo capture.
+        # Freeze those dependencies beside the records for offline replay.
+        paths.update(universe_metadata_folder(data_dir, venue).rglob("*.json"))
     files: dict[str, str] = {}
     _progress(
         f"data: freezing {len(paths)} input files",

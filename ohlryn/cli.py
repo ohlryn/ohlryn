@@ -724,8 +724,14 @@ def build_parser() -> argparse.ArgumentParser:
         "--data", type=Path, help="Data root (default: OHLRYN_ROOT/data)."
     )
     universe_metadata.add_argument("--venue", default="binance", help="Local source directory.")
-    universe_metadata.add_argument(
+    metadata_input = universe_metadata.add_mutually_exclusive_group()
+    metadata_input.add_argument(
         "--input", type=Path, help="Import a preserved raw exchangeInfo JSON offline."
+    )
+    metadata_input.add_argument(
+        "--announcements",
+        type=Path,
+        help="Import an offline historical Binance announcement assessment manifest.",
     )
     universe_metadata.set_defaults(func=run_universe_metadata_command)
 
@@ -3263,6 +3269,14 @@ def run_universe_metadata_command(args: argparse.Namespace) -> int:
 
     try:
         data_dir = args.data or resolve_ohlryn_root("local").data
+        if args.announcements is not None:
+            from ohlryn.universe_announcements import import_binance_announcements
+
+            path = import_binance_announcements(
+                args.announcements, data_dir=data_dir, venue=args.venue
+            )
+            print(f"Binance announcement evidence (not exchangeInfo) -> {path}")
+            return 0
         if args.input is not None:
             payload = json.loads(args.input.read_text(encoding="utf-8"))
         else:

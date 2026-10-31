@@ -158,7 +158,13 @@ def record_binance_universe_metadata(
     """
 
     incoming = _payload_classes(payload)
-    known, _ = read_universe_classifications(data_dir=data_dir, venue=venue)
+    known, receipt = read_universe_classifications(data_dir=data_dir, venue=venue)
+    # Raw exchangeInfo supersedes announcement judgments, even when they differ.
+    known = {
+        pair: value
+        for pair, value in known.items()
+        if receipt["instruments"][pair].get("evidence_kind") != "announcement"
+    }
     added = [
         pair
         for pair, classification in incoming.items()
@@ -180,7 +186,7 @@ def _read(path: Path) -> Mapping[str, Any]:
         record = json.loads(path.read_text(encoding="utf-8"))
         if (
             not isinstance(record, dict)
-            or record.get("version") != 1
+            or record.get("version") not in (1, 2)
             or record.get("source") != "binance"
         ):
             raise ValueError("unsupported universe metadata version/source")
@@ -188,9 +194,14 @@ def _read(path: Path) -> Mapping[str, Any]:
         if moment.tzinfo is None or moment.utcoffset() != UTC.utcoffset(None):
             raise ValueError("observed_at must be UTC")
         payload = record["payload"]
-        if not isinstance(payload, dict) or not isinstance(payload.get("symbols"), list):
-            raise ValueError("requires a symbols list")
-        _payload_classes(payload)
+        if record["version"] == 2:
+            if record.get("evidence_kind") != "announcement":
+                raise ValueError("unsupported universe evidence kind")
+            from ohlryn.universe_announcements import announcement_classes
+
+            announcement_classes(payload, metadata_dir=path.parent)
+        else:
+            _payload_classes(payload)
         if path.stem != _digest(payload):
             raise ValueError("content fingerprint mismatch")
         return record
@@ -207,8 +218,12 @@ def read_universe_classifications(
     classes: dict[str, str | None] = {}
     evidence: dict[str, list[str]] = {}
     snapshots: list[dict[str, str]] = []
+    announcements: list[tuple[Path, Mapping[str, Any]]] = []
     for path in sorted(universe_metadata_folder(data_dir, venue).glob("*.json")):
         record = _read(path)
+        if record["version"] == 2:
+            announcements.append((path, record))
+            continue
         snapshots.append(
             {
                 "path": str(path),
@@ -222,11 +237,32 @@ def read_universe_classifications(
                 raise ValueError(f"conflicting universe classification for {pair}")
             classes[pair] = previous if classification is None else classification
             evidence.setdefault(pair, []).append(f"sha256:{path.stem}")
+    raw_pairs = set(classes)
+    for path, record in announcements:
+        from ohlryn.universe_announcements import announcement_classes
+
+        snapshots.append(
+            {
+                "path": str(path),
+                "fingerprint": f"sha256:{path.stem}",
+                "observed_at": record["observed_at"],
+                "evidence_kind": "announcement",
+            }
+        )
+        for pair, classification in announcement_classes(
+            record["payload"], metadata_dir=path.parent
+        ).items():
+            if pair in raw_pairs:
+                continue
+            classes[pair] = classification
+            evidence.setdefault(pair, []).append(f"sha256:{path.stem}")
     return classes, {
         "basis": "binance-asset-class-v2",
         "snapshots": snapshots,
         "instruments": {
-            p: {"class": c, "snapshots": evidence[p]} for p, c in sorted(classes.items())
+            p: {"class": c, "snapshots": evidence[p]}
+            | ({"evidence_kind": "announcement"} if p not in raw_pairs else {})
+            for p, c in sorted(classes.items())
         },
     }
 
