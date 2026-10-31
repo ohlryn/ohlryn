@@ -331,6 +331,8 @@ class ManualExits:
         return levels
 
     def _venue_observation(self, instrument: str, holding: Trade | None) -> list[dict[str, Any]]:
+        from ohlryn.application.live.external_manual_orders import account_order_fingerprint
+
         if holding is None:
             return []
         rows = []
@@ -346,7 +348,11 @@ class ManualExits:
                     "covers": 0.0,
                     "not_sent": None,
                     "order_status": order.status.value.lower(),
-                    "reduce_only": None,
+                    "reduce_only": order.reduce_only,
+                    "position_side": order.position_side.value,
+                    "close_position": order.close_position if order.close_position_known else None,
+                    "cancel_fingerprint": account_order_fingerprint(order),
+                    "order_family": order.order_family,
                     "locks_profit": False,
                 }
             )

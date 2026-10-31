@@ -26,6 +26,7 @@ from ohlryn.live.exchange.binance._rest import (
     BinanceFuturesClient,
     _algo_order_status,
     _float_field,
+    _optional_bool,
     _parse_time_in_force,
 )
 from ohlryn.live.exchange.rate_limit import AsyncRateLimiter
@@ -82,6 +83,10 @@ def _parse_order_stream_payload(order_data: Mapping[str, Any]) -> ExchangeOrder:
         created_by=created_by,
         side=OrderSide(order_data["S"]),
         position_side=ExchangePositionSide(order_data.get("ps") or "BOTH"),
+        position_side_known=order_data.get("ps") in {"BOTH", "LONG", "SHORT"},
+        reduce_only=_optional_bool(order_data.get("R")),
+        close_position=order_data.get("cp") in (True, "true"),
+        close_position_known=_optional_bool(order_data.get("cp")) is not None,
         price=_float_field(order_data, "p"),
         avg_price=_float_field(order_data, "ap"),
         orig_qty=_float_field(order_data, "q"),
@@ -141,6 +146,7 @@ def _parse_algo_stream_payload(
         type=OrderType(str(algo_data.get("o", "STOP_MARKET"))),
         side=OrderSide(str(algo_data.get("S", "SELL"))),
         position_side=ExchangePositionSide(algo_data.get("ps") or "BOTH"),
+        position_side_known=algo_data.get("ps") in {"BOTH", "LONG", "SHORT"},
         price=_float_field(algo_data, "tp"),
         avg_price=average,
         orig_qty=original,
@@ -158,6 +164,8 @@ def _parse_algo_stream_payload(
         if envelope.get("E")
         else None,
         close_position=algo_data.get("cp") in (True, "true"),
+        close_position_known=_optional_bool(algo_data.get("cp")) is not None,
+        reduce_only=_optional_bool(algo_data.get("R")),
         conditional_triggered=str(algo_data.get("X")) in {"TRIGGERING", "TRIGGERED", "FINISHED"},
     )
 

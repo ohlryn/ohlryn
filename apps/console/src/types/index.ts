@@ -400,6 +400,11 @@ export interface RiskStatus {
 
 /** One closing level of a manual holding: a take profit or a stop loss, for the whole or a fixed amount. */
 export interface ManualExitLevel {
+    cancel_fingerprint?: string;
+    order_family?: 'ordinary' | 'algo';
+    position_side?: string;
+    position_side_known?: boolean;
+    close_position?: boolean | null;
     /** Venue observations belong to the account; explicit cancellation uses their venue identity. */
     source?: 'managed' | 'venue';
     venue_order_id?: string;
@@ -436,6 +441,7 @@ export interface ManualRiskNow {
 export type OrderOrigin = 'manual_tab' | 'venue_external' | 'venue_system' | 'unknown';
 export interface OrderProvenance {
     origin?: OrderOrigin;
+    origin_detail?: string;
     execution_id?: string;
     venue_client_order_id?: string;
     parent_order_id?: string;
@@ -447,11 +453,18 @@ export interface OrderProvenance {
     commission_asset?: string;
 }
 export interface AccountOrderObservation {
+    position_side_known?: boolean;
+    cancel_fingerprint?: string;
+    position_side?: string;
+    reduce_only?: boolean | null;
+    close_position_known?: boolean;
+    remaining_quantity?: number;
     instrument_id: string;
     venue_order_id: string;
     client_order_id: string;
     order_family: string;
     origin: OrderOrigin;
+    origin_detail?: string;
     owner: string;
     order_type: string;
     side: string;
@@ -473,6 +486,9 @@ export interface AccountOrderObservation {
 }
 
 export interface ManualHolding {
+    pnl_model?: 'linear' | 'inverse' | 'unknown';
+    contract_multiplier?: number;
+    settlement_currency?: string | null;
     origins?: OrderOrigin[];
     fees_confirmed?: boolean;
     position_id: number;
@@ -541,6 +557,7 @@ export interface ManualAccount {
 }
 
 export interface ManualSection {
+    account_order_history_truncated?: boolean;
     account_orders?: AccountOrderObservation[];
     external_tracking_errors?: Record<string, string>;
     owner: 'manual';

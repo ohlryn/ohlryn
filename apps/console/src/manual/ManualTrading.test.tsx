@@ -23,6 +23,8 @@ const api = vi.hoisted(() => ({
     setManualExit: vi.fn(),
     removeManualExit: vi.fn(),
     cancelVenueExit: vi.fn(),
+    cancelAccountOrder: vi.fn(),
+    getAccountOrderPage: vi.fn().mockResolvedValue({status:'ready',orders:[],next_cursor:null}),
     watchInstrument: vi.fn(),
     adoptResidual: vi.fn(),
     releaseManual: vi.fn(),
@@ -94,6 +96,7 @@ describe('ManualTrading', () => {
         api.sendManualOrder.mockResolvedValue({ result: { outcomes: [{ client_order_id: 'oh1_b' }] } });
         api.cancelManualOrder.mockResolvedValue({});
         api.cancelVenueExit.mockResolvedValue({});
+        api.cancelAccountOrder.mockResolvedValue({});
         api.adoptResidual.mockResolvedValue({});
         api.setManualExit.mockResolvedValue({});
     });
@@ -134,6 +137,56 @@ describe('ManualTrading', () => {
         expect(api.sendManualOrder).not.toHaveBeenCalled();
         await userEvent.click(within(screen.getByRole('dialog',{name:'Confirm'})).getByRole('button',{name:'Close position'}));
         await waitFor(()=>expect(api.sendManualOrder).toHaveBeenCalledExactlyOnceWith(expect.anything(),holding.instrument_id,{action:'close_position'}));
+    });
+
+    it('rejects a TP changed since its X opened the confirmation', async () => {
+        const external: ManualExitLevel={...holding.exits[0],source:'venue',exit_id:'venue:tp',venue_order_id:'tp',role:'tp',quantity:1,price:120,cancel_fingerprint:'reviewed'};
+        const observed=section({holdings:[{...holding,exits:[external]}]});
+        api.getManual.mockResolvedValue(observed);
+        renderAt();
+        await userEvent.click(await screen.findByRole('button',{name:'Cancel venue TP 120.00'}));
+        observed.holdings[0]={...observed.holdings[0],exits:[{...external,quantity:0.5,cancel_fingerprint:'changed'}]};
+        await userEvent.click(within(screen.getByRole('dialog',{name:'Confirm'})).getByRole('button',{name:'Cancel TP'}));
+        expect(await screen.findByRole('alert')).toHaveTextContent('position or order changed');
+        expect(api.cancelVenueExit).not.toHaveBeenCalled();
+    });
+
+    it('cancels only the external order selected from its X after confirmation', async () => {
+        const first={instrument_id:holding.instrument_id,venue_order_id:'first',client_order_id:'web_first',order_family:'ordinary',origin:'venue_external',owner:'manual',order_type:'LIMIT',side:'buy',status:'new',quantity:2,filled_quantity:0.5,price:90,average_price:0,updated_at:holding.updated_at,collection_path:'rest',parent_order_id:'',parent_client_order_id:'',actual_order_id:'',conditional_triggered:false,close_position:false,actions:[],cancel_fingerprint:'first'} as import('../types').AccountOrderObservation;
+        const second={...first,venue_order_id:'second',client_order_id:'web_second',cancel_fingerprint:'second'};
+        api.getManual.mockResolvedValue(section({account_orders:[first,second]}));
+        renderAt();
+        await userEvent.click(await screen.findByRole('tab',{name:/Open Orders/}));
+        expect(screen.queryByText('No Active Orders')).not.toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button',{name:`Cancel selected LIMIT ${holding.instrument_id} second`}));
+        expect(api.cancelAccountOrder).not.toHaveBeenCalled();
+        const dialog=within(screen.getByRole('dialog',{name:'Confirm'}));
+        expect(dialog.getByText('ordinary #second')).toBeInTheDocument();
+        expect(dialog.getByText('1.5')).toBeInTheDocument();
+        await userEvent.click(dialog.getByRole('button',{name:'Confirm cancellation'}));
+        await waitFor(()=>expect(api.cancelAccountOrder).toHaveBeenCalledExactlyOnceWith(expect.anything(),second));
+        expect(api.cancelManualOrder).not.toHaveBeenCalled();
+        expect(api.getManual.mock.calls.length).toBeGreaterThan(1);
+    });
+
+    it('shows gross fixed-size TP estimates and their cost and one-way limitations', async () => {
+        const tp:ManualExitLevel={...holding.exits[0],role:'tp',price:120,quantity:1,source:'venue'};
+        api.getManual.mockResolvedValue(section({holdings:[{...holding,pnl_model:'linear',contract_multiplier:0.5,settlement_currency:'USDT',exits:[tp]}]}));
+        renderAt();
+        expect(await screen.findByText('Est. gross P&L +10.00 USDT')).toBeInTheDocument();
+        expect(screen.getByText(/excluding fees, funding and slippage/)).toHaveTextContent('One-way positions net across owners');
+    });
+
+    it('reviews a sidebar order on another symbol without silently ignoring it', async () => {
+        const other={...restingOrder,instrument_id:'ETH/USDT:USDT',client_order_id:'oh1_other'};
+        api.getManual.mockResolvedValue(section({orders:[other]}));
+        renderAt();
+        await userEvent.click(await screen.findByRole('button',{name:'Cancel order'}));
+        const dialog=within(screen.getByRole('dialog',{name:'Confirm'}));
+        expect(dialog.getByRole('heading')).toHaveTextContent('ETH/USDT:USDT');
+        expect(api.cancelManualOrder).not.toHaveBeenCalled();
+        await userEvent.click(dialog.getByRole('button',{name:'Confirm cancellation'}));
+        await waitFor(()=>expect(api.cancelManualOrder).toHaveBeenCalledExactlyOnceWith(expect.anything(),'oh1_other'));
     });
 
     it('cancels the holding named by its row and displays uncertain cancellation errors', async () => {
@@ -675,7 +728,8 @@ describe('ManualTrading', () => {
         api.cancelManualOrder.mockRejectedValue(new Error('order_not_found'));
         renderAt();
         await userEvent.click(await screen.findByRole('button', { name: 'Cancel order' }));
-
+        expect(api.cancelManualOrder).not.toHaveBeenCalled();
+        await userEvent.click(within(screen.getByRole('dialog', {name: 'Confirm'})).getByRole('button', {name: 'Confirm cancellation'}));
         expect(await screen.findByRole('alert')).toHaveTextContent('order_not_found');
     });
 

@@ -4,13 +4,25 @@
  * rule it can, and these checks exist so a button is not offered for an order
  * the bot would refuse.
  */
-import type { EntryBlock, ManualExitLevel, ManualHolding, ManualQuote } from '../types';
+import type { AccountOrderObservation, EntryBlock, ManualExitLevel, ManualHolding, ManualQuote } from '../types';
+
+export const openAccountOrder = (row: AccountOrderObservation) => !['filled', 'canceled', 'cancelled', 'expired', 'rejected'].includes(row.status.toLowerCase());
 
 /** Old servers may still return terminal desired levels; never show them as protection. */
 export const visibleExits = (levels: ManualExitLevel[]) => levels.filter(level =>
     !['canceled', 'cancelled', 'expired', 'filled', 'rejected'].includes(level.order_status?.toLowerCase() ?? ''),
 );
 export const managedExits = (levels: ManualExitLevel[]) => visibleExits(levels).filter(level => level.source !== 'venue');
+
+/** This connector's explicitly linear, fixed-quantity Manual allocation only. */
+export function holdingExitPnl(holding: ManualHolding, level: ManualExitLevel): number | null {
+    const multiplier = holding.contract_multiplier;
+    const amount = level.quantity ?? (level.source === 'venue' ? null : holding.amount);
+    if (holding.pnl_model !== 'linear' || !holding.settlement_currency || !Number.isFinite(holding.amount) || holding.amount <= 0 || multiplier == null || !Number.isFinite(multiplier) || multiplier <= 0
+        || amount == null || amount > holding.amount || amount <= 0) return null;
+    const gross = exitPnl(holding.side, holding.average_price, level.price, amount);
+    return gross == null ? null : gross * multiplier;
+}
 
 export type Side = 'long' | 'short';
 

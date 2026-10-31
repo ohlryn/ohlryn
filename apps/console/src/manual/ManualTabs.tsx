@@ -1,14 +1,15 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { AlertTriangle, Inbox, Pencil, X } from 'lucide-react';
 import type { BotConnection } from '../store/connectionStore';
-import type { ManualClosedPosition, ManualExitLevel, ManualHolding, ManualOrder, ManualQuote, ManualRiskEvent, ManualSection } from '../types';
+import type { AccountOrderObservation, ManualClosedPosition, ManualExitLevel, ManualHolding, ManualOrder, ManualQuote, ManualRiskEvent, ManualSection } from '../types';
 import { getManualHistory, getManualQuote, getManualRisk } from '../services/api';
-import { SOURCE_LABEL, managedExits, visibleExits, base, fmt, netPnl, qty, reduceCloses, sizeLabel, wouldFireNow, type EditedLevel, type Side } from './model';
+import { SOURCE_LABEL, holdingExitPnl, openAccountOrder, managedExits, visibleExits, base, fmt, netPnl, qty, reduceCloses, sizeLabel, wouldFireNow, type EditedLevel, type Side } from './model';
 import { useVenue } from '../hooks/useVenue';
 import { AccountOrders } from './AccountOrders';
+import { AccountOrderHistory } from './AccountOrderHistory';
 import { originLabel, originSummary } from './provenance';
 
-export type ManualTab = 'positions' | 'orders' | 'closed' | 'review';
+export type ManualTab = 'positions' | 'orders' | 'activity' | 'closed' | 'review';
 
 const th = 'px-3 py-1.5 font-semibold';
 const sideCls = (side: string) => (side === 'long' || side === 'buy' ? 'text-green-400' : 'text-red-400');
@@ -38,7 +39,9 @@ const NOT_SENT: Record<string, string> = {
 const levelsSummary = (holding: ManualHolding, role: 'tp' | 'sl', digits: number, onCancel?: (holding: ManualHolding, level: ManualExitLevel) => void) => {
     const levels = visibleExits(holding.exits).filter(level => level.role === role);
     if (!levels.length) return '—';
-    return levels.map(level => (
+    return levels.map(level => {
+        const estimate = holdingExitPnl(holding, level);
+        return (
         <span
             key={level.exit_id}
             title={level.source === 'venue' ? 'Account order on the venue. Not attributed to this position or counted as manual SL risk.' : level.refused ? `Not on the venue: ${level.refused}` : level.not_sent ? `Held back: ${NOT_SENT[level.not_sent] ?? level.not_sent}` : undefined}
@@ -46,8 +49,11 @@ const levelsSummary = (holding: ManualHolding, role: 'tp' | 'sl', digits: number
         >
             {fmt(level.price, digits)}
             <span className="opacity-60">·{role === 'tp' ? (level.kind === 'limit' ? 'L ' : 'M ') : ''}{level.source === 'venue' ? (level.quantity == null ? 'Account full' : qty(level.quantity)) : sizeLabel(level, holding.amount)}</span>{level.source === 'venue' && <span className="text-[10px] text-blue-300"> Venue · account</span>}{onCancel && <button type="button" aria-label={`Cancel ${level.source === 'venue' ? 'venue ' : ''}${role.toUpperCase()} ${fmt(level.price, digits)}`} onClick={event => {event.stopPropagation(); onCancel(holding, level);}} className="ml-1 px-1 text-gray-500 hover:text-red-400">×</button>}{' '}
+            <span className="block text-[10px] text-gray-400" title="Gross Manual allocation estimate at this trigger price; excludes fees, funding and slippage. Actual fills and one-way account netting may differ.">
+                Est. gross P&amp;L {estimate == null ? 'unavailable' : `${estimate >= 0 ? '+' : ''}${fmt(estimate)} ${holding.settlement_currency ?? ''}`}
+            </span>
         </span>
-    ));
+    );});
 };
 
 interface Props {
@@ -63,6 +69,7 @@ interface Props {
     onRelease: (holding: ManualHolding) => Promise<string | null>;
     onSaveLevels: (holding: ManualHolding, levels: EditedLevel[]) => Promise<string | null>;
     onCancelOrder: (order: ManualOrder) => void;
+    onCancelExternal?: (order: AccountOrderObservation) => void;
     onCancelExit?: (holding: ManualHolding, level: ManualExitLevel) => void;
     onAdopt: (instrument: string, residual: number) => void;
     /** Book it to the strategy trading the instrument: entered by hand on the strategy's behalf. */
@@ -94,7 +101,8 @@ export const ManualTabs = (props: Props) => {
 
     const tabs: [ManualTab, string, number][] = [
         ['positions', 'Positions', section.holdings.length],
-        ['orders', 'Open Orders', orders.length + (section.account_orders ?? []).filter(row => row.owner === 'manual' && row.origin === 'venue_external' && ['new','pending','partially_filled'].includes(row.status)).length],
+        ['orders', 'Open Orders', orders.length + (section.account_orders ?? []).filter(row => (row.owner === 'manual' || row.owner === 'uncertain' || row.owner === 'venue_system') && openAccountOrder(row) && !orders.some(order => order.client_order_id === row.client_order_id)).length],
+        ['activity', 'Order History', 0],
         ['closed', 'Position History', closed.length],
         ['review', 'Needs Review', section.residuals.length],
     ];
@@ -181,14 +189,16 @@ export const ManualTabs = (props: Props) => {
                                 )) : '—'}
                             </td>
                             <td className="px-3 py-1.5 whitespace-nowrap">{new Date(order.created_at).toLocaleString()}</td>
-                            <td className="px-3 py-1.5"><button type="button" onClick={event => { event.stopPropagation(); props.onCancelOrder(order); }} className="text-[10px] text-red-400 hover:text-red-300">Cancel</button></td>
+                            <td className="px-3 py-1.5"><button type="button" aria-label={`Cancel selected ${order.order_type} ${order.instrument_id}`} onClick={event => { event.stopPropagation(); props.onCancelOrder(order); }} className="text-red-400 hover:text-red-300">×</button></td>
                         </tr>
                     )) : <tr><td colSpan={10} className="px-4 py-10 text-center text-gray-600 text-sm">No open manual orders</td></tr>}
                 </tbody>
             </table>
-            <AccountOrders orders={section.account_orders ?? []} errors={section.external_tracking_errors ?? {}} />
+            <AccountOrders orders={section.account_orders ?? []} errors={section.external_tracking_errors ?? {}} onCancel={props.onCancelExternal} excludeClientIds={orders.map(order => order.client_order_id)} truncated={section.account_order_history_truncated} />
             </>
         );
+    } else if (tab === 'activity') {
+        body = <AccountOrderHistory key={connection.id} connection={connection} latest={section.account_orders ?? []} />;
     } else if (tab === 'closed') {
         body = (
             <table className="w-full text-left text-xs text-gray-400">
@@ -251,6 +261,7 @@ export const ManualTabs = (props: Props) => {
                 ))}
             </div>
             <div className="flex-1 min-h-0 overflow-auto">{body}</div>
+            {tab === 'positions' && <p className="border-t border-border-subtle px-3 py-1 text-[10px] text-gray-500">TP estimates are gross Manual allocation P&amp;L, excluding fees, funding and slippage. Execution is not guaranteed. One-way positions net across owners; actual account fills may differ. Inverse or unknown contracts: estimate unavailable.</p>}
             {modal && <ManualModal modal={modal} setModal={setModal} {...props} />}
         </div>
     );

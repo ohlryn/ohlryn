@@ -1,9 +1,9 @@
 import { useEffect, useState } from 'react';
 import { AlertTriangle, Search, Star, X } from 'lucide-react';
 import type { BotConnection } from '../store/connectionStore';
-import type { ManualInstrumentRow, ManualSection } from '../types';
+import type { AccountOrderObservation, ManualInstrumentRow, ManualSection } from '../types';
 import { searchManualInstruments } from '../services/api';
-import { fmt, qty } from './model';
+import { fmt, qty, openAccountOrder } from './model';
 import { useVenue } from '../hooks/useVenue';
 
 interface Props {
@@ -13,11 +13,12 @@ interface Props {
     onSelect: (instrument: string) => void;
     onWatch: (instrument: string, watch: boolean) => void;
     onCancelOrder: (clientOrderId: string) => void;
+    onCancelExternal?: (order: AccountOrderObservation) => void;
     onReview: () => void;
 }
 
 /** The operator's account at a glance, their positions, a search and their watchlist. */
-export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch, onCancelOrder, onReview }: Props) => {
+export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch, onCancelOrder, onCancelExternal, onReview }: Props) => {
     const [query, setQuery] = useState('');
     const [found, setFound] = useState<ManualInstrumentRow[]>([]);
     // A cash account has no leverage, and what a holding ties up is its cost.
@@ -29,6 +30,9 @@ export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch
     const watchlist = section.watchlist ?? [];
     const held = new Set(section.holdings.map(h => h.instrument_id));
     const orders = section.orders ?? [];
+    const external = (section.account_orders ?? []).filter(order => openAccountOrder(order)
+        && ['manual', 'uncertain', 'venue_system'].includes(order.owner)
+        && !orders.some(owned => owned.client_order_id === order.client_order_id));
 
     useEffect(() => {
         if (!query.trim()) return;
@@ -148,7 +152,7 @@ export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch
             <div className="h-[26%] bg-surface-elevated p-4 overflow-y-auto">
                 <h2 className="text-xs font-semibold text-gray-400 uppercase tracking-wider mb-3">Open Orders</h2>
                 <div className="space-y-1.5">
-                    {orders.length ? orders.map(order => (
+                    {orders.map(order => (
                         <div key={order.client_order_id} className="bg-surface-overlay border border-border-subtle p-2.5 rounded-lg text-xs flex justify-between items-center">
                             <div>
                                 <span className={`${order.side === 'buy' ? 'text-green-400' : 'text-red-400'} font-semibold`}>{order.side.toUpperCase()}</span>
@@ -159,7 +163,17 @@ export const ManualSidebar = ({ connection, section, selected, onSelect, onWatch
                                 <X className="w-3.5 h-3.5" />
                             </button>
                         </div>
-                    )) : <div className="text-center text-gray-600 py-4 text-xs">No Active Orders</div>}
+                    ))}
+                    {external.map(order => <div key={`${order.instrument_id}:${order.order_family}:${order.venue_order_id}`} className="bg-surface-overlay border border-border-subtle p-2.5 rounded-lg text-xs flex justify-between items-center gap-2">
+                        <button type="button" onClick={() => onSelect(order.instrument_id)} className="min-w-0 text-left">
+                            <span className={order.side === 'buy' ? 'text-green-400' : 'text-red-400'}>{order.side.toUpperCase()}</span>
+                            <span className="ml-1.5 text-gray-400">{order.order_type} · {order.instrument_id.split('/')[0]}</span>
+                            <div className="text-gray-500 font-mono mt-0.5">@{order.price || 'market'} ({order.close_position ? 'Account full' : qty(order.quantity - order.filled_quantity)})</div>
+                            <div className="text-[10px] text-blue-300">Exchange · {order.status.replaceAll('_', ' ')}</div>
+                        </button>
+                        {onCancelExternal && order.owner === 'manual' && order.origin === 'venue_external' && order.cancel_fingerprint && !order.conditional_triggered && <button type="button" aria-label={`Cancel exchange order ${order.venue_order_id}`} onClick={() => onCancelExternal(order)} className="text-gray-500 hover:text-red-400"><X className="w-3.5 h-3.5" /></button>}
+                    </div>)}
+                    {!orders.length && !external.length && <div className="text-center text-gray-600 py-4 text-xs">No Active Orders</div>}
                 </div>
             </div>
         </div>

@@ -638,7 +638,40 @@ position disagrees with the strategies' sum, until a later read matches it,
 and on a symbol where an unowned conditional order (a stop left by another
 engine or by hand) rests, until a complete open-order read no longer lists it:
 such a stop can fire on the position a new entry opens and close it behind the
-ledger's back. The periodic audit, while the order stream is healthy, only
+ledger's back. A narrow exception permits a verified external Manual protective
+order to remain untouched while a strategy enters: the venue must explicitly
+report one-way `BOTH`, `reduceOnly=true`, and `closePosition=false`; any order
+not placed by Ohlryn is treated as Manual, while a detected client-id or venue
+response source is retained only as informational `origin_detail`; all
+remaining protective quantities together
+must fit the Manual holding and the entire ledger's signed net in that holding's
+direction after Ohlryn-managed pending orders that close that direction (and
+the candidate intent when it also closes that direction). An exception that
+already admitted a strategy entry is reassessed after a fill and account audit;
+its admission survives a restart, while a fresh read removes a fired protector
+before it can produce an unsafe-order warning. Missing flags, plain or
+close-all orders,
+overbooked protection, and a possible net-direction change keep entries held.
+This observation exception grants no cancel, replace, or ownership rights and
+does not bypass reconciliation, safety, leverage, or margin admission. The log
+records the symbol and exact hold reason.
+
+The Manual console separates holdings, open orders, durable order-history
+pages, and closed-position/fill history. Open external orders are retained
+even when newer terminal history exceeds the current 200-row cache. Cursor
+pages load older recorded observations; they do not claim uncollected exchange
+history is complete. Per-TP P&L is a gross linear-contract Manual allocation
+estimate for that quantity and multiplier, excluding fees, funding and slippage.
+Manual exits must specify only the Manual quantity: an app-wide close can close
+strategy quantity too and reverse the Manual ledger share, which raises an
+operator warning but never sends a compensating order.
+Inverse, unknown, oversized and account-close-all quantities have no estimate;
+one-way account fills may differ. An order's X opens a review of its exact
+identity, direction, remaining quantity and price. A separate confirmation
+requests only that cancel. Changed external attributes require another review;
+an uncertain receipt keeps the same request identity rather than resubmitting.
+
+The periodic audit, while the order stream is healthy, only
 announces such a disagreement and releases a hold once the two agree; it
 places none. Whether an exposure-increasing order may go out at all is
 answered by the stream: it goes while the socket is up and is the one the last

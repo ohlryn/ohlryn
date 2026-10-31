@@ -6,7 +6,10 @@ All position/price/PnL accounting goes through the existing position ledger.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
+import re
 from dataclasses import replace
 from datetime import datetime, timedelta
 from typing import Any
@@ -20,6 +23,26 @@ from ohlryn.live._quantity import quantity_difference, quantity_total
 from ohlryn.models.trade import OrderType
 
 STATE_KEY = "external_manual_cursor:"
+
+
+def origin_detail(order: ExchangeOrder) -> str:
+    """Return observed order source without changing ownership attribution."""
+    for client_order_id in (order.client_order_id, order.parent_client_order_id):
+        client_order_id = client_order_id.lower()
+        for prefix, detail in (
+            ("web_", "binance_app_web"),
+            ("ios_", "binance_app_ios"),
+            ("android_", "binance_app_android"),
+            ("api_", "api_other"),
+        ):
+            if client_order_id.startswith(prefix):
+                return detail
+    if order.created_by == "CreateByUser":
+        return "bybit_create_by_user"
+    if order.created_by:
+        normalized = re.sub(r"(?<!^)(?=[A-Z])", "_", order.created_by).lower()
+        return f"venue_response_{normalized}"
+    return "unknown"
 
 
 async def observe_account_order(
@@ -54,6 +77,7 @@ async def observe_account_order(
         or placed_by_ohlryn(order.parent_client_order_id)
     )
     origin = "unknown"
+    detail = origin_detail(order)
     owner = "uncertain"
     if placed_by_the_venue(order):
         origin, owner = "venue_system", "venue_system"
@@ -77,6 +101,8 @@ async def observe_account_order(
         # A later collection path or operator action cannot rewrite authorship.
         if previous["origin"] != "unknown":
             origin = previous["origin"]
+        if detail == "unknown":
+            detail = previous.get("origin_detail", "unknown")
         if previous["updated_at"] > order.updated_at.isoformat():
             row = {
                 **previous,
@@ -84,6 +110,7 @@ async def observe_account_order(
                 if owned or (identity_complete and order.authorship_known)
                 else previous["owner"],
                 "origin": origin,
+                "origin_detail": detail,
                 "identity_complete": identity_complete,
                 "collection_paths": sorted({path, *previous.get("collection_paths", [])}),
                 "parent_order_id": order.parent_order_id,
@@ -97,11 +124,18 @@ async def observe_account_order(
         "client_order_id": order.client_order_id,
         "order_family": order.order_family,
         "origin": origin,
+        "origin_detail": detail,
         "owner": owner,
         "order_type": order.type.value,
         "side": order.side.value.lower(),
         "status": order.status.value.lower(),
         "quantity": order.orig_qty,
+        "remaining_quantity": quantity_difference(order.orig_qty, order.exec_qty),
+        "cancel_fingerprint": account_order_fingerprint(order),
+        "position_side": order.position_side.value,
+        "position_side_known": order.position_side_known,
+        "reduce_only": order.reduce_only,
+        "close_position_known": order.close_position_known,
         "filled_quantity": order.exec_qty,
         "price": order.price,
         "average_price": order.avg_price,
@@ -127,6 +161,29 @@ async def observe_account_order(
     }
     await store.record_account_order(row)
     return row
+
+
+def account_order_fingerprint(order):
+    """Bind a future explicit cancel to the reviewed order, including partial fills."""
+    values = [
+        order.order_family,
+        order.order_id,
+        order.client_order_id,
+        order.side.value,
+        order.type.value,
+        order.position_side.value,
+        order.orig_qty,
+        order.exec_qty,
+        order.price,
+        order.position_side_known,
+        order.reduce_only,
+        order.close_position,
+        order.close_position_known,
+        order.conditional_triggered,
+    ]
+    return hashlib.sha256(
+        json.dumps(values, separators=(",", ":"), allow_nan=False).encode()
+    ).hexdigest()
 
 
 def _execution_sequence(execution_id: str) -> tuple[int, int | str]:
@@ -249,6 +306,7 @@ async def sync_external_manual_orders(
         provenance = {
             **row["provenance"],
             "origin": current["origin"],
+            "origin_detail": current.get("origin_detail", "unknown"),
             "venue_client_order_id": current["client_order_id"],
             "parent_order_id": current["parent_order_id"],
             "parent_client_order_id": current["parent_client_order_id"],

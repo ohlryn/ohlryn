@@ -440,6 +440,21 @@ export const cancelVenueExit = async (connection: BotConnection, pair: string, l
     return sendOperatorCommand(getApi(connection, 'engine'), connection, {
         action: 'manual_venue_exit_cancel', instrument_id: pair,
         venue_order_id: level.venue_order_id, client_order_id: level.client_order_id || undefined,
+        cancel_fingerprint: level.cancel_fingerprint, order_family: level.order_family,
+    });
+};
+
+export interface AccountOrderPage { status: 'ready' | 'not-recorded'; orders: import('../types').AccountOrderObservation[]; next_cursor: string | null }
+export const getAccountOrderPage = async (connection: BotConnection, cursor?: string, signal?: AbortSignal): Promise<AccountOrderPage> => {
+    const {data} = await getApi(connection).get('/manual/account-orders', {params: {limit: 100, cursor}, signal});
+    return data;
+};
+export const cancelAccountOrder = async (connection: BotConnection, order: import('../types').AccountOrderObservation): Promise<unknown> => {
+    if (!order.cancel_fingerprint) throw new Error('Refresh: reviewed order identity is unavailable.');
+    return sendOperatorCommand(getApi(connection, 'engine'), connection, {
+        action: 'manual_venue_order_cancel', instrument_id: order.instrument_id,
+        venue_order_id: order.venue_order_id, client_order_id: order.client_order_id || undefined,
+        order_family: order.order_family, cancel_fingerprint: order.cancel_fingerprint,
     });
 };
 

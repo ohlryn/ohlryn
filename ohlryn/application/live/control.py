@@ -78,7 +78,20 @@ _ACTION_FIELDS = {
     # A closing level of the operator's holding: added, or moved or resized by id.
     "manual_exit_set": {"instrument_id", "exit_id", "role", "kind", "price", "size"},
     "manual_exit_remove": {"instrument_id", "exit_id"},
-    "manual_venue_exit_cancel": {"instrument_id", "venue_order_id", "client_order_id"},
+    "manual_venue_exit_cancel": {
+        "instrument_id",
+        "venue_order_id",
+        "client_order_id",
+        "cancel_fingerprint",
+        "order_family",
+    },
+    "manual_venue_order_cancel": {
+        "instrument_id",
+        "venue_order_id",
+        "client_order_id",
+        "cancel_fingerprint",
+        "order_family",
+    },
     # A period of no new entries, for the bot, an instrument or a strategy.
     "block_entries": {
         "scope",
@@ -115,6 +128,19 @@ def parse_command(body: object) -> dict[str, Any]:
     if set(body) - {"request_id", "action"} - _ACTION_FIELDS[action]:
         raise ValueError("command contains fields not supported by this action")
     command = {key: value for key, value in body.items() if value is not None}
+    if (
+        action == "manual_venue_order_cancel"
+        and not {"instrument_id", "venue_order_id", "order_family", "cancel_fingerprint"}
+        <= command.keys()
+    ):
+        raise ValueError("external order cancellation requires exact reviewed identity")
+    if "cancel_fingerprint" in command and (
+        not isinstance(command["cancel_fingerprint"], str)
+        or not re.fullmatch(r"[0-9a-f]{64}", command["cancel_fingerprint"])
+    ):
+        raise ValueError("invalid cancellation fingerprint")
+    if "order_family" in command and command["order_family"] not in {"ordinary", "algo"}:
+        raise ValueError("invalid order family")
     if action == "import_capital_baseline" and not isinstance(command.get("evidence"), dict):
         raise ValueError("capital import requires evidence")
     for key in (

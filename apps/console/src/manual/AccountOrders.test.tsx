@@ -7,6 +7,7 @@ import type { AccountOrderObservation } from '../types';
 const external: AccountOrderObservation = {
     instrument_id:'BTC/USDT:USDT',venue_order_id:'42',client_order_id:'web_42',
     order_family:'ordinary',origin:'venue_external',owner:'manual',order_type:'LIMIT',
+    origin_detail:'binance_app_web',
     side:'buy',status:'partially_filled',quantity:1,filled_quantity:.25,price:100,average_price:100,
     updated_at:'2026-10-23T00:00:00Z',collection_path:'rest',parent_order_id:'',
     parent_client_order_id:'',actual_order_id:'',conditional_triggered:false,close_position:false,
@@ -21,6 +22,8 @@ describe('account order provenance',()=>{
         await userEvent.click(within(row).getByRole('button',{name:'Details'}));
         const detail=screen.getByRole('region',{name:'Account order details'});
         expect(detail).toHaveTextContent('Exchange external');
+        expect(detail).toHaveTextContent('Detected source');
+        expect(detail).toHaveTextContent('Binance app (web)');
         expect(detail).toHaveTextContent('web_42');
         expect(detail).toHaveTextContent('Manual tab · cancel · uncertain');
         expect(detail).not.toHaveTextContent('Original source Manual tab');

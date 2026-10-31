@@ -836,6 +836,19 @@ def create_router(
     async def manual():
         return await runtime.manual()
 
+    @router.get("/manual/account-orders")
+    async def account_order_history(
+        limit: int = Query(100, ge=1, le=200), cursor: str | None = Query(None, max_length=2048)
+    ):
+        from ohlryn.server.console.account_orders import read_account_orders
+
+        try:
+            return await read_account_orders(
+                runtime.directory / "trades.db", limit=limit, cursor=cursor
+            )
+        except ValueError:
+            raise HTTPException(422, "Invalid account order cursor") from None
+
     @router.get("/manual/instruments")
     async def manual_instruments(
         q: str = Query("", max_length=64), limit: int = Query(30, ge=1, le=200)

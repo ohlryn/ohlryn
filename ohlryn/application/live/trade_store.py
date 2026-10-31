@@ -1331,16 +1331,40 @@ class SqliteTradeStore:
         return json.loads(rows[0]["payload"]) if rows else None
 
     async def account_orders(
-        self, symbol: str | None = None, *, limit: int = 200
+        self, symbol: str | None = None, *, limit: int = 200, include_open: bool = False
     ) -> list[dict[str, Any]]:
         where = "" if symbol is None else " WHERE symbol = ?"
+        terminal = (
+            "LOWER(COALESCE(json_extract(payload, '$.status'),'unknown')) "
+            "IN ('filled','canceled','cancelled','rejected','expired')"
+        )
+        if include_open:
+            where += (" WHERE " if symbol is None else " AND ") + terminal
         rows = await self._read(
             "SELECT payload FROM account_order_observations"
             + where
             + " ORDER BY updated_at DESC LIMIT ?",
             (limit,) if symbol is None else (symbol, limit),
         )
-        return [json.loads(row["payload"]) for row in rows]
+        result = [json.loads(row["payload"]) for row in rows]
+        if include_open:
+            clauses = "NOT (" + terminal + ")"
+            if symbol is not None:
+                clauses += " AND symbol = ?"
+            opened = await self._read(
+                "SELECT payload FROM account_order_observations WHERE " + clauses,
+                () if symbol is None else (symbol,),
+            )
+            by_id = {
+                (r["instrument_id"], r["order_family"], r["venue_order_id"]): r for r in result
+            }
+            for row in opened:
+                value = json.loads(row["payload"])
+                by_id[(value["instrument_id"], value["order_family"], value["venue_order_id"])] = (
+                    value
+                )
+            result = list(by_id.values())
+        return result
 
     async def external_manual_fill(self, symbol: str, execution_id: str) -> dict[str, Any] | None:
         rows = await self._read(

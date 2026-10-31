@@ -211,6 +211,11 @@ class ExchangeOrder:
     parent_order_id: str = ""
     actual_order_id: str = ""
     event_at: datetime | None = None
+    #: None means the venue did not publish trustworthy reduce-only evidence.
+    reduce_only: bool | None = None
+    #: Missing wire evidence is distinct from the compatibility defaults above.
+    close_position_known: bool = False
+    position_side_known: bool = False
 
 
 @dataclass(frozen=True, slots=True)

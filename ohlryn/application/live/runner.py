@@ -591,6 +591,19 @@ class LiveApplication:
         self._listed_external_orders: dict[tuple[str, str, str], ExchangeOrder] = {}
         # Read-only display observations are independent of entry admission holds.
         self._observed_external_conditionals: dict[tuple[str, str, str], ExchangeOrder] = {}
+        # A symbol enters this set only after a verified external Manual protector
+        # actually allowed an increasing order. Its safety must keep being checked:
+        # the operator can reduce the Manual holding or amend the protector later.
+        self._admitted_manual_protection_symbols: set[str] = set()
+        # The last unsafe condition reported per admitted exception. Clearing it
+        # after recovery makes a later, new break visible without repeating one
+        # unchanged state on every fill or audit.
+        self._announced_manual_protection_breaks: dict[str, str] = {}
+        # A Manual holding that crossed through zero into the other direction
+        # can mean an app-wide close consumed strategy quantity. Keep its
+        # original sign so the same reversal is announced once, then clear it
+        # when the Manual share returns to zero or that direction.
+        self._announced_manual_share_reversals: dict[str, float] = {}
         self._announced_external_orders: frozenset[tuple[str, str, str]] = frozenset()
         self._position_mismatch_symbols: set[str] = set()
         # What routine order polls have been announced as differing from the
@@ -601,6 +614,7 @@ class LiveApplication:
         # against; never what an order is sized from.
         self._cost_ledger: LiveCostLedger | None = None
         self._external_account_orders: dict[tuple[str, str, str], dict[str, Any]] = {}
+        self._external_order_history_truncated = False
         self._external_manual_instruments: set[str] = set()
         self._external_tracking_symbols: set[str] = set()
         self._external_tracking_errors: dict[str, str] = {}
@@ -935,10 +949,11 @@ class LiveApplication:
             ledger = LivePositionLedger(store)
             await ledger.restore()
             self._ledger = ledger
-            for row in await store.account_orders():
+            for row in await store.account_orders(include_open=True, limit=201):
                 self._external_account_orders[
                     (row["instrument_id"], row["order_family"], row["venue_order_id"])
                 ] = row
+            self._retain_account_orders()
             self._entry_blocks = EntryBlocks(runtime.directory / "trades.db", self._clock.now)
             await self._entry_blocks.load()
 
@@ -1244,6 +1259,7 @@ class LiveApplication:
                         "manual_exit_set": self._manual_exit_set,
                         "manual_exit_remove": self._manual_exit_remove,
                         "manual_venue_exit_cancel": self._manual_venue_exit_cancel,
+                        "manual_venue_order_cancel": self._manual_venue_order_cancel,
                         "manual_watch": self._manual_watch,
                         "block_entries": self._block_entries,
                         "lift_entry_block": self._lift_entry_block,
@@ -1808,6 +1824,7 @@ class LiveApplication:
                 residual,
             )
             return False
+        manual_before = _signed_amount(ledger.position(symbol, MANUAL_OWNER))
         leverage = self._bound_leverage(symbol)
         for order, _unbooked in candidates:
             await ledger.attribute_external(
@@ -1819,6 +1836,7 @@ class LiveApplication:
                 at=order.updated_at,
                 leverage=leverage,
             )
+        await self._observe_manual_share_reversal(symbol, manual_before, ledger)
         await self._inform(
             f"📝 {symbol}: {len(candidates)} fill(s) placed outside Ohlryn "
             f"({', '.join(order.client_order_id or order.order_id for order, _ in candidates)}) "
@@ -1908,6 +1926,7 @@ class LiveApplication:
     async def _manual_holding_changed(
         self, holding: Trade, effect: PositionEffect, tag: str | None, at: datetime
     ) -> None:
+        self._schedule_manual_protection_reassessment(holding.pair)
         if effect is PositionEffect.CLOSE and self._manual_exits is not None:
             await self._manual_exits.forget(holding.pair)
         if self._manual_risk is None:
@@ -2202,6 +2221,143 @@ class LiveApplication:
 
     def _held_by_unowned_conditional(self, symbol: str) -> bool:
         return any(key[0] == symbol for key in self._unowned_conditionals)
+
+    def _conditional_hold_reason(self, symbol, intent=None, context=None) -> str | None:
+        orders = [order for key, order in self._unowned_conditionals.items() if key[0] == symbol]
+        if not orders:
+            return None
+        from ohlryn.application.live.manual_protection_admission import (
+            manual_protection_hold_reason,
+        )
+
+        return manual_protection_hold_reason(
+            symbol, orders, self._external_account_orders, context or self._live_context, intent
+        )
+
+    async def _remember_manual_protection_admission(self, symbol: str) -> None:
+        """Remember that this symbol relied on the narrow Manual exception."""
+
+        if any(key[0] == symbol for key in self._unowned_conditionals):
+            self._admitted_manual_protection_symbols.add(symbol)
+            if self._trade_store is not None:
+                await self._trade_store.set_kv(_MANUAL_PROTECTION_ADMISSION_PREFIX + symbol, True)
+
+    async def _restore_manual_protection_admissions(self) -> None:
+        """Restore exception admissions that must survive a process restart."""
+        if self._trade_store is None:
+            return
+        saved = await self._trade_store.get_kv_by_prefix(_MANUAL_PROTECTION_ADMISSION_PREFIX)
+        self._admitted_manual_protection_symbols.update(
+            key.removeprefix(_MANUAL_PROTECTION_ADMISSION_PREFIX) for key in saved
+        )
+
+    async def _refresh_manual_protection_orders(self, symbol: str) -> bool:
+        """Replace stale resting-protector evidence before warning about it."""
+        read = getattr(self._composition.venue, "get_open_orders_strict", None)
+        if not callable(read):
+            return False
+        try:
+            observed = await read(symbol)
+        except Exception:
+            logger.warning("%s: could not refresh Manual protectors before reassessment", symbol)
+            return False
+        listed = {
+            (
+                self._instrument_symbols.canonical(order.symbol),
+                order.client_order_id,
+                order.order_id,
+            ): order
+            for order in observed
+        }
+        for cache in (self._unowned_conditionals, self._observed_external_conditionals):
+            for key in tuple(cache):
+                if key[0] == symbol and key not in listed:
+                    cache.pop(key, None)
+                elif key in listed:
+                    cache[key] = listed[key]
+        return True
+
+    def _schedule_manual_protection_reassessment(self, symbol: str) -> None:
+        if symbol not in self._admitted_manual_protection_symbols:
+            return
+        self._scheduler.post(
+            ("manual-protection-reassessment", symbol),
+            self._run_manual_protection_reassessment,
+            priority=Priority.PROTECT,
+            label="Manual protection reassessment",
+            payload=symbol,
+        )
+
+    async def _run_manual_protection_reassessment(
+        self, now: datetime, payloads: tuple[Any, ...]
+    ) -> None:
+        for symbol in set(payloads):
+            await self._reassess_admitted_manual_protection(symbol)
+
+    async def _reassess_admitted_manual_protection(self, symbol: str) -> None:
+        """Alert once if an exception entry's protector no longer remains safe."""
+
+        if symbol not in self._admitted_manual_protection_symbols:
+            return
+        if not any(key[0] == symbol for key in self._unowned_conditionals):
+            self._admitted_manual_protection_symbols.discard(symbol)
+            self._announced_manual_protection_breaks.pop(symbol, None)
+            return
+        reason = self._conditional_hold_reason(symbol)
+        if reason is None:
+            self._announced_manual_protection_breaks.pop(symbol, None)
+            return
+        if await self._refresh_manual_protection_orders(symbol):
+            if not any(key[0] == symbol for key in self._unowned_conditionals):
+                self._admitted_manual_protection_symbols.discard(symbol)
+                self._announced_manual_protection_breaks.pop(symbol, None)
+                if self._trade_store is not None:
+                    await self._trade_store.delete_kv(_MANUAL_PROTECTION_ADMISSION_PREFIX + symbol)
+                return
+            reason = self._conditional_hold_reason(symbol)
+            if reason is None:
+                self._announced_manual_protection_breaks.pop(symbol, None)
+                return
+        if self._announced_manual_protection_breaks.get(symbol) == reason:
+            return
+        self._announced_manual_protection_breaks[symbol] = reason
+        await self._alert(
+            f"⚠️ {symbol}: a Manual protective-order exception that allowed a prior entry is "
+            f"no longer safe ({reason}). New exposure-increasing orders remain held; "
+            "the external order was not changed."
+        )
+
+    async def _reassess_admitted_manual_protections(self) -> None:
+        await self._restore_manual_protection_admissions()
+        for symbol in tuple(self._admitted_manual_protection_symbols):
+            await self._reassess_admitted_manual_protection(symbol)
+
+    async def _observe_manual_share_reversal(
+        self, symbol: str, before: float, ledger: LivePositionLedger
+    ) -> None:
+        """Warn once when an external fill reverses the operator's Manual share.
+
+        This only observes the durable ledger; it neither sizes nor submits an
+        order. Returning to zero or the original direction resolves the alert.
+        """
+        after = _signed_amount(ledger.position(symbol, MANUAL_OWNER))
+        original = self._announced_manual_share_reversals.get(symbol)
+        if original is not None:
+            if abs(after) <= NET_TOLERANCE or (after > 0) == (original > 0):
+                self._announced_manual_share_reversals.pop(symbol, None)
+            return
+        if (
+            abs(before) <= NET_TOLERANCE
+            or abs(after) <= NET_TOLERANCE
+            or (before > 0) == (after > 0)
+        ):
+            return
+        self._announced_manual_share_reversals[symbol] = before
+        await self._alert(
+            f"⚠️ {symbol}: Manual share crossed through zero ({before:g} → {after:g}) while "
+            f"strategy holdings {ledger.strategy_net(symbol):g}; an app-wide close may have "
+            "closed strategy quantity. No order was sent."
+        )
 
     async def _announce_external_orders(self) -> None:
         """Tell the operator which unowned orders the venue lists, when that list changes.
@@ -2557,6 +2713,7 @@ class LiveApplication:
             )
             await self._confirm_conditionals_gone(coordinator, unlisted)
             await self._announce_external_orders()
+        await self._reassess_admitted_manual_protections()
         self._report_undeclared_owners(coordinator, ledger)
 
     async def _bind_external_order_symbols(self, symbols: Sequence[str]) -> None:
@@ -2623,6 +2780,7 @@ class LiveApplication:
         self._external_history_rotation = offset + 1
         ordered_symbols = ordered_symbols[offset:] + ordered_symbols[:offset]
         for symbol in ordered_symbols:
+            manual_before = _signed_amount(ledger.position(symbol, MANUAL_OWNER))
             position = next(
                 (p for p in positions if self._instrument_symbols.canonical(p.symbol) == symbol),
                 None,
@@ -2664,15 +2822,10 @@ class LiveApplication:
                 self._external_account_orders[
                     (symbol, row["order_family"], row["venue_order_id"])
                 ] = row
+            await self._observe_manual_share_reversal(symbol, manual_before, ledger)
         # The durable store keeps history; the observation cache serves the
         # bounded current API page rather than growing for the run's lifetime.
-        self._external_account_orders = dict(
-            sorted(
-                self._external_account_orders.items(),
-                key=lambda item: item[1]["updated_at"],
-                reverse=True,
-            )[:200]
-        )
+        self._retain_account_orders()
 
     # ---- the schedule ----------------------------------------------------
 
@@ -3836,6 +3989,19 @@ class LiveApplication:
             "schedule": schedule,
         }
 
+    def _account_order_page(self):
+        from ohlryn.application.live.account_order_view import account_order_window
+
+        rows, truncated = account_order_window(self._external_account_orders.values())
+        return rows, truncated or self._external_order_history_truncated
+
+    def _retain_account_orders(self):
+        rows, truncated = self._account_order_page()
+        self._external_order_history_truncated = truncated
+        self._external_account_orders = {
+            (row["instrument_id"], row["order_family"], row["venue_order_id"]): row for row in rows
+        }
+
     def _manual_observation(self, context: LiveContext) -> dict[str, Any]:
         """The operator's own holdings, orders and account, and what nobody explains.
 
@@ -3863,6 +4029,12 @@ class LiveApplication:
                     "amount": trade.current_amount,
                     "average_price": trade.current_average_price,
                     "leverage": trade.leverage,
+                    "pnl_model": "linear"
+                    if getattr(getattr(self._composition.config, "venue", None), "exchange", None)
+                    in {"binance", "bybit", "kis"}
+                    else "unknown",
+                    "contract_multiplier": trade.multiplier,
+                    "settlement_currency": getattr(context.market, "balance_currency", None),
                     "mark_price": mark,
                     "unrealized_pnl": (
                         (mark - trade.current_average_price)
@@ -3949,6 +4121,7 @@ class LiveApplication:
                 )
         account: Any = self._capital_followed
         reading = None if account is None else account.value
+        account_orders, history_truncated = self._account_order_page()
         return {
             "owner": MANUAL_OWNER,
             "instruments": sorted(
@@ -3969,9 +4142,8 @@ class LiveApplication:
             },
             "holdings": holdings,
             "orders": orders,
-            "account_orders": sorted(
-                self._external_account_orders.values(), key=lambda r: r["updated_at"], reverse=True
-            )[:200],
+            "account_orders": account_orders,
+            "account_order_history_truncated": history_truncated,
             "external_tracking_errors": dict(self._external_tracking_errors),
             "residuals": residuals,
             "watchlist": list(self._manual_watchlist),
@@ -4347,6 +4519,7 @@ class LiveApplication:
     def _fill_projected(self, event: ExecutionEvent) -> None:
         if not event.strategy_id:
             return
+        self._schedule_manual_protection_reassessment(event.symbol)
         if event.tag == "portfolio_rebalance":
             self._portfolio_resume_ids.add(event.strategy_id)
             self._scheduler.post(
@@ -5278,6 +5451,12 @@ class LiveApplication:
     async def _manual_venue_exit_cancel(
         self, request: dict[str, Any], context: LiveContext
     ) -> tuple[str, dict[str, Any]]:
+        return await self._cancel_external_order(request, context, require_exit=True)
+
+    async def _manual_venue_order_cancel(self, request, context):
+        return await self._cancel_external_order(request, context, require_exit=False)
+
+    async def _cancel_external_order(self, request, context, *, require_exit):
         """Cancel the exact external exit the operator selected, without adopting it."""
         from ohlryn.application.live.manual_exits import venue_exit_level
 
@@ -5291,7 +5470,7 @@ class LiveApplication:
         venue = self._composition.venue
         async with self._account_submission.hold():
             holding = context.ledger.position(symbol, MANUAL_OWNER)
-            if holding is None:
+            if require_exit and holding is None:
                 raise ControlRejection("manual_position_not_found")
             try:
                 observed = await venue.get_open_orders_strict(symbol)
@@ -5303,18 +5482,41 @@ class LiveApplication:
                 if self._instrument_symbols.canonical(order.symbol) == symbol
                 and order.order_id == target_id
                 and (
+                    not request.get("order_family") or order.order_family == request["order_family"]
+                )
+                and (
                     not request.get("client_order_id")
                     or order.client_order_id == request["client_order_id"]
                 )
             ]
-            if len(matches) != 1 or venue_exit_level(holding, matches[0]) is None:
+            if len(matches) != 1 or (
+                require_exit and venue_exit_level(holding, matches[0]) is None
+            ):
                 raise ControlRejection("venue_exit_not_found_or_changed")
             target = matches[0]
+            from ohlryn.application.live.external_manual_orders import account_order_fingerprint
+
+            if request.get("cancel_fingerprint") and request[
+                "cancel_fingerprint"
+            ] != account_order_fingerprint(target):
+                raise ControlRejection("venue_order_changed_review_again")
+            if not require_exit:
+                source = self._external_account_orders.get(
+                    (symbol, target.order_family, target.order_id), {}
+                )
+                if (
+                    source.get("owner") != MANUAL_OWNER
+                    or source.get("origin") != "venue_external"
+                    or not target.authorship_known
+                ):
+                    raise ControlRejection("venue_order_ownership_unverified")
             if any(
                 known.client_order_id == target.client_order_id or known.order_id == target.order_id
                 for known in exits.coordinator.orders(symbol)
             ):
                 raise ControlRejection("venue_exit_is_managed")
+
+            cancel_status_confirmed = False
 
             async def audit(status: str) -> None:
                 if self._trade_store is not None:
@@ -5326,7 +5528,13 @@ class LiveApplication:
                         self._trade_store,
                         context.ledger,
                         exits.coordinator,
-                        target,
+                        replace(
+                            target,
+                            status=OrderStatus.CANCELED,
+                            updated_at=max(context.now, target.updated_at),
+                        )
+                        if status == "completed" and cancel_status_confirmed
+                        else target,
                         symbol,
                         request_id=request["request_id"],
                         at=context.now,
@@ -5339,11 +5547,24 @@ class LiveApplication:
             await audit("attempted")
             try:
                 try:
-                    await venue.cancel_algo_order(symbol=symbol, algo_id=target.order_id)
+                    if target.order_family == "algo" or (
+                        require_exit and not request.get("order_family")
+                    ):
+                        reply = await venue.cancel_algo_order(
+                            symbol=symbol, algo_id=target.order_id
+                        )
+                    else:
+                        reply = await venue.cancel_order(symbol=symbol, order_id=target.order_id)
                 except UnsupportedOperation:
-                    await venue.cancel_order(symbol=symbol, order_id=target.order_id)
+                    reply = await venue.cancel_order(symbol=symbol, order_id=target.order_id)
+                cancel_status_confirmed = isinstance(reply, Mapping) and str(
+                    reply.get("algoStatus") or reply.get("status") or ""
+                ).lower() in {"canceled", "cancelled"}
                 remaining = await venue.get_open_orders_strict(symbol)
-                if any(order.order_id == target.order_id for order in remaining):
+                if any(
+                    order.order_id == target.order_id and order.order_family == target.order_family
+                    for order in remaining
+                ):
                     raise RuntimeError("venue exit cancellation not confirmed")
             except Exception:
                 # A timeout may follow a successful cancel. The durable receipt
@@ -5368,8 +5589,12 @@ class LiveApplication:
                 self._unowned_conditionals,
                 self._listed_external_orders,
             ):
-                for key in tuple(cache):
-                    if key[0] == symbol and key[2] == target.order_id:
+                for key, observed_order in tuple(cache.items()):
+                    if (
+                        key[0] == symbol
+                        and key[2] == target.order_id
+                        and observed_order.order_family == target.order_family
+                    ):
                         cache.pop(key)
             self._sync_external_exits()
             await audit("completed")
@@ -5735,30 +5960,41 @@ class LiveApplication:
             if increase and not admission_locked:
                 await self._increase_admission.acquire()
             try:
+                conditional_reason = (
+                    self._conditional_hold_reason(command.intent.symbol, command.intent, context)
+                    if increase and isinstance(command, SubmitOrder)
+                    else None
+                )
                 if (
                     isinstance(command, SubmitOrder)
                     and command.intent.logical_risk is StrategyRisk.INCREASE
                     and (
                         not allow_increase
                         or command.intent.symbol in self._position_mismatch_symbols
-                        or self._held_by_unowned_conditional(command.intent.symbol)
+                        or conditional_reason is not None
                     )
                 ):
                     self._suppressed += 1
-                    logger.warning(
-                        "strategy %s: not submitting exposure-increasing order %s while "
-                        "account or order ownership reconciliation is incomplete",
-                        strategy.strategy_id,
-                        command.intent.client_order_id,
-                    )
-                    _note_held(
-                        strategy,
-                        command,
+                    reason = (
                         "account_not_reconciled"
                         if not allow_increase
                         else "position_mismatch"
                         if command.intent.symbol in self._position_mismatch_symbols
-                        else "unowned_conditional_order",
+                        else conditional_reason or "unowned_conditional_order"
+                    )
+                    logger.warning(
+                        "strategy %s: not submitting exposure-increasing order %s while "
+                        "account or order ownership reconciliation is incomplete; "
+                        "symbol=%s reason=%s",
+                        strategy.strategy_id,
+                        command.intent.client_order_id,
+                        command.intent.symbol,
+                        reason,
+                    )
+                    _note_held(
+                        strategy,
+                        command,
+                        reason,
                     )
                     await self._discard_unsent_grid_attempt(context, command)
                     continue
@@ -6254,16 +6490,27 @@ class LiveApplication:
                 return False
         enabled = self._composition.gate.orders_enabled
         if isinstance(command, SubmitOrder):
+            conditional_reason = (
+                self._conditional_hold_reason(command.intent.symbol, command.intent)
+                if command.intent.logical_risk is StrategyRisk.INCREASE
+                else None
+            )
             if command.intent.logical_risk is StrategyRisk.INCREASE and (
                 not self._exposure_ready
                 or command.intent.symbol in self._position_mismatch_symbols
-                or self._held_by_unowned_conditional(command.intent.symbol)
+                or conditional_reason is not None
             ):
                 self._suppressed += 1
                 logger.warning(
                     "not submitting exposure-increasing order %s while account or order "
-                    "ownership reconciliation is incomplete",
+                    "ownership reconciliation is incomplete; symbol=%s reason=%s",
                     command.intent.client_order_id,
+                    command.intent.symbol,
+                    "account_not_reconciled"
+                    if not self._exposure_ready
+                    else "position_mismatch"
+                    if command.intent.symbol in self._position_mismatch_symbols
+                    else conditional_reason,
                 )
                 return False
             if not enabled:
@@ -6296,6 +6543,7 @@ class LiveApplication:
                         intent = command.intent
                     if not await self._submit_account_order(coordinator, intent):
                         return False
+                    await self._remember_manual_protection_admission(intent.symbol)
             else:
                 admission = self._decrease_admission
                 if admission is not None and command.intent.logical_risk is StrategyRisk.DECREASE:
@@ -6533,6 +6781,7 @@ _MANUAL_CONTRACTS = {LINEAR_PERPETUAL_ID: "perpetual", STOCK_TICKER_ID: "spot"}
 #: Store keys naming each instrument only the operator has traded, so its alias
 #: is bound again before a restarted run reads the account or recovers orders.
 _MANUAL_INSTRUMENT_PREFIX = "manual_instrument:"
+_MANUAL_PROTECTION_ADMISSION_PREFIX = "manual_protection_admission:"
 
 
 def _note_held(strategy: Any, command: OrderCommand, reason: str) -> None:

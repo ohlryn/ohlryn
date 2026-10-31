@@ -269,6 +269,14 @@ def _algo_order_status(value: object, filled: float, original: float) -> OrderSt
     return OrderStatus.PENDING
 
 
+def _optional_bool(value: object) -> bool | None:
+    if value is True or value == "true":
+        return True
+    if value is False or value == "false":
+        return False
+    return None
+
+
 def _parse_algo_order(row: Mapping[str, Any]) -> ExchangeOrder:
     """Read the conditional-order shape used by Binance's algo endpoints."""
 
@@ -285,6 +293,7 @@ def _parse_algo_order(row: Mapping[str, Any]) -> ExchangeOrder:
         type=OrderType(str(row.get("orderType", "STOP_MARKET"))),
         side=OrderSide(str(row.get("side", "BUY"))),
         position_side=ExchangePositionSide(row.get("positionSide") or "BOTH"),
+        position_side_known=row.get("positionSide") in {"BOTH", "LONG", "SHORT"},
         price=_float_field(row, "triggerPrice", _float_field(row, "price")),
         avg_price=average,
         orig_qty=original,
@@ -299,6 +308,8 @@ def _parse_algo_order(row: Mapping[str, Any]) -> ExchangeOrder:
         order_family="algo",
         actual_order_id=str(row.get("actualOrderId") or ""),
         close_position=row.get("closePosition") in (True, "true"),
+        close_position_known=_optional_bool(row.get("closePosition")) is not None,
+        reduce_only=_optional_bool(row.get("reduceOnly")),
         conditional_triggered=str(row.get("algoStatus")) in {"TRIGGERING", "TRIGGERED", "FINISHED"},
     )
 
@@ -1322,6 +1333,10 @@ class BinanceFuturesClient(IExchange):
             created_by="LIQUIDATION" if liquidation else "",
             side=OrderSide(order["side"]),
             position_side=ExchangePositionSide(order.get("positionSide") or "BOTH"),
+            position_side_known=order.get("positionSide") in {"BOTH", "LONG", "SHORT"},
+            reduce_only=_optional_bool(order.get("reduceOnly")),
+            close_position=order.get("closePosition") in (True, "true"),
+            close_position_known=_optional_bool(order.get("closePosition")) is not None,
             price=_float_field(order, "price"),
             avg_price=avg_price,
             orig_qty=_float_field(order, "origQty"),

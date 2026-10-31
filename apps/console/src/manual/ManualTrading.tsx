@@ -5,11 +5,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
 import { useBotStore } from '../store/botStore';
-import type { ManualExitLevel, ManualHolding, ManualOrder } from '../types';
+import type { AccountOrderObservation, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
+import { CancelOrderDialog, type CancelReview } from './CancelOrderDialog';
+import { getErrorMessage } from '../utils/errors';
 import {
     adoptResidual,
     cancelManualOrder,
     cancelVenueExit,
+    cancelAccountOrder,
     releaseManual,
     removeManualExit,
     searchManualInstruments,
@@ -55,6 +58,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
     const [levelEdit, setLevelEdit] = useState<LevelEdit | null>(null);
     const [tab, setTab] = useState<ManualTab>('positions');
     const confirm = useConfirm();
+    const [cancelReview, setCancelReview] = useState<CancelReview | null>(null);
     const toast = useToast();
     // Opened directly, nothing has read the bots yet: the navbar's status and
     // review mark come from that read.
@@ -287,20 +291,44 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
         );
     };
 
+    const cancelAttempt = async (action: () => Promise<unknown>): Promise<string | null> => {
+        try { await action(); return null; }
+        catch (error) { return getErrorMessage(error, 'Cancellation failed.'); }
+        finally { await data.refresh(); }
+    };
     const cancelExit = (target: ManualHolding, level: ManualExitLevel) => {
-        confirm.ask(
-            <>Cancel {target.instrument_id} {level.role.toUpperCase()} at {fmt(level.price, precision(target.instrument_id))}{level.source === 'venue' ? ` · venue order ${level.venue_order_id}` : ''}?</>,
-            () => {
+        setCancelReview({key: level.exit_id, instrument: target.instrument_id,
+            type: `${level.role.toUpperCase()} ${level.kind}`, side: target.side === 'long' ? 'sell' : 'buy',
+            quantity: level.quantity ?? (level.source === 'venue' ? null : target.amount), price: level.price,
+            identity: level.venue_order_id ?? level.client_order_id ?? level.exit_id, label: `Cancel ${level.role.toUpperCase()}`,
+            confirm: async () => {
                 const current = live.current.section?.holdings.find(item=>item.instrument_id===target.instrument_id);
-                if (current?.position_id !== target.position_id || !current.exits.some(item => item.exit_id === level.exit_id && item.client_order_id === level.client_order_id && item.venue_order_id === level.venue_order_id)) {
-                    toast.show('The position or order changed. Choose it again.', [], 'bad'); return;
+                if (current?.position_id !== target.position_id || !current.exits.some(item => item.exit_id === level.exit_id && item.client_order_id === level.client_order_id && item.venue_order_id === level.venue_order_id && item.price === level.price && item.quantity === level.quantity && item.cancel_fingerprint === level.cancel_fingerprint)) {
+                    return 'The position or order changed. Choose it again.';
                 }
-                void commands.run(`cancel-exit:${level.exit_id}`, () => level.source === 'venue'
+                return cancelAttempt(() => level.source === 'venue'
                     ? cancelVenueExit(connection, target.instrument_id, level)
                     : removeManualExit(connection, target.instrument_id, level.exit_id));
             },
-            `Cancel ${level.role.toUpperCase()}`,
-        );
+        });
+    };
+    const cancelOrder = (order: ManualOrder) => {
+        setCancelReview({key: order.client_order_id, instrument: order.instrument_id, type: order.order_type,
+            side: order.side, quantity: order.amount - order.filled, price: order.price,
+            identity: order.client_order_id, label: 'Confirm cancellation', confirm: async () => {
+                const current = live.current.section?.orders?.find(row => row.client_order_id === order.client_order_id && row.instrument_id === order.instrument_id);
+                if (!current || JSON.stringify(current) !== JSON.stringify(order)) return 'The order changed. Refresh and review it again.';
+                return cancelAttempt(() => cancelManualOrder(connection, order.client_order_id));
+            }});
+    };
+    const cancelExternal = (order: AccountOrderObservation) => {
+        setCancelReview({key: `${order.order_family}:${order.venue_order_id}`, instrument: order.instrument_id,
+            type: order.order_type, side: order.side, quantity: order.close_position ? null : order.quantity - order.filled_quantity,
+            price: order.price > 0 ? order.price : null, identity: `${order.order_family} #${order.venue_order_id}`, label: 'Confirm cancellation', confirm: async () => {
+                const current = live.current.section?.account_orders?.find(row => row.instrument_id === order.instrument_id && row.order_family === order.order_family && row.venue_order_id === order.venue_order_id);
+                if (!current || current.cancel_fingerprint !== order.cancel_fingerprint) return 'The order changed. Refresh and review it again.';
+                return cancelAttempt(() => cancelAccountOrder(connection, order));
+            }});
     };
     const closeFromChart = () => {
         if (!holding) return;
@@ -346,7 +374,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                 selected={instrument}
                 onSelect={select}
                 onWatch={(symbol, watch) => { void commands.run(`watch:${symbol}`, () => watchInstrument(connection, symbol, watch)); }}
-                onCancelOrder={id => { void commands.run(`cancel:${id}`, () => cancelManualOrder(connection, id)); }}
+                onCancelOrder={id => { const order = live.current.section?.orders?.find(row => row.client_order_id === id); if (order) cancelOrder(order); }}
+                onCancelExternal={cancelExternal}
                 onReview={() => setTab('review')}
             />
             <div className="flex-1 flex flex-col min-w-0 min-h-0">
@@ -444,7 +473,8 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
                     onRelease={h => commands.attempt(`release:${h.instrument_id}`, () => releaseManual(connection, h.instrument_id))}
                     onSaveLevels={saveLevels}
                     onCancelExit={cancelExit}
-                    onCancelOrder={order => { void commands.run(`cancel:${order.client_order_id}`, () => cancelManualOrder(connection, order.client_order_id)); }}
+                    onCancelOrder={cancelOrder}
+                    onCancelExternal={cancelExternal}
                     onAdopt={(symbol, residual) => confirm.ask(
                         <>Record {symbol} {signed(residual)} as your manual position? No order is sent.</>,
                         () => { void commands.run(`adopt:${symbol}`, () => adoptResidual(connection, symbol, residual)).then(ok => { if (ok) setTab('positions'); }); },
@@ -474,6 +504,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
             />
             {confirm.element}
             {levelEdit && <ExitLevelDialog edit={levelEdit} quantity={levelEdit.target.kind === 'position' ? holding?.amount ?? 0 : figures(ticket, quote?.price ?? null, available).quantity} precision={precision(instrument)} estimate={estimateLevel} currency={venue.unit} onSave={saveLevel} onClose={() => setLevelEdit(null)} />}
+            {cancelReview && <CancelOrderDialog key={cancelReview.key} target={cancelReview} onClose={() => setCancelReview(null)} />}
             <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'cancel-exit:', 'close:', 'watch:', 'level:')} onDismiss={commands.clear} />
         </div>
     );

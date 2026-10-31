@@ -14,6 +14,7 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from _execution_doubles import exchange_order
@@ -23,9 +24,16 @@ from test_live_runner import _enabled_config
 
 from ohlryn.application.live.composition import compose_live_run
 from ohlryn.application.live.config import load_live_run_config
-from ohlryn.application.live.handler import CancelOrder
+from ohlryn.application.live.handler import CancelOrder, SubmitOrder
 from ohlryn.application.live.runner import LiveApplication
-from ohlryn.live import InstrumentSymbols, OrderStatus, SystemClock
+from ohlryn.live import (
+    InstrumentSymbols,
+    OrderIntent,
+    OrderSide,
+    OrderStatus,
+    StrategyRisk,
+    SystemClock,
+)
 from ohlryn.live._order_identity import new_grid_order_id
 from ohlryn.models.trade import OrderType
 
@@ -94,6 +102,179 @@ async def test_a_complete_read_without_the_conditional_order_lets_entries_throug
     await run.tick()
 
     assert len(_entries(run)) == 1
+
+
+async def test_verified_bounded_manual_tp_allows_strategy_entry_without_cancelling_tp(
+    tmp_path, monkeypatch, demo_credentials
+):
+    run = _Run(tmp_path, monkeypatch, defer_fills=False)
+    await run.ledger.adopt(PAIR, 1, price=100, at=run.now, client_order_id="manual")
+    run.app._live_context = run.context()
+    await run.driver.start(run.context())
+    tp = replace(
+        _unowned(run, OrderType.TAKE_PROFIT_MARKET),
+        side=OrderSide.SELL,
+        orig_qty=0.1,
+        exec_qty=0,
+        reduce_only=True,
+        close_position_known=True,
+        position_side_known=True,
+    )
+    run.app._remember_external_orders(run.coordinator, [tp])
+    run.app._external_account_orders[(PAIR, tp.order_family, tp.order_id)] = {
+        "owner": "manual",
+        "origin": "venue_external",
+        "identity_complete": True,
+        "client_order_id": tp.client_order_id,
+    }
+    await run.tick()
+    assert len(_entries(run)) == 1
+    assert run.app._held_by_unowned_conditional(PAIR)
+    assert run.ledger.position(PAIR, "manual").current_amount == 1
+
+
+async def test_a_permitted_manual_protector_is_rechecked_after_a_manual_fill_once(
+    tmp_path, monkeypatch, demo_credentials
+):
+    """A Manual reduction after an exception entry must alarm before the TP can flip it."""
+
+    run = _Run(tmp_path, monkeypatch, defer_fills=False)
+    notifier = SimpleNamespace(notify=AsyncMock())
+    run.app._state_notifier = notifier
+    run.ledger.on_manual_change = run.app._manual_holding_changed
+    await run.ledger.adopt(PAIR, 1, price=100, at=run.now, client_order_id="manual")
+    run.app._live_context = run.context()
+    await run.driver.start(run.context())
+    tp = replace(
+        _unowned(run, OrderType.TAKE_PROFIT_MARKET),
+        side=OrderSide.SELL,
+        orig_qty=1,
+        exec_qty=0,
+        reduce_only=True,
+        close_position_known=True,
+        position_side_known=True,
+    )
+    run.app._remember_external_orders(run.coordinator, [tp])
+    run.app._external_account_orders[(PAIR, tp.order_family, tp.order_id)] = {
+        "owner": "manual",
+        "origin": "venue_external",
+        "identity_complete": True,
+        "client_order_id": tp.client_order_id,
+    }
+
+    await run.tick()
+    assert len(_entries(run)) == 1
+    await run.app._scheduler.run_due(run.now)
+    notifier.notify.assert_not_awaited()
+
+    await run.ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="manual",
+        side=OrderSide.SELL,
+        quantity=0.8,
+        price=100,
+        at=run.now,
+        order_id="manual-reduce",
+        client_order_id="manual-reduce",
+        order_type=OrderType.MARKET,
+    )
+    await run.app._scheduler.run_due(run.now)
+
+    notifier.notify.assert_awaited_once()
+    _level, message = notifier.notify.await_args.args
+    assert PAIR in message and "manual_protection_quantity_exceeds_holding" in message
+    assert "not changed" in message
+
+    blocked = await run.app._route(
+        run.coordinator,
+        run.safety,
+        SubmitOrder(
+            OrderIntent(
+                client_order_id="blocked-after-manual-reduce",
+                symbol=PAIR,
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                amount=0.1,
+                strategy_id=STRATEGY_ID,
+                logical_risk=StrategyRisk.INCREASE,
+            )
+        ),
+        run.now,
+    )
+    assert blocked is False
+
+    await run.ledger.apply_fill(
+        pair=PAIR,
+        strategy_id="manual",
+        side=OrderSide.SELL,
+        quantity=0.1,
+        price=100,
+        at=run.now,
+        order_id="manual-reduce-again",
+        client_order_id="manual-reduce-again",
+        order_type=OrderType.MARKET,
+    )
+    await run.app._scheduler.run_due(run.now)
+    notifier.notify.assert_awaited_once()
+
+
+async def test_an_account_audit_rechecks_a_permitted_manual_protector_once(
+    tmp_path, monkeypatch, demo_credentials
+):
+    run = _Run(tmp_path, monkeypatch, defer_fills=False)
+    notifier = SimpleNamespace(notify=AsyncMock())
+    run.app._state_notifier = notifier
+    await run.ledger.adopt(PAIR, 1, price=100, at=run.now, client_order_id="manual")
+    run.app._live_context = run.context()
+    tp = replace(
+        _unowned(run, OrderType.TAKE_PROFIT_MARKET),
+        side=OrderSide.SELL,
+        orig_qty=0.1,
+        exec_qty=0,
+        reduce_only=True,
+        close_position_known=True,
+        position_side_known=True,
+    )
+    run.app._remember_external_orders(run.coordinator, [tp])
+    run.app._external_account_orders[(PAIR, tp.order_family, tp.order_id)] = {
+        "owner": "manual",
+        "origin": "venue_external",
+        "identity_complete": True,
+        "client_order_id": tp.client_order_id,
+    }
+    admitted = await run.app._route(
+        run.coordinator,
+        run.safety,
+        SubmitOrder(
+            OrderIntent(
+                client_order_id="entry-before-protection-growth",
+                symbol=PAIR,
+                side=OrderSide.BUY,
+                order_type=OrderType.MARKET,
+                amount=0.1,
+                strategy_id=STRATEGY_ID,
+                logical_risk=StrategyRisk.INCREASE,
+            )
+        ),
+        run.now,
+    )
+    assert admitted is True
+    expanded = replace(tp, orig_qty=1.2)
+
+    async def open_orders(*_args, **_kwargs):
+        return [expanded]
+
+    monkeypatch.setattr(run.venue, "get_open_orders", open_orders)
+    monkeypatch.setattr(run.app, "_reconcile_positions", AsyncMock())
+    await run.app._observe_account(run.coordinator, run.ledger)
+    await run.app._observe_account(run.coordinator, run.ledger)
+
+    alerts = [
+        call.args[1]
+        for call in notifier.notify.await_args_list
+        if "manual_protection_quantity_exceeds_holding" in call.args[1]
+    ]
+    assert len(alerts) == 1, notifier.notify.await_args_list
 
 
 @pytest.mark.parametrize("strict_answer", ["still-listed", "gone", "fails"])

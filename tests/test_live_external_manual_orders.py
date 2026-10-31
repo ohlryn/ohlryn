@@ -78,9 +78,124 @@ async def test_round_trip_is_recorded_even_when_account_net_already_matches(tmp_
             100,
         )
         assert [f["provenance"]["origin"] for f in page["fills"]] == ["venue_external"] * 2
+        assert [f["provenance"]["origin_detail"] for f in page["fills"]] == ["binance_app_web"] * 2
 
         assert ledger.strategy_net(PAIR) == 1
         assert ledger.net(PAIR) == 1
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("client_order_id", "created_by", "expected"),
+    [
+        ("web_order", "", "binance_app_web"),
+        ("ios_order", "", "binance_app_ios"),
+        ("android_order", "", "binance_app_android"),
+        ("api_order", "", "api_other"),
+        ("opaque_order", "CreateByUser", "bybit_create_by_user"),
+        ("opaque_order", "", "unknown"),
+    ],
+)
+async def test_origin_detail_is_informational_and_does_not_change_external_manual_ownership(
+    tmp_path, client_order_id, created_by, expected
+):
+    from ohlryn.application.live.external_manual_orders import observe_account_order
+
+    order = replace(
+        external_order("origin", OrderSide.BUY, 0.2, 100, NOW),
+        client_order_id=client_order_id,
+        created_by=created_by,
+    )
+    store, ledger, _, coordinator, _, _, _, _ = await _manual_setup(tmp_path, [_venue_long(1)])
+    try:
+        row = await observe_account_order(
+            store, ledger, coordinator, order, PAIR, path="rest", identity_complete=True
+        )
+        assert row["origin_detail"] == expected
+        assert (row["origin"], row["owner"]) == ("venue_external", MANUAL_OWNER)
+    finally:
+        store.close()
+
+
+async def test_external_full_close_that_reverses_manual_share_alerts_once_without_ordering(
+    tmp_path,
+):
+    sold = external_order("app-full-close", OrderSide.SELL, 2, 100, NOW + timedelta(minutes=1))
+    store, ledger, _, coordinator, context, _, _, app = await _manual_setup(
+        tmp_path, [_venue_long(0)]
+    )
+    await ledger.adopt(PAIR, 1, price=100, at=context.now, client_order_id="manual-long")
+    app._trade_store = store
+    venue = app._composition.venue
+    venue.get_account_order_history = AsyncMock(
+        return_value=SimpleNamespace(orders=(sold,), executions=(execution(sold, "1"),))
+    )
+    try:
+        await app._collect_external_manual(coordinator, ledger, [_venue_long(0)], [])
+        await app._collect_external_manual(coordinator, ledger, [_venue_long(0)], [])
+
+        manual = ledger.position(PAIR, MANUAL_OWNER)
+        assert (await store.external_manual_fill(PAIR, "1"))["state"] == "applied"
+        assert manual is not None and manual.current_amount == pytest.approx(1)
+        assert manual.side.name == "SHORT"
+        alerts = [
+            message
+            for level, message in app._state_notifier.sent
+            if level == "warning" and "Manual share crossed through zero" in message
+        ]
+        assert len(alerts) == 1
+        assert "strategy holdings 1" in alerts[0]
+        await ledger.attribute_external(
+            PAIR,
+            order_id="app-close-short",
+            side=OrderSide.BUY,
+            cumulative_quantity=1,
+            cumulative_quote=100,
+            at=NOW + timedelta(minutes=2),
+        )
+        await app._observe_manual_share_reversal(PAIR, -1, ledger)
+        await ledger.adopt(
+            PAIR, 1, price=100, at=NOW + timedelta(minutes=3), client_order_id="manual-long-2"
+        )
+        await ledger.attribute_external(
+            PAIR,
+            order_id="app-full-close-again",
+            side=OrderSide.SELL,
+            cumulative_quantity=2,
+            cumulative_quote=200,
+            at=NOW + timedelta(minutes=4),
+        )
+        await app._observe_manual_share_reversal(PAIR, 1, ledger)
+        assert (
+            sum(
+                "Manual share crossed through zero" in message
+                for _level, message in app._state_notifier.sent
+            )
+            == 2
+        )
+    finally:
+        store.close()
+
+
+async def test_external_close_of_only_the_manual_share_does_not_alert(tmp_path):
+    sold = external_order("app-manual-close", OrderSide.SELL, 1, 100, NOW + timedelta(minutes=1))
+    store, ledger, _, coordinator, context, _, _, app = await _manual_setup(
+        tmp_path, [_venue_long(1)]
+    )
+    await ledger.adopt(PAIR, 1, price=100, at=context.now, client_order_id="manual-long")
+    app._trade_store = store
+    venue = app._composition.venue
+    venue.get_account_order_history = AsyncMock(
+        return_value=SimpleNamespace(orders=(sold,), executions=(execution(sold, "1"),))
+    )
+    try:
+        await app._collect_external_manual(coordinator, ledger, [_venue_long(1)], [])
+        assert ledger.position(PAIR, MANUAL_OWNER) is None
+        assert not any(
+            "Manual share crossed through zero" in message
+            for _level, message in app._state_notifier.sent
+        )
     finally:
         store.close()
 
