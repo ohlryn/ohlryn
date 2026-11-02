@@ -2803,10 +2803,75 @@ async def test_remaining_target_is_funded_at_the_limit_before_any_open_is_sent()
     run.venue.margin_ceiling = 1803
     await run.tick()
 
+    for _ in range(5):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert state["amounts"] == dict.fromkeys(PAIRS[:2], 8)
+    assert [c.amount for c in run.commands] == [8, 8]
+    assert sum(c.amount * 100.5 for c in run.commands) <= 1803
+
+
+async def test_funding_resize_preserves_existing_shares_and_scales_only_missing_buys():
+    run = limit_run(LimitOnlyVenue())
+    run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
+    await run.seed(PAIRS[0], 5)
+    await run.start()
+    await run.tick()
+    assert run.driver._portfolio.state["amounts"] == dict.fromkeys(PAIRS[:2], 9)
+    # 703 free after the five held shares. Only the missing 4 + 9 shares
+    # are scaled, then floored independently to 2 + 4, never selling the five.
+    run.venue.margin_ceiling = 1203
+    for _ in range(8):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert state["amounts"] == {PAIRS[0]: 7, PAIRS[1]: 4}
+    assert [(c.side, c.amount) for c in run.commands] == [(OrderSide.BUY, 4), (OrderSide.BUY, 2)]
+    assert sum(c.amount * 100.5 for c in run.commands) <= 703
+
+
+async def test_funding_below_one_share_leaves_the_whole_target_retryable():
+    run = limit_run(LimitOnlyVenue())
+    await run.start()
+    await run.tick()
+    before = dict(run.driver._portfolio.state["amounts"])
+    run.venue.margin_ceiling = 0.5
+    await run.tick()
     state = run.driver._portfolio.state
     assert state["status"] == "INCOMPLETE"
-    assert state["reason"] == "fresh margin cannot fund remaining target"
+    assert "below exchange minimum" in state["reason"]
+    assert state["amounts"] == before
+    assert "funding_adjustment" not in state
     assert run.commands == []
+
+
+async def test_resting_buys_are_settled_before_any_funding_resize():
+    run = limit_run(LimitOnlyVenue(0, 0))
+    await run.start()
+    await ticks_until_orders(run, 2)
+    before = dict(run.driver._portfolio.state["amounts"])
+    run.venue.margin_ceiling = 0
+    for _ in range(3):
+        await run.tick()
+    assert run.driver._portfolio.state["amounts"] == before
+    assert "funding_adjustment" not in run.driver._portfolio.state
+    assert len(run.commands) == 2
+
+
+async def test_funding_resize_also_replans_a_withdrawn_open_without_repeating_fills():
+    run = limit_run(LimitOnlyVenue(0, 0))
+    run.venue.equity = run.venue.margin_ceiling = 2001 / 0.95
+    await run.start()
+    await ticks_until_orders(run, 2)
+    assert [c.amount for c in run.commands] == [9, 9]
+    await withdraw_at_deadline(run)
+    run.venue.margin_ceiling = 1700
+    for _ in range(10):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.driver._portfolio.state["amounts"] == dict.fromkeys(PAIRS[:2], 8)
+    assert [c.amount for c in run.commands] == [9, 9, 8, 8]
 
 
 async def test_a_quote_whose_acknowledgement_was_lost_is_never_placed_twice():

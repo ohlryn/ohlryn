@@ -1105,6 +1105,122 @@ async def test_balance_values_holdings_at_valuation_not_at_purchase_amount() -> 
     assert balance.total_equity == 7000.0
 
 
+async def test_balance_includes_reusable_sale_proceeds_without_adding_them_twice() -> None:
+    session = account_session()
+    session.always(
+        PSAMOUNT,
+        FakeResponse(
+            {
+                "rt_cd": "0",
+                "output": {
+                    "tr_crcy_cd": "USD",
+                    "ord_psbl_frcr_amt": "40.00",
+                    "sll_ruse_psbl_amt": "605.00",
+                    # The venue's final amount need not equal the two above.
+                    "ovrs_ord_psbl_amt": "640.00",
+                    "echm_af_ord_psbl_amt": "9000.00",
+                },
+            }
+        ),
+    )
+    connector, _ = await initialized_client(session)
+
+    balance = (await connector.get_balance())["USD"]
+
+    assert balance.free == 640.0
+    # Held shares (5,000) plus only the unfilled part of a buy (2 * 500).
+    assert balance.used == 6000.0
+    assert balance.total_equity == 6640.0
+    assert balance.total == 5640.0
+    assert balance.unrealized_pnl == 1000.0
+
+
+@pytest.mark.parametrize("environment", [KisEnvironment.REAL, KisEnvironment.DEMO])
+@pytest.mark.parametrize("cash,proceeds,available", [(80, 0, 80), (30, 605, 630), (80, 0, 0)])
+async def test_cash_only_balance_uses_final_buying_power_in_real_and_demo(
+    environment, cash, proceeds, available
+) -> None:
+    session = FakeKisSession()
+    session.always(BALANCE, FakeResponse({"rt_cd": "0", "output1": []}))
+    session.always(OPEN_ORDERS, FakeResponse({"rt_cd": "0", "output": []}))
+    session.always(
+        PSAMOUNT,
+        FakeResponse(
+            {
+                "rt_cd": "0",
+                "output": {
+                    "ord_psbl_frcr_amt": str(cash),
+                    "sll_ruse_psbl_amt": str(proceeds),
+                    "ovrs_ord_psbl_amt": str(available),
+                },
+            }
+        ),
+    )
+    connector, _ = await initialized_client(session, environment=environment)
+
+    balance = (await connector.get_balance())["USD"]
+
+    assert balance.free == balance.total == balance.total_equity == available
+    assert balance.used == balance.unrealized_pnl == 0
+    (request,) = [r for r in session.requests if r["path"] == PSAMOUNT]
+    assert request["headers"]["tr_id"] == (
+        "TTTS3007R" if environment is KisEnvironment.REAL else "VTTS3007R"
+    )
+
+
+@pytest.mark.parametrize("value", [None, "", "garbled", "NaN", "inf", "-inf", "-1"])
+async def test_invalid_final_buying_power_refuses_instead_of_falling_back_to_cash(value) -> None:
+    payload = load("kis-psamount.json")
+    payload["output"]["ovrs_ord_psbl_amt"] = value
+    session = account_session()
+    session.always(PSAMOUNT, FakeResponse(payload))
+    connector, _ = await initialized_client(session)
+
+    with pytest.raises(ValueError, match="ovrs_ord_psbl_amt"):
+        await connector.get_balance()
+
+
+@pytest.mark.parametrize("output", [{"ord_psbl_frcr_amt": "1000"}, {}, [], None])
+async def test_missing_final_buying_power_is_not_an_empty_account(output) -> None:
+    session = account_session()
+    session.always(PSAMOUNT, FakeResponse({"rt_cd": "0", "output": output}))
+    connector, _ = await initialized_client(session)
+
+    with pytest.raises(ValueError, match="ovrs_ord_psbl_amt"):
+        await connector.get_balance()
+
+
+async def test_balance_does_not_require_unused_buying_power_fields() -> None:
+    session = account_session()
+    session.always(PSAMOUNT, FakeResponse({"rt_cd": "0", "output": {"ovrs_ord_psbl_amt": "640"}}))
+    connector, _ = await initialized_client(session)
+
+    assert (await connector.get_balance())["USD"].free == 640
+
+
+@pytest.mark.parametrize("retry", [False, True])
+async def test_buying_power_read_preserves_rate_limit_retry_choice(retry) -> None:
+    session = account_session()
+    session.queue(PSAMOUNT, refusal("EGW00201"), FakeResponse(load("kis-psamount.json")))
+    connector, _ = await initialized_client(session)
+
+    if retry:
+        assert (await connector.get_balance())["USD"].free == 1000
+    else:
+        with pytest.raises(KisRateLimited):
+            await connector.get_balance(retry_rate_limit=False)
+    assert len([r for r in session.requests if r["path"] == PSAMOUNT]) == (2 if retry else 1)
+
+
+async def test_buying_power_api_refusal_is_preserved() -> None:
+    session = account_session()
+    session.queue(PSAMOUNT, refusal("APBK9999"))
+    connector, _ = await initialized_client(session)
+
+    with pytest.raises(KisAPIError, match="APBK9999"):
+        await connector.get_balance()
+
+
 async def test_a_missing_balance_quantity_raises_instead_of_reporting_a_flat_account() -> None:
     payload = copy.deepcopy(load("kis-balance.json"))
     del payload["output1"][0]["ovrs_cblc_qty"]

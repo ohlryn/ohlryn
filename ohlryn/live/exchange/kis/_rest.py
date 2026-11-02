@@ -36,6 +36,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -1109,7 +1110,13 @@ class KisUsStockClient(IExchange):
             retry_rate_limit=retry_rate_limit,
         )
         buying_power = _rows(data, "output")
-        cash = _float(buying_power[0].get("ord_psbl_frcr_amt")) if buying_power else 0.0
+        # KIS's final overseas buying power includes reusable sale proceeds.
+        # ord_psbl_frcr_amt alone omits them; adding sll_ruse_psbl_amt ourselves
+        # need not equal the venue's final amount. The post-conversion amount
+        # (echm_af_ord_psbl_amt) would also include unconverted currency.
+        cash = _optional_float(buying_power[0].get("ovrs_ord_psbl_amt")) if buying_power else None
+        if cash is None or not math.isfinite(cash) or cash < 0:
+            raise ValueError("KIS buying power carries no usable ovrs_ord_psbl_amt")
 
         committed = holdings_value + reserved
         return {

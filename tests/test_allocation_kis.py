@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -27,6 +28,19 @@ from ohlryn.live import (
 from ohlryn.models.trade import OrderType
 
 _FINGERPRINT = "a" * 64
+ALLOCATION_NOW = datetime(2026, 11, 3, 12, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def allocation_clock(monkeypatch):
+    """Keep orchestration tests on one date, including a weekend calendar month-end."""
+
+    class FixedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return ALLOCATION_NOW.astimezone(tz) if tz else ALLOCATION_NOW.replace(tzinfo=None)
+
+    monkeypatch.setattr("ohlryn.application.allocation.session.datetime", FixedDateTime)
 
 
 def _position(symbol: str, quantity: float, price: float) -> ExchangePosition:
@@ -399,20 +413,20 @@ class FakeConnector(FakeReadClient):
 
     async def fetch_ohlcv(self, symbol, timeframe, limit=1000, since=None):
         self.calls.append("fetch_ohlcv")
-        return _frames_reaching_today((symbol,))[symbol]
+        return _allocation_frames((symbol,))[symbol]
 
     async def get_current_price(self, symbol: str) -> float:
         self.calls.append("get_current_price")
         return 100.0
 
 
-def _frames_reaching_today(symbols: tuple[str, ...]):
-    """오늘까지 닿는 일봉. 커널은 완료된 달의 신호를 요구하고 stale 을 거절한다."""
+def _allocation_frames(symbols: tuple[str, ...]):
+    """Business-day candles through the test clock, without fabricated weekend bars."""
 
     import pandas as pd
 
-    end = pd.Timestamp.now(tz="UTC").normalize()
-    dates = pd.date_range(end - pd.Timedelta(days=799), end, freq="D", tz="UTC")
+    end = pd.Timestamp(ALLOCATION_NOW).normalize()
+    dates = pd.bdate_range(end - pd.Timedelta(days=799), end, tz="UTC")
     return {
         symbol: pd.DataFrame(
             {

@@ -801,8 +801,9 @@ class PortfolioRebalancer:
                 return ()
             # Each subsequent tick reads venue positions and balance again.
             balance, positions = await self._account(context, symbols)
-            if phase == "SYNC":
+            if phase == "SYNC" or (self.limit_orders is not None and phase in {"OPEN", "INCREASE"}):
                 required = Decimal(0)
+                remaining = {}
                 for pair in amounts:
                     missing = self._delta(
                         amounts[pair], self._held_amount(held[pair]) if pair in held else 0.0
@@ -822,12 +823,17 @@ class PortfolioRebalancer:
                             * Decimal(str(price))
                             / Decimal(str(self.leverage_for(pair)))
                         )
+                        remaining[pair] = (quantity, price)
                 if not self._net_margin_mode and required > Decimal(str(balance.free)):
-                    return await self.incomplete(
-                        context, "fresh margin cannot fund remaining target"
-                    )
-                state["phase"] = "OPEN"
-                phase = "OPEN"
+                    if self.limit_orders is None:
+                        return await self.incomplete(
+                            context, "fresh margin cannot fund remaining target"
+                        )
+                    await self._shrink_remaining(context, held, remaining, required, balance.free)
+                    amounts = state["amounts"]
+                if phase == "SYNC":
+                    state["phase"] = "OPEN"
+                    phase = "OPEN"
             if phase == "OPEN":
                 specs = [
                     (pair, w.side, amounts[pair], True)
@@ -945,6 +951,56 @@ class PortfolioRebalancer:
                 / Decimal(str(self.leverage_for(p.pair)))
             )
         return marked
+
+    async def _shrink_remaining(
+        self,
+        context: LiveContext,
+        held: dict[str, Trade],
+        remaining: dict[str, tuple[float, float]],
+        required: Decimal,
+        free: float,
+    ) -> None:
+        """Fit unsent increases to fresh funds, preserving fills and the cycle's budget.
+
+        Called only after pending orders settle, before limit increases. One scale
+        applies to the remaining notional, then each venue lot is rounded down.
+        No holding is sold to meet the smaller target and no target grows again
+        when funds recover. If an empty slot cannot meet its minimum, nothing
+        is changed and the normal INCOMPLETE path keeps it safe to retry.
+        """
+
+        assert self.state is not None
+        available = min(
+            Decimal(str(free)),
+            max(
+                Decimal(0), Decimal(str(self.state["budget"])) - await self._marked_margin(context)
+            ),
+        )
+        scale = available / required
+        amounts = dict(self.state["amounts"])
+        cost = Decimal(0)
+        for pair, (missing, price) in remaining.items():
+            raw = Decimal(str(missing)) * scale
+            value = float(raw)
+            if Decimal(str(value)) > raw:
+                value = math.nextafter(value, 0)
+            quantity = self._quantity(context, pair, value, price, allow_dust=pair in held)
+            current = self._held_amount(held[pair]) if pair in held else 0.0
+            amounts[pair] = float(Decimal(str(current)) + Decimal(str(quantity)))
+            cost += (
+                Decimal(str(quantity)) * Decimal(str(price)) / Decimal(str(self.leverage_for(pair)))
+            )
+        if cost > available:
+            raise PortfolioTargetError("resized target exceeds fresh funding")
+        self.state["funding_adjustment"] = {
+            "at": context.now.isoformat(),
+            "free": free,
+            "required": float(required),
+            "before": self.state["amounts"],
+            "after": amounts,
+        }
+        self.state["amounts"] = amounts
+        await self._save(context)
 
     async def _plan(self, context: LiveContext, specs, *, balance=None):
         assert self.state is not None

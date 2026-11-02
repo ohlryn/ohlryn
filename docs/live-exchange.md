@@ -516,6 +516,24 @@ selling — the driver marks an entry `INCREASE` and an exit `DECREASE` — so
 selling shares the account holds is unaffected, which is most of what a cash
 account does.
 
+### USD buying power and equity
+
+`get_balance().free` uses `inquire-psamount`'s `ovrs_ord_psbl_amt`, the final
+overseas orderable amount including reusable sale proceeds. Reading only
+`ord_psbl_frcr_amt` loses those proceeds after a sale. Neither adding
+`sll_ruse_psbl_amt` to it nor using the post-conversion
+`echm_af_ord_psbl_amt` replaces the venue's final answer. A missing, invalid,
+negative or non-finite final amount refuses the balance read; zero is valid.
+Unused component fields may be absent.
+
+`used` remains holdings at market value plus unfilled buy notional. Equity is
+`free + used`, and wallet `total` subtracts unrealized PnL from that equity.
+Sale proceeds are counted once, in `free`; a resting sell adds no cash reserve.
+The reads remain separate observations, with the fee and timing limitations
+described by the connector. These fields and real/demo transaction IDs were
+checked against the [official KIS sample](https://github.com/koreainvestment/open-trading-api/tree/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/overseas_stock/inquire_psamount)
+on 2026-11-02.
+
 ### What a venue declares, and where each declaration is enforced
 
 Nine declarations, and they are not all constraints. Four forbid something and

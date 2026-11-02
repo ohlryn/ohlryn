@@ -443,6 +443,20 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 
 **숏은 intent 가 실제로 숏일 때 거절합니다** — `LiveExecutionCoordinator.submit` 이고, 조립이 아닙니다. 전략의 `can_short` 기본값이 참이라 선언으로 막으면 숏을 쓰지 않는 전략까지 전부 거부됩니다. 무엇이 숏인지는 **매도로 노출을 여는가**이고(driver 가 진입에 `INCREASE`, 청산에 `DECREASE` 를 답니다), 계좌가 들고 있는 주식을 파는 것은 영향받지 않습니다 — 현금 계좌가 하는 일의 대부분이 그것입니다.
 
+### USD 주문가능금액과 자산
+
+`get_balance().free`는 `inquire-psamount`의 `ovrs_ord_psbl_amt`, 즉 재사용 가능한
+매도대금을 포함하는 최종 해외주문가능금액을 사용합니다. `ord_psbl_frcr_amt`만 읽으면
+매도 후 재사용 금액이 빠집니다. 여기에 `sll_ruse_psbl_amt`를 직접 더하거나 환전후
+금액인 `echm_af_ord_psbl_amt`를 쓰지 않습니다. 최종 금액이 누락·비수치·음수·무한대이면
+잔고 조회를 거부하며 0은 유효합니다. 사용하지 않는 구성 필드는 없어도 됩니다.
+
+`used`는 보유 주식 평가액과 미체결 매수 잔여 명목금액의 합입니다. equity는
+`free + used`, 지갑 `total`은 equity에서 미실현 손익을 뺀 값입니다. 매도대금은
+`free`에서 한 번만 반영하고 미체결 매도는 현금을 예약하지 않습니다. 조회는 여전히
+서로 다른 시점의 관측이며 커넥터가 명시한 수수료·시점 차이의 한계가 있습니다.
+필드와 실전·모의 TR은 2026-11-02에 [KIS 공식 예제](https://github.com/koreainvestment/open-trading-api/tree/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/overseas_stock/inquire_psamount)로 확인했습니다.
+
 ### 거래소가 선언하는 것과, 각각이 강제되는 자리
 
 아홉 개이고, 전부 제약인 것은 아닙니다. 넷은 금지라서 거절을 낳고, 넷은 거래소가

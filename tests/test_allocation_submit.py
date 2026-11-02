@@ -7,12 +7,13 @@ from pathlib import Path
 
 import pytest
 from test_allocation_kis import (  # noqa: F401 - 픽스처 재사용
+    ALLOCATION_NOW,
     FakeConnector,
     _dry_run_request,
     _EqualWeight,
-    _frames_reaching_today,
     _order,
     _position,
+    allocation_clock,
 )
 
 from ohlryn.allocation.models import PlanStatus
@@ -52,8 +53,6 @@ class FakeTrader(FakeConnector):
         if self._fail_at == index:
             raise self._failure
         self.placed.append((symbol, side, int(amount), float(price)))
-        from datetime import UTC, datetime
-
         return ExchangeOrder(
             order_id=f"ODNO{index}",
             client_order_id="",
@@ -68,7 +67,7 @@ class FakeTrader(FakeConnector):
             exec_qty=0.0,
             exec_quote=0.0,
             time_in_force=TimeInForce.DAY,
-            updated_at=datetime.now(UTC),
+            updated_at=ALLOCATION_NOW,
         )
 
 

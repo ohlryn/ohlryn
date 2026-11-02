@@ -69,9 +69,27 @@ Both engines obtain portfolio budgets through the existing
 unrealized PnL, weighted once) or `realized` (wallet, weighted once).
 `PortfolioStrategy` keeps `account_equity` as its default; a strategy declaring
 `realized` retains that default. Live refreshes the executor from the same fresh
-wallet/PnL observation used for margin preflight. Budget, basis and target
-quantities freeze for the cycle; a new account reading does not cause a refill.
-A basis change on the same frozen target is refused.
+wallet/PnL observation used for margin preflight. Budget and basis freeze for
+the cycle; a new account reading does not cause a refill. A basis change on
+the same frozen target is refused.
+
+Target quantities have one downward adjustment: before limit increases, after
+pending orders settle, if fresh free funds cannot cover the remaining target
+at the ladder ceiling, scale the remaining buys uniformly and round down to
+venue lots. Preserve already filled holdings and the captured budget; never
+sell holdings for this adjustment or grow the target again when funds recover.
+An empty slot that cannot meet its minimum keeps the whole adjustment
+`INCOMPLETE` and retryable. Market orders and opposing-owner net-margin plans
+retain their existing funding rules.
+
+For example, with USD 672.36 free and RWM at 14.255, a saved 47-share target
+costs 673.3314 at the 50 bps ceiling rounded to four decimals. It is reduced to
+46 shares and execution continues, even though the first quote could fund 47.
+The reduced quantities and `funding_adjustment` (time, free funds, previous
+required cost and before/after quantities) are checkpointed before any new
+order is returned. A restart keeps that target without repeating filled closes
+or refilling the removed share. The same rule covers a settled OPEN/INCREASE
+phase after a withdrawn quote, including targets saved by an older engine.
 
 Same-direction ownership keeps uniform margin scaling. With opposing virtual
 owners, preflight instead proves that the full target's CLOSE, REDUCE, OPEN and
