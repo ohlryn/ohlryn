@@ -99,7 +99,7 @@ class _Coordinator:
         self.applied: list[ExchangeOrder] = []
         self._raises = raises
 
-    async def on_exchange_update(self, update: ExchangeOrder):
+    async def on_exchange_update(self, update: ExchangeOrder, **_):
         if self._raises:
             raise RuntimeError("the coordinator refused it")
         self.applied.append(update)
@@ -1068,3 +1068,64 @@ def test_algo_event_preserves_type_and_outer_transaction_time(order_type):
     (order,) = _binance_manager().parse_order_streams(frame)
     assert order.type is OrderType(order_type)
     assert order.updated_at == datetime.fromtimestamp(1700000000, tz=UTC)
+
+
+class _FilledOnLookup(_PendingExchange):
+    async def get_order(self, **kwargs) -> ExchangeOrder:
+        return replace(
+            await self.create_order(
+                client_order_id="client-doge",
+                order_type="MARKET",
+                side="BUY",
+                price=0.2,
+                amount=1.0,
+            ),
+            order_id="1",
+            status=OrderStatus.FILLED,
+            exec_qty=1.0,
+            exec_quote=0.2,
+            avg_price=0.2,
+        )
+
+
+async def test_a_fill_says_whether_the_stream_or_the_poll_applied_it(caplog) -> None:
+    caplog.set_level("INFO")
+    pushed = await _managed_doge(OrderType.LIMIT)
+    update = replace(
+        _order("client-doge"), symbol="DOGEUSDT", order_id="1", exec_qty=1.0, exec_quote=0.2
+    )
+    await pushed.on_exchange_update(update, source="stream")
+    assert "fill applied: source=stream order=client-doge venue_order_id=1" in caplog.text
+    caplog.clear()
+    await pushed.on_exchange_update(update, source="stream")
+    assert "fill applied" not in caplog.text
+    assert "pushed fill added nothing: an earlier observation already applied it" in caplog.text
+
+    caplog.clear()
+    polled = LiveExecutionCoordinator(
+        exchange=_FilledOnLookup(),  # type: ignore[arg-type]
+        repository=MemoryRepository(),
+        event_sink=NullEventSink(),
+        instrument_symbols=_doge_symbols(),
+    )
+    await polled.submit(
+        OrderIntent(
+            client_order_id="client-doge",
+            symbol="DOGE/USDT:USDT",
+            side=OrderSide.BUY,
+            order_type=OrderType.MARKET,
+            amount=1.0,
+        )
+    )
+    await polled.tick(datetime.now(tz=UTC) + timedelta(days=1))
+    assert "fill applied: source=poll order=client-doge venue_order_id=1" in caplog.text
+    assert "source=stream" not in caplog.text
+
+
+async def test_a_pushed_fill_for_no_managed_order_is_said(caplog) -> None:
+    caplog.set_level("INFO")
+    coordinator = await _managed_doge(OrderType.LIMIT)
+    await coordinator.on_exchange_update(
+        replace(_order(""), symbol="DOGEUSDT", order_id="999"), source="stream"
+    )
+    assert "pushed fill matches no managed order: source=stream venue_order_id=999" in caplog.text

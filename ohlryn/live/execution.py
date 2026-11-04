@@ -884,14 +884,24 @@ class LiveExecutionCoordinator:
                 await self._save_and_flush()
                 raise
             self._apply_exchange_update(
-                order, self._canonical_order(acknowledgement), independent_observation=False
+                order,
+                self._canonical_order(acknowledgement),
+                independent_observation=False,
+                source="submit",
             )
             self._replay_unmatched_updates(order)
             await self._save_and_flush()
             return order.snapshot()
 
-    async def on_exchange_update(self, update: ExchangeOrder) -> ExecutionOrderSnapshot | None:
-        """Apply one REST or WebSocket observation through the cumulative watermark."""
+    async def on_exchange_update(
+        self, update: ExchangeOrder, *, source: str = "observed"
+    ) -> ExecutionOrderSnapshot | None:
+        """Apply one REST or WebSocket observation through the cumulative watermark.
+
+        ``source`` only labels the log line a fill leaves (``stream`` for a
+        venue push, ``observed`` for a lookup the caller made). It changes
+        nothing about how the update is applied.
+        """
 
         if not isinstance(update, ExchangeOrder):
             raise TypeError("live execution update requires ExchangeOrder")
@@ -934,6 +944,15 @@ class LiveExecutionCoordinator:
                 self._expire_unmatched_updates(now)
                 self._unmatched_updates.append(BufferedExchangeUpdate(now, update))
                 await self._save_and_flush()
+            if source == "stream" and float(update.exec_qty) > 0:
+                logger.info(
+                    "pushed fill matches no managed order: source=%s venue_order_id=%s "
+                    "symbol=%s buffered=%s",
+                    source,
+                    update.order_id,
+                    update.symbol,
+                    any(held.update is update for held in self._unmatched_updates),
+                )
             return None
         lock = self._pair_locks.setdefault(
             self._instrument_symbols.correlation_key(order.intent.symbol), asyncio.Lock()
@@ -942,7 +961,7 @@ class LiveExecutionCoordinator:
             order = self._find_order(update)
             if order is None:
                 return None
-            self._apply_exchange_update(order, update)
+            self._apply_exchange_update(order, update, source=source)
             self._replay_unmatched_updates(order)
             await self._save_and_flush()
             return order.snapshot()
@@ -1128,7 +1147,9 @@ class LiveExecutionCoordinator:
                     changed[client_order_id] = order.snapshot()
                     continue
 
-                self._apply_exchange_update(order, self._canonical_order(observation))
+                self._apply_exchange_update(
+                    order, self._canonical_order(observation), source="poll"
+                )
                 self._replay_unmatched_updates(order)
                 await self._save_and_flush()
                 if order.status.is_terminal:
@@ -1315,7 +1336,7 @@ class LiveExecutionCoordinator:
                 matched_order = self._find_order(observation)
                 if matched_order is None:
                     continue
-                self._apply_exchange_update(matched_order, observation)
+                self._apply_exchange_update(matched_order, observation, source="recover")
                 self._replay_unmatched_updates(matched_order)
                 await self._save_and_flush()
         return self.orders()
@@ -1381,7 +1402,7 @@ class LiveExecutionCoordinator:
                 deadline=now + (intent.timeout or self._policy.order_timeout),
             )
             self._orders[intent.client_order_id] = order
-            self._apply_exchange_update(order, observed)
+            self._apply_exchange_update(order, observed, source="adopt")
             self._replay_unmatched_updates(order)
             await self._save_and_flush()
             return order.snapshot()
@@ -1811,6 +1832,7 @@ class LiveExecutionCoordinator:
         update: ExchangeOrder,
         *,
         independent_observation: bool = True,
+        source: str = "observed",
     ) -> None:
         update_time = require_utc_datetime(update.updated_at, "exchange order updated_at")
         if independent_observation:
@@ -1875,6 +1897,25 @@ class LiveExecutionCoordinator:
                 fill_quote=max(0.0, next_quote - previous_quote),
                 occurred_at=update_time,
             )
+            logger.info(
+                "fill applied: source=%s order=%s venue_order_id=%s symbol=%s "
+                "quantity=%s cumulative=%s",
+                source,
+                order.intent.client_order_id,
+                order.order_id,
+                order.intent.symbol,
+                fill_delta,
+                order.cumulative_filled_quantity,
+            )
+        elif source == "stream" and observed_quantity > 0:
+            logger.info(
+                "pushed fill added nothing: an earlier observation already applied it: "
+                "order=%s venue_order_id=%s symbol=%s cumulative=%s",
+                order.intent.client_order_id,
+                order.order_id,
+                order.intent.symbol,
+                order.cumulative_filled_quantity,
+            )
         if order.order_id is not None and order.status in {
             ExecutionStatus.PENDING,
             ExecutionStatus.PARTIALLY_FILLED,
@@ -1900,7 +1941,7 @@ class LiveExecutionCoordinator:
             if str(buffered.update.order_id) != order.order_id
         ]
         for buffered in matching:
-            self._apply_exchange_update(order, buffered.update)
+            self._apply_exchange_update(order, buffered.update, source="buffered")
 
     def _expire_unmatched_updates(self, now: datetime) -> None:
         cutoff = now - self._policy.unmatched_update_ttl

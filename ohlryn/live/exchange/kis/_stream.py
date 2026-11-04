@@ -451,11 +451,20 @@ class KisStreamManager(BaseStreamManager):
     async def _handle_notice(self, body: str) -> None:
         fields = body.split("^")
         if len(fields) < len(_NOTICE_COLUMNS):
-            logger.debug(
-                "kis notice frame carried %d of %d fields", len(fields), len(_NOTICE_COLUMNS)
+            logger.warning(
+                "kis notice dropped: reason=short_frame fields=%d expected=%d",
+                len(fields),
+                len(_NOTICE_COLUMNS),
             )
             return
         row = dict(zip(_NOTICE_COLUMNS, fields, strict=False))
+        logger.info(
+            "kis notice received: %s cntg_yn=%s acpt_yn=%s rfus_yn=%s",
+            _notice_identity(row),
+            _flag(row, "CNTG_YN"),
+            _flag(row, "ACPT_YN"),
+            _flag(row, "RFUS_YN"),
+        )
         # Keyed by the event name the consumer registered for, because that is
         # what the dispatcher matches on -- not by the account the notice names.
         await self.subscription_manager.handle_user_data_stream_message(
@@ -610,16 +619,27 @@ class KisStreamManager(BaseStreamManager):
         """
 
         row = stream_data.data
-        if not isinstance(row, dict) or row.get("CNTG_YN") != "2":
+        if not isinstance(row, dict):
+            return []
+        if row.get("CNTG_YN") != "2":
+            logger.info("kis notice dropped: reason=not_a_fill %s", _notice_identity(row))
             return []
         if str(row.get("RFUS_YN", "")).strip() == "1":
+            logger.info("kis notice dropped: reason=refused %s", _notice_identity(row))
             return []
         quantity = _number(row.get("CNTG_QTY"))
         price = _number(row.get("CNTG_UNPR"))
         if quantity <= 0:
+            logger.warning("kis notice dropped: reason=no_fill_quantity %s", _notice_identity(row))
             return []
         ordered = _number(row.get("ODER_QTY"))
         side = _notice_side(row)
+        logger.info(
+            "kis notice parsed as a fill: %s quantity=%s price=%s",
+            _notice_identity(row),
+            quantity,
+            price,
+        )
         return [
             ExchangeOrder(
                 order_id=str(row.get("ODER_NO", "")).strip(),
@@ -781,8 +801,17 @@ class _KisStreamConsumer:
         if key not in self._handlers:
 
             async def deliver(event: StreamData) -> None:
-                if self._started and self._streams and self._owns_notice(event):
-                    await _KisSubscriptions._dispatch([callback], event)
+                reason: str | None
+                if not self._started:
+                    reason = "consumer_stopped"
+                elif not self._streams:
+                    reason = "no_notice_subscription"
+                else:
+                    reason = self._notice_rejection(event)
+                if reason is not None:
+                    self._log_rejected_notice(event, reason)
+                    return
+                await _KisSubscriptions._dispatch([callback], event)
 
             self._handlers[key] = deliver
             self._transport.add_user_stream_event_handler(event_type, deliver)
@@ -791,21 +820,48 @@ class _KisStreamConsumer:
         return self._transport.parse_mark_price_stream(stream_data)
 
     def _owns_notice(self, event: StreamData) -> bool:
-        if self._account_ids is None or not isinstance(event.data, dict):
-            return False
+        return self._notice_rejection(event) is None
+
+    def _notice_rejection(self, event: StreamData) -> str | None:
+        """Why this notice is not for the configured account, or ``None`` if it is.
+
+        The reasons are the log's vocabulary: which of them a real notice trips
+        is what says whether the wire format or the account is what differs.
+        """
+
+        if self._account_ids is None:
+            return "no_account_configured"
+        if not isinstance(event.data, dict):
+            return "payload_not_a_mapping"
         account = event.data.get("ACNT_NO")
+        if account is None:
+            return "account_missing"
         if not isinstance(account, str):
-            return False
+            return "account_not_text"
         account = account.strip()
         if len(account) == 11 and account[8] == "-":
             account = account[:8] + account[9:]
         # The official sample names ACNT_NO but does not document omission of
         # the product code. Bare CANO is ambiguous and must fall back to REST.
-        return (
-            len(account) == 10
-            and account.isascii()
-            and account.isdigit()
-            and account == "".join(self._account_ids)
+        if not (len(account) == 10 and account.isascii() and account.isdigit()):
+            return "account_format"
+        if account != "".join(self._account_ids):
+            return "account_mismatch"
+        return None
+
+    def _log_rejected_notice(self, event: StreamData, reason: str) -> None:
+        row = event.data if isinstance(event.data, dict) else {}
+        expected = "".join(self._account_ids) if self._account_ids else ""
+        # A well-formed notice for another account of the same HTS ID is
+        # ordinary; every other reason means a notice this run may have owned
+        # was left to the poll, which is what has to be visible.
+        level = logging.INFO if reason == "account_mismatch" else logging.WARNING
+        logger.log(
+            level,
+            "kis notice dropped: reason=%s %s expected_account=%s",
+            reason,
+            _notice_identity(row),
+            _mask_account(expected),
         )
 
     def parse_order_streams(self, stream_data: StreamData) -> list[ExchangeOrder]:
@@ -826,6 +882,54 @@ class _KisStreamConsumer:
             if stream.partition(":")[0] == self._transaction
         }
         return status
+
+
+def _mask_account(value: object) -> str:
+    """The last two characters of an account number, and nothing else."""
+
+    text = value.strip() if isinstance(value, str) else ""
+    return f"****{text[-2:]}" if len(text) > 2 else "<short>"
+
+
+def _account_format(value: object) -> str:
+    """The shape of an account field -- digits as ``9``, anything else as ``x``.
+
+    Enough to tell ``1234567801`` from ``12345678-01`` or a bare ``12345678``
+    without quoting any of it.
+    """
+
+    if not isinstance(value, str):
+        return f"<{type(value).__name__}>"
+    text = value.strip()[:24]
+    return "".join(
+        "9" if ch.isascii() and ch.isdigit() else "-" if ch == "-" else "x" for ch in text
+    )
+
+
+def _notice_text(row: dict[str, Any], key: str) -> str:
+    """A notice field for a log line: stripped, bounded, and printable."""
+
+    return "".join(ch for ch in str(row.get(key, "")).strip()[:32] if ch.isprintable())
+
+
+def _flag(row: dict[str, Any], key: str) -> str:
+    return _notice_text(row, key) or "<empty>"
+
+
+def _notice_identity(row: dict[str, Any]) -> str:
+    """What names a notice in a log, without the account number or HTS ID.
+
+    ``order_no`` is the venue's order number, the same one the order carries
+    when the coordinator applies it, so a single grep follows one fill from the
+    frame to the ledger.
+    """
+
+    account = row.get("ACNT_NO")
+    return (
+        f"order_no={_notice_text(row, 'ODER_NO') or '<empty>'} "
+        f"symbol={_notice_text(row, 'STCK_SHRN_ISCD') or '<empty>'} "
+        f"account={_mask_account(account)} account_format={_account_format(account)}"
+    )
 
 
 def _number(value: Any) -> float:

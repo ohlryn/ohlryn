@@ -661,3 +661,72 @@ async def test_foreign_account_same_order_id_cannot_fill_a_managed_order(monkeyp
     finally:
         await feed.close()
         await client.close()
+
+
+async def test_every_notice_leaves_a_masked_trace_from_frame_to_ledger(monkeypatch, caplog):
+    import websockets
+    from test_live_kis import _notice_body
+    from test_live_order_stream import _managed_doge
+
+    from ohlryn.application.live.streams import StreamedFills
+    from ohlryn.live import ExecutionStatus
+    from ohlryn.models.trade import OrderType
+
+    caplog.set_level(logging.INFO)
+    client, _ = await initialized_client(hts_id=Secret("fake-hts"))
+    coordinator = await _managed_doge(OrderType.LIMIT)
+    binding = client.order_stream()
+    feed = StreamedFills(binding, coordinator)
+    socket = Socket()
+
+    async def connect(endpoint):
+        return socket
+
+    monkeypatch.setattr(websockets, "connect", connect)
+    try:
+        await feed.open()
+        socket.ack("H0GSCNI0:fake-hts")
+        await until(lambda: binding.manager.connected)
+        fields = {
+            "ODER_NO": "1",
+            "STCK_SHRN_ISCD": "DOGEUSDT",
+            "CNTG_QTY": "1",
+            "ODER_QTY": "1",
+            "CNTG_UNPR": "0.2",
+        }
+        stream = client._shared_stream
+        # A well-formed notice for another account, a bare CANO, an empty
+        # field, and an acceptance that is no fill: each is dropped for its own
+        # reason, and none is dropped silently.
+        for account, reason in (
+            ("8765432101", "account_mismatch"),
+            ("12345678", "account_format"),
+            ("", "account_format"),
+        ):
+            caplog.clear()
+            await stream._handle_notice(_notice_body(ACNT_NO=account, **fields))
+            assert "kis notice received: order_no=1 symbol=DOGEUSDT" in caplog.text
+            assert f"kis notice dropped: reason={reason} order_no=1 " in caplog.text
+            assert "fill applied" not in caplog.text
+        caplog.clear()
+        await stream._handle_notice(_notice_body(CNTG_YN="1", **fields))
+        assert "kis notice dropped: reason=not_a_fill order_no=1 " in caplog.text
+        assert coordinator.get_order("client-doge").status is not ExecutionStatus.FILLED
+
+        caplog.clear()
+        await stream._handle_notice(_notice_body(**fields))
+        assert coordinator.get_order("client-doge").status is ExecutionStatus.FILLED
+        lines = [r.getMessage() for r in caplog.records if "order_no=1 " in r.getMessage()]
+        assert [line.split(":")[0] for line in lines] == [
+            "kis notice received",
+            "kis notice parsed as a fill",
+        ]
+        assert "account=****01 account_format=9999999999" in lines[0]
+        assert "fill applied: source=stream order=client-doge venue_order_id=1 " in caplog.text
+
+        # The raw account number and the HTS ID never reach a log line.
+        for secret in ("1234567801", "8765432101", "fake-hts"):
+            assert secret not in caplog.text
+    finally:
+        await feed.close()
+        await client.close()
