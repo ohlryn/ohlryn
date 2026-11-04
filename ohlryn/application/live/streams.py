@@ -279,7 +279,7 @@ class StreamedFills:
 
         await self._transition(self._before_update)
         try:
-            snapshot = await self._coordinator.on_exchange_update(observation)
+            snapshot = await self._coordinator.on_exchange_update(observation, source="stream")
         except Exception:
             logger.exception(
                 "could not apply the pushed update for order %s; polling will still see it",
