@@ -60,6 +60,7 @@ from ohlryn.live._order_identity import compact_client_order_id, compact_grid_or
 from ohlryn.models.trade import (
     OrderSpec,
     OrderType,
+    PositionEffect,
     PositionSide,
     StopLossTakeProfitContext,
     TakeProfitRequest,
@@ -1525,6 +1526,45 @@ async def test_sl_and_tp_initial_values_follow_fill_lifecycle_contexts() -> None
     assert _FillLifecycleStrategy.contexts[4:6] == [
         ("sl", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
         ("tp", StopLossTakeProfitContext.POSITION_ADJUSTMENT),
+    ]
+    assert trade.initial_stop_loss == 90.0
+    assert trade.initial_take_profit == 120.0
+
+
+async def test_an_entry_split_into_open_and_add_before_the_first_look_is_an_initial_entry() -> None:
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 100.0
+    book = _RestingBook()
+    store = MemoryTradeStore()
+    ledger = LivePositionLedger(store)
+    at = frame.index[0].to_pydatetime()
+    for quantity, offset in ((0.6, 0), (0.4, 10)):
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id=STRATEGY_ID,
+            side=OrderSide.BUY,
+            quantity=quantity,
+            price=100.0,
+            at=at + timedelta(milliseconds=offset),
+            order_id="entry",
+            client_order_id="entry",
+        )
+    driver = await _started(venue, frame, book, strategy_type=_FillLifecycleStrategy)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    _FillLifecycleStrategy.contexts = []
+
+    await driver.on_candle_close(_context(venue, book, now, ledger=ledger, store=store))
+
+    trade = ledger.position(PAIR, STRATEGY_ID)
+    assert trade is not None
+    assert [order.position_effect for order in trade.orders] == [
+        PositionEffect.OPEN,
+        PositionEffect.ADD,
+    ]
+    assert _FillLifecycleStrategy.contexts[:2] == [
+        ("sl", StopLossTakeProfitContext.INITIAL_ENTRY),
+        ("tp", StopLossTakeProfitContext.INITIAL_ENTRY),
     ]
     assert trade.initial_stop_loss == 90.0
     assert trade.initial_take_profit == 120.0

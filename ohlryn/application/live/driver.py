@@ -6129,6 +6129,12 @@ def _sl_tp_context(
     handled fill back into an initial entry or adjustment. Quantity is part of
     the token because one venue order may produce multiple cumulative fills
     under the same client id and timestamp.
+
+    The opening fill is the initial entry until a callback has handled it,
+    whatever fill came after it. One entry order a venue reports as two fills
+    is recorded as OPEN then ADD, and both can land before the first look: on
+    2026-11-15 a grid entry filled 10 ms apart that way and, the latest fill
+    being the ADD, the strategy was never told of its entry.
     """
 
     if not position.orders:
@@ -6142,8 +6148,13 @@ def _sl_tp_context(
             f"{position.current_amount:.17g}",
         )
     )
-    if position.get_custom_data(f"{callback}_fill_lifecycle") == token:
+    handled = position.get_custom_data(f"{callback}_fill_lifecycle")
+    if handled == token:
         return StopLossTakeProfitContext.UPDATE, None
+    if handled is None and any(
+        order.position_effect is PositionEffect.OPEN for order in position.orders
+    ):
+        return StopLossTakeProfitContext.INITIAL_ENTRY, token
     if latest.position_effect is PositionEffect.OPEN:
         return StopLossTakeProfitContext.INITIAL_ENTRY, token
     if latest.position_effect in {PositionEffect.ADD, PositionEffect.REDUCE}:
