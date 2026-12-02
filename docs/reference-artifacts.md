@@ -7,7 +7,7 @@ reference identity and market-data coverage and serves the result to the Console
 ## Version 2 contract
 
 The deployment declares a directory unique to its serving runtime, for example
-`data/references/redacted_7a6a475244eadee5/`. It contains `<strategy_id>.ref.json`; runtime and
+`data/references/example-runtime/`. It contains `<strategy_id>.ref.json`; runtime and
 strategy IDs must be safe single path components. The document contains:
 
 - `schema_version: 2` and `identity`, produced by

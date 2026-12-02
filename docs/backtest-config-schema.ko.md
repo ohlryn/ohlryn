@@ -43,12 +43,12 @@ config 문서 두 개입니다.
 }
 ```
 
-`redacted_5f7bfad4f8f43baf.json`:
+`example_strategy.json`:
 
 ```json
 {
   "strategy": {
-    "id": "redacted_5f7bfad4f8f43baf",
+    "id": "example_strategy",
     "instruments": ["BTC/USDT:USDT"],
     "params": {"window": 50}
   }

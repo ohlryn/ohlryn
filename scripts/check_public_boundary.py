@@ -20,13 +20,16 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
-MANIFEST = "private-name-hmac-sha256-v1.txt"
+MANIFEST = "private-name-hmac-sha256-v2.txt"
+FOLDED_DIGEST_PREFIX = "name-folded "
 EXCEPTIONS = "private-name-hmac-exceptions-v1.json"
 KEY_FILE = "OHLRYN_PRIVATE_NAME_KEY_FILE"
 KEY_SECRET = "OHLRYN_PRIVATE_NAME_HMAC_KEY"
 HEX = re.compile(r"[0-9a-f]{64}")
 TOKEN = re.compile(r"[\w-]+(?:\.[\w-]+)*")
 PART = re.compile(r"[^._-]+")
+SCRIPT_RUN = re.compile(r"[가-힣]+|(?:(?![가-힣])[\w.-])+")
+NAME_SEPARATORS = str.maketrans("", "", "_-")
 PRIVATE_MODULES = frozenset(("vector", "vector_backtester", "trading_strategies"))
 TRAILING_COMMA = re.compile(r'"(?:[^"\\]|\\.)*"|,(?=\s*[}\]])')
 JSONC = re.compile(r'"(?:[^"\\]|\\.)*"|//[^\n]*|/\*[\s\S]*?\*/')
@@ -76,43 +79,90 @@ def safe_path(path: str) -> bool:
     )
 
 
-def read_exceptions(digests: set[str]) -> set[tuple[str, str, str]]:
+def read_inventory(data: bytes) -> tuple[set[str], set[str]]:
+    text = data.decode("ascii")
+    lines = text.splitlines()
+    exact: set[str] = set()
+    folded: set[str] = set()
+    for line in lines:
+        target = folded if line.startswith(FOLDED_DIGEST_PREFIX) else exact
+        digest = line.removeprefix(FOLDED_DIGEST_PREFIX)
+        if HEX.fullmatch(digest) is None:
+            raise BoundaryError("Invalid HMAC inventory digest.")
+        target.add(digest)
+    if not exact or not folded or lines != sorted(set(lines)) or not text.endswith("\n"):
+        raise BoundaryError("The v2 HMAC inventory requires sorted exact and folded digests.")
+    return exact, folded
+
+
+def read_exceptions(
+    digests: set[str],
+    folded: set[str],
+) -> tuple[set[tuple[str, str, str]], dict[tuple[str, str], set[str]]]:
     path = Path(EXCEPTIONS)
-    if not path.exists():
-        return set()
-    rows = json.loads(path.read_bytes())
     result: set[tuple[str, str, str]] = set()
+    history: dict[tuple[str, str], set[str]] = {}
+    if not path.exists():
+        return result, history
+    rows = json.loads(path.read_bytes())
     if not isinstance(rows, list):
         raise BoundaryError("Expected an array of public-boundary exceptions.")
     for row in rows:
+        fields = {"scope", "path", "hmac", "reason"}
+        if not isinstance(row, dict) or not all(isinstance(value, str) for value in row.values()):
+            raise BoundaryError("Invalid public-boundary exception.")
+        is_history = row.get("scope") == "history"
         if (
-            not isinstance(row, dict)
-            or set(row) != {"scope", "path", "hmac", "reason"}
-            or not all(isinstance(value, str) for value in row.values())
-            or row["scope"] not in {"tree", "sdist", "wheel"}
+            set(row) != (fields | {"blob_hmac"} if is_history else fields)
             or not safe_path(row["path"])
             or any(char in row["path"] for char in "*?[]")
-            or row["hmac"] not in digests
             or not row["reason"].strip()
         ):
             raise BoundaryError("Invalid public-boundary exception.")
-        entry = (row["scope"], row["path"], row["hmac"])
-        if entry in result:
-            raise BoundaryError("Duplicate public-boundary exception.")
-        result.add(entry)
-    return result
+        if is_history:
+            if HEX.fullmatch(row["blob_hmac"]) is None or row["hmac"] not in folded:
+                raise BoundaryError(
+                    "History exceptions require a keyed blob digest and a folded name digest."
+                )
+            approved = history.setdefault((row["path"], row["blob_hmac"]), set())
+            if row["hmac"] in approved:
+                raise BoundaryError("Duplicate public-boundary exception.")
+            approved.add(row["hmac"])
+        else:
+            if row["scope"] not in {"tree", "sdist", "wheel"} or row["hmac"] not in digests:
+                raise BoundaryError("Invalid public-boundary exception.")
+            entry = (row["scope"], row["path"], row["hmac"])
+            if entry in result:
+                raise BoundaryError("Duplicate public-boundary exception.")
+            result.add(entry)
+    return result, history
+
+
+def fold_name(text: str) -> str:
+    if not text.isascii():
+        text = unicodedata.normalize("NFKC", text)
+    return text.casefold().translate(NAME_SEPARATORS)
+
+
+def name_spans(token: str) -> Iterator[tuple[int, int]]:
+    yield 0, len(token)
+    if token.isascii() and not any(separator in token for separator in "._-"):
+        return
+    ranges = [(0, len(token))]
+    if not token.isascii() and len(runs := list(SCRIPT_RUN.finditer(token))) > 1:
+        ranges.extend(run.span() for run in runs)
+    for start, end in ranges:
+        parts = list(PART.finditer(token, start, end))
+        for left, first in enumerate(parts):
+            for right in range(left, len(parts)):
+                yield first.start(), parts[right].end()
 
 
 def name_candidates(text: str) -> Iterator[str]:
     for match in TOKEN.finditer(unicodedata.normalize("NFKC", text)):
         token = match[0]
-        yield token.casefold()
-        parts = list(PART.finditer(token))
-        if len(parts) == 1 and parts[0][0] == token:
-            continue
-        for left, first in enumerate(parts):
-            for right in range(left, len(parts)):
-                yield token[first.start() : parts[right].end()].casefold()
+        for start, end in name_spans(token):
+            yield token[start:end].casefold()
 
 
 def objects(value: object) -> Iterator[dict]:
@@ -203,22 +253,17 @@ def private_imports(syntax: ast.AST) -> Iterator[int]:
 
 
 class Boundary:
-    def __init__(self) -> None:
+    def __init__(self, manifest: Path = Path(MANIFEST)) -> None:
         self.key = read_key()
-        data = Path(MANIFEST).read_bytes().decode("ascii")
-        lines = data.splitlines()
-        self.digests = set(lines)
-        if (
-            not lines
-            or data != "\n".join(sorted(self.digests)) + "\n"
-            or not all(HEX.fullmatch(line) for line in lines)
-        ):
-            raise BoundaryError("Invalid sorted HMAC inventory.")
-        self.exceptions = read_exceptions(self.digests)
+        self.digests, self.folded_digests = read_inventory(manifest.read_bytes())
+        self.exceptions, self.history_exceptions = read_exceptions(
+            self.digests | self.folded_digests, self.folded_digests
+        )
         self.failed = False
 
     def matches(self, domain: bytes, candidates: Iterator[str]) -> set[str]:
         found = set()
+        inventory = self.folded_digests if domain == b"name-folded" else self.digests
         for candidate in set(candidates):
             try:
                 message = candidate.encode()
@@ -226,16 +271,22 @@ class Boundary:
                 # These values cannot be emitted by the inventory generator.
                 continue
             digest = hmac.digest(self.key, domain + b"\0" + message, "sha256").hex()
-            if digest in self.digests:
+            if digest in inventory:
                 found.add(digest)
         return found
+
+    def name_matches(self, text: str) -> set[str]:
+        candidates = set(name_candidates(text))
+        return self.matches(b"name", iter(candidates)) | self.matches(
+            b"name-folded", (fold_name(candidate) for candidate in candidates)
+        )
 
     def report(self, location: str, kind: str) -> None:
         self.failed = True
         print(f"{location}: {kind}", file=sys.stderr)
 
-    def content(self, scope: str, path: str, content: bytes) -> None:
-        path_match = self.matches(b"name", name_candidates(path))
+    def content(self, scope: str, path: str, content: bytes, *, blob: str = "") -> None:
+        path_match = self.name_matches(path)
         location = f"{scope} [redacted path]" if path_match else f"{scope} {path!r}"
         if path_match:
             self.report(location, "private-name in path")
@@ -254,22 +305,26 @@ class Boundary:
             else:
                 for line in private_imports(syntax):
                     self.report(location, f"private import at line {line}")
-        for label, domain, candidates in (
-            ("private-name", b"name", name_candidates(text)),
-            (
-                "private parameter combination",
-                b"params",
-                parameter_candidates(text, suffix, syntax),
-            ),
-        ):
-            try:
-                hits = self.matches(domain, candidates)
-            except ValueError:
-                self.report(location, "cannot parse structured parameters")
-                continue
-            allowed = {digest for digest in hits if (scope, path, digest) in self.exceptions}
-            if hits - allowed:
-                self.report(location, f"{label} ({len(hits - allowed)} distinct matches)")
+        names = self.name_matches(text)
+        if scope == "history" and blob:
+            blob_digest = hmac.digest(
+                self.key, b"history-blob\0" + blob.encode("ascii"), "sha256"
+            ).hex()
+            names -= self.history_exceptions.get((path, blob_digest), set())
+        self.report_matches(scope, path, location, "private-name", names)
+        try:
+            params = self.matches(b"params", parameter_candidates(text, suffix, syntax))
+        except ValueError:
+            self.report(location, "cannot parse structured parameters")
+        else:
+            self.report_matches(scope, path, location, "private parameter combination", params)
+
+    def report_matches(
+        self, scope: str, path: str, location: str, label: str, hits: set[str]
+    ) -> None:
+        unexpected = {digest for digest in hits if (scope, path, digest) not in self.exceptions}
+        if unexpected:
+            self.report(location, f"{label} ({len(unexpected)} distinct matches)")
 
     def files(self, scope: str, entries: Iterator[tuple[str, bytes]]) -> None:
         with tempfile.TemporaryDirectory(prefix="ohlryn-boundary-") as directory:
@@ -304,7 +359,7 @@ class Boundary:
 
     def metadata(self, label: str, data: bytes) -> None:
         text = data.decode("utf-8", errors="replace")
-        hits = self.matches(b"name", name_candidates(text))
+        hits = self.name_matches(text)
         hits |= self.matches(b"params", parameter_candidates(text, "", None))
         if hits:
             self.report(label, f"private-name or parameters ({len(hits)} distinct matches)")
@@ -346,7 +401,7 @@ def changed_objects(revisions: list[str]) -> set[tuple[str, bytes]]:
     return entries
 
 
-def git_blobs(entries: set[tuple[str, bytes]]) -> Iterator[tuple[str, bytes]]:
+def git_blob_records(entries: set[tuple[str, bytes]]) -> Iterator[tuple[str, bytes, bytes]]:
     if not entries:
         return
     paths, ids = zip(*sorted(entries), strict=True)
@@ -359,8 +414,13 @@ def git_blobs(entries: set[tuple[str, bytes]]) -> Iterator[tuple[str, bytes]]:
             raise BoundaryError("Cannot read a Git file.")
         offset = end + 1
         size = int(size)
-        yield path, contents[offset : offset + size]
+        yield path, oid, contents[offset : offset + size]
         offset += size + 1
+
+
+def git_blobs(entries: set[tuple[str, bytes]]) -> Iterator[tuple[str, bytes]]:
+    for path, _, data in git_blob_records(entries):
+        yield path, data
 
 
 def archive_entries(path: Path, scope: str) -> Iterator[tuple[str, bytes]]:
@@ -392,8 +452,8 @@ def check_history(
     boundary: Boundary, revisions: list[str], checked: set[tuple[str, bytes]]
 ) -> None:
     commit_messages(boundary, revisions)
-    for path, content in git_blobs(changed_objects(revisions) - checked):
-        boundary.content("tree", path, content)
+    for path, oid, content in git_blob_records(changed_objects(revisions) - checked):
+        boundary.content("history", path, content, blob=oid.decode("ascii"))
     boundary.leaks("outgoing Git changes", ["git", f"--log-opts={shlex.join(revisions)}", "."])
 
 

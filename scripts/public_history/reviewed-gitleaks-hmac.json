@@ -1,0 +1,158 @@
+[
+  {
+    "rule": "generic-api-key",
+    "source_commit": "080569c81c645322041663e0e2a0b2a9bf28b00a",
+    "line": 168,
+    "path_hmac": "dcaff0819c37a0a70e3000a129068c708e2a4ba0e14712d8883d3d1456630142"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "080569c81c645322041663e0e2a0b2a9bf28b00a",
+    "line": 169,
+    "path_hmac": "dcaff0819c37a0a70e3000a129068c708e2a4ba0e14712d8883d3d1456630142"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "080569c81c645322041663e0e2a0b2a9bf28b00a",
+    "line": 164,
+    "path_hmac": "facea57228101a076d4a064fc9392e8fb67755ff893e1e22f403564380f42177"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "080569c81c645322041663e0e2a0b2a9bf28b00a",
+    "line": 165,
+    "path_hmac": "facea57228101a076d4a064fc9392e8fb67755ff893e1e22f403564380f42177"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "1ca3cdd77dfe5bac33afacfe00866e75d376468a",
+    "line": 14,
+    "path_hmac": "675d6edfb452fd34ce2299e894dd8de9d0314928835f44956a93f649f869aa18"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "1ca3cdd77dfe5bac33afacfe00866e75d376468a",
+    "line": 15,
+    "path_hmac": "675d6edfb452fd34ce2299e894dd8de9d0314928835f44956a93f649f869aa18"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "1ca3cdd77dfe5bac33afacfe00866e75d376468a",
+    "line": 14,
+    "path_hmac": "1031726d696c29d140beb8c9d3b8adcc3f4a2604716d28e0cf4fe20d52b7e047"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "1ca3cdd77dfe5bac33afacfe00866e75d376468a",
+    "line": 15,
+    "path_hmac": "1031726d696c29d140beb8c9d3b8adcc3f4a2604716d28e0cf4fe20d52b7e047"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "d6a1c18c67ba28b1f7a08d0aeb857229ccc7556a",
+    "line": 127,
+    "path_hmac": "9460ee088ea8656b07668041337981e61335e6153af69ad119dad26fd8ee42f1"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "6f2b2c1977a12f257d0b203b9c9004327a6daece",
+    "line": 21,
+    "path_hmac": "a0db3e242cefa2dd008c7d897ac549b7a24fd6c3adabd4658949fcde12c6c366"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "c5ab1f525d1b201ea2179d961c7962e190887c2f",
+    "line": 21,
+    "path_hmac": "a0db3e242cefa2dd008c7d897ac549b7a24fd6c3adabd4658949fcde12c6c366"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 8,
+    "path_hmac": "20ee02ee69fbcbca68d76aef5ce2e4a4ac0d3e58d4fc7b34e509b2910f1675af"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 9,
+    "path_hmac": "20ee02ee69fbcbca68d76aef5ce2e4a4ac0d3e58d4fc7b34e509b2910f1675af"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 19,
+    "path_hmac": "61041c9b3406bfd3f568461e1644e2c26e4612344836e154ac8af4e9ee71b901"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 629,
+    "path_hmac": "89cca8fcdf5f0f309cf4ce4a67c53ad8834bcd54388a367874ad5d73148f6383"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 789,
+    "path_hmac": "89cca8fcdf5f0f309cf4ce4a67c53ad8834bcd54388a367874ad5d73148f6383"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 790,
+    "path_hmac": "89cca8fcdf5f0f309cf4ce4a67c53ad8834bcd54388a367874ad5d73148f6383"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 122,
+    "path_hmac": "7360105afd664b37dc29ef3bb051d4e8c10d5a32a03ba055e64a7149de1487d6"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "0628cb346d988504da31a3d7d933cd0fd6acea89",
+    "line": 123,
+    "path_hmac": "7360105afd664b37dc29ef3bb051d4e8c10d5a32a03ba055e64a7149de1487d6"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "a230338c669180d35234cddaade08fe0cbe941ed",
+    "line": 1271,
+    "path_hmac": "119e6d0d1ecf0e9bd9dd96e9143ec8c4d774537b177276dd76895c9d72abd188"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "4ad6f19d77e95dc14a547702a2fecf37bb12584f",
+    "line": 87,
+    "path_hmac": "c4ea7a6289aaa34f00f20062c2053e13e8ed19dca60fc361c551b87598ccf3df"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "53bf822185a8e4bf2538ba60a8c8ab1d6e5dcf7e",
+    "line": 221,
+    "path_hmac": "dcaff0819c37a0a70e3000a129068c708e2a4ba0e14712d8883d3d1456630142"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "53bf822185a8e4bf2538ba60a8c8ab1d6e5dcf7e",
+    "line": 222,
+    "path_hmac": "dcaff0819c37a0a70e3000a129068c708e2a4ba0e14712d8883d3d1456630142"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "53bf822185a8e4bf2538ba60a8c8ab1d6e5dcf7e",
+    "line": 215,
+    "path_hmac": "facea57228101a076d4a064fc9392e8fb67755ff893e1e22f403564380f42177"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "53bf822185a8e4bf2538ba60a8c8ab1d6e5dcf7e",
+    "line": 216,
+    "path_hmac": "facea57228101a076d4a064fc9392e8fb67755ff893e1e22f403564380f42177"
+  },
+  {
+    "rule": "generic-api-key",
+    "source_commit": "faeda509134e8595f14e8dfa1dbd1ea706a27231",
+    "line": 21,
+    "path_hmac": "a0db3e242cefa2dd008c7d897ac549b7a24fd6c3adabd4658949fcde12c6c366"
+  }
+]

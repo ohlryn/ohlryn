@@ -2,6 +2,7 @@
 
 import hashlib
 import hmac
+import json
 import os
 import subprocess
 import sys
@@ -42,8 +43,10 @@ def boundary(tmp_path):
     key.chmod(0o600)
     digest = hmac.new(KEY, b"name\0" + CANARY.encode(), hashlib.sha256).hexdigest()
     params = hmac.new(KEY, b'params\0{"alpha":1,"beta":2}', hashlib.sha256).hexdigest()
-    inventory = repo / "private-name-hmac-sha256-v1.txt"
-    inventory.write_text("\n".join(sorted([digest, params])) + "\n")
+    inventory = repo / "private-name-hmac-sha256-v2.txt"
+    compact = CANARY.replace("_", "").replace("-", "")
+    folded = hmac.digest(KEY, b"name-folded\0" + compact.encode(), "sha256").hex()
+    inventory.write_text("\n".join(sorted([digest, params, f"name-folded {folded}"])) + "\n")
     git(repo, "add", ".")
     git(repo, "commit", "-m", "base")
     env = {**os.environ, "OHLRYN_PRIVATE_NAME_KEY_FILE": str(key)}
@@ -86,10 +89,20 @@ def test_artifact_checks_paths_configs_and_content_exceptions(boundary):
     repo, env, digest = boundary
     wheel = repo / "sample.whl"
     exceptions = repo / "private-name-hmac-exceptions-v1.json"
+    compact = CANARY.replace("_", "").replace("-", "")
+    folded = hmac.digest(KEY, b"name-folded\0" + compact.encode(), "sha256").hex()
     exceptions.write_text(
-        '[{"scope":"wheel","path":"allowed.txt","hmac":"'
-        + digest
-        + '","reason":"synthetic fixture"}]'
+        json.dumps(
+            [
+                {
+                    "scope": "wheel",
+                    "path": "allowed.txt",
+                    "hmac": match,
+                    "reason": "synthetic fixture",
+                }
+                for match in (digest, folded)
+            ]
+        )
     )
 
     def check():
@@ -145,3 +158,76 @@ def test_outgoing_messages_and_pr_body_are_checked(boundary):
     assert result.stderr.count("private-name") == 3
     assert "PR body" in result.stderr and "commit " in result.stderr
     assert CANARY not in result.stderr.casefold()
+
+
+def test_plain_inventory_cannot_disable_folded_name_checks(boundary):
+    repo, env, _ = boundary
+    inventory = repo / "private-name-hmac-sha256-v2.txt"
+    lines = [line for line in inventory.read_text().splitlines() if " " not in line]
+    inventory.write_text("\n".join(lines) + "\n")
+    result = subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_public_boundary.py"), "--tree", "HEAD"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert result.returncode == 1
+    assert "requires sorted exact and folded digests" in result.stderr
+
+
+def test_history_overlap_is_limited_to_the_reviewed_path_blob_and_domain(boundary):
+    repo, env, _ = boundary
+    base = git(repo, "rev-parse", "HEAD")
+    path = repo / "old-example.txt"
+    compact = CANARY.replace("_", "").replace("-", "")
+    path.write_text(compact)
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "Add example")
+    reviewed = git(repo, "rev-parse", "HEAD")
+    digest = hmac.digest(KEY, b"name-folded\0" + compact.encode(), "sha256").hex()
+    blob = git(repo, "rev-parse", "HEAD:old-example.txt")
+    blob_hmac = hmac.digest(KEY, b"history-blob\0" + blob.encode(), "sha256").hex()
+    (repo / "private-name-hmac-exceptions-v1.json").write_text(
+        json.dumps(
+            [
+                {
+                    "scope": "history",
+                    "path": path.name,
+                    "blob_hmac": blob_hmac,
+                    "hmac": digest,
+                    "reason": "Reviewed synthetic overlap",
+                }
+            ]
+        )
+    )
+    git(repo, "rm", path.name)
+    git(repo, "commit", "-m", "Clean up example")
+
+    def check(tree):
+        return subprocess.run(
+            [
+                sys.executable,
+                str(ROOT / "scripts/check_public_boundary.py"),
+                "--tree",
+                tree,
+                "--commit-range",
+                f"{base}..HEAD",
+            ],
+            cwd=repo,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+
+    assert check("HEAD").returncode == 0
+    assert check(reviewed).returncode == 1
+
+    (repo / "different.txt").write_text(compact)
+    git(repo, "add", "different.txt")
+    git(repo, "commit", "-m", "Add another example")
+    git(repo, "rm", "different.txt")
+    git(repo, "commit", "-m", "Clean up second example")
+    result = check("HEAD")
+    assert result.returncode == 1
+    assert "history 'different.txt': private-name" in result.stderr

@@ -1,0 +1,37 @@
+[
+  {
+    "scope": "history",
+    "path": "docs/reference-artifacts.ko.md",
+    "hmac": "7a6a475244eadee5fd151eba718bf31872048da3aede81d4a8b693a185b1dd33",
+    "reason": "Public example or fixture terminology in a predecessor of the integrated tree.",
+    "blob_hmac": "57937631e3aadd27875506656be8b283f763faa2ad234d443a1a22e4110129af"
+  },
+  {
+    "scope": "history",
+    "path": "docs/reference-artifacts.ko.md",
+    "hmac": "7a6a475244eadee5fd151eba718bf31872048da3aede81d4a8b693a185b1dd33",
+    "reason": "Public example or fixture terminology in a predecessor of the integrated tree.",
+    "blob_hmac": "940969e243054745d284fd96004d6970d10416e1089a512de6e3605986800105"
+  },
+  {
+    "scope": "history",
+    "path": "docs/reference-artifacts.md",
+    "hmac": "7a6a475244eadee5fd151eba718bf31872048da3aede81d4a8b693a185b1dd33",
+    "reason": "Public example or fixture terminology in a predecessor of the integrated tree.",
+    "blob_hmac": "98d7e9d6224a19a2941c75e0ac123e98c3311ed2d45a297ff431a8d96fa997c3"
+  },
+  {
+    "scope": "history",
+    "path": "docs/reference-artifacts.md",
+    "hmac": "7a6a475244eadee5fd151eba718bf31872048da3aede81d4a8b693a185b1dd33",
+    "reason": "Public example or fixture terminology in a predecessor of the integrated tree.",
+    "blob_hmac": "65869e58efa8e0bd1876d25cbaf97b9db41800a9e409175001c19acea4d02365"
+  },
+  {
+    "scope": "history",
+    "path": "tests/test_acquisition_download.py",
+    "hmac": "0b5fba314f889c17e875ce1f2812603ddc782ad802e1c8c26d99ecd5af4b3231",
+    "reason": "Public example or fixture terminology in a predecessor of the integrated tree.",
+    "blob_hmac": "9e205aa68e46ac6c5a5b445fe4e97501eb5873b9bb7c152b1d4515b431a8969d"
+  }
+]

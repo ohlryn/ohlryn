@@ -6,7 +6,7 @@
 
 ## 버전 2 계약
 
-배포 설정은 serving runtime마다 고유한 디렉터리(예: `data/references/redacted_7a6a475244eadee5/`)를
+배포 설정은 serving runtime마다 고유한 디렉터리(예: `data/references/example-runtime/`)를
 선언한다. 파일명은 `<strategy_id>.ref.json`이며 runtime·strategy ID는 안전한 단일
 경로 구성요소여야 한다. 문서는 다음을 포함한다.
 

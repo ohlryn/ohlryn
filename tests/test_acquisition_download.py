@@ -585,7 +585,7 @@ def _spec_document() -> dict:
         "workspace": {"source": "external", "path": "workspace"},
         "strategies": [
             {
-                "id": "redacted_0b5fba314f889c17",
+                "id": "example_data_strategy",
                 "class_name": "DownloadDemoStrategy",
                 "instruments": ["BTC/USDT"],
                 "calendar": "always_open",

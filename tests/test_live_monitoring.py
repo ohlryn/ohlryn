@@ -116,7 +116,7 @@ async def test_monitor_holds_balance_and_deduplicated_prices_without_private_fie
     await recorder.capture(
         at=_NOW,
         market=market,  # type: ignore[arg-type]
-        strategies=(_Strategy("momentum"), _Strategy("redacted_5f7bfad4f8f43baf")),
+        strategies=(_Strategy("momentum"), _Strategy("example_strategy")),
     )
 
     result = await recorder.read()

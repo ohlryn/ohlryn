@@ -1567,7 +1567,7 @@ def zscore(dataframe: pd.DataFrame, length: int = 20) -> pd.Series:
     """How many deviations the close sits from its own mean.
 
     `pgo` asks the same question against average true range. This one asks it
-    against the deviation, which is what a redacted_5f7bfad4f8f43baf rule is usually
+    against the deviation, which is what a standardized threshold rule is usually
     written in.
     """
 

@@ -175,7 +175,7 @@ def test_statistical_validation_draws_only_from_the_canonical_model(model) -> No
     """승률·CAGR·benchmark가 하나의 model에 있으면 legacy 검정을 그린다."""
     benchmarked = replace(
         model,
-        benchmark=ReportBenchmark("redacted_0b5fba314f889c17", "Buy & Hold", 10.0),
+        benchmark=ReportBenchmark("example_benchmark", "Buy & Hold", 10.0),
     )
 
     assert list(render_statistical_validation(benchmarked)) == [
@@ -194,9 +194,9 @@ def test_a_report_benchmark_must_be_a_finite_named_comparison() -> None:
     with pytest.raises(SpecValidationError, match="benchmark id"):
         ReportBenchmark("", "Buy & Hold", 10.0)
     with pytest.raises(SpecValidationError, match="benchmark label"):
-        ReportBenchmark("redacted_0b5fba314f889c17", "", 10.0)
+        ReportBenchmark("example_benchmark", "", 10.0)
     with pytest.raises(SpecValidationError, match="benchmark return"):
-        ReportBenchmark("redacted_0b5fba314f889c17", "Buy & Hold", float("nan"))
+        ReportBenchmark("example_benchmark", "Buy & Hold", float("nan"))
 
 
 def test_statistical_validation_reports_an_unscored_run_without_inventing_values(model) -> None:
