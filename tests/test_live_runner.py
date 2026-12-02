@@ -4879,12 +4879,7 @@ def _notified(tmp_path: Path) -> dict:
 def test_a_startup_failure_reaches_the_notifier_before_the_process_dies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """vector가 2026-07-31 -1021 장애에서 배운 것.
-
-    그쪽에서는 알림 큐를 비우는 워커가 setup 끝에서야 떠서 startup 실패 알림이
-    통째로 버려졌고 18분간 무알림이었다. 그래서 여기서는 알림 채널이 실패할 수
-    있는 것들보다 **먼저** 열리고, 실패는 스택이 풀리기 전에 보내지고 비워진다.
-    """
+    """시작 단계가 실패할 때도 알림을 전송하고 큐를 비운다."""
 
     workspace = tmp_path / "workspace"
     workspace.mkdir(exist_ok=True)
@@ -4980,7 +4975,7 @@ def test_a_dynamic_universe_binds_the_venue_listing_not_its_history(
 ) -> None:
     """A dynamic strategy's ``instruments`` are the history it was tested on.
 
-    sampletrend's names 677 perpetuals, 150 of them delisted since. Binding margin
+    the ranking example's names 677 perpetuals, 150 of them delisted since. Binding margin
     and leverage over that list asked Binance to set leverage on a symbol it no
     longer lists, and the run refused to start (-1121 Invalid symbol).
     """

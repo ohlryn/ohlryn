@@ -230,7 +230,7 @@ def _skip_fixture(
     return config, calls, funded
 
 
-def _universe_strategy(*pairs: str, strategy_id: str = "sampletrend") -> dict:
+def _universe_strategy(*pairs: str, strategy_id: str = "demo-rank") -> dict:
     return {
         "id": strategy_id,
         "instruments": list(pairs),
@@ -948,7 +948,7 @@ def _binance_run(
             {
                 "strategies": [
                     {
-                        "id": "sampletrend",
+                        "id": "demo-rank",
                         "instruments": pairs,
                         "timeframe": "1d",
                         "cost_model": {"funding": True},

@@ -91,5 +91,5 @@ artifact. The kernel itself remains reusable and storage-agnostic. Existing v1
 artifacts can be read into an immutable canonical report model and queried for
 any registered metric set described in
 [run artifact reporting](run-artifact-reporting.md). Release-lock workflows,
-broader performance metrics, WFA orchestration or fitness, and private/vector
+broader performance metrics, WFA orchestration or fitness, and private
 assets remain outside the tracer.

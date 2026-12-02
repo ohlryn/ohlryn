@@ -59,7 +59,6 @@ def test_built_wheel_exposes_the_validated_public_resources(tmp_path):
                 "assert report_assets.joinpath('index.html').is_file(); "
                 "assert any(p.name.endswith('.js') "
                 "for p in report_assets.joinpath('assets').iterdir()); "
-                "assert 'vector_backtester' not in sys.modules; "
                 "from datetime import UTC, datetime; "
                 "from decimal import Decimal; "
                 "from ohlryn import config; "

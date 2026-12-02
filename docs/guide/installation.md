@@ -1,13 +1,14 @@
 # Install and first run
 
-By the end of this chapter, you will have run the example and checked its
-saved result against the copy in the repository. Prepare Python 3.12 or newer
-and install [uv](https://docs.astral.sh/uv/getting-started/installation/).
-Ohlryn is not on a package index yet. To create a strategy project without a
-repository checkout, install its CLI and initialize a project:
+Prepare Python 3.12 or newer and activate a virtual environment. Install the CLI
+from PyPI and run the bundled example. Use `--pre` while releases are pre-release
+only.
 
 ```bash
-uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --pre ohlryn
+ohlryn doctor
 ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
@@ -19,7 +20,7 @@ walkthrough. To work on Ohlryn itself, clone the repository:
 The last command checks the installation. Look for `status: ok`:
 
 ```bash
-git clone git@github.com:ohlryn/ohlryn.git
+git clone https://github.com/ohlryn/ohlryn.git
 cd ohlryn
 uv sync
 source .venv/bin/activate
@@ -49,13 +50,6 @@ python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
 ohlryn doctor
-```
-
-To add Ohlryn to an existing project without cloning the repository, use its
-SSH URL. You need access to the private repository:
-
-```bash
-uv pip install git+ssh://git@github.com/ohlryn/ohlryn
 ```
 
 ## Running the committed example

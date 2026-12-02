@@ -1,6 +1,6 @@
 """Funding for a wide universe without spending the venue's allowance on it.
 
-sampletrend's reference asked Binance ``fundingRate`` once per pair -- about 530
+the ranking example's reference asked Binance ``fundingRate`` once per pair -- about 530
 pairs against 500 requests per five minutes -- and was refused with 403 on
 every refresh. The endpoint answers for every symbol at once when asked
 without one, so a refresh reads the current month once and splits it.
@@ -368,7 +368,7 @@ def test_a_delisted_pair_s_old_tail_is_read_alone_not_by_widening_the_bulk_windo
     """A delisted pair's tail is short but years old.
 
     Measured against its own end it looked recent, so the bulk window was
-    widened back to it -- to 2022, for sampletrend's first refresh -- and the whole
+    widened back to it -- to 2022, for the ranking example's first refresh -- and the whole
     market's history was read for one pair until Binance refused with 403.
     """
 
@@ -401,7 +401,7 @@ def test_a_delisted_pair_s_old_tail_is_read_alone_not_by_widening_the_bulk_windo
 def test_a_month_long_tail_is_read_symbol_by_symbol_in_light_pages(tmp_path: Path) -> None:
     """Bulk is for the daily increment; a month is read in light pages instead.
 
-    From redacted_94af87ea5248e523, a stream of 1000-row funding reads was refused by the load
+    From a test environment, a stream of 1000-row funding reads was refused by the load
     balancer for about ten minutes while reads of 200 rows still passed. A day
     of every symbol is about six bulk pages; a month is about 170.
     """

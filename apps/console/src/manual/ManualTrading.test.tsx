@@ -32,7 +32,7 @@ const api = vi.hoisted(() => ({
 vi.mock('../services/api', () => api);
 
 vi.mock('../store/connectionStore', () => {
-    const state = { connections: [{ id: 'conn-1', name: 'redacted_7a6a475244eadee5', url: 'http://localhost:8000' }] };
+    const state = { connections: [{ id: 'conn-1', name: 'demo-bot-east', url: 'http://localhost:8000' }] };
     return { useConnectionStore: (selector: (value: typeof state) => unknown) => selector(state) };
 });
 

@@ -33,7 +33,7 @@ KNOWN_CAPABILITY_IDS = frozenset(
         "margin.cash",
         "margin.cross",
         "margin.isolated",
-        "migration.vector_legacy_adapter",
+        "migration.legacy_adapter",
         "randomness.seeded",
         "report.run_artifact",
         "rust.strategy_backend",

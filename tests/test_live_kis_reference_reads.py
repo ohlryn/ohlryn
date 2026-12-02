@@ -90,7 +90,7 @@ async def test_a_special_dividend_is_kept_apart_from_a_regular_one_on_the_same_d
 async def test_rights_pages_are_followed_with_the_cursor_the_venue_returned() -> None:
     venue = session()
     first = copy.deepcopy(load("kis-period-rights-dividends.json"))
-    first.update(ctx_area_nk50="NEXT-KEY ", ctx_area_fk50="NEXT-FILTER")
+    first.update(ctx_area_nk50="PAGE-2 ", ctx_area_fk50="NEXT-FILTER")
     second = copy.deepcopy(first)
     first["output"] = first["output"][:6]
     second["output"] = second["output"][6:]
@@ -103,7 +103,7 @@ async def test_rights_pages_are_followed_with_the_cursor_the_venue_returned() ->
 
     assert len(dividends) == 6
     pages = [r for r in fake.requests if r["path"] == RIGHTS][:2]
-    assert pages[1]["params"]["CTX_AREA_NK50"] == "NEXT-KEY"
+    assert pages[1]["params"]["CTX_AREA_NK50"] == "PAGE-2"
     assert pages[1]["params"]["CTX_AREA_FK50"] == "NEXT-FILTER"
     assert pages[1]["headers"]["tr_cont"] == "N"
 

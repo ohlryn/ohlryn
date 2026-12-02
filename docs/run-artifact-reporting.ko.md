@@ -727,5 +727,5 @@ reporting fixture에서는 두 낙폭이 같지만 현재 runtime 계약이 아�
 ## 범위 경계
 
 이 슬라이스는 v2 아티팩트 배치, 영속 리포트 캐시, Config 지문 결합, 회계
-경제결과 결합, WFA fitness, selection/promotion/deploy 정책, private vector 지표,
+경제결과 결합, WFA fitness, selection/promotion/deploy 정책, 비공개 지표,
 Rust 실행, live/server/monitor 동작을 정의하지 않습니다.

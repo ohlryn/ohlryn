@@ -131,7 +131,7 @@ def test_strategy_preflight_detects_required_and_overridden_callbacks():
     from ohlryn.strategy import IStrategy
     from ohlryn.strategy.capabilities import capabilities_for_strategy_type
 
-    class redacted_22519de132dfa21e(IStrategy):
+    class SyntheticGridStrategy(IStrategy):
         position_adjustment_enable = True
 
         async def calculate_indicators(self, pair, dataframe):
@@ -146,7 +146,7 @@ def test_strategy_preflight_detects_required_and_overridden_callbacks():
         async def grid_entries(self, current_time, pair):
             return []
 
-    assert capabilities_for_strategy_type(redacted_22519de132dfa21e) == frozenset(
+    assert capabilities_for_strategy_type(SyntheticGridStrategy) == frozenset(
         {
             "strategy.contract",
             "strategy.callback.signals",

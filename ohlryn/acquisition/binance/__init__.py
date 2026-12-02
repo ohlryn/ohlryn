@@ -547,7 +547,7 @@ def _read_binance_availability(
 
     ``by_market`` shares one ``exchangeInfo`` across a batch of pairs: the
     futures response is a megabyte about every listed contract, and asking it
-    again per pair asked it hundreds of times for one sampletrend refresh.
+    again for every pair would repeat that request hundreds of times in a large batch.
     """
 
     if market is BinanceMarket.SPOT:
@@ -878,7 +878,7 @@ def _download_funding(
 #: How far back from the refresh a pair's REST tail may start and still be read
 #: in bulk. The bulk read pages 1000 rows at a time, and a cloud IP sending a
 #: stream of those is refused for minutes (see ``_SYMBOL_FUNDING_PAGE_SIZE``):
-#: a day of every symbol is about six of them, which passed from redacted_94af87ea5248e523,
+#: a day of every symbol is about six of them, which passed from a test environment,
 #: and a month is about 170, which did not. So bulk is for the daily increment;
 #: a first read, a catch-up after days away, or a delisted pair's old tail is
 #: read symbol by symbol in light pages.
@@ -892,11 +892,10 @@ class BinanceCandleBatch:
     """Downloads for many pairs that share one client and one ``exchangeInfo``.
 
     Each pair's candle or funding download reads the futures ``exchangeInfo`` for
-    its ``onboardDate`` -- a megabyte about every listed contract -- and opened a
-    client of its own. A sampletrend reference refresh covers five hundred perpetuals,
-    so it asked for that megabyte five hundred times in a few minutes on an IP the
-    live bots share. One batch asks once; a failure is remembered and answered for
-    every later pair as the missing ``onboardDate`` evidence it already was.
+    its ``onboardDate``. The response is about a megabyte. Sharing it across a
+    batch avoids downloading the same contract catalog for every pair. If the
+    request fails, the batch keeps that failure as the reason the onboard date
+    is unavailable for each later pair.
 
     ``download`` has ``download_binance_candles``'s shape and ``download_funding``
     ``download_binance_funding_rate``'s, so each can stand in wherever that is
@@ -988,7 +987,7 @@ class BinanceFundingBatch:
     Complete months still come from the archive, pair by pair, as they always
     have. What is left is the current month's settlements, and those are read
     once for every symbol -- ``fetch_all_funding_rates``, about six requests a
-    day of history -- instead of once per pair. A refresh over sampletrend's five
+    day of history -- instead of once per pair. A refresh over the ranking example's five
     hundred perpetuals made a request per pair against an endpoint allowed 500
     per five minutes, and was refused with 403 every time.
 

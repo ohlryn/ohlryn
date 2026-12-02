@@ -54,7 +54,7 @@
     },
     "strategy.filters": {
       "state": "unsupported",
-      "notes": "Legacy vector builder/filter coupling is not part of the current public contract."
+      "notes": "Strategy builder/filter coupling is not part of the current public contract."
     },
     "loader.workspace": {
       "state": "supported",
@@ -118,9 +118,9 @@
     },
     "wfa.neighbor_selection": {
       "state": "private-extension",
-      "notes": "Neighbor selection remains owned by the private vector extension."
+      "notes": "Neighbor selection remains owned by the external strategy workspace."
     },
-    "migration.vector_legacy_adapter": {
+    "migration.legacy_adapter": {
       "state": "private-extension",
       "notes": "Legacy database migration, config, and discovery semantics remain outside Ohlryn."
     },
@@ -130,7 +130,7 @@
     },
     "rust.strategy_backend": {
       "state": "private-extension",
-      "notes": "Rust strategy acceleration remains in vector-backtester."
+      "notes": "External providers supply Rust strategy implementations."
     },
     "live.strategy_driver": {
       "state": "supported",

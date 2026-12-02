@@ -1,4 +1,4 @@
-"""Research schedules retain the provenance and incremental semantics in Vector."""
+"""Research schedules retain provenance across incremental runs."""
 
 from __future__ import annotations
 

@@ -2,21 +2,27 @@
 
 A trading framework for strategy research and live trading.
 
+Ohlryn is software for research and execution. It does not provide investment
+advice. Use it at your own risk. The software is provided without warranty under
+the [license](https://github.com/ohlryn/ohlryn/blob/main/LICENSE).
+
 Get market data, backtest your strategy, connect it to your account, and monitor
 the running bot with Telegram or another notification provider.
 
-The [guide](docs/guide/index.md) follows those four steps with one bot config.
-See [current support](docs/index.md) for supported data sources and live venues.
+The [guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/index.md) follows those four steps with one bot config.
+See [current support](https://github.com/ohlryn/ohlryn/blob/main/docs/index.md) for supported data sources and live venues.
 
 ## Install
 
 Ohlryn requires Python 3.12 or newer.
 
-Ohlryn is not on a package index yet. Install its CLI from Git and create a
-strategy project with the bundled example:
+Install the CLI in a virtual environment and create a strategy project with
+the bundled example. The standard install is `pip install ohlryn`. Use
+`--pre` while releases are pre-release only.
 
 ```bash
-uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+python -m pip install --pre ohlryn
+ohlryn doctor
 ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
@@ -54,21 +60,21 @@ ohlryn backtest --config examples/engine-backtest/config.jsonc \
 The explicit `--data` reads the committed fixture; normal commands default to
 the shared `<OHLRYN_ROOT>/data` store. The config points to its strategy
 workspace, and the run prints its summary and publishes an artifact. Start with
-the [configuration guide](docs/guide/configuration.md)
-when creating your own run and [reading results](docs/guide/reading-results.md)
+the [configuration guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/configuration.md)
+when creating your own run and [reading results](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/reading-results.md)
 when the first one finishes.
 
 ## Run your strategy on your account
 
 Follow these chapters with `examples/trading-workflow/bot.jsonc`:
 
-1. [Get market data](docs/guide/market-data.md).
-2. [Backtest the strategy](docs/guide/backtesting.md).
-3. [Connect your account and run](docs/guide/account-and-trading.md).
-4. [Monitor and receive notifications](docs/guide/monitoring-and-notifications.md).
+1. [Get market data](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/market-data.md).
+2. [Backtest the strategy](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/backtesting.md).
+3. [Connect your account and run](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/account-and-trading.md).
+4. [Monitor and receive notifications](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/monitoring-and-notifications.md).
 
 For parameter search, holdout evaluation and testnet rehearsal, use the optional
-[further validation guide](docs/guide/research-to-live.md). Its offline example
+[further validation guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/research-to-live.md). Its offline example
 remains available:
 
 ```bash
@@ -80,11 +86,11 @@ This optional example uses synthetic prices and keeps orders disabled.
 ## Scope
 
 - Python core package and CLI
-- A pure-Rust candle-loop core, [`crates/ohlryn-engine`](crates/ohlryn-engine/README.md),
+- A pure-Rust candle-loop core, [`crates/ohlryn-engine`](https://github.com/ohlryn/ohlryn/blob/main/crates/ohlryn-engine/README.md),
   held to the Python engine by a shared parity fixture
-- [`crates/ohlryn-provider`](crates/ohlryn-provider/README.md) and `ohlryn provider build`,
+- [`crates/ohlryn-provider`](https://github.com/ohlryn/ohlryn/blob/main/crates/ohlryn-provider/README.md) and `ohlryn provider build`,
   which run a strategy project's Rust strategies as the `rust` backtest provider
-  ([Rust providers](docs/rust-providers.md))
+  ([Rust providers](https://github.com/ohlryn/ohlryn/blob/main/docs/rust-providers.md))
 - Python strategy interface shared by research and live execution
 - Read-only allocation strategy and integer dry-run planning contracts
 - Backtesting, validation, dry-run/live execution
@@ -103,10 +109,6 @@ This optional example uses synthetic prices and keeps orders disabled.
 
 ## Development Status
 
-The engine originated in `vector-backtester`. This repository is being prepared
-for public release with a separate engine boundary, examples, documentation and
-monitoring client.
-
 Pre-alpha. `ohlryn backtest` runs the event-driven engine over one or more
 external strategies, instruments and timeframes with same-currency cash, cross
 or isolated margin; a cash account runs at leverage 1 with no short and no
@@ -123,7 +125,7 @@ The loop resolves funding, liquidation, stops, entries, adjustments, exits,
 grid levels, ranking and take profits through the canonical execution and
 accounting kernels. It publishes trades, orders, equity, costs and liquidation
 datasets in a local RunArtifact. There is one executable backtest path; see the
-[engine contract](docs/backtest-engine.md) for its support and limits.
+[engine contract](https://github.com/ohlryn/ohlryn/blob/main/docs/backtest-engine.md) for its support and limits.
 
 ## Acquiring candles
 
@@ -131,7 +133,7 @@ datasets in a local RunArtifact. There is one executable backtest path; see the
 reads, so nothing converts in between:
 
 ```bash
-pip install .   # from this checkout; includes download dependencies
+python -m pip install --pre ohlryn
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h 4h --start 2024-01-01 --data ./data
 ```
 
@@ -141,7 +143,7 @@ accepted. Bulk archives are verified against their published checksum, only
 closed candles are stored, and a source that did not answer is reported rather
 than left to look like a quiet market: the command exits 1 when it wrote a file
 that is incomplete. See the
-[market data acquisition contract](docs/market-data-acquisition.md).
+[market data acquisition contract](https://github.com/ohlryn/ohlryn/blob/main/docs/market-data-acquisition.md).
 
 Public download dependencies are included in a normal install. Authenticated
 live connectors and the server use their own optional extras.
@@ -153,7 +155,7 @@ orders, fills, funding, and the websocket streams that report them. Binance
 USDⓈ-M and Bybit V5 futures connectors are implemented.
 
 ```bash
-pip install '.[live]'       # from this checkout
+python -m pip install --pre 'ohlryn[live]'
 ```
 
 Connectors receive credential values and do not resolve environment variables
@@ -168,8 +170,8 @@ paid, and it carries no account identifier and no raw payload.
 The connector owns transport; the canonical `LiveExecutionCoordinator` owns
 order identity, cumulative fills, fail-closed cancellation and restart recovery.
 Both are library seams: a host that composes its own process injects them
-itself. See the [live exchange contract](docs/live-exchange.md) and
-[live execution lifecycle](docs/live-execution.md).
+itself. See the [live exchange contract](https://github.com/ohlryn/ohlryn/blob/main/docs/live-exchange.md) and
+[live execution lifecycle](https://github.com/ohlryn/ohlryn/blob/main/docs/live-execution.md).
 
 ## Trading live
 
@@ -180,7 +182,7 @@ startup, decisions, shutdown and restart recovery. Its runtime directory holds
 checkpoints, event logs and SQLite strategy trade/state and cost ledgers.
 
 ```bash
-uv sync --extra live
+python -m pip install --pre 'ohlryn[live]'
 ohlryn live doctor --config live.jsonc
 ohlryn live run --config live.jsonc
 ```
@@ -200,10 +202,10 @@ There is no extra order-enabling command flag or generated release lock.
 A venue that states `paper` in place of `credentials` passes the same check and
 fills every order in a book the run keeps, against the venue's live market and
 without keys
-([Paper trading](docs/guide/live-trading.md#paper-trading)). Durable
+([Paper trading](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/live-trading.md#paper-trading)). Durable
 safety-control further restricts exposure: missing or invalid safety state
 effectively halts entries. Start at
-[Trading live](docs/guide/live-trading.md).
+[Trading live](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/live-trading.md).
 
 ## Monitoring live bots
 
@@ -232,18 +234,11 @@ Read the run itself through the observation API.
 The console is **not** read-only, which is why it is not called a dashboard: a
 server that declares Basic credentials accepts operator commands, and one that
 declares only a monitor Bearer token stays read-only. See
-[Operator commands](docs/guide/operator-controls.md).
+[Operator commands](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/operator-controls.md).
 
 For remote access, including explicit browser-origin allowlists and an SSH
 tunnel that does not expose bot ports, see the
-[operator console runbook](apps/console/README.md#reaching-bots-that-are-not-on-this-machine).
-
-> These routes answered on `/api/v1/vector` until the console moved into this
-> repository — the name of the process that used to host them. A saved connection
-> records a bot's host rather than any path, so nothing stored in a browser
-> depended on the old name. The console speaks only the new one: it ships from
-> this repository alongside the bot it reads, so a bot that answers elsewhere is
-> a bot to deploy rather than one to negotiate with.
+[operator console runbook](https://github.com/ohlryn/ohlryn/blob/main/apps/console/README.md#reaching-bots-that-are-not-on-this-machine).
 
 ## Trading calendar runtime
 
@@ -251,7 +246,7 @@ The public runtime resolves five canonical, versioned profiles:
 `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, and `off_us_rth`. It evaluates
 order-eligible instants, finds DST-aware next openings, and filters candle
 intervals by half-open session overlap. See the
-[trading calendar contract](docs/trading-calendar.md) for exact metadata,
+[trading calendar contract](https://github.com/ohlryn/ohlryn/blob/main/docs/trading-calendar.md) for exact metadata,
 imports, boundaries, and library-backed NYSE holiday behavior.
 
 ## External strategy discovery
@@ -276,7 +271,7 @@ class names remain visible through `catalog.diagnostics` or selection errors.
 Strategy files are trusted code and execute during import. Loader discovery is
 still a separate startup boundary and retains trusted namespace and symlink
 helper compatibility; the narrow runner composes a stricter attested execution
-profile explicitly. See the [strategy loader contract](docs/strategy-loader.md).
+profile explicitly. See the [strategy loader contract](https://github.com/ohlryn/ohlryn/blob/main/docs/strategy-loader.md).
 
 ## Configuring a backtest
 
@@ -303,8 +298,8 @@ been silently ignored fails instead.
 
 The configuration guide starts with a runnable defaults-first shape and explains
 what omitted options become. When those defaults stop being enough, use
-[advanced settings](docs/guide/advanced.md) to find the control you need and the
-[field reference](docs/backtest-config-reference.md) for its exact accepted
+[advanced settings](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/advanced.md) to find the control you need and the
+[field reference](https://github.com/ohlryn/ohlryn/blob/main/docs/backtest-config-reference.md) for its exact accepted
 values. Neither is a checklist for the first run.
 
 A finished run prints its terminal summary. `--no-report` suppresses that summary;
@@ -325,7 +320,7 @@ ohlryn report runs/<run-id> --definition generic-summary
 
 Each metric answers with its own availability, so a number a run cannot support
 is named rather than reported as zero. See
-[report metric meanings](docs/report-metrics.md) for the summary grid,
+[report metric meanings](https://github.com/ohlryn/ohlryn/blob/main/docs/report-metrics.md) for the summary grid,
 drawdowns, Calmar, costs, compounding, and the registered metric sets.
 
 Candles live in local tabular files under `data.dir` -- feather for a crypto
@@ -339,7 +334,7 @@ filesystem with `/` and `:` each becoming `_`:
 <data.dir>/stocks/<exchange>/1d/AAPL.parquet                     # equity
 ```
 
-See the [backtest engine contract](docs/backtest-engine.md) for the non-price
+See the [backtest engine contract](https://github.com/ohlryn/ohlryn/blob/main/docs/backtest-engine.md) for the non-price
 series a strategy may read beside them, and for what an absent file means.
 
 The three strategy callbacks receive and return pandas DataFrames, so a strategy
@@ -351,9 +346,15 @@ a defensive `dataframe.copy()` is unnecessary. Each callback receives the
 instrument's whole executed timeline, so a signal must be a function of its own
 row rather than of how many rows the callback was handed, and a signal can fill
 only at the next candle open. See
-[writing a strategy](docs/guide/writing-a-strategy.md) for the complete callback
+[writing a strategy](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/writing-a-strategy.md) for the complete callback
 contract.
 
 Strategy sources are loaded from a canonical non-symlink `strategies` tree of
 ordinary source modules and regular packages; namespace packages, symlinked
 sources, and non-source local loaders fail before callbacks or artifacts.
+
+## Project policies
+
+- [Contributing](https://github.com/ohlryn/ohlryn/blob/main/CONTRIBUTING.md) and [contributor agreement](https://github.com/ohlryn/ohlryn/blob/main/CLA.md)
+- [Reporting security issues](https://github.com/ohlryn/ohlryn/blob/main/SECURITY.md) and [code of conduct](https://github.com/ohlryn/ohlryn/blob/main/CODE_OF_CONDUCT.md)
+- [Third-party notices](https://github.com/ohlryn/ohlryn/blob/main/NOTICE) and [release policy](https://github.com/ohlryn/ohlryn/blob/main/docs/releasing.md)

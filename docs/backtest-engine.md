@@ -121,7 +121,7 @@ every supplied row. The manifest data fingerprint, however, is taken from the
 candles that actually ran: under a non-`always_open` calendar it identifies the
 executed frame rather than the whole input file.
 
-Signal callbacks retain the vector-backtester Python callback shape and receive
+Signal callbacks retain the legacy backtester Python callback shape and receive
 a mutable shallow Copy-on-Write working frame over the engine-owned canonical
 frame for the instrument's whole executed timeline. The pass runs once per run
 — and again only where a scheduled parameter change makes the published columns
@@ -186,7 +186,7 @@ The runtime dependency is
 reported datetime-related segfault risk intersects this callback contract. The
 3.x-only range makes Copy-on-Write semantics part of the supported runtime
 contract. It changes the dependency baseline, not the callback interface; the
-existing vector-backtester runtime must be upgraded separately before both
+existing legacy backtester runtime must be upgraded separately before both
 packages can share one environment. The contract was checked against the
 official pandas 3.0 documentation and distribution metadata on 2026-07-21.
 

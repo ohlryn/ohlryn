@@ -149,7 +149,7 @@ _DEFINITIVE_SUBMISSION_REJECTIONS: Final = frozenset(
         -1008, -1015, -1021, -1022, -1100, -1101, -1102, -1106,
         # request: precision, order type, side, symbol
         -1111, -1116, -1117, -1121,
-        # API key format, key/IP/permission
+        # Credential format, IP restriction, permissions
         -2014, -2015,
         # order rejected, margin, would trigger, reduce-only, leverage bracket
         -2010, -2019, -2021, -2022, -2027, -2028,

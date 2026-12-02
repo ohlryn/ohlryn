@@ -1,4 +1,4 @@
-"""Generic validation tools keep vector-backtester's numbers and drop its policy."""
+"""Generic validation tools keep legacy backtester's numbers and drop its policy."""
 
 import hashlib
 import json
@@ -106,13 +106,13 @@ def _perturb_golden(case: dict) -> pd.DataFrame:
     return perturb_ohlcv(frame, spec, np.random.default_rng(given["rng_seed"]))
 
 
-def test_golden_fixture_names_the_vector_implementation_it_captured() -> None:
-    assert GOLDEN["reference"]["implementation"] == "vector-backtester"
+def test_golden_fixture_names_the_legacy_implementation_it_captured() -> None:
+    assert GOLDEN["reference"]["implementation"] == "legacy backtester"
     assert len(GOLDEN["reference"]["sha"]) == 40
 
 
 @pytest.mark.parametrize("case", GOLDEN["monte_carlo"], ids=lambda case: case["label"])
-def test_monte_carlo_reproduces_the_vector_numbers_for_the_same_seed(case: dict) -> None:
+def test_monte_carlo_reproduces_the_legacy_numbers_for_the_same_seed(case: dict) -> None:
     result = _run_golden_monte_carlo(case)
 
     assert {
@@ -150,7 +150,7 @@ def test_monte_carlo_reproduces_the_vector_numbers_for_the_same_seed(case: dict)
 
 
 @pytest.mark.parametrize("case", GOLDEN["perturbation"], ids=lambda case: case["label"])
-def test_perturbation_reproduces_the_vector_candles_for_the_same_generator(case: dict) -> None:
+def test_perturbation_reproduces_the_legacy_candles_for_the_same_generator(case: dict) -> None:
     perturbed = _perturb_golden(case)
 
     assert {
@@ -160,7 +160,7 @@ def test_perturbation_reproduces_the_vector_candles_for_the_same_generator(case:
 
 
 @pytest.mark.parametrize("case", GOLDEN["perturbation"], ids=lambda case: case["label"])
-def test_perturbation_atr_scale_reproduces_the_vector_warmup(case: dict) -> None:
+def test_perturbation_atr_scale_reproduces_the_legacy_warmup(case: dict) -> None:
     given = case["input"]
     frame = _ohlcv(given["candle_count"])
 
@@ -173,7 +173,7 @@ def test_perturbation_atr_scale_reproduces_the_vector_warmup(case: dict) -> None
 @pytest.mark.parametrize(
     "case", GOLDEN["original_percentile"], ids=lambda case: str(case["original"])
 )
-def test_original_percentile_reproduces_the_vector_tie_and_empty_handling(case: dict) -> None:
+def test_original_percentile_reproduces_the_legacy_tie_and_empty_handling(case: dict) -> None:
     assert _scalar(original_percentile(case["original"], case["simulated"])) == case["expected"]
 
 
@@ -271,7 +271,7 @@ def test_public_docs_state_the_mechanism_policy_boundary() -> None:
         "Retention gates, pass/flag verdicts and their calibration are not part of this package",
         "shuffle first and bootstrap second",
         "records it as `MonteCarloResult.seed`",
-        "classified `vector-bug`",
+        "classified `legacy-divergence`",
     ):
         assert statement in doc
 
@@ -409,9 +409,9 @@ def test_monte_carlo_requires_more_than_one_trade() -> None:
     ],
 )
 def test_monte_carlo_refuses_a_sequence_that_exhausts_the_capital(pnl_sequence: list) -> None:
-    """Documented divergence from vector-backtester, classified vector-bug.
+    """Documented divergence from legacy backtester, classified legacy-divergence.
 
-    vector divides by the spent balance instead: ``[-600, -600, 50]`` on 1,000
+    the legacy implementation divides by the spent balance instead: ``[-600, -600, 50]`` on 1,000
     capital reports the closing win as a 25% loss, a -120% max drawdown, and a
     profit factor of 0 even though a winning trade exists.
     """

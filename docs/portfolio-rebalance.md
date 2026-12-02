@@ -292,7 +292,7 @@ specified separately and leverage retained in execution configuration. Weights p
 cash sum to one. An 80% investment of a 95% account allocation targets 76% of equity.
 `allocate`, `keep`, `cash` and `unavailable(reason)` distinguish replacement,
 preservation, liquidation and failure. Cash-only liquidation does not require an
-entry risk allowance. Optional long/short counts constrain strategies such as sampletrend;
+entry risk allowance. Optional long/short counts constrain strategies such as the ranking example;
 they are not global constants.
 
 Schedules include anchored `IntervalSchedule`, calendar `MonthEndSchedule` (with

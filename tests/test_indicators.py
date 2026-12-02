@@ -369,7 +369,7 @@ def test_behavior_fixture_covers_the_approved_scope() -> None:
 
     assert BEHAVIOR_FIXTURE["schema_version"] == 5
     assert BEHAVIOR_FIXTURE["reference"] == {
-        "implementation": "vector-backtester",
+        "implementation": "legacy backtester",
         "sha": "d3bdbdd024a0c0b7cfd4be95082815f93d76f0d6",
     }
     assert corrected | added | parity == set(indicators.__all__)

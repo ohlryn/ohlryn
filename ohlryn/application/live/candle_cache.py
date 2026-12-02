@@ -50,9 +50,8 @@ def retained_history(fetch_budget: int) -> int:
     accumulating history store hid that -- charts read it, not the provider --
     and it stops hiding it the moment that store goes away.
 
-    The numbers are the ones Vector's live provider has always used:
-    ``max(5000, declared + 500)``, where 5000 is also the candle endpoint's
-    maximum page.
+    The provider retains ``max(5000, declared + 500)`` candles. The minimum of
+    5000 is also the candle endpoint's maximum page size.
     """
 
     return max(_CHART_HISTORY_BARS, fetch_budget + _RETENTION_HEADROOM_BARS)

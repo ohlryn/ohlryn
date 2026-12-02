@@ -233,7 +233,7 @@ def test_publishing_the_document_leaves_no_reference_on_the_retained_analysis():
 
     pandas의 copy-on-write는 슬라이스 하나마다 원본 블록마다 weakref를 단다. 죽은
     참조는 블록당 수백 개가 차야 치워지므로, 매 tick 종목마다 `iloc[:stop]`을 하나씩
-    만들면 그만큼이 종목 수에 비례해 남는다 -- sampletrend 527종목에서 약 460MB였고,
+    만들면 그만큼이 종목 수에 비례해 남는다 -- the ranking example 527종목에서 약 460MB였고,
     pymalloc이 그 arena를 돌려주지 않아 RSS가 그 높이에 고정됐다. 문서가 원한 것은
     "분석이 있는가"뿐이라 프레임을 만들 이유가 없다.
     """

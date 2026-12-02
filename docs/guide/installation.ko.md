@@ -1,12 +1,13 @@
 # 설치와 첫 실행
 
-이 장에서는 예제를 실행한 뒤, 저장된 결과가 저장소의 예제 결과와 같은지 확인합니다.
-Python 3.12 이상을 준비하고 [uv](https://docs.astral.sh/uv/getting-started/installation/)를
-설치하세요. Ohlryn은 아직 패키지 인덱스에 없습니다. 저장소 checkout 없이 전략
-프로젝트를 시작하려면 CLI를 설치하고 프로젝트를 초기화하세요.
+Python 3.12 이상을 준비하고 가상 환경을 활성화하세요. PyPI에서 CLI를
+설치하고 함께 제공되는 예제를 실행합니다. 사전 릴리스만 있는 동안은 `--pre`를 사용하세요.
 
 ```bash
-uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install --pre ohlryn
+ohlryn doctor
 ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
@@ -18,7 +19,7 @@ ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 마지막 명령은 설치 상태를 확인합니다. 끝에 `status: ok`가 있는지 보세요.
 
 ```bash
-git clone git@github.com:ohlryn/ohlryn.git
+git clone https://github.com/ohlryn/ohlryn.git
 cd ohlryn
 uv sync
 source .venv/bin/activate
@@ -48,13 +49,6 @@ python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .
 ohlryn doctor
-```
-
-저장소를 복제하지 않고 기존 프로젝트에 설치하려면 SSH 주소를 사용하세요.
-비공개 저장소에 접근할 권한이 필요합니다.
-
-```bash
-uv pip install git+ssh://git@github.com/ohlryn/ohlryn
 ```
 
 ## 커밋된 예제 그대로 돌리기

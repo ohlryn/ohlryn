@@ -128,7 +128,6 @@ def verified_prices(
         actual = _native_receipt(
             relevant,
             frames,
-            backend,
             price_inputs,
             pair=pair,
             data_dir=data_dir,
@@ -186,7 +185,6 @@ def _native_frame_digest(frame: pd.DataFrame) -> bytes:
 def _native_receipt(
     strategies: list[dict[str, Any]],
     frames: dict[str, pd.DataFrame],
-    backend: str,
     receipts: Sequence[dict[str, Any]],
     *,
     pair: str,
@@ -211,15 +209,6 @@ def _native_receipt(
         if receipts and receipt is None:
             raise ValueError("Price chart unavailable: native input declaration is missing.")
         resampled = receipt["resampled_timeframes"] if receipt is not None else []
-        # Historical trading-strategies SampleLadderStrategy hashes this internal-only
-        # frame marker. Its stored receipt still has to match; no strategy code
-        # is imported and no stored informative input is replaced by a resample.
-        if (
-            receipt is None
-            and backend == "trading-strategies.rust"
-            and strategy["class_name"] == "SampleLadderStrategy"
-        ):
-            resampled = [strategy.get("strategy_params", {}).get("confirmation_timeframe", "480m")]
         auxiliary = (
             receipt["auxiliary_series"]
             if receipt is not None

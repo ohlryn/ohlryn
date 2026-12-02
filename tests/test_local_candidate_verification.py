@@ -271,7 +271,7 @@ def test_an_unrecognised_external_backend_is_refused_even_with_a_sealed_candidat
 def test_native_implementation_digest_reads_only_rust_backends_with_a_digest():
     from ohlryn.backtest.engine.artifact import native_implementation_digest
 
-    backend = {"name": "trading-strategies.rust", "version": "0.1.0+" + "cd" * 32}
+    backend = {"name": "example-provider.rust", "version": "0.1.0+" + "cd" * 32}
     assert native_implementation_digest(backend) == "cd" * 32
     assert native_implementation_digest({"name": "a.rust", "version": "1"}) is None
     assert native_implementation_digest({"name": "a.python", "version": "1+ab"}) is None

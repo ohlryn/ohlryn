@@ -1,23 +1,8 @@
 """Reference refresh decision, execution and producer identity.
 
-Ported from Vector's ``scripts/native_reference.py``, which already carried
-almost no Vector-specific dependency -- it already consumed
-``ohlryn.reference``, ``ohlryn.acquisition``, ``ohlryn.config`` and
-``ohlryn.data`` directly. Two things change from that source:
-
-1. ``scripts.reference_checkpoint`` becomes
-   ``ohlryn.application.reference.checkpoint`` (also ported, see that
-   module).
-2. Engine identity no longer comes from ``importlib.metadata``'s installed
-   VCS revision (Vector's deploy path pip-installed Ohlryn from a Git ref).
-   Ohlryn's own capsule/candidate model (Q1-Q3) already pins an exact engine
-   identity -- Git ref, wheel SHA-256, and the capsule digest that also covers
-   the dependency graph -- into every environment variable a materialized
-   release's launcher sets before this process ever imports. Reading
-   ``ohlryn.backtest.artifacts.current_build_attestation()`` is that same
-   identity Q2's live order gate already trusts, and it is *more* exact than
-   Vector's revision string: it also attests the dependency environment, not
-   only the engine's own commit.
+A materialized release attests the exact engine wheel and dependency graph
+through ``ohlryn.backtest.artifacts.current_build_attestation()``. A refresh
+uses the same attestation as the live order gate to identify its producer.
 """
 
 from __future__ import annotations

@@ -34,15 +34,10 @@ Use `ohlryn download` to save public exchange candles in the required folders.
 No format conversion is needed afterward:
 
 ```bash
-uv sync
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ```
 
-Download dependencies are included by default. For an editable pip install:
-
-```bash
-python -m pip install -e .
-```
+The [standard installation](installation.md) includes download dependencies.
 
 Choose the market with the pair: `BTC/USDT` means spot and `BTC/USDT:USDT`
 means a USD-margined future. Choose the exchange with `--source`: `binance`,
@@ -571,14 +566,14 @@ yet. A missing file cannot establish that.
 
 ## Download from a config
 
-Like Vector's config download, Ohlryn reads instruments, primary/informative
+Ohlryn reads instruments, primary/informative
 candle timeframes -- and the finer ones a strategy's session candles are built
 from -- sources, dates and the funding cost switch from strategy configs. It imports no strategy classes and requires no existing candle files,
 so a fresh data directory can be prepared.
 
 ```sh
-ohlryn download --config configs/sampletrend.json --start 2019-09-01
-ohlryn download --config configs/sampletrend.json --all --start 2019-09-01
+ohlryn download --config configs/demo-rank.json --start 2019-09-01
+ohlryn download --config configs/demo-rank.json --all --start 2019-09-01
 ```
 
 The first command uses the configured instruments; the second expands to all
@@ -637,7 +632,7 @@ cycle's `data_through` -- a backtest logs the cycle as incomplete, a live run re
 asks again at its next decision. How old the last observation may be depends on the series'
 release schedule, so that is the strategy's to judge from `visible_through`.
 
-## All symbols for sampletrend
+## All symbols for DEMO-RANK
 
 ```sh
 ohlryn download --all --source binance --market-type perpetual --quote USDT \

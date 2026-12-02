@@ -1,47 +1,16 @@
 # 전략 소스 계약
 
-이 문서는 전략 소스를 `vector-backtester`에서 Ohlryn으로 이관하기 위한
-canonical 목록입니다. **공개 메커니즘만** 서술합니다. 전략 구현, 파라미터,
-데이터, 결과, 운영 임계값, 선택 방법론은 담지 않습니다.
-
-목록의 기준선은 `vector-backtester` `origin/main`의 `4327cba`입니다. 조사는 base
-인터페이스, 백테스트와 라이브 호출 지점, 추적 중인 전략 서브클래스 58개의 모양을
-다뤘습니다. 아래 개수는 **호환성 증거이지 어떤 전략이나 파라미터에 대한 보증이
-아닙니다.**
-
-그 조사에서 나온 직접·추이적 소스 의존성 표면은 모두 공개 Ohlryn, private vector
-확장, 외부 workspace, 또는 명시적으로 유보된 패키지 결정 중 하나에 속합니다. 이
-문서는 그 경계를 서술합니다. 바탕이 된 호출 개수는 다시 적지 않습니다. 그 개수는
-사설 기준선에서 측정된 값이라 기준선과 함께 어긋나지만, 그것이 보여주는 경계는
-그렇지 않기 때문입니다.
+외부 전략은 `ohlryn.strategy`에서 콜백 계약을, `ohlryn.models.trade`에서
+콜백에 전달되는 도메인 타입을 가져옵니다.
 
 ## import와 정체성 계약
 
-새 전략 소스는 콜백 계약을 `ohlryn.strategy` 파사드에서, 콜백에 보이는
-canonical 도메인 값을 `ohlryn.models.trade`에서 import합니다. 기존 전략의 이관은
-**import만 바꾸는 재작성**입니다.
+`ohlryn.strategy`는 `IStrategy`, `DataProvider`, `Repository`, `TradeExecutor`를
+공개합니다. `ohlryn.strategy.interface`는 같은 계약 객체를 재수출합니다.
+콜백의 도메인 값은 `ohlryn.models.trade`에 정의합니다. 두 전략 import 경로의 객체
+정체성이 같으므로 래퍼 서브클래스 없이 사용할 수 있습니다.
 
-| 기존 import | canonical Ohlryn import |
-|---|---|
-| `vector_backtester.simulator.interface.IStrategy` | `ohlryn.strategy.IStrategy` |
-| `vector_backtester.models.trade`의 콜백 타입 | `ohlryn.models.trade`의 같은 이름 |
-| `vector_backtester.simulator.data.DataProvider` | `ohlryn.strategy.DataProvider` |
-| `vector_backtester.interfaces.IRepository` | `ohlryn.strategy.Repository` |
-| `vector_backtester.simulator.position_manager.PositionManager` | `ohlryn.strategy.TradeExecutor` |
-
-`ohlryn.strategy.interface`는 Ohlryn의 호환 모듈입니다. 계약 객체를 재수출할 뿐
-래퍼 서브클래스를 결코 만들지 않습니다. 따라서
-`ohlryn.strategy.interface.IStrategy is ohlryn.strategy.IStrategy`입니다. 콜백
-도메인 값은 `ohlryn.models.trade`에서 canonical화되며, `ohlryn.strategy`도
-`ohlryn.strategy.interface`도 그 이름들을 수출하지 않습니다. 나중에 vector 소비자
-import를 갱신할 때는 `ohlryn.models.trade`를 직접 가리켜야 하고 어떤 호환 타입
-모듈도 들이지 말아야 합니다. 그 소비자 변경은 Ohlryn 밖에 남으며 전략 계약
-패키지에 구현되어서는 안 됩니다.
-
-구체적인 vector 전용 타입, 라이브 거래소 객체, 전략 카탈로그, builder/filter
-구현은 Ohlryn 의존성이 되지 않습니다. 그런 구체 객체를 import하거나 그것에 대해
-타입 검사를 하는 전략은 private 어댑터나 의도된 이후의 공개 계약이 필요합니다.
-**import 정체성을 래퍼 서브클래스로 흉내 내서는 안 됩니다.**
+전략 카탈로그, 전략별 필터, 거래소 객체에 필요한 어댑터는 외부 프로젝트에서 관리합니다.
 
 ## 클래스 속성
 
@@ -155,7 +124,7 @@ fn scheduled_params(&self) -> &'static [ScheduledParam] {
 소스 호환 기본값을 가집니다. 엔진은 시그널과 생애주기 그룹만 실행하며, 다른 콜백이
 존재한다는 사실이 범용 엔진 실행을 주장하지 않습니다.
 
-세 시그널 콜백은 vector-backtester의 Python 전략 표면을 명시적인
+세 시그널 콜백은 legacy backtester의 Python 전략 표면을 명시적인
 `pandas.DataFrame → pandas.DataFrame` 계약으로 유지합니다. 기존 전략은 canonical
 base 클래스 import만 Ohlryn으로 바꾸고 세 시그널 콜백 모양은 그대로 둘 수
 있습니다. 반면 entry target 콜백은 명시적인

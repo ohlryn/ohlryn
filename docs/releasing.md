@@ -1,9 +1,8 @@
 # Releases
 
-Until the repository is published, Ohlryn has no tags and no registry releases:
-a consumer pins a Git commit, and the version numbers below still move with
-the code. Tags, PyPI and crates.io start when the repository is published;
-the tag step of [cutting a release](#cutting-a-release) is for then.
+Ohlryn releases follow [PEP 440](https://peps.python.org/pep-0440/). The first
+public version is planned as `0.1.0a1`, rehearsed on TestPyPI before PyPI.
+Pin live bot installs to an exact version, for example `ohlryn==0.1.0a1`.
 
 ## Two version numbers
 
@@ -11,7 +10,7 @@ Each package moves its own version, only for its own reason.
 
 | Number | Declared in | Raised when |
 | --- | --- | --- |
-| `ohlryn` version (PEP 440) | `pyproject.toml` `[project] version` and `ohlryn/__init__.py` `__version__` | every release; the tag is named after it |
+| `ohlryn` version (PEP 440) | `ohlryn/__init__.py` `__version__` | every release; the tag is named after it |
 | `ohlryn-engine` version (SemVer) | `crates/ohlryn-engine/Cargo.toml` `version` | the crate's public Rust API changes, by SemVer rules |
 
 The two are not kept equal, and neither decides whether a Rust provider may
@@ -46,36 +45,19 @@ cargo test
 
 ## Cutting a release
 
-1. On a branch, raise the `ohlryn` version in both places that declare it, and
-   the crate version if its public API changed.
+1. Update `ohlryn/__init__.py` on a branch. Hatch uses it for the package
+   metadata. Update the crate version when its public API changes.
 2. Rewrite the committed example artifacts and the documented `ohlryn doctor`
    output that print the version, and run the full suite and `cargo test`.
-3. Merge to `main`. Consumers pin the merge commit. Once the repository is
-   published, also tag the merge commit `v` followed by the `ohlryn` version
-   and push the tag; a tag never moves.
+3. Tag the release commit with `v` followed by the Ohlryn version. A tag and
+   an uploaded release filename are permanent.
 4. Before deploying the release to live bots, verify each live strategy again
    as described above.
 
-## Pinning a release
+## Building a Rust provider
 
-Pin the Python package and the provider crate to the same commit (`ohlryn init`
-writes both). The provider's crate and the Ohlryn that loads it then come from
-one revision.
-
-```toml
-# pyproject.toml
-[tool.uv.sources]
-ohlryn = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
-```
-
-```toml
-# crates/strategies/Cargo.toml
-[dependencies]
-ohlryn-provider = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
-```
-
-Pinned to different commits, the provider refuses to load, and `ohlryn doctor`
-warns about the difference first. After publication a tag (`tag = "v…"`) pins
-the same way. To build against a local checkout without committing its path,
-put a Cargo `[patch]` in your user-level `.cargo/config.toml` and run Python
-with `uv run --with-editable` on the checkout.
+The wheel includes the Python engine and its report viewer. Use a source
+checkout for development with a Rust provider or the operator console. Pin
+the provider crate and the Python checkout to the same commit. Use an editable
+Python install of that checkout while building the provider. See
+[Rust providers](rust-providers.md) for the full setup.

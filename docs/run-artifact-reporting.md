@@ -776,5 +776,5 @@ whenever every record carries both.
 
 This slice does not define a v2 artifact layout, persistent report cache, Config
 fingerprint binding, accounting economic-result binding, WFA fitness,
-selection/promotion/deploy policy, private vector metrics, Rust execution, or
+selection/promotion/deploy policy, private metrics, Rust execution, or
 live/server/monitor behavior.

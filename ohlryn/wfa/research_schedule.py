@@ -167,7 +167,7 @@ def detect_update_mode(
     now: datetime,
     force: bool,
 ) -> UpdateMode:
-    """Choose the same full/incremental/regenerate/skip lifecycle as Vector."""
+    """Choose a full run, incremental update, regeneration, or skip."""
 
     if force or not results_path.exists():
         return "full"

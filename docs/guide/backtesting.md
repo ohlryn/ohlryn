@@ -35,7 +35,7 @@ explains each measure and why some values may be unavailable.
 To run only part of an ensemble, pass its strategy IDs after `--strategy`:
 
 ```bash
-ohlryn backtest --config configs/ensemble.json --strategy redacted_cc879578b623a5ff sample-ladder
+ohlryn backtest --config configs/ensemble.json --strategy demo-trend grid
 ```
 
 Without `--strategy`, all strategies in the config run. Selected strategies
@@ -140,8 +140,9 @@ remain unavailable when the ledger has no per-trade attribution.
 Price charts read only declared run inputs under the supplied data root, including
 warm-up and informative frames, and require the canonical input fingerprint to
 match using that producer's contract. Native runs record optional `price_inputs`
-for internal resamples and auxiliary columns; historical native receipts retain
-full hash verification, including the trading-strategies redacted_22519de132dfa21e marker.
+for resampled and auxiliary inputs. If an older artifact lacks the
+declaration needed to reproduce its fingerprint, rerun the backtest to produce
+a verifiable chart.
 Reopening without `--data` retains result analysis and reports why price
 charts are unavailable. Missing or changed inputs also state the reason.
 New Python/native runs save the strategy's actual analyzed chart columns and
@@ -158,7 +159,7 @@ columns in an isolated temporary bridge. It never replays trades. Changed or
 unverifiable sources/inputs show an unavailable reason; legacy Python runs lacking
 helper-version receipts also remain unavailable. The original artifact/data are
 read-only. Per-trade cost attribution and missing account marks remain unavailable
-where not persisted. Blank cells do not mean zero; Vector is not required.
+where not persisted. A blank cell means the value is unavailable.
 
 
 Chart paging retains at most two candle pages. The report verifies original inputs
@@ -175,5 +176,4 @@ original high-water marks. Default markers show the worst three episodes; **View
 focuses one and **Full range** restores the complete period. Raw resolution keeps
 every observation. Timezone changes affect display only.
 
-The UI source is in `apps/report` (adapted from Vector at `36b552a8`); to rebuild
-packaged assets run `npm ci --prefix apps/report` and `npm run build --prefix apps/report`.
+The UI source is in `apps/report`. To rebuild the packaged assets, run `npm ci --prefix apps/report` and `npm run build --prefix apps/report`.

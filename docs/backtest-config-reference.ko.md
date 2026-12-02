@@ -322,7 +322,7 @@ ohlryn backtest --config examples/guide-walkthrough/dynamic-universe.jsonc \
 # Add --engine rust after building/installing examples/rust-provider/strategies.
 ```
 
-sampletrend-style config도 긴 종목 배열을 위 selector로 바꾸고 class·parameters·이력·
+횡단면 전략 설정도 긴 종목 배열을 위 selector로 바꾸고 class·parameters·이력·
 비용을 유지하면 됩니다. Python에서는 `load_backtest_spec`, `load_backtest_spec_file`,
 `load_backtest_spec_files`와 `run_backtest`/`build_engine`에 같은 `data_dir`를 전달합니다.
 

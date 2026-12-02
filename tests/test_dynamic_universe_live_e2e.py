@@ -265,7 +265,7 @@ def test_a_verified_run_that_states_a_protection_placement_admits_the_live_run(
     A strategy saying ``live.stop_loss: local`` backtests with that placement
     written into its resolved spec entry. The reader that compares a live
     document against the run it names refused the field as unknown, so
-    redacted_7a6a475244eadee5 and redacted_ca6833242f8292e4 -- both running the PAXG trend strategies --
+    demo-bot-east and demo-bot-west -- both running the PAXG trend strategies --
     could not be redeployed at all.
     """
 

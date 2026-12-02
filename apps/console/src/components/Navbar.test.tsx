@@ -20,14 +20,14 @@ const LocationEcho = () => {
 
 it('includes the strategy when Bots navigation opens a shared pair', () => {
     useConnectionStore.setState({
-        connections: [{ id: 'conn-1', name: 'redacted_7a6a475244eadee5', url: 'http://localhost:8010' }],
+        connections: [{ id: 'conn-1', name: 'demo-bot-east', url: 'http://localhost:8010' }],
     });
     useBotStore.setState({
         bots: [{
             connectionId: 'conn-1',
-            connectionName: 'redacted_7a6a475244eadee5',
+            connectionName: 'demo-bot-east',
             pair: 'BTC/USDT:USDT',
-            config_name: 'redacted_cc879578b623a5ff',
+            config_name: 'demo-trend',
             strategy_name: 'Breakout',
             is_running: true,
         } as BotStatusWithConnection],
@@ -42,13 +42,13 @@ it('includes the strategy when Bots navigation opens a shared pair', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Bots' }));
     expect(screen.getByTestId('location')).toHaveTextContent(
-        '/bot/conn-1/BTC%2FUSDT%3AUSDT?config=redacted_cc879578b623a5ff',
+        '/bot/conn-1/BTC%2FUSDT%3AUSDT?config=demo-trend',
     );
 });
 
 it('opens the connection list while its bots are still loading', () => {
     useConnectionStore.setState({
-        connections: [{ id: 'conn-1', name: 'redacted_7a6a475244eadee5', url: 'http://localhost:8010' }],
+        connections: [{ id: 'conn-1', name: 'demo-bot-east', url: 'http://localhost:8010' }],
     });
     useBotStore.setState({ bots: [] });
 

@@ -16,10 +16,10 @@ const originalConnections = useConnectionStore.getState();
 
 const bot = {
     connectionId: 'conn-1',
-    connectionName: 'redacted_7a6a475244eadee5',
+    connectionName: 'demo-bot-east',
     pair: 'BTC/USDT:USDT',
-    config_name: 'redacted_cc879578b623a5ff',
-    strategy_name: 'redacted_0b2c96d62aa1ed5d',
+    config_name: 'demo-trend',
+    strategy_name: 'SyntheticTrendStrategy',
     exchange: 'binance',
     timeframe: '15m',
     is_running: true,
@@ -40,7 +40,7 @@ afterEach(() => {
 describe('ConnectionDetail', () => {
     it('loads bots when opened directly after a page refresh', async () => {
         useConnectionStore.setState({
-            connections: [{ id: 'conn-1', name: 'redacted_7a6a475244eadee5', url: 'http://localhost:8010' }],
+            connections: [{ id: 'conn-1', name: 'demo-bot-east', url: 'http://localhost:8010' }],
         });
         const fetchBots = vi.fn(async () => {
             useBotStore.setState({ bots: [bot] });
@@ -55,19 +55,19 @@ describe('ConnectionDetail', () => {
             </MemoryRouter>,
         );
 
-        expect(await screen.findByText('redacted_cc879578b623a5ff')).toBeInTheDocument();
+        expect(await screen.findByText('demo-trend')).toBeInTheDocument();
         expect(fetchBots).toHaveBeenCalledOnce();
     });
 
     it('loads the selected connection even when another connection already has bots', async () => {
         useConnectionStore.setState({
-            connections: [{ id: 'conn-1', name: 'redacted_7a6a475244eadee5', url: 'http://localhost:8010' }],
+            connections: [{ id: 'conn-1', name: 'demo-bot-east', url: 'http://localhost:8010' }],
         });
         const fetchBots = vi.fn(async () => {
             useBotStore.setState({ bots: [bot] });
         });
         useBotStore.setState({
-            bots: [{ ...bot, connectionId: 'conn-2', connectionName: 'redacted_ca6833242f8292e4' }],
+            bots: [{ ...bot, connectionId: 'conn-2', connectionName: 'demo-bot-west' }],
             connectionStatuses: {},
             fetchBots,
         });
@@ -80,16 +80,16 @@ describe('ConnectionDetail', () => {
             </MemoryRouter>,
         );
 
-        expect(await screen.findByText('redacted_cc879578b623a5ff')).toBeInTheDocument();
+        expect(await screen.findByText('demo-trend')).toBeInTheDocument();
         expect(fetchBots).toHaveBeenCalledOnce();
     });
 
     it('opens the selected strategy when two bots share a pair', () => {
         useConnectionStore.setState({
-            connections: [{ id: 'conn-1', name: 'redacted_7a6a475244eadee5', url: 'http://localhost:8010' }],
+            connections: [{ id: 'conn-1', name: 'demo-bot-east', url: 'http://localhost:8010' }],
         });
         useBotStore.setState({
-            bots: [bot, { ...bot, config_name: 'redacted_5ce9663a95ea5cec' }],
+            bots: [bot, { ...bot, config_name: 'demo-reversal' }],
             connectionStatuses: { 'conn-1': { status: 'connected' } },
         });
 
@@ -102,9 +102,9 @@ describe('ConnectionDetail', () => {
             </MemoryRouter>,
         );
 
-        fireEvent.click(screen.getByText('redacted_5ce9663a95ea5cec'));
+        fireEvent.click(screen.getByText('demo-reversal'));
         expect(screen.getByTestId('location')).toHaveTextContent(
-            '/bot/conn-1/BTC%2FUSDT%3AUSDT?config=redacted_5ce9663a95ea5cec',
+            '/bot/conn-1/BTC%2FUSDT%3AUSDT?config=demo-reversal',
         );
     });
 });

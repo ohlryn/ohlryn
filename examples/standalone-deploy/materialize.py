@@ -81,18 +81,17 @@ inode=Path(cold['dependency_environment']).stat().st_ino
 warm=json.loads(subprocess.check_output(command,text=True))
 assert not cold['dependency_cache_hit'] and warm['dependency_cache_hit']
 assert inode==Path(warm['dependency_environment']).stat().st_ino
-probe_code="""import importlib.util,json,os,sys
+probe_code="""import json,os,sys
 from pathlib import Path
 import ohlryn
 from ohlryn.strategy import IStrategy,StrategyLoader,WorkspaceStrategySource
 catalog=StrategyLoader(IStrategy).load(WorkspaceStrategySource(Path(sys.argv[1])/'workspace'))
 strategy=catalog.select('StandaloneSample')
-assert importlib.util.find_spec('vector_backtester') is None
 print(json.dumps({'engine_origin':ohlryn.__file__,'strategy':strategy.__name__,'strategy_origin':str(catalog.source_path('StandaloneSample')),'capsule_digest':os.environ['OHLRYN_RUNTIME_CAPSULE_DIGEST']}))
 """
 probe=json.loads(subprocess.check_output([warm['python'],'-c',probe_code,str(Path(warm['release'])/'payload')],text=True))
 assert probe['capsule_digest']==request['digest']
-print(json.dumps({'cold':cold,'warm':warm,'probe':probe,'vector_importable':False}))
+print(json.dumps({'cold':cold,'warm':warm,'probe':probe}))
 '''
     request = {
         "guard": BOOTSTRAP_GUARD,

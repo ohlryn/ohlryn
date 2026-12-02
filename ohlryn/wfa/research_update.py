@@ -79,7 +79,7 @@ def resolve_research_data_range(
 def research_windows(
     data_start: datetime, data_end: datetime, train_days: int, test_days: int
 ) -> list[tuple[datetime, datetime, datetime, datetime]]:
-    """Vector's rolling day windows, including a final incomplete OOS interval."""
+    """Rolling day windows, including a final incomplete out-of-sample interval."""
 
     windows = []
     boundary = data_start + timedelta(days=train_days)

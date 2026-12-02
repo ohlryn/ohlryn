@@ -699,7 +699,7 @@ async def test_an_opening_fill_records_the_account_it_was_sized_against(store) -
 
 # --- the operator's own holdings ---------------------------------------------
 #
-# 2026-10-13, redacted_7a6a475244eadee5: a strategy short PAXG 1.028, and the operator bought
+# 2026-10-13, demo-bot-east: a strategy short PAXG 1.028, and the operator bought
 # back 0.002 of the account's short from the venue's app. The venue said -1.026,
 # the ledger -1.028, and every PAXG entry was held as a disagreement. Registered
 # as the operator's, the same account is understood.

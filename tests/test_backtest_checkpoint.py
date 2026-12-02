@@ -1200,7 +1200,7 @@ def _closed_by(hours, revise=None, *, column="close", slow_hours=None):
 
 
 def test_a_larger_informative_candle_closing_after_the_cursor_still_resumes():
-    """2026-10-14 redacted_ca6833242f8292e4: every reference run after a 1h or 4h close ran full.
+    """2026-10-14 demo-bot-west: every reference run after a 1h or 4h close ran full.
 
     The cursor's 1h candle opened at 4401; the 4h candle opened at 4400 had not
     closed when the prefix was read, and has by the next read. No candle the
@@ -1554,11 +1554,11 @@ def test_disappearing_active_series_cannot_return_successful_empty_resume():
 
 
 def test_pending_grid_levels_and_partial_adjustment_survive_checkpoint():
-    from _engine_backtest import _AdjustingStrategy, _SampleLadderStrategy
+    from _engine_backtest import _AdjustingStrategy, _SyntheticGridStrategy
 
     from ohlryn.models.trade import GridEntry, PositionSide
 
-    class SampleLadder(_SampleLadderStrategy):
+    class Grid(_SyntheticGridStrategy):
         async def grid_entries(self, current_time, pair):
             return [
                 GridEntry(1, 95.0, PositionSide.LONG, 100.0),

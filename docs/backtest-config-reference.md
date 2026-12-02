@@ -345,7 +345,7 @@ ohlryn backtest --config examples/guide-walkthrough/dynamic-universe.jsonc \
 # Add --engine rust after building/installing examples/rust-provider/strategies.
 ```
 
-The same selector form can replace the long instruments array of a sampletrend-style
+The same selector form can replace the long instruments array of a cross-sectional
 config while retaining that strategy's class, parameters, history, and costs.
 Python callers pass `data_dir` to `load_backtest_spec`, `load_backtest_spec_file`,
 or `load_backtest_spec_files`, then to `run_backtest`/`build_engine`.

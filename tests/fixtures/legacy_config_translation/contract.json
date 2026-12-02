@@ -7,12 +7,8 @@
     1
   ],
   "raw_reference": {
-    "repo_identity": "vector-backtester",
-    "path": "scripts/backtest.py",
-    "symbol": "KNOWN_TOP_LEVEL_CONFIG_KEYS",
     "audit_scope": "names-only",
     "name_count": 39,
-    "reference_head": "06b916383a292bd733826d2df4c56f924d6db4cb",
     "sorted_names_sha256": "6e4b8812736fc6e8edfcfe1a15b0b7e55318251a4316360f7c3fa99b0127d922"
   },
   "raw_top_level_semantics": [
@@ -297,7 +293,7 @@
       "classification": "accepted-divergence",
       "legacy_behavior": "pinned-python-backtest-no-op",
       "target_behavior": "StrategyDataRequirements.informative_timeframes",
-      "evidence": "vector-backtester@06b916383a292bd733826d2df4c56f924d6db4cb:scripts/backtest.py::parse_config_files"
+      "evidence": "legacy parser behavior"
     }
   ],
   "normalized_envelope_fields": [

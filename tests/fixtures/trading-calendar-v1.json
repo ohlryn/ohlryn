@@ -63,14 +63,14 @@
       "calendar_id": "us_rth",
       "at": "2026-03-07T17:00:00Z",
       "expected": "2026-03-09T13:30:00Z",
-      "classification": "vector-bug",
+      "classification": "legacy-divergence",
       "note": "Spring-forward weekend must use the new UTC offset."
     },
     {
       "calendar_id": "us_rth",
       "at": "2026-10-31T16:00:00Z",
       "expected": "2026-11-02T14:30:00Z",
-      "classification": "vector-bug",
+      "classification": "legacy-divergence",
       "note": "Fall-back weekend must use the new UTC offset."
     },
     {

@@ -1,0 +1,56 @@
+{
+  "provenance": "Legacy deployment identity fixture; expected re-derived without schema_version, which the graph no longer carries",
+  "requirements": "numpy==2.4.2\nhttpx==0.28.1\npyobjc-core==12.1 ; sys_platform == 'darwin'\nohlryn @ git+ssh://git@github.com/ohlryn/ohlryn.git@aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "target": {
+    "implementation_name": "cpython",
+    "implementation_version": "3.12.6",
+    "os_name": "posix",
+    "platform_machine": "x86_64",
+    "platform_release": "6.1.0",
+    "platform_system": "Linux",
+    "platform_version": "fixture",
+    "python_full_version": "3.12.6",
+    "platform_python_implementation": "CPython",
+    "python_version": "3.12",
+    "sys_platform": "linux",
+    "abi": "cpython-312-x86_64-linux-gnu",
+    "platform": "linux-x86_64"
+  },
+  "extras": [
+    "LIVE",
+    "live"
+  ],
+  "expected": {
+    "target": {
+      "implementation_name": "cpython",
+      "implementation_version": "3.12.6",
+      "os_name": "posix",
+      "platform_machine": "x86_64",
+      "platform_release": "6.1.0",
+      "platform_system": "Linux",
+      "platform_version": "fixture",
+      "python_full_version": "3.12.6",
+      "platform_python_implementation": "CPython",
+      "python_version": "3.12",
+      "sys_platform": "linux",
+      "abi": "cpython-312-x86_64-linux-gnu",
+      "platform": "linux-x86_64"
+    },
+    "extras": [
+      "live"
+    ],
+    "packages": [
+      {
+        "name": "httpx",
+        "version": "==0.28.1",
+        "source": "https://pypi.org/simple"
+      },
+      {
+        "name": "numpy",
+        "version": "==2.4.2",
+        "source": "https://pypi.org/simple"
+      }
+    ],
+    "dependency_digest": "7f1b0ef9234ea7741ecc8894e394676650e9f121767a12eafa4f6e9999f9307f"
+  }
+}

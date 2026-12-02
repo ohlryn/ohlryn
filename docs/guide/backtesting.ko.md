@@ -33,7 +33,7 @@ ohlryn report reports/runs/first-backtest
 앙상블 중 일부 전략만 실행하려면 `--strategy` 뒤에 전략 ID를 지정합니다.
 
 ```bash
-ohlryn backtest --config configs/ensemble.json --strategy redacted_cc879578b623a5ff sample-ladder
+ohlryn backtest --config configs/ensemble.json --strategy demo-trend grid
 ```
 
 `--strategy`가 없으면 설정 파일의 모든 전략을 실행합니다. 선택한 전략은
@@ -128,8 +128,8 @@ Annual R은 canonical gross `annualized_r_multiple`과 연결하고, 필터 거�
 없는 수수료·펀딩 분리는 unavailable과 이유를 유지합니다. 가격 차트는 주어진 data root 안의
 run 입력만 읽고 warm-up/informative frame을 포함해 producer별 계약으로 fingerprint를
 대조합니다. 새 native artifact는 내부 resample/보조 column 선언을 optional `price_inputs`로
-기록합니다. 기존 native receipt도 trading-strategies redacted_22519de132dfa21e의 내부 marker를 포함해
-원본 hash를 검증합니다.
+기록합니다. 오래된 아티팩트에 fingerprint 재현에 필요한 입력 선언이 빠져 있다면
+백테스트를 다시 실행해 검증 가능한 차트를 만듭니다.
 재열기에 `--data`가 없거나 입력이 변경/누락되면 가격 차트 불가 이유를 표시합니다.
 새 Python/native run은 실제 분석 프레임의 지표와 runtime `charts` 선언을 저장합니다.
 스케줄 파라미터를 적용한 값이며 main/subplot의 line·scatter를 개별 토글할 수 있습니다.
@@ -143,7 +143,7 @@ Git SDK 이력과 Rust/maturin 빌드 도구가 필요합니다. 원본 구현·
 source/입력이 다르거나 검증할 근거가 없으면 unavailable 이유를 표시합니다.
 helper version을 기록하지 않은 과거 Python run도 복원하지 않습니다.
 원본 artifact/data는 수정하지 않습니다. 저장되지 않은 거래별 비용 귀속·account mark는
-계속 unavailable이고 빈 칸은 0이 아닙니다. Vector는 필요하지 않습니다.
+계속 unavailable이며 빈 칸은 값을 확인할 수 없다는 뜻입니다.
 
 
 차트는 최대 두 candle page를 유지합니다. 원본 입력 검증과 분석 지표 연결은 cache별
@@ -157,5 +157,5 @@ peak/trough/recovery와 원래 HWM을 보존합니다. 기본 marker는 큰 낙�
 **View**로 한 구간을 선택한 뒤 **Full range**로 전체 기간에 복귀합니다. Raw는 모든
 관측치를 유지하고 timezone은 표시만 바꿉니다.
 
-UI 소스는 Vector `36b552a8`에서 이관한 `apps/report`에 있습니다. package assets는
+UI 소스는 `apps/report`에 있습니다. package assets는
 `npm ci --prefix apps/report`, `npm run build --prefix apps/report`로 다시 만듭니다.

@@ -50,12 +50,8 @@ def equity_curve_points(equity_curve: pd.DataFrame | None) -> list[dict[str, Any
 def _require_column(equity_curve: pd.DataFrame, name: str) -> pd.Series:
     """Read one equity mark column, refusing a gap instead of reporting no loss.
 
-    Vector's own ``_project_equity`` made this same refusal, for the same
-    reason: a missing ``realized_mdd`` narrows to ``0.0`` further down this
-    module, which reads as "no drawdown occurred" when the true answer is
-    "this could not be computed" -- a dangerous silent default for a risk
-    metric. Not live today (Ohlryn's own engine always emits both columns),
-    but the fail-closed check should not depend on that staying true forever.
+    A missing ``realized_mdd`` would otherwise narrow to ``0.0`` and report no
+    drawdown when the input cannot support that conclusion.
     """
 
     if name not in equity_curve.columns:
@@ -95,9 +91,7 @@ def calculate_trade_mdd(equity_curve: pd.DataFrame | None) -> float | None:
 
     Built from **one** report definition, not the full canonical metric set:
     the full set bootstraps unrelated confidence intervals and enforces
-    unrelated dataset requirements a bare equity curve cannot satisfy. This
-    mirrors exactly what Vector's own ``calculate_trade_mdd`` did, just
-    against Ohlryn's own ``build_report_model`` instead of an adapter over it.
+    unrelated dataset requirements a bare equity curve cannot satisfy.
     """
 
     if equity_curve is None or len(equity_curve) == 0:

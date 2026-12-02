@@ -1,9 +1,7 @@
 """Generation publication over Ohlryn's own checkpoint contract.
 
-Ported from Vector's ``scripts/reference_checkpoint.py``. The trade-MDD and
-equity-curve projection comes from ``ohlryn.application.reference.
-report_projection``, a thin projection over Ohlryn's own canonical report
-machinery with nothing Vector-specific in it.
+The reference report projects trade drawdown and equity through the
+canonical reporting model.
 
 A refresh resumes from the previous generation's checkpoint and publishes
 what it ran; it does not rerun anything to check itself. Whether a strategy's

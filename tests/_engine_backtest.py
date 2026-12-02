@@ -371,7 +371,7 @@ class _WeightedStrategy(_EnterThenExitStrategy):
     custom_risk: dict[str, float] = {}
 
 
-class _redacted_22519de132dfa21e(_EnterThenExitStrategy):
+class _SyntheticGridStrategy(_EnterThenExitStrategy):
     """Place one resting level below the market and never signal an entry."""
 
     level_price = 95.0

@@ -1,9 +1,8 @@
 # 릴리스
 
-저장소를 공개하기 전까지 Ohlryn에는 tag도 registry 릴리스도 없습니다. 소비자는
-Git 커밋으로 고정하고, 아래 버전 번호는 그래도 코드와 함께 움직입니다. tag와
-PyPI·crates.io는 저장소를 공개할 때부터이며, [릴리스 절차](#릴리스-절차)의 tag
-단계는 그때를 위한 것입니다.
+Ohlryn의 버전은 [PEP 440](https://peps.python.org/pep-0440/)을 따릅니다. 첫 공개
+버전은 `0.1.0a1`이며 PyPI 게시 전에 TestPyPI에서 설치를 확인합니다. 라이브 봇은
+`ohlryn==0.1.0a1`처럼 정확한 버전으로 고정합니다.
 
 ## 두 가지 버전 번호
 
@@ -11,7 +10,7 @@ PyPI·crates.io는 저장소를 공개할 때부터이며, [릴리스 절차](#�
 
 | 번호 | 선언 위치 | 올리는 때 |
 | --- | --- | --- |
-| `ohlryn` 버전 (PEP 440) | `pyproject.toml` `[project] version`과 `ohlryn/__init__.py` `__version__` | 릴리스마다. tag 이름이 이 번호입니다 |
+| `ohlryn` 버전 (PEP 440) | `ohlryn/__init__.py` `__version__` | 릴리스마다. tag 이름이 이 번호입니다 |
 | `ohlryn-engine` 버전 (SemVer) | `crates/ohlryn-engine/Cargo.toml` `version` | crate의 공개 Rust API가 바뀔 때, SemVer 규칙대로 |
 
 두 버전을 같은 값으로 맞추지 않으며, 둘 다 Rust provider가 돌 수 있는지를 정하지
@@ -43,32 +42,17 @@ cargo test
 
 ## 릴리스 절차
 
-1. 브랜치에서 `ohlryn` 버전을 선언한 두 곳을 올리고, 공개 API가 바뀌었다면 crate
-   버전도 올립니다.
+1. 브랜치에서 `ohlryn/__init__.py`의 버전을 올립니다. Hatch는 이 값을 패키지
+   메타데이터에 사용합니다. crate의 공개 API가 바뀌면 crate 버전도 올립니다.
 2. 버전을 출력하는 커밋된 예제 artifact와 문서의 `ohlryn doctor` 출력을 다시 쓰고,
    전체 테스트와 `cargo test`를 돌립니다.
-3. `main`에 머지합니다. 소비자는 머지 커밋으로 고정합니다. 저장소를 공개한 뒤에는
-   머지 커밋에 `v`와 `ohlryn` 버전을 이은 tag도 달아 push하며, tag는 옮기지 않습니다.
+3. 릴리스 커밋에 `v`와 Ohlryn 버전을 이은 tag를 답니다. tag와 게시한 릴리스
+   파일 이름은 다시 쓰지 않습니다.
 4. 라이브 봇에 배포하기 전에 위에 적은 대로 각 라이브 전략을 다시 검증합니다.
 
-## 릴리스로 고정하기
+## Rust provider 빌드
 
-Python 패키지와 provider crate를 같은 커밋으로 고정합니다(`ohlryn init`이 둘 다
-씁니다). 그러면 provider의 crate와 그것을 로드하는 Ohlryn이 한 revision에서 옵니다.
-
-```toml
-# pyproject.toml
-[tool.uv.sources]
-ohlryn = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
-```
-
-```toml
-# crates/strategies/Cargo.toml
-[dependencies]
-ohlryn-provider = { git = "ssh://git@github.com/ohlryn/ohlryn.git", rev = "<commit>" }
-```
-
-서로 다른 커밋으로 고정하면 provider는 로드를 거부하고, `ohlryn doctor`가 그 차이를
-먼저 경고합니다. 공개 뒤에는 tag(`tag = "v…"`)로도 같은 방식으로 고정합니다. 로컬
-checkout 경로를 커밋하지 않고 그것으로 빌드하려면 사용자 수준 `.cargo/config.toml`에
-Cargo `[patch]`를 두고, Python은 그 checkout에 `uv run --with-editable`을 씁니다.
+wheel에는 Python 엔진과 보고서 뷰어가 들어 있습니다. Rust provider 개발과 운영
+콘솔에는 소스 checkout을 사용합니다. provider crate와 Python checkout은 같은
+커밋으로 고정하고, provider를 빌드할 때 해당 checkout을 editable로 설치합니다.
+설치 절차는 [Rust provider](rust-providers.md)를 참고하세요.

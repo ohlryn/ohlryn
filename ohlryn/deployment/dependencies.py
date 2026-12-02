@@ -13,7 +13,7 @@ from .target import runtime_target
 def dependency_identity(
     requirements: str, *, target: Mapping[str, str], extras: Sequence[str] = ()
 ) -> dict:
-    """Match Vector #419's graph identity without its project exclusion.
+    """Normalize locked requirements to a target dependency identity.
 
     Export with --no-emit-project --no-emit-package ohlryn --no-hashes.
     Only the exact Ohlryn wheel is excluded here; no strategy package name is special.

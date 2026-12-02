@@ -22,7 +22,6 @@ REPOSITORY = Path(__file__).parents[1]
 CONTRACT_ROOT = Path(__file__).parent / "fixtures" / "legacy_config_translation"
 CONTRACT_PATH = CONTRACT_ROOT / "contract.json"
 CASES_PATH = CONTRACT_ROOT / "cases.json"
-DOCUMENTATION_PATH = REPOSITORY / "spec" / "legacy-config-translation-contract.md"
 TEST_CONTRACT_SCHEMA_PATH = CONTRACT_ROOT / "test-contract.schema.json"
 SCHEMA_NAMES = (
     "common.schema.json",
@@ -77,7 +76,6 @@ RAW_TOP_LEVEL_NAMES = {
     "timeframe",
     "wfa",
 }
-RAW_REFERENCE_HEAD = "06b916383a292bd733826d2df4c56f924d6db4cb"
 RAW_SORTED_NAMES_SHA256 = "6e4b8812736fc6e8edfcfe1a15b0b7e55318251a4316360f7c3fa99b0127d922"
 CANONICAL_MAX_INTEGER_ABS = 10**MAX_INTEGER_DIGITS - 1
 PRIVATE_NESTED_SCHEDULE_KEYS = frozenset({"param_schedule", "param_schedule_file"})
@@ -872,15 +870,6 @@ def _translate_test_only(
     return output
 
 
-def test_legacy_translation_contract_artifacts_are_present() -> None:
-    expected = (CONTRACT_PATH, CASES_PATH, TEST_CONTRACT_SCHEMA_PATH, DOCUMENTATION_PATH)
-
-    assert all(path.is_file() for path in expected)
-    assert "legacy-config-translation-contract.md" in (REPOSITORY / "spec" / "README.md").read_text(
-        encoding="utf-8"
-    )
-
-
 def test_contract_is_closed_and_separates_raw_audit_from_normalized_envelope() -> None:
     contract = _load_json(CONTRACT_PATH)
     assert set(contract) == {
@@ -1088,18 +1077,6 @@ def test_raw_legacy_top_level_audit_classifies_the_exact_39_reference_names() ->
     assert dispositions["maintenance_margin_rate"] == "map"
     assert dispositions["apply_funding_fee"] == "map"
     assert dispositions["portfolio_margin"] == "explicit-context"
-    documentation = DOCUMENTATION_PATH.read_text(encoding="utf-8")
-    assert all(f"`{name}`" in documentation for name in RAW_TOP_LEVEL_NAMES)
-    for statement in (
-        "first-file/global ownership",
-        "No public legacy default",
-        "normalized-envelope compatibility alias",
-        "non-executable private pre-boundary",
-        "Session is never compared to inferred calendar metadata",
-        "nullable, not optional",
-        "un-packaged Draft 2020-12",
-    ):
-        assert statement in documentation
 
 
 def test_repo_test_contract_schema_exists_and_is_valid_draft_2020_12() -> None:
@@ -1382,10 +1359,7 @@ def test_informative_timeframes_is_an_explicit_accepted_migration_divergence() -
             "classification": "accepted-divergence",
             "legacy_behavior": "pinned-python-backtest-no-op",
             "target_behavior": "StrategyDataRequirements.informative_timeframes",
-            "evidence": (
-                "vector-backtester@06b916383a292bd733826d2df4c56f924d6db4cb:"
-                "scripts/backtest.py::parse_config_files"
-            ),
+            "evidence": "legacy parser behavior",
         }
     ]
 
@@ -1494,13 +1468,11 @@ def test_cross_document_validator_rejects_error_taxonomy_drift(document_name: st
         _validate_test_document(drifted)
 
 
-def test_raw_audit_pin_records_reference_head_and_sorted_name_digest() -> None:
+def test_raw_audit_pin_records_sorted_name_digest() -> None:
     contract = _load_json(CONTRACT_PATH)
     reference = contract["raw_reference"]
     sorted_names = "".join(f"{name}\n" for name in sorted(RAW_TOP_LEVEL_NAMES))
 
-    assert reference["repo_identity"] == "vector-backtester"
-    assert reference["reference_head"] == RAW_REFERENCE_HEAD
     assert reference["sorted_names_sha256"] == RAW_SORTED_NAMES_SHA256
     assert hashlib.sha256(sorted_names.encode()).hexdigest() == RAW_SORTED_NAMES_SHA256
 

@@ -363,7 +363,7 @@
     }
   ],
   "reference": {
-    "implementation": "vector-backtester",
+    "implementation": "legacy backtester",
     "sha": "b128c576617cf2d8e685bd5683827db7d5591216"
   },
   "schema_version": 1

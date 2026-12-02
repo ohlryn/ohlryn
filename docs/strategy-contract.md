@@ -1,50 +1,17 @@
 # Strategy Source Contract
 
-This document is the canonical inventory for migrating strategy source
-from `vector-backtester` to Ohlryn. It describes public mechanics only. It does
-not contain strategy implementations, parameters, data, results, operational
-thresholds, or selection methodology.
-
-The inventory baseline is `vector-backtester` `origin/main` at `4327cba`. The
-survey covered the base interface, backtest and live call sites, and the shape of
-58 tracked strategy subclasses. Counts below are compatibility evidence, not an
-endorsement of any strategy or parameter.
-
-Every direct and transitive source-dependency surface in that survey belongs to
-public Ohlryn, the private vector extension, an external workspace, or an
-explicitly deferred package decision. This page states those boundaries. It does
-not restate the underlying call counts: they were measured against a private
-baseline and drift with it, while the boundary they illustrate does not.
+External strategies import callback contracts from `ohlryn.strategy` and
+the callback-visible domain types from `ohlryn.models.trade`.
 
 ## Import and identity contract
 
-New strategy source imports callback contracts from the `ohlryn.strategy`
-facade and the canonical callback-visible domain values from
-`ohlryn.models.trade`. Migration of an existing strategy is an import-only rewrite:
+The public strategy facade exports `IStrategy`, `DataProvider`, `Repository`, and
+`TradeExecutor`. The `ohlryn.strategy.interface` module re-exports the same
+contract objects. Callback domain values are defined in `ohlryn.models.trade`.
+Both strategy import paths preserve object identity.
 
-| Existing import | Canonical Ohlryn import |
-|---|---|
-| `vector_backtester.simulator.interface.IStrategy` | `ohlryn.strategy.IStrategy` |
-| callback types from `vector_backtester.models.trade` | the same names from `ohlryn.models.trade` |
-| `vector_backtester.simulator.data.DataProvider` | `ohlryn.strategy.DataProvider` |
-| `vector_backtester.interfaces.IRepository` | `ohlryn.strategy.Repository` |
-| `vector_backtester.simulator.position_manager.PositionManager` | `ohlryn.strategy.TradeExecutor` |
-
-`ohlryn.strategy.interface` is an Ohlryn compatibility module. It re-exports the
-contract objects and never creates wrapper subclasses. Therefore
-`ohlryn.strategy.interface.IStrategy is ohlryn.strategy.IStrategy`. Callback
-domain values are canonicalized in `ohlryn.models.trade`; neither
-`ohlryn.strategy` nor `ohlryn.strategy.interface` exports those names. When the
-vector consumer imports are updated later, they should point directly at
-`ohlryn.models.trade` and not introduce any compatibility type module. That
-consumer change remains outside Ohlryn and must not be implemented in its
-strategy contract package.
-
-Concrete vector-only types, live exchange objects, strategy catalogs, and
-builder/filter implementations do not become Ohlryn dependencies. A strategy
-that imports or type-checks against those concrete objects requires a private
-adapter or a deliberate later public contract; import identity must not be
-simulated with a wrapper subclass.
+External projects own any adapters they need for strategy catalogs,
+strategy-specific filters, or concrete exchange objects.
 
 ## Class attributes
 
@@ -167,7 +134,7 @@ methods have neutral source-compatible defaults. The engine executes the
 signal and lifecycle groups only; presence of any other callback does not claim
 general engine execution.
 
-The three signal callbacks retain the vector-backtester Python strategy
+The three signal callbacks retain the legacy backtester Python strategy
 surface as an explicit `pandas.DataFrame → pandas.DataFrame` contract. An
 existing strategy can keep its three signal callback shapes while changing the
 canonical base-class import to Ohlryn. Entry target callbacks instead receive

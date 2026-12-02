@@ -142,9 +142,8 @@ async def calculate_indicators(self, pair, dataframe):
 전략은 배정된 자본 전체로 시장가 주문을 내고, 손절·그리드·포지션 조정은 전혀
 하지 않습니다. `get_exit_order`와 `get_adjust_order`는
 [전략 계약](../strategy-contract.md)의 이관 원장에 override 0건으로 나오는데,
-이는 Vector에서 옮길 때 아무도 이 콜백을 바꿔 쓸 필요가 없었다는 뜻이지
-지원하지 않는다는 뜻이 아닙니다 — 둘 다 `get_entry_order`와 똑같이 백테스트와
-라이브 모두에서 실행됩니다.
+조사한 전략들은 두 콜백의 기본 동작을 사용했습니다. 둘 다 `get_entry_order`와
+같이 백테스트와 라이브에서 실행됩니다.
 
 포트폴리오 전략(`portfolio_rebalance_enable`)은 이 콜백으로 주문을 내지 않습니다.
 리밸런싱은 전략의 `execution` 선언대로 시장가나 지정가 사다리로 나갑니다

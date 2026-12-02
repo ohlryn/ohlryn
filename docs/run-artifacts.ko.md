@@ -78,4 +78,4 @@ UTF-8 키 길이를 8바이트 big-endian으로 + 정확한 UTF-8 키이며, SHA
 가능하고 저장 방식에 무관하게 남습니다. 기존 v1 아티팩트는 불변 canonical 리포트
 모델로 읽혀 [런 아티팩트 리포팅](run-artifact-reporting.md)에 서술된 등록 지표
 묶음으로 질의할 수 있습니다. release-lock 워크플로, 더 넓은 성과 지표, WFA
-오케스트레이션이나 fitness, private/vector 자산은 이 tracer 밖에 남습니다.
+오케스트레이션이나 fitness, private 자산은 이 tracer 밖에 남습니다.

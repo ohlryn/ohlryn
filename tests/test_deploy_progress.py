@@ -77,7 +77,7 @@ def test_a_failure_puts_cause_effect_and_next_step_on_their_own_lines():
 
 
 def _receipt(*warnings: dict) -> dict:
-    """The shape of the 2026-10-16 redacted_7a6a475244eadee5 receipt, trimmed to five steps."""
+    """The shape of the 2026-10-16 demo-bot-east receipt, trimmed to five steps."""
 
     return {
         "completed_steps": [
@@ -99,7 +99,7 @@ def _plan(*, reapply: bool = False):
     from types import SimpleNamespace
 
     return SimpleNamespace(
-        bot="redacted_7a6a475244eadee5", reapply=reapply, candidate_digest="0f665c8b1e65" + "0" * 52, release=""
+        bot="demo-bot-east", reapply=reapply, candidate_digest="0f665c8b1e65" + "0" * 52, release=""
     )
 
 
@@ -115,7 +115,7 @@ def test_a_finished_deploy_sums_up_what_changed_how_it_started_and_where_time_we
     )
 
     assert lines == [
-        "Deployment complete: redacted_7a6a475244eadee5 b0a6a276558a -> 0f665c8b1e65 · 56s",
+        "Deployment complete: demo-bot-east b0a6a276558a -> 0f665c8b1e65 · 56s",
         "  Bot: finished starting on the new release and stayed up 10s",
         "  Startup warnings: 1, listed above (Other warnings and errors: 1)",
         "  Slowest steps:",
@@ -133,7 +133,7 @@ def test_a_first_deploy_and_a_reapply_say_what_they_were():
         _plan(), _receipt(), previous_candidate=None, elapsed="1m 02s", way_back="stop it"
     )
     assert (
-        first[0] == "Deployment complete: redacted_7a6a475244eadee5 (first deployment) -> 0f665c8b1e65 · 1m 02s"
+        first[0] == "Deployment complete: demo-bot-east (first deployment) -> 0f665c8b1e65 · 1m 02s"
     )
     assert first[2] == "  Startup warnings: none"
 
@@ -141,7 +141,7 @@ def test_a_first_deploy_and_a_reapply_say_what_they_were():
         _plan(reapply=True), _receipt(), previous_candidate=None, elapsed="9s", way_back="unit"
     )
     assert again[:2] == [
-        "Reapplied: redacted_7a6a475244eadee5 -> 0f665c8b1e65 (registry unchanged) · 9s",
+        "Reapplied: demo-bot-east -> 0f665c8b1e65 (registry unchanged) · 9s",
         "  Bot: restarted on its active release and stayed up 10s",
     ]
 

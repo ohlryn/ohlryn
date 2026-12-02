@@ -547,7 +547,7 @@ export const deleteManualCashFlowWindow = async (
     });
 };
 
-// ── Cross-Sectional (sampletrend) ──
+// ── Cross-Sectional ──
 
 export interface UniverseEntry {
     pair: string;

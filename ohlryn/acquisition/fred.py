@@ -91,7 +91,7 @@ Not a gate. FRED publishes hundreds of thousands of series and a registry that
 decided which of them were acquirable would make every new one a change to the
 engine -- the same reason a research team's cost assumptions do not belong in a
 framework default. What it does is spare a caller from restating a cadence the
-engine can already state correctly, and give the names vector used a home so
+engine can already state correctly, and give the established names a home so
 its consumers keep calling these series what they called them.
 """
 

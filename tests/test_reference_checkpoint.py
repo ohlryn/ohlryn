@@ -1,15 +1,4 @@
-"""Checkpoint resume and generation publication.
-
-The real engine call (``run_checkpointed`` -> ``build_engine(...).
-run_checkpointed(...)``) is monkeypatched at the module level -- these tests
-are about the branching around that call (does a refresh read the checkpoint
-it may resume from and no other, does generation retention actually keep only
-the last two), not about the engine itself. This mirrors Vector's
-own ``tests/scripts/test_reference_resume.py`` scenarios; the engine there
-was real because their test also had a full tiny strategy/candle fixture
-already lying around for other tests. That fixture does not exist yet here,
-so the collaborator is faked at exactly the boundary this module owns.
-"""
+"""Checkpoint selection, resume, and generation retention around the engine call."""
 
 from __future__ import annotations
 

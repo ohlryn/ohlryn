@@ -199,26 +199,16 @@ def test_the_guide_walks_one_example_end_to_end(guide: str) -> None:
             assert "engine-backtest/config.jsonc" not in body, f"{name} ({locale})"
 
 
-def test_the_install_step_matches_where_the_package_actually_is(guide: str) -> None:
-    """설치 안내가 실제로 되는 것을 말해야 한다.
-
-    이 패키지는 인덱스에 없고 레포는 private이다. clone 경로는 SSH여야 하며
-    checkout은 lock으로 동기화한다. 자기 프로젝트에 직접 설치하는 경로도
-    같은 이유로 SSH URL을 사용한다.
-    """
-
+def test_the_install_step_covers_pypi_and_source_checkout() -> None:
     installation = _pages("ko")["installation"]
     data = _pages("ko")["data"]
 
-    assert "git clone git@github.com:ohlryn/ohlryn.git" in installation
+    assert "python -m pip install --pre ohlryn" in installation
+    assert "git clone https://github.com/ohlryn/ohlryn.git" in installation
     assert "uv sync" in installation
     assert "source .venv/bin/activate" in installation
-    assert "uv pip install git+ssh://git@github.com/ohlryn/ohlryn" in installation
     assert "ohlryn doctor\n```\n\n```\nOhlryn" in installation
-    assert "uv sync\n" in data
-    assert "python -m pip install -e ." in data
     assert "--extra download" not in data
-    assert re.search(r"pip install ['\"]?ohlryn", guide) is None
 
 
 def test_the_metric_set_list_is_the_registered_one(guide: str) -> None:

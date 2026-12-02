@@ -222,7 +222,7 @@ as an error.
 The migrated baseline measured a closed-session gap in local wall minutes and
 then treated that number as an absolute UTC duration. Around DST transitions,
 that can shift the true next opening by one hour. Ohlryn intentionally corrects
-this behavior; fixture cases classify the divergence as `vector-bug` rather
+this behavior; fixture cases classify the divergence as `legacy-divergence` rather
 than preserving it as compatibility.
 
 ## Market candles and strategy calendars

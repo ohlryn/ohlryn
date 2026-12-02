@@ -2,7 +2,7 @@
 
 BNX, ICP, LIT and TLM each miss days that Binance answers for without them, so
 no download fills them. The refresh records them as ``source_gaps``; these
-checks are about the backtest checkpointing across them, as sampletrend's daily
+checks are about the backtest checkpointing across them, as the ranking example's daily
 refresh would, instead of replaying from 2019 every day.
 """
 
@@ -181,7 +181,7 @@ def _refresher(tmp_path, monkeypatch, source, class_name, params):
         results = []
         outcomes = reference_producer.refresh_bot(
             document,
-            "sampletrend",
+            "demo-rank",
             tmp_path / reference,
             config_root=config_root,
             data_directory=data_dir,

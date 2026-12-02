@@ -1,4 +1,4 @@
-"""Vector-compatible WFA research input, kept separate from execution schedules."""
+"""WFA research inputs and parameter ranges."""
 
 from __future__ import annotations
 
@@ -53,7 +53,7 @@ def load_research_config(path: Path) -> ResearchConfig:
 
 
 def expand_research_grid(grid: Mapping[str, Any]) -> dict[str, list[Any]]:
-    """Expand inclusive range entries like Vector's active research sidecars."""
+    """Expand inclusive parameter ranges."""
 
     expanded: dict[str, list[Any]] = {}
     for name, specification in grid.items():

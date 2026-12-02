@@ -85,7 +85,7 @@
   `realized_pnl`을 legacy 기본값으로 받아들입니다.
 
 이 호환 선택들은 **쓰기 쪽 생략과 읽기 쪽 fallback뿐**입니다. 더 넓은 공개
-이관 어댑터나, 패키지 루트의 호환 모듈이나, vector 전용 DTO 표면을 뜻하지
+이관 어댑터나, 패키지 루트의 호환 모듈이나, 소비자 전용 DTO 표면을 뜻하지
 않습니다.
 
 ## 명시적으로 제외되는 범위
@@ -95,9 +95,8 @@
 - `EntryTarget`·`OrderStatus`·`MarketType`·`MarginMode`·`PendingOrder`·
   `get_order_position_effect`
 - 시뮬레이터·라이브·WFA·리포팅·거래소·배포 동작
-- vector-backtester import 호환 모듈이나 서브클래스 어댑터
+- 외부 패키지 import 호환 모듈이나 서브클래스 어댑터
 - 위의 정확한 공개 생성자·코덱·변경 헬퍼를 넘어서는 런타임 의미
 
-canonical 런타임 소유자는 `ohlryn.models.trade`입니다. vector 전용 DB 이관과
-그 밖의 소비자 동작은 이 패키지 경계 밖에 남으며 vector-backtester가
-소유합니다.
+canonical 런타임 소유자는 `ohlryn.models.trade`입니다.
+기존 DB 이관은 해당 소비자 애플리케이션이 맡습니다.

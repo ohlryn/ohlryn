@@ -72,7 +72,7 @@ methods. Read them as needed while following the [guide](guide/index.md).
 - [Cost accounting kernel](cost-kernel.md) — proportional commission and
   slippage, funding, and the cost ledger.
 - [Trade runtime contract](trade-runtime-contract.md) — canonical runtime
-  model parity, legacy codec fallbacks, and excluded vector-only behavior.
+  model parity, legacy codec fallbacks, and excluded consumer-specific behavior.
 - [Read-only allocation kernel](allocation-kernel.md) — arbitrary Python target
   strategies, completed-period context, and deterministic integer dry-run intents.
 - [Allocation backtest loop](allocation-backtest.md) — the calendar a rebalancing

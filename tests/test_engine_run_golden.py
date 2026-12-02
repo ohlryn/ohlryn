@@ -135,12 +135,13 @@ _CASES: dict[str, dict[str, object]] = {
 # 2026-10-16: get_capital True now reads weighted whole-account equity.
 # Base ac1f89c2 archive comparison proves every data/*.parquet byte unchanged;
 # only strategy_fingerprints and artifact_content_fingerprint in manifest.json move.
+# Synthetic fixture rename: all dataset bytes match; the source fingerprints move.
 _EXPECTED_DIGESTS: dict[str, str] = {
-    "contract_multiplier": "fb0b33dc8502cdad2820efb4754d6634497c843d36993614da1040fbaacf4815",
-    "levered_liquidation": "e5446391cc2b5892c0d35854d925a65993956d999bd19a18b52841800e7cea9d",
-    "scale_in": "c1ffa05e8390938a7e8ac82f4552db2a79971a982e21380ad93f77093b8cae91",
-    "short_round_trip": "7ebf415699274f144cdd8c7ac68dcaa5f1d6a3e81388d5bdde5cdb20562f7609",
-    "signal_entry_and_exit": "96866eb6cba634aa4985bb5930eff7113e312f0a5f6f38ac3b93af31d97e5d90",
+    "contract_multiplier": "8f598483badebe46bc7f226e9e5a2eea106ef0aca11d50a2fa62f4413f8294e7",
+    "levered_liquidation": "240fd7845dcf8fa11dd4837b90762d31f669d1812297440372c5a3b394c4dbfb",
+    "scale_in": "c251e8165846b12c19bcc52478b07e6dfb58afcf1013ea21257314bf4dadc269",
+    "short_round_trip": "4d930e46658d1b5023d41b668bf0d883b3f042c4d472e1551611511918c2b200",
+    "signal_entry_and_exit": "e4fc87dbf79e949afb62735d65e177bcdfbf05c04b889f54264d4ffe00421cde",
 }
 
 

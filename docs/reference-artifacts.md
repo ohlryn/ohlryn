@@ -1,8 +1,8 @@
 # Hourly reference backtests
 
-A reference is a historical simulation for one configured strategy. The producer is Vector; Ohlryn owns identity, market-data
-coverage and the Console reader. Deployment never starts a simulation in the
-Console process.
+A reference is a historical simulation for one configured strategy. The
+reference producer runs it separately from the Console. Ohlryn defines the
+reference identity and market-data coverage and serves the result to the Console.
 
 ## Version 2 contract
 
@@ -106,8 +106,7 @@ the production OOM is resolved or predict an AWS memory limit.
 That #394 fixture did not measure weekly audit or production-sized checkpoints.
 The separate follow-up below measures strategy boundaries and larger audits.
 
-The [measurement record](measurements/reference-memory-2026-10-14.json) pins the
-baseline and records every trial. The final profile models the producer's
+The final profile models the producer's
 metadata-only handoff with `--drop-previous-performance`; a real `refresh_bot`
 regression separately verifies that lifetime. Reproduce with a fresh fixture
 directory and pass a frozen source directory as `--source-root` for a baseline:
@@ -177,7 +176,7 @@ Resume indicator preparation uses each timeframe's declared history budget,
 scans series separately and retains only each required runtime window. What
 the strategies computed from those inputs is not compared.
 
-The [bounded warmup measurement](measurements/reference-checkpoint-warmup-2026-10-15.json)
+The bounded warmup measurement
 compares file-capture baseline `0ba32bc` with bounded resume, using the same
 16-pair × 12,000-bar input. Three fresh subprocesses per revision/path measured
 time including publication and sampled RSS/USS. Both input checkpoints use v2
@@ -199,7 +198,7 @@ indicator input does not eliminate their cost. The earlier diagnostic runs,
 including an audit timing outlier, are recorded separately because prefix-copy
 optimization followed them. Process peaks do not establish a KS cgroup cap.
 
-The [2026-10-15 follow-up](measurements/reference-checkpoint-streaming-2026-10-15.json)
+The 2026-10-15 follow-up
 compares buffered baseline `35a9dd3` with file capture. Each row summarizes three
 fresh subprocesses on the same original 16-pair × 12,000-bar input, without
 tracemalloc. Resume starts from equivalent native binary prefixes (v1 before,
@@ -221,9 +220,7 @@ These process measurements do not establish the operational KS cgroup limit.
 Use `--data-version original` for the above full/resume/audit comparison;
 `--mode full --no-checkpoint` measures the omission case.
 
-The earlier [measurement record](measurements/reference-strategy-memory-2026-10-14.json)
-pins baseline `9d7b431` (#394), source/input SHA-256 and fresh subprocess results.
-Both revisions use the same frozen candles and initial legacy JSON checkpoint,
+In the earlier comparison, both revisions use the same frozen candles and initial legacy JSON checkpoint,
 including migration-read costs. Refresh replaces only local acquisition, wraps
 histories for weak references, and verifies parity after measurement.
 

@@ -4,16 +4,21 @@ build-backend = "hatchling.build"
 
 [project]
 name = "ohlryn"
-version = "0.0.1a0"
+dynamic = ["version"]
+license = "LicenseRef-Ohlryn-AGPL-3.0-Strategy-Exception"
+license-files = ["LICENSE", "CLA.md", "NOTICE", "LICENSES/*.txt"]
+keywords = ["trading", "backtesting", "quantitative finance"]
 description = "A trading framework for strategy research and live trading"
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [
-  { name = "zeroam", email = "imdff0803@gmail.com" },
+  { name = "zeroam" },
 ]
 classifiers = [
   "Development Status :: 2 - Pre-Alpha",
   "Intended Audience :: Financial and Insurance Industry",
+  "Operating System :: OS Independent",
+  "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.12",
   "Topic :: Office/Business :: Financial :: Investment",
 ]
@@ -116,9 +121,15 @@ docs = [
 [project.urls]
 Homepage = "https://github.com/ohlryn/ohlryn"
 Repository = "https://github.com/ohlryn/ohlryn"
+Documentation = "https://github.com/ohlryn/ohlryn/tree/main/docs"
+Issues = "https://github.com/ohlryn/ohlryn/issues"
+Changelog = "https://github.com/ohlryn/ohlryn/releases"
 
 [project.scripts]
 ohlryn = "ohlryn.cli:main"
+
+[tool.hatch.version]
+path = "ohlryn/__init__.py"
 
 [tool.hatch.build.targets.wheel]
 # The repository ignores generated strategy_configs directories; these two
@@ -126,6 +137,7 @@ ohlryn = "ohlryn.cli:main"
 artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
 
 [tool.hatch.build.targets.sdist]
+include = ["/ohlryn", "/README.md", "/pyproject.toml", "/LICENSE", "/CLA.md", "/NOTICE", "/LICENSES"]
 artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
 
 [tool.ruff]

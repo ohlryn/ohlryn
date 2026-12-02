@@ -247,10 +247,9 @@ the absence of a reading rather than an extreme one.
 
 The default-call contract is locked against a deterministic 600-row OHLCV
 fixture. It records return kind, columns, dtypes, first-valid positions, and a
-rounded numerical digest for every public callable. The migration source is
-vector-backtester commit `d3bdbdd024a0c0b7cfd4be95082815f93d76f0d6`.
+rounded numerical digest for every public callable.
 
-Thirty callables still reproduce that source exactly. Twenty-five no longer do,
+Thirty callables still match the legacy baseline. Twenty-five diverge,
 because they were moved onto the definition their name carries -- Wilder
 smoothing where the reference literature says Wilder, the population deviation
 where charting platforms use it, weights that do not drop the bar being

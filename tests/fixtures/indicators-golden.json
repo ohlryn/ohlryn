@@ -1,7 +1,7 @@
 {
   "schema_version": 5,
   "reference": {
-    "implementation": "vector-backtester",
+    "implementation": "legacy backtester",
     "sha": "d3bdbdd024a0c0b7cfd4be95082815f93d76f0d6"
   },
   "input": {

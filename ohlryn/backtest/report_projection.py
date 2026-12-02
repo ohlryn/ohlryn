@@ -1,4 +1,4 @@
-"""Vector report workflow projected from immutable Ohlryn ledgers.
+"""Build report views from immutable Ohlryn ledgers.
 
 No strategy import or replay happens here. Selection filters recorded trades;
 account equity cannot be split without a persisted attribution path.

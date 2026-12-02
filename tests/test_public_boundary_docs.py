@@ -188,23 +188,17 @@ def test_public_docs_include_the_trade_runtime_contract_receipt():
         "take_profit",
         "round-trips losslessly within the approved codec fields",
         'ValueError("current_average_price must be greater than 0")',
-        "vector-only behavior stays outside this package boundary",
+        "consumer-specific behavior stays outside this package boundary",
     ):
         assert statement in trade_doc
 
 
-def test_vector_legacy_database_migration_remains_consumer_owned():
+def test_legacy_database_migration_remains_consumer_owned():
     repository = Path(__file__).parents[1]
-    for private_adapter_path in (
-        repository / "ohlryn" / "application" / "live" / "vector_migration.py",
-        repository / "scripts" / "migrate_vector_live_db.py",
-    ):
-        assert not private_adapter_path.exists()
-
     capabilities = json.loads(
         (repository / "ohlryn" / "strategy" / "capabilities.json").read_text(encoding="utf-8")
     )["capabilities"]
-    migration = capabilities["migration.vector_legacy_adapter"]
+    migration = capabilities["migration.legacy_adapter"]
     assert migration["state"] == "private-extension"
     assert "Legacy database migration" in migration["notes"]
 
@@ -214,14 +208,8 @@ def test_vector_legacy_database_migration_remains_consumer_owned():
     korean = " ".join(
         (repository / "docs" / "trade-runtime-contract.ko.md").read_text(encoding="utf-8").split()
     )
-    # 번들 앱의 README 가 사설 마이그레이션 스크립트를 광고하지 않는다. 앱이
-    # `apps/monitor` 에서 `apps/console` 로 바뀌었고, 지키려는 경계는 같다.
-    shipped_app_readme = (repository / "apps" / "console" / "README.md").read_text(encoding="utf-8")
-    assert "That includes database migration" in english
-    assert "owned by vector-backtester" in english
-    assert "vector 전용 DB 이관" in korean
-    assert "vector-backtester가 소유" in korean
-    assert "migrate_vector_live_db.py" not in shipped_app_readme
+    assert "The consuming application owns legacy database migration" in english
+    assert "기존 DB 이관은 해당 소비자 애플리케이션이 맡습니다" in korean
 
 
 def test_public_docs_include_the_live_execution_contract():
@@ -274,7 +262,7 @@ def test_public_docs_include_the_trading_calendar_runtime_contract():
         "pandas_market_calendars",
         "SessionBounds",
         "closure_overrides",
-        "vector-bug",
+        "legacy-divergence",
     ):
         assert statement in calendar_doc
 
@@ -475,15 +463,12 @@ def test_public_docs_describe_the_data_layout_the_engine_reads():
         assert withdrawn not in engine_doc, withdrawn
 
     for statement in (
-        # Not `pip install ohlryn`: the package is not on an index, so that
-        # command fails and the README would be leading with something broken.
-        "pip install .",
+        "pip install ohlryn",
         "ohlryn doctor",
         "ohlryn doctor --config",
         "ohlryn report --list",
     ):
         assert statement in readme, statement
-    assert "pip install ohlryn" not in readme
 
 
 def test_public_docs_state_that_the_engine_consumes_the_scheduling_contract():
@@ -499,9 +484,7 @@ def test_public_docs_state_that_the_engine_consumes_the_scheduling_contract():
 def test_strategy_contract_does_not_restate_drifting_call_counts():
     """정확한 호출 개수는 사설 기준선에서 나온 값이라 문서가 복제하면 안 된다.
 
-    이 개수들은 `vector-backtester`의 `4327cba`를 AST로 센 결과였다. 그 감사
-    기록은 사설 레포 메타데이터라 공개 트리에서 제거했고, 문서가 숫자를 다시
-    적으면 대조할 근거 없이 어긋나는 값만 남는다. 경계는 산문으로 서술한다.
+    이 개수들은 내부 기준선에서 측정했으므로 공개 계약에 싣지 않는다. 경계는 산문으로 서술한다.
     """
 
     repository = Path(__file__).parents[1]

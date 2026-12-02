@@ -1,8 +1,8 @@
 # 시간별 참조 백테스트
 
 참조는 설정된 전략 하나의 과거 시뮬레이션이다.
-Vector가 생성기를 소유하고, Ohlryn은 식별 정보·시장 데이터 범위·Console 조회를 소유한다.
-배포해도 Console 프로세스 안에서 시뮬레이션을 시작하지 않는다.
+참조 생성기는 Console과 별도로 시뮬레이션을 실행한다. Ohlryn은 식별 정보와
+시장 데이터 범위를 정의하고 결과를 Console에 제공한다.
 
 ## 버전 2 계약
 
@@ -95,8 +95,7 @@ Python 추적량이 같아도 RSS 변동은 컸다. 축소된 로컬 fixture만�
 위 #394 측정에는 weekly audit와 운영 규모 checkpoint peak를 포함하지 않았다.
 아래 별도 후속 측정이 전략 경계와 더 큰 audit를 다룬다.
 
-[측정 기록](measurements/reference-memory-2026-10-14.json)에 baseline과 모든 회차를
-고정했다. 최종 profile은 `--drop-previous-performance`로 producer의 metadata-only
+최종 profile은 `--drop-previous-performance`로 producer의 metadata-only
 전달을 모델링하고, 실제 `refresh_bot` 회귀가 그 수명을 별도로 검증한다. 새로운 fixture
 디렉터리로 재현하며, baseline은 고정한 소스 디렉터리를 `--source-root`에 전달한다.
 
@@ -156,7 +155,7 @@ Resume의 지표 준비는 timeframe별 선언 budget `required_history_bars`(�
 새 봉만 사용한다. 기존 raw 입력 검증은 series별로 따로 scan하고 runtime에 필요한
 window만 보관한다. 그 입력으로 전략이 계산한 값은 비교하지 않는다.
 
-[Warmup 범위 제한 측정](measurements/reference-checkpoint-warmup-2026-10-15.json)은
+Warmup 범위 제한 측정은
 파일 capture baseline `0ba32bc`과 범위 제한 resume을 같은 16종목×12,000봉으로
 비교한다. 구성별 fresh subprocess 3회씩 발행 포함 시간과 RSS/USS를 측정했다.
 두 입력 checkpoint는 v2 binary이며 상태·raw 근거는 같고 analyzed 근거만 각 버전의
@@ -176,7 +175,7 @@ funding 검증 비용은 남는다. 지표 입력 제한으로 이 비용까지 
 먼저 실행한 진단 측정은 audit 시간 이상치를 포함해 별도 보존했다. 이후 prefix 복사를
 최적화했으므로 최종 중앙값에 섞지 않는다. 프로세스 peak로 KS cgroup 상한을 확정하지 않는다.
 
-[2026-10-15 후속 측정](measurements/reference-checkpoint-streaming-2026-10-15.json)은
+2026-10-15 후속 측정은
 buffer 방식 baseline `35a9dd3`과 파일 capture를 비교한다. 같은 원본 16종목×12,000봉을
 구성별 fresh subprocess 3회씩 tracemalloc 없이 실행했다. Resume은 같은 logical
 prefix를 측정 전에 준비한 native binary(v1 전/v2 후)에서 시작한다. 표는 wall time과
@@ -195,8 +194,7 @@ projection이 남아 있으므로 fresh full보다 peak가 높다. 이 프로세
 cgroup 상한 통과를 확정하지 않는다. 위 비교는 `--data-version original`을 사용하며,
 `--mode full --no-checkpoint`로 생략한 경우를 측정한다.
 
-이전 [측정 기록](measurements/reference-strategy-memory-2026-10-14.json)에 baseline
-`9d7b431`(#394), source/input SHA-256과 fresh subprocess 결과를 고정했다. 동일
+앞선 비교에는 동일
 frozen 캔들과 초기 legacy JSON checkpoint를 사용해 migration 읽기 비용도 포함한다.
 Refresh는 로컬 취득만 대체하고 약한 참조용으로 이력 list를 감싼다. Parity 검증은
 측정 종료 후 수행한다.

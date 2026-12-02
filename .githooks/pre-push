@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+refs=$(cat)
+[ -n "$refs" ] || exit 0
+printf '%s\n' "$refs" | python3 scripts/check_public_boundary.py --pre-push "$1"
+unset $(git rev-parse --local-env-vars)
+printf '%s\n' "$refs" | uv run --group dev pre-commit hook-impl \
+    --config=.pre-commit-config.yaml --hook-type=pre-push --hook-dir=.githooks -- "$@"

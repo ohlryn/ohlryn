@@ -1,5 +1,9 @@
 # Trading live
 
+Ohlryn does not provide investment advice. Live orders can cause real financial
+losses. Use it at your own risk. See the [license](https://github.com/ohlryn/ohlryn/blob/main/LICENSE)
+for the warranty terms.
+
 Live trading is the one place in this framework where being wrong costs money,
 so the whole shape of this chapter is: prove it without an account, then prove
 it against an account without orders, and only then open orders deliberately.
@@ -281,8 +285,8 @@ not a standalone account profile or a complete bot document:
   "venue": {
     "exchange": "binance", "market": "futures", "position_mode": "one-way",
     "credentials": {
-      "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
-      "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+      "api_key_env": "DEMO_VENUE_API_KEY",
+      "secret_key_env": "DEMO_VENUE_SECRET_KEY"
     }
   }
 }
@@ -298,7 +302,7 @@ variable **names** and says they resolved.
 An unset or empty variable is refused by name before anything opens:
 
 ```
-  refused: these environment variables are unset or empty: redacted_1f8eecd84180eb13_API_KEY
+  refused: these environment variables are unset or empty: DEMO_VENUE_API_KEY
 status: error
 ```
 
@@ -1595,8 +1599,8 @@ is needed. Values below are environment variable **names**, never credentials:
 ```
 
 This provider sends startup success/failure, ERROR logs, shutdown, accepted LIMIT
-orders, first entry, additional/partial reduction fills, and final exit. The
-messages retain the existing Vector layout. Cross-sectional rebalance results
+orders, first entry, additional/partial reduction fills, and final exit.
+Cross-sectional rebalance results
 are sent as one summary per target, with a follow-up once fees are confirmed. Missing token/chat values keep logging-only behavior. Without
 `runtime.notifier`, the default remains log-only; `runtime.plugins.notifier`
 continues to accept a custom `module:factory`. Selecting both is an error.

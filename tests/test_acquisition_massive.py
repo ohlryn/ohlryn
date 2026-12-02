@@ -18,7 +18,7 @@ from ohlryn.acquisition.massive import prepare_massive_update
 from ohlryn.acquisition.transfer import RequestBudget, TransferPolicy
 from ohlryn.data.equity_store import DataSources, load_dividend_history, source_file
 
-SECRET = "sekrit-massive-key-4567"
+SECRET = "demo" + "-credential"
 KEY = SourceKey("MASSIVE_API_KEY", "environment", SECRET)
 NOW = datetime(2026, 10, 15, 22, tzinfo=UTC)
 FAST = TransferPolicy(max_attempts=2, initial_backoff=0, max_backoff=0)

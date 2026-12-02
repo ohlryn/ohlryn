@@ -926,7 +926,7 @@ async def _hold_undeclared(ledger, amount=137.0):
 
     await ledger.apply_fill(
         pair=PAIR,
-        strategy_id="redacted_880b8ec63dda8675",
+        strategy_id="demo-grid",
         side=OrderSide.BUY,
         quantity=amount,
         price=0.09,
@@ -952,7 +952,7 @@ async def test_close_of_an_undeclared_owner_decreases_in_its_name_and_closes_its
                     "request_id": "close-orphan",
                     "action": "close_position",
                     "instrument_id": PAIR,
-                    "strategy_id": "redacted_880b8ec63dda8675",
+                    "strategy_id": "demo-grid",
                 }
             )
         )
@@ -961,9 +961,9 @@ async def test_close_of_an_undeclared_owner_decreases_in_its_name_and_closes_its
         assert receipt["status"] == "completed", receipt
         outcome = receipt["result"]["outcomes"][0]
         assert outcome["status"] == "submitted"
-        assert outcome["strategy_id"] == "redacted_880b8ec63dda8675"
+        assert outcome["strategy_id"] == "demo-grid"
         submitted = coordinator.get_order(outcome["client_order_id"])
-        assert submitted.strategy_id == "redacted_880b8ec63dda8675"
+        assert submitted.strategy_id == "demo-grid"
         assert submitted.logical_risk is StrategyRisk.DECREASE
         assert venue.created[-1]["side"] == OrderSide.SELL.value
         assert venue.created[-1]["amount"] == 137.0
@@ -981,8 +981,8 @@ async def test_close_of_an_undeclared_owner_decreases_in_its_name_and_closes_its
                 original=137.0,
             )
         )
-        assert ledger.position(PAIR, "redacted_880b8ec63dda8675") is None
-        (trade,) = await store.get_trades(pair=PAIR, strategy_id="redacted_880b8ec63dda8675")
+        assert ledger.position(PAIR, "demo-grid") is None
+        (trade,) = await store.get_trades(pair=PAIR, strategy_id="demo-grid")
         assert not trade.is_open
         assert ledger.position(PAIR, "strategy-a").current_amount == 1.0
     finally:
@@ -1003,9 +1003,9 @@ async def test_undeclared_owner_is_cleanup_only_and_still_needs_ownership(tmp_pa
             "not-owned": {"action": "close_position", "instrument_id": "ETH/USDT:USDT"},
             # An ID that owns nothing is refused as it always was -- a typo
             # must not complete as a command that did nothing.
-            "unknown-close": {"action": "close_position", "strategy_id": "redacted_447d5ef37f48768d"},
-            "unknown-cancel": {"action": "cancel_all_orders", "strategy_id": "redacted_447d5ef37f48768d"},
-            "unknown-close-all": {"action": "close_all_positions", "strategy_id": "redacted_447d5ef37f48768d"},
+            "unknown-close": {"action": "close_position", "strategy_id": "missing-grid"},
+            "unknown-cancel": {"action": "cancel_all_orders", "strategy_id": "missing-grid"},
+            "unknown-close-all": {"action": "close_all_positions", "strategy_id": "missing-grid"},
         }
         for request_id, fields in requests.items():
             inbox.accept(
@@ -1013,7 +1013,7 @@ async def test_undeclared_owner_is_cleanup_only_and_still_needs_ownership(tmp_pa
                     {
                         "request_id": request_id,
                         "instrument_id": PAIR,
-                        "strategy_id": "redacted_880b8ec63dda8675",
+                        "strategy_id": "demo-grid",
                         **fields,
                     }
                 )
@@ -1059,7 +1059,7 @@ async def test_orders_of_an_undeclared_owner_can_be_cancelled(tmp_path):
 
     store, _, venue, coordinator, _, context, inbox, control = await setup_control(tmp_path)
     try:
-        for client_id in ("orphan-limit", compact_grid_order_id("redacted_880b8ec63dda8675", PAIR, "c", "1")):
+        for client_id in ("orphan-limit", compact_grid_order_id("demo-grid", PAIR, "c", "1")):
             await coordinator.submit(
                 OrderIntent(
                     client_id,
@@ -1069,7 +1069,7 @@ async def test_orders_of_an_undeclared_owner_can_be_cancelled(tmp_path):
                     0.1,
                     price=80,
                     rests=True,
-                    strategy_id="redacted_880b8ec63dda8675",
+                    strategy_id="demo-grid",
                 )
             )
         inbox.accept(
@@ -1078,7 +1078,7 @@ async def test_orders_of_an_undeclared_owner_can_be_cancelled(tmp_path):
                     "request_id": "cancel-orphan",
                     "action": "cancel_order",
                     "client_order_id": "orphan-limit",
-                    "strategy_id": "redacted_880b8ec63dda8675",
+                    "strategy_id": "demo-grid",
                 }
             )
         )
@@ -1090,7 +1090,7 @@ async def test_orders_of_an_undeclared_owner_can_be_cancelled(tmp_path):
                 {
                     "request_id": "grid-orphan",
                     "action": "cancel_grid_orders",
-                    "strategy_id": "redacted_880b8ec63dda8675",
+                    "strategy_id": "demo-grid",
                 }
             )
         )
@@ -1125,15 +1125,15 @@ async def test_undeclared_owner_state_is_reported_at_startup_and_on_change(tmp_p
                 0.1,
                 price=80,
                 rests=True,
-                strategy_id="redacted_880b8ec63dda8675",
+                strategy_id="demo-grid",
             )
         )
         with caplog.at_level(logging.INFO, logger="ohlryn.live"):
             app._report_undeclared_owners(coordinator, ledger, startup=True)
             errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
             assert len(errors) == 1
-            assert "redacted_880b8ec63dda8675 BTC/USDT:USDT: 1 open order(s)" in errors[0].getMessage()
-            assert "redacted_880b8ec63dda8675 BTC/USDT:USDT: LONG 137" in errors[0].getMessage()
+            assert "demo-grid BTC/USDT:USDT: 1 open order(s)" in errors[0].getMessage()
+            assert "demo-grid BTC/USDT:USDT: LONG 137" in errors[0].getMessage()
             # An audit that sees nothing new stays quiet.
             app._report_undeclared_owners(coordinator, ledger)
             assert len([r for r in caplog.records if r.levelno >= logging.ERROR]) == 1
@@ -1166,7 +1166,7 @@ async def test_audit_reports_an_orphan_order_that_fills_into_a_new_orphan_positi
                 137,
                 price=80,
                 rests=True,
-                strategy_id="redacted_880b8ec63dda8675",
+                strategy_id="demo-grid",
             )
         )
         app._report_undeclared_owners(coordinator, ledger, startup=True)
@@ -1181,7 +1181,7 @@ async def test_audit_reports_an_orphan_order_that_fills_into_a_new_orphan_positi
                 original=137,
             )
         )
-        assert ledger.position(PAIR, "redacted_880b8ec63dda8675") is not None
+        assert ledger.position(PAIR, "demo-grid") is not None
         app._composition.venue = SimpleNamespace(
             get_positions=AsyncMock(return_value=[]),
             get_open_orders=AsyncMock(return_value=[]),
@@ -1192,7 +1192,7 @@ async def test_audit_reports_an_orphan_order_that_fills_into_a_new_orphan_positi
         with caplog.at_level(logging.ERROR, logger="ohlryn.live"):
             await app._observe_account(coordinator, ledger)
         (report,) = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-        assert "redacted_880b8ec63dda8675 BTC/USDT:USDT: LONG 137" in report
+        assert "demo-grid BTC/USDT:USDT: LONG 137" in report
     finally:
         store.close()
 

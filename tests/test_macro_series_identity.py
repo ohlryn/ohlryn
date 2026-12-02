@@ -33,7 +33,7 @@ def test_a_known_series_carries_its_own_cadence() -> None:
 
 def test_naming_a_known_series_needs_no_cadence() -> None:
     assert fred_series("UNRATE") == UNEMPLOYMENT
-    # The friendly name vector used works too, so its consumers keep a name.
+    # The friendly existing name works too, so its consumers keep a name.
     assert fred_series("unemployment") == UNEMPLOYMENT
 
 

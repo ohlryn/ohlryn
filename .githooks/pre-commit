@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+unset $(git rev-parse --local-env-vars)
+exec uv run --group dev pre-commit run --hook-stage pre-commit

@@ -14,8 +14,8 @@ from _engine_backtest import (
     _build,
     _CappedStrategy,
     _EnterThenExitStrategy,
-    _redacted_22519de132dfa21e,
     _LeveredStrategy,
+    _SyntheticGridStrategy,
     _WeightedRunStrategy,
 )
 
@@ -28,7 +28,9 @@ def test_a_grid_level_the_candle_reaches_opens_a_position_without_an_entry_signa
     # The candle opens at 92 below the level at 95 and closes back at 94, so a
     # fill at the level, at the close, or at the open are three distinct prices
     # and only the open is a resting order taking its price improvement.
-    engine = _build(_redacted_22519de132dfa21e, [100.0, 100.0, 94.0, 94.0], opens=[100.0, 100.0, 92.0, 94.0])
+    engine = _build(
+        _SyntheticGridStrategy, [100.0, 100.0, 94.0, 94.0], opens=[100.0, 100.0, 92.0, 94.0]
+    )
 
     trades, _ = engine.run()
 
@@ -38,7 +40,7 @@ def test_a_grid_level_the_candle_reaches_opens_a_position_without_an_entry_signa
 
 
 def test_a_level_the_market_never_reaches_stays_unfilled():
-    engine = _build(_redacted_22519de132dfa21e, [100.0, 100.0, 99.0, 99.0])
+    engine = _build(_SyntheticGridStrategy, [100.0, 100.0, 99.0, 99.0])
 
     trades, _ = engine.run()
 
@@ -184,7 +186,7 @@ def test_a_levered_position_is_liquidated_when_the_market_runs_through_its_margi
     assert trades[0].exit_date == _EPOCH + timedelta(hours=3)
 
 
-class _LadderStrategy(_redacted_22519de132dfa21e):
+class _LadderStrategy(_SyntheticGridStrategy):
     """Rest several levels below the market and never signal an entry."""
 
     levels: tuple[float, ...] = (95.0, 90.0)

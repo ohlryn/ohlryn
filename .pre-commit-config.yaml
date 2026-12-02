@@ -1,8 +1,6 @@
 default_language_version:
   python: python3.12
-# `pre-commit install` installs every stage this file uses. Without the
-# pre-push entry the pytest and cargo hooks below never run: a plain install
-# only writes the pre-commit hook.
+# The tracked hooks in .githooks run both stages. See docs/public-boundary.md.
 default_install_hook_types: [pre-commit, pre-push]
 repos:
   - repo: https://github.com/pre-commit/pre-commit-hooks

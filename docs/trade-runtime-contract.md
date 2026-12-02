@@ -91,7 +91,7 @@ The following legacy read/write behaviors are kept for migration parity:
 
 These compatibility choices are write-side omissions and read-side fallbacks
 only. They do not imply a broader public migration adapter, a compatibility
-module at the package root, or any vector-only DTO surface.
+module at the package root, or any consumer-specific DTO surface.
 
 ## Explicitly excluded scope
 
@@ -100,10 +100,9 @@ The contract does not add or imply:
 - `EntryTarget`, `OrderStatus`, `MarketType`, `MarginMode`, `PendingOrder`, or
   `get_order_position_effect`
 - simulator, live, WFA, reporting, exchange, or deployment behavior
-- vector-backtester import compatibility modules or subclass adapters
+- external import compatibility modules or subclass adapters
 - additional runtime semantics beyond the exact public constructor, codec, and
   mutation helpers above
 
-The canonical runtime owner is `ohlryn.models.trade`; vector-only behavior stays
-outside this package boundary. That includes database migration and is owned by
-vector-backtester.
+The canonical runtime owner is `ohlryn.models.trade`; consumer-specific behavior stays
+outside this package boundary. The consuming application owns legacy database migration.

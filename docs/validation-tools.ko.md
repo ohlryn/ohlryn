@@ -98,11 +98,11 @@ range를 평균하며 Wilder 평활이 seed되는 봉에서는 값이 정확히 
 ## 이관 패리티
 
 `tests/fixtures/validation-golden.json`이 이 도구들이 대체하는
-vector-backtester 구현을 포착하고, `tests/test_validation_tools.py`가
+legacy backtester 구현을 포착하고, `tests/test_validation_tools.py`가
 재표본추출된 분포·섭동된 캔들·파생 통계에 대해 digest 동일성을 단언합니다.
 
-의도된 divergence가 하나 있고 `vector-bug`로 분류됩니다. 계좌를 소진시키는 손익
-시퀀스에는 백분율 수익률이 없습니다. vector는 소진된 잔고로 나누는데, 그것이
+의도된 divergence가 하나 있고 `legacy-divergence`로 분류됩니다. 계좌를 소진시키는 손익
+시퀀스에는 백분율 수익률이 없습니다. 이전 구현은 소진된 잔고로 나누는데, 그것이
 마감 승리를 손실로 바꾸고 -100%를 넘는 낙폭을 만듭니다. `run_monte_carlo`는
 대신 그런 시퀀스를 **거부**합니다. 그 거부는 재표본추출된 모든 경로가 지급
 가능하게 유지되도록 하기도 합니다 — 어떤 단일 거래도 그 직전의 자본보다 더 많이

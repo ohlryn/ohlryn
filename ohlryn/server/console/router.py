@@ -8,13 +8,7 @@ kept as they are because the screen reads them; what changed is who owns them.
 
 Owning the screen is not the same as publishing it. Nothing here is exported
 from `ohlryn.server`, and no external consumer is promised these paths or
-fields: they move when the screen moves -- and one of them just did. These
-answered on `/api/v1/vector` while the process that used to host them gave them
-its name; the console that reads them lives here now, so the name does too.
-
-One name, on both sides. The console that reads these ships from this repository,
-so it is deployed with the bot rather than negotiated with it -- which is why
-there is no compatibility prefix here and no discovery there.
+fields. The console and these routes ship together under the same prefix.
 
 Mounted only inside the authenticated observer app. This router owns no
 exchange, strategy instance, writer, credentials or background tasks.

@@ -139,7 +139,7 @@ async def test_failed_admission_does_not_cache_incomplete_inputs():
 async def test_a_venue_universe_change_between_rebalances_does_not_reopen_the_cycle():
     """A listing or delisting mid-cycle leaves the decided target alone.
 
-    STGUSDT settled on 2026-09-24, inside a 14-day sampletrend cycle decided on
+    STGUSDT settled on 2026-09-24, inside a 14-day the ranking example cycle decided on
     09-22. The live universe is re-read from the venue, so every tick after the
     next restart hashed a universe that no longer matched the admitted one and
     refused the target -- across 527 instruments, every tick, until 10-06.

@@ -2,7 +2,6 @@
 
 import hashlib
 import importlib.metadata
-import importlib.util
 import json
 import sys
 import zipfile
@@ -40,8 +39,6 @@ for name, package in expected.items():
         raise ValueError(f"installed version mismatch: {name}")
     if installed[name].read_text("direct_url.json") is not None:
         raise ValueError("Q0 supports index dependencies only")
-if importlib.util.find_spec("vector_backtester") is not None:
-    raise ValueError("Vector is importable")
 catalog = StrategyLoader(IStrategy).load(WorkspaceStrategySource(payload / "workspace"))
 strategy = catalog.select("StandaloneSample")
 source = catalog.source_path("StandaloneSample").resolve()
@@ -66,7 +63,6 @@ print(
             "engine_origin": str(ohlryn.__file__),
             "strategy_origin": str(source),
             "strategy": strategy.__name__,
-            "vector_importable": False,
         },
         sort_keys=True,
     )

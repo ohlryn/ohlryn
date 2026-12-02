@@ -3589,7 +3589,7 @@ async def _tick_scaling(
     return await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
 
 
-class _redacted_e2a4c090aa823a01(CrossoverStrategy):
+class _QuoteRecoveryStrategy(CrossoverStrategy):
     """Wants in only above a level, which is what an entry target says."""
 
     trigger = 200.0
@@ -3656,8 +3656,8 @@ async def _tick_breakout(*, price: float, trigger: float | None):
     venue.price_override = price
     book = _AlwaysEmpty()
     ledger = LivePositionLedger(MemoryTradeStore())
-    _redacted_e2a4c090aa823a01.trigger = trigger
-    driver = await _started(venue, frame, book, strategy_type=_redacted_e2a4c090aa823a01)
+    _QuoteRecoveryStrategy.trigger = trigger
+    driver = await _started(venue, frame, book, strategy_type=_QuoteRecoveryStrategy)
     now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
     return await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
 
@@ -4794,11 +4794,11 @@ async def test_start_recovers_the_last_ranking_for_operator_observation() -> Non
             ranked_at.append(current_time)
             for candidate in candidates:
                 candidate.ranking_data = {
-                    "_sampletrend": 1.0 if candidate.pair.startswith("ZZZ") else 0.5
+                    "_demo-rank": 1.0 if candidate.pair.startswith("ZZZ") else 0.5
                 }
             return sorted(
                 candidates,
-                key=lambda candidate: candidate.ranking_data["_sampletrend"],
+                key=lambda candidate: candidate.ranking_data["_demo-rank"],
                 reverse=True,
             )
 
@@ -5043,10 +5043,10 @@ async def test_selection_preserves_every_scored_candidate_when_ranking_returns_a
                 "CCC/USDT:USDT": 0.3,
             }
             for candidate in candidates:
-                candidate.ranking_data = {"_sampletrend": scores[candidate.pair]}
+                candidate.ranking_data = {"_demo-rank": scores[candidate.pair]}
             return sorted(
                 candidates,
-                key=lambda candidate: candidate.ranking_data["_sampletrend"],
+                key=lambda candidate: candidate.ranking_data["_demo-rank"],
                 reverse=True,
             )[:1]
 
@@ -5082,7 +5082,7 @@ async def test_selection_preserves_every_scored_candidate_when_ranking_returns_a
     )["selection"]
 
     assert [row["instrument_id"] for row in selection["candidates"]] == list(instruments)
-    assert [row["ranking_data"]["_sampletrend"] for row in selection["candidates"]] == [
+    assert [row["ranking_data"]["_demo-rank"] for row in selection["candidates"]] == [
         0.9,
         0.6,
         0.3,
@@ -6137,12 +6137,8 @@ async def test_a_led_candle_that_placed_nothing_is_decided_again_once_it_closes(
 async def test_the_provider_retains_more_candles_than_the_strategy_analyses() -> None:
     """Loading enough to analyse and keeping enough to chart are two budgets.
 
-    Vector's live provider fetches what the strategy declared but keeps
-    ``max(5000, declared + 500)``, so an operator can chart further back than
-    the strategy looks. Ohlryn passed the one budget to both the source and the
-    retention, which a separate accumulating history store happened to hide --
-    remove that store and the chart becomes exactly as deep as the analysis
-    window.
+    The provider fetches what the strategy declared but can retain
+    ``max(5000, declared + 500)`` candles for the operator's chart.
     """
 
     from ohlryn.application.live import LiveStrategyDriver, StrategyDataRequirements
@@ -6201,7 +6197,7 @@ async def test_the_provider_retains_more_candles_than_the_strategy_analyses() ->
 class _MinuteExitStrategy(CrossoverStrategy):
     """Exits on a condition that only part of a candle satisfies.
 
-    The shape of a real one: ``redacted_22519de132dfa21e`` asks whether the hour is up and
+    The shape of a real one: ``SyntheticGridStrategy`` asks whether the hour is up and
     answers ``False`` outside the minute it looks at, because the runtime it
     was written for asked it every tick. A runtime that asks once a candle
     either lands in that minute or the condition is never seen at all.
@@ -6995,10 +6991,10 @@ async def _watching_breakout(*, placement: str, supported: bool = True, trigger:
     venue.price_override = 100.0
     book = _RestingBook()
     ledger = LivePositionLedger(MemoryTradeStore())
-    _redacted_e2a4c090aa823a01.trigger = trigger
+    _QuoteRecoveryStrategy.trigger = trigger
     driver = LiveStrategyDriver(
         strategy_id=STRATEGY_ID,
-        strategy_type=_redacted_e2a4c090aa823a01,
+        strategy_type=_QuoteRecoveryStrategy,
         params={},
         instrument_ids=(PAIR,),
         requirements=StrategyDataRequirements(
@@ -7045,7 +7041,7 @@ async def test_a_local_entry_target_is_forgotten_when_its_candle_ends() -> None:
     await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
     assert PAIR in driver._entry_watch
 
-    _redacted_e2a4c090aa823a01.trigger = None  # the next candle wants nothing
+    _QuoteRecoveryStrategy.trigger = None  # the next candle wants nothing
     later = now + timedelta(hours=1)
     venue.now = later
     await driver.on_candle_close(_context(venue, book, later, ledger=ledger))

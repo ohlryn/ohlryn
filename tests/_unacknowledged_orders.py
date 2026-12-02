@@ -53,7 +53,7 @@ def stuck_close(**changes: object) -> ExecutionOrderSnapshot:
         price=None,
         reduce_only=False,
         role=ExecutionOrderRole.PRIMARY,
-        strategy_id="redacted_5ce9663a95ea5cec",
+        strategy_id="demo-reversal",
         status=ExecutionStatus.SUBMITTING,
         cumulative_filled_quantity=0.0,
         cumulative_filled_quote=0.0,

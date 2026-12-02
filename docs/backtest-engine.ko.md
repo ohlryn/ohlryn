@@ -113,7 +113,7 @@ fail-close합니다. `is_order_eligible`은 라이브 거래 판정으로 남으
 `always_open`이 아닌 캘린더에서는 입력 파일 전체가 아니라 실행된 프레임을
 식별합니다.
 
-시그널 콜백은 vector-backtester의 Python 콜백 모양을 유지하며, 그 종목의 실행된
+시그널 콜백은 legacy backtester의 Python 콜백 모양을 유지하며, 그 종목의 실행된
 타임라인 **전체**에 대한 엔진 소유 canonical 프레임의 변경 가능한 shallow
 Copy-on-Write working frame을 받습니다. 이 pass는 캔들마다가 아니라 **런당 한 번**
 돌고, 스케줄된 파라미터 변경이 발행된 컬럼을 낡게 만든 자리에서만 다시 돕니다.
@@ -171,7 +171,7 @@ prefix를 천 번 재계산하는 것이 아닙니다. 미래 행을 콜백 인�
 런타임 의존성은 `pandas>=3,<4,!=3.0.4`입니다. yank된 3.0.4 빌드는 보고된
 datetime 관련 segfault 위험이 이 콜백 계약과 교차하므로 제외됩니다. 3.x 전용
 범위는 Copy-on-Write 의미를 지원 런타임 계약의 일부로 만듭니다. 이것은 콜백
-인터페이스가 아니라 의존성 기준선을 바꿉니다 — 기존 vector-backtester 런타임은
+인터페이스가 아니라 의존성 기준선을 바꿉니다 — 기존 legacy backtester 런타임은
 두 패키지가 한 환경을 공유하기 전에 따로 업그레이드되어야 합니다. 이 계약은
 2026-07-21에 공식 pandas 3.0 문서와 배포 메타데이터에 대해 확인했습니다.
 

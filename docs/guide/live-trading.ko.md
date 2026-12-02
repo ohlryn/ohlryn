@@ -1,5 +1,9 @@
 # 라이브 거래
 
+Ohlryn은 투자 조언을 제공하지 않습니다. 실계좌 주문은 금전 손실을 일으킬 수
+있으며 사용에 따른 위험은 사용자에게 있습니다. 무보증 조항은
+[라이선스](https://github.com/ohlryn/ohlryn/blob/main/LICENSE)를 참고하세요.
+
 라이브 거래는 이 프레임워크에서 틀리면 돈이 나가는 유일한 자리다. 그래서 이
 장의 순서 자체가 방어다. 계좌 없이 먼저 증명하고, 계좌를 붙이되 주문 없이
 증명하고, 그다음에야 의도적으로 주문을 연다.
@@ -271,8 +275,8 @@ profile이나 완전한 bot 문서는 아니다:
   "venue": {
     "exchange": "binance", "market": "futures", "position_mode": "one-way",
     "credentials": {
-      "api_key_env": "redacted_1f8eecd84180eb13_API_KEY",
-      "secret_key_env": "redacted_1f8eecd84180eb13_SECRET_KEY"
+      "api_key_env": "DEMO_VENUE_API_KEY",
+      "secret_key_env": "DEMO_VENUE_SECRET_KEY"
     }
   }
 }
@@ -287,7 +291,7 @@ profile이나 완전한 bot 문서는 아니다:
 설정되지 않았거나 빈 변수는 아무것도 열리기 전에 이름으로 거부된다.
 
 ```
-  refused: these environment variables are unset or empty: redacted_1f8eecd84180eb13_API_KEY
+  refused: these environment variables are unset or empty: DEMO_VENUE_API_KEY
 status: error
 ```
 
@@ -1396,8 +1400,7 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 
 `ohlryn[live]`를 설치하고 `runtime.notifier`에 아래 설정을 추가하면
 `ohlryn live run`이 provider와 이벤트 연결·종료 처리를 직접 소유한다.
-Vector adapter나 별도의 event-sink 설정은 필요 없다. 값은 비밀값이 아니라
-환경변수 이름이며 네 필드 모두 필수다.
+네 필드에는 모두 환경변수 이름을 지정한다.
 
 ```json
 {
@@ -1414,7 +1417,7 @@ Vector adapter나 별도의 event-sink 설정은 필요 없다. 값은 비밀값
 ```
 
 기동 성공·실패, ERROR 로그, 종료, LIMIT 배치, 첫 진입, 추가/부분 축소 체결,
-최종 청산을 기존 Vector 형식으로 보낸다. cross-sectional 리밸런싱 결과는 목표마다 요약 하나로
+최종 청산을 알림으로 보낸다. cross-sectional 리밸런싱 결과는 목표마다 요약 하나로
 보내고, 수수료가 확인되면 후속 메시지를 보낸다.
 설정을 생략하면 log-only이며 기존 `runtime.plugins.notifier`도 유지한다.
 두 방식을 동시에 지정하면 거부한다. token/chat 환경값이 없으면 log-only다.

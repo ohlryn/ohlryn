@@ -62,34 +62,17 @@
     "rawReference": {
       "type": "object",
       "required": [
-        "repo_identity",
-        "path",
-        "symbol",
         "audit_scope",
         "name_count",
-        "reference_head",
         "sorted_names_sha256"
       ],
       "properties": {
-        "repo_identity": {
-          "const": "vector-backtester"
-        },
-        "path": {
-          "const": "scripts/backtest.py"
-        },
-        "symbol": {
-          "const": "KNOWN_TOP_LEVEL_CONFIG_KEYS"
-        },
         "audit_scope": {
           "const": "names-only"
         },
         "name_count": {
           "type": "integer",
           "const": 39
-        },
-        "reference_head": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$"
         },
         "sorted_names_sha256": {
           "type": "string",
@@ -125,7 +108,7 @@
           "const": "StrategyDataRequirements.informative_timeframes"
         },
         "evidence": {
-          "const": "vector-backtester@06b916383a292bd733826d2df4c56f924d6db4cb:scripts/backtest.py::parse_config_files"
+          "const": "legacy parser behavior"
         }
       },
       "additionalProperties": false

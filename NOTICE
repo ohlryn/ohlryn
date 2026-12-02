@@ -1,0 +1,6 @@
+TradingView Lightweight Charts™
+Copyright (с) 2025 TradingView, Inc. https://www.tradingview.com/
+
+The bundled Lightweight Charts library is licensed under Apache-2.0 and
+incorporates parts of tslib under 0BSD. See LICENSES/Apache-2.0.txt and
+LICENSES/0BSD.txt for the license texts.

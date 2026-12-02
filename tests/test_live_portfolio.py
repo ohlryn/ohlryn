@@ -1332,7 +1332,7 @@ def _count_strategy_frames(monkeypatch):
 
 
 async def test_steady_ticks_do_not_rebuild_frames_until_a_candle_closes(monkeypatch):
-    # sampletrend ticks every 5s over a 527-instrument universe of daily candles.
+    # the ranking example ticks every 5s over a 527-instrument universe of daily candles.
     # Each tick used to turn every held candle list into a new DataFrame only
     # to read its last timestamp and find the analysis already current: about
     # a second of CPU per tick for a frame thrown straight away.

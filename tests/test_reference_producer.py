@@ -1,8 +1,4 @@
-"""Reference refresh decision logic -- ported from Vector's own
-``tests/scripts/test_native_reference.py``, which already tested these
-scenarios deterministically without touching Vector-specific code (the
-function under test never did either). Only the import path changes.
-"""
+"""Reference refresh planning and execution with deterministic inputs."""
 
 from __future__ import annotations
 
@@ -413,7 +409,7 @@ def _refresh_trailing_store(
     reference_dir = tmp_path / "reference"
     outcomes = refresh_bot(
         document,
-        "sampletrend",
+        "demo-rank",
         reference_dir,
         config_root=config_root,
         data_directory=data_dir,
@@ -428,7 +424,7 @@ def _refresh_trailing_store(
 def test_a_delisted_instrument_is_referenced_through_its_last_candle(tmp_path, monkeypatch) -> None:
     """A strategy's ``instruments`` are the history it was tested on.
 
-    sampletrend's hold 677 perpetuals, 150 of them long delisted. The refresh asked
+    the ranking example's hold 677 perpetuals, 150 of them long delisted. The refresh asked
     for every one of them through the refresh instant, so a contract that
     stopped trading in 2022 could never be complete and no reference was ever
     published. A pair that trails the others by more than the backtest's
@@ -613,7 +609,7 @@ def _refresh_with_hole(tmp_path, monkeypatch, *, unavailable=(), hole_at=100):
     reference_dir = tmp_path / "reference"
     outcomes = refresh_bot(
         document,
-        "sampletrend",
+        "demo-rank",
         reference_dir,
         config_root=tmp_path,
         as_of=as_of,

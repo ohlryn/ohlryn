@@ -1924,7 +1924,7 @@ def run_wfa_command(args: argparse.Namespace) -> int:
 
 @contextmanager
 def _backtest_progress() -> Iterator[Callable[[int, int, str], None] | None]:
-    """Show the same Rich progress columns as Vector on an interactive terminal."""
+    """Show Rich progress columns on an interactive terminal."""
 
     if os.environ.get("OHLRYN_PROGRESS") == "jsonl":
         from ohlryn.application.live.candidate_progress import emit_event

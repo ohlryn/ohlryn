@@ -154,14 +154,14 @@ def test_attestation_cannot_claim_other_inputs(field):
         )
 
 
-def test_dependency_identity_matches_vector_419_captured_fixture():
+def test_dependency_identity_matches_legacy_captured_fixture():
     import json
     from pathlib import Path
 
     from ohlryn.deployment import dependency_identity
 
     fixture = json.loads(
-        (Path(__file__).parent / "fixtures/deployment/vector-419-identity.json").read_text()
+        (Path(__file__).parent / "fixtures/deployment/legacy-identity.json").read_text()
     )
     args = {k: fixture[k] for k in ("target", "extras")}
     assert dependency_identity(fixture["requirements"], **args) == fixture["expected"]
@@ -397,14 +397,14 @@ def test_the_old_version_stays_covered_by_the_digests_that_included_it():
         verify(_old_sealed(edited))
 
 
-def test_the_graph_vector_419_recorded_still_verifies_inside_a_capsule():
+def test_the_graph_legacy_recorded_still_verifies_inside_a_capsule():
     import json
     from pathlib import Path
 
     from ohlryn.deployment import verify
 
     fixture = json.loads(
-        (Path(__file__).parent / "fixtures/deployment/vector-419-identity.json").read_text()
+        (Path(__file__).parent / "fixtures/deployment/legacy-identity.json").read_text()
     )
     graph = {key: value for key, value in fixture["expected"].items() if key != "dependency_digest"}
     capsule = {key: value for key, value in capsule_fixture().items() if key != "digest"}
@@ -412,7 +412,7 @@ def test_the_graph_vector_419_recorded_still_verifies_inside_a_capsule():
         **capsule["dependencies"],
         "schema_version": 1,
         **graph,
-        # The digest Vector #419 recorded, over the graph as it then was.
+        # The digest for the legacy graph fixture.
         "dependency_digest": "306328b2df64bda999aeb668c6686b698c133402be6bf452052bd2d3097bb919",
     }
     assert verify(_old_sealed(capsule))

@@ -32,15 +32,10 @@ Ohlryn은 설정에 등록된 종목과 맞는 파일만 엽니다. 폴더의 �
 다운로드 후 형식을 바꿀 필요가 없습니다.
 
 ```bash
-uv sync
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./data
 ```
 
-다운로드 의존성은 기본 설치에 포함됩니다. pip로 editable 설치하려면 다음을 실행하세요.
-
-```bash
-python -m pip install -e .
-```
+[설치와 첫 실행](installation.md)의 기본 설치에 다운로드 의존성이 포함됩니다.
 
 종목 표기로 시장을 고릅니다. `BTC/USDT`는 현물, `BTC/USDT:USDT`는 USD 증거금
 선물입니다. `--source`로 `binance`, `bybit`, `okx`, `hyperliquid` 중 거래소를 고릅니다.
@@ -519,13 +514,13 @@ no file for it: .../data/demo-venue/futures/DEMOPERP_USDT_USDT-1d-oi.feather
 
 ## 설정으로 다운로드하기
 
-Vector의 config 다운로드처럼 Ohlryn 전략 설정에서도 종목, 기본·보조 timeframe(세션
+Ohlryn은 전략 설정에서 종목, 기본·보조 timeframe(세션
 봉을 만드는 원천 봉 포함), source, 기간과 funding 비용 설정을 읽습니다. 전략 클래스를 import하거나 기존
 candle 파일을 요구하지 않으므로 빈 데이터 폴더에서도 준비할 수 있습니다.
 
 ```sh
-ohlryn download --config configs/sampletrend.json --start 2019-09-01
-ohlryn download --config configs/sampletrend.json --all --start 2019-09-01
+ohlryn download --config configs/demo-rank.json --start 2019-09-01
+ohlryn download --config configs/demo-rank.json --all --start 2019-09-01
 ```
 
 첫 명령은 설정의 종목 목록을 받고, 두 번째는 같은 source/상품/quote의 전종목을
@@ -580,7 +575,7 @@ ohlryn download --config configs/income.json --full
 묻습니다. 마지막 관측이 얼마나 오래돼도 되는지는 시리즈의 발표 일정에 달려 있으므로,
 전략이 `visible_through`로 판단합니다.
 
-## sampletrend용 전종목 다운로드
+## 횡단면 전략용 전 종목 다운로드
 
 ```sh
 ohlryn download --all --source binance --market-type perpetual --quote USDT \

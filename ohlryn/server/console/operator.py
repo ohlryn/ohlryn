@@ -1,6 +1,7 @@
-"""Pure projections from native operator observation facts to Vector UI DTOs."""
+"""Pure projections from native operator observation facts to console DTOs."""
 
 import logging
+import re
 from datetime import datetime
 
 logger = logging.getLogger(__name__)
@@ -28,21 +29,29 @@ def universe(strategy):
     selected = {row["instrument_id"]: row for row in selection["selected"]}
     entries = []
     candidates = selection["candidates"]
-    scored = [
-        row
-        for row in candidates
-        if isinstance(row.get("ranking_data"), dict) and "_sampletrend" in row["ranking_data"]
-    ]
-    # sampletrend annotates the whole analyzed pool, then assigns `_sampletrend` only to
-    # the policy universe. Once that distinction is present, this sampletrend-shaped
-    # endpoint should not turn every analyzed instrument into a universe row.
-    for row in scored or candidates:
+    strategy_id = strategy["strategy_id"].casefold()
+    id_parts = re.split(r"[._-]+", strategy_id)
+    score_keys = ("score", f"_{strategy_id}", *(f"_{part}" for part in id_parts if part))
+
+    def score(row):
+        ranking = row.get("ranking_data") or {}
+        for key in score_keys:
+            value = ranking.get(key)
+            if isinstance(value, int | float) and not isinstance(value, bool):
+                return value
+        return None
+
+    # Only scored candidates belong to a score-based universe. Keep the full
+    # list for strategies that do not publish ranking scores.
+    ranked = [(row, score(row)) for row in candidates]
+    scored = [(row, value) for row, value in ranked if value is not None]
+    for row, value in scored or ranked:
         instrument = row["instrument_id"]
         ranking = row.get("ranking_data") or {}
         entries.append(
             {
                 "pair": instrument,
-                "score": ranking.get("_sampletrend"),
+                "score": value,
                 "side": selected[instrument]["side"].upper() if instrument in selected else None,
                 "is_position": instrument in held,
                 "avg_dollar_volume": ranking.get("_avg_dollar_volume"),

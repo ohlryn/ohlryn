@@ -1500,7 +1500,6 @@ wheels = [
 
 [[package]]
 name = "ohlryn"
-version = "0.0.1a0"
 source = { editable = "." }
 dependencies = [
     { name = "httpx" },
@@ -1587,27 +1586,34 @@ test = [
 
 [package.metadata]
 requires-dist = [
+    { name = "aiohttp", marker = "extra == 'deploy'", specifier = ">=3.12,<4" },
     { name = "aiohttp", marker = "extra == 'live'", specifier = ">=3.12,<4" },
+    { name = "cryptography", marker = "extra == 'deploy'", specifier = ">=43,<47" },
     { name = "cryptography", marker = "extra == 'live'", specifier = ">=43,<47" },
+    { name = "fastapi", marker = "extra == 'deploy'", specifier = ">=0.116,<1" },
     { name = "fastapi", marker = "extra == 'server'", specifier = ">=0.116,<1" },
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "jsonschema", specifier = ">=4.22,<5" },
     { name = "maturin", marker = "extra == 'provider'", specifier = ">=1.9,<2" },
     { name = "msgpack", specifier = ">=1.2.3,<2" },
     { name = "numpy", specifier = ">=2,<3" },
-    { name = "ohlryn", extras = ["live", "server"], marker = "extra == 'deploy'" },
+    { name = "orjson", marker = "extra == 'deploy'", specifier = ">=3.11,<4" },
     { name = "orjson", marker = "extra == 'live'", specifier = ">=3.11,<4" },
     { name = "packaging", specifier = ">=24,<27" },
     { name = "pandas", specifier = ">=3,!=3.0.4,<4" },
     { name = "pandas-market-calendars", specifier = ">=5,<6" },
     { name = "pyarrow", specifier = ">=21,<22" },
+    { name = "requests", marker = "extra == 'deploy'", specifier = ">=2.32,<3" },
     { name = "requests", marker = "extra == 'live'", specifier = ">=2.32,<3" },
     { name = "rich", specifier = ">=14.2.0,<15.0.0" },
+    { name = "starlette", marker = "extra == 'deploy'", specifier = ">=1.5,<2" },
     { name = "starlette", marker = "extra == 'server'", specifier = ">=1.5,<2" },
+    { name = "uvicorn", marker = "extra == 'deploy'", specifier = ">=0.35,<1" },
     { name = "uvicorn", marker = "extra == 'server'", specifier = ">=0.35,<1" },
+    { name = "websockets", marker = "extra == 'deploy'", specifier = ">=15,<17" },
     { name = "websockets", marker = "extra == 'live'", specifier = ">=15,<17" },
 ]
-provides-extras = ["live", "server", "deploy", "provider"]
+provides-extras = ["deploy", "live", "provider", "server"]
 
 [package.metadata.requires-dev]
 dev = [

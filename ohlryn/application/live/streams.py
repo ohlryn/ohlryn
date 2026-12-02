@@ -40,7 +40,7 @@ logger = logging.getLogger("ohlryn.live")
 #: How old a pushed price may be before it is fetched again. A mark price
 #: stream publishes about once a second, so a minute of silence is the stream
 #: having stopped rather than the market having stopped. The same bound
-#: vector's live runs on, and it is chosen to be far longer than the gap it
+#: a long-lived live process can run, and it is chosen to be far longer than the gap it
 #: tolerates and far shorter than a candle.
 PRICE_STALE_AFTER = timedelta(seconds=60)
 

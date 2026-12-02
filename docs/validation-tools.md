@@ -106,13 +106,13 @@ Given the same seed the numbers are exact.
 
 ## Migration parity
 
-`tests/fixtures/validation-golden.json` captures the vector-backtester
+`tests/fixtures/validation-golden.json` captures the legacy backtester
 implementation these tools replace, and `tests/test_validation_tools.py` asserts
 digest equality for the resampled distributions, the perturbed candles and the
 derived statistics.
 
-One divergence is deliberate, classified `vector-bug`. A PnL sequence that
-exhausts the account has no percentage return: vector divides by the spent
+One divergence is deliberate, classified `legacy-divergence`. A PnL sequence that
+exhausts the account has no percentage return: the legacy implementation divides by the spent
 balance, which turns a closing win into a loss and produces a drawdown beyond
 -100%. `run_monte_carlo` refuses such a sequence instead. The refusal also keeps
 every resampled path solvent, since no single trade can then lose more than the

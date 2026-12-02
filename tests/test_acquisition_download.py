@@ -543,7 +543,7 @@ _STRATEGY = """
 from ohlryn.strategy import IStrategy
 
 
-class redacted_0394df5c8b59ca05(IStrategy):
+class DownloadDemoStrategy(IStrategy):
     can_short = False
     custom_leverage = 1
 
@@ -586,7 +586,7 @@ def _spec_document() -> dict:
         "strategies": [
             {
                 "id": "redacted_0b5fba314f889c17",
-                "class_name": "redacted_0394df5c8b59ca05",
+                "class_name": "DownloadDemoStrategy",
                 "instruments": ["BTC/USDT"],
                 "calendar": "always_open",
                 "timeframe": "1d",
@@ -599,7 +599,7 @@ def test_a_backtest_runs_on_the_candles_the_download_wrote(tmp_path: Path) -> No
     acquired = _download(tmp_path, _fake())
     strategies = tmp_path / "workspace" / "strategies"
     strategies.mkdir(parents=True)
-    (strategies / "redacted_0b5fba314f889c17.py").write_text(_STRATEGY, encoding="utf-8")
+    (strategies / "demo-selector.py").write_text(_STRATEGY, encoding="utf-8")
     config = tmp_path / "config.json"
     config.write_text(json.dumps(_spec_document()), encoding="utf-8")
 

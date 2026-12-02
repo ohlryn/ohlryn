@@ -15,10 +15,10 @@ from _engine_backtest import (
     _BuyingStrategy,
     _EnterThenExitStrategy,
     _frame,
-    _redacted_22519de132dfa21e,
     _LeveredStrategy,
     _RankingStrategy,
     _SellingStrategy,
+    _SyntheticGridStrategy,
 )
 
 from ohlryn.backtest._validation import SpecValidationError
@@ -440,7 +440,7 @@ def test_a_refusal_lands_before_the_strategy_is_started():
     assert strategy_cls.started == []
 
 
-class _FullyProvidedStrategy(_redacted_22519de132dfa21e):
+class _FullyProvidedStrategy(_SyntheticGridStrategy):
     """Rest a ladder, rank the candidates for it, and add to what it holds."""
 
     position_adjustment_enable = True

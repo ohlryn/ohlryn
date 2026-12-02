@@ -1499,20 +1499,22 @@ async def test_native_stream_subscription_facts_are_visible(runtime, operator_re
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("strategy_id", ["fixture", "market-fixture_us"])
 async def test_native_universe_keeps_policy_selection_and_held_instruments_without_fills(
-    runtime, operator_reader
+    runtime, operator_reader, strategy_id
 ):
     path, _, now = runtime
     strategy = operator_reader["strategies"][0]
+    strategy["strategy_id"] = strategy_id
     selected = {
         "instrument_id": "BTC/USDT:USDT",
         "side": "long",
-        "ranking_data": {"_sampletrend": 0.75, "_avg_dollar_volume": 1000000},
+        "ranking_data": {"_fixture": 0.75, "_avg_dollar_volume": 1000000},
     }
     excluded = {
         "instrument_id": "ETH/USDT:USDT",
         "side": "short",
-        "ranking_data": {"_sampletrend": -0.1},
+        "ranking_data": {"score": -0.1},
     }
     analyzed_only = {
         "instrument_id": "XRP/USDT:USDT",
@@ -1530,6 +1532,8 @@ async def test_native_universe_keeps_policy_selection_and_held_instruments_witho
         "last_rebalance": None,
     }
     document = json.loads(path.read_text())
+    document["strategies"][0]["id"] = strategy_id
+    path.write_text(json.dumps(document))
     # Keep the configured fixed list: cross-sectional capability comes from the
     # runtime, not from the shape of the config.
     assert "instrument_universe" not in document["strategies"][0]

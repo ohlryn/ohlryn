@@ -2442,7 +2442,7 @@ async def test_a_keepalive_is_answered_with_a_pong_frame() -> None:
 
 # ---- execution notices ---------------------------------------------------
 
-_NOTICE_KEY = "0123456789abcdef0123456789abcdef"
+_NOTICE_KEY = "abcd" * 8
 _NOTICE_IV = "abcdef9876543210"
 
 

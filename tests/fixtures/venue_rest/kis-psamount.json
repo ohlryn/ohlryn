@@ -2,7 +2,7 @@
   "_meta": {
     "captured_at": "2026-07-20",
     "source": "live KIS account response, sensitive values removed",
-    "ported_from": "vector-backtester feat/allocation-live-dry-run e0323b72 tests/fixtures/kis"
+    "ported_from": "legacy backtester feat/allocation-live-dry-run e0323b72 tests/fixtures/kis"
   },
   "rt_cd": "0",
   "msg_cd": "MCA00000",

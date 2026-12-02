@@ -151,8 +151,8 @@ strategy that overrides none of them places market orders sized to its full
 capital, with no stop, no grid, and no position adjustment. `get_exit_order`
 and `get_adjust_order` show `0` overrides in the
 [strategy contract](../strategy-contract.md)'s migration ledger because
-nothing needed to migrate one from Vector, not because they are unsupported —
-both run in backtest and live exactly like `get_entry_order`.
+the surveyed strategies used their defaults. Both run in backtest and live
+exactly like `get_entry_order`.
 
 A portfolio strategy (`portfolio_rebalance_enable`) does not send its orders
 through these callbacks: its rebalance follows its `execution` declaration, at

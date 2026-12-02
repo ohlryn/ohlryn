@@ -1,9 +1,5 @@
 {
   "schema_version": 1,
-  "behavior_oracles": {
-    "vector_pr_188_commit": "67556682",
-    "vector_pr_190_commit": "e0323b72"
-  },
   "expected": {
     "signal_date": "2026-06-30T00:00:00+00:00",
     "data_cutoff": "2026-07-20T00:00:00+00:00",
