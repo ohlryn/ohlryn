@@ -26,12 +26,22 @@ OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 
 관리자는 목록에 맞는 32바이트 키를 소문자 16진수 64자로 준비합니다. 키 파일은 모든
 Git 저장소 바깥의 일반 파일로 두고 권한은 최대 `0600`으로 설정합니다. 끝의 LF 하나를
-허용합니다. CI에서는 동일한 값을 `OHLRYN_PRIVATE_NAME_HMAC_KEY` secret으로 사용합니다.
+허용합니다. GitHub Actions에는 동일한 값을 저장소 시크릿
+`OHLRYN_PRIVATE_NAME_HMAC_KEY`로 설정합니다.
 키를 명령 인자나 로그에 넣지 않습니다. 커밋된 목록에는 줄마다 HMAC 값 하나만
 있습니다. 비공개 목록이 변경되거나 키를 교체하면 비공개 생성기로 목록을 갱신합니다.
 
+## 병합 필수 검사 설정
+
+공개 저장소의 `main` 규칙 세트에서 GitHub Actions의 `Python 3.12`, `Python 3.13`,
+`Rust`, `Public boundary`를 필수 검사로 지정합니다. 병합할 브랜치는 최신 `main`을
+포함해야 하고 관리자에게도 규칙을 적용합니다. `Public boundary`는 push 전 훅과 같은
+검사로 병합 예정 트리, PR에 포함된 발신 커밋, PR 제목과 본문을 확인합니다.
+
 외부 기여자는 `uv run --group dev pre-commit run --all-files`로 개발 검사를 실행할
-수 있습니다. 관리자는 외부 PR을 수락하기 전에 키를 사용한 대조까지 실행합니다.
+수 있습니다. GitHub는 fork PR에 검사 키를 전달하지 않습니다. 외부 기여를 수락하려면
+관리자가 변경을 검토하고 로컬에서 키 대조를 실행한 뒤, 검토한 커밋으로 이 저장소
+브랜치에서 PR을 엽니다. 필수 검사는 그 PR에서 저장소 시크릿을 사용해 실행됩니다.
 
 ## 커밋, PR, 패키지 검사
 

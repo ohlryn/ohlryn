@@ -476,32 +476,29 @@ async def test_new_fill_add_and_partial_take_profit_share_trade_id_and_update_pr
 
 
 async def test_protection_repository_cannot_hold_later_fill_delivery(tmp_path):
-    import asyncio
-
-    class SlowRepository:
+    class UnavailableRepository:
         async def load_checkpoint(self):
-            await asyncio.Event().wait()
+            raise AssertionError("Fill delivery must not wait for the protection checkpoint")
 
     clock, messages = Clock(), []
     store = SqliteTradeStore(tmp_path / "trades.db")
     adapter = notifier(tmp_path, clock, messages)
     from ohlryn.application.live.persistence import JsonlEventSink
 
-    adapter.connect_events(SlowRepository(), JsonlEventSink(tmp_path / "custom-events.jsonl"))
+    adapter.connect_events(
+        UnavailableRepository(), JsonlEventSink(tmp_path / "custom-events.jsonl")
+    )
     sink = LedgerFedSink(LivePositionLedger(store), adapter, {"breakout": 10})
     try:
-        await asyncio.wait_for(sink.emit(fill(clock)), timeout=0.1)
-        await asyncio.wait_for(
-            sink.emit(
-                fill(
-                    clock,
-                    event_id="second:1",
-                    client_order_id="second",
-                    order_id="venue-second",
-                    strategy_id="second",
-                )
-            ),
-            timeout=0.1,
+        await sink.emit(fill(clock))
+        await sink.emit(
+            fill(
+                clock,
+                event_id="second:1",
+                client_order_id="second",
+                order_id="venue-second",
+                strategy_id="second",
+            )
         )
         clock.advance(10)
         await adapter.process_pending()

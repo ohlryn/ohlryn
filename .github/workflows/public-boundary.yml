@@ -1,0 +1,58 @@
+name: Public boundary
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-boundary-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  public-boundary:
+    name: Public boundary
+    runs-on: ubuntu-latest
+    env:
+      UV_PYTHON: '3.12'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: '0.12.18'
+          enable-cache: false
+      - uses: ./.github/actions/install-gitleaks
+      - name: Save PR title and body
+        if: github.event_name == 'pull_request'
+        run: |
+          uv run --no-project python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          pr = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["pull_request"]
+          output = Path(os.environ["RUNNER_TEMP"]) / "pr-text.md"
+          output.write_text(pr["title"] + "\n\n" + (pr["body"] or ""), encoding="utf-8")
+          PY
+      - name: Scan the committed tree and changes
+        env:
+          OHLRYN_PRIVATE_NAME_HMAC_KEY: ${{ secrets.OHLRYN_PRIVATE_NAME_HMAC_KEY }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            args=(--commit-range "$PR_BASE..$PR_HEAD" --pr-body-file "$RUNNER_TEMP/pr-text.md")
+          elif [[ "$PUSH_BEFORE" == 0000000000000000000000000000000000000000 ]]; then
+            args=()
+          else
+            args=(--commit-range "$PUSH_BEFORE..$GITHUB_SHA")
+          fi
+          uv run --no-project python scripts/check_public_boundary.py --tree HEAD "${args[@]}"

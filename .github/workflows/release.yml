@@ -1,0 +1,77 @@
+name: Python package release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions: {}
+
+jobs:
+  build-and-check:
+    name: Build and scan distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      UV_PYTHON: '3.12'
+    outputs:
+      artifact-id: ${{ steps.distributions.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        with:
+          version: '0.12.18'
+          enable-cache: false
+      - name: Check that the tag matches the package version
+        run: version=$(uv run --no-project python -c 'from ohlryn import __version__; print(__version__)') && test "${GITHUB_REF_NAME#v}" = "$version"
+      - run: uv build
+      - uses: ./.github/actions/install-gitleaks
+      - name: Scan sdist and wheel before uploading
+        env:
+          OHLRYN_PRIVATE_NAME_HMAC_KEY: ${{ secrets.OHLRYN_PRIVATE_NAME_HMAC_KEY }}
+        run: |
+          artifacts=()
+          for archive in dist/*.tar.gz dist/*.whl; do
+            artifacts+=(--artifact "$archive")
+          done
+          uv run --no-project python scripts/check_public_boundary.py "${artifacts[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: distributions
+        with:
+          name: checked-distributions-${{ github.run_attempt }}
+          path: |
+            dist/*.tar.gz
+            dist/*.whl
+          if-no-files-found: error
+
+  testpypi:
+    name: Publish to TestPyPI
+    needs: build-and-check
+    runs-on: ubuntu-latest
+    environment: testpypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-and-check.outputs.artifact-id }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+
+  pypi:
+    name: Publish to PyPI
+    needs: [build-and-check, testpypi]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.build-and-check.outputs.artifact-id }}
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

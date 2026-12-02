@@ -45,13 +45,28 @@ cargo test
 
 ## Cutting a release
 
+Before pushing a release tag, a repository administrator configures the
+following on the public `ohlryn/ohlryn` repository:
+
+- Create the GitHub environments `testpypi` and `pypi`. In both, require
+  maintainer approval, disable administrator bypass and allow deployments
+  only from tags matching `v*`.
+- Register a GitHub Actions Trusted Publisher on each index for the `ohlryn`
+  project, using owner `ohlryn`, repository `ohlryn`, workflow filename
+  `release.yml`, and the corresponding environment name.
+- Set the [public-boundary inventory secret](public-boundary.md) in the repository.
+
 1. Update `ohlryn/__init__.py` on a branch. Hatch uses it for the package
    metadata. Update the crate version when its public API changes.
 2. Rewrite the committed example artifacts and the documented `ohlryn doctor`
    output that print the version, and run the full suite and `cargo test`.
-3. Tag the release commit with `v` followed by the Ohlryn version. A tag and
-   an uploaded release filename are permanent.
-4. Before deploying the release to live bots, verify each live strategy again
+3. Tag the release commit with `v` followed by the Ohlryn version. Pushing the
+   tag builds the sdist and wheel and scans both before making them available
+   to the publishing jobs. A tag and an uploaded release filename are permanent.
+4. Approve the `testpypi` deployment and verify the release from TestPyPI.
+   Approve the `pypi` deployment after that rehearsal passes. Both deployments
+   use the same checked distributions.
+5. Before deploying the release to live bots, verify each live strategy again
    as described above.
 
 ## Building a Rust provider

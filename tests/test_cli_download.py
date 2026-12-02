@@ -147,11 +147,11 @@ def test_every_pair_and_timeframe_pairing_is_acquired(calls, capsys) -> None:
     )
 
     assert code == 0
-    assert [(call["pair"], call["timeframe"]) for call in recorded] == [
-        ("BTC/USDT", "1h"),
+    assert sorted((call["pair"], call["timeframe"]) for call in recorded) == [
         ("BTC/USDT", "1d"),
-        ("ETH/USDT", "1h"),
+        ("BTC/USDT", "1h"),
         ("ETH/USDT", "1d"),
+        ("ETH/USDT", "1h"),
     ]
     assert recorded[0]["data_dir"] == Path("candles")
     assert recorded[0]["venue"] == "binance"
@@ -342,6 +342,8 @@ def test_a_refused_pair_is_skipped_rather_than_ending_the_run(monkeypatch, capsy
             "BTC/USDT:USDT",
             "GONE/USDT:USDT",
             "ETH/USDT:USDT",
+            "--jobs",
+            "1",
             "--timeframe",
             "1d",
             "--start",

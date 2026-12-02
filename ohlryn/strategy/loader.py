@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.abc
 import importlib.machinery
@@ -362,7 +363,14 @@ class StrategyLoader[StrategyT]:
 
     @staticmethod
     def _module_name(path: Path) -> str:
-        digest = hashlib.sha256(str(path.resolve()).encode()).hexdigest()[:16]
+        try:
+            resolved = path.resolve(strict=True)
+        except OSError as exc:
+            # Python 3.13 reports cycles only when resolving strictly.
+            if exc.errno == errno.ELOOP:
+                raise RuntimeError(f"Symlink loop from {path}") from exc
+            resolved = path.resolve()
+        digest = hashlib.sha256(str(resolved).encode()).hexdigest()[:16]
         return f"_ohlryn_strategy_loader_{digest}_{path.stem}"
 
     @classmethod

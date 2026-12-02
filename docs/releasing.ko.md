@@ -42,13 +42,25 @@ cargo test
 
 ## 릴리스 절차
 
+릴리스 tag를 push하기 전에 저장소 관리자가 공개 `ohlryn/ohlryn` 저장소를 설정합니다.
+
+- GitHub 환경 `testpypi`와 `pypi`를 만듭니다. 두 환경 모두 관리자 승인을 요구하고,
+  관리자 우회를 끄고, `v*` 패턴에 맞는 tag에서만 배포를 허용합니다.
+- 두 인덱스의 `ohlryn` 프로젝트에 각각 GitHub Actions Trusted Publisher를
+  등록합니다. 소유자와 저장소는 모두 `ohlryn`, 워크플로 파일 이름은 `release.yml`로
+  지정하고 인덱스에 맞는 환경 이름을 입력합니다.
+- 저장소에 [공개 경계 검사 시크릿](public-boundary.md)을 설정합니다.
+
 1. 브랜치에서 `ohlryn/__init__.py`의 버전을 올립니다. Hatch는 이 값을 패키지
    메타데이터에 사용합니다. crate의 공개 API가 바뀌면 crate 버전도 올립니다.
 2. 버전을 출력하는 커밋된 예제 artifact와 문서의 `ohlryn doctor` 출력을 다시 쓰고,
    전체 테스트와 `cargo test`를 돌립니다.
-3. 릴리스 커밋에 `v`와 Ohlryn 버전을 이은 tag를 답니다. tag와 게시한 릴리스
-   파일 이름은 다시 쓰지 않습니다.
-4. 라이브 봇에 배포하기 전에 위에 적은 대로 각 라이브 전략을 다시 검증합니다.
+3. 릴리스 커밋에 `v`와 Ohlryn 버전을 이은 tag를 답니다. tag를 push하면 sdist와
+   wheel을 빌드하고 두 파일 모두 공개 경계 검사를 통과해야 게시 단계로 넘어갑니다.
+   tag와 게시한 릴리스 파일 이름은 다시 쓰지 않습니다.
+4. `testpypi` 배포를 승인하고 TestPyPI에서 릴리스를 검증합니다. 리허설이 통과한
+   뒤 `pypi` 배포를 승인합니다. 두 배포는 검사한 동일 파일을 사용합니다.
+5. 라이브 봇에 배포하기 전에 위에 적은 대로 각 라이브 전략을 다시 검증합니다.
 
 ## Rust provider 빌드
 

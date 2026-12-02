@@ -29,15 +29,26 @@ OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 
 The maintainer provisions the matching 32-byte key as 64 lowercase hex
 characters in a regular file with permissions at most `0600` outside any Git
-repository. A single trailing newline is allowed. In CI, the corresponding
-environment secret is `OHLRYN_PRIVATE_NAME_HMAC_KEY`. Keep the key out of command
+repository. A single trailing newline is allowed. In GitHub Actions, set the
+matching repository secret `OHLRYN_PRIVATE_NAME_HMAC_KEY`. Keep the key out of command
 arguments and logs. The checked-in inventory contains one HMAC digest per line.
 When the private inventory changes, regenerate the list with the private
 inventory tool and update the checked-in list. A key rotation requires a new list.
 
+## Require checks before merging
+
+In the public repository's `main` ruleset, require the GitHub Actions checks
+`Python 3.12`, `Python 3.13`, `Rust`, and `Public boundary`. Require the branch
+to be up to date with `main` and apply the ruleset to maintainers as well.
+`Public boundary` checks the prospective merge tree, the PR's outgoing commits,
+and its title and body using the same checks as the pre-push hook.
+
 Contributors can run the individual development checks with
-`uv run --group dev pre-commit run --all-files`. A maintainer runs the private
-inventory check with the key before accepting an external contribution.
+`uv run --group dev pre-commit run --all-files`. GitHub withholds the inventory
+key from fork PRs. To accept an external contribution, a maintainer reviews
+the changes and runs the keyed check locally before opening a PR with those
+reviewed commits on a branch in this repository. The required check runs on
+that PR with the repository secret.
 
 ## Check a commit, PR, or built distribution
 
