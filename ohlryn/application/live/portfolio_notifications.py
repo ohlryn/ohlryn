@@ -115,7 +115,23 @@ def _render(
         line += " · 차감 후 " + money(realized - fee)
     lines.append(line)
     snapshot = state.get("result_snapshot", {})
-    lines.append("보유 미실현손익 " + money(snapshot.get("unrealized_pnl")))
+    estimated = snapshot.get("cost_estimated") or []
+    if snapshot.get("mismatched"):
+        lines.append(
+            "보유 미실현손익 계산 안 함 · 원장·계좌 수량 불일치 "
+            + escape(", ".join(symbol.split("/")[0] for symbol in snapshot["mismatched"]))
+        )
+    else:
+        lines.append(
+            "보유 미실현손익 "
+            + money(snapshot.get("unrealized_pnl"))
+            + (
+                " · 불일치 뒤 원가 추정 "
+                + escape(", ".join(symbol.split("/")[0] for symbol in estimated))
+                if estimated
+                else ""
+            )
+        )
     held = snapshot.get("held", [])
     weights = {w["instrument_id"]: w for w in state.get("target", {}).get("weights", [])}
     varying = len({w["weight"] for w in weights.values()}) > 1
@@ -309,8 +325,26 @@ async def process_results(
             "unrealized_pnl": None,
         }
         unrealized = 0.0
+        from ohlryn.application.live.position_ledger import disagreeing_instruments
+
+        # Priced off the ledger's quantity, a holding the account does not
+        # match -- a split the ledger has not been told of -- reads as a result
+        # nobody made. It is named instead of priced.
+        apart = sorted(
+            {t.pair for t in held}
+            & disagreeing_instruments(await store.position_disagreements(), trades)
+        )
+        if apart:
+            state["result_snapshot"]["mismatched"] = apart
+        from ohlryn.application.attention import COST_ESTIMATED_KEY
+
+        estimated = sorted({t.pair for t in held if t.get_custom_data(COST_ESTIMATED_KEY)})
+        if estimated:
+            state["result_snapshot"]["cost_estimated"] = estimated
         if not held:
             state["result_snapshot"]["unrealized_pnl"] = 0.0
+        elif apart:
+            pass
         elif prices is not None and result_id not in record.get("sent", []):
             try:
                 # Existing stream-backed marks return immediately. A missing

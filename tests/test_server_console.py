@@ -1069,6 +1069,53 @@ async def test_open_position_remains_visible_with_unconfirmed_commission(runtime
 
 
 @pytest.mark.asyncio
+async def test_a_position_the_account_disagrees_with_has_no_result(runtime):
+    """원장 수량이 계좌와 다르면(예: 반영 안 된 분할) 그 수량으로 계산한 손익을 보이지 않는다."""
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        await store.record_position_residual(
+            symbol="BTC/USDT:USDT", observed_at=now + timedelta(hours=1), residual=-0.5
+        )
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        response = await client.get("/api/v1/console/positions")
+        assert response.status_code == 200, response.text
+        position = response.json()[0]
+        assert (position["unrealized_pnl"], position["unrealized_pnl_pct"]) == (None, None)
+        assert position["venue_mismatch"] is True
+        report = (await client.get("/api/v1/console/performance")).json()
+        assert report["total_unrealized_pnl"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_position_restated_to_the_account_says_its_cost_is_estimated(runtime):
+    """계좌 수량으로 반영된 보유는 손익을 보이되 원가가 불일치 뒤 추정임을 표시한다."""
+
+    from ohlryn.application.attention import COST_ESTIMATED_KEY
+
+    path, root, now = runtime
+    await publish_market(root, now)
+    await fill_trade(root, now)
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        (trade,) = await store.get_trades(is_open=True)
+        trade.set_custom_data(COST_ESTIMATED_KEY, {"at": now.isoformat()})
+        await store.save_trade(trade)
+    finally:
+        store.close()
+    async with client_for(path) as client:
+        position = (await client.get("/api/v1/console/positions")).json()[0]
+
+    assert position["cost_basis"] == "estimated_after_mismatch"
+    assert position["unrealized_pnl"] is not None
+
+
+@pytest.mark.asyncio
 async def test_position_of_an_undeclared_owner_is_listed_under_its_real_owner(runtime):
     """설정에서 사라진 전략 ID 의 포지션은 그 ID 로 보여야 close 가 그 ID 를 보낼 수 있다."""
 
@@ -3319,6 +3366,67 @@ async def test_manual_section_is_the_runs_own_and_unavailable_before_it_observed
     assert before.status_code == 503
     assert after.status_code == 200, after.text
     assert after.json() == manual
+
+
+@pytest.mark.asyncio
+async def test_what_the_bot_waits_on_a_person_for_is_one_list_of_records(runtime, tmp_path):
+    """원장·계좌 불일치와 거부된 기준 데이터를 사람이 고를 수 있는 기록 하나로 읽는다."""
+
+    from ohlryn.application.attention import attention_path, write_attention
+
+    path, root, _ = runtime
+    manual = {
+        "residuals": [
+            {
+                "instrument_id": "RWM",
+                "residual": -24.0,
+                "strategies": 47.0,
+                "manual": 0.0,
+                "venue": 23.0,
+                "entries_held": True,
+            }
+        ]
+    }
+    from ohlryn.application.attention import account_taken, attention_store_key
+
+    taken = account_taken(
+        symbol="TQQQ",
+        ledger=10.0,
+        account=20.0,
+        at=datetime(2026, 12, 1, tzinfo=UTC),
+        split="2-for-1 split",
+        average_price=50.0,
+    )
+    store = SqliteTradeStore(root / "trades.db")
+    try:
+        await store.set_kv(attention_store_key("TQQQ"), taken)
+    finally:
+        store.close()
+    references = tmp_path / "attention-references"
+    references.mkdir()
+    refused = {"version": 1, "kind": "reference_data_rejected", "choices": ["adopt", "hold"]}
+    write_attention(attention_path(references, "fixture"), refused)
+    async with client_for(
+        path,
+        current=lambda: {"strategies": [], "manual": manual},
+        reference_directory=references,
+    ) as client:
+        response = await client.get("/api/v1/console/attention")
+
+    assert response.status_code == 200, response.text
+    mismatch, engine, reference = response.json()["items"]
+    assert mismatch["kind"] == "position_mismatch"
+    assert mismatch["instruments"] == [{"instrument_id": "RWM", "ledger": 47.0, "venue": 23.0}]
+    assert mismatch["choices"] == ["restate_split", "hold"]
+    assert mismatch["restate_split"] == {
+        "split": "1-for-2 reverse split with 0.5 share paid in cash",
+        "ratio": "23/47",
+        "expected_venue_amount": 23.0,
+    }
+    # What the bot ended itself, by taking the account's count: said, nothing to choose.
+    assert engine["resolution"]["taken"] == "account_quantity"
+    assert engine["choices"] == [] and engine["bot"]
+    assert reference == refused
 
 
 @pytest.mark.asyncio

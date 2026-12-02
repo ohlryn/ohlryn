@@ -3,6 +3,7 @@ import { Ban, Lock } from 'lucide-react';
 import type { Position } from '../types';
 import { CommandFailure } from './CommandFailure';
 import { useVenue } from '../hooks/useVenue';
+import { costEstimated, COST_ESTIMATED_LABEL, COST_ESTIMATED_TITLE, hasPnl, PNL_MISMATCH_LABEL, PNL_MISMATCH_TITLE } from '../utils/positionPnl';
 
 interface StrategyOrderPanelProps {
     strategyId: string;
@@ -179,7 +180,7 @@ export const StrategyOrderPanel = ({
     }
 
     // --- Position exists: Info + DCA/Exit on one line ---
-    const pnlColor = currentPosition.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400';
+    const pnlColor = !hasPnl(currentPosition) ? 'text-amber-300' : currentPosition.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400';
     const sideColor = currentPosition.side === 'LONG' ? 'text-green-400' : 'text-red-400';
     const posStake = (currentPosition.amount * currentPosition.entry_price) / currentPosition.leverage;
 
@@ -194,8 +195,13 @@ export const StrategyOrderPanel = ({
                 <span className="text-[10px] text-gray-600">&middot;</span>
                 <span className="text-[10px] text-gray-500 font-mono">{currentPosition.amount} qty</span>
                 <span className="text-[10px] text-gray-600">&middot;</span>
-                <span className={`text-[10px] font-mono ${pnlColor}`}>
-                    {currentPosition.unrealized_pnl >= 0 ? '+' : ''}{currentPosition.unrealized_pnl.toFixed(2)} ({currentPosition.unrealized_pnl_pct.toFixed(2)}%)
+                <span className={`text-[10px] font-mono ${pnlColor}`} title={hasPnl(currentPosition) ? undefined : PNL_MISMATCH_TITLE}>
+                    {hasPnl(currentPosition)
+                        ? `${currentPosition.unrealized_pnl >= 0 ? '+' : ''}${currentPosition.unrealized_pnl.toFixed(2)} (${currentPosition.unrealized_pnl_pct.toFixed(2)}%)`
+                        : PNL_MISMATCH_LABEL}
+                    {costEstimated(currentPosition) && (
+                        <span className="ml-1 text-amber-300" title={COST_ESTIMATED_TITLE}>{COST_ESTIMATED_LABEL}</span>
+                    )}
                 </span>
                 {blockButton}
             </div>

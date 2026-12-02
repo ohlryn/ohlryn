@@ -629,6 +629,10 @@ class LiveApplication:
         # The unexplained difference per symbol the account's order history was
         # last searched for, so one standing difference is searched for once.
         self._explained_residuals: dict[str, str] = {}
+        # Per symbol, the (ledger, account) quantities the run last failed to
+        # take the account's count at, when, and why: tried again after
+        # `_ACCOUNT_RETRY`, not on every audit.
+        self._account_refusals: dict[str, tuple[str, datetime, str]] = {}
         self._ledger: LivePositionLedger | None = None
         self._observed_positions: dict[str, ExchangePosition] = {}
         self._positions_observed_at: datetime | None = None
@@ -2491,6 +2495,16 @@ class LiveApplication:
                 continue
             if not advisory:
                 self._position_mismatch_symbols.add(symbol)
+            split_refusal = None
+            # On an advisory audit too: a healthy order stream is when the run
+            # reads the account, and a difference it could take stays one.
+            if self._splits_shares():
+                split_refusal = self._take_account_quantity(
+                    ledger, symbol, venue_position, observed_at
+                )
+                if split_refusal is None:
+                    # Being taken: its own message says what came of it.
+                    continue
             evidence = (
                 reconciliation.kind,
                 None if expected is None else expected.direction,
@@ -2514,8 +2528,78 @@ class LiveApplication:
                 f"reports {reported:g}. Nothing is corrected automatically. "
                 "Exposure-increasing orders on it are held until the two agree; orders "
                 "that reduce what the ledger holds are still sent"
-                f"{_split_hint(held, reported) if self._splits_shares() else ''}"
+                f"{_split_hint(held, reported, split_refusal) if self._splits_shares() else ''}"
             )
+
+    def _take_account_quantity(
+        self,
+        ledger: LivePositionLedger,
+        symbol: str,
+        position: ExchangePosition | None,
+        now: datetime,
+    ) -> str | None:
+        """Restate a lone strategy's holding to what the account holds, and trade on.
+
+        ``None`` once the restatement is queued; otherwise why it is not, for
+        the warning that holds entries back instead. Which holdings may be
+        restated is :func:`~ohlryn.application.live.splits.account_restatement`'s
+        rule; this carries it out through the same ``restate_split`` an
+        operator sends, so the same checks refuse it (an order resting, a fill
+        just landed -- after a restart too, from the fills the ledger kept).
+        Queued rather than run here, so it never runs beside a decision. Asked
+        on every audit the difference stands, a refusal again after
+        :data:`_ACCOUNT_RETRY`: one missed while the run started is not lost.
+        """
+
+        from ohlryn.application.live.splits import account_restatement
+
+        if self._operator_control is None or self._live_context is None:
+            return "bot_not_running"
+        held = ledger.net(symbol)
+        account = held + ledger.external_residual(symbol, position)
+        ratio = account_restatement(
+            strategies=len(self._composition.strategies),
+            holders=len(
+                {
+                    trade.strategy_id
+                    for trade in ledger.positions(symbol)
+                    if trade.strategy_id != MANUAL_OWNER
+                }
+            ),
+            held=held,
+            strategy_held=ledger.strategy_net(symbol),
+            account=account,
+        )
+        if isinstance(ratio, str):
+            return ratio
+        key = f"{held:.12g}/{account:.12g}"
+        refused = self._account_refusals.get(symbol)
+        if refused is not None and refused[0] == key and now - refused[1] < _ACCOUNT_RETRY:
+            return refused[2]
+        request = {
+            "request_id": "account-quantity",
+            "action": "restate_split",
+            "instrument_id": symbol,
+            "ratio": str(ratio),
+            "expected_venue_amount": abs(account),
+        }
+
+        async def take(at: datetime, _payloads: tuple[Any, ...]) -> None:
+            context = self._live_context
+            if context is None:
+                return
+            try:
+                await self._restate_split(request, replace(context, now=at), taken=(held, account))
+            except ControlRejection as refusal:
+                self._account_refusals[symbol] = (key, at, str(refusal))
+                logger.info("%s: the account's count was not taken: %s", symbol, refusal)
+                return
+            self._account_refusals.pop(symbol, None)
+
+        self._scheduler.post(
+            ("account-quantity", symbol), take, priority=Priority.EVENT, label="account quantity"
+        )
+        return None
 
     def _splits_shares(self) -> bool:
         """Whether this venue's instruments are shares, which split; contracts do not."""
@@ -4943,7 +5027,11 @@ class LiveApplication:
         return "completed", {"manual": None if released is None else _manual_row(released)}
 
     async def _restate_split(
-        self, request: dict[str, Any], context: LiveContext
+        self,
+        request: dict[str, Any],
+        context: LiveContext,
+        *,
+        taken: tuple[float, float] | None = None,
     ) -> tuple[str, dict[str, Any]]:
         """Restate every holding of an instrument across a split the account already shows.
 
@@ -4959,6 +5047,8 @@ class LiveApplication:
 
         from ohlryn.application.live.splits import (
             SplitPortfolio,
+            describe_split,
+            likely_split,
             parse_ratio,
             ratio_text,
             restated_trade,
@@ -4992,6 +5082,12 @@ class LiveApplication:
         )
         held = ledger.net(symbol)
         account = held + ledger.external_residual(symbol, position)
+        guess = likely_split(abs(held), abs(account))
+        split_name = (
+            describe_split(*guess)
+            if guess is not None
+            else f"{ratio.numerator}-for-{ratio.denominator} split"
+        )
         if abs(abs(account) - request["expected_venue_amount"]) > NET_TOLERANCE:
             raise ControlRejection("venue_amount_changed")
         if abs(account - scaled(held, ratio)) > NET_TOLERANCE:
@@ -5047,11 +5143,20 @@ class LiveApplication:
                 for quantity in quantities
             ):
                 raise ControlRejection("owner_split_not_whole")
+            from ohlryn.application.attention import attention_store_key
+
+            mark = None
+            if taken is not None:
+                # The run's own restatement to the account (`_take_account_quantity`):
+                # the record a reader sees and the mark on the cost are written
+                # with the quantities, so neither is lost to a stop between.
+                taken_record, mark = _account_taken(symbol, ratio, taken, ledger, context.now)
+                writes[attention_store_key(symbol)] = taken_record
             # From here the store's outcome decides: taken in when it commits,
             # given up when it does not, even if this command is cancelled.
             handed_over = True
             trades = await ledger.restate_split(
-                symbol, ratio, state=writes, on_stored=adopt, on_failed=give_up
+                symbol, ratio, state=writes, on_stored=adopt, on_failed=give_up, mark=mark
             )
         except ControlRejection:
             raise
@@ -5071,11 +5176,14 @@ class LiveApplication:
             except Exception:
                 logger.exception("%s: saving a restated portfolio failed", symbol)
         await self._reconcile_after_manual_change(coordinator, ledger, observed, symbol)
-        await self._inform(
-            f"📝 {symbol}: restated across a {ratio.numerator}-for-{ratio.denominator} split "
-            f"(ratio {ratio_text(ratio)}); the holdings now come to {ledger.net(symbol):g}, "
-            "every price divided by the ratio and the money as it was. No order was sent"
-        )
+        if taken is not None:
+            await self._alert(taken_record["message"])
+        else:
+            await self._inform(
+                f"📝 {symbol}: restated across a {split_name} "
+                f"(ratio {ratio_text(ratio)}); the holdings now come to {ledger.net(symbol):g}, "
+                "every price divided by the ratio and the money as it was. No order was sent"
+            )
         return "completed", {
             "restated": [
                 {
@@ -6799,23 +6907,69 @@ def _signed_position(position: ExchangePosition | None) -> float:
     return position.position_amount * sign
 
 
-def _split_hint(held: float, reported: float) -> str:
+def _split_hint(held: float, reported: float, refusal: str | None = None) -> str:
     """A pointer to ``restate_split`` when the account holds a split of the ledger.
 
-    Only a suggestion: a ratio that happens to be whole is not proof of a
-    split, and nothing is restated unless the operator says so.
+    Only a suggestion, named as the split it looks like -- ``1-for-2 reverse
+    split with 0.5 share paid in cash`` rather than the ``23/47`` the command
+    is given. ``refusal`` is why the run did not restate it itself.
     """
 
+    from ohlryn.application.live.splits import describe_split, likely_split
+
+    unrestated = "" if refusal is None else f" (not restated automatically: {refusal})"
     if held == 0 or reported == 0 or (held > 0) != (reported > 0):
-        return ""
+        return unrestated
+    guess = likely_split(abs(held), abs(reported))
+    if guess is None:
+        return unrestated
     ratio = Fraction(str(reported)) / Fraction(str(held))
-    # Splits are small whole ratios -- 2-for-1, 3-for-2, 1-for-10.
-    if ratio == 1 or max(ratio.numerator, ratio.denominator) > 50:
-        return ""
-    return (
-        f". If it split {ratio.numerator}-for-{ratio.denominator}, restate_split with ratio "
-        f"{ratio} and expected_venue_amount {abs(reported):g} restates the holdings"
+    hint = (
+        f". If it was a {describe_split(*guess)}, restate_split with ratio {ratio} and "
+        f"expected_venue_amount {abs(reported):g} restates the holdings"
     )
+    return hint + unrestated
+
+
+def _account_taken(
+    symbol: str,
+    ratio: Fraction,
+    taken: tuple[float, float],
+    ledger: LivePositionLedger,
+    at: datetime,
+) -> tuple[dict[str, Any], Callable[[Trade], None]]:
+    """The record of a holding restated to the account's count, and the mark on its cost."""
+
+    from ohlryn.application.attention import COST_ESTIMATED_KEY, account_taken
+    from ohlryn.application.live.splits import describe_split, likely_split, scaled
+
+    held, account = taken
+    owners = ledger.positions(symbol)
+    average = scaled(owners[0].current_average_price, 1 / ratio) if len(owners) == 1 else None
+    guess = likely_split(abs(held), abs(account))
+    looks = None if guess is None else describe_split(*guess)
+    record = account_taken(
+        symbol=symbol, ledger=held, account=account, at=at, split=looks, average_price=average
+    )
+    record["message"] = (
+        f"🔁 {symbol}: the ledger held {held:g} and the account {account:g}. This run's one "
+        f"strategy now holds the account's {account:g} at the same total cost"
+        + ("" if average is None else f", average {average:g}")
+        + ", and trades on."
+        + ("" if looks is None else f" It looks like a {looks}.")
+        + " No order was sent"
+    )
+    marker = {"at": at.isoformat(), "ledger": held, "account": account}
+
+    def mark(trade: Trade) -> None:
+        trade.set_custom_data(COST_ESTIMATED_KEY, marker)
+
+    return record, mark
+
+
+#: How soon a lone strategy's holding is restated to the account again after
+#: the restatement was refused -- an order resting, a fill on its way.
+_ACCOUNT_RETRY = timedelta(minutes=5)
 
 
 def _signed_amount(trade: Trade | None) -> float:

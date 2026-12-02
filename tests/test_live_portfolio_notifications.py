@@ -435,6 +435,79 @@ async def test_a_cash_account_summary_names_its_currency_and_no_short_book(tmp_p
         store.close()
 
 
+async def test_a_holding_the_account_disagrees_with_is_named_rather_than_priced(tmp_path):
+    messages = []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    run = Run(PortfolioVenue(), store=store)
+    adapter = notifier(tmp_path, run.clock, messages)
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(run.ledger, adapter, {"portfolio": 1}),
+        clock=run.clock,
+    )
+    adapter.observe_orders(run.coordinator.orders)
+    adapter.observe_portfolio_prices(run.venue.get_current_price)
+    try:
+        await run.start()
+        for _ in range(5):
+            await run.tick()
+        assert run.driver._portfolio.state["status"] == "COMPLETE"
+        trade = (await store.get_trades(is_open=True))[0]
+        # Read a minute after the fills, past the endpoint's lag: the account
+        # holds half of what the ledger does, as after a reverse split.
+        later = run.now + timedelta(seconds=60)
+        await store.record_position_residual(
+            symbol=trade.pair, observed_at=later, residual=-trade.current_amount / 2
+        )
+        run.clock.set(later)
+        await adapter.process_pending()
+
+        summary = next(m for m in messages if "리밸런싱" in m)
+        assert (
+            "보유 미실현손익 계산 안 함 · 원장·계좌 수량 불일치 " + trade.pair.split("/")[0]
+            in summary
+        )
+    finally:
+        adapter._journal.close()
+        store.close()
+
+
+async def test_a_holding_restated_to_the_account_is_priced_and_its_cost_named_estimated(
+    tmp_path,
+):
+    from ohlryn.application.attention import COST_ESTIMATED_KEY
+
+    messages = []
+    store = SqliteTradeStore(tmp_path / "trades.db")
+    run = Run(PortfolioVenue(), store=store)
+    adapter = notifier(tmp_path, run.clock, messages)
+    run.coordinator = LiveExecutionCoordinator(
+        run.venue,
+        MemoryRepository(),
+        LedgerFedSink(run.ledger, adapter, {"portfolio": 1}),
+        clock=run.clock,
+    )
+    adapter.observe_orders(run.coordinator.orders)
+    adapter.observe_portfolio_prices(run.venue.get_current_price)
+    try:
+        await run.start()
+        for _ in range(5):
+            await run.tick()
+        trade = (await store.get_trades(is_open=True))[0]
+        trade.set_custom_data(COST_ESTIMATED_KEY, {"at": run.now.isoformat()})
+        await store.save_trade(trade)
+        run.clock.set(run.now + timedelta(seconds=10))
+        await adapter.process_pending()
+
+        summary = next(m for m in messages if "리밸런싱" in m)
+        line = next(line for line in summary.splitlines() if "보유 미실현손익" in line)
+        assert line.endswith("불일치 뒤 원가 추정 " + trade.pair.split("/")[0])
+    finally:
+        adapter._journal.close()
+        store.close()
+
+
 async def test_stop_during_summary_wait_reports_current_composition_and_current_valuation(tmp_path):
     from ohlryn.live import OrderIntent, StrategyRisk
     from ohlryn.models.trade import OrderType

@@ -6,6 +6,7 @@ import { costColorClass } from '../utils/cost';
 import { OrderSlippage } from './OrderSlippage';
 import { RiskManagementSection } from './RiskManagementSection';
 import { useVenue } from '../hooks/useVenue';
+import { costEstimated, COST_ESTIMATED_LABEL, COST_ESTIMATED_TITLE, hasPnl, PNL_MISMATCH_LABEL, PNL_MISMATCH_TITLE } from '../utils/positionPnl';
 
 interface PositionDetailModalProps {
     position: Position;
@@ -21,7 +22,7 @@ const formatPctFromNotional = (value: number | null, price: number | null, amoun
 
 export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailModalProps) => {
     const isLong = pos.side === 'LONG';
-    const isPnlPositive = pos.unrealized_pnl >= 0;
+    const isPnlPositive = (pos.unrealized_pnl ?? 0) >= 0;
     const riskPct = riskPctOf(pos);
     // A cash account has no leverage to show and no funding to charge.
     const { cashAccount } = useVenue();
@@ -68,13 +69,22 @@ export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailMo
                 <div className="overflow-y-auto p-6 space-y-6">
                     {/* PnL Banner */}
                     <div className={`p-4 rounded-xl border ${isPnlPositive ? 'bg-green-500/5 border-green-500/20' : 'bg-red-500/5 border-red-500/20'}`}>
-                        <label className="text-[10px] text-gray-500 block mb-1 uppercase tracking-wider font-medium">Unrealized PnL</label>
-                        <div className={`text-2xl font-bold font-mono ${isPnlPositive ? 'text-green-400' : 'text-red-400'}`}>
-                            {isPnlPositive ? '+' : ''}{pos.unrealized_pnl.toFixed(2)}
-                            <span className="text-base ml-2 opacity-75">
-                                ({isPnlPositive ? '+' : ''}{pos.unrealized_pnl_pct.toFixed(2)}%)
-                            </span>
-                        </div>
+                        <label className="text-[10px] text-gray-500 block mb-1 uppercase tracking-wider font-medium">
+                            Unrealized PnL
+                            {costEstimated(pos) && (
+                                <span className="ml-2 normal-case text-amber-300" title={COST_ESTIMATED_TITLE}>{COST_ESTIMATED_LABEL}</span>
+                            )}
+                        </label>
+                        {hasPnl(pos) ? (
+                            <div className={`text-2xl font-bold font-mono ${isPnlPositive ? 'text-green-400' : 'text-red-400'}`}>
+                                {isPnlPositive ? '+' : ''}{pos.unrealized_pnl.toFixed(2)}
+                                <span className="text-base ml-2 opacity-75">
+                                    ({isPnlPositive ? '+' : ''}{pos.unrealized_pnl_pct.toFixed(2)}%)
+                                </span>
+                            </div>
+                        ) : (
+                            <div className="text-2xl font-bold font-mono text-amber-300" title={PNL_MISMATCH_TITLE}>{PNL_MISMATCH_LABEL}</div>
+                        )}
                     </div>
 
                     {/* Price Info */}

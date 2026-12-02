@@ -51,9 +51,16 @@ STOCK_MARKET = "us"
 class ConfigDataError(AcquisitionError):
     """A config's declared data cannot be planned or prepared."""
 
-    def __init__(self, message: str, failed: Mapping[str, str] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        failed: Mapping[str, str] | None = None,
+        causes: Mapping[str, Exception] | None = None,
+    ) -> None:
         super().__init__(message)
         self.failed = dict(failed or {})
+        #: The error behind each of ``failed``, for a caller that reads more than its text.
+        self.causes = dict(causes or {})
 
 
 @dataclass
@@ -319,6 +326,7 @@ def apply_config_data(
         report(f"{source}: key from {keys[source].origin}")
 
     failed: dict[str, str] = {}
+    causes: dict[str, Exception] = {}
     updates = []
     for (source, symbol), kinds in sorted(plan.layers.items()):
         prepare = (preparers or {}).get(source) or _preparer(source)
@@ -333,6 +341,7 @@ def apply_config_data(
             update = prepare(symbol, data_dir=plan.data_dir, key=keys[source], full=full, **options)
         except (AcquisitionError, ValueError, KeyError, TypeError) as exc:
             failed[f"{source} {symbol}"] = keys[source].redact(str(exc))
+            causes[f"{source} {symbol}"] = exc
             continue
         report(
             f"  {source} {symbol} ({', '.join(sorted(kinds))}): "
@@ -370,6 +379,7 @@ def apply_config_data(
             f"nothing written: {len(failed)} of the config's inputs failed, and a config's "
             "inputs are written together or not at all",
             failed,
+            causes,
         )
     publish_updates(updates, plan.data_dir, extra=staged_macro)
     written = [f"{len(updates)} layers"] if plan.layers else []

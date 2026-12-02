@@ -31,8 +31,11 @@ export interface Position {
     amount: number;
     entry_price: number;
     current_price: number;
-    unrealized_pnl: number;
-    unrealized_pnl_pct: number;
+    /** Null when the ledger's quantity differs from the account's. */
+    unrealized_pnl: number | null;
+    unrealized_pnl_pct: number | null;
+    venue_mismatch?: boolean;
+    cost_basis?: 'ledger' | 'estimated_after_mismatch';
     leverage: number;
     entry_time: string;
     stop_loss: number | null;
@@ -297,7 +300,7 @@ export interface PerformanceData {
     cost_availability?: "available" | "unavailable";
     unconfirmed_cost_trade_count?: number;
     total_pnl: number;
-    total_unrealized_pnl: number;
+    total_unrealized_pnl: number | null;
     total_fees: number | null;
     // signed cost fields (positive = paid, negative = received); optional for pre-cost-ledger responses
     total_funding_fee?: number | null;

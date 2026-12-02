@@ -76,6 +76,35 @@ NET_TOLERANCE = 1e-9
 RECENT_FILL_GRACE = timedelta(seconds=30)
 
 
+def disagreeing_instruments(
+    evidence: Mapping[str, tuple[datetime, float]],
+    trades: Iterable[Trade],
+    *,
+    grace: timedelta = RECENT_FILL_GRACE,
+) -> frozenset[str]:
+    """Instruments whose ledger quantity is not what the account holds, by the latest reading.
+
+    ``evidence`` is :meth:`SqliteTradeStore.position_disagreements`. A reading
+    taken within ``grace`` of the instrument's last fill is the venue's
+    position endpoint catching up, not a disagreement. Whatever is priced off
+    the ledger's quantity -- an unrealized result -- is not what the account
+    holds for these.
+    """
+
+    last_fill: dict[str, datetime] = {}
+    for trade in trades:
+        for order in trade.orders:
+            if order.is_filled and (
+                trade.pair not in last_fill or order.timestamp > last_fill[trade.pair]
+            ):
+                last_fill[trade.pair] = order.timestamp
+    return frozenset(
+        symbol
+        for symbol, (observed_at, _residual) in evidence.items()
+        if symbol not in last_fill or observed_at > last_fill[symbol] + grace
+    )
+
+
 class LivePositionLedger:
     """Every strategy's virtual position, and the sum they have to make."""
 
@@ -106,6 +135,11 @@ class LivePositionLedger:
 
         self._open = {}
         self._closed = {}
+        # When each instrument last filled, as the store kept it -- a holding
+        # closed by that fill included: a run that restarted seconds after one
+        # would otherwise read the venue's lagging position as a difference of
+        # its own.
+        self._last_fill = await self._store.last_fills()
         for trade in await self._store.get_trades(is_open=True):
             if trade.strategy_id is None:
                 logger.warning(
@@ -672,6 +706,7 @@ class LivePositionLedger:
         state: Mapping[str, Any] | None = None,
         on_stored: Callable[[], None] | None = None,
         on_failed: Callable[[], None] | None = None,
+        mark: Callable[[Trade], None] | None = None,
     ) -> tuple[Trade, ...]:
         """Every owner's holding of ``pair`` in post-split units, stored together.
 
@@ -679,7 +714,9 @@ class LivePositionLedger:
         portfolio target that counts this holding -- and ``on_stored`` is told
         once it is, to take that state in; ``on_failed`` once it is known not
         to have been, whoever is still waiting. The trades are rewritten in place,
-        so whoever holds one sees the restated holding.
+        so whoever holds one sees the restated holding. ``mark`` is given
+        each restated trade before it is written, to note something about it
+        in the same transaction.
 
         What is held in memory follows the store, not the caller: the write
         runs on a thread that commits whether or not the command awaiting it
@@ -692,6 +729,11 @@ class LivePositionLedger:
 
         held = self.positions(pair)
         restated = [restated_trade(trade, ratio) for trade in held]
+        if mark is not None:
+            # Written with the quantities: a mark stored apart could be lost
+            # between the two, and the restated cost read as one paid.
+            for trade in restated:
+                mark(trade)
 
         def stored(write: asyncio.Future[None]) -> None:
             if write.cancelled() or write.exception() is not None:

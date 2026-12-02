@@ -66,6 +66,19 @@ class EquitySourceError(AcquisitionError):
     """A vendor's answer cannot be written as this symbol's layer."""
 
 
+class AdjustmentMismatch(EquitySourceError):
+    """The vendor's adjusted close is not what its own splits and dividends rebuild.
+
+    ``gap`` is the largest relative difference, on ``day``; ``allowed`` the
+    tolerance it exceeded. Said apart from other refusals so that a person can
+    be shown the number and decide whether to take the read anyway.
+    """
+
+    def __init__(self, message: str, *, gap: float, allowed: float, day: str) -> None:
+        super().__init__(message)
+        self.gap, self.allowed, self.day = gap, allowed, day
+
+
 #: How long after a session closes its daily bar is expected to be published.
 DAILY_PUBLICATION_GRACE = timedelta(hours=1)
 
@@ -432,10 +445,13 @@ def check_adjustment(
     worst = float(relative.max())
     if worst > tolerance:
         at = vendor[usable].index[int(np.argmax(relative))]
-        raise EquitySourceError(
+        raise AdjustmentMismatch(
             "the adjustment rebuilt from the splits and dividends differs from the vendor's "
             f"adjusted close by {worst:.4%} (allowed {tolerance:.4%}, on {_day_of(at)}); "
-            "a split or dividend is missing or wrong, so nothing is written"
+            "a split or dividend is missing or wrong, so nothing is written",
+            gap=worst,
+            allowed=tolerance,
+            day=_day_of(at),
         )
     return int(usable.sum()), worst
 
@@ -498,6 +514,7 @@ __all__ = [
     "DIVIDEND_COLUMNS",
     "OVERLAP_SESSIONS",
     "SPLIT_COLUMNS",
+    "AdjustmentMismatch",
     "EquitySourceError",
     "EquityUpdate",
     "actions_frame",

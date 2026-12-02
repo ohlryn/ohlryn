@@ -35,13 +35,25 @@ from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, Query, Request
 
+from ohlryn.application.attention import (
+    ATTENTION_VERSION,
+    attention_path,
+    position_mismatches,
+    read_attention,
+)
 from ohlryn.application.live.bot_config import load_bot_document, load_live_document
 from ohlryn.application.live.capital import read_account_capital, read_capital_page
 from ohlryn.application.live.config import MANUAL_OWNER, load_live_run_config
 from ohlryn.application.live.observation import Availability, ObservationValue, ProcessStatus
 from ohlryn.application.live.performance import read_funding_availability
+from ohlryn.application.live.position_ledger import disagreeing_instruments
 from ohlryn.application.live.runtime_logs import RUNTIME_LOG_NAME
-from ohlryn.application.live.trade_store import read_live_trade_snapshot, read_manual_risk_events
+from ohlryn.application.live.trade_store import (
+    read_attention_records,
+    read_live_trade_snapshot,
+    read_manual_risk_events,
+    read_position_disagreements,
+)
 from ohlryn.data import parse_timeframe
 from ohlryn.live import is_compact_grid_order_id
 from ohlryn.reference import build_reference_identity
@@ -513,6 +525,10 @@ class _Runtime:
             if instrument.current_price.availability is Availability.AVAILABLE:
                 by_instrument.setdefault(instrument_id, instrument)
         declared = {strategy.strategy_id for strategy in self.config.strategies}
+        apart = disagreeing_instruments(
+            await read_position_disagreements(self.directory / "trades.db"),
+            (trade for trade, _cost in trades),
+        )
         for trade, cost in trades:
             instrument = instruments.get((trade.strategy_id, trade.pair))
             if instrument is None and trade.strategy_id not in declared:
@@ -520,7 +536,7 @@ class _Runtime:
             if instrument is None:
                 raise _unavailable("current_price", "instrument-not-recorded")
             mark = _value("current_price", instrument.current_price)
-            result.append(position(trade, mark, cost))
+            result.append(position(trade, mark, cost, mismatched=trade.pair in apart))
         return result
 
     async def selection(self, pair: str, strategy_id: str | None = None):
@@ -1176,6 +1192,30 @@ def create_router(
                 status["reference_reason"] = "reference-artifact-unreadable-or-invalid"
             statuses.append(status)
         return statuses[0] if config is not None else statuses
+
+    @router.get("/attention")
+    async def attention():
+        """What this bot waits on a person for, as records (`ohlryn.application.attention`).
+
+        The ledger/account differences holding entries back, from the run's
+        operator document; the ones it ended by taking the account's count,
+        from its ledger; and each strategy's refused reference data, from the
+        files its refresh keeps. Read only; a choice is made elsewhere.
+        """
+
+        snapshot = await runtime.operator()
+        manual = (snapshot or {}).get("manual") or {}
+        items = position_mismatches(registered.id, manual.get("residuals", []))
+        for record in await read_attention_records(runtime.directory / "trades.db"):
+            items.append({**record, "bot": registered.id})
+        if reference_directory is not None:
+            for strategy in runtime.config.strategies:
+                record = await asyncio.to_thread(
+                    read_attention, attention_path(reference_directory, strategy.strategy_id)
+                )
+                if record is not None:
+                    items.append(record)
+        return {"version": ATTENTION_VERSION, "bot": registered.id, "items": items}
 
     @router.get("/universe")
     async def universe(config: str | None = None):

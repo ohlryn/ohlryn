@@ -8,6 +8,7 @@ import { commandKey, failureOf, isPending, type CommandStates } from '../utils/c
 import { CommandFailure } from './CommandFailure';
 import { OriginChip } from './OriginChip';
 import { useVenue } from '../hooks/useVenue';
+import { costEstimated, COST_ESTIMATED_LABEL, COST_ESTIMATED_TITLE, hasPnl, PNL_MISMATCH_LABEL, PNL_MISMATCH_TITLE } from '../utils/positionPnl';
 
 interface PositionTableProps {
     positions: Position[];
@@ -98,7 +99,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                                 const closing = isPending(commands, closeKey);
                                 return (
                                 <tr key={rowKey} onClick={() => setSelectedPosition(pos)} className="border-b border-border-subtle table-row-hover cursor-pointer">
-                                    <td className={`px-3 py-1.5 font-semibold ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                    <td className={`px-3 py-1.5 font-semibold ${!hasPnl(pos) ? 'text-amber-300' : pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
                                         <div className="flex items-center gap-1.5">
                                             {pos.pair}
                                             {pos.is_managed === false && (
@@ -135,9 +136,16 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
                                             <span className="text-gray-600">-</span>
                                         )}
                                     </td>
-                                    <td className={`px-3 py-1.5 font-mono ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
-                                        {pos.unrealized_pnl.toFixed(2)} ({pos.unrealized_pnl_pct.toFixed(2)}%)
-                                    </td>
+                                    {hasPnl(pos) ? (
+                                        <td className={`px-3 py-1.5 font-mono ${pos.unrealized_pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>
+                                            {pos.unrealized_pnl.toFixed(2)} ({pos.unrealized_pnl_pct.toFixed(2)}%)
+                                            {costEstimated(pos) && (
+                                                <span className="ml-1 text-[10px] text-amber-300" title={COST_ESTIMATED_TITLE}>{COST_ESTIMATED_LABEL}</span>
+                                            )}
+                                        </td>
+                                    ) : (
+                                        <td className="px-3 py-1.5 font-mono text-amber-300" title={PNL_MISMATCH_TITLE}>{PNL_MISMATCH_LABEL}</td>
+                                    )}
                                     {!cashAccount && (
                                         <td className={`px-3 py-1.5 font-mono ${costColorClass(pos.funding_fee ?? null)}`}>
                                             {pos.funding_fee?.toFixed(4) ?? 'Unavailable'}

@@ -792,7 +792,7 @@ export const Performance = () => {
                                 label="Unrealized PnL"
                                 value={formatPnl(data.total_unrealized_pnl)}
                                 valueClass={pnlColor(data.total_unrealized_pnl)}
-                                icon={data.total_unrealized_pnl >= 0 ? <TrendingUp className="w-4 h-4" /> : <TrendingDown className="w-4 h-4" />}
+                                icon={(data.total_unrealized_pnl ?? 0) >= 0 ? <TrendingUp className="w-4 h-4" /> : <TrendingDown className="w-4 h-4" />}
                             />
                             {(() => {
                                 const { netPnl } = deriveCostSummary({

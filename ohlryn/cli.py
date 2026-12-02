@@ -644,6 +644,26 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Overrides OHLRYN_ROOT (server default {SERVER_DEFAULT_ROOT}).",
     )
     refresh_reference.set_defaults(func=run_reference_refresh_command)
+    adopt_reference = reference_commands.add_parser(
+        "adopt",
+        help="Write the vendor read a strategy's refresh refused, as it was shown.",
+        description=(
+            "A refresh that refuses a vendor read -- an adjusted close its own splits "
+            "and dividends do not rebuild -- writes nothing and leaves "
+            "<root>/reference/<bot>/<strategy>.attention.json saying what it refused "
+            "and by how much. This is a person's word to take that read anyway: the "
+            "next refresh asks the vendor at once and lets each refused symbol through "
+            "up to the gap the record states, no further. Nothing is downloaded here."
+        ),
+    )
+    adopt_reference.add_argument("--bot", required=True, help="The bot's runtime id.")
+    adopt_reference.add_argument("--strategy", required=True, help="The strategy id.")
+    adopt_reference.add_argument(
+        "--root",
+        type=Path,
+        help=f"Overrides OHLRYN_ROOT (server default {SERVER_DEFAULT_ROOT}).",
+    )
+    adopt_reference.set_defaults(func=run_reference_adopt_command)
 
     provider = subcommands.add_parser(
         "provider",
@@ -3256,6 +3276,23 @@ def run_reference_refresh_command(args: argparse.Namespace) -> int:
         return 0
     summary = ", ".join(f"{sid}={state}" for sid, (_ok, state, _reason) in sorted(results.items()))
     logger.info("reference refresh completed for %s: %s", args.bot, summary)
+    return 0
+
+
+def run_reference_adopt_command(args: argparse.Namespace) -> int:
+    """Adopt the vendor read a strategy's reference refresh refused."""
+
+    from ohlryn.application.reference.producer import adopt_vendor_read
+    from ohlryn.application.root import OhlrynRootError, resolve_ohlryn_root
+
+    try:
+        root = resolve_ohlryn_root("server", override=args.root)
+        adopted = adopt_vendor_read(root.reference / args.bot, args.strategy, at=datetime.now(UTC))
+    except (OhlrynRootError, OSError, ValueError) as exc:
+        print(f"reference adopt error: {exc}", file=sys.stderr)
+        return 1
+    gaps = ", ".join(f"{symbol} up to {gap:.4%}" for symbol, gap in sorted(adopted.items()))
+    print(f"{args.bot}/{args.strategy}: adopted {gaps}; the next refresh writes it")
     return 0
 
 

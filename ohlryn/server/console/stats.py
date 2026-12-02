@@ -3,6 +3,7 @@
 from collections import defaultdict
 from dataclasses import dataclass
 
+from ohlryn.application.attention import COST_ESTIMATED_KEY
 from ohlryn.models.trade import PositionEffect
 
 
@@ -124,7 +125,13 @@ def trade_history(trade, cost):
     }
 
 
-def position(trade, mark, cost):
+def position(trade, mark, cost, *, mismatched=False):
+    """One open holding priced at ``mark``.
+
+    ``mismatched`` is a holding whose ledger quantity the account does not
+    hold (a split the ledger has not been told of): priced off the ledger, its
+    result would be one nobody made, so it is left unknown and said why.
+    """
     request = trade.take_profit_request
     percent = None
     if request is not None:
@@ -137,8 +144,14 @@ def position(trade, mark, cost):
         "amount": trade.current_amount,
         "entry_price": trade.current_average_price,
         "current_price": mark,
-        "unrealized_pnl": trade.calculate_unrealized_pnl(mark),
-        "unrealized_pnl_pct": trade.calculate_unrealized_pnl_pct(mark),
+        "unrealized_pnl": None if mismatched else trade.calculate_unrealized_pnl(mark),
+        "unrealized_pnl_pct": None if mismatched else trade.calculate_unrealized_pnl_pct(mark),
+        "venue_mismatch": mismatched,
+        # Restated to the account's count with the money paid kept: the average
+        # price is a cost per share estimated from then, not one paid.
+        "cost_basis": "estimated_after_mismatch"
+        if trade.get_custom_data(COST_ESTIMATED_KEY)
+        else "ledger",
         "leverage": trade.leverage,
         "entry_time": trade.entry_date,
         "stop_loss": trade.stop_loss,
@@ -259,7 +272,9 @@ def performance(rows, all_rows, positions, account, pairs, strategies):
         cumulative[at] = (net, gross, provisional_net)  # combine simultaneous closes
     return {
         **totals,
-        "total_unrealized_pnl": sum(p["unrealized_pnl"] for p in positions),
+        "total_unrealized_pnl": None
+        if any(p["unrealized_pnl"] is None for p in positions)
+        else sum(p["unrealized_pnl"] for p in positions),
         "initial_capital": None,
         "current_capital": account["wallet_balance"],
         "roi_pct": None,

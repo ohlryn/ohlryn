@@ -9,8 +9,9 @@ today's price -- would have halved nobody's price and invented a loss.
 from __future__ import annotations
 
 from dataclasses import replace
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from fractions import Fraction
+from types import SimpleNamespace
 
 import pytest
 from _control_fixtures import PAIR, execute_accepted
@@ -21,6 +22,7 @@ from test_live_portfolio import PAIRS, Run
 from ohlryn.application.live.config import MANUAL_OWNER
 from ohlryn.application.live.control import parse_command
 from ohlryn.application.live.splits import (
+    account_restatement,
     parse_ratio,
     restated_portfolio_state,
     restated_trade,
@@ -325,8 +327,6 @@ async def test_a_holding_restated_without_its_target_halts_the_portfolio(tmp_pat
 
 
 def test_a_trade_keeps_its_money_and_doubles_its_shares() -> None:
-    from datetime import UTC, datetime
-
     from ohlryn.models.trade import PositionSide, TakeProfitRequest, Trade
 
     trade = Trade(
@@ -370,8 +370,9 @@ async def test_a_disagreement_shaped_like_a_split_points_to_restate_split(tmp_pa
         app._composition.declarations = SimpleNamespace(instrument_id_grammar=STOCK_TICKER_ID)
         await app._reconcile_positions(coordinator, ledger, account)
         assert app._state_notifier.sent[-1][1].endswith(
-            ". If it split 2-for-1, restate_split with ratio 2 and "
-            "expected_venue_amount 2 restates the holdings"
+            ". If it was a 2-for-1 split, restate_split with ratio 2 and "
+            "expected_venue_amount 2 restates the holdings "
+            "(not restated automatically: bot_not_running)"
         )
 
         # Contracts do not split: a doubled perpetual is somebody's order.
@@ -776,5 +777,310 @@ async def test_one_portfolio_failing_to_take_in_the_split_does_not_hold_back_ano
 
         assert inbox.get("split")["status"] == "completed"
         assert "adopt 2" in second.told
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("strategies", "holders", "held", "strategy_held", "account", "answer"),
+    [
+        # RWM's 1-for-2 reverse split: 47 became 23 and half a share in cash.
+        (1, 1, 47.0, 47.0, 23.0, Fraction(23, 47)),
+        (1, 1, 10.0, 10.0, 7.0, Fraction(7, 10)),
+        # Several strategies on one account: whose shares changed is not known.
+        (2, 1, 47.0, 47.0, 23.0, "account_shared_by_strategies"),
+        # One declared, and one removed from the document still holding.
+        (1, 2, 94.0, 94.0, 46.0, "account_shared_by_strategies"),
+        (1, 1, 47.0, 40.0, 23.0, "operator_holds_part"),
+        (1, 1, 47.0, 47.0, 0.0, "holding_appeared_or_vanished"),
+        (1, 0, 0.0, 0.0, 2.0, "holding_appeared_or_vanished"),
+        (1, 1, 2.0, 2.0, -1.0, "holding_appeared_or_vanished"),
+        (1, 1, 47.0, 47.0, float("nan"), "quantity_not_finite"),
+        (1, 1, float("inf"), 47.0, 23.0, "quantity_not_finite"),
+    ],
+)
+def test_only_a_lone_strategys_holding_takes_the_accounts_count(
+    strategies, holders, held, strategy_held, account, answer
+) -> None:
+    assert (
+        account_restatement(
+            strategies=strategies,
+            holders=holders,
+            held=held,
+            strategy_held=strategy_held,
+            account=account,
+        )
+        == answer
+    )
+
+
+async def _rwm_setup(tmp_path):
+    """The fixture's one-strategy run holding 47 RWM, and an account showing 23."""
+
+    from ohlryn.live import OrderSide
+    from ohlryn.live.instruments import STOCK_TICKER_ID
+
+    account = [_venue_long(1.0)]
+    setup = await _manual_setup(tmp_path, account, step="1")
+    store, ledger, _, _, context, _, _, app = setup
+    await ledger.apply_fill(
+        pair="RWM",
+        strategy_id="strategy-a",
+        side=OrderSide.BUY,
+        quantity=47,
+        price=14.2288,
+        at=context.now - timedelta(days=26),
+        order_id="rwm-buy",
+        client_order_id="rwm-buy",
+    )
+    app._composition.declarations = SimpleNamespace(instrument_id_grammar=STOCK_TICKER_ID)
+    app._live_context, app._trade_store = context, store
+    account.append(replace(_venue_long(23.0), symbol="RWM", mark_price=29.6, avg_price=29.6))
+    return setup, account
+
+
+async def _restarted(app, store, context):
+    """A run started again over the same store: a new ledger, nothing held in memory."""
+
+    from ohlryn.application.live.position_ledger import LivePositionLedger
+
+    fresh = LivePositionLedger(store)
+    await fresh.restore()
+    app._ledger = fresh
+    app._live_context = replace(context, ledger=fresh)
+    app._account_refusals.clear()
+    return fresh
+
+
+async def test_a_lone_strategy_takes_the_accounts_count_and_trades_on(tmp_path) -> None:
+    from ohlryn.application.attention import COST_ESTIMATED_KEY, attention_store_key
+
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, _, _, _, app = setup
+    try:
+        await app._reconcile_positions(coordinator, ledger, account)
+        assert await app._scheduler.run_due() == 1
+
+        restated = ledger.position("RWM", "strategy-a")
+        assert restated.current_amount == 23
+        # The money paid is kept; the average is what it cost per share now.
+        assert restated.current_amount * restated.current_average_price == pytest.approx(
+            47 * 14.2288
+        )
+        assert restated.get_custom_data(COST_ESTIMATED_KEY)["account"] == 23
+        assert "RWM" not in app._position_mismatch_symbols
+        record = await store.get_kv(attention_store_key("RWM"))
+        assert record["kind"] == "position_mismatch"
+        assert record["resolution"]["quantity"] == 23
+        assert record["resolution"]["looks_like"] == (
+            "1-for-2 reverse split with 0.5 share paid in cash"
+        )
+        said = [text for _level, text in app._state_notifier.sent if text.startswith("🔁")]
+        assert said == [
+            "🔁 RWM: the ledger held 47 and the account 23. This run's one strategy now holds "
+            f"the account's 23 at the same total cost, average {restated.current_average_price:g}"
+            ", and trades on. It looks like a 1-for-2 reverse split with 0.5 share paid in "
+            "cash. No order was sent"
+        ]
+
+        # Read again, and again by a restarted run: nothing is restated twice.
+        await app._reconcile_positions(coordinator, ledger, account)
+        fresh = await _restarted(app, store, setup[4])
+        await app._reconcile_positions(coordinator, fresh, account)
+        assert await app._scheduler.run_due() == 0
+        assert fresh.position("RWM", "strategy-a").current_amount == 23
+        assert len([text for _level, text in app._state_notifier.sent if "🔁" in text]) == 1
+    finally:
+        store.close()
+
+
+async def test_an_account_several_strategies_share_still_stops_on_a_difference(
+    tmp_path,
+) -> None:
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, _, _, _, app = setup
+    try:
+        other = SimpleNamespace(strategy_id="strategy-b", instrument_ids=("RWM",))
+        app._composition.strategies = (*app._composition.strategies, other)
+
+        await app._reconcile_positions(coordinator, ledger, account)
+
+        assert await app._scheduler.run_due() == 0
+        assert ledger.position("RWM", "strategy-a").current_amount == 47
+        assert "RWM" in app._position_mismatch_symbols
+        assert app._state_notifier.sent[-1][1].endswith(
+            ". If it was a 1-for-2 reverse split with 0.5 share paid in cash, restate_split "
+            "with ratio 23/47 and expected_venue_amount 23 restates the holdings "
+            "(not restated automatically: account_shared_by_strategies)"
+        )
+    finally:
+        store.close()
+
+
+async def test_a_restarted_run_does_not_take_an_account_read_before_its_last_fill(
+    tmp_path,
+) -> None:
+    """Bought one more a moment before the restart; the account read still shows the old count."""
+
+    from ohlryn.live import OrderSide
+
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, context, _, _, app = setup
+    try:
+        await ledger.apply_fill(
+            pair="RWM",
+            strategy_id="strategy-a",
+            side=OrderSide.BUY,
+            quantity=1,
+            price=15.0,
+            at=context.now,
+            order_id="rwm-add",
+            client_order_id="rwm-add",
+        )
+        account[-1] = replace(account[-1], position_amount=47.0)
+        fresh = await _restarted(app, store, context)
+
+        await app._reconcile_positions(coordinator, fresh, account)
+        await app._scheduler.run_due()
+
+        assert fresh.net("RWM") == 48
+        assert app._account_refusals["RWM"][2] == "fill_just_landed"
+    finally:
+        store.close()
+
+
+async def test_a_restarted_run_remembers_a_fill_that_closed_a_holding(tmp_path) -> None:
+    """Another owner sold its last share a moment before the restart; the read predates it."""
+
+    from ohlryn.live import OrderSide
+
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, context, _, _, app = setup
+    try:
+        for side, at, name in (
+            (OrderSide.BUY, context.now - timedelta(days=1), "retired-in"),
+            (OrderSide.SELL, context.now, "retired-out"),
+        ):
+            await ledger.apply_fill(
+                pair="RWM",
+                strategy_id="retired-strategy",
+                side=side,
+                quantity=1,
+                price=15.0,
+                at=at,
+                order_id=name,
+                client_order_id=name,
+            )
+        assert ledger.position("RWM", "retired-strategy") is None
+        account[-1] = replace(account[-1], position_amount=48.0)
+        fresh = await _restarted(app, store, context)
+
+        await app._reconcile_positions(coordinator, fresh, account)
+        await app._scheduler.run_due()
+
+        assert fresh.net("RWM") == 47
+        assert app._account_refusals["RWM"][2] == "fill_just_landed"
+    finally:
+        store.close()
+
+
+async def test_a_strategy_removed_from_the_document_still_owns_its_holding(tmp_path) -> None:
+    from ohlryn.live import OrderSide
+
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, context, _, _, app = setup
+    try:
+        await ledger.apply_fill(
+            pair="RWM",
+            strategy_id="retired-strategy",
+            side=OrderSide.BUY,
+            quantity=47,
+            price=15.0,
+            at=context.now - timedelta(days=1),
+            order_id="retired",
+            client_order_id="retired",
+        )
+        account[-1] = replace(account[-1], position_amount=46.0)
+
+        await app._reconcile_positions(coordinator, ledger, account)
+
+        assert await app._scheduler.run_due() == 0
+        assert ledger.net("RWM") == 94
+        assert app._state_notifier.sent[-1][1].endswith(
+            "(not restated automatically: account_shared_by_strategies)"
+        )
+    finally:
+        store.close()
+
+
+async def test_a_difference_missed_at_startup_is_taken_on_a_healthy_streams_audit(
+    tmp_path,
+) -> None:
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, context, _, control, app = setup
+    try:
+        # The first reading comes before the run can carry anything out.
+        app._operator_control, app._live_context = None, None
+        await app._reconcile_positions(coordinator, ledger, account)
+        assert await app._scheduler.run_due() == 0
+        app._operator_control, app._live_context = control, context
+
+        await app._reconcile_positions(coordinator, ledger, account, advisory=True)
+        await app._scheduler.run_due()
+
+        assert ledger.net("RWM") == 23
+    finally:
+        store.close()
+
+
+async def test_a_refused_take_is_tried_again_after_five_minutes(tmp_path, monkeypatch) -> None:
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, context, _, _, app = setup
+    moment = [context.now]
+    app._clock = SimpleNamespace(now=lambda: moment[0])
+    try:
+        resting = [("an order",)]
+        monkeypatch.setattr(coordinator, "pending_orders", lambda *a, **k: resting[0])
+        await app._reconcile_positions(coordinator, ledger, account)
+        assert await app._scheduler.run_due(moment[0]) == 1
+        assert app._account_refusals["RWM"][2] == "orders_pending"
+
+        resting[0] = ()
+        moment[0] += timedelta(minutes=4)
+        await app._reconcile_positions(coordinator, ledger, account)
+        assert await app._scheduler.run_due(moment[0]) == 0
+        moment[0] += timedelta(minutes=2)
+        await app._reconcile_positions(coordinator, ledger, account)
+        assert await app._scheduler.run_due(moment[0]) == 1
+        assert ledger.net("RWM") == 23
+    finally:
+        store.close()
+
+
+async def test_the_record_and_the_cost_mark_are_stored_with_the_quantity(
+    tmp_path, monkeypatch
+) -> None:
+    """A run stopped right after the restatement still has what a reader needs."""
+
+    import asyncio
+
+    from ohlryn.application.attention import COST_ESTIMATED_KEY, attention_store_key
+
+    setup, account = await _rwm_setup(tmp_path)
+    store, ledger, _, coordinator, context, _, _, app = setup
+
+    async def stopped(*_args, **_kwargs):
+        raise asyncio.CancelledError
+
+    try:
+        monkeypatch.setattr(app, "_alert", stopped)
+        await app._reconcile_positions(coordinator, ledger, account)
+        with pytest.raises(asyncio.CancelledError):
+            await app._scheduler.run_due()
+
+        fresh = await _restarted(app, store, context)
+        assert fresh.net("RWM") == 23
+        assert fresh.position("RWM", "strategy-a").get_custom_data(COST_ESTIMATED_KEY)
+        assert (await store.get_kv(attention_store_key("RWM")))["resolution"]["quantity"] == 23
     finally:
         store.close()

@@ -28,14 +28,14 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pandas as pd
 
@@ -471,15 +471,38 @@ def _history_fingerprint(
     return _producer_fingerprint(document)
 
 
-def _refresh_declared_data(what: dict, *, data_dir: Path, moment: datetime) -> None:
+class VendorRefreshError(ValueError):
+    """A vendor refresh that wrote nothing, with each refused symbol said apart.
+
+    ``instruments`` holds one mapping per symbol: ``instrument_id``, ``source``
+    and the ``reason``; a symbol refused for an adjusted close its own actions
+    do not rebuild also carries the ``gap``, the ``allowed`` tolerance and the
+    ``day`` -- what a person reads to adopt the read anyway.
+    """
+
+    def __init__(self, message: str, instruments: list[dict[str, Any]]) -> None:
+        super().__init__(message)
+        self.instruments = instruments
+
+
+def _refresh_declared_data(
+    what: dict,
+    *,
+    data_dir: Path,
+    moment: datetime,
+    adopted: Mapping[str, float] | None = None,
+) -> None:
     """Refresh a bot's vendor layers (``document``) or declared macro series (``macro``).
 
     The same plan and rules ``ohlryn download --config`` runs, all or none, with
     the keys the bot's own environment holds under their fixed names. A failure
     keeps every stored file and fails the refresh, so the previous reference
-    stands.
+    stands. ``adopted`` is a person's word on a read refused before: an EODHD
+    symbol's adjusted close may differ from its rebuild by up to the gap they
+    were shown, and no more.
     """
 
+    from ohlryn.acquisition.equity_sources import AdjustmentMismatch
     from ohlryn.application.config_data import (
         ConfigDataError,
         ConfigDataPlan,
@@ -497,15 +520,45 @@ def _refresh_declared_data(what: dict, *, data_dir: Path, moment: datetime) -> N
             plan.macro = []
         else:
             plan = ConfigDataPlan(data_dir, macro=list(what["macro"]))
-        apply_config_data(plan, report=lambda _line: None, now=moment)
+        apply_config_data(
+            plan,
+            report=lambda _line: None,
+            now=moment,
+            preparers=_adopting(adopted) if adopted else None,
+        )
     except ConfigDataError as exc:
         failures = "; ".join(f"{name}: {reason}" for name, reason in exc.failed.items())
-        raise ValueError(
+        instruments = []
+        for name, reason in exc.failed.items():
+            source, _, symbol = name.partition(" ")
+            item: dict[str, Any] = {"instrument_id": symbol or name, "source": source}
+            cause = exc.causes.get(name)
+            if isinstance(cause, AdjustmentMismatch):
+                item.update(gap=cause.gap, allowed=cause.allowed, day=cause.day)
+            item["reason"] = reason
+            instruments.append(item)
+        raise VendorRefreshError(
             f"reference-unavailable: vendor refresh failed: {exc}"
-            + (f" ({failures})" if failures else "")
+            + (f" ({failures})" if failures else ""),
+            instruments,
         ) from None
     except OSError as exc:
         raise ValueError(f"reference-unavailable: vendor refresh could not write: {exc}") from None
+
+
+def _adopting(adopted: Mapping[str, float]) -> dict[str, Callable[..., Any]]:
+    """EODHD's preparer, letting each adopted symbol through up to its adopted gap."""
+
+    from ohlryn.acquisition.eodhd import DEFAULT_TOLERANCE
+    from ohlryn.application import config_data
+
+    def prepare(symbol: str, **options: Any) -> Any:
+        base = config_data._preparer("eodhd")
+        if symbol not in adopted:
+            return base(symbol, **options)
+        return base(symbol, tolerance=max(DEFAULT_TOLERANCE, float(adopted[symbol])), **options)
+
+    return {"eodhd": prepare}
 
 
 #: How soon a vendor refresh that failed is asked again. The 15-minute timer
@@ -519,15 +572,33 @@ VENDOR_FALLBACK_SESSIONS = 5
 
 
 def _ask_vendor(
-    native: dict, *, data_dir: Path, moment: datetime, slot: datetime, state_path: Path
+    native: dict,
+    *,
+    data_dir: Path,
+    moment: datetime,
+    slot: datetime,
+    state_path: Path,
+    bot: str | None = None,
 ) -> str | None:
     """Refresh a bot's vendor layers at most once a slot; why it went without, or None.
 
     A vendor that answered once this cadence slot is not asked again in it,
     and one that failed is not asked again for :data:`VENDOR_RETRY_AFTER`.
-    A failure keeps every stored file.
+    A failure keeps every stored file, and from the first one an attention
+    record beside the state says what was refused and lets a person adopt it
+    (:mod:`ohlryn.application.attention`); an answer written removes it.
+    ``bot`` names the runtime, by default the reference directory's name.
     """
 
+    from ohlryn.application.attention import (
+        attention_path,
+        read_attention,
+        reference_attention,
+        write_attention,
+    )
+
+    strategy_id = state_path.name.removesuffix(".vendor.json")
+    attention = attention_path(state_path.parent, strategy_id)
     state = _read_vendor_state(state_path)
     if state.get("succeeded_slot") == slot.isoformat():
         awaited = state.get("ledger_awaited_at")
@@ -540,17 +611,68 @@ def _ask_vendor(
         reason = f"{error} (not asked again before {retry})"
     else:
         try:
-            _refresh_declared_data({"document": native}, data_dir=data_dir, moment=moment)
+            _refresh_declared_data(
+                {"document": native},
+                data_dir=data_dir,
+                moment=moment,
+                adopted=state.get("adopted"),
+            )
         except ValueError as exc:
             reason = str(exc)
             atomic_json(state_path, {**state, "attempted_at": moment.isoformat(), "error": reason})
+            write_attention(
+                attention,
+                reference_attention(
+                    bot=bot or state_path.parent.name,
+                    strategy_id=strategy_id,
+                    at=moment,
+                    instruments=getattr(exc, "instruments", ()),
+                    reason=reason,
+                    previous=read_attention(attention),
+                ),
+            )
         else:
+            # The adoption is spent on the read it let in.
             atomic_json(
                 state_path,
                 {"attempted_at": moment.isoformat(), "succeeded_slot": slot.isoformat()},
             )
+            attention.unlink(missing_ok=True)
             return None
     return reason
+
+
+def adopt_vendor_read(reference_dir: Path, strategy_id: str, *, at: datetime) -> dict[str, float]:
+    """A person's word to write the vendor read the refresh refused, as they were shown it.
+
+    Each refused symbol may then differ from its rebuild by up to the gap the
+    attention record states -- not by more, so a read that got worse since is
+    refused again -- and the vendor is asked on the next refresh rather than
+    after the retry pause. Only an adjusted-close refusal of an EODHD read can
+    be adopted. Returns the gaps adopted.
+    """
+
+    from ohlryn.application.attention import (
+        REFERENCE_DATA_REJECTED,
+        attention_path,
+        read_attention,
+    )
+
+    record = read_attention(attention_path(reference_dir, strategy_id))
+    if record is None:
+        raise ValueError(f"{strategy_id}: no refused vendor read is waiting")
+    if record.get("kind") != REFERENCE_DATA_REJECTED:
+        raise ValueError(f"{strategy_id}: the vendor read failed for a reason adopting cannot end")
+    instruments = record.get("instruments") or []
+    if any(item.get("source") != "eodhd" for item in instruments):
+        raise ValueError(f"{strategy_id}: only an EODHD read can be adopted")
+    adopted = {str(item["instrument_id"]): float(item["gap"]) for item in instruments}
+    state_path = Path(reference_dir) / f"{strategy_id}.vendor.json"
+    state = _read_vendor_state(state_path)
+    state.pop("error", None)
+    state.pop("attempted_at", None)
+    atomic_json(state_path, {**state, "adopted": adopted, "adopted_at": at.isoformat()})
+    return adopted
 
 
 def _refresh_vendor_layers(
@@ -563,6 +685,7 @@ def _refresh_vendor_layers(
     symbols: list[str],
     exchange: str,
     sources: DataSources,
+    bot: str | None = None,
 ) -> str | None:
     """Refresh a broker bot's vendor layers (:func:`_ask_vendor`); a warning when it went without.
 
@@ -573,7 +696,9 @@ def _refresh_vendor_layers(
     its whole history down as traded, with nothing to adjust it.
     """
 
-    reason = _ask_vendor(native, data_dir=data_dir, moment=moment, slot=slot, state_path=state_path)
+    reason = _ask_vendor(
+        native, data_dir=data_dir, moment=moment, slot=slot, state_path=state_path, bot=bot
+    )
     if reason is None:
         return None
     owed = last_owed_session(moment)
@@ -1108,6 +1233,7 @@ def _refresh_strategy(
                 moment=moment,
                 slot=plan.cadence_slot,
                 state_path=state_path,
+                bot=runtime_id,
             )
             if warning is None:
                 assert signal_sources is not None
@@ -1177,6 +1303,7 @@ def _refresh_strategy(
                     symbols=sorted({*pairs, *requirements.dividends, *broker_signals}),
                     exchange=store,
                     sources=read_sources,
+                    bot=runtime_id,
                 )
                 if warning is not None:
                     warnings.append(f"vendor refresh: {warning}")

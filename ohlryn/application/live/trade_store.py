@@ -1418,6 +1418,25 @@ class SqliteTradeStore:
         rows = await self._read("SELECT 1 FROM orders WHERE order_id = ? LIMIT 1", (order_id,))
         return bool(rows)
 
+    async def last_fills(self) -> dict[str, datetime]:
+        """When each instrument last filled, open holding or closed."""
+
+        rows = await self._read(
+            "SELECT t.pair AS pair, max(o.timestamp) AS at FROM orders o "
+            "JOIN trades t ON o.trade_id = t.id WHERE o.is_filled = 1 GROUP BY t.pair",
+            (),
+        )
+        return {str(row["pair"]): _moment(row["at"]) for row in rows}
+
+    async def position_disagreements(self) -> dict[str, tuple[datetime, float]]:
+        """Each instrument whose latest account reading disagreed with the ledger.
+
+        When that reading was taken and the difference it found. An instrument
+        whose latest reading agreed is not listed.
+        """
+
+        return _disagreements(await self._read(_DISAGREEMENTS, ()))
+
     async def residual_episode_start(self, symbol: str) -> datetime | None:
         """When the account last agreed with the ledger on ``symbol``, as evidence recorded.
 
@@ -2326,6 +2345,64 @@ async def read_live_trade_snapshot(
     """Read trades and cost trust from the same immutable SQLite snapshot."""
 
     return await asyncio.to_thread(_read_live_trade_snapshot, Path(path))
+
+
+_DISAGREEMENTS = (
+    "SELECT e.symbol, e.observed_at, e.residual FROM position_residual_evidence e "
+    "JOIN (SELECT symbol, max(observed_at) AS at FROM position_residual_evidence "
+    "GROUP BY symbol) latest ON e.symbol = latest.symbol AND e.observed_at = latest.at "
+    "WHERE abs(e.residual) > 1e-9"
+)
+
+
+def _disagreements(rows: Iterable[sqlite3.Row]) -> dict[str, tuple[datetime, float]]:
+    return {
+        str(row["symbol"]): (_moment(row["observed_at"]), float(row["residual"])) for row in rows
+    }
+
+
+async def read_position_disagreements(path: Path) -> dict[str, tuple[datetime, float]]:
+    """:meth:`SqliteTradeStore.position_disagreements`, from one read-only snapshot."""
+
+    return await asyncio.to_thread(_read_position_disagreements, Path(path))
+
+
+def _read_position_disagreements(path: Path) -> dict[str, tuple[datetime, float]]:
+    if not path.exists():
+        return {}
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    connection.row_factory = sqlite3.Row
+    try:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'position_residual_evidence'"
+        ).fetchone()
+        return {} if exists is None else _disagreements(connection.execute(_DISAGREEMENTS))
+    finally:
+        connection.close()
+
+
+async def read_attention_records(path: Path) -> list[dict[str, Any]]:
+    """The records a run keeps of what it did instead of stopping (``attention:`` keys)."""
+
+    return await asyncio.to_thread(_read_attention_records, Path(path))
+
+
+def _read_attention_records(path: Path) -> list[dict[str, Any]]:
+    if not path.exists():
+        return []
+    connection = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        exists = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE name = 'strategy_state'"
+        ).fetchone()
+        if exists is None:
+            return []
+        rows = connection.execute(
+            "SELECT value FROM strategy_state WHERE key LIKE 'attention:%' ORDER BY key"
+        ).fetchall()
+        return [json.loads(row[0]) for row in rows]
+    finally:
+        connection.close()
 
 
 async def read_manual_risk_events(

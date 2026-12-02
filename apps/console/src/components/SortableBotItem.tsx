@@ -3,6 +3,7 @@ import { CSS } from '@dnd-kit/utilities';
 import { Ban, GripVertical } from 'lucide-react';
 import clsx from 'clsx';
 import type { Position } from '../types';
+import { hasPnl, PNL_MISMATCH_LABEL, PNL_MISMATCH_TITLE } from '../utils/positionPnl';
 
 interface SortableBotItemProps {
     id: string;
@@ -70,7 +71,7 @@ export const SortableBotItem = ({
             <span className={clsx(
                 "truncate mr-2 text-[13px] flex items-center gap-1.5",
                 isSelected && "font-medium",
-                position ? (position.unrealized_pnl_pct >= 0 ? "text-green-400" : "text-red-400") : ""
+                position ? (!hasPnl(position) ? "text-amber-300" : position.unrealized_pnl_pct >= 0 ? "text-green-400" : "text-red-400") : ""
             )}>
                 {position && (
                     <span className={clsx(
@@ -93,7 +94,12 @@ export const SortableBotItem = ({
             {/* PnL & Status */}
             <span className="flex items-center gap-2 shrink-0">
                 {entriesBlocked && <Ban className="w-3.5 h-3.5 text-orange-300" aria-label="Entries blocked" />}
-                {position && (
+                {position && !hasPnl(position) && (
+                    <span className="text-xs font-mono font-medium px-2 py-0.5 rounded text-amber-300 bg-amber-500/10" title={PNL_MISMATCH_TITLE}>
+                        {PNL_MISMATCH_LABEL}
+                    </span>
+                )}
+                {position && hasPnl(position) && (
                     <span className={clsx(
                         "text-xs font-mono font-medium px-2 py-0.5 rounded",
                         position.unrealized_pnl_pct >= 0

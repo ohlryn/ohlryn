@@ -1006,6 +1006,104 @@ def test_a_venue_bot_whose_signal_vendor_fails_keeps_its_reference_and_says_so(
     assert "signal inputs keep the sessions already stored" in warning
 
 
+_REFRESH = {"trading": {"BTC/USDT:USDT", "ETH/USDT:USDT"}}
+
+
+def _refusing_vendor(tmp_path, monkeypatch, gap: list[float]):
+    """SPY stored by an earlier refresh, and a vendor whose next read is ``gap[0]`` off.
+
+    Its adjusted close leaves out a dividend its own ledger has; a tolerance
+    of at least the gap lets the read through.
+    """
+
+    from ohlryn.acquisition.equity_sources import AdjustmentMismatch
+    from ohlryn.application import config_data
+    from ohlryn.data.equity_store import source_file
+
+    _fund_vendor(monkeypatch, days=("2026-09-23", "2026-09-24"))
+    _refresh_trailing_store(tmp_path, monkeypatch, **_REFRESH, signal_inputs=_FUND_CLOSES)
+    stored = source_file(tmp_path / "data", "eodhd", "us", "1d", "SPY")
+    for name in ("demo-momentum.vendor.json", "demo-momentum.ref.json"):
+        (tmp_path / "reference" / name).unlink()
+    _fund_vendor(monkeypatch)
+    answered = config_data._preparer("eodhd")
+
+    def refusing(symbol, *, tolerance=5e-4, **options):
+        if tolerance < gap[0]:
+            raise AdjustmentMismatch(
+                f"differs by {gap[0]:.4%}", gap=gap[0], allowed=tolerance, day="2026-09-24"
+            )
+        return answered(symbol, **options)
+
+    monkeypatch.setattr(config_data, "_preparer", lambda source: refusing)
+    return stored, stored.read_bytes()
+
+
+def _refresh_again(tmp_path, monkeypatch):
+    # As in a later slot: the reference is due again.
+    (tmp_path / "reference" / "demo-momentum.ref.json").unlink(missing_ok=True)
+    return _refresh_trailing_store(tmp_path, monkeypatch, **_REFRESH, signal_inputs=_FUND_CLOSES)
+
+
+def test_a_refused_vendor_read_waits_for_a_person_to_adopt_it(tmp_path, monkeypatch) -> None:
+    """A read whose adjusted close its own actions do not rebuild is not written on its own.
+
+    The refusal is a record a person can act on, from the first one; adopting
+    it lets exactly what they were shown in on the next refresh.
+    """
+
+    from ohlryn.application.reference.producer import adopt_vendor_read
+
+    stored, before = _refusing_vendor(tmp_path, monkeypatch, [0.003835])
+
+    succeeded, stem, _, _ = _refresh_again(tmp_path, monkeypatch)
+
+    assert succeeded
+    assert stored.read_bytes() == before
+    record = json.loads(stem.with_suffix(".attention.json").read_text())
+    assert record["kind"] == "reference_data_rejected"
+    assert record["choices"] == ["adopt", "hold"]
+    assert record["instruments"] == [
+        {
+            "instrument_id": "SPY",
+            "source": "eodhd",
+            "gap": 0.003835,
+            "allowed": 0.0005,
+            "day": "2026-09-24",
+            "reason": "differs by 0.3835%",
+        }
+    ]
+
+    assert adopt_vendor_read(tmp_path / "reference", "demo-momentum", at=_AS_OF) == {
+        "SPY": 0.003835
+    }
+    succeeded, stem, _, _ = _refresh_again(tmp_path, monkeypatch)
+
+    assert succeeded
+    assert stored.read_bytes() != before
+    assert not stem.with_suffix(".attention.json").exists()
+    assert "adopted" not in json.loads(stem.with_suffix(".vendor.json").read_text())
+
+
+def test_an_adopted_read_that_got_worse_is_refused_again(tmp_path, monkeypatch) -> None:
+    """Adopting is a word on the gap a person saw, not on whatever the vendor says next."""
+
+    from ohlryn.application.reference.producer import adopt_vendor_read
+
+    gap = [0.003835]
+    stored, before = _refusing_vendor(tmp_path, monkeypatch, gap)
+    _refresh_again(tmp_path, monkeypatch)
+    adopt_vendor_read(tmp_path / "reference", "demo-momentum", at=_AS_OF)
+    gap[0] = 0.005
+
+    succeeded, stem, _, _ = _refresh_again(tmp_path, monkeypatch)
+
+    assert succeeded
+    assert stored.read_bytes() == before
+    record = json.loads(stem.with_suffix(".attention.json").read_text())
+    assert record["instruments"][0]["gap"] == 0.005
+
+
 def test_a_venue_bot_whose_vendor_answers_without_the_owed_session_asks_again_after_the_pause(
     tmp_path, monkeypatch
 ) -> None:

@@ -6,8 +6,10 @@ The account shows the new count the morning after, and the ledger -- which only
 moves on fills, and a split is not one -- still shows the old one, so every
 strategy holding it reads a disagreement it cannot explain and stops.
 
-Restating is the operator's word, never inferred: what is written here is the
-quantity times the ratio and every price divided by it, the money left alone.
+Restating is the operator's word, or -- for a bot whose one strategy owns the
+account -- the run's own, to whatever the account holds
+(:func:`account_restatement`). What is written here is the quantity times the ratio and
+every price divided by it, the money left alone.
 The fills a holding is made of are restated with it, because a holding's
 quantity is checked against the sum of its fills and a history kept in the old
 units would fail that check for every holding that was ever added to.
@@ -16,6 +18,7 @@ units would fail that check for every holding that was ever added to.
 from __future__ import annotations
 
 import copy
+import math
 from fractions import Fraction
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -148,8 +151,86 @@ def restated_portfolio_state(
     return restated
 
 
+#: The ratios a split is suggested from: n-for-1 and 1-for-n up to fifty, and
+#: any of two small sides (3-for-2, 5-for-4). ``23-for-47`` is a count, not a split.
+_SPLIT_RATIOS = sorted(
+    {
+        *(Fraction(n) for n in range(2, 51)),
+        *(Fraction(1, n) for n in range(2, 51)),
+        *(Fraction(p, q) for p in range(1, 11) for q in range(1, 11) if p != q),
+    },
+    key=lambda ratio: (ratio.numerator + ratio.denominator, ratio),
+)
+
+
+def describe_split(ratio: Fraction, fraction: float = 0.0) -> str:
+    """A split as an operator names it: ``2-for-1 split``, ``1-for-2 reverse split``.
+
+    ``fraction`` is the part of a share the holding came to and the account
+    paid in cash instead.
+    """
+
+    kind = "reverse split" if ratio < 1 else "split"
+    text = f"{ratio.numerator}-for-{ratio.denominator} {kind}"
+    return text if fraction <= 0 else f"{text} with {fraction:g} share paid in cash"
+
+
+def likely_split(held: float, account: float) -> tuple[Fraction, float] | None:
+    """The simplest split that turns ``held`` shares into ``account``, and the cashed fraction.
+
+    A suggestion only: the ratio of whole numbers that, applied to the holding,
+    leaves the account's count once the fraction is paid in cash -- an exact
+    one first. ``None`` when no small ratio does.
+    """
+
+    if held <= 0 or account <= 0 or held == account:
+        return None
+    shares = Fraction(str(held))
+    whole = Fraction(str(account))
+    for exact in (True, False):
+        for ratio in _SPLIT_RATIOS:
+            fraction = shares * ratio - whole
+            if fraction == 0 if exact else 0 < fraction < 1:
+                return ratio, float(fraction)
+    return None
+
+
+def account_restatement(
+    *, strategies: int, holders: int, held: float, strategy_held: float, account: float
+) -> Fraction | str:
+    """The ratio a lone strategy's holding is restated by to what the account holds, or why not.
+
+    A bot whose one strategy owns the whole account trades on the account: a
+    split, a fraction paid in cash or a share sold by hand changes the count
+    the ledger has to follow, and which of them it was does not change what
+    the strategy holds now. Its holding is restated to the account's count,
+    the money paid for it unchanged -- so the average price is what it cost
+    per share now. ``strategies`` is how many the bot declares and
+    ``holders`` how many hold the instrument in the ledger -- a strategy
+    removed from the document still owns its holding. Where more than one
+    could own the difference, it cannot be given to any one of them, and
+    neither can a part the operator holds by hand: those stay a difference
+    for a person. So does a holding that vanished or appeared, which no
+    ratio restates.
+    """
+
+    if strategies != 1 or holders > 1:
+        # A strategy no longer declared still owns what it held: two owners.
+        return "account_shared_by_strategies"
+    if not all(math.isfinite(value) for value in (held, strategy_held, account)):
+        return "quantity_not_finite"
+    if abs(held - strategy_held) > 1e-9:
+        return "operator_holds_part"
+    if held == 0 or account == 0 or (held > 0) != (account > 0):
+        return "holding_appeared_or_vanished"
+    return Fraction(str(account)) / Fraction(str(held))
+
+
 __all__ = [
     "SplitPortfolio",
+    "account_restatement",
+    "describe_split",
+    "likely_split",
     "parse_ratio",
     "ratio_text",
     "restated_portfolio_state",
