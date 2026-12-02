@@ -55,6 +55,8 @@ following on the public `ohlryn/ohlryn` repository:
   project, using owner `ohlryn`, repository `ohlryn`, workflow filename
   `release.yml`, and the corresponding environment name.
 - Set the [public-boundary inventory secret](public-boundary.md) in the repository.
+- Enable [private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
+  so the reporting form in the security policy is available.
 
 1. Update `ohlryn/__init__.py` on a branch. Hatch uses it for the package
    metadata. Update the crate version when its public API changes.

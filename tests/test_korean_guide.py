@@ -203,11 +203,12 @@ def test_the_install_step_covers_pypi_and_source_checkout() -> None:
     installation = _pages("ko")["installation"]
     data = _pages("ko")["data"]
 
+    pypi_install, source_install, *_ = installation.split("```bash")[1:]
+    assert "python -m pip install ohlryn\n" in pypi_install
+    assert "ohlryn doctor\n" in pypi_install
     assert "python -m pip install --pre ohlryn" in installation
-    assert "git clone https://github.com/ohlryn/ohlryn.git" in installation
-    assert "uv sync" in installation
-    assert "source .venv/bin/activate" in installation
-    assert "ohlryn doctor\n```\n\n```\nOhlryn" in installation
+    assert "git clone https://github.com/ohlryn/ohlryn.git" in source_install
+    assert "python -m pip install -e .\n" in source_install
     assert "--extra download" not in data
 
 

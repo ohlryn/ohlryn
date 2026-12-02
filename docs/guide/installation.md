@@ -1,51 +1,33 @@
 # Install and first run
 
-Prepare Python 3.12 or newer and activate a virtual environment. Install the CLI
-from PyPI and run the bundled example. Use `--pre` while releases are pre-release
-only.
+Use Python 3.12 or newer. Install the CLI from PyPI in a virtual environment and
+run the bundled example. While only pre-releases are available, use
+`python -m pip install --pre ohlryn` for the install step. On Windows PowerShell,
+activate the environment with `.\.venv\Scripts\Activate.ps1`.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install --pre ohlryn
+python -m pip install ohlryn
 ohlryn doctor
 ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
-See [Deploying a bot](deploying.md) for candidate building and the complete
-walkthrough. To work on Ohlryn itself, clone the repository:
+`ohlryn doctor` checks the installation. Look for `status: ok`. If a dependency
+is missing, it prints `status: error` and tells you what to install.
+See [When a run is refused](troubleshooting.md) to check a specific config and
+[Deploying a bot](deploying.md) to build a deployment candidate.
 
-The last command checks the installation. Look for `status: ok`:
+## Installing from source
+
+To develop Ohlryn itself or use the checked-in examples, clone the repository
+and install the checkout in a virtual environment.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
 cd ohlryn
-uv sync
-source .venv/bin/activate
-
-ohlryn doctor
-```
-
-```
-Ohlryn 0.0.1a0
-Python 3.12.6
-  pandas 3.0.5
-  numpy 2.5.2
-  pandas_market_calendars 5.4.0
-  pyarrow 21.0.0
-status: ok
-```
-
-`doctor` tries the dependencies that a run loads. If one is missing, it prints
-`status: error` and tells you what to install. `ok` confirms those imports work.
-To check a particular config too, see [When a run is refused](troubleshooting.md).
-
-On Windows, use `.venv\Scripts\activate` to activate the environment.
-If you prefer pip to uv, create a virtual environment and install with:
-
-```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .

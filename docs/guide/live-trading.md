@@ -1,8 +1,8 @@
 # Trading live
 
 Ohlryn does not provide investment advice. Live orders can cause real financial
-losses. Use it at your own risk. See the [license](https://github.com/ohlryn/ohlryn/blob/main/LICENSE)
-for the warranty terms.
+losses. Use Ohlryn at your own risk. The software is provided without warranty
+under the [license](https://github.com/ohlryn/ohlryn/blob/main/LICENSE).
 
 Live trading is the one place in this framework where being wrong costs money,
 so the whole shape of this chapter is: prove it without an account, then prove

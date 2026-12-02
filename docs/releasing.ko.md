@@ -50,6 +50,8 @@ cargo test
   등록합니다. 소유자와 저장소는 모두 `ohlryn`, 워크플로 파일 이름은 `release.yml`로
   지정하고 인덱스에 맞는 환경 이름을 입력합니다.
 - 저장소에 [공개 경계 검사 시크릿](public-boundary.md)을 설정합니다.
+- 보안 정책의 신고 양식을 사용할 수 있도록
+  [비공개 취약점 신고](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)를 켭니다.
 
 1. 브랜치에서 `ohlryn/__init__.py`의 버전을 올립니다. Hatch는 이 값을 패키지
    메타데이터에 사용합니다. crate의 공개 API가 바뀌면 crate 버전도 올립니다.

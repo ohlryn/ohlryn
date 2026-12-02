@@ -1,50 +1,33 @@
 # 설치와 첫 실행
 
-Python 3.12 이상을 준비하고 가상 환경을 활성화하세요. PyPI에서 CLI를
-설치하고 함께 제공되는 예제를 실행합니다. 사전 릴리스만 있는 동안은 `--pre`를 사용하세요.
+Python 3.12 이상을 준비하세요. PyPI에서 가상 환경에 CLI를 설치하고 함께 제공되는
+예제를 실행합니다. 사전 릴리스만 있는 동안은 설치 단계에서
+`python -m pip install --pre ohlryn`을 사용하세요. Windows PowerShell에서는
+`.\.venv\Scripts\Activate.ps1`로 가상 환경을 활성화합니다.
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
-python -m pip install --pre ohlryn
+python -m pip install ohlryn
 ohlryn doctor
 ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
 
-후보 빌드와 전체 절차는 [봇 배포하기](deploying.md)를 참고하세요. Ohlryn
-자체를 개발하려면 저장소를 clone합니다.
+`ohlryn doctor`로 설치 상태를 확인합니다. `status: ok`가 나오는지 보세요. 필요한
+패키지가 빠졌으면 `status: error`와 함께 설치할 항목을 알려줍니다.
+특정 설정 파일 검사 방법은 [막히는 지점 진단](troubleshooting.md)을, 배포 후보 빌드
+절차는 [봇 배포하기](deploying.md)를 참고하세요.
 
-마지막 명령은 설치 상태를 확인합니다. 끝에 `status: ok`가 있는지 보세요.
+## 소스에서 설치하기
+
+Ohlryn 자체를 개발하거나 저장소에 있는 예제를 실행하려면 저장소를 복제하고
+가상 환경에 설치하세요.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
 cd ohlryn
-uv sync
-source .venv/bin/activate
-
-ohlryn doctor
-```
-
-```
-Ohlryn 0.0.1a0
-Python 3.12.6
-  pandas 3.0.5
-  numpy 2.5.2
-  pandas_market_calendars 5.4.0
-  pyarrow 21.0.0
-status: ok
-```
-
-`doctor`는 실행에 필요한 패키지를 하나씩 불러옵니다. 빠진 것이 있으면
-`status: error`와 함께 설치할 항목을 알려줍니다. `ok`는 필요한 패키지를 불러올 수
-있다는 뜻입니다. 특정 설정 파일도 검사하려면 [막히는 지점 진단](troubleshooting.md)을 보세요.
-
-Windows에서는 `.venv\Scripts\activate`로 환경을 활성화하세요.
-uv 대신 pip를 쓰려면 가상 환경을 만들고 다음과 같이 설치합니다.
-
-```bash
 python -m venv .venv
 source .venv/bin/activate
 python -m pip install -e .

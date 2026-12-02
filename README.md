@@ -17,16 +17,21 @@ See [current support](https://github.com/ohlryn/ohlryn/blob/main/docs/index.md) 
 Ohlryn requires Python 3.12 or newer.
 
 Install the CLI in a virtual environment and create a strategy project with
-the bundled example. The standard install is `pip install ohlryn`. Use
-`--pre` while releases are pre-release only.
+the bundled example. While only pre-releases are available, use
+`python -m pip install --pre ohlryn` for the install step.
 
 ```bash
-python -m pip install --pre ohlryn
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install ohlryn
 ohlryn doctor
 ohlryn init my-project
 cd my-project
 ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
 ```
+
+See the [installation guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/installation.md)
+for Windows activation and source installs.
 
 To develop Ohlryn from a checkout:
 
@@ -50,7 +55,7 @@ the first candle, so there is no reason to walk six months of them to find out.
 
 ## First backtest
 
-Run the committed example as-is:
+From a source checkout, run the committed example as-is:
 
 ```bash
 ohlryn backtest --config examples/engine-backtest/config.jsonc \
@@ -133,7 +138,6 @@ datasets in a local RunArtifact. There is one executable backtest path; see the
 reads, so nothing converts in between:
 
 ```bash
-python -m pip install --pre ohlryn
 ohlryn download --pair BTC/USDT:USDT --timeframe 1h 4h --start 2024-01-01 --data ./data
 ```
 
@@ -155,8 +159,10 @@ orders, fills, funding, and the websocket streams that report them. Binance
 USDⓈ-M and Bybit V5 futures connectors are implemented.
 
 ```bash
-python -m pip install --pre 'ohlryn[live]'
+python -m pip install 'ohlryn[live]'
 ```
+
+Use `--pre` for this install while only pre-releases are available.
 
 Connectors receive credential values and do not resolve environment variables
 or account profiles. The Ohlryn live application resolves an account profile
@@ -180,9 +186,9 @@ written to run one. It reads a config, binds an account profile's environment
 references to secret values, loads external strategies and adapters, owns
 startup, decisions, shutdown and restart recovery. Its runtime directory holds
 checkpoints, event logs and SQLite strategy trade/state and cost ledgers.
+Install the live extra as shown above before running these commands.
 
 ```bash
-python -m pip install --pre 'ohlryn[live]'
 ohlryn live doctor --config live.jsonc
 ohlryn live run --config live.jsonc
 ```

@@ -5,7 +5,8 @@ strategies and data. Keep production configuration, private code and credentials
 out of patches, test fixtures, commit messages, and pull requests.
 
 Use Python 3.12 or newer and install the development tools with
-`uv sync --all-extras --group dev`. Run the tests that cover your change.
+`uv sync --locked --all-extras --group dev`. Run the tests that cover your change
+with `uv run pytest` and include the commands and results in your pull request.
 See [the public-boundary checks](docs/public-boundary.md) for local validation.
 
 Before the maintainer can accept a contribution, each contributor must read the
