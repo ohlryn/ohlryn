@@ -547,3 +547,280 @@ def test_a_date_the_main_layer_withdrew_is_reported_against_a_layer_that_states_
     assert 9 not in history.current()["ex_date"].dt.day.tolist()
     (overlap,) = receipt.overlaps
     assert (overlap.compared, overlap.differing, overlap.max_relative_difference) == (1, 1, 1.0)
+
+
+# --- a second source settles a disagreement -------------------------------------------------
+#
+# LQD's closes from 2026-10-27 as EODHD stated them, and its monthly
+# distributions. From 11/06 to 12/01 EODHD's adjusted close left out the 11/02
+# distribution its own ledger listed (0.3835% on 10/30); on 12/01 before the
+# session's bar it had already taken the 12/01 one. The ledger was right both
+# times, and the refresh refused for three weeks.
+
+_LQD = {
+    "2026-10-27": 104.3,
+    "2026-10-28": 104.07,
+    "2026-10-29": 104.22,
+    "2026-10-30": 104.27,
+    "2026-11-02": 103.71,
+    "2026-11-03": 103.72,
+    "2026-11-04": 104.5,
+    "2026-11-05": 104.66,
+    "2026-11-06": 104.53,
+    "2026-11-09": 104.67,
+    "2026-11-10": 103.88,
+    "2026-11-11": 103.96,
+    "2026-11-12": 103.05,
+    "2026-11-13": 102.81,
+    "2026-11-16": 102.8,
+    "2026-11-17": 102.74,
+    "2026-11-18": 103.15,
+    "2026-11-19": 103.08,
+    "2026-11-20": 103.69,
+    "2026-11-23": 103.93,
+    "2026-11-24": 103.79,
+    "2026-11-25": 104.29,
+    "2026-11-27": 104.0,
+    "2026-11-30": 103.97,
+}
+
+
+def _distribution(day: str, amount: float) -> dict[str, Any]:
+    return {
+        "date": day,
+        "declarationDate": "2026-09-05",
+        "recordDate": day,
+        "paymentDate": day[:8] + "05",
+        "period": "Monthly",
+        "value": amount,
+        "unadjustedValue": amount,
+        "currency": "USD",
+    }
+
+
+def _lqd(through: str, *, adjusted: Any) -> list[dict[str, Any]]:
+    """LQD's sessions through ``through``, EODHD's adjusted close given by ``adjusted``."""
+
+    days = [day for day in _LQD if day <= through]
+    return [
+        {
+            "date": day,
+            "open": _LQD[day],
+            "high": _LQD[day],
+            "low": _LQD[day],
+            "close": _LQD[day],
+            "adjusted_close": round(adjusted(day), 4),
+            "volume": 1000,
+        }
+        for day in days
+    ]
+
+
+def _rebuilt(day: str, through: str, dividends: dict[str, float]) -> float:
+    """The close adjusted by each distribution the ledger lists after ``day``, up to ``through``."""
+
+    factor = 1.0
+    for ex, amount in dividends.items():
+        if day < ex <= through:
+            before = max(d for d in _LQD if d < ex)
+            factor *= 1 - amount / _LQD[before]
+    return _LQD[day] * factor
+
+
+def _opinion(other: Any):
+    """A second source stating ``other(day)`` as its adjusted close, traded as LQD traded.
+
+    ``other`` returns ``None`` for a session the source leaves out.
+    """
+
+    from ohlryn.acquisition.eodhd import DEFAULT_TOLERANCE, VENDOR_ADJUSTED_ROUNDING
+    from ohlryn.acquisition.equity_sources import confirms_rebuild
+
+    asked: list[str] = []
+
+    def opinion(symbol, traded, rebuilt, vendor):
+        asked.append(symbol)
+        stated = {
+            day: value
+            for day in rebuilt.index
+            if (value := other(day.date().isoformat())) is not None
+        }
+        factor = pd.Series(
+            {day: round(value, 4) / _LQD[day.date().isoformat()] for day, value in stated.items()},
+            dtype="float64",
+        )
+        agrees = confirms_rebuild(
+            rebuilt,
+            vendor,
+            traded,
+            factor,
+            tolerance=DEFAULT_TOLERANCE,
+            rounding=VENDOR_ADJUSTED_ROUNDING,
+        )
+        return "KIS" if agrees else None
+
+    return opinion, asked
+
+
+_NOVEMBER = {"2026-11-02": 0.39995}
+
+
+@pytest.mark.parametrize("kis_agrees", [True, False])
+def test_eodhd_late_with_a_distribution_is_written_when_kis_sides_with_the_ledger(
+    tmp_path: Path, kis_agrees: bool
+) -> None:
+    """11/14: EODHD's adjusted close leaves out the 11/02 distribution its own ledger lists.
+
+    KIS adjusting for it settles it for the ledger and the refresh goes on; KIS
+    leaving it out as well leaves the read refused, waiting for a person.
+    """
+
+    through = "2026-11-13"
+    rebuilt = lambda day: _rebuilt(day, through, _NOVEMBER)  # noqa: E731
+    client = FakeEodhd(
+        eod=_lqd(through, adjusted=lambda day: _LQD[day]),
+        splits=[],
+        dividends=[_distribution("2026-11-02", 0.39995)],
+    )
+    opinion, asked = _opinion(rebuilt if kis_agrees else (lambda day: _LQD[day]))
+    now = datetime(2026, 11, 14, 0, 10, tzinfo=UTC)
+
+    def prepare():
+        return prepare_eodhd_update(
+            "LQD",
+            data_dir=tmp_path,
+            key=KEY,
+            client=client,
+            policy=FAST,
+            now=now,
+            full=True,
+            second_opinion=opinion,
+        )
+
+    if not kis_agrees:
+        with pytest.raises(EquitySourceError, match="differs from the vendor's adjusted close"):
+            prepare()
+        assert asked == ["LQD"]
+        return
+    update = prepare()
+    assert asked == ["LQD"]
+    assert any("sources disagree" in note and "KIS sides" in note for note in update.notes)
+    # What is written is the rebuild from the ledger, not EODHD's column.
+    days = [d for d in _LQD if d <= through]
+    assert update.bars["close"].tolist() == [_LQD[d] for d in days]
+    assert update.bars["adjusted_close"].tolist() == pytest.approx(
+        [rebuilt(d) for d in days], rel=1e-12
+    )
+    assert update.worst_adjustment_gap == pytest.approx(0.003835, abs=2e-5)
+
+
+def test_eodhd_early_with_a_distribution_before_its_session_is_written_when_kis_agrees(
+    tmp_path: Path,
+) -> None:
+    """12/01 before the session closed: EODHD had already taken the 12/01 distribution."""
+
+    through = "2026-11-30"
+    december = 1 - 0.43922 / _LQD["2026-11-30"]
+    client = FakeEodhd(
+        eod=_lqd(through, adjusted=lambda day: _LQD[day] * december),
+        splits=[],
+        dividends=[_distribution("2026-12-01", 0.43922)],
+    )
+    opinion, asked = _opinion(lambda day: _LQD[day])
+
+    update = prepare_eodhd_update(
+        "LQD",
+        data_dir=tmp_path,
+        key=KEY,
+        client=client,
+        policy=FAST,
+        now=datetime(2026, 12, 1, 11, 49, tzinfo=UTC),
+        full=True,
+        second_opinion=opinion,
+    )
+
+    assert asked == ["LQD"]
+    # The rebuild has not gone ex 12/01 yet: the stored adjusted close is the traded one.
+    assert update.bars["adjusted_close"].tolist() == [_LQD[d] for d in _LQD if d <= through]
+
+
+def test_without_a_second_source_a_disagreement_is_still_refused(tmp_path: Path) -> None:
+    through = "2026-11-13"
+    client = FakeEodhd(
+        eod=_lqd(through, adjusted=lambda day: _LQD[day]),
+        splits=[],
+        dividends=[_distribution("2026-11-02", 0.39995)],
+    )
+
+    with pytest.raises(EquitySourceError, match="differs from the vendor's adjusted close"):
+        prepare_eodhd_update(
+            "LQD",
+            data_dir=tmp_path,
+            key=KEY,
+            client=client,
+            policy=FAST,
+            now=datetime(2026, 11, 14, 0, 10, tzinfo=UTC),
+            full=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "kis",
+    [
+        # Only the sessions before the distribution: the dispute is never read.
+        lambda day: _LQD[day] if day < "2026-11-02" else None,
+        # The same, agreeing with the rebuild on every session it does state.
+        lambda day: _rebuilt(day, "2026-11-13", _NOVEMBER) if day < "2026-11-02" else None,
+        # A session in the middle left out, or stated as nothing.
+        lambda day: None if day == "2026-11-05" else _rebuilt(day, "2026-11-13", _NOVEMBER),
+        lambda day: float("nan") if day == "2026-11-05" else _rebuilt(day, "2026-11-13", _NOVEMBER),
+    ],
+    ids=["before-only", "before-only-agreeing", "session-missing", "session-nan"],
+)
+def test_a_second_source_that_leaves_out_a_session_settles_nothing(tmp_path: Path, kis) -> None:
+    through = "2026-11-13"
+    client = FakeEodhd(
+        eod=_lqd(through, adjusted=lambda day: _LQD[day]),
+        splits=[],
+        dividends=[_distribution("2026-11-02", 0.39995)],
+    )
+    opinion, _ = _opinion(kis)
+
+    with pytest.raises(EquitySourceError, match="differs from the vendor's adjusted close"):
+        prepare_eodhd_update(
+            "LQD",
+            data_dir=tmp_path,
+            key=KEY,
+            client=client,
+            policy=FAST,
+            now=datetime(2026, 11, 14, 0, 10, tzinfo=UTC),
+            full=True,
+            second_opinion=opinion,
+        )
+
+
+def test_two_sources_early_with_the_same_distribution_do_not_outvote_the_ledger(
+    tmp_path: Path,
+) -> None:
+    """12/01 before its bar: EODHD and KIS both took the distribution; the rebuild has not."""
+
+    through = "2026-11-30"
+    december = 1 - 0.43922 / _LQD["2026-11-30"]
+    client = FakeEodhd(
+        eod=_lqd(through, adjusted=lambda day: _LQD[day] * december),
+        splits=[],
+        dividends=[_distribution("2026-12-01", 0.43922)],
+    )
+    opinion, _ = _opinion(lambda day: _LQD[day] * december)
+
+    with pytest.raises(EquitySourceError, match="differs from the vendor's adjusted close"):
+        prepare_eodhd_update(
+            "LQD",
+            data_dir=tmp_path,
+            key=KEY,
+            client=client,
+            policy=FAST,
+            now=datetime(2026, 12, 1, 11, 49, tzinfo=UTC),
+            full=True,
+            second_opinion=opinion,
+        )

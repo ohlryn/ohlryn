@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -48,37 +49,66 @@ class SystemPacingClock:
 SYSTEM_PACING_CLOCK = SystemPacingClock()
 
 
+class CallRecord:
+    """When calls on one budget went out, and the one lock that guards the record.
+
+    Limiters handed the same record draw on one budget, wherever they run: in
+    other threads, on other event loops. Their check of what is left and their
+    claim of a slot are one step under this lock -- a lock held per limiter
+    would let two of them both see the last slot free and both take it.
+    """
+
+    def __init__(self) -> None:
+        self.times: list[float] = []
+        self.lock = threading.Lock()
+
+
 class AsyncRateLimiter:
     """Admits at most ``max_calls`` acquisitions per ``period`` seconds."""
 
-    def __init__(self, max_calls: int, period: float, *, clock: PacingClock | None = None) -> None:
+    def __init__(
+        self,
+        max_calls: int,
+        period: float,
+        *,
+        clock: PacingClock | None = None,
+        record: CallRecord | None = None,
+    ) -> None:
         self.max_calls = max_calls
         self.period = period
-        self.calls: list[float] = []
-        self._lock = asyncio.Lock()
+        # Two limiters handed the same record draw on one budget: each sees
+        # the other's calls, which is how a budget outlives the client that
+        # held it.
+        self.record = CallRecord() if record is None else record
         self._clock = clock or SYSTEM_PACING_CLOCK
+
+    def _claim(self) -> tuple[float, int] | None:
+        """Take a slot if one is free, else say how long until the oldest frees.
+
+        Returns ``None`` once a slot is taken, otherwise the wait and how many
+        calls fill the window. Only this is under the record's lock: a caller
+        that has to wait does so outside it, so a wait never holds up another
+        limiter's check.
+        """
+
+        with self.record.lock:
+            now = self._clock.time()
+            times = self.record.times
+            times[:] = [t for t in times if now - t < self.period]
+            if len(times) < self.max_calls:
+                times.append(now)
+                return None
+            return times[0] + self.period - now, len(times)
 
     async def acquire(self) -> None:
         """Return when a call may go out, sleeping if the window is full."""
 
-        async with self._lock:
-            now = self._clock.time()
-            self.calls = [t for t in self.calls if now - t < self.period]
-
-            if len(self.calls) >= self.max_calls:
-                sleep_time = self.calls[0] + self.period - now
-                if sleep_time > 0:
-                    logger.warning(
-                        "rate limit reached (%d/%d), sleeping %.2fs",
-                        len(self.calls),
-                        self.max_calls,
-                        sleep_time,
-                    )
-                    await self._clock.sleep(sleep_time)
-                now = self._clock.time()
-                self.calls = [t for t in self.calls if now - t < self.period]
-
-            self.calls.append(self._clock.time())
+        # Checked again after the wait rather than assumed free: a limiter
+        # sharing this record may have taken the slot.
+        while (full := self._claim()) is not None:
+            wait, used = full
+            logger.warning("rate limit reached (%d/%d), sleeping %.2fs", used, self.max_calls, wait)
+            await self._clock.sleep(wait)
 
     async def try_acquire(self) -> bool:
         """Claim a slot if one is free right now, and never sleep for one.
@@ -90,13 +120,7 @@ class AsyncRateLimiter:
         without the reading rather than without the tick.
         """
 
-        async with self._lock:
-            now = self._clock.time()
-            self.calls = [t for t in self.calls if now - t < self.period]
-            if len(self.calls) >= self.max_calls:
-                return False
-            self.calls.append(now)
-            return True
+        return self._claim() is None
 
 
 class UsedWeightAdmission:
@@ -215,6 +239,7 @@ __all__ = [
     "SYSTEM_PACING_CLOCK",
     "AsyncRateLimiter",
     "AsyncRequestAdmission",
+    "CallRecord",
     "LowPriorityRequestDeferred",
     "PacingClock",
     "SystemPacingClock",

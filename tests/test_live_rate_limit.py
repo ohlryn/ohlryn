@@ -8,12 +8,14 @@ expensive. So the window's edges are pinned rather than assumed.
 from __future__ import annotations
 
 import asyncio
+import threading
 
 import pytest
 
 from ohlryn.live import AsyncRateLimiter
 from ohlryn.live.exchange.rate_limit import (
     AsyncRequestAdmission,
+    CallRecord,
     LowPriorityRequestDeferred,
     UsedWeightAdmission,
 )
@@ -68,6 +70,136 @@ async def test_concurrent_callers_are_counted_together() -> None:
 
     # Four calls through a two-per-window limit cannot all be immediate.
     assert elapsed >= 0.1
+
+
+class _WouldWait(Exception):
+    """Raised where a limiter would sleep: the caller was not admitted now."""
+
+
+class _FixedClock:
+    """A clock that stands still, and whose wait means the caller was turned away."""
+
+    def time(self) -> float:
+        return 1_000.0
+
+    async def sleep(self, seconds: float) -> None:
+        raise _WouldWait
+
+
+class _ClaimSchedule:
+    """Holds each caller at its claim until no other caller can still find a slot.
+
+    Every caller is somewhere: not yet at the record, queued on the record's
+    lock, about to claim (it found a slot free), or finished. A caller about to
+    claim waits until every other one is queued on the lock, about to claim
+    too, or finished -- never merely not there yet. Behind a lock shared across
+    the callers, the others queue on it and the claim goes ahead. Without one,
+    nothing stops the others reaching the check before this claim lands, so
+    they all find the same free slots, on any schedule. No timeout decides
+    either way.
+    """
+
+    _SETTLED = frozenset({"queued", "claiming", "finished"})
+
+    def __init__(self, callers: int) -> None:
+        self._callers = callers
+        self._where: dict[int, str] = {}
+        self._changed = threading.Condition()
+
+    def mark(self, where: str) -> None:
+        with self._changed:
+            self._where[threading.get_ident()] = where
+            self._changed.notify_all()
+
+    def hold_claim(self) -> None:
+        me = threading.get_ident()
+        with self._changed:
+            self._where[me] = "claiming"
+            self._changed.notify_all()
+            self._changed.wait_for(
+                lambda: (
+                    len(self._where) == self._callers
+                    and all(
+                        where in self._SETTLED for who, where in self._where.items() if who != me
+                    )
+                )
+            )
+
+
+class _ScheduledLock:
+    """The record's lock, telling the schedule when a caller queues on it."""
+
+    def __init__(self, schedule: _ClaimSchedule) -> None:
+        self._lock = threading.Lock()
+        self._schedule = schedule
+
+    def __enter__(self) -> None:
+        self._schedule.mark("queued")
+        self._lock.acquire()
+        self._schedule.mark("checking")
+
+    def __exit__(self, *exc: object) -> None:
+        # Past its check and claim: nothing it does from here takes a slot.
+        self._schedule.mark("finished")
+        self._lock.release()
+
+
+class _ScheduledTimes(list[float]):
+    """A record of call times whose every claim waits on the schedule first."""
+
+    def __init__(self, schedule: _ClaimSchedule) -> None:
+        super().__init__()
+        self._schedule = schedule
+
+    def append(self, value: float) -> None:
+        self._schedule.hold_claim()
+        super().append(value)
+
+
+@pytest.mark.parametrize("method", ["acquire", "try_acquire"])
+@pytest.mark.parametrize(("budget", "callers"), [(2, 4), (1, 2)])
+def test_limiters_sharing_a_record_never_admit_past_it_across_threads_and_loops(
+    method: str, budget: int, callers: int
+) -> None:
+    """A budget shared by limiters in other threads, each on its own event loop.
+
+    A reference refresh can build its KIS clients in more than one thread at
+    once. Each has its own limiter on the key's one record, and the account
+    meters them together: two live calls a second, one on paper.
+    """
+
+    schedule = _ClaimSchedule(callers)
+    record = CallRecord()
+    record.times = _ScheduledTimes(schedule)
+    record.lock = _ScheduledLock(schedule)  # type: ignore[assignment]
+    clock = _FixedClock()
+    admitted: list[bool] = []
+
+    async def call(limiter: AsyncRateLimiter) -> bool:
+        if method == "try_acquire":
+            return await limiter.try_acquire()
+        try:
+            await limiter.acquire()
+        except _WouldWait:
+            return False
+        return True
+
+    def caller() -> None:
+        limiter = AsyncRateLimiter(max_calls=budget, period=1.0, clock=clock, record=record)
+        result = asyncio.run(call(limiter))
+        schedule.mark("finished")
+        admitted.append(result)
+
+    threads = [threading.Thread(target=caller, daemon=True) for _ in range(callers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        # Only so a broken limiter fails the test rather than hanging it.
+        thread.join(timeout=30)
+    assert not any(thread.is_alive() for thread in threads)
+
+    assert sorted(admitted) == [False] * (callers - budget) + [True] * budget
+    assert record.times == [1_000.0] * budget
 
 
 async def test_high_priority_request_overtakes_queued_cost_request() -> None:

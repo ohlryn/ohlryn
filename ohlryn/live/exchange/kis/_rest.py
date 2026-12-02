@@ -37,6 +37,8 @@ import hashlib
 import json
 import logging
 import math
+import threading
+import weakref
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -76,7 +78,12 @@ from ohlryn.live.exchange.kis._stream import (
     KisStreamManager,
     price_stream_name,
 )
-from ohlryn.live.exchange.rate_limit import SYSTEM_PACING_CLOCK, AsyncRateLimiter, PacingClock
+from ohlryn.live.exchange.rate_limit import (
+    SYSTEM_PACING_CLOCK,
+    AsyncRateLimiter,
+    CallRecord,
+    PacingClock,
+)
 from ohlryn.live.exchange.stream import MarketStreamBinding, OrderStreamBinding
 from ohlryn.live.instruments import STOCK_TICKER_ID
 from ohlryn.live.models import (
@@ -110,6 +117,33 @@ _DEMO_URL: Final = "https://openapivts.koreainvestment.com:29443"
 #: is refused here rather than by the venue. Confirmed 2026-09-17.
 _REAL_CALLS_PER_SECOND: Final = 19
 _DEMO_CALLS_PER_SECOND: Final = 2
+#: Of that, what is set aside for a second process on the same key -- a
+#: reference refresh reading history and checking an adjustment. The bot's own
+#: connector takes only the rest, so the two together never ask the account for
+#: more than it meters, whenever the refresh happens to run.
+_REAL_SHARED_CALLS_PER_SECOND: Final = 2
+_DEMO_SHARED_CALLS_PER_SECOND: Final = 1
+#: When the slice's calls went out, one record per key in this process. A
+#: refresh builds a client per read (a KIS check, then the history), and a
+#: record kept on each client would start every one of them with an empty
+#: window -- back to back they would spend the slice several times over in one
+#: second. Times are kept per clock, since only times from one clock compare.
+_SHARED_SLICE_CALLS: weakref.WeakKeyDictionary[PacingClock, dict[tuple[str, str], CallRecord]] = (
+    weakref.WeakKeyDictionary()
+)
+#: Guards the registry itself, so clients built at once in two threads on one
+#: key are handed the same record rather than one each.
+_SHARED_SLICE_CALLS_LOCK: Final = threading.Lock()
+
+
+def _shared_slice_calls(clock: PacingClock, environment: str, app_key: Secret) -> CallRecord:
+    """The one record of the shared slice's calls for this key, on this clock."""
+
+    key = hashlib.sha256(f"ohlryn-kis-app-key:{app_key.reveal()}".encode()).hexdigest()
+    with _SHARED_SLICE_CALLS_LOCK:
+        by_key = _SHARED_SLICE_CALLS.setdefault(clock, {})
+        return by_key.setdefault((environment, key), CallRecord())
+
 
 _TOKEN_EXPIRED: Final = "EGW00123"
 _RATE_LIMITED: Final = "EGW00201"
@@ -463,23 +497,28 @@ class KisUsStockClient(IExchange):
         # The per-second budget and the backoff after a rate refusal both wait
         # on this clock, so a test can let a second pass without spending one.
         self._clock = clock or SYSTEM_PACING_CLOCK
-        ceiling = (
-            _REAL_CALLS_PER_SECOND
-            if self.environment is KisEnvironment.REAL
-            else _DEMO_CALLS_PER_SECOND
-        )
+        real = self.environment is KisEnvironment.REAL
+        account = _REAL_CALLS_PER_SECOND if real else _DEMO_CALLS_PER_SECOND
+        shared = _REAL_SHARED_CALLS_PER_SECOND if real else _DEMO_SHARED_CALLS_PER_SECOND
         if calls_per_second is not None and (
             type(calls_per_second) is not int or calls_per_second < 1
         ):
             raise ValueError("calls_per_second must be a positive integer")
-        # Only ever lower: a process sharing an account's key with its live bot
-        # (a reference refresh) takes a slice of the account's budget, never
-        # more than the account has.
-        self.rate_limiter = AsyncRateLimiter(
-            max_calls=ceiling if calls_per_second is None else min(ceiling, calls_per_second),
-            period=1.0,
-            clock=self._clock,
-        )
+        # One account budget, split: the bot's connector (no figure asked)
+        # takes what the slice set aside for a process sharing its key leaves,
+        # and that process (a reference refresh) takes at most the slice --
+        # across every client it builds on the key, not per client.
+        if calls_per_second is None:
+            self.rate_limiter = AsyncRateLimiter(
+                max_calls=account - shared, period=1.0, clock=self._clock
+            )
+        else:
+            self.rate_limiter = AsyncRateLimiter(
+                max_calls=min(shared, calls_per_second),
+                period=1.0,
+                clock=self._clock,
+                record=_shared_slice_calls(self._clock, self.environment.value, app_key),
+            )
 
     # ---- identity --------------------------------------------------------
 

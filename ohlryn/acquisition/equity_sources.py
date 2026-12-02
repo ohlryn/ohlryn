@@ -456,6 +456,55 @@ def check_adjustment(
     return int(usable.sum()), worst
 
 
+def disputed_days(
+    rebuilt: pd.Series, vendor: pd.Series, *, tolerance: float, rounding: float
+) -> pd.Index:
+    """The days a vendor's adjusted close sits beyond ``tolerance`` from the rebuild."""
+
+    rebuilt = rebuilt.dropna()
+    vendor = vendor.reindex(rebuilt.index)
+    usable = vendor.notna() & (vendor > 0)
+    gap = (np.abs(rebuilt[usable] - vendor[usable]) - rounding).clip(lower=0) / vendor[usable]
+    return gap[gap > tolerance].index
+
+
+def confirms_rebuild(
+    rebuilt: pd.Series,
+    vendor: pd.Series,
+    raw: pd.Series,
+    other_factor: pd.Series,
+    *,
+    tolerance: float,
+    rounding: float,
+) -> bool:
+    """Whether a second source's adjustment sides with the rebuild where the vendor's does not.
+
+    The adjusted close Ohlryn keeps is the one it rebuilds from the raw closes
+    and the corporate-action ledger; a vendor's own adjusted column is only
+    evidence about that ledger. A vendor that applies a dividend weeks late,
+    or before its ex-date session has a bar, disagrees with a ledger that is
+    right. ``other_factor`` -- another source's adjusted close over its own
+    traded close, by session -- settles it when, on every session from the
+    earliest the vendor disagrees on to the last the rebuild holds, it is
+    stated, finite and within ``tolerance`` of the rebuild's own factor
+    (``rebuilt / raw``). The factors themselves are compared, not prices each
+    scaled by their own latest one: two sources early with the same dividend
+    would scale it away. A session the other source leaves out, or states
+    as nothing, settles nothing.
+    """
+
+    rebuilt = rebuilt.dropna()
+    disputed = disputed_days(rebuilt, vendor, tolerance=tolerance, rounding=rounding)
+    if not len(disputed):
+        return True
+    window = rebuilt.index[rebuilt.index >= min(disputed)]
+    theirs = other_factor.reindex(window).to_numpy(dtype="float64")
+    mine = (rebuilt[window] / raw.reindex(window)).to_numpy(dtype="float64")
+    if not (np.isfinite(theirs).all() and np.isfinite(mine).all()) or (theirs <= 0).any():
+        return False
+    return bool((np.abs(mine / theirs - 1) <= tolerance).all())
+
+
 def _day_of(label: object) -> str:
     try:
         return pd.Timestamp(label).date().isoformat()  # type: ignore[arg-type]
@@ -520,6 +569,8 @@ __all__ = [
     "actions_frame",
     "bars_frame",
     "check_adjustment",
+    "confirms_rebuild",
+    "disputed_days",
     "empty_bars",
     "empty_dividends",
     "empty_splits",

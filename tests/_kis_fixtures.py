@@ -266,7 +266,7 @@ async def initialized_client(
     fake.requests.clear()
     # Startup spends budget too (the first token mint). Tests reason about the
     # calls they make, so they start the window from empty.
-    connector.rate_limiter.calls.clear()
+    connector.rate_limiter.record.times.clear()
     return connector, fake
 
 

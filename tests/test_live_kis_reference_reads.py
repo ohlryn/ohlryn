@@ -6,6 +6,7 @@ public market data only, kept in the shape the venue answered.
 
 from __future__ import annotations
 
+import asyncio
 import copy
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -13,7 +14,12 @@ from decimal import Decimal
 import pytest
 from _kis_fixtures import FakeKisSession, FakeResponse, initialized_client, load
 
-from ohlryn.live.exchange.kis._rest import _DEMO_CALLS_PER_SECOND, _REAL_CALLS_PER_SECOND
+from ohlryn.live.exchange.kis._rest import (
+    _DEMO_CALLS_PER_SECOND,
+    _DEMO_SHARED_CALLS_PER_SECOND,
+    _REAL_CALLS_PER_SECOND,
+    _REAL_SHARED_CALLS_PER_SECOND,
+)
 
 DAILY = "/uapi/overseas-price/v1/quotations/dailyprice"
 RIGHTS = "/uapi/overseas-price/v1/quotations/period-rights"
@@ -179,16 +185,63 @@ async def test_daily_history_reads_the_price_that_traded_or_the_adjusted_one(
 
 @pytest.mark.parametrize(
     ("testnet", "asked", "allowed"),
-    [(False, 2, 2), (False, 50, _REAL_CALLS_PER_SECOND), (True, 5, _DEMO_CALLS_PER_SECOND)],
+    [(False, 1, 1), (False, 50, _REAL_SHARED_CALLS_PER_SECOND), (True, 5, 1)],
 )
-def test_a_process_sharing_the_key_takes_at_most_the_budget_it_asks_for(
+def test_a_process_sharing_the_key_takes_at_most_the_slice_set_aside(
     testnet: bool, asked: int, allowed: int
 ) -> None:
     from _kis_fixtures import client
 
     connector, _ = client(calls_per_second=asked, testnet=testnet)
+    bot, _ = client(testnet=testnet)
 
     assert connector.rate_limiter.max_calls == allowed
+    # The bot and the process sharing its key never ask the account for more
+    # than it meters together.
+    account = _DEMO_CALLS_PER_SECOND if testnet else _REAL_CALLS_PER_SECOND
+    shared = _DEMO_SHARED_CALLS_PER_SECOND if testnet else _REAL_SHARED_CALLS_PER_SECOND
+    assert bot.rate_limiter.max_calls + shared <= account
+
+
+def test_clients_built_in_a_row_on_one_key_share_the_slice_rather_than_each_restart_it() -> None:
+    from _clocks import InstantClock
+    from _kis_fixtures import MASTER_HOST, client
+
+    clock = InstantClock()
+    sent_at: list[float] = []
+
+    class TimedSession(FakeKisSession):
+        def get(self, url, **kwargs):
+            if MASTER_HOST not in url:
+                sent_at.append(clock.time())
+            return super().get(url, **kwargs)
+
+        def post(self, url, **kwargs):
+            sent_at.append(clock.time())
+            return super().post(url, **kwargs)
+
+    async def check() -> None:
+        # What one KIS check does: a fresh client, its token and socket key,
+        # then the plain and the adjusted history.
+        venue = TimedSession(instruments=INSTRUMENTS)
+        venue.queue(
+            DAILY,
+            FakeResponse(load("kis-daily-price-nvda-raw.json")),
+            FakeResponse(load("kis-daily-price-nvda-adjusted.json")),
+        )
+        connector, _ = client(venue, calls_per_second=2, clock=clock)
+        await connector.initialize()
+        since = datetime(2024, 6, 6, tzinfo=UTC)
+        await connector.fetch_daily_history("NVDA", since=since, adjusted=False)
+        await connector.fetch_daily_history("NVDA", since=since, adjusted=True)
+
+    # Each check on its own event loop, as the refresh asks them.
+    for _ in range(3):
+        asyncio.run(check())
+
+    assert len(sent_at) == 12
+    busiest = max(sum(1 for t in sent_at if start <= t < start + 1.0) for start in sent_at)
+    assert busiest <= _REAL_SHARED_CALLS_PER_SECOND
 
 
 @pytest.mark.parametrize("asked", [0, -1, 1.5, True])

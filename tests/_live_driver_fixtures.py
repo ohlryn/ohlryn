@@ -453,6 +453,18 @@ class MemoryTradeStore:
             and (strategy_id is None or trade.strategy_id == strategy_id)
         ]
 
+    async def last_fills(self):
+        """When each instrument last filled, open holding or closed."""
+
+        last: dict = {}
+        for trade in self.trades:
+            for order in getattr(trade, "orders", None) or []:
+                if order.is_filled and (
+                    trade.pair not in last or order.timestamp > last[trade.pair]
+                ):
+                    last[trade.pair] = order.timestamp
+        return last
+
 
 class FixedClock:
     """A clock a test moves itself."""

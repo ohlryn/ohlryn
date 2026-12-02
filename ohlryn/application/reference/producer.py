@@ -53,6 +53,7 @@ from ohlryn.application.config_data import STOCK_MARKET, signal_input_sources
 from ohlryn.application.live.candidate_data import UNIVERSE_MEMBERSHIP_DOCUMENT
 from ohlryn.application.reference.broker import (
     UnledgeredActionError,
+    kis_second_opinion,
     last_owed_session,
     main_boundary,
     refresh_broker_history,
@@ -103,6 +104,8 @@ _AUTOMATIC_ACQUISITION_SOURCES = frozenset({"binance", "bybit"})
 #: keeps daily equity history and the dividends a strategy declares, in the
 #: store its document's ``data.exchange`` names.
 _BROKER_HISTORIES = {"kis": refresh_broker_history}
+#: The broker's own adjusted closes, asked when EODHD's disagree with the rebuild.
+_BROKER_OPINIONS = {"kis": kis_second_opinion}
 
 __all__ = [
     "FLAT_RESTART_MAX_AGE",
@@ -491,7 +494,8 @@ def _refresh_declared_data(
     data_dir: Path,
     moment: datetime,
     adopted: Mapping[str, float] | None = None,
-) -> None:
+    second_opinion: Callable[..., str | None] | None = None,
+) -> list[str]:
     """Refresh a bot's vendor layers (``document``) or declared macro series (``macro``).
 
     The same plan and rules ``ohlryn download --config`` runs, all or none, with
@@ -499,9 +503,14 @@ def _refresh_declared_data(
     keeps every stored file and fails the refresh, so the previous reference
     stands. ``adopted`` is a person's word on a read refused before: an EODHD
     symbol's adjusted close may differ from its rebuild by up to the gap they
-    were shown, and no more.
+    were shown, and no more. ``second_opinion`` is asked when EODHD's adjusted
+    close disagrees with the rebuild from its own splits and dividends
+    (:data:`ohlryn.acquisition.eodhd.SecondOpinion`); returned is each such
+    disagreement another source settled for the rebuild, for an operator to
+    see -- what is written is the rebuild either way.
     """
 
+    from ohlryn.acquisition.eodhd import SOURCES_DISAGREE
     from ohlryn.acquisition.equity_sources import AdjustmentMismatch
     from ohlryn.application.config_data import (
         ConfigDataError,
@@ -520,12 +529,19 @@ def _refresh_declared_data(
             plan.macro = []
         else:
             plan = ConfigDataPlan(data_dir, macro=list(what["macro"]))
+        settled: list[str] = []
+
+        def report(line: str) -> None:
+            if SOURCES_DISAGREE in line:
+                settled.append(line.strip().removeprefix("note: "))
+
         apply_config_data(
             plan,
-            report=lambda _line: None,
+            report=report,
             now=moment,
-            preparers=_adopting(adopted) if adopted else None,
+            preparers=_eodhd_preparers(adopted, second_opinion),
         )
+        return settled
     except ConfigDataError as exc:
         failures = "; ".join(f"{name}: {reason}" for name, reason in exc.failed.items())
         instruments = []
@@ -546,17 +562,26 @@ def _refresh_declared_data(
         raise ValueError(f"reference-unavailable: vendor refresh could not write: {exc}") from None
 
 
-def _adopting(adopted: Mapping[str, float]) -> dict[str, Callable[..., Any]]:
-    """EODHD's preparer, letting each adopted symbol through up to its adopted gap."""
+def _eodhd_preparers(
+    adopted: Mapping[str, float] | None,
+    second_opinion: Callable[..., str | None] | None,
+) -> dict[str, Callable[..., Any]] | None:
+    """EODHD's preparer, letting each adopted symbol through up to its adopted gap
+    and asking ``second_opinion`` when an adjusted close disagrees with the rebuild."""
+
+    if not adopted and second_opinion is None:
+        return None
 
     from ohlryn.acquisition.eodhd import DEFAULT_TOLERANCE
     from ohlryn.application import config_data
 
     def prepare(symbol: str, **options: Any) -> Any:
         base = config_data._preparer("eodhd")
-        if symbol not in adopted:
-            return base(symbol, **options)
-        return base(symbol, tolerance=max(DEFAULT_TOLERANCE, float(adopted[symbol])), **options)
+        if second_opinion is not None:
+            options["second_opinion"] = second_opinion
+        if adopted and symbol in adopted:
+            options["tolerance"] = max(DEFAULT_TOLERANCE, float(adopted[symbol]))
+        return base(symbol, **options)
 
     return {"eodhd": prepare}
 
@@ -579,6 +604,7 @@ def _ask_vendor(
     slot: datetime,
     state_path: Path,
     bot: str | None = None,
+    second_opinion: Callable[..., str | None] | None = None,
 ) -> str | None:
     """Refresh a bot's vendor layers at most once a slot; why it went without, or None.
 
@@ -588,6 +614,8 @@ def _ask_vendor(
     record beside the state says what was refused and lets a person adopt it
     (:mod:`ohlryn.application.attention`); an answer written removes it.
     ``bot`` names the runtime, by default the reference directory's name.
+    A disagreement another source settled (``second_opinion``) is written and
+    said, and kept in the state as ``disagreements`` for a reader.
     """
 
     from ohlryn.application.attention import (
@@ -611,11 +639,12 @@ def _ask_vendor(
         reason = f"{error} (not asked again before {retry})"
     else:
         try:
-            _refresh_declared_data(
+            settled = _refresh_declared_data(
                 {"document": native},
                 data_dir=data_dir,
                 moment=moment,
                 adopted=state.get("adopted"),
+                second_opinion=second_opinion,
             )
         except ValueError as exc:
             reason = str(exc)
@@ -632,10 +661,17 @@ def _ask_vendor(
                 ),
             )
         else:
+            settled = settled or []
+            for line in settled:
+                print(f"WARNING vendor refresh: {line}", flush=True)
             # The adoption is spent on the read it let in.
             atomic_json(
                 state_path,
-                {"attempted_at": moment.isoformat(), "succeeded_slot": slot.isoformat()},
+                {
+                    "attempted_at": moment.isoformat(),
+                    "succeeded_slot": slot.isoformat(),
+                    **({"disagreements": settled} if settled else {}),
+                },
             )
             attention.unlink(missing_ok=True)
             return None
@@ -686,6 +722,7 @@ def _refresh_vendor_layers(
     exchange: str,
     sources: DataSources,
     bot: str | None = None,
+    second_opinion: Callable[..., str | None] | None = None,
 ) -> str | None:
     """Refresh a broker bot's vendor layers (:func:`_ask_vendor`); a warning when it went without.
 
@@ -697,7 +734,13 @@ def _refresh_vendor_layers(
     """
 
     reason = _ask_vendor(
-        native, data_dir=data_dir, moment=moment, slot=slot, state_path=state_path, bot=bot
+        native,
+        data_dir=data_dir,
+        moment=moment,
+        slot=slot,
+        state_path=state_path,
+        bot=bot,
+        second_opinion=second_opinion,
     )
     if reason is None:
         return None
@@ -1304,6 +1347,9 @@ def _refresh_strategy(
                     exchange=store,
                     sources=read_sources,
                     bot=runtime_id,
+                    second_opinion=_BROKER_OPINIONS[venue](document, config_root=config_root)
+                    if venue in _BROKER_OPINIONS
+                    else None,
                 )
                 if warning is not None:
                     warnings.append(f"vendor refresh: {warning}")

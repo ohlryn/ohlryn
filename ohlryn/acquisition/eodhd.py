@@ -25,7 +25,8 @@ and the only way a correction to an old event is seen.
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+import math
+from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -68,6 +69,12 @@ VENDOR_ADJUSTED_ROUNDING: Final = 0.00005
 #: Monthly-dividend funds drift from the vendor by ~0.03% over two decades;
 #: 0.05% still refuses a missed split or a missed dividend of 0.1% or more.
 DEFAULT_TOLERANCE: Final = 5e-4
+#: Where a note says EODHD's adjusted close was outvoted by another source.
+SOURCES_DISAGREE: Final = "sources disagree"
+#: Another source's word on a rebuild EODHD's adjusted close disagrees with:
+#: given the symbol, the traded, rebuilt and EODHD's adjusted closes by date,
+#: the name of a source whose own adjustment sides with the rebuild, or ``None``.
+SecondOpinion = Callable[[str, pd.Series, pd.Series, pd.Series], str | None]
 #: The exchange suffix EODHD files each market's tickers under.
 _EXCHANGE_CODES: Final[Mapping[str, str]] = {"us": "US"}
 #: Well under the plan's per-minute allowance, shared by every download here.
@@ -214,6 +221,7 @@ def prepare_eodhd_update(
     client: Any = None,
     policy: TransferPolicy | None = None,
     now: datetime | None = None,
+    second_opinion: SecondOpinion | None = None,
 ) -> EquityUpdate:
     """Read, rebuild and check ``symbol``'s EODHD layer without writing it.
 
@@ -236,6 +244,7 @@ def prepare_eodhd_update(
             client=client,
             policy=policy,
             observed_at=(now or datetime.now(UTC)).astimezone(UTC),
+            second_opinion=second_opinion,
         )
     except EquitySourceError:
         raise
@@ -257,6 +266,7 @@ def _prepare(
     client: Any,
     policy: TransferPolicy,
     observed_at: datetime,
+    second_opinion: SecondOpinion | None = None,
 ) -> EquityUpdate:
     code = _code(symbol, market)
     stored_bars = read_layer(source_file(data_dir, SOURCE, market, "1d", symbol), BAR_COLUMNS)
@@ -329,13 +339,34 @@ def _prepare(
     bars["adjusted_close"] = bars["close"].to_numpy(dtype="float64") * factors
     vendor = fetched.set_index("date")["vendor_adjusted_close"]
     rebuilt = bars.set_index("date")["adjusted_close"].reindex(vendor.index)
-    checked, worst = check_adjustment(
-        rebuilt,
-        vendor,
-        tolerance=tolerance,
-        rounding=VENDOR_ADJUSTED_ROUNDING,
-        saturated_at=VENDOR_ADJUSTED_CAP,
-    )
+    try:
+        checked, worst = check_adjustment(
+            rebuilt,
+            vendor,
+            tolerance=tolerance,
+            rounding=VENDOR_ADJUSTED_ROUNDING,
+            saturated_at=VENDOR_ADJUSTED_CAP,
+        )
+    except EquitySourceError as refused:
+        # The rebuild is what is kept; EODHD's adjusted close is evidence
+        # about the ledger. Another source siding with the rebuild says the
+        # ledger is right and EODHD's column is late or early.
+        traded = bars.set_index("date")["close"].reindex(vendor.index)
+        sided = None if second_opinion is None else second_opinion(symbol, traded, rebuilt, vendor)
+        if sided is None:
+            raise
+        checked, worst = check_adjustment(
+            rebuilt,
+            vendor,
+            tolerance=math.inf,
+            rounding=VENDOR_ADJUSTED_ROUNDING,
+            saturated_at=VENDOR_ADJUSTED_CAP,
+        )
+        notes.append(
+            f"{SOURCES_DISAGREE}: EODHD's adjusted close differs from the rebuild by "
+            f"{worst:.4%}, beyond {tolerance:.4%} ({refused}); {sided} sides with the "
+            "rebuild, which is what is written"
+        )
     placeholders = int(
         (
             (fetched["open"] == fetched["close"])
@@ -363,6 +394,8 @@ def _prepare(
 
 __all__ = [
     "DEFAULT_TOLERANCE",
+    "SOURCES_DISAGREE",
+    "SecondOpinion",
     "EODHD_API",
     "SOURCE",
     "VENDOR_ADJUSTED_CAP",

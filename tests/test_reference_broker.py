@@ -385,7 +385,7 @@ def _vendor(
 
     asked: list[str] = []
 
-    def prepare(symbol, *, data_dir, key, full, now=None):
+    def prepare(symbol, *, data_dir, key, full, now=None, second_opinion=None):
         asked.append(symbol)
         assert key.value == "e-key"
         if fails:
@@ -820,3 +820,90 @@ def test_the_brokers_cent_rounding_on_a_cheap_stock_is_not_a_corporate_action(tm
     else:
         with pytest.raises(UnledgeredActionError, match="between 2026-07-16 and 2026-07-17"):
             check()
+
+
+class _AdjustedKis:
+    """KIS answering its adjusted daily closes, or failing to."""
+
+    def __init__(self, closes: dict, traded: dict | None = None, *, fails: bool = False) -> None:
+        self.closes, self.traded, self.fails = closes, traded or {}, fails
+        self.asked: list[tuple] = []
+        self.closed = False
+
+    async def initialize(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        self.closed = True
+
+    async def fetch_daily_history(self, symbol, *, since, adjusted):
+        self.asked.append((symbol, since, adjusted))
+        if self.fails:
+            raise RuntimeError("EGW00201")
+        closes = self.closes if adjusted else self.traded
+        return [{"date": day, "close": close} for day, close in closes.items() if day >= since]
+
+
+def test_kis_is_asked_from_the_disputed_session_and_sides_with_a_rebuild_it_matches(
+    tmp_path,
+) -> None:
+    """EODHD left out the 11/02 distribution; KIS's adjusted closes (MODP=1) took it."""
+
+    import pandas as pd
+
+    from ohlryn.application.reference.broker import kis_second_opinion
+
+    days = pd.to_datetime(["2026-10-29", "2026-10-30", "2026-11-02", "2026-11-03"], utc=True)
+    rebuilt = pd.Series([103.82, 103.87, 103.71, 103.72], index=days)
+    eodhd = pd.Series([104.22, 104.27, 103.71, 103.72], index=days)
+    traded = eodhd
+    agreeing = _AdjustedKis(
+        dict(zip(days, rebuilt, strict=True)), dict(zip(days, traded, strict=True))
+    )
+    failing = _AdjustedKis({}, fails=True)
+
+    def asked(client):
+        return kis_second_opinion({}, config_root=tmp_path, client_factory=lambda *_a, **_k: client)
+
+    assert asked(agreeing)("LQD", traded, rebuilt, eodhd) == "KIS"
+    since = days[0].to_pydatetime()
+    assert agreeing.asked == [("LQD", since, False), ("LQD", since, True)] and agreeing.closed
+    # A KIS that cannot be read settles nothing: the read stays refused.
+    assert asked(failing)("LQD", traded, rebuilt, eodhd) is None
+
+
+def test_a_kis_bots_vendor_refresh_asks_kis_and_keeps_what_it_settled(tmp_path, monkeypatch):
+    """EODHD's column disagrees with the ledger; KIS settles it and the refresh goes on."""
+
+    from dataclasses import replace
+
+    from ohlryn.acquisition.eodhd import SOURCES_DISAGREE
+    from ohlryn.application import config_data
+    from ohlryn.application.reference import producer
+
+    _vendor(tmp_path, monkeypatch)
+    answered = config_data._preparer("eodhd")
+    asked_kis: list[str] = []
+
+    def kis_opinion(document, *, config_root):
+        def opinion(symbol, traded, rebuilt, vendor):
+            asked_kis.append(symbol)
+            return "KIS"
+
+        return opinion
+
+    def disagreeing(symbol, *, second_opinion=None, **options):
+        update = answered(symbol, **options)
+        sided = second_opinion(symbol, None, None, None)
+        note = f"{SOURCES_DISAGREE}: EODHD's adjusted close differs; {sided} sides with the rebuild"
+        return replace(update, notes=(note,))
+
+    monkeypatch.setattr(config_data, "_preparer", lambda source: disagreeing)
+    monkeypatch.setattr(producer, "_BROKER_OPINIONS", {"kis": kis_opinion})
+
+    succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), _layered_bot())
+
+    assert succeeded, stem.with_suffix(".failure.json").read_text()
+    assert asked_kis == ["SPY"]
+    (settled,) = json.loads(stem.with_suffix(".vendor.json").read_text())["disagreements"]
+    assert "KIS sides with the rebuild" in settled

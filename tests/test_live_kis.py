@@ -1954,16 +1954,17 @@ async def test_a_tick_does_not_sleep_off_the_venues_own_throttle() -> None:
 async def test_minting_a_token_spends_a_slot_of_the_same_budget() -> None:
     connector, fake = await initialized_client(account_session(), environment=KisEnvironment.DEMO)
     connector._auth.invalidate_access_token()
-    # A paper account gets two calls a second. Spend one, so the mint takes
-    # the last slot and the read it was for has none.
-    await connector.rate_limiter.acquire()
+    # Spend all but one slot, so the mint takes the last and the read it was
+    # for has none. (A paper bot keeps one a second, so nothing is spent here.)
+    for _ in range(connector.rate_limiter.max_calls - 1):
+        await connector.rate_limiter.acquire()
 
     with pytest.raises(KisRateLimited):
         await connector.get_positions(retry_rate_limit=False)
 
-    # Refused before the account was touched at all. Asserting only that it
-    # raised would pass just as well with the mint unmetered — the read would
-    # simply have run out one request later.
+    # The mint went out and the account was never touched. An unmetered mint
+    # would have left the last slot to the read, which would then have run.
+    assert fake.paths.count("/oauth2/tokenP") == 1
     assert fake.paths.count(BALANCE) == 0
 
 
@@ -1981,8 +1982,9 @@ async def test_a_paper_account_meters_at_the_slower_published_rate() -> None:
     demo, _ = client(environment=KisEnvironment.DEMO)
 
     # 20 a second live, 2 a second on paper. One number for both would spend a
-    # paper account's whole budget in the first read of every tick.
-    assert (real.rate_limiter.max_calls, demo.rate_limiter.max_calls) == (19, 2)
+    # paper account's whole budget in the first read of every tick. The bot
+    # leaves a slice (2 live, 1 paper) to a reference refresh on the same key.
+    assert (real.rate_limiter.max_calls, demo.rate_limiter.max_calls) == (17, 1)
 
 
 async def test_an_expired_token_is_reminted_once_and_the_read_completes() -> None:

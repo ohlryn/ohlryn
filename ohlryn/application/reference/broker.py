@@ -14,6 +14,7 @@ complete enough to publish a reference from.
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
@@ -37,11 +38,14 @@ from ohlryn.acquisition.equity import (
 from ohlryn.acquisition.equity_sources import DAILY_PUBLICATION_GRACE as _SHARED_GRACE
 from ohlryn.data.equity_store import DataSources, bar_date_bounds, latest_versions, source_file
 
+logger = logging.getLogger("ohlryn.reference")
+
 #: The layer a broker's own history is kept in once a run names its sources.
 BROKER_LAYER: Final = "kis"
 
-#: The share of an account's per-second budget a refresh takes. The bot
-#: sharing the key keeps the rest (19 a second on a live account).
+#: The share of an account's per-second budget a refresh asks for. The KIS
+#: connector holds it to the slice it sets aside for a process sharing the
+#: bot's key (2 live, 1 paper), and the bot's own connector keeps the rest.
 REFERENCE_CALLS_PER_SECOND: Final = 2
 #: How long after a session closes its daily bar is expected to be published.
 #: Before then the previous session is the newest one owed.
@@ -463,6 +467,72 @@ def refresh_broker_history(
     return asyncio.run(run())
 
 
+def kis_second_opinion(
+    document: Mapping[str, Any],
+    *,
+    config_root: Path,
+    client_factory: Callable[..., Any] | None = None,
+) -> Callable[[str, pd.Series, pd.Series, pd.Series], str | None]:
+    """KIS's own adjustment (``MODP=1`` over ``MODP=0``) as a word on a disputed rebuild.
+
+    Read from the earliest disputed session on, only when asked, with the
+    bot's keys and the reference's slice of their budget
+    (:data:`REFERENCE_CALLS_PER_SECOND`) -- the same slice the broker's own
+    refresh reads with after it. A client is built per check, but the slice's
+    record of calls is the key's, so checks in a row and the refresh after them
+    share one second's budget rather than each starting a fresh one. A read that fails,
+    leaves a session out or states one as nothing settles nothing: the
+    refresh then stays refused, as it was.
+    """
+
+    from ohlryn.acquisition.eodhd import DEFAULT_TOLERANCE, VENDOR_ADJUSTED_ROUNDING
+    from ohlryn.acquisition.equity_sources import confirms_rebuild, disputed_days
+
+    def opinion(
+        symbol: str, traded: pd.Series, rebuilt: pd.Series, vendor: pd.Series
+    ) -> str | None:
+        disputed = disputed_days(
+            rebuilt, vendor, tolerance=DEFAULT_TOLERANCE, rounding=VENDOR_ADJUSTED_ROUNDING
+        )
+        if not len(disputed):
+            return None
+        since = pd.Timestamp(min(disputed)).to_pydatetime()
+        client = (client_factory or kis_client)(document, config_root=config_root)
+
+        async def read() -> tuple[list[Mapping[str, Any]], list[Mapping[str, Any]]]:
+            await client.initialize()
+            try:
+                plain = await client.fetch_daily_history(symbol, since=since, adjusted=False)
+                adjusted = await client.fetch_daily_history(symbol, since=since, adjusted=True)
+                return plain, adjusted
+            finally:
+                await client.close()
+
+        try:
+            plain, adjusted = asyncio.run(read())
+        except Exception as exc:  # no word is a refusal, said in the journal
+            logger.warning("KIS could not be asked about %s's adjustment: %s", symbol, exc)
+            return None
+
+        def closes(bars: Sequence[Mapping[str, Any]]) -> pd.Series:
+            return pd.Series(
+                {pd.Timestamp(bar["date"]): float(bar["close"]) for bar in bars}, dtype="float64"
+            )
+
+        factor = closes(adjusted) / closes(plain)
+        agrees = confirms_rebuild(
+            rebuilt,
+            vendor,
+            traded,
+            factor,
+            tolerance=DEFAULT_TOLERANCE,
+            rounding=VENDOR_ADJUSTED_ROUNDING,
+        )
+        return "KIS" if agrees else None
+
+    return opinion
+
+
 __all__ = [
     "BROKER_LAYER",
     "DAILY_PUBLICATION_GRACE",
@@ -475,6 +545,7 @@ __all__ = [
     "UnledgeredActionError",
     "main_boundary",
     "sessions_after",
+    "kis_second_opinion",
     "refresh_broker_history",
     "refresh_history",
 ]
