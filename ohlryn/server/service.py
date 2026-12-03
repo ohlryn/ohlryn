@@ -105,6 +105,8 @@ class ApiService:
         opened.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             opened.bind((self._host, self._port))
+            # Linux allows a second SO_REUSEADDR bind until the first socket listens.
+            opened.listen()
         except OSError as refused:
             opened.close()
             raise LiveApplicationError(

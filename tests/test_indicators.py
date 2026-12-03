@@ -223,6 +223,12 @@ PUBLIC_SIGNATURES = {
 BEHAVIOR_FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures" / "indicators-golden.json").read_text()
 )
+# These four arrays match the recorded digests, but their last bits vary by
+# platform. Compare all elements before checking the snapshot's original digest.
+with np.load(Path(__file__).parent / "fixtures" / "numeric-golden-arrays.npz") as golden:
+    INDICATOR_VALUES = {
+        name: golden[name] for name in ("ad", "chaikin_oscillator", "pvt", "linreg_angle")
+    }
 
 
 def _ohlcv(size: int = 600) -> pd.DataFrame:
@@ -249,9 +255,14 @@ def _row(result: pd.Series | pd.DataFrame, position: int) -> np.ndarray:
     return np.asarray([result.iloc[position]], dtype=float)
 
 
-def _output_contract(result: pd.Series | pd.DataFrame) -> dict[str, object]:
+def _output_contract(
+    result: pd.Series | pd.DataFrame, *, reference: np.ndarray | None = None
+) -> dict[str, object]:
     frame = result.to_frame() if isinstance(result, pd.Series) else result
     values = frame.to_numpy(dtype=float, na_value=np.nan)
+    if reference is not None:
+        np.testing.assert_allclose(values, reference, rtol=1e-12, atol=1e-8)
+        values = reference
     normalized = [
         [
             None
@@ -322,7 +333,10 @@ def test_public_indicator_matches_behavior_contract(name: str) -> None:
     pd.testing.assert_frame_equal(dataframe, original)
     assert isinstance(result, (pd.Series, pd.DataFrame))
     pd.testing.assert_index_equal(result.index, dataframe.index)
-    assert _output_contract(result) == BEHAVIOR_FIXTURE["contracts"][name]
+    assert (
+        _output_contract(result, reference=INDICATOR_VALUES.get(name))
+        == BEHAVIOR_FIXTURE["contracts"][name]
+    )
 
 
 @pytest.mark.parametrize("name", PUBLIC_SIGNATURES)

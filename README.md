@@ -363,4 +363,4 @@ sources, and non-source local loaders fail before callbacks or artifacts.
 
 - [Contributing](https://github.com/ohlryn/ohlryn/blob/main/CONTRIBUTING.md) and [contributor agreement](https://github.com/ohlryn/ohlryn/blob/main/CLA.md)
 - [Reporting security issues](https://github.com/ohlryn/ohlryn/blob/main/SECURITY.md) and [code of conduct](https://github.com/ohlryn/ohlryn/blob/main/CODE_OF_CONDUCT.md)
-- [Third-party notices](https://github.com/ohlryn/ohlryn/blob/main/NOTICE) and [release policy](https://github.com/ohlryn/ohlryn/blob/main/docs/releasing.md)
+- [Third-party notices](https://github.com/ohlryn/ohlryn/blob/main/NOTICE), [changelog](https://github.com/ohlryn/ohlryn/blob/main/CHANGELOG.md), and [release policy](https://github.com/ohlryn/ohlryn/blob/main/docs/releasing.md)

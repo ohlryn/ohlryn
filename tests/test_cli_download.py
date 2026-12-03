@@ -624,13 +624,13 @@ def test_download_config_reads_spot_perp_and_their_required_timeframes(tmp_path,
     path.write_text(json.dumps(document))
     recorded, _ = calls
     assert main(["download", "--config", str(path), "--data", str(tmp_path / "data")]) == 0
-    assert [(c["pair"], c["timeframe"]) for c in recorded] == [
+    assert sorted((c["pair"], c["timeframe"]) for c in recorded) == [
         ("BTC/USDT", "1d"),
         ("ETH/USDT:USDT", "1h"),
         ("ETH/USDT:USDT", "4h"),
     ]
-    assert recorded[0]["start"] == datetime(2025, 3, 1, tzinfo=UTC)
-    assert recorded[0]["end"] == datetime(2025, 4, 1, tzinfo=UTC)
+    assert all(call["start"] == datetime(2025, 3, 1, tzinfo=UTC) for call in recorded)
+    assert all(call["end"] == datetime(2025, 4, 1, tzinfo=UTC) for call in recorded)
 
 
 def test_download_config_reads_the_candles_session_candles_are_built_from(tmp_path, calls):
@@ -654,10 +654,10 @@ def test_download_config_reads_the_candles_session_candles_are_built_from(tmp_pa
     path.write_text(json.dumps(document))
     recorded, _ = calls
     assert main(["download", "--config", str(path), "--data", str(tmp_path / "data")]) == 0
-    assert [(c["pair"], c["timeframe"]) for c in recorded] == [
+    assert sorted((c["pair"], c["timeframe"]) for c in recorded) == [
         ("ETH/USDT:USDT", "1d"),
-        ("ETH/USDT:USDT", "4h"),
         ("ETH/USDT:USDT", "30m"),
+        ("ETH/USDT:USDT", "4h"),
     ]
 
 

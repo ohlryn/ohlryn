@@ -222,7 +222,27 @@ def test_the_loop_still_decides_exactly_what_it_used_to(name: str) -> None:
     Only the cost of getting there moved. The fixture records both.
     """
     golden = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    assert observed(run_scenario(name)) == golden["scenarios"][name]
+    expected = golden["scenarios"][name]
+    actual = run_scenario(name)
+    # libm can differ in the last bits of the synthetic OHLC and resulting cash flows.
+    expected_dates, expected_equity = zip(*expected["equity"], strict=True)
+    assert [str(day) for day in actual.equity_curve["date"]] == list(expected_dates)
+    assert actual.equity_curve["equity"].tolist() == pytest.approx(
+        list(map(float, expected_equity)), rel=1e-12, abs=1e-9
+    )
+    for record, snapshot in zip(
+        observed(actual)["rebalances"], expected["rebalances"], strict=True
+    ):
+        for key in ("portfolio_value", "commission"):
+            assert float(record.pop(key)) == pytest.approx(
+                float(snapshot.pop(key)), rel=1e-12, abs=1e-9
+            )
+        assert record == snapshot
+    assert actual.final_weights == pytest.approx(
+        {symbol: float(weight) for symbol, weight in expected["final_weights"].items()},
+        rel=1e-12,
+        abs=1e-12,
+    )
 
 
 @pytest.mark.parametrize("name", sorted(golden_scenarios()))

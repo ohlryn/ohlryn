@@ -21,6 +21,8 @@ from pathlib import Path
 
 import pytest
 
+from ohlryn import __version__
+
 _REPOSITORY = Path(__file__).parents[1]
 _GUIDE = _REPOSITORY / "docs" / "guide"
 _EXAMPLE = _REPOSITORY / "examples" / "live-walkthrough"
@@ -54,7 +56,9 @@ def test_the_doctor_output_the_chapter_shows_is_the_one_it_prints(
 
     for page in _PAGES:
         documented = next(block for block in _blocks(page) if block.startswith("Ohlryn ")).strip()
-        assert documented == printed, f"{page.name}: 문서의 doctor 출력이 실제와 다르다"
+        assert documented.replace("Ohlryn <version>", f"Ohlryn {__version__}", 1) == printed, (
+            f"{page.name}: 문서의 doctor 출력이 실제와 다르다"
+        )
 
 
 def test_the_run_the_chapter_shows_runs_and_stops_where_it_says(

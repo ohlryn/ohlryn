@@ -6,7 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from _example_artifact import assert_example_artifact
 
+from ohlryn import __version__
 from ohlryn.application.root import OHLRYN_ROOT_ENV
 from ohlryn.cli import DEPLOY_ENV, build_parser, main
 
@@ -455,12 +457,7 @@ def test_backtest_publishes_the_committed_example(example: str, tmp_path: Path, 
     assert exit_code == 0
     assert f"run_id: {run_id}" in capsys.readouterr().out
 
-    published = tmp_path / run_id
-    expected = root / "expected"
-    assert (published / "manifest.json").read_bytes() == (expected / "manifest.json").read_bytes()
-    for dataset in ("trades", "equity", "orders", "costs", "liquidations"):
-        name = f"{dataset}.parquet"
-        assert (published / "data" / name).read_bytes() == (expected / "data" / name).read_bytes()
+    assert_example_artifact(tmp_path / run_id, root / "expected", engine_version=__version__)
 
 
 def test_backtest_reads_the_machine_root_data_not_the_config_checkout(

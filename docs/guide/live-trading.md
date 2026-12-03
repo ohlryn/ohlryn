@@ -76,7 +76,7 @@ ohlryn live doctor --config examples/live-walkthrough/bot.jsonc
 ```
 
 ```
-Ohlryn 0.0.1a0
+Ohlryn <version>
 config: examples/live-walkthrough/bot.jsonc
 venue: demo futures one-way
   credential api_key_env: $OHLRYN_DEMO_API_KEY resolved

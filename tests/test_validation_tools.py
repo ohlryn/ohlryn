@@ -22,13 +22,7 @@ GOLDEN = json.loads((Path(__file__).parent / "fixtures" / "validation-golden.jso
 
 
 def _normalize(values: np.ndarray) -> list:
-    """Round to the repository's golden-fixture precision before comparing.
-
-    Eight decimals is roughly twelve significant digits at the magnitudes these
-    fixtures use — far tighter than any behavioral regression and still loose
-    enough that a numpy or pandas upgrade cannot fail parity on a last-bit
-    difference. `tests/fixtures/indicators-golden.json` is compared the same way.
-    """
+    """Encode numbers at the precision of the committed golden digests."""
 
     rounded = np.round(np.asarray(values, dtype=float), 8)
     return [
@@ -124,8 +118,15 @@ def test_monte_carlo_reproduces_the_legacy_numbers_for_the_same_seed(case: dict)
         "profit_factor": _scalar(result.original.profit_factor),
         "trade_count": result.original.trade_count,
     } == case["original"]
+    curves = result.shuffle.equity_curves
+    if case["label"] == "baseline":
+        # A rounding boundary in the historical digest makes last-bit differences visible.
+        with np.load(Path(__file__).parent / "fixtures" / "numeric-golden-arrays.npz") as golden:
+            reference = golden["monte_carlo_baseline"]
+        np.testing.assert_allclose(curves, reference, rtol=1e-12, atol=1e-8)
+        curves = reference
     assert {
-        "equity_curves_digest": _digest(result.shuffle.equity_curves),
+        "equity_curves_digest": _digest(curves),
         "mdd_distribution_digest": _digest(result.shuffle.mdd_distribution),
         "final_equity_digest": _digest(result.shuffle.final_equity),
     } == case["shuffle"]

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.27", "hatch-vcs>=0.5"]
 build-backend = "hatchling.build"
 
 [project]
@@ -125,13 +125,20 @@ Homepage = "https://github.com/ohlryn/ohlryn"
 Repository = "https://github.com/ohlryn/ohlryn"
 Documentation = "https://github.com/ohlryn/ohlryn/tree/main/docs"
 Issues = "https://github.com/ohlryn/ohlryn/issues"
-Changelog = "https://github.com/ohlryn/ohlryn/releases"
+Changelog = "https://github.com/ohlryn/ohlryn/blob/main/CHANGELOG.md"
 
 [project.scripts]
 ohlryn = "ohlryn.cli:main"
 
 [tool.hatch.version]
-path = "ohlryn/__init__.py"
+source = "vcs"
+fallback-version = "0.0.0.dev0"
+
+[tool.hatch.version.raw-options]
+git_describe_command = "git describe --dirty --tags --long --match 'v[0-9]*'"
+
+[tool.uv]
+cache-keys = [{ file = "pyproject.toml" }, { git = { commit = true, tags = true } }]
 
 [tool.hatch.build.targets.wheel]
 # The repository ignores generated strategy_configs directories; these two
@@ -139,7 +146,7 @@ path = "ohlryn/__init__.py"
 artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
 
 [tool.hatch.build.targets.sdist]
-include = ["/ohlryn", "/README.md", "/pyproject.toml", "/LICENSE", "/CLA.md", "/NOTICE", "/LICENSES"]
+include = ["/ohlryn", "/README.md", "/CHANGELOG.md", "/pyproject.toml", "/LICENSE", "/CLA.md", "/NOTICE", "/LICENSES"]
 artifacts = ["/ohlryn/templates/deploy_starter/configs/*.json"]
 
 [tool.ruff]

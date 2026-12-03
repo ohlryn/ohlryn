@@ -48,7 +48,7 @@ _SUBMISSION_FIXTURES = json.loads(
 
 
 async def test_binance_observation_tif_does_not_become_a_bybit_submission_option() -> None:
-    client, session = client_with()
+    client, session = order_client_with()
 
     with pytest.raises(OrderNotSent, match="GTE_GTC"):
         await client.create_order(

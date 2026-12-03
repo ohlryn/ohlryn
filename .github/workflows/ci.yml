@@ -21,8 +21,6 @@ jobs:
       fail-fast: false
       matrix:
         python: ['3.12', '3.13']
-    env:
-      UV_PYTHON: ${{ matrix.python }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -30,8 +28,14 @@ jobs:
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           version: '0.12.18'
+      - name: Make Python 3.12 available to capsule tests
+        # Capsule subprocesses discard UV_* variables and discover Python on PATH.
+        run: |
+          uv python install 3.12
+          python312="$(uv python find --managed-python 3.12)"
+          dirname "$python312" >> "$GITHUB_PATH"
       - uses: ./.github/actions/install-gitleaks
-      - run: uv sync --locked --all-extras --group dev
+      - run: uv sync --python "${{ matrix.python }}" --locked --all-extras --group dev
       - name: Ruff
         run: |
           uvx ruff@0.14.14 check .

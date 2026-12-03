@@ -517,10 +517,14 @@ def test_bars_longer_than_a_day_are_refused(tmp_path: Path, timeframe: str) -> N
 
 
 def test_a_start_without_a_timeframe_is_refused(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from ohlryn.application import equity_download
 
+    def unexpected_key_lookup(_source: str) -> None:
+        pytest.fail("invalid download options must be rejected before looking up credentials")
+
+    monkeypatch.setattr(equity_download, "resolve_source_key", unexpected_key_lookup)
     args = argparse.Namespace(
         source="massive",
         pair=["SPY"],

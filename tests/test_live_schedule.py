@@ -192,24 +192,31 @@ async def test_with_nobody_serving_a_waiting_caller_is_answered_at_once() -> Non
 async def test_shutdown_fails_whoever_is_still_waiting() -> None:
     scheduler, _ = _scheduler()
     stopping = asyncio.Event()
-    serving = asyncio.create_task(scheduler.serve(stopping))
-    await asyncio.sleep(0)
+    running = asyncio.Event()
+    release = asyncio.Event()
+    submitting = asyncio.Event()
 
     async def slow(now, payloads):
-        await asyncio.sleep(10)
+        running.set()
+        await release.wait()
+
+    async def submit():
+        submitting.set()
+        await scheduler.run_now("op", _recorder([], "op"), priority=Priority.EVENT, label="op")
 
     scheduler.post("slow", slow, priority=Priority.PROTECT, label="slow")
-    waiting = asyncio.create_task(
-        scheduler.run_now("op", _recorder([], "op"), priority=Priority.EVENT, label="op")
-    )
-    await asyncio.sleep(0.01)
-    scheduler.shutdown()
-    stopping.set()
-
-    with pytest.raises(RuntimeError, match="stopped"):
-        await waiting
-    serving.cancel()
-    with pytest.raises(asyncio.CancelledError):
+    serving = asyncio.create_task(scheduler.serve(stopping))
+    try:
+        await running.wait()
+        waiting = asyncio.create_task(submit())
+        # submit queues the work before yielding at run_now's pending future.
+        await submitting.wait()
+        scheduler.shutdown()
+        with pytest.raises(RuntimeError, match="stopped"):
+            await waiting
+    finally:
+        stopping.set()
+        release.set()
         await serving
 
 

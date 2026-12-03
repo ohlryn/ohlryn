@@ -5,7 +5,9 @@ from importlib.metadata import EntryPoint
 from pathlib import Path
 
 import pytest
+from _example_artifact import assert_example_artifact
 
+from ohlryn import __version__
 from ohlryn.backtest import ArtifactReader
 from ohlryn.cli import main
 
@@ -34,11 +36,9 @@ def test_explicit_python_preserves_the_committed_artifact(tmp_path, capsys):
         )
         == 0
     )
-    for expected in (EXAMPLE / "expected").rglob("*"):
-        if expected.is_file():
-            assert (
-                tmp_path / "example-run" / expected.relative_to(EXAMPLE / "expected")
-            ).read_bytes() == expected.read_bytes()
+    assert_example_artifact(
+        tmp_path / "example-run", EXAMPLE / "expected", engine_version=__version__
+    )
     assert "trades:" in capsys.readouterr().out
 
 

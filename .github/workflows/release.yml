@@ -24,9 +24,16 @@ jobs:
         with:
           version: '0.12.18'
           enable-cache: false
-      - name: Check that the tag matches the package version
-        run: version=$(uv run --no-project python -c 'from ohlryn import __version__; print(__version__)') && test "${GITHUB_REF_NAME#v}" = "$version"
       - run: uv build
+      - name: Check that the distributions match the release tag
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          wheels=(dist/*.whl)
+          if [[ ! -f "dist/ohlryn-$version.tar.gz" || ${#wheels[@]} != 1 ||
+                ! -f "${wheels[0]}" || "${wheels[0]}" != "dist/ohlryn-$version-"*.whl ]]; then
+            echo "::error::Expected an Ohlryn sdist and wheel for tag $GITHUB_REF_NAME"
+            exit 1
+          fi
       - uses: ./.github/actions/install-gitleaks
       - name: Scan sdist and wheel before uploading
         env:

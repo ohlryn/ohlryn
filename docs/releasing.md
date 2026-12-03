@@ -1,27 +1,30 @@
 # Releases
 
-Ohlryn releases follow [PEP 440](https://peps.python.org/pep-0440/). The first
-public version is planned as `0.1.0a1`, rehearsed on TestPyPI before PyPI.
-Pin live bot installs to an exact version, for example `ohlryn==0.1.0a1`.
+## Python versioning policy
 
-## Two version numbers
+Ohlryn uses [PEP 440](https://peps.python.org/pep-0440/) versions. Before
+1.0, releases follow `0.MINOR.PATCH`. A MINOR release may introduce breaking
+changes. A PATCH release contains bug fixes and preserves compatibility.
 
-Each package moves its own version, only for its own reason.
+- The first public alpha is `0.1.0a1`. Prereleases progress through alpha
+  (`aN`), beta (`bN`), and release candidate (`rcN`) as needed before the
+  final release, for example `0.1.0` after feedback on the alpha.
+- Announce a breaking change in the changelog and affected documentation at
+  least one MINOR release before removing the old behavior. Include the
+  migration path.
+- Release 1.0 when the public CLI (`doctor`, `init`, `backtest`), strategy
+  interface, and configuration format are stable enough to support as public
+  compatibility contracts.
 
-| Number | Declared in | Raised when |
-| --- | --- | --- |
-| `ohlryn` version (PEP 440) | `ohlryn/__init__.py` `__version__` | every release; the tag is named after it |
-| `ohlryn-engine` version (SemVer) | `crates/ohlryn-engine/Cargo.toml` `version` | the crate's public Rust API changes, by SemVer rules |
+The Git release tag is the source of the Python version. For example, a build
+from `v0.1.0a1` has distribution version `0.1.0a1`. Untagged builds get a
+development version. The installed distribution metadata supplies both
+`ohlryn.__version__` and `ohlryn --version`.
 
-The two are not kept equal, and neither decides whether a Rust provider may
-run: see [Rust providers and Ohlryn changes](#rust-providers-and-ohlryn-changes).
-
-The `ohlryn` version is also the `engine_version` every run manifest records,
-and the live order gate requires a strategy's verified run to carry the
-running Ohlryn's `engine_version`. Before deploying a release with a new
-`ohlryn` version, verify each live strategy again with that release (build its
-candidate again). The committed example artifacts record it too, and the tests
-that compare them fail until they are rewritten in the same change.
+The Rust crate `ohlryn-engine` follows SemVer for its public Rust API. Its
+version is declared in `crates/ohlryn-engine/Cargo.toml`. See
+[Rust providers and Ohlryn changes](#rust-providers-and-ohlryn-changes) for
+provider compatibility.
 
 ## Rust providers and Ohlryn changes
 
@@ -58,18 +61,36 @@ following on the public `ohlryn/ohlryn` repository:
 - Enable [private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
   so the reporting form in the security policy is available.
 
-1. Update `ohlryn/__init__.py` on a branch. Hatch uses it for the package
-   metadata. Update the crate version when its public API changes.
-2. Rewrite the committed example artifacts and the documented `ohlryn doctor`
-   output that print the version, and run the full suite and `cargo test`.
-3. Tag the release commit with `v` followed by the Ohlryn version. Pushing the
-   tag builds the sdist and wheel and scans both before making them available
-   to the publishing jobs. A tag and an uploaded release filename are permanent.
-4. Approve the `testpypi` deployment and verify the release from TestPyPI.
-   Approve the `pypi` deployment after that rehearsal passes. Both deployments
-   use the same checked distributions.
-5. Before deploying the release to live bots, verify each live strategy again
-   as described above.
+Cut releases manually as needed.
+
+1. Prepare the [changelog](https://github.com/ohlryn/ohlryn/blob/main/CHANGELOG.md) on a branch. Move the release's
+   changes into a version heading and add the release date. Run the Python
+   test suite and `cargo test`.
+2. Once the release changes are on `main`, create an annotated tag at the
+   reviewed release commit. Build and inspect the distributions before pushing
+   the tag. For the first alpha, run these commands from that commit:
+
+   ```bash
+   git tag -a v0.1.0a1 -m "Ohlryn 0.1.0a1"
+   uv build
+   git push origin refs/tags/v0.1.0a1
+   ```
+
+3. The tag push runs `release.yml`, which checks the sdist and wheel versions
+   against the tag and scans both files. Approve the `testpypi` deployment and
+   verify installation from TestPyPI. Approve the `pypi` deployment after the
+   rehearsal passes. Both jobs use Trusted Publishing and upload the same
+   checked files. Treat published tags and distribution filenames as permanent.
+
+## Updating live bots
+
+Pin the engine to an exact PyPI version, for example `ohlryn==0.1.0a1`.
+Open a PR in each bot's repository to change the pin and update its lockfile.
+
+The Python distribution version is recorded as `engine_version` in run
+manifests. The live order gate requires a strategy's verified run to use the
+same engine version as the running bot. Rebuild and verify each strategy's
+candidate with the new pin before deploying the bot update.
 
 ## Building a Rust provider
 

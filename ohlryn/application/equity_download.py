@@ -103,14 +103,6 @@ def run_equity_download(args: argparse.Namespace) -> int:
                 file=sys.stderr,
             )
             return 2
-    try:
-        data_dir = args.data if args.data is not None else resolve_ohlryn_root("local").data
-        key = resolve_source_key(args.source)
-    except (AcquisitionError, OhlrynRootError) as exc:
-        print(f"download error: {exc}", file=sys.stderr)
-        return 2
-    print(f"{args.source}: {len(symbols)} symbols into {data_dir} (key from {key.origin})")
-    request = EquityRequest(args.source, tuple(symbols), Path(data_dir), bool(args.full))
     options: dict[str, Any] = {}
     if bars_vendor and getattr(args, "start", None) and not getattr(args, "timeframe", None):
         print(
@@ -127,6 +119,14 @@ def run_equity_download(args: argparse.Namespace) -> int:
         except ValueError as exc:
             print(f"download error: {exc}", file=sys.stderr)
             return 2
+    try:
+        data_dir = args.data if args.data is not None else resolve_ohlryn_root("local").data
+        key = resolve_source_key(args.source)
+    except (AcquisitionError, OhlrynRootError) as exc:
+        print(f"download error: {exc}", file=sys.stderr)
+        return 2
+    print(f"{args.source}: {len(symbols)} symbols into {data_dir} (key from {key.origin})")
+    request = EquityRequest(args.source, tuple(symbols), Path(data_dir), bool(args.full))
     built, failed = prepare_symbols(request, key=key, **options)
     written = 0
     for update in built:

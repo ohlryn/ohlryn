@@ -38,7 +38,7 @@ from _golden_strategies import (
     _ShortStrategy,
 )
 
-from ohlryn.backtest import MarginSpec
+from ohlryn.backtest import MarginSpec, RunManifest
 from ohlryn.backtest.engine import publish_engine_run
 from ohlryn.backtest.engine.market import MarketType
 
@@ -274,7 +274,11 @@ def _digest_files(files) -> str:
 
 
 @pytest.mark.parametrize("case_name", sorted(_CASES))
-def test_the_published_artifact_bytes_stay_golden(case_name: str, tmp_path: Path) -> None:
+def test_the_published_artifact_bytes_stay_golden(
+    case_name: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Keep the fixture's provenance stable across Git tags and checkout versions.
+    monkeypatch.setattr(RunManifest, "engine_version", "0.0.1a0")
     published = _publish_case(_CASES[case_name], tmp_path)
 
     assert artifact_digest(published.artifact) == _EXPECTED_DIGESTS[case_name]

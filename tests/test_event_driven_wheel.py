@@ -12,10 +12,12 @@ import shutil
 import subprocess
 import venv
 import zipfile
+from email.parser import BytesParser
 from pathlib import Path
 
 import pandas as pd
 import pytest
+from _example_artifact import assert_example_artifact
 
 
 # Building the wheel fetches the build backend from the public index.
@@ -35,9 +37,9 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
     wheel = next(wheel_dir.glob("ohlryn-*.whl"))
     with zipfile.ZipFile(wheel) as archive:
         metadata_name = next(name for name in archive.namelist() if name.endswith("METADATA"))
-        metadata = archive.read(metadata_name).decode("utf-8")
-    assert "Requires-Dist: pandas!=3.0.4,<4,>=3" in metadata
-    assert "Requires-Dist: pyarrow<22,>=21" in metadata
+        metadata = BytesParser().parsebytes(archive.read(metadata_name))
+    assert "pandas!=3.0.4,<4,>=3" in metadata.get_all("Requires-Dist")
+    assert "pyarrow<22,>=21" in metadata.get_all("Requires-Dist")
     assert pd.__version__.startswith("3.")
 
     environment_root = tmp_path / "venv"
@@ -100,10 +102,9 @@ def test_wheel_declares_dataframe_dependency_and_external_cwd_preserves_identity
         text=True,
     )
     assert probe.returncode == 0, probe.stderr
-    for expected in (fixture / "expected").rglob("*"):
-        if expected.is_file():
-            relative_path = expected.relative_to(fixture / "expected")
-            assert (output / "example-run" / relative_path).read_bytes() == expected.read_bytes()
+    assert_example_artifact(
+        output / "example-run", fixture / "expected", engine_version=metadata["Version"]
+    )
 
     identity = subprocess.run(
         [
