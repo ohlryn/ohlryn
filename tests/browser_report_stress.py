@@ -2,6 +2,7 @@
 
 --url reuses an already opened report. --artifact/--data are read-only inputs;
 local receipts/screenshots are written to --evidence-dir, never to the artifact.
+--pair and --strategy select a chart with enough history for sustained paging.
 """
 
 from __future__ import annotations
@@ -125,7 +126,7 @@ def subplot_check(playwright, chromium, evidence):
                 browser.close()
 
 
-def stress(playwright, url, chromium, evidence, steps):
+def stress(playwright, url, chromium, evidence, steps, *, pair, strategy):
     def get(route, query=None):
         with urlopen(
             url + "api/" + route + ("?" + urlencode(query) if query else ""), timeout=600
@@ -134,10 +135,10 @@ def stress(playwright, url, chromium, evidence, steps):
             return json.load(response)
 
     manifest = get("manifest")
-    scope = {"pair": "DEMO/USDT", "strategy": "crossover-spot", "limit": "1500"}
+    scope = {"pair": pair, "strategy": strategy, "limit": "1500"}
     assert any(
-        c["pair"] == scope["pair"] and c["strategy"] == "crossover-spot" for c in manifest["pair_strategies"]
-    )
+        c["pair"] == pair and c["strategy"] == strategy for c in manifest["pair_strategies"]
+    ), "pair and strategy must identify a chart in the report"
     # Warm original receipts/analysis before timing repeated pages.
     first = get("candles", scope)
     assert first["data"] and not first["indicator_unavailable"]
@@ -171,8 +172,8 @@ def stress(playwright, url, chromium, evidence, steps):
         page.on("requestfailed", lambda r: pending.discard(r))
         cdp = page.context.new_cdp_session(page)
         cdp.send("Performance.enable")
-        page.goto(url + "?tab=strategy&strategies=crossover-spot")
-        chart = page.get_by_label("DEMO/USDT strategy chart")
+        page.goto(url + "?" + urlencode({"tab": "strategy", "strategies": strategy}))
+        chart = page.get_by_label(f"{pair} strategy chart")
         chart.locator("canvas").first.wait_for(timeout=120000)
 
         def sample(step):
@@ -236,6 +237,8 @@ def run():
     parser.add_argument("--workspace", type=Path)
     parser.add_argument("--url")
     parser.add_argument("--chromium")
+    parser.add_argument("--pair", required=True)
+    parser.add_argument("--strategy", required=True)
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument(
         "--evidence-dir", type=Path, default=Path("/tmp/ohlryn-report-scroll-fixed")
@@ -246,12 +249,28 @@ def run():
     with sync_playwright() as playwright:
         subplot_check(playwright, args.chromium, args.evidence_dir)
         if args.url:
-            stress(playwright, args.url, args.chromium, args.evidence_dir, args.steps)
+            stress(
+                playwright,
+                args.url,
+                args.chromium,
+                args.evidence_dir,
+                args.steps,
+                pair=args.pair,
+                strategy=args.strategy,
+            )
         else:
             with ReportSession(
                 args.artifact, data_dir=args.data, workspace=args.workspace
             ) as session:
-                stress(playwright, session.url, args.chromium, args.evidence_dir, args.steps)
+                stress(
+                    playwright,
+                    session.url,
+                    args.chromium,
+                    args.evidence_dir,
+                    args.steps,
+                    pair=args.pair,
+                    strategy=args.strategy,
+                )
     assert hashes(args.artifact) == before, "viewer changed original artifact"
 
 

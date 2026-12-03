@@ -341,8 +341,6 @@ def test_a_strategy_states_a_fixed_list_a_selector_or_is_refused(
 
 
 def test_a_strategy_override_resolves_before_the_bot_default() -> None:
-    """The override keeps its own policy while the sibling inherits the bot policy."""
-
     path = _LIVE_FIXTURES / "binance-mixed-policy.json"
     document = json.loads(path.read_text(encoding="utf-8"))
 

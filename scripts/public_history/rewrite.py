@@ -40,6 +40,7 @@ from check_public_boundary import (  # noqa: E402
     within_git,
 )
 from replacements import COUNT_FILE, RULE_FILE, NameRewriter, Rules  # noqa: E402
+from short_names import audit_short_names, load_review, path_versions, rule_indexes  # noqa: E402
 
 REVIEWED_CREDENTIALS = Path(__file__).with_name("reviewed-gitleaks-hmac.json")
 LEGACY_MANIFEST = "private-name-hmac-sha256-v1.txt"
@@ -144,7 +145,9 @@ def local_clone(source: Path, mirror: Path) -> None:
     )
 
 
-def excluded_paths(source: Path, q1_base: str, q1_head: str) -> set[bytes]:
+def excluded_paths(
+    source: Path, q1_base: str, q1_head: str, reviewed: tuple[str, ...] = ()
+) -> set[bytes]:
     deleted = git(
         source,
         "diff",
@@ -155,7 +158,7 @@ def excluded_paths(source: Path, q1_base: str, q1_head: str) -> set[bytes]:
         q1_base,
         q1_head,
     ).split(b"\0")[:-1]
-    paths = {*EXCLUDED_ROOTS, *deleted, LEGACY_REVIEWED_PATH}
+    paths = {*EXCLUDED_ROOTS, *deleted, LEGACY_REVIEWED_PATH, *map(os.fsencode, reviewed)}
     changes = git(
         source,
         "log",
@@ -311,7 +314,8 @@ def run(args: argparse.Namespace, scratch: Path, report: dict[str, object]) -> b
     report.update(
         source_head=revision(source, "HEAD"), baseline=baseline, q1_base=start, q1_head=end
     )
-    exclusions = excluded_paths(source, start, end)
+    review = load_review(args.short_name_review)
+    exclusions = excluded_paths(source, start, end, tuple(review["exclude"].values()))
     report["excluded_paths"] = len(exclusions)
     expected = filtered_tree(source, baseline, exclusions)
     config = scratch / "gitleaks.toml"
@@ -321,6 +325,10 @@ def run(args: argparse.Namespace, scratch: Path, report: dict[str, object]) -> b
     local_clone(source, mirror)
     report["stage"] = "replacement rules"
     initial_rules = replacement_rules(args, scratch, source_manifest(source, baseline))
+    short_rules = review["rules"]
+    scoped_paths = {rule["path"] for rule in short_rules if rule["path"] != "*"}
+    initial_rules["short_rules"] = short_rules
+    initial_rules["short_blobs"] = rule_indexes(short_rules, path_versions(source, scoped_paths))
     names = frozenset(initial_rules["names"])
     folded = frozenset(initial_rules["folded_names"])
     key = read_key()
@@ -393,6 +401,9 @@ def run(args: argparse.Namespace, scratch: Path, report: dict[str, object]) -> b
     object_counts["tag_refs"] = tag_refs
     boundary_findings = audit_objects(mirror, metadata, objects, scratch / MANIFEST, names, folded)
     report.update(objects=object_counts, boundary_findings=boundary_findings)
+    report["stage"] = "short-name audit"
+    short_name_audit = audit_short_names(mirror, metadata, objects, review)
+    report["short_name_audit"] = short_name_audit
     report["stage"] = "credential audit"
     credentials, _, reviewed = audit_credentials(
         mirror, metadata, config, key, fixture_review(mapping, reviewed_fixtures_for_run)
@@ -407,6 +418,7 @@ def run(args: argparse.Namespace, scratch: Path, report: dict[str, object]) -> b
             source_refs != rewritten_refs,
             len(source_emails) != object_counts["commit"],
             boundary_findings,
+            any(short_name_audit["findings"].values()),
             credentials,
             git(mirror, "remote"),
         )
@@ -425,6 +437,7 @@ def main() -> int:
     parser.add_argument("--inventory-repo", type=Path, required=True)
     parser.add_argument("--inventory-ref", required=True, help="trusted Q6 inventory-tool revision")
     parser.add_argument("--legacy-inventory-repo", type=Path, required=True)
+    parser.add_argument("--short-name-review", type=Path, help="maintainer's local review JSON")
     parser.add_argument(
         "--output", type=Path, help="new local mirror path, retained only after passing"
     )
@@ -432,8 +445,12 @@ def main() -> int:
         "--print-inventory", action="store_true", help="emit the extended HMAC inventory only"
     )
     args = parser.parse_args()
-    if not args.print_inventory and not (args.source and args.q1_base and args.q1_head):
-        parser.error("source and Q1 endpoints are required for history rehearsal")
+    if not args.print_inventory and not (
+        args.source and args.q1_base and args.q1_head and args.short_name_review
+    ):
+        parser.error(
+            "source, Q1 endpoints and short-name review are required for history rehearsal"
+        )
     args.inventory_repo = args.inventory_repo.resolve()
     args.legacy_inventory_repo = args.legacy_inventory_repo.resolve()
     if args.output is not None:

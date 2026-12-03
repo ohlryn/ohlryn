@@ -8,9 +8,10 @@ import re
 import unicodedata
 from functools import cache, lru_cache
 from pathlib import Path
-from typing import TypedDict
+from typing import NotRequired, TypedDict
 
 from check_public_boundary import TOKEN, canonical_params, fold_name, name_spans
+from short_names import ShortRule
 
 RULE_FILE = "OHLRYN_HISTORY_RULE_FILE"
 COUNT_FILE = "OHLRYN_HISTORY_COUNT_FILE"
@@ -21,6 +22,8 @@ class Rules(TypedDict):
     folded_names: dict[str, str]
     credentials: dict[str, str]
     parameters: list[str]
+    short_rules: NotRequired[list[ShortRule]]
+    short_blobs: NotRequired[dict[str, list[int]]]
 
 
 @cache
@@ -140,7 +143,16 @@ def rewrite_parameters(data: bytes) -> bytes:
     )
 
 
-def rewrite(data: bytes, kind: str) -> bytes:
+@cache
+def short_rules() -> tuple[list[int], list[tuple[re.Pattern[bytes], bytes]]]:
+    specs = rules().get("short_rules", [])
+    return (
+        [i for i, spec in enumerate(specs) if spec["path"] == "*"],
+        [(re.compile(spec["pattern"].encode()), spec["replacement"].encode()) for spec in specs],
+    )
+
+
+def rewrite(data: bytes, kind: str, oid: bytes | None = None) -> bytes:
     if kind == "blob":
         data = rewrite_parameters(data)
     for match, replacement in credential_rules():
@@ -151,4 +163,11 @@ def rewrite(data: bytes, kind: str) -> bytes:
     result, count = name_rewriter().replace(data)
     if count:
         record(kind, count)
+    broad, compiled = short_rules()
+    scoped = rules().get("short_blobs", {}).get(oid.decode("ascii"), []) if oid else []
+    for index in (*broad, *scoped):
+        pattern, replacement = compiled[index]
+        result, count = pattern.subn(replacement, result)
+        if count:
+            record(f"short_{kind}", count)
     return result

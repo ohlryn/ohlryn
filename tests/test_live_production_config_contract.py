@@ -287,8 +287,6 @@ async def test_the_production_fixture_reaches_runtime_and_wire_without_semantic_
 async def test_mixed_policies_reach_distinct_strategy_orders_on_one_account(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """One shared account can carry distinct policies for sibling strategies."""
-
     example_workspace = Path(__file__).parents[1] / "examples" / "live-walkthrough" / "workspace"
     workspace = tmp_path / "workspace"
     (workspace / "strategies").mkdir(parents=True)

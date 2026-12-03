@@ -16,10 +16,11 @@ class Commit(Protocol):
 
 class Blob(Protocol):
     data: bytes
+    original_id: bytes | None
 
 
 def rewrite_blob(blob: Blob, _: object) -> None:
-    blob.data = rewrite(blob.data, "blob")
+    blob.data = rewrite(blob.data, "blob", blob.original_id)
 
 
 def rewrite_filename(filename: bytes | None) -> bytes | None:

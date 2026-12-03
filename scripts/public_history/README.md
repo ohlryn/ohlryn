@@ -13,6 +13,7 @@ uv run python scripts/public_history/rewrite.py \
     --source "$LOCAL_SOURCE" \
     --q1-base "$Q1_BASE" \
     --q1-head "$Q1_HEAD" \
+    --short-name-review "$LOCAL_SHORT_NAME_REVIEW" \
     --inventory-repo "$LOCAL_INVENTORY_REPO" \
     --inventory-ref "$VERIFIED_Q6_COMMIT" \
     --legacy-inventory-repo "$LOCAL_LEGACY_INVENTORY_REPO"
@@ -29,6 +30,17 @@ Use the same command with `--print-inventory` in place of the source and Q1
 options to emit the v2 inventory to `private-name-hmac-sha256-v2.txt`. The standalone
 private collector supplies inventory data and emits the old v1 format for its
 existing callers. The public checker requires the v2 typed folded records.
+
+Keep the maintainer's short-name review JSON outside Git. Its `names` map
+records candidate labels and byte regexes for terms that need human review.
+Its `exclude` map records finding IDs and paths to remove across history.
+Each entry in `rules` has a `finding` ID, a `path`, a byte regex `pattern`
+and a regex `replacement`. Use `*` for a rule that applies throughout
+history, including paths and messages. A specific path selects the blobs
+that appeared there. Identical blobs share the replacement at every path.
+The rewrite audits the original patterns and excluded paths in the resulting
+history. Candidate counts include ordinary uses of common words and are
+available for the maintainer's review. The HMAC inventory stays separate.
 
 The rewrite preserves commit topology and checks author and committer
 email addresses. Git filter-repo strips old signatures when rewriting objects.
