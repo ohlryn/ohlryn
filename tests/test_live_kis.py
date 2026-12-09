@@ -6,7 +6,9 @@ the read-only claim is proved by the suite rather than asserted in a comment.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import copy
 import io
 import logging
@@ -51,6 +53,7 @@ from ohlryn.live import (
     KisHistoryUnavailable,
     KisMasterUnavailable,
     KisRateLimited,
+    KisUnreachable,
     KisUsStockClient,
     LiveError,
     MarginMode,
@@ -137,83 +140,150 @@ class _Unreachable(aiohttp.BaseConnector):
         raise self._failure(req)
 
 
-@pytest.mark.parametrize(
-    ("failure", "kind"),
-    [
-        # aiohttp itself turns this into ConnectionTimeoutError naming the URL.
-        (lambda req: TimeoutError(), aiohttp.ConnectionTimeoutError),
-        (
+def _timing_out(connector: KisUsStockClient) -> contextlib.AbstractAsyncContextManager[None]:
+    # aiohttp itself turns this into ConnectionTimeoutError naming the URL.
+    return _through(connector, _Unreachable(lambda req: TimeoutError()))
+
+
+def _refusing(connector: KisUsStockClient) -> contextlib.AbstractAsyncContextManager[None]:
+    return _through(
+        connector,
+        _Unreachable(
             lambda req: aiohttp.ClientConnectorError(
                 req.connection_key, ConnectionRefusedError(61, "Connection refused")
-            ),
-            aiohttp.ClientConnectorError,
+            )
         ),
-        (
-            lambda req: aiohttp.ClientResponseError(
-                req.request_info, (), status=502, message="Bad Gateway"
-            ),
-            aiohttp.ClientResponseError,
-        ),
-    ],
-    ids=["timeout", "refused", "response"],
-)
-async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failure, kind) -> None:
-    """계좌 조회는 계좌번호를 쿼리에 싣는다. 실패해도 로그에는 경로만 남는다.
+    )
 
-    가리는 포매터 없이 `logger.exception` 이 쓰는 그대로를 본다 -- 예외 자체가
-    깨끗해야 로그·journal·운영 화면 어디로 가도 깨끗하다.
-    """
 
-    connector, _ = await initialized_client(account_session())
-    connector.async_session = aiohttp.ClientSession(connector=_Unreachable(failure))
-    stream = io.StringIO()
-    handler = logging.StreamHandler(stream)
-    observer = logging.getLogger("test.kis.observation")
-    observer.addHandler(handler)
+@contextlib.asynccontextmanager
+async def _through(connector: KisUsStockClient, transport: aiohttp.BaseConnector):
+    connector.async_session = aiohttp.ClientSession(connector=transport)
     try:
-        with pytest.raises(kind) as caught:
-            await connector.get_positions(retry_rate_limit=False)
-        try:
-            raise caught.value
-        except kind:
-            observer.exception("live account observation failed")
+        yield
     finally:
-        observer.removeHandler(handler)
         await connector.async_session.close()
 
+
+@contextlib.asynccontextmanager
+async def _answering(connector: KisUsStockClient, answer):
+    """A loopback server that answers each request with ``answer(target)``'s raw bytes.
+
+    Raw bytes, so what reaches aiohttp's response parser is exactly what a
+    broken gateway would send, and the exception is the one its parser raises.
+    """
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        head = await reader.readuntil(b"\r\n\r\n")
+        target = head.split(b" ", 2)[1]
+        writer.write(answer(target))
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    connector._base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    try:
+        async with _through(connector, aiohttp.TCPConnector()):
+            yield
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def _bad_status_line(connector: KisUsStockClient) -> contextlib.AbstractAsyncContextManager[None]:
+    return _answering(connector, lambda target: b"HTTP/1.1 9x9 Broken\r\n\r\n")
+
+
+def _redirecting_to_itself(
+    connector: KisUsStockClient,
+) -> contextlib.AbstractAsyncContextManager[None]:
+    return _answering(
+        connector,
+        lambda target: (
+            b"HTTP/1.1 302 Found\r\nLocation: " + target + b"\r\n"
+            b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+
+
+class _RecordingNotifier:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    def send_error(self, context: str, error: str) -> None:
+        self.sent.append(error)
+
+
+@pytest.mark.parametrize(
+    ("failing", "kind"),
+    [
+        (_timing_out, "ConnectionTimeoutError"),
+        (_refusing, "ClientConnectorError"),
+        (_bad_status_line, "ClientResponseError"),
+        (_redirecting_to_itself, "TooManyRedirects"),
+    ],
+    ids=["timeout", "refused", "bad-status-line", "redirect-loop"],
+)
+async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failing, kind) -> None:
+    """계좌 조회는 계좌번호를 쿼리에, 앱 시크릿을 헤더에 싣는다. 실패해도 둘 다 새지 않는다.
+
+    가리는 포매터 없이 `logger.exception` 이 쓰는 그대로와 Telegram 원인 줄을 본다 --
+    예외 자체가 깨끗해야 로그·journal·알림·운영 화면 어디로 가도 깨끗하다.
+    """
+
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    connector, _ = await initialized_client(account_session())
+    stream = io.StringIO()
+    notifier = _RecordingNotifier()
+    handlers = [logging.StreamHandler(stream), TelegramLoggingHandler(notifier)]  # type: ignore[arg-type]
+    observer = logging.getLogger("test.kis.observation")
+    for handler in handlers:
+        observer.addHandler(handler)
+    try:
+        async with failing(connector):
+            with pytest.raises(KisUnreachable) as caught:
+                await connector.get_positions(retry_rate_limit=False)
+        try:
+            raise caught.value
+        except KisUnreachable:
+            observer.exception("live account observation failed")
+    finally:
+        for handler in handlers:
+            observer.removeHandler(handler)
+
     logged = stream.getvalue()
-    written = logged + _chain_repr(caught.value)
+    written = "\n".join([logged, *notifier.sent, _chain_repr(caught.value)])
     assert "12345678" not in written
     assert "test-app-secret" not in written
-    if kind is not aiohttp.ClientConnectorError:
-        # Which read failed is still said.
-        assert BALANCE in logged
+    # Which read failed, and how, is still said.
+    assert f"GET {BALANCE}: {kind}" in logged
+    assert notifier.sent and kind in notifier.sent[0]
+    # Still a network failure to every caller that stops short on one.
+    assert isinstance(caught.value, OSError)
 
 
-def _chain_repr(exc: BaseException | None) -> str:
-    chain = []
-    while exc is not None:
-        chain.append(f"{exc!r} {exc.args!r}")
-        exc = exc.__cause__ or exc.__context__
-    return "\n".join(chain)
+def _chain_repr(exc: BaseException) -> str:
+    """Every exception reachable from ``exc``, whether or not Python would print it."""
+
+    seen: list[BaseException] = []
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or any(current is known for known in seen):
+            continue
+        seen.append(current)
+        pending += [current.__cause__, current.__context__]
+    return "\n".join(f"{item!r} {item.args!r}" for item in seen)
 
 
 async def test_an_unanswered_order_does_not_carry_the_request_headers() -> None:
     """주문 요청 헤더에는 앱 시크릿과 토큰이 있다. 응답 오류가 그것을 들고 나가지 않는다."""
 
     connector, _ = await _order_client()
-    connector.async_session = aiohttp.ClientSession(
-        connector=_Unreachable(
-            lambda req: aiohttp.ClientResponseError(
-                req.request_info, (), status=502, message="Bad Gateway"
-            )
-        )
-    )
-    try:
+    async with _bad_status_line(connector):
         with pytest.raises(AmbiguousOrderSubmission) as caught:
             await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
-    finally:
-        await connector.async_session.close()
 
     assert "test-app-secret" not in _chain_repr(caught.value)
 

@@ -63,6 +63,7 @@ from ohlryn.live.errors import (
     KisHistoryUnavailable,
     KisRateLimited,
     KisUnanswered,
+    KisUnreachable,
     LiveDependencyError,
     LiveError,
 )
@@ -295,44 +296,29 @@ def require_aiohttp() -> Any:
     return aiohttp
 
 
-#: A URL's query string, wherever a URL appears in text.
-_URL_QUERY = re.compile(r"(https?://[^\s?#'\"]*)\?[^\s#'\")]*")
+#: A query string, wherever one follows a URL or a path in text.
+_QUERY = re.compile(r"(?<=\S)\?[^\s'\"]*")
 
 
-def _without_request_details(exc: BaseException) -> BaseException:
-    """Take the request's query string and headers out of a transport failure.
+def _transport_failure(exc: BaseException) -> str:
+    """What went wrong in transport, in words that hold nothing of the request.
 
-    Every account read names the account in its query -- ``CANO`` is the account
-    number -- and aiohttp puts the whole URL into the exceptions it raises: a
-    connection timeout says which URL it was connecting to, a response error
-    carries the request's URL and headers, and the headers hold the app secret
-    and the bearer token. Whatever then logs or prints the exception writes all
-    of it, so it is cleaned here, once, before it leaves the connector.
-
-    Cleaned in place rather than wrapped, so the exception keeps its type: what
-    a caller does with a timeout or a refused connection depends on which one it
-    is. The path stays, because which read failed is what makes the line useful.
-    Only the exception itself: what aiohttp chains beneath one -- the asyncio
-    timeout, the socket's ``OSError`` -- names a host at most, never the URL.
+    Built from the failure's kind and its own description -- the status and
+    parser message of a response error, the text of anything else -- and never
+    from the request aiohttp attached to it. Every account read names the
+    account number in its query and every request carries the app secret in
+    its headers; aiohttp's exceptions keep both, in the URL a timeout names, in
+    a response error's request record and in each redirect it followed. A query
+    string still found in the text, such as a redirect target, is cut off.
     """
-
-    from multidict import CIMultiDict, CIMultiDictProxy
 
     aiohttp = require_aiohttp()
     if isinstance(exc, aiohttp.ClientResponseError):
-        info = exc.request_info
-        exc.request_info = aiohttp.RequestInfo(
-            info.url.with_query(None),
-            info.method,
-            CIMultiDictProxy(CIMultiDict()),
-            info.real_url.with_query(None),
-        )
-        exc.args = (exc.request_info, exc.history)
+        detail = f"{exc.status or ''} {exc.message}"
     else:
-        exc.args = tuple(
-            _URL_QUERY.sub(r"\1", arg) if isinstance(arg, str) else arg for arg in exc.args
-        )
-    return exc
+        detail = str(exc)
+    detail = _QUERY.sub("", " ".join(detail.split()))
+    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
 def _float(value: Any, default: float = 0.0) -> float:
@@ -917,6 +903,7 @@ class KisUsStockClient(IExchange):
             headers = self._auth.headers(tr_id)
             if tr_cont:
                 headers["tr_cont"] = tr_cont
+            unreachable: KisUnreachable | None = None
             try:
                 async with self.async_session.get(
                     f"{self._base_url}{path}", headers=headers, params=params
@@ -927,10 +914,15 @@ class KisUsStockClient(IExchange):
             except (aiohttp.ClientError, TimeoutError) as exc:
                 # A caller on a clock goes without the reading rather than
                 # spending the rest of its tick on a second round trip.
-                if not retry_rate_limit or attempt == attempts - 1:
-                    _without_request_details(exc)
-                    raise
-                continue
+                if retry_rate_limit and attempt < attempts - 1:
+                    continue
+                unreachable = KisUnreachable(
+                    f"kis did not answer GET {path}: {_transport_failure(exc)}"
+                )
+            if unreachable is not None:
+                # Raised outside the handler so aiohttp's exception, and the
+                # request it carries, is not chained beneath this one.
+                raise unreachable
 
             # KIS answers a refusal with HTTP 200, so the body decides.
             action = self._refusal_action(data)
@@ -994,6 +986,7 @@ class KisUsStockClient(IExchange):
             await self._ensure_token(path, wait=True)
             await self._claim_budget(path, wait=True)
 
+            unanswered: KisUnanswered | None = None
             try:
                 async with self.async_session.post(
                     f"{self._base_url}{path}",
@@ -1006,14 +999,17 @@ class KisUsStockClient(IExchange):
                 # Deliberately not retried. The caller classifies it: an
                 # unanswered order and an unanswered cancellation are not the
                 # same thing to recover from.
-                raise KisUnanswered(f"kis did not answer {path}") from (
-                    _without_request_details(exc)
+                unanswered = KisUnanswered(
+                    f"kis did not answer POST {path}: {_transport_failure(exc)}"
                 )
             except KisAPIError as exc:
                 # `_decode` refuses a body that is not JSON at all -- a
                 # gateway's HTML 502 is the case worth naming. That is not the
                 # venue declining, so it must not be reported as one.
                 raise KisUnanswered(f"kis answered {path} with no usable body") from exc
+            if unanswered is not None:
+                # Outside the handler, for the same reason as a read's.
+                raise unanswered
 
             if "rt_cd" not in data:
                 # A JSON object without `rt_cd` is not a KIS envelope either.

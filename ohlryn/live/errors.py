@@ -164,6 +164,22 @@ class KisUnanswered(LiveError):
     """
 
 
+class KisUnreachable(LiveError, OSError):
+    """A KIS read failed in transport, told without the request that failed.
+
+    The HTTP library's own exception is not raised in its place, because it
+    carries the request: the URL with its query string -- every account read
+    names the account number there -- and, on a response error, the request
+    headers holding the app secret and the bearer token. Anything that logs or
+    forwards that exception writes all of it. This one carries the method, the
+    path and what went wrong, and nothing chained beneath it.
+
+    An ``OSError`` because that is what callers already treat a network failure
+    as: a step that could not see the venue stops short instead of failing the
+    run, and that has to stay true for a read that timed out.
+    """
+
+
 class KisHistoryUnavailable(LiveError):
     """A candle window reaches further back than KIS will answer for.
 
@@ -245,6 +261,7 @@ __all__ = [
     "KisHistoryUnavailable",
     "KisRateLimited",
     "KisUnanswered",
+    "KisUnreachable",
     "LiveDependencyError",
     "LiveError",
     "OrderNotSent",
