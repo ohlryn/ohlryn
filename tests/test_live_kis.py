@@ -218,7 +218,7 @@ def _naming_the_values_bare(
             # Another read was told the token expired while this one waited and
             # minted a new one, so the token held now is not the one sent here.
             # The gateway's words name both.
-            connector._auth._access_token = "test-token-reminted"
+            connector._auth._access_token = "reminted-meanwhile"
             named += b" while " + connector._auth._access_token.encode()
         return b"HTTP/1.1 9x9 " + named + b" refused\r\n\r\n"
 
@@ -291,7 +291,7 @@ async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(fai
 
     logged = stream.getvalue()
     written = "\n".join([logged, *notifier.sent, _chain_repr(caught.value)])
-    for held in ("12345678", "test-app-key", "test-app-secret", "test-token"):
+    for held in ("12345678", "test-app-key", "test-app-secret", "test-token", "reminted-meanwhile"):
         assert held not in written
     # The query goes whole, not only the values in it.
     assert "OVRS_EXCG_CD" not in written
