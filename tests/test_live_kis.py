@@ -211,7 +211,9 @@ def _naming_the_values_bare(
     def answer(request: bytes) -> bytes:
         account = request.split(b"CANO=", 1)[1].split(b"&", 1)[0]
         token = request.split(b"Bearer ", 1)[1].split(b"\r\n", 1)[0]
-        return b"HTTP/1.1 9x9 account " + account + b" with " + token + b" refused\r\n\r\n"
+        secret = request.split(b"appsecret: ", 1)[1].split(b"\r\n", 1)[0]
+        named = b" ".join((b"account", account, b"with", token, b"and", secret))
+        return b"HTTP/1.1 9x9 " + named + b" refused\r\n\r\n"
 
     return _answering(connector, answer)
 
