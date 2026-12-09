@@ -556,8 +556,6 @@ class KisUsStockClient(IExchange):
         """
 
         held = list(self._auth.secret_values())
-        if self._account_no is not None:
-            held.append(self._account_no.reveal())
         if self._account_ids is not None:
             held.extend(self._account_ids)
         detail = redact(" ".join(str(exc).split()), held)

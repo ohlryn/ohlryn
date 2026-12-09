@@ -199,6 +199,23 @@ def _bad_status_line(connector: KisUsStockClient) -> contextlib.AbstractAsyncCon
     )
 
 
+def _naming_the_values_bare(
+    connector: KisUsStockClient,
+) -> contextlib.AbstractAsyncContextManager[None]:
+    """A gateway that names the account and the token in its own words, unlabelled.
+
+    No ``CANO=`` and no ``Bearer`` for a shape rule to find: only matching the
+    values this client holds can take them out.
+    """
+
+    def answer(request: bytes) -> bytes:
+        account = request.split(b"CANO=", 1)[1].split(b"&", 1)[0]
+        token = request.split(b"Bearer ", 1)[1].split(b"\r\n", 1)[0]
+        return b"HTTP/1.1 9x9 account " + account + b" with " + token + b" refused\r\n\r\n"
+
+    return _answering(connector, answer)
+
+
 def _redirecting_to_itself(
     connector: KisUsStockClient,
 ) -> contextlib.AbstractAsyncContextManager[None]:
@@ -225,9 +242,10 @@ class _RecordingNotifier:
         (_timing_out, ("ConnectionTimeoutError: Connection timeout to host",)),
         (_refusing, ("ClientConnectorError: Cannot connect to host", "Connection refused")),
         (_bad_status_line, ("ClientResponseError: 400, message=", "Invalid status code")),
+        (_naming_the_values_bare, ("ClientResponseError: 400, message=", "refused")),
         (_redirecting_to_itself, ("TooManyRedirects: 0, message=",)),
     ],
-    ids=["timeout", "refused", "bad-status-line", "redirect-loop"],
+    ids=["timeout", "refused", "bad-status-line", "bare-values", "redirect-loop"],
 )
 async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failing, said) -> None:
     """계좌 조회는 계좌번호를 쿼리에, 앱 키·시크릿·토큰을 헤더에 싣는다. 실패해도 새지 않는다.
