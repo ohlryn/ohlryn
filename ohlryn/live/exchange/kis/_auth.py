@@ -129,6 +129,16 @@ class KisAuth:
 
         return self._access_token is not None and not self._is_expired(self._expires_at)
 
+    def secret_values(self) -> tuple[str, ...]:
+        """Every credential this signs with, for taking back out of text.
+
+        The token is the one held now. A request that failed was signed with
+        it, and nothing older can be in that request.
+        """
+
+        held = (self._app_key.reveal(), self._app_secret.reveal(), self._access_token)
+        return tuple(value for value in held if value)
+
     def headers(self, tr_id: str) -> dict[str, str]:
         """Authenticated headers for one transaction id.
 

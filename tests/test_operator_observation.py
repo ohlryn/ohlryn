@@ -404,7 +404,7 @@ def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None
 
     핸들러 안에 숨어 있으면 그 핸들러가 쓰지 않는 목적지가 비밀을 그대로 나른다.
     """
-    from ohlryn.application.live.operator_observation import redact
+    from ohlryn.live.redaction import redact
 
     assert redact("key=abcdef-value", ("abcdef-value",)) == "key=[REDACTED]"
     # 짧은 비밀이 긴 비밀의 접두사여도 긴 쪽 꼬리가 남지 않는다.
@@ -421,7 +421,7 @@ def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None
 
 def test_an_account_number_split_into_fields_is_removed_by_its_field_name() -> None:
     """계좌번호는 CANO·ACNT_PRDT_CD 로 쪼개져 실려서 통째 값 일치로는 못 지운다."""
-    from ohlryn.application.live.operator_observation import redact
+    from ohlryn.live.redaction import redact
 
     query = "GET /inquire-balance?CANO=12345678&ACNT_PRDT_CD=01&OVRS_EXCG_CD=NASD"
     assert redact(query, ("12345678-01",)) == (

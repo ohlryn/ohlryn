@@ -99,6 +99,7 @@ from ohlryn.live.models import (
     OrderStatus,
     TimeInForce,
 )
+from ohlryn.live.redaction import redact
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
@@ -293,26 +294,6 @@ def require_aiohttp() -> Any:
             "Install it with: pip install 'ohlryn[live]'"
         ) from exc
     return aiohttp
-
-
-def _transport_failure(exc: BaseException) -> str:
-    """What went wrong in transport, told only in values this process vouches for.
-
-    The failure's kind and a response's HTTP status -- never the exception's
-    own text, and never the request aiohttp attached to it. Every account read
-    names the account number in its query and every request carries the app
-    secret in its headers. aiohttp keeps both in a response error's request
-    record and in each redirect it followed, names the URL in a timeout's text,
-    and quotes what the other end sent in a parser error -- and a gateway that
-    echoes the request back puts both into that quote. The caller adds the
-    path, which it holds without a query.
-    """
-
-    aiohttp = require_aiohttp()
-    kind = type(exc).__name__
-    if isinstance(exc, aiohttp.ClientResponseError) and exc.status:
-        return f"{kind} (HTTP {exc.status})"
-    return kind
 
 
 def _float(value: Any, default: float = 0.0) -> float:
@@ -561,6 +542,26 @@ class KisUsStockClient(IExchange):
     def _account_fields(self) -> dict[str, str]:
         cano, product_code = self._account()
         return {"CANO": cano, "ACNT_PRDT_CD": product_code}
+
+    def _transport_failure(self, exc: BaseException) -> str:
+        """What went wrong in transport, with this client's credentials taken out.
+
+        The failure's own words stay, because they are what says why a read
+        failed. What goes is every value this client signs or addresses a
+        request with: aiohttp's text can name the URL, whose query carries the
+        account number, and a parser error quotes what the other end sent,
+        which from a gateway echoing the request is the account number and the
+        app secret. Only the text is taken -- a response error's request record
+        and redirect history, which hold the headers, never enter the message.
+        """
+
+        held = list(self._auth.secret_values())
+        if self._account_no is not None:
+            held.append(self._account_no.reveal())
+        if self._account_ids is not None:
+            held.extend(self._account_ids)
+        detail = redact(" ".join(str(exc).split()), held)
+        return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
     @property
     def masked_account(self) -> str:
@@ -911,7 +912,7 @@ class KisUsStockClient(IExchange):
                 if retry_rate_limit and attempt < attempts - 1:
                     continue
                 unreachable = KisUnreachable(
-                    f"kis did not answer GET {path}: {_transport_failure(exc)}"
+                    f"kis did not answer GET {path}: {self._transport_failure(exc)}"
                 )
             if unreachable is not None:
                 # Raised outside the handler so aiohttp's exception, and the
@@ -994,7 +995,7 @@ class KisUsStockClient(IExchange):
                 # unanswered order and an unanswered cancellation are not the
                 # same thing to recover from.
                 unanswered = KisUnanswered(
-                    f"kis did not answer POST {path}: {_transport_failure(exc)}"
+                    f"kis did not answer POST {path}: {self._transport_failure(exc)}"
                 )
             except KisAPIError as exc:
                 # `_decode` refuses a body that is not JSON at all -- a

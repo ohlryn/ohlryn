@@ -220,20 +220,21 @@ class _RecordingNotifier:
 
 
 @pytest.mark.parametrize(
-    ("failing", "kind"),
+    ("failing", "said"),
     [
-        (_timing_out, "ConnectionTimeoutError"),
-        (_refusing, "ClientConnectorError"),
-        (_bad_status_line, "ClientResponseError (HTTP 400)"),
-        (_redirecting_to_itself, "TooManyRedirects"),
+        (_timing_out, ("ConnectionTimeoutError: Connection timeout to host",)),
+        (_refusing, ("ClientConnectorError: Cannot connect to host", "Connection refused")),
+        (_bad_status_line, ("ClientResponseError: 400, message=", "Invalid status code")),
+        (_redirecting_to_itself, ("TooManyRedirects: 0, message=",)),
     ],
     ids=["timeout", "refused", "bad-status-line", "redirect-loop"],
 )
-async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failing, kind) -> None:
-    """계좌 조회는 계좌번호를 쿼리에, 앱 시크릿을 헤더에 싣는다. 실패해도 둘 다 새지 않는다.
+async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failing, said) -> None:
+    """계좌 조회는 계좌번호를 쿼리에, 앱 키·시크릿·토큰을 헤더에 싣는다. 실패해도 새지 않는다.
 
     가리는 포매터 없이 `logger.exception` 이 쓰는 그대로와 Telegram 원인 줄을 본다 --
-    예외 자체가 깨끗해야 로그·journal·알림·운영 화면 어디로 가도 깨끗하다.
+    예외 자체가 깨끗해야 로그·journal·알림·운영 화면 어디로 가도 깨끗하다. 값만 가리고
+    오류 문구는 남는다. 그것이 실패 원인을 말한다.
     """
 
     from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
@@ -259,11 +260,12 @@ async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(fai
 
     logged = stream.getvalue()
     written = "\n".join([logged, *notifier.sent, _chain_repr(caught.value)])
-    assert "12345678" not in written
-    assert "test-app-secret" not in written
-    # Which read failed, and how, is still said.
-    assert f"GET {BALANCE}: {kind}" in logged
-    assert notifier.sent and kind in notifier.sent[0]
+    for held in ("12345678", "test-app-key", "test-app-secret", "test-token"):
+        assert held not in written
+    # Which read failed, and why, is still said.
+    assert f"GET {BALANCE}: {said[0]}" in logged
+    assert all(words in logged for words in said)
+    assert notifier.sent and said[0] in notifier.sent[0]
     # Still a network failure to every caller that stops short on one.
     assert isinstance(caught.value, OSError)
 
@@ -290,7 +292,9 @@ async def test_an_unanswered_order_does_not_carry_the_request_headers() -> None:
         with pytest.raises(AmbiguousOrderSubmission) as caught:
             await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
 
-    assert "test-app-secret" not in _chain_repr(caught.value)
+    for held in ("12345678", "test-app-key", "test-app-secret", "test-token"):
+        assert held not in _chain_repr(caught.value)
+    assert "Invalid status code" in str(caught.value.__cause__)
 
 
 async def _market_only(*, testnet: bool = False) -> tuple[KisUsStockClient, FakeKisSession]:
