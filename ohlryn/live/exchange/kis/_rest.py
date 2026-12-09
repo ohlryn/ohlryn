@@ -297,8 +297,12 @@ def require_aiohttp() -> Any:
     return aiohttp
 
 
-#: A query string, wherever one follows a URL or a path in text.
-_QUERY = re.compile(r"(?<=\S)\?[^\s'\"]*")
+#: A query string, wherever one follows a URL or a path in text: from the
+#: ``?`` to the next space or double quote. Not to a single quote -- a venue's
+#: page cursor goes back in the query as it came, and a quote inside it would
+#: end the match with the rest of the query still there. A URL holds neither
+#: a raw space nor a raw double quote, so either one is where it ends.
+_QUERY = re.compile(r"(?<=\S)\?[^\s\"]*")
 
 
 def _float(value: Any, default: float = 0.0) -> float:

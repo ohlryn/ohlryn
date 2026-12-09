@@ -12,6 +12,7 @@ import contextlib
 import copy
 import functools
 import io
+import json
 import logging
 import stat
 from dataclasses import replace
@@ -167,7 +168,7 @@ async def _through(connector: KisUsStockClient, transport: aiohttp.BaseConnector
 
 
 @contextlib.asynccontextmanager
-async def _answering(connector: KisUsStockClient, answer):
+async def _answering(connector: KisUsStockClient, answer, transport=None):
     """A loopback server that answers each request with ``answer(request)``'s raw bytes.
 
     Raw bytes, so what reaches aiohttp's response parser is exactly what a
@@ -184,7 +185,7 @@ async def _answering(connector: KisUsStockClient, answer):
     server = await asyncio.start_server(respond, "127.0.0.1", 0)
     connector._base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
     try:
-        async with _through(connector, aiohttp.TCPConnector()):
+        async with _through(connector, transport or aiohttp.TCPConnector()):
             yield
     finally:
         server.close()
@@ -225,6 +226,38 @@ def _naming_the_values_bare(
     return _answering(connector, answer)
 
 
+class _SecondConnectionTimesOut(aiohttp.TCPConnector):
+    def __init__(self) -> None:
+        super().__init__()
+        self._connections = 0
+
+    async def connect(self, req, traces, timeout):
+        self._connections += 1
+        if self._connections > 1:
+            # aiohttp itself turns this into ConnectionTimeoutError naming the URL.
+            raise TimeoutError()
+        return await super().connect(req, traces, timeout)
+
+
+def _timing_out_on_the_next_page(
+    connector: KisUsStockClient,
+) -> contextlib.AbstractAsyncContextManager[None]:
+    """The first page answers with a cursor holding a quote; the next one times out.
+
+    The cursor is the venue's and goes back in the next page's query, so the URL
+    the timeout names carries a quote partway through its query string.
+    """
+
+    page = load("kis-balance.json")
+    page["ctx_area_nk200"] = "page'two-cursor"
+    body = json.dumps(page).encode()
+    first = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ntr_cont: M\r\n"
+        b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body
+    )
+    return _answering(connector, lambda request: first, _SecondConnectionTimesOut())
+
+
 def _redirecting_to_itself(
     connector: KisUsStockClient,
 ) -> contextlib.AbstractAsyncContextManager[None]:
@@ -250,6 +283,7 @@ class _RecordingNotifier:
     [
         (_timing_out, ("ConnectionTimeoutError: Connection timeout to host",)),
         (_refusing, ("ClientConnectorError: Cannot connect to host", "Connection refused")),
+        (_timing_out_on_the_next_page, ("ConnectionTimeoutError: Connection timeout to host",)),
         (_bad_status_line, ("ClientResponseError: 400, message=", "Invalid status code")),
         (_naming_the_values_bare, ("ClientResponseError: 400, message=", "refused")),
         (
@@ -258,7 +292,15 @@ class _RecordingNotifier:
         ),
         (_redirecting_to_itself, ("TooManyRedirects: 0, message=",)),
     ],
-    ids=["timeout", "refused", "bad-status-line", "bare-values", "reminted", "redirect-loop"],
+    ids=[
+        "timeout",
+        "refused",
+        "next-page-timeout",
+        "bad-status-line",
+        "bare-values",
+        "reminted",
+        "redirect-loop",
+    ],
 )
 async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failing, said) -> None:
     """계좌 조회는 계좌번호를 쿼리에, 앱 키·시크릿·토큰을 헤더에 싣는다. 실패해도 새지 않는다.
@@ -294,7 +336,8 @@ async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(fai
     for held in ("12345678", "test-app-key", "test-app-secret", "test-token", "reminted-meanwhile"):
         assert held not in written
     # The query goes whole, not only the values in it.
-    assert "OVRS_EXCG_CD" not in written
+    for field in ("OVRS_EXCG_CD", "CTX_AREA_NK200", "two-cursor", "TR_CRCY_CD"):
+        assert field not in written
     # Which read failed, and why, is still said.
     assert f"GET {BALANCE}: {said[0]}" in logged
     assert all(words in logged for words in said)
