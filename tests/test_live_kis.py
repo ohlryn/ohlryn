@@ -167,16 +167,16 @@ async def _through(connector: KisUsStockClient, transport: aiohttp.BaseConnector
 
 @contextlib.asynccontextmanager
 async def _answering(connector: KisUsStockClient, answer):
-    """A loopback server that answers each request with ``answer(target)``'s raw bytes.
+    """A loopback server that answers each request with ``answer(request)``'s raw bytes.
 
     Raw bytes, so what reaches aiohttp's response parser is exactly what a
     broken gateway would send, and the exception is the one its parser raises.
+    ``request`` is the request line and headers as they arrived.
     """
 
     async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        head = await reader.readuntil(b"\r\n\r\n")
-        target = head.split(b" ", 2)[1]
-        writer.write(answer(target))
+        request = await reader.readuntil(b"\r\n\r\n")
+        writer.write(answer(request))
         await writer.drain()
         writer.close()
 
@@ -191,7 +191,12 @@ async def _answering(connector: KisUsStockClient, answer):
 
 
 def _bad_status_line(connector: KisUsStockClient) -> contextlib.AbstractAsyncContextManager[None]:
-    return _answering(connector, lambda target: b"HTTP/1.1 9x9 Broken\r\n\r\n")
+    # A gateway that echoes the request into its broken status line: whatever
+    # the parser quotes from the line is the account number and the app secret.
+    return _answering(
+        connector,
+        lambda request: b"HTTP/1.1 9x9 " + b" ".join(request.split()) + b"\r\n\r\n",
+    )
 
 
 def _redirecting_to_itself(
@@ -199,8 +204,8 @@ def _redirecting_to_itself(
 ) -> contextlib.AbstractAsyncContextManager[None]:
     return _answering(
         connector,
-        lambda target: (
-            b"HTTP/1.1 302 Found\r\nLocation: " + target + b"\r\n"
+        lambda request: (
+            b"HTTP/1.1 302 Found\r\nLocation: " + request.split()[1] + b"\r\n"
             b"Content-Length: 0\r\nConnection: close\r\n\r\n"
         ),
     )
@@ -218,8 +223,8 @@ class _RecordingNotifier:
     ("failing", "kind"),
     [
         (_timing_out, "ConnectionTimeoutError"),
-        (_refusing, "ClientConnectorError"),
-        (_bad_status_line, "ClientResponseError"),
+        (_refusing, "ClientConnectorError (Connection refused)"),
+        (_bad_status_line, "ClientResponseError (HTTP 400)"),
         (_redirecting_to_itself, "TooManyRedirects"),
     ],
     ids=["timeout", "refused", "bad-status-line", "redirect-loop"],

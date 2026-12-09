@@ -37,7 +37,6 @@ import hashlib
 import json
 import logging
 import math
-import re
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
@@ -296,23 +295,26 @@ def require_aiohttp() -> Any:
     return aiohttp
 
 
-#: A query string, wherever one follows a URL or a path in text.
-_QUERY = re.compile(r"(?<=\S)\?[^\s'\"]*")
-
-
 def _transport_failure(exc: BaseException) -> str:
-    """What went wrong in transport, in words that hold nothing of the request.
+    """What went wrong in transport, told only in values this process vouches for.
 
-    Built from the failure's kind and its text alone, never from the request
-    aiohttp attached to it. Every account read names the account number in its
-    query and every request carries the app secret in its headers; aiohttp's
-    exceptions keep both, in a response error's request record and in each
-    redirect it followed, so only the text is taken. The text can name the URL
-    too -- a timeout says where it was connecting -- so its query is cut off.
+    The failure's kind, a response's HTTP status, and the operating system's
+    words for a socket error -- never the exception's own text, and never the
+    request aiohttp attached to it. Every account read names the account number
+    in its query and every request carries the app secret in its headers.
+    aiohttp keeps both in a response error's request record and in each
+    redirect it followed, names the URL in a timeout's text, and quotes what
+    the other end sent in a parser error -- and a gateway that echoes the
+    request back puts both into that quote.
     """
 
-    detail = _QUERY.sub("", " ".join(str(exc).split()))
-    return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+    aiohttp = require_aiohttp()
+    kind = type(exc).__name__
+    if isinstance(exc, aiohttp.ClientResponseError) and exc.status:
+        return f"{kind} (HTTP {exc.status})"
+    if isinstance(exc, OSError) and isinstance(exc.strerror, str) and exc.strerror:
+        return f"{kind} ({exc.strerror})"
+    return kind
 
 
 def _float(value: Any, default: float = 0.0) -> float:
