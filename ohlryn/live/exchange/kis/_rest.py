@@ -558,13 +558,13 @@ class KisUsStockClient(IExchange):
         request was sent with, matched by value: a parser error quotes what the
         other end sent, which from a gateway echoing the request is the account
         number, the app secret and the token, in no shape a rule could find.
-        ``sent`` is the headers that request carried, so the token is the one
-        it was signed with even if another request has since reminted it. Only
+        ``sent`` is the headers that request carried, so the token it was signed
+        with is taken out even if another request has since reminted it. Only
         the text is taken -- a response error's request record and redirect
         history, which hold the headers, never enter the message.
         """
 
-        held = list(KisAuth.credentials_in(sent))
+        held = list(self._auth.credentials_for(sent))
         if self._account_ids is not None:
             held.extend(self._account_ids)
         detail = _QUERY.sub("", redact(" ".join(str(exc).split()), held))

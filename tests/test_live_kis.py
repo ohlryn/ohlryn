@@ -210,14 +210,16 @@ def _naming_the_values_bare(
     """
 
     def answer(request: bytes) -> bytes:
-        if reminted:
-            # Another read was told the token expired while this one waited,
-            # so the token this client holds now is not the one sent here.
-            connector._auth.invalidate_access_token()
         account = request.split(b"CANO=", 1)[1].split(b"&", 1)[0]
         token = request.split(b"Bearer ", 1)[1].split(b"\r\n", 1)[0]
         secret = request.split(b"appsecret: ", 1)[1].split(b"\r\n", 1)[0]
         named = b" ".join((b"account", account, b"with", token, b"and", secret))
+        if reminted:
+            # Another read was told the token expired while this one waited and
+            # minted a new one, so the token held now is not the one sent here.
+            # The gateway's words name both.
+            connector._auth._access_token = "test-token-reminted"
+            named += b" while " + connector._auth._access_token.encode()
         return b"HTTP/1.1 9x9 " + named + b" refused\r\n\r\n"
 
     return _answering(connector, answer)

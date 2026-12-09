@@ -130,18 +130,18 @@ class KisAuth:
 
         return self._access_token is not None and not self._is_expired(self._expires_at)
 
-    @staticmethod
-    def credentials_in(headers: Mapping[str, str]) -> tuple[str, ...]:
-        """The credentials a set of :meth:`headers` signed one request with.
+    def credentials_for(self, sent: Mapping[str, str]) -> tuple[str, ...]:
+        """Every credential that can be in text about one request, for taking out.
 
-        Read from the headers that request carried rather than from what this
-        holds now. A token can be reminted by another request while one is
-        still waiting for its answer, and the waiting one was signed with the
-        token before it.
+        The app key and secret, the token held now, and the token ``sent`` --
+        the :meth:`headers` that request carried -- was signed with. The last
+        is read from the request rather than from here because a token can be
+        reminted by another request while one is still waiting for its answer,
+        and the waiting one was signed with the token before it.
         """
 
-        token = headers.get("authorization", "").removeprefix("Bearer ")
-        held = (headers.get("appkey"), headers.get("appsecret"), token)
+        token = sent.get("authorization", "").removeprefix("Bearer ")
+        held = (self._app_key.reveal(), self._app_secret.reveal(), self._access_token, token)
         return tuple(value for value in held if value)
 
     def headers(self, tr_id: str) -> dict[str, str]:
