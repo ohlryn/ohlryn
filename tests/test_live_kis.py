@@ -10,6 +10,7 @@ import asyncio
 import base64
 import contextlib
 import copy
+import functools
 import io
 import logging
 import stat
@@ -200,7 +201,7 @@ def _bad_status_line(connector: KisUsStockClient) -> contextlib.AbstractAsyncCon
 
 
 def _naming_the_values_bare(
-    connector: KisUsStockClient,
+    connector: KisUsStockClient, *, reminted: bool = False
 ) -> contextlib.AbstractAsyncContextManager[None]:
     """A gateway that names the account and the token in its own words, unlabelled.
 
@@ -209,6 +210,10 @@ def _naming_the_values_bare(
     """
 
     def answer(request: bytes) -> bytes:
+        if reminted:
+            # Another read was told the token expired while this one waited,
+            # so the token this client holds now is not the one sent here.
+            connector._auth.invalidate_access_token()
         account = request.split(b"CANO=", 1)[1].split(b"&", 1)[0]
         token = request.split(b"Bearer ", 1)[1].split(b"\r\n", 1)[0]
         secret = request.split(b"appsecret: ", 1)[1].split(b"\r\n", 1)[0]
@@ -245,9 +250,13 @@ class _RecordingNotifier:
         (_refusing, ("ClientConnectorError: Cannot connect to host", "Connection refused")),
         (_bad_status_line, ("ClientResponseError: 400, message=", "Invalid status code")),
         (_naming_the_values_bare, ("ClientResponseError: 400, message=", "refused")),
+        (
+            functools.partial(_naming_the_values_bare, reminted=True),
+            ("ClientResponseError: 400, message=", "refused"),
+        ),
         (_redirecting_to_itself, ("TooManyRedirects: 0, message=",)),
     ],
-    ids=["timeout", "refused", "bad-status-line", "bare-values", "redirect-loop"],
+    ids=["timeout", "refused", "bad-status-line", "bare-values", "reminted", "redirect-loop"],
 )
 async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failing, said) -> None:
     """계좌 조회는 계좌번호를 쿼리에, 앱 키·시크릿·토큰을 헤더에 싣는다. 실패해도 새지 않는다.
@@ -282,6 +291,8 @@ async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(fai
     written = "\n".join([logged, *notifier.sent, _chain_repr(caught.value)])
     for held in ("12345678", "test-app-key", "test-app-secret", "test-token"):
         assert held not in written
+    # The query goes whole, not only the values in it.
+    assert "OVRS_EXCG_CD" not in written
     # Which read failed, and why, is still said.
     assert f"GET {BALANCE}: {said[0]}" in logged
     assert all(words in logged for words in said)

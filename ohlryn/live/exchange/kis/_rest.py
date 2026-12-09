@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
@@ -296,6 +297,10 @@ def require_aiohttp() -> Any:
     return aiohttp
 
 
+#: A query string, wherever one follows a URL or a path in text.
+_QUERY = re.compile(r"(?<=\S)\?[^\s'\"]*")
+
+
 def _float(value: Any, default: float = 0.0) -> float:
     if value in (None, ""):
         return default
@@ -543,22 +548,26 @@ class KisUsStockClient(IExchange):
         cano, product_code = self._account()
         return {"CANO": cano, "ACNT_PRDT_CD": product_code}
 
-    def _transport_failure(self, exc: BaseException) -> str:
-        """What went wrong in transport, with this client's credentials taken out.
+    def _transport_failure(self, exc: BaseException, sent: Mapping[str, str]) -> str:
+        """What went wrong in transport, without the request it went wrong for.
 
-        The failure's own words stay, because they are what says why a read
-        failed. What goes is every value this client signs or addresses a
-        request with: aiohttp's text can name the URL, whose query carries the
-        account number, and a parser error quotes what the other end sent,
-        which from a gateway echoing the request is the account number and the
-        app secret. Only the text is taken -- a response error's request record
-        and redirect history, which hold the headers, never enter the message.
+        The failure's own words stay, because they are what says why a request
+        failed. Two things go. The query string of any URL in them -- every
+        account read names the account in its query, and a timeout names the
+        URL it was connecting to. And every credential and account value the
+        request was sent with, matched by value: a parser error quotes what the
+        other end sent, which from a gateway echoing the request is the account
+        number, the app secret and the token, in no shape a rule could find.
+        ``sent`` is the headers that request carried, so the token is the one
+        it was signed with even if another request has since reminted it. Only
+        the text is taken -- a response error's request record and redirect
+        history, which hold the headers, never enter the message.
         """
 
-        held = list(self._auth.secret_values())
+        held = list(KisAuth.credentials_in(sent))
         if self._account_ids is not None:
             held.extend(self._account_ids)
-        detail = redact(" ".join(str(exc).split()), held)
+        detail = _QUERY.sub("", redact(" ".join(str(exc).split()), held))
         return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
     @property
@@ -910,7 +919,7 @@ class KisUsStockClient(IExchange):
                 if retry_rate_limit and attempt < attempts - 1:
                     continue
                 unreachable = KisUnreachable(
-                    f"kis did not answer GET {path}: {self._transport_failure(exc)}"
+                    f"kis did not answer GET {path}: {self._transport_failure(exc, headers)}"
                 )
             if unreachable is not None:
                 # Raised outside the handler so aiohttp's exception, and the
@@ -979,11 +988,12 @@ class KisUsStockClient(IExchange):
             await self._ensure_token(path, wait=True)
             await self._claim_budget(path, wait=True)
 
+            headers = self._auth.headers(tr_id)
             unanswered: KisUnanswered | None = None
             try:
                 async with self.async_session.post(
                     f"{self._base_url}{path}",
-                    headers=self._auth.headers(tr_id),
+                    headers=headers,
                     json=dict(body),
                 ) as response:
                     status = int(response.status)
@@ -993,7 +1003,7 @@ class KisUsStockClient(IExchange):
                 # unanswered order and an unanswered cancellation are not the
                 # same thing to recover from.
                 unanswered = KisUnanswered(
-                    f"kis did not answer POST {path}: {self._transport_failure(exc)}"
+                    f"kis did not answer POST {path}: {self._transport_failure(exc, headers)}"
                 )
             except KisAPIError as exc:
                 # `_decode` refuses a body that is not JSON at all -- a

@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import stat
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -129,14 +130,18 @@ class KisAuth:
 
         return self._access_token is not None and not self._is_expired(self._expires_at)
 
-    def secret_values(self) -> tuple[str, ...]:
-        """Every credential this signs with, for taking back out of text.
+    @staticmethod
+    def credentials_in(headers: Mapping[str, str]) -> tuple[str, ...]:
+        """The credentials a set of :meth:`headers` signed one request with.
 
-        The token is the one held now. A request that failed was signed with
-        it, and nothing older can be in that request.
+        Read from the headers that request carried rather than from what this
+        holds now. A token can be reminted by another request while one is
+        still waiting for its answer, and the waiting one was signed with the
+        token before it.
         """
 
-        held = (self._app_key.reveal(), self._app_secret.reveal(), self._access_token)
+        token = headers.get("authorization", "").removeprefix("Bearer ")
+        held = (headers.get("appkey"), headers.get("appsecret"), token)
         return tuple(value for value in held if value)
 
     def headers(self, tr_id: str) -> dict[str, str]:
