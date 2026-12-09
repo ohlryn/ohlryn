@@ -419,6 +419,19 @@ def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None
     assert redact("tick completed in 0.4s", ()) == "tick completed in 0.4s"
 
 
+def test_an_account_number_split_into_fields_is_removed_by_its_field_name() -> None:
+    """계좌번호는 CANO·ACNT_PRDT_CD 로 쪼개져 실려서 통째 값 일치로는 못 지운다."""
+    from ohlryn.application.live.operator_observation import redact
+
+    query = "GET /inquire-balance?CANO=12345678&ACNT_PRDT_CD=01&OVRS_EXCG_CD=NASD"
+    assert redact(query, ("12345678-01",)) == (
+        "GET /inquire-balance?CANO=[REDACTED]&ACNT_PRDT_CD=[REDACTED]&OVRS_EXCG_CD=NASD"
+    )
+    assert redact('{"CANO": "12345678", "ACNT_PRDT_CD": "01"}', ()) == (
+        '{"CANO": [REDACTED], "ACNT_PRDT_CD": [REDACTED]}'
+    )
+
+
 def test_only_an_instrument_traded_by_an_override_names_its_own_charts():
     """나머지 종목은 전략의 charts로 그린다 -- 같은 값을 종목마다 싣지 않는다."""
     from ohlryn.server.console.operator import charts_for

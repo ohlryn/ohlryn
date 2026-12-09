@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import base64
 import copy
+import io
+import logging
 import stat
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import aiohttp
 import pandas as pd
 import pytest
 from _clocks import InstantClock
@@ -117,6 +120,102 @@ def test_the_account_number_is_never_printed_in_full() -> None:
     assert connector.masked_account == "****5678-01"
     assert "12345678" not in repr(connector)
     assert len(connector.account_fingerprint) == 64
+
+
+class _Unreachable(aiohttp.BaseConnector):
+    """Fails each request inside aiohttp's own request path, before any socket.
+
+    The failure is built from the request aiohttp assembled, so the URL in it is
+    the one the venue would have been sent -- query string and all.
+    """
+
+    def __init__(self, failure) -> None:
+        super().__init__()
+        self._failure = failure
+
+    async def connect(self, req, traces, timeout):
+        raise self._failure(req)
+
+
+@pytest.mark.parametrize(
+    ("failure", "kind"),
+    [
+        # aiohttp itself turns this into ConnectionTimeoutError naming the URL.
+        (lambda req: TimeoutError(), aiohttp.ConnectionTimeoutError),
+        (
+            lambda req: aiohttp.ClientConnectorError(
+                req.connection_key, ConnectionRefusedError(61, "Connection refused")
+            ),
+            aiohttp.ClientConnectorError,
+        ),
+        (
+            lambda req: aiohttp.ClientResponseError(
+                req.request_info, (), status=502, message="Bad Gateway"
+            ),
+            aiohttp.ClientResponseError,
+        ),
+    ],
+    ids=["timeout", "refused", "response"],
+)
+async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failure, kind) -> None:
+    """계좌 조회는 계좌번호를 쿼리에 싣는다. 실패해도 로그에는 경로만 남는다.
+
+    가리는 포매터 없이 `logger.exception` 이 쓰는 그대로를 본다 -- 예외 자체가
+    깨끗해야 로그·journal·운영 화면 어디로 가도 깨끗하다.
+    """
+
+    connector, _ = await initialized_client(account_session())
+    connector.async_session = aiohttp.ClientSession(connector=_Unreachable(failure))
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    observer = logging.getLogger("test.kis.observation")
+    observer.addHandler(handler)
+    try:
+        with pytest.raises(kind) as caught:
+            await connector.get_positions(retry_rate_limit=False)
+        try:
+            raise caught.value
+        except kind:
+            observer.exception("live account observation failed")
+    finally:
+        observer.removeHandler(handler)
+        await connector.async_session.close()
+
+    logged = stream.getvalue()
+    written = logged + _chain_repr(caught.value)
+    assert "12345678" not in written
+    assert "test-app-secret" not in written
+    if kind is not aiohttp.ClientConnectorError:
+        # Which read failed is still said.
+        assert BALANCE in logged
+
+
+def _chain_repr(exc: BaseException | None) -> str:
+    chain = []
+    while exc is not None:
+        chain.append(repr(exc))
+        exc = exc.__cause__ or exc.__context__
+    return "\n".join(chain)
+
+
+async def test_an_unanswered_order_does_not_carry_the_request_headers() -> None:
+    """주문 요청 헤더에는 앱 시크릿과 토큰이 있다. 응답 오류가 그것을 들고 나가지 않는다."""
+
+    connector, _ = await _order_client()
+    connector.async_session = aiohttp.ClientSession(
+        connector=_Unreachable(
+            lambda req: aiohttp.ClientResponseError(
+                req.request_info, (), status=502, message="Bad Gateway"
+            )
+        )
+    )
+    try:
+        with pytest.raises(AmbiguousOrderSubmission) as caught:
+            await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+    finally:
+        await connector.async_session.close()
+
+    assert "test-app-secret" not in _chain_repr(caught.value)
 
 
 async def _market_only(*, testnet: bool = False) -> tuple[KisUsStockClient, FakeKisSession]:

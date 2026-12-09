@@ -62,6 +62,13 @@ _NAMED_SECRET = re.compile(
     r"[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;]+)"
 )
 _URL_CREDENTIALS = re.compile(r"(https?://)[^\s/@]+:[^\s/@]+@")
+#: KIS sends an account number in two fields -- ``CANO`` the number and
+#: ``ACNT_PRDT_CD`` its product code -- so the credential as configured never
+#: appears whole and matching its value finds nothing. A query string ends a
+#: value at ``&``.
+_ACCOUNT_FIELD = re.compile(
+    r"(?i)\b((?:CANO|ACNT_PRDT_CD)[\"']?\s*[:=]\s*)(?:\"[^\"]*\"|'[^']*'|[^\s,;&'\"]+)"
+)
 
 #: The shortest value this will match by substring. Below it, a "credential" is
 #: indistinguishable from ordinary text -- a secret of ``s`` turns "Task was
@@ -101,7 +108,8 @@ def redact(message: str, secrets: Sequence[str] = ()) -> str:
     :data:`MIN_REDACTABLE_LENGTH` are left to the shape matching, because a
     value that short matches ordinary words and would shred the line rather than
     clean it. Everything else is matched by shape -- an `Authorization` header, a
-    field named like a key, a URL with a password in it -- because a third-party
+    field named like a key, an account-number field, a URL with a password in
+    it -- because a third-party
     library logging its own request is not obliged to tell us which of its
     values are secret.
 
@@ -116,4 +124,5 @@ def redact(message: str, secrets: Sequence[str] = ()) -> str:
         message = message.replace(secret, "[REDACTED]")
     message = _BEARER.sub(r"\1[REDACTED]", message)
     message = _NAMED_SECRET.sub(r"\1[REDACTED]", message)
+    message = _ACCOUNT_FIELD.sub(r"\1[REDACTED]", message)
     return _URL_CREDENTIALS.sub(r"\1[REDACTED]@", message)

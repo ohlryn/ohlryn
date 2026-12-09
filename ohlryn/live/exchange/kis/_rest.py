@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
@@ -292,6 +293,62 @@ def require_aiohttp() -> Any:
             "Install it with: pip install 'ohlryn[live]'"
         ) from exc
     return aiohttp
+
+
+#: A URL's query string, wherever a URL appears in text.
+_URL_QUERY = re.compile(r"(https?://[^\s?#'\"]*)\?[^\s#'\")]*")
+
+
+def _without_request_details(exc: BaseException) -> BaseException:
+    """Take the request's query string and headers out of a transport failure.
+
+    Every account read names the account in its query -- ``CANO`` is the account
+    number -- and aiohttp puts the whole URL into the exceptions it raises: a
+    connection timeout says which URL it was connecting to, a response error
+    carries the request's URL and headers, and the headers hold the app secret
+    and the bearer token. Whatever then logs or prints the exception writes all
+    of it, so it is cleaned here, once, before it leaves the connector.
+
+    Cleaned in place rather than wrapped, so the exception keeps its type: what
+    a caller does with a timeout or a refused connection depends on which one it
+    is. The path stays, because which read failed is what makes the line useful.
+    """
+
+    from multidict import CIMultiDict, CIMultiDictProxy
+    from yarl import URL
+
+    aiohttp = require_aiohttp()
+    seen: set[int] = set()
+    pending = [exc]
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, aiohttp.ClientResponseError):
+            info = current.request_info
+            current.request_info = aiohttp.RequestInfo(
+                info.url.with_query(None),
+                info.method,
+                CIMultiDictProxy(CIMultiDict()),
+                info.real_url.with_query(None),
+            )
+            # Redirect responses print their own URL; KIS does not redirect.
+            current.history = ()
+            current.args = (current.request_info, current.history)
+        else:
+            current.args = tuple(
+                _URL_QUERY.sub(r"\1", arg)
+                if isinstance(arg, str)
+                else arg.with_query(None)
+                if isinstance(arg, URL)
+                else arg
+                for arg in current.args
+            )
+        pending.extend(
+            linked for linked in (current.__cause__, current.__context__) if linked is not None
+        )
+    return exc
 
 
 def _float(value: Any, default: float = 0.0) -> float:
@@ -883,10 +940,11 @@ class KisUsStockClient(IExchange):
                     status = int(response.status)
                     data = _decode(await response.read(), status, path)
                     continuation = str(response.headers.get("tr_cont", "")).strip().upper()
-            except (aiohttp.ClientError, TimeoutError):
+            except (aiohttp.ClientError, TimeoutError) as exc:
                 # A caller on a clock goes without the reading rather than
                 # spending the rest of its tick on a second round trip.
                 if not retry_rate_limit or attempt == attempts - 1:
+                    _without_request_details(exc)
                     raise
                 continue
 
@@ -964,7 +1022,9 @@ class KisUsStockClient(IExchange):
                 # Deliberately not retried. The caller classifies it: an
                 # unanswered order and an unanswered cancellation are not the
                 # same thing to recover from.
-                raise KisUnanswered(f"kis did not answer {path}") from exc
+                raise KisUnanswered(f"kis did not answer {path}") from (
+                    _without_request_details(exc)
+                )
             except KisAPIError as exc:
                 # `_decode` refuses a body that is not JSON at all -- a
                 # gateway's HTML 502 is the case worth naming. That is not the
