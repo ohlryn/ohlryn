@@ -312,41 +312,25 @@ def _without_request_details(exc: BaseException) -> BaseException:
     Cleaned in place rather than wrapped, so the exception keeps its type: what
     a caller does with a timeout or a refused connection depends on which one it
     is. The path stays, because which read failed is what makes the line useful.
+    Only the exception itself: what aiohttp chains beneath one -- the asyncio
+    timeout, the socket's ``OSError`` -- names a host at most, never the URL.
     """
 
     from multidict import CIMultiDict, CIMultiDictProxy
-    from yarl import URL
 
     aiohttp = require_aiohttp()
-    seen: set[int] = set()
-    pending = [exc]
-    while pending:
-        current = pending.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if isinstance(current, aiohttp.ClientResponseError):
-            info = current.request_info
-            current.request_info = aiohttp.RequestInfo(
-                info.url.with_query(None),
-                info.method,
-                CIMultiDictProxy(CIMultiDict()),
-                info.real_url.with_query(None),
-            )
-            # Redirect responses print their own URL; KIS does not redirect.
-            current.history = ()
-            current.args = (current.request_info, current.history)
-        else:
-            current.args = tuple(
-                _URL_QUERY.sub(r"\1", arg)
-                if isinstance(arg, str)
-                else arg.with_query(None)
-                if isinstance(arg, URL)
-                else arg
-                for arg in current.args
-            )
-        pending.extend(
-            linked for linked in (current.__cause__, current.__context__) if linked is not None
+    if isinstance(exc, aiohttp.ClientResponseError):
+        info = exc.request_info
+        exc.request_info = aiohttp.RequestInfo(
+            info.url.with_query(None),
+            info.method,
+            CIMultiDictProxy(CIMultiDict()),
+            info.real_url.with_query(None),
+        )
+        exc.args = (exc.request_info, exc.history)
+    else:
+        exc.args = tuple(
+            _URL_QUERY.sub(r"\1", arg) if isinstance(arg, str) else arg for arg in exc.args
         )
     return exc
 

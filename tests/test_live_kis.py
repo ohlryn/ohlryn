@@ -193,7 +193,7 @@ async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(fai
 def _chain_repr(exc: BaseException | None) -> str:
     chain = []
     while exc is not None:
-        chain.append(repr(exc))
+        chain.append(f"{exc!r} {exc.args!r}")
         exc = exc.__cause__ or exc.__context__
     return "\n".join(chain)
 
