@@ -35,6 +35,13 @@ STARTUP_DRAIN_TIMEOUT = 10.0
 #: of each one. The log keeps every line; only the forwarding is coalesced.
 REPEAT_KEY = "notify_repeat_key"
 
+#: The log-record attribute that says "a person hears about this another way".
+#: The code that logged it already sent, or will send, the alert in its own
+#: words -- a durable projection with its own recovery, or the first of a run of
+#: failures whose end is announced with their count. A handler that forwards
+#: errors to a person skips a record carrying it; the log keeps the line.
+ALERT_OWNED = "notify_alert_owned"
+
 
 @runtime_checkable
 class Notifier(Protocol):
@@ -130,6 +137,7 @@ def _ignored(name: str):
 
 
 __all__ = [
+    "ALERT_OWNED",
     "REPEAT_KEY",
     "STARTUP_DRAIN_TIMEOUT",
     "Notifier",

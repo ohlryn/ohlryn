@@ -9,7 +9,7 @@ from html import escape
 
 import aiohttp
 
-from ohlryn.application.live.notify import REPEAT_KEY
+from ohlryn.application.live.notify import ALERT_OWNED, REPEAT_KEY
 from ohlryn.models.trade import Order, Trade
 
 logger = logging.getLogger(__name__)
@@ -453,9 +453,9 @@ class TelegramLoggingHandler(logging.Handler):
         try:
             # Avoid recursion: Do not log if the record comes from TelegramNotifier itself
             # checking if record name starts with notification module
-            if record.name == __name__ or getattr(record, "live_protection_notice", False):
-                # The durable protection projection owns this alert's format
-                # and recovery; the ordinary logger still records the error.
+            if record.name == __name__ or getattr(record, ALERT_OWNED, False):
+                # Whoever logged it owns this alert's wording and its recovery;
+                # the ordinary logger still records the error.
                 return
 
             note = self._admit(record)

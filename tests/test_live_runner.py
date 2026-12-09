@@ -4402,6 +4402,123 @@ async def test_an_account_read_that_failed_still_leaves_the_tick_unreconciled(
     assert application._account_observation_stand_down_until is None
 
 
+async def _account_outage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, readings: list[BaseException | None]
+) -> tuple[list[str], list[logging.LogRecord]]:
+    """Audit once per reading, 2.5 minutes apart, through the real alert handler.
+
+    ``None`` is a reading that succeeds. Returns what reached the person --
+    error alerts and state alerts alike -- and every failure the log kept.
+    """
+
+    from dataclasses import replace
+
+    from ohlryn.application.live.composition import compose_live_run
+    from ohlryn.application.live.config import load_live_run_config
+    from ohlryn.application.live.runner import LiveApplication
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    sent: list[str] = []
+    logged: list[logging.LogRecord] = []
+
+    class Transport:
+        def send_error(self, context: str, error: str) -> None:
+            sent.append(error)
+
+    class Notifier:
+        async def notify(self, level: str, message: str) -> None:
+            sent.append(message)
+
+    class Kept(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            if record.getMessage() == "live account observation failed":
+                logged.append(record)
+
+    config = _enabled_config(tmp_path)
+    composition = replace(compose_live_run(load_live_run_config(config)), strategies=())
+    clock = _FixedClock(datetime(2026, 12, 4, 10, 14, tzinfo=UTC))
+    application = LiveApplication(composition, clock=clock)
+    application._state_notifier = Notifier()  # type: ignore[assignment]
+    pending = iter(readings)
+
+    async def observe(*args, **kwargs) -> None:
+        failure = next(pending)
+        if failure is not None:
+            raise failure
+
+    monkeypatch.setattr(application, "_observe_account", observe)
+    context = SimpleNamespace(ledger=object())
+    handlers = (TelegramLoggingHandler(Transport()), Kept())  # type: ignore[arg-type]
+    root = logging.getLogger()
+    for handler in handlers:
+        root.addHandler(handler)
+    try:
+        for _ in readings:
+            await _audit(application, object(), object(), context)  # type: ignore[arg-type]
+            clock.set(clock.now() + timedelta(minutes=2.5))
+    finally:
+        for handler in handlers:
+            root.removeHandler(handler)
+    return sent, logged
+
+
+async def test_a_venue_outage_is_one_alert_when_it_starts_and_one_when_it_ends(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-04: KIS 접속 시간 초과 30번(72분)이 Telegram 30통이었다.
+
+    같은 원인은 첫 실패 한 통, 회복 한 통(그 사이 건수·기간)만 간다.
+    로그에는 실패가 모두 남는다.
+    """
+
+    readings: list[BaseException | None] = [TimeoutError("the account endpoint did not answer")]
+    sent, logged = await _account_outage(tmp_path, monkeypatch, readings * 30 + [None])
+
+    assert len(sent) == 2
+    assert sent[0].startswith("live account observation failed\nCause: TimeoutError")
+    assert sent[1] == (
+        "✅ account observation recovered after 30 failed readings over 75m, "
+        "since 10:14:00 UTC: TimeoutError ×30"
+    )
+    assert len(logged) == 30
+    assert all(record.exc_info for record in logged)
+
+
+async def test_each_cause_of_an_outage_is_alerted_on_its_own(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """원인이 바뀌면 새 원인의 첫 실패도 알리고, 회복은 원인별 건수로 한 번 알린다.
+    회복 뒤 다시 실패하면 새 장애로 다시 알린다."""
+
+    from ohlryn.live.errors import KisAPIError
+
+    def timeout() -> TimeoutError:
+        return TimeoutError("the account endpoint did not answer")
+
+    def refused() -> KisAPIError:
+        return KisAPIError("EGW00300", "refused")
+
+    sent, logged = await _account_outage(
+        tmp_path,
+        monkeypatch,
+        [timeout(), refused(), timeout(), refused(), refused(), None, refused(), None],
+    )
+
+    assert [message.splitlines()[0] for message in sent] == [
+        "live account observation failed",
+        "live account observation failed",
+        "✅ account observation recovered after 5 failed readings over 12m, "
+        "since 10:14:00 UTC: TimeoutError ×2, KisAPIError EGW00300 ×3",
+        "live account observation failed",
+        "✅ account observation recovered after 1 failed reading over 2m, "
+        "since 10:29:00 UTC: KisAPIError EGW00300 ×1",
+    ]
+    assert "Cause: TimeoutError" in sent[0]
+    assert "Cause: KisAPIError" in sent[1]
+    assert "Cause: KisAPIError" in sent[3]
+    assert len(logged) == 6
+
+
 def test_account_observation_success_resets_its_streak(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
