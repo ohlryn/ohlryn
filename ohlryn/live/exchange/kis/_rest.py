@@ -303,21 +303,15 @@ _QUERY = re.compile(r"(?<=\S)\?[^\s'\"]*")
 def _transport_failure(exc: BaseException) -> str:
     """What went wrong in transport, in words that hold nothing of the request.
 
-    Built from the failure's kind and its own description -- the status and
-    parser message of a response error, the text of anything else -- and never
-    from the request aiohttp attached to it. Every account read names the
-    account number in its query and every request carries the app secret in
-    its headers; aiohttp's exceptions keep both, in the URL a timeout names, in
-    a response error's request record and in each redirect it followed. A query
-    string still found in the text, such as a redirect target, is cut off.
+    Built from the failure's kind and its text alone, never from the request
+    aiohttp attached to it. Every account read names the account number in its
+    query and every request carries the app secret in its headers; aiohttp's
+    exceptions keep both, in a response error's request record and in each
+    redirect it followed, so only the text is taken. The text can name the URL
+    too -- a timeout says where it was connecting -- so its query is cut off.
     """
 
-    aiohttp = require_aiohttp()
-    if isinstance(exc, aiohttp.ClientResponseError):
-        detail = f"{exc.status or ''} {exc.message}"
-    else:
-        detail = str(exc)
-    detail = _QUERY.sub("", " ".join(detail.split()))
+    detail = _QUERY.sub("", " ".join(str(exc).split()))
     return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
 
