@@ -298,22 +298,20 @@ def require_aiohttp() -> Any:
 def _transport_failure(exc: BaseException) -> str:
     """What went wrong in transport, told only in values this process vouches for.
 
-    The failure's kind, a response's HTTP status, and the operating system's
-    words for a socket error -- never the exception's own text, and never the
-    request aiohttp attached to it. Every account read names the account number
-    in its query and every request carries the app secret in its headers.
-    aiohttp keeps both in a response error's request record and in each
-    redirect it followed, names the URL in a timeout's text, and quotes what
-    the other end sent in a parser error -- and a gateway that echoes the
-    request back puts both into that quote.
+    The failure's kind and a response's HTTP status -- never the exception's
+    own text, and never the request aiohttp attached to it. Every account read
+    names the account number in its query and every request carries the app
+    secret in its headers. aiohttp keeps both in a response error's request
+    record and in each redirect it followed, names the URL in a timeout's text,
+    and quotes what the other end sent in a parser error -- and a gateway that
+    echoes the request back puts both into that quote. The caller adds the
+    path, which it holds without a query.
     """
 
     aiohttp = require_aiohttp()
     kind = type(exc).__name__
     if isinstance(exc, aiohttp.ClientResponseError) and exc.status:
         return f"{kind} (HTTP {exc.status})"
-    if isinstance(exc, OSError) and isinstance(exc.strerror, str) and exc.strerror:
-        return f"{kind} ({exc.strerror})"
     return kind
 
 

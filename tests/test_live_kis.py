@@ -223,7 +223,7 @@ class _RecordingNotifier:
     ("failing", "kind"),
     [
         (_timing_out, "ConnectionTimeoutError"),
-        (_refusing, "ClientConnectorError (Connection refused)"),
+        (_refusing, "ClientConnectorError"),
         (_bad_status_line, "ClientResponseError (HTTP 400)"),
         (_redirecting_to_itself, "TooManyRedirects"),
     ],
