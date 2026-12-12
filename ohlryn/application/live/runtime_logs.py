@@ -27,11 +27,7 @@ import time
 from collections.abc import Iterator, Sequence
 
 from ohlryn.application.live.config import LiveRunConfig
-from ohlryn.application.live.operator_observation import (
-    MIN_REDACTABLE_LENGTH,
-    redact,
-    unredactable,
-)
+from ohlryn.live.redaction import MIN_REDACTABLE_LENGTH, redact, unredactable
 
 #: Where a bot's own log lives, inside the runtime directory. Not beside the
 #: code: a process runs from a directory that changes every release, so a log

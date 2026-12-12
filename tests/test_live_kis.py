@@ -6,13 +6,20 @@ the read-only claim is proved by the suite rather than asserted in a comment.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import contextlib
 import copy
+import functools
+import io
+import json
+import logging
 import stat
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import aiohttp
 import pandas as pd
 import pytest
 from _clocks import InstantClock
@@ -48,6 +55,7 @@ from ohlryn.live import (
     KisHistoryUnavailable,
     KisMasterUnavailable,
     KisRateLimited,
+    KisUnreachable,
     KisUsStockClient,
     LiveError,
     MarginMode,
@@ -117,6 +125,252 @@ def test_the_account_number_is_never_printed_in_full() -> None:
     assert connector.masked_account == "****5678-01"
     assert "12345678" not in repr(connector)
     assert len(connector.account_fingerprint) == 64
+
+
+class _Unreachable(aiohttp.BaseConnector):
+    """Fails each request inside aiohttp's own request path, before any socket.
+
+    The failure is built from the request aiohttp assembled, so the URL in it is
+    the one the venue would have been sent -- query string and all.
+    """
+
+    def __init__(self, failure) -> None:
+        super().__init__()
+        self._failure = failure
+
+    async def connect(self, req, traces, timeout):
+        raise self._failure(req)
+
+
+def _timing_out(connector: KisUsStockClient) -> contextlib.AbstractAsyncContextManager[None]:
+    # aiohttp itself turns this into ConnectionTimeoutError naming the URL.
+    return _through(connector, _Unreachable(lambda req: TimeoutError()))
+
+
+def _refusing(connector: KisUsStockClient) -> contextlib.AbstractAsyncContextManager[None]:
+    return _through(
+        connector,
+        _Unreachable(
+            lambda req: aiohttp.ClientConnectorError(
+                req.connection_key, ConnectionRefusedError(61, "Connection refused")
+            )
+        ),
+    )
+
+
+@contextlib.asynccontextmanager
+async def _through(connector: KisUsStockClient, transport: aiohttp.BaseConnector):
+    connector.async_session = aiohttp.ClientSession(connector=transport)
+    try:
+        yield
+    finally:
+        await connector.async_session.close()
+
+
+@contextlib.asynccontextmanager
+async def _answering(connector: KisUsStockClient, answer, transport=None):
+    """A loopback server that answers each request with ``answer(request)``'s raw bytes.
+
+    Raw bytes, so what reaches aiohttp's response parser is exactly what a
+    broken gateway would send, and the exception is the one its parser raises.
+    ``request`` is the request line and headers as they arrived.
+    """
+
+    async def respond(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        request = await reader.readuntil(b"\r\n\r\n")
+        writer.write(answer(request))
+        await writer.drain()
+        writer.close()
+
+    server = await asyncio.start_server(respond, "127.0.0.1", 0)
+    connector._base_url = f"http://127.0.0.1:{server.sockets[0].getsockname()[1]}"
+    try:
+        async with _through(connector, transport or aiohttp.TCPConnector()):
+            yield
+    finally:
+        server.close()
+        await server.wait_closed()
+
+
+def _bad_status_line(connector: KisUsStockClient) -> contextlib.AbstractAsyncContextManager[None]:
+    # A gateway that echoes the request into its broken status line: whatever
+    # the parser quotes from the line is the account number and the app secret.
+    return _answering(
+        connector,
+        lambda request: b"HTTP/1.1 9x9 " + b" ".join(request.split()) + b"\r\n\r\n",
+    )
+
+
+def _naming_the_values_bare(
+    connector: KisUsStockClient, *, reminted: bool = False
+) -> contextlib.AbstractAsyncContextManager[None]:
+    """A gateway that names the account and the token in its own words, unlabelled.
+
+    No ``CANO=`` and no ``Bearer`` for a shape rule to find: only matching the
+    values this client holds can take them out.
+    """
+
+    def answer(request: bytes) -> bytes:
+        account = request.split(b"CANO=", 1)[1].split(b"&", 1)[0]
+        token = request.split(b"Bearer ", 1)[1].split(b"\r\n", 1)[0]
+        secret = request.split(b"appsecret: ", 1)[1].split(b"\r\n", 1)[0]
+        named = b" ".join((b"account", account, b"with", token, b"and", secret))
+        if reminted:
+            # Another read was told the token expired while this one waited and
+            # minted a new one, so the token held now is not the one sent here.
+            # The gateway's words name both.
+            connector._auth._access_token = "reminted-meanwhile"
+            named += b" while " + connector._auth._access_token.encode()
+        return b"HTTP/1.1 9x9 " + named + b" refused\r\n\r\n"
+
+    return _answering(connector, answer)
+
+
+class _SecondConnectionTimesOut(aiohttp.TCPConnector):
+    def __init__(self) -> None:
+        super().__init__()
+        self._connections = 0
+
+    async def connect(self, req, traces, timeout):
+        self._connections += 1
+        if self._connections > 1:
+            # aiohttp itself turns this into ConnectionTimeoutError naming the URL.
+            raise TimeoutError()
+        return await super().connect(req, traces, timeout)
+
+
+def _timing_out_on_the_next_page(
+    connector: KisUsStockClient,
+) -> contextlib.AbstractAsyncContextManager[None]:
+    """The first page answers with a cursor holding a quote; the next one times out.
+
+    The cursor is the venue's and goes back in the next page's query, so the URL
+    the timeout names carries a quote partway through its query string.
+    """
+
+    page = load("kis-balance.json")
+    page["ctx_area_nk200"] = "page'two-cursor"
+    body = json.dumps(page).encode()
+    first = (
+        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ntr_cont: M\r\n"
+        b"Content-Length: " + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body
+    )
+    return _answering(connector, lambda request: first, _SecondConnectionTimesOut())
+
+
+def _redirecting_to_itself(
+    connector: KisUsStockClient,
+) -> contextlib.AbstractAsyncContextManager[None]:
+    return _answering(
+        connector,
+        lambda request: (
+            b"HTTP/1.1 302 Found\r\nLocation: " + request.split()[1] + b"\r\n"
+            b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+        ),
+    )
+
+
+class _RecordingNotifier:
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+
+    def send_error(self, context: str, error: str) -> None:
+        self.sent.append(error)
+
+
+@pytest.mark.parametrize(
+    ("failing", "said"),
+    [
+        (_timing_out, ("ConnectionTimeoutError: Connection timeout to host",)),
+        (_refusing, ("ClientConnectorError: Cannot connect to host", "Connection refused")),
+        (_timing_out_on_the_next_page, ("ConnectionTimeoutError: Connection timeout to host",)),
+        (_bad_status_line, ("ClientResponseError: 400, message=", "Invalid status code")),
+        (_naming_the_values_bare, ("ClientResponseError: 400, message=", "refused")),
+        (
+            functools.partial(_naming_the_values_bare, reminted=True),
+            ("ClientResponseError: 400, message=", "refused"),
+        ),
+        (_redirecting_to_itself, ("TooManyRedirects: 0, message=",)),
+    ],
+    ids=[
+        "timeout",
+        "refused",
+        "next-page-timeout",
+        "bad-status-line",
+        "bare-values",
+        "reminted",
+        "redirect-loop",
+    ],
+)
+async def test_a_failed_account_read_does_not_carry_the_account_into_the_log(failing, said) -> None:
+    """계좌 조회는 계좌번호를 쿼리에, 앱 키·시크릿·토큰을 헤더에 싣는다. 실패해도 새지 않는다.
+
+    가리는 포매터 없이 `logger.exception` 이 쓰는 그대로와 Telegram 원인 줄을 본다 --
+    예외 자체가 깨끗해야 로그·journal·알림·운영 화면 어디로 가도 깨끗하다. 값만 가리고
+    오류 문구는 남는다. 그것이 실패 원인을 말한다.
+    """
+
+    from ohlryn.application.live.telegram_transport import TelegramLoggingHandler
+
+    connector, _ = await initialized_client(account_session())
+    stream = io.StringIO()
+    notifier = _RecordingNotifier()
+    handlers = [logging.StreamHandler(stream), TelegramLoggingHandler(notifier)]  # type: ignore[arg-type]
+    observer = logging.getLogger("test.kis.observation")
+    for handler in handlers:
+        observer.addHandler(handler)
+    try:
+        async with failing(connector):
+            with pytest.raises(KisUnreachable) as caught:
+                await connector.get_positions(retry_rate_limit=False)
+        try:
+            raise caught.value
+        except KisUnreachable:
+            observer.exception("live account observation failed")
+    finally:
+        for handler in handlers:
+            observer.removeHandler(handler)
+
+    logged = stream.getvalue()
+    written = "\n".join([logged, *notifier.sent, _chain_repr(caught.value)])
+    for held in ("12345678", "test-app-key", "test-app-secret", "test-token", "reminted-meanwhile"):
+        assert held not in written
+    # The query goes whole, not only the values in it.
+    for field in ("OVRS_EXCG_CD", "CTX_AREA_NK200", "two-cursor", "TR_CRCY_CD"):
+        assert field not in written
+    # Which read failed, and why, is still said.
+    assert f"GET {BALANCE}: {said[0]}" in logged
+    assert all(words in logged for words in said)
+    assert notifier.sent and said[0] in notifier.sent[0]
+    # Still a network failure to every caller that stops short on one.
+    assert isinstance(caught.value, OSError)
+
+
+def _chain_repr(exc: BaseException) -> str:
+    """Every exception reachable from ``exc``, whether or not Python would print it."""
+
+    seen: list[BaseException] = []
+    pending: list[BaseException | None] = [exc]
+    while pending:
+        current = pending.pop()
+        if current is None or any(current is known for known in seen):
+            continue
+        seen.append(current)
+        pending += [current.__cause__, current.__context__]
+    return "\n".join(f"{item!r} {item.args!r}" for item in seen)
+
+
+async def test_an_unanswered_order_does_not_carry_the_request_headers() -> None:
+    """주문 요청 헤더에는 앱 시크릿과 토큰이 있다. 응답 오류가 그것을 들고 나가지 않는다."""
+
+    connector, _ = await _order_client()
+    async with _bad_status_line(connector):
+        with pytest.raises(AmbiguousOrderSubmission) as caught:
+            await connector.create_order("AAPL", "buy", "limit", 1.0, price=100.0)
+
+    for held in ("12345678", "test-app-key", "test-app-secret", "test-token"):
+        assert held not in _chain_repr(caught.value)
+    assert "Invalid status code" in str(caught.value.__cause__)
 
 
 async def _market_only(*, testnet: bool = False) -> tuple[KisUsStockClient, FakeKisSession]:

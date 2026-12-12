@@ -37,6 +37,7 @@ import hashlib
 import json
 import logging
 import math
+import re
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
@@ -62,6 +63,7 @@ from ohlryn.live.errors import (
     KisHistoryUnavailable,
     KisRateLimited,
     KisUnanswered,
+    KisUnreachable,
     LiveDependencyError,
     LiveError,
 )
@@ -98,6 +100,7 @@ from ohlryn.live.models import (
     OrderStatus,
     TimeInForce,
 )
+from ohlryn.live.redaction import redact
 from ohlryn.models.trade import OrderType
 
 logger = logging.getLogger(__name__)
@@ -292,6 +295,14 @@ def require_aiohttp() -> Any:
             "Install it with: pip install 'ohlryn[live]'"
         ) from exc
     return aiohttp
+
+
+#: A query string, wherever one follows a URL or a path in text: from the
+#: ``?`` to the next space or double quote. Not to a single quote -- a venue's
+#: page cursor goes back in the query as it came, and a quote inside it would
+#: end the match with the rest of the query still there. A URL holds neither
+#: a raw space nor a raw double quote, so either one is where it ends.
+_QUERY = re.compile(r"(?<=\S)\?[^\s\"]*")
 
 
 def _float(value: Any, default: float = 0.0) -> float:
@@ -540,6 +551,28 @@ class KisUsStockClient(IExchange):
     def _account_fields(self) -> dict[str, str]:
         cano, product_code = self._account()
         return {"CANO": cano, "ACNT_PRDT_CD": product_code}
+
+    def _transport_failure(self, exc: BaseException, sent: Mapping[str, str]) -> str:
+        """What went wrong in transport, without the request it went wrong for.
+
+        The failure's own words stay, because they are what says why a request
+        failed. Two things go. The query string of any URL in them -- every
+        account read names the account in its query, and a timeout names the
+        URL it was connecting to. And every credential and account value the
+        request was sent with, matched by value: a parser error quotes what the
+        other end sent, which from a gateway echoing the request is the account
+        number, the app secret and the token, in no shape a rule could find.
+        ``sent`` is the headers that request carried, so the token it was signed
+        with is taken out even if another request has since reminted it. Only
+        the text is taken -- a response error's request record and redirect
+        history, which hold the headers, never enter the message.
+        """
+
+        held = list(self._auth.credentials_for(sent))
+        if self._account_ids is not None:
+            held.extend(self._account_ids)
+        detail = _QUERY.sub("", redact(" ".join(str(exc).split()), held))
+        return f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
 
     @property
     def masked_account(self) -> str:
@@ -876,6 +909,7 @@ class KisUsStockClient(IExchange):
             headers = self._auth.headers(tr_id)
             if tr_cont:
                 headers["tr_cont"] = tr_cont
+            unreachable: KisUnreachable | None = None
             try:
                 async with self.async_session.get(
                     f"{self._base_url}{path}", headers=headers, params=params
@@ -883,12 +917,18 @@ class KisUsStockClient(IExchange):
                     status = int(response.status)
                     data = _decode(await response.read(), status, path)
                     continuation = str(response.headers.get("tr_cont", "")).strip().upper()
-            except (aiohttp.ClientError, TimeoutError):
+            except (aiohttp.ClientError, TimeoutError) as exc:
                 # A caller on a clock goes without the reading rather than
                 # spending the rest of its tick on a second round trip.
-                if not retry_rate_limit or attempt == attempts - 1:
-                    raise
-                continue
+                if retry_rate_limit and attempt < attempts - 1:
+                    continue
+                unreachable = KisUnreachable(
+                    f"kis did not answer GET {path}: {self._transport_failure(exc, headers)}"
+                )
+            if unreachable is not None:
+                # Raised outside the handler so aiohttp's exception, and the
+                # request it carries, is not chained beneath this one.
+                raise unreachable
 
             # KIS answers a refusal with HTTP 200, so the body decides.
             action = self._refusal_action(data)
@@ -952,10 +992,12 @@ class KisUsStockClient(IExchange):
             await self._ensure_token(path, wait=True)
             await self._claim_budget(path, wait=True)
 
+            headers = self._auth.headers(tr_id)
+            unanswered: KisUnanswered | None = None
             try:
                 async with self.async_session.post(
                     f"{self._base_url}{path}",
-                    headers=self._auth.headers(tr_id),
+                    headers=headers,
                     json=dict(body),
                 ) as response:
                     status = int(response.status)
@@ -964,12 +1006,17 @@ class KisUsStockClient(IExchange):
                 # Deliberately not retried. The caller classifies it: an
                 # unanswered order and an unanswered cancellation are not the
                 # same thing to recover from.
-                raise KisUnanswered(f"kis did not answer {path}") from exc
+                unanswered = KisUnanswered(
+                    f"kis did not answer POST {path}: {self._transport_failure(exc, headers)}"
+                )
             except KisAPIError as exc:
                 # `_decode` refuses a body that is not JSON at all -- a
                 # gateway's HTML 502 is the case worth naming. That is not the
                 # venue declining, so it must not be reported as one.
                 raise KisUnanswered(f"kis answered {path} with no usable body") from exc
+            if unanswered is not None:
+                # Outside the handler, for the same reason as a read's.
+                raise unanswered
 
             if "rt_cd" not in data:
                 # A JSON object without `rt_cd` is not a KIS envelope either.

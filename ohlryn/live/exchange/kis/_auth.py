@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import stat
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -128,6 +129,20 @@ class KisAuth:
         """Whether a request can be signed without minting anything first."""
 
         return self._access_token is not None and not self._is_expired(self._expires_at)
+
+    def credentials_for(self, sent: Mapping[str, str]) -> tuple[str, ...]:
+        """Every credential that can be in text about one request, for taking out.
+
+        The app key and secret, the token held now, and the token ``sent`` --
+        the :meth:`headers` that request carried -- was signed with. The last
+        is read from the request rather than from here because a token can be
+        reminted by another request while one is still waiting for its answer,
+        and the waiting one was signed with the token before it.
+        """
+
+        token = sent.get("authorization", "").removeprefix("Bearer ")
+        held = (self._app_key.reveal(), self._app_secret.reveal(), self._access_token, token)
+        return tuple(value for value in held if value)
 
     def headers(self, tr_id: str) -> dict[str, str]:
         """Authenticated headers for one transaction id.

@@ -404,7 +404,7 @@ def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None
 
     핸들러 안에 숨어 있으면 그 핸들러가 쓰지 않는 목적지가 비밀을 그대로 나른다.
     """
-    from ohlryn.application.live.operator_observation import redact
+    from ohlryn.live.redaction import redact
 
     assert redact("key=abcdef-value", ("abcdef-value",)) == "key=[REDACTED]"
     # 짧은 비밀이 긴 비밀의 접두사여도 긴 쪽 꼬리가 남지 않는다.
@@ -417,6 +417,19 @@ def test_redaction_is_public_so_every_destination_cleans_the_same_line() -> None
     assert redact("https://user:pw@host/path", ()) == "https://[REDACTED]@host/path"
     # 비밀이 없는 줄은 그대로다.
     assert redact("tick completed in 0.4s", ()) == "tick completed in 0.4s"
+
+
+def test_an_account_number_split_into_fields_is_removed_by_its_field_name() -> None:
+    """계좌번호는 CANO·ACNT_PRDT_CD 로 쪼개져 실려서 통째 값 일치로는 못 지운다."""
+    from ohlryn.live.redaction import redact
+
+    query = "GET /inquire-balance?CANO=12345678&ACNT_PRDT_CD=01&OVRS_EXCG_CD=NASD"
+    assert redact(query, ("12345678-01",)) == (
+        "GET /inquire-balance?CANO=[REDACTED]&ACNT_PRDT_CD=[REDACTED]&OVRS_EXCG_CD=NASD"
+    )
+    assert redact('{"CANO": "12345678", "ACNT_PRDT_CD": "01"}', ()) == (
+        '{"CANO": [REDACTED], "ACNT_PRDT_CD": [REDACTED]}'
+    )
 
 
 def test_only_an_instrument_traded_by_an_override_names_its_own_charts():
