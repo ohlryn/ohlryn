@@ -630,19 +630,27 @@ async def test_persisted_partial_fill_history_rebalances_only_when_complete(tmp_
 
 
 @pytest.mark.parametrize("minimum", ["min_qty", "min_notional"])
-async def test_floor_below_exchange_minimum_aborts_before_any_close(minimum):
+async def test_floor_below_exchange_minimum_skips_only_that_slot(minimum):
     venue = BinanceLotVenue()
-    venue.equity = venue.margin_ceiling = 2000 * 5.6 / 190
+    venue.equity = venue.margin_ceiling = 2000 * 10.6 / 190
     venue.precisions[venue.clean_symbol(PAIRS[0])][minimum] = (
-        "0.06" if minimum == "min_qty" else "5.5"
+        "0.11" if minimum == "min_qty" else "10.5"
     )
     run = Run(venue)
     await run.seed("OLD/USDT:USDT", 0.3)
     await run.start()
     await run.tick()
-    assert run.commands == []
-    assert run.driver._portfolio.state["status"] == "INCOMPLETE"
-    assert run.ledger.position("OLD/USDT:USDT", "portfolio") is not None
+    await run.start()
+    for _ in range(12):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert state["skipped_minimum"] == {PAIRS[0]: None}
+    assert [c.symbol for c in run.commands] == ["OLD/USDT:USDT", *PAIRS[1:]]
+    assert all(c.amount * 100 <= 10.6 for c in run.commands[1:])
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == 10
 
 
 async def test_lot_normalization_preserves_close_reduce_sync_open_increase_order():
@@ -930,7 +938,7 @@ async def test_fresh_sync_balance_must_cover_the_entire_missing_portfolio_before
     assert run.driver._portfolio.state["status"] == "INCOMPLETE"
 
 
-async def test_impossible_minimum_aborts_before_closing_an_existing_position():
+async def test_valid_exits_still_execute_if_every_new_slot_is_too_small():
     class HighMinimum(PortfolioVenue):
         def get_min_notional_value(self, symbol):
             return 200
@@ -938,13 +946,34 @@ async def test_impossible_minimum_aborts_before_closing_an_existing_position():
     run = Run(HighMinimum())
     await run.seed("OLD/USDT:USDT", 2)
     await run.start()
+    for _ in range(8):
+        await run.tick()
+    assert [(c.symbol, c.side) for c in run.commands] == [("OLD/USDT:USDT", OrderSide.SELL)]
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    assert run.driver._portfolio.state["amounts"] == {}
+
+
+async def test_minimum_retains_existing_holding_and_blocked_flip_without_duplicate_orders():
+    class Minimum(PortfolioVenue):
+        def get_min_notional_value(self, symbol):
+            return {PAIRS[0]: 200, PAIRS[5]: 150, "OLD/USDT:USDT": 200}.get(symbol, 5)
+
+    run = Run(Minimum())
+    for pair in (PAIRS[0], PAIRS[5], "OLD/USDT:USDT"):
+        await run.seed(pair, 1)
+    await run.start()
+    for _ in range(10):
+        await run.tick()
+    await run.start()
     await run.tick()
-    assert run.commands == []
-    assert len(run.ledger.positions_of("portfolio")) == 1
-    assert (
-        run.driver.operator_observation(run.context())["selection"]["last_rebalance"]["status"]
-        == "INCOMPLETE"
-    )
+    state = run.driver._portfolio.state
+    assert state["status"] == "COMPLETE"
+    assert len(run.commands) == 8
+    for pair in (PAIRS[0], PAIRS[5], "OLD/USDT:USDT"):
+        assert all(c.symbol != pair for c in run.commands)
+        position = run.ledger.position(pair, "portfolio")
+        assert position.side == PositionSide.LONG
+        assert position.current_amount == 1
 
 
 async def test_a_retired_filled_open_is_not_submitted_again():
@@ -2829,6 +2858,24 @@ async def test_funding_resize_preserves_existing_shares_and_scales_only_missing_
     assert state["amounts"] == {PAIRS[0]: 7, PAIRS[1]: 4}
     assert [(c.side, c.amount) for c in run.commands] == [(OrderSide.BUY, 4), (OrderSide.BUY, 2)]
     assert sum(c.amount * 100.5 for c in run.commands) <= 703
+
+
+async def test_ladder_funding_resize_can_fund_only_one_of_two_minimums():
+    class DifferentMinimums(LimitOnlyVenue):
+        def get_min_order_quantity(self, symbol):
+            return 5 if symbol == PAIRS[0] else 1
+
+    run = limit_run(DifferentMinimums())
+    await run.start()
+    await run.tick()
+    run.venue.margin_ceiling = 805
+    for _ in range(8):
+        await run.tick()
+    assert [(c.symbol, c.amount) for c in run.commands] == [(PAIRS[1], 4)]
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == 1
 
 
 async def test_funding_below_one_share_leaves_the_whole_target_retryable():

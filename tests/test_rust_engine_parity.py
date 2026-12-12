@@ -154,6 +154,10 @@ def test_portfolio_scenarios_reach_the_paths_they_are_named_for(monkeypatch):
     assert {"portfolio_rebalance", "stop_loss"} <= exits
     assert ("INCOMPLETE", True) in states, "no stop halted a transaction"
 
+    # At hour 13 the cash account cannot afford D's minimum. A still opens.
+    _, trades, _ = simulate(_scenario("cash_portfolio_retries_under_its_own_costs"))
+    assert [t.pair for t in trades if _hours(t.entry_date) == 13] == ["AAA/USDT:USDT"]
+
     states.clear()
     simulate(_scenario("portfolio_retries_under_its_own_costs"))
     assert states.count(("INCOMPLETE", False)) > 10, "transactions were not retried"

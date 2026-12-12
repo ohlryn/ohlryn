@@ -32,6 +32,7 @@ from ohlryn.strategy.portfolio_execution import LimitLadder, portfolio_execution
 from ohlryn.strategy.quantity import (
     PortfolioQuantityRule,
     dust_record,
+    executable_sides,
     quantity_delta,
     slot_quantity,
 )
@@ -259,14 +260,25 @@ async def rebalance_portfolios(
                             * (1 + executor.slippage_rate),
                         ),
                         prices[pair] * executor.instrument(pair).contract_size,
+                        allow_dust=True,
                     )
                     for pair, w in weights.items()
                 }
+                skipped = dict.fromkeys(pair for pair, amount in amounts.items() if not amount)
+                for pair in skipped:
+                    del amounts[pair]
                 for pair, position in positions.items():
                     if pair not in weights or position.side != weights[pair].side:
-                        _quantity_rule(engine, pair).normalize(
-                            position.current_amount, prices[pair] * position.multiplier
-                        )
+                        if _quantity_rule(engine, pair).normalize(
+                            position.current_amount,
+                            prices[pair] * position.multiplier,
+                            allow_dust=True,
+                        ):
+                            continue
+                    elif pair in amounts:
+                        continue
+                    skipped[pair] = position.side.value
+                    amounts[pair] = position.current_amount
             except PortfolioTargetError as exc:
                 logger.warning("portfolio %s INCOMPLETE: %s", sid, exc)
                 continue
@@ -278,10 +290,12 @@ async def rebalance_portfolios(
                 "dust": {},
                 "scale": spendable / budget,
                 "amounts": amounts,
+                "skipped_minimum": skipped,
                 "status": "INCOMPLETE",
             }
             await engine.repository.set_kv(key, state)
         amounts = state["amounts"]
+        skipped = state.get("skipped_minimum", {})
 
         async def protect(pair, *, state=state, executor=executor, sid=sid):
             had_position = executor.get_position(pair, strategy_id=sid) is not None
@@ -307,7 +321,9 @@ async def rebalance_portfolios(
         for pair, position in positions.items():
             if not can_order(pair):
                 continue
-            if pair not in weights or position.side != weights[pair].side:
+            if skipped.get(pair) is None and (
+                pair not in weights or position.side != weights[pair].side
+            ):
                 await engine.close_position(
                     pair=pair,
                     price=prices[pair],
@@ -320,7 +336,7 @@ async def rebalance_portfolios(
         for adding in (False, True):
             if adding:
                 for pair, w in weights.items():
-                    if not can_order(pair):
+                    if pair in skipped or not can_order(pair):
                         continue
                     if executor.get_position(pair, strategy_id=sid) is None:
                         leaf = engine.strategy_map[(pair, sid)]
@@ -344,7 +360,7 @@ async def rebalance_portfolios(
                             allow_dust=True,
                         )
                         if not opening:
-                            break
+                            continue
                         stake = (
                             opening
                             * prices[pair]
@@ -366,7 +382,7 @@ async def rebalance_portfolios(
             if engine.margin_mode == MarginPolicy.CROSS and liquidated:
                 break
             for pair, w in weights.items():
-                if not can_order(pair):
+                if pair in skipped or not can_order(pair):
                     continue
                 position = executor.get_position(pair, strategy_id=sid)
                 if position is None or position.side != w.side:
@@ -454,9 +470,9 @@ def _matches(engine, target, state, positions, prices):
     if set(positions) != set(state["amounts"]):
         return False, {}
     dust = {}
-    for w in target.weights:
-        p = positions[w.instrument_id]
-        if p.side != w.side:
+    for pair, side in executable_sides(target, state.get("skipped_minimum", {})).items():
+        p = positions[pair]
+        if p.side != side:
             return False, {}
         delta = quantity_delta(state["amounts"][p.pair], p.current_amount)
         # Only floating arithmetic residue, never an investment deadband.

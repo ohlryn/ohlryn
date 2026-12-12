@@ -27,7 +27,13 @@ from ohlryn.live.errors import LiveError
 from ohlryn.models.trade import OrderType, PositionEffect, PositionSide, Trade
 from ohlryn.strategy.portfolio import PortfolioTarget, PortfolioTargetError, _include_unrealized
 from ohlryn.strategy.portfolio_execution import LimitLadder
-from ohlryn.strategy.quantity import admit_quantity, dust_record, quantity_delta, slot_quantity
+from ohlryn.strategy.quantity import (
+    admit_quantity,
+    dust_record,
+    executable_sides,
+    quantity_delta,
+    slot_quantity,
+)
 
 logger = logging.getLogger("ohlryn.live")
 
@@ -156,7 +162,10 @@ class PortfolioRebalancer:
                         raise ValueError("target identity mismatch")
                     if state["phase"] != "PROTECTION":
                         amounts = state["amounts"]
-                        if set(amounts) != {w.instrument_id for w in target.weights} or any(
+                        skipped = state.get("skipped_minimum", {})
+                        if not isinstance(skipped, dict):
+                            raise ValueError("invalid skipped slots")
+                        if set(amounts) != set(executable_sides(target, skipped)) or any(
                             not math.isfinite(v) or v <= 0 for v in amounts.values()
                         ):
                             raise ValueError("invalid target quantities")
@@ -691,6 +700,7 @@ class PortfolioRebalancer:
                 if not math.isfinite(budget) or budget <= 0 or (target.weights and spendable <= 0):
                     raise PortfolioTargetError("no portfolio budget available")
                 amounts = {}
+                skipped: dict[str, int | None] = {}
                 allocated = Decimal(0)
                 for w in target.weights:
                     price = float(await context.market.get_current_price(w.instrument_id))
@@ -700,7 +710,12 @@ class PortfolioRebalancer:
                     price = self._cost_price(context, w.instrument_id, w.side, price)
                     slot_budget = Decimal(str(spendable)) * Decimal(str(w.weight))
                     amount = slot_quantity(spendable, w.weight, leverage, price)
-                    quantity = self._quantity(context, w.instrument_id, amount, price)
+                    quantity = self._quantity(
+                        context, w.instrument_id, amount, price, allow_dust=True
+                    )
+                    if not quantity:
+                        skipped[w.instrument_id] = None
+                        continue
                     cost = Decimal(str(quantity)) * Decimal(str(price)) / Decimal(str(leverage))
                     if cost > slot_budget:
                         raise PortfolioTargetError("normalized quantity exceeds slot budget")
@@ -711,20 +726,24 @@ class PortfolioRebalancer:
                 weights = {w.instrument_id: w for w in target.weights}
                 for p in context.ledger.positions_of(self.strategy_id):
                     price = float(await context.market.get_current_price(p.pair))
+                    current = self._held_amount(p)
                     if p.pair not in weights or p.side != weights[p.pair].side:
-                        self._quantity(context, p.pair, self._held_amount(p), price)
-                    else:
-                        delta = abs(self._delta(self._held_amount(p), amounts[p.pair]))
+                        if self._quantity(context, p.pair, current, price, allow_dust=True):
+                            continue
+                    elif p.pair in amounts:
+                        delta = abs(self._delta(current, amounts[p.pair]))
                         if delta:
                             self._quantity(context, p.pair, delta, price, allow_dust=True)
+                        continue
+                    skipped[p.pair] = p.side.value
+                    amounts[p.pair] = current
                 if self._net_margin_mode:
                     assert self._net_margin is not None
                     self._net_margin.preflight(
                         self.strategy_id,
                         {
-                            w.instrument_id: Decimal(str(amounts[w.instrument_id]))
-                            * (1 if w.side is PositionSide.LONG else -1)
-                            for w in target.weights
+                            pair: Decimal(str(amounts[pair])) * side.value
+                            for pair, side in executable_sides(target, skipped).items()
                         },
                     )
                 state = {
@@ -737,6 +756,7 @@ class PortfolioRebalancer:
                     "dust": {},
                     "scale": spendable / budget,
                     "amounts": amounts,
+                    "skipped_minimum": skipped,
                     "phase": "CLOSE",
                     "status": "RUNNING",
                     "orders": [],
@@ -770,7 +790,8 @@ class PortfolioRebalancer:
                 return ()
             state.update(status="RUNNING", retry_at=None, reason=None)
             state.pop("carried", None)
-            weights = {w.instrument_id: w for w in target.weights}
+            skipped = state.setdefault("skipped_minimum", {})
+            sides = executable_sides(target, skipped)
             amounts = state["amounts"]
             held = {p.pair: p for p in context.ledger.positions_of(self.strategy_id)}
             phase = state["phase"]
@@ -778,7 +799,7 @@ class PortfolioRebalancer:
                 specs = [
                     (pair, p.side, self._held_amount(p), False)
                     for pair, p in sorted(held.items())
-                    if pair not in weights or p.side != weights[pair].side
+                    if sides.get(pair) != p.side
                 ]
                 if specs:
                     return await self._plan(context, specs)
@@ -787,6 +808,8 @@ class PortfolioRebalancer:
             if phase == "REDUCE":
                 specs = []
                 for pair, p in sorted(held.items()):
+                    if pair in skipped:
+                        continue
                     target_amount = amounts[pair]
                     delta = self._delta(self._held_amount(p), target_amount)
                     if delta > 0:
@@ -804,7 +827,9 @@ class PortfolioRebalancer:
             if phase == "SYNC" or (self.limit_orders is not None and phase in {"OPEN", "INCREASE"}):
                 required = Decimal(0)
                 remaining = {}
-                for pair in amounts:
+                for pair in list(amounts):
+                    if pair in skipped:
+                        continue
                     missing = self._delta(
                         amounts[pair], self._held_amount(held[pair]) if pair in held else 0.0
                     )
@@ -812,12 +837,15 @@ class PortfolioRebalancer:
                         price = self._cost_price(
                             context,
                             pair,
-                            weights[pair].side,
+                            sides[pair],
                             float(await context.market.get_current_price(pair)),
                         )
-                        quantity = self._quantity(
-                            context, pair, missing, price, allow_dust=pair in held
-                        )
+                        quantity = self._quantity(context, pair, missing, price, allow_dust=True)
+                        if not quantity and pair not in held:
+                            # A price move since preflight can put an empty slot under its minimum.
+                            skipped[pair] = None
+                            del amounts[pair]
+                            continue
                         required += (
                             Decimal(str(quantity))
                             * Decimal(str(price))
@@ -831,14 +859,15 @@ class PortfolioRebalancer:
                         )
                     await self._shrink_remaining(context, held, remaining, required, balance.free)
                     amounts = state["amounts"]
+                    skipped = state["skipped_minimum"]
                 if phase == "SYNC":
                     state["phase"] = "OPEN"
                     phase = "OPEN"
             if phase == "OPEN":
                 specs = [
-                    (pair, w.side, amounts[pair], True)
-                    for pair, w in weights.items()
-                    if pair not in held
+                    (pair, side, amounts[pair], True)
+                    for pair, side in sides.items()
+                    if pair not in held and pair not in skipped
                 ]
                 if specs:
                     return await self._plan(context, specs, balance=balance)
@@ -846,7 +875,9 @@ class PortfolioRebalancer:
                 phase = "INCREASE"
             if phase == "INCREASE":
                 specs = []
-                for pair, w in weights.items():
+                for pair, side in sides.items():
+                    if pair in skipped:
+                        continue
                     underweight = held.get(pair)
                     if underweight is not None:
                         delta = self._delta(amounts[pair], self._held_amount(underweight))
@@ -854,7 +885,7 @@ class PortfolioRebalancer:
                             price = float(await context.market.get_current_price(pair))
                             quantity = self._quantity(context, pair, delta, price, allow_dust=True)
                             if quantity:
-                                specs.append((pair, w.side, quantity, True))
+                                specs.append((pair, side, quantity, True))
                 if specs:
                     return await self._plan(context, specs, balance=balance)
                 state["phase"] = "RECONCILE"
@@ -865,7 +896,12 @@ class PortfolioRebalancer:
             self._verified_at = context.now
             await self._result_snapshot(context)
             await self._save(context)
-            logger.info("portfolio %s COMPLETE: %d slots", self.strategy_id, len(weights))
+            logger.info(
+                "portfolio %s COMPLETE: %d held, %d skipped",
+                self.strategy_id,
+                len(amounts),
+                len(skipped),
+            )
             return ()
         except (PortfolioTargetError, OSError, TimeoutError) as exc:
             return await self._stopped_short(context, exc, under_way=self._under_way(target))
@@ -965,8 +1001,8 @@ class PortfolioRebalancer:
         Called only after pending orders settle, before limit increases. One scale
         applies to the remaining notional, then each venue lot is rounded down.
         No holding is sold to meet the smaller target and no target grows again
-        when funds recover. If an empty slot cannot meet its minimum, nothing
-        is changed and the normal INCOMPLETE path keeps it safe to retry.
+        when funds recover. Keep the original plan retryable if fresh funds
+        cannot cover even one of the remaining orders.
         """
 
         assert self.state is not None
@@ -978,18 +1014,25 @@ class PortfolioRebalancer:
         )
         scale = available / required
         amounts = dict(self.state["amounts"])
+        skipped = dict(self.state.get("skipped_minimum", {}))
         cost = Decimal(0)
         for pair, (missing, price) in remaining.items():
             raw = Decimal(str(missing)) * scale
             value = float(raw)
             if Decimal(str(value)) > raw:
                 value = math.nextafter(value, 0)
-            quantity = self._quantity(context, pair, value, price, allow_dust=pair in held)
+            quantity = self._quantity(context, pair, value, price, allow_dust=True)
+            if not quantity and pair not in held:
+                del amounts[pair]
+                skipped[pair] = None
+                continue
             current = self._held_amount(held[pair]) if pair in held else 0.0
             amounts[pair] = float(Decimal(str(current)) + Decimal(str(quantity)))
             cost += (
                 Decimal(str(quantity)) * Decimal(str(price)) / Decimal(str(self.leverage_for(pair)))
             )
+        if not cost and len(amounts) < len(self.state["amounts"]):
+            raise PortfolioTargetError("all remaining openings below exchange minimum")
         if cost > available:
             raise PortfolioTargetError("resized target exceeds fresh funding")
         self.state["funding_adjustment"] = {
@@ -1000,6 +1043,7 @@ class PortfolioRebalancer:
             "after": amounts,
         }
         self.state["amounts"] = amounts
+        self.state["skipped_minimum"] = skipped
         await self._save(context)
 
     async def _plan(self, context: LiveContext, specs, *, balance=None):
@@ -1047,7 +1091,9 @@ class PortfolioRebalancer:
                     amount,
                     slot_quantity(float(max(Decimal(0), headroom - reserve)), 1, leverage, price),
                 )
-            amount = self._quantity(context, pair, amount, price)
+            amount = self._quantity(context, pair, amount, price, allow_dust=True)
+            if not amount:
+                continue
             margin = (
                 Decimal(str(amount)) * Decimal(str(price)) / Decimal(str(leverage))
                 if adding
@@ -1077,6 +1123,8 @@ class PortfolioRebalancer:
                     **quoting,
                 }
             )
+        if not entries:
+            return await self.incomplete(context, "remaining orders below exchange minimum")
         marked = await self._marked_margin(context)
         if self._net_margin_mode:
             assert self._net_margin is not None and balance is not None
@@ -1200,9 +1248,9 @@ class PortfolioRebalancer:
 
         assert self.state is not None
         amounts = self.state.get("amounts", {})
-        sides = {
-            w.instrument_id: w.side for w in PortfolioTarget.parse(self.state["target"]).weights
-        }
+        sides = executable_sides(
+            PortfolioTarget.parse(self.state["target"]), self.state.get("skipped_minimum", {})
+        )
         held = {p.pair: p for p in context.ledger.positions_of(self.strategy_id)}
         return sorted(
             pair
@@ -1633,9 +1681,9 @@ class PortfolioRebalancer:
                 return False
         dust = {}
         equity = self.state.get("equity", self.state["budget"] / self.capital_weight)
-        for w in target.weights:
-            p = held[w.instrument_id]
-            if p.side != w.side:
+        for pair, side in executable_sides(target, self.state.get("skipped_minimum", {})).items():
+            p = held[pair]
+            if p.side != side:
                 return False
             delta = self._delta(amounts[p.pair], self._held_amount(p))
             if delta == 0:
