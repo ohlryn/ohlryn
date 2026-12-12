@@ -35,7 +35,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from fractions import Fraction
@@ -97,6 +97,7 @@ from ohlryn.application.live.monitoring import (
     not_recorded,
 )
 from ohlryn.application.live.notify import (
+    ALERT_OWNED,
     REPEAT_KEY,
     EventNotifier,
     Notifier,
@@ -261,6 +262,45 @@ class AccountObservation(Enum):
     DEFERRED = "deferred"
     #: The reading did not happen and the reason was not congestion.
     FAILED = "failed"
+
+
+@dataclass(slots=True)
+class _AccountOutage:
+    """The account readings that failed since the last one that did not.
+
+    A venue that is down fails every audit the same way: 2026-12-04, thirty
+    connection timeouts in 72 minutes were thirty alerts. Each cause is alerted
+    on its first failure only, and the reading that finally succeeds announces
+    the end with what was withheld, so silence after an alert means the
+    account is still unread. Every failure is still logged in full, and the
+    safety threshold counts them as before -- this decides who hears, not what
+    the run does.
+    """
+
+    since: datetime
+    #: Failures per cause, in the order the causes first appeared.
+    causes: dict[str, int] = field(default_factory=dict)
+
+    def first(self, failure: BaseException) -> bool:
+        """Count one failure; whether its cause is new to this outage."""
+
+        cause = type(failure).__name__
+        code = getattr(failure, "code", None)
+        if code is not None:
+            cause = f"{cause} {code}"
+        count = self.causes.get(cause, 0)
+        self.causes[cause] = count + 1
+        return count == 0
+
+    def recovery(self, now: datetime) -> str:
+        failed = sum(self.causes.values())
+        minutes = max(0, round((now - self.since).total_seconds() / 60))
+        causes = ", ".join(f"{cause} ×{count}" for cause, count in self.causes.items())
+        return (
+            f"✅ account observation recovered after {failed} failed "
+            f"reading{'s' if failed != 1 else ''} over {minutes}m, since "
+            f"{self.since.astimezone(UTC):%H:%M:%S} UTC: {causes}"
+        )
 
 
 def _unprojected_fill(coordinator: LiveExecutionCoordinator) -> Callable[[str], bool]:
@@ -552,6 +592,9 @@ class LiveApplication:
         # or acted on (stream down); each once, until an audit succeeds.
         self._audit_failures_announced = False
         self._audit_failures_tripped = False
+        # The failed account readings since the last good one, by cause; see
+        # `_AccountOutage`. `None` while the last reading succeeded.
+        self._account_outage: _AccountOutage | None = None
         # When the account observation may be attempted again, on the monotonic
         # clock, after the venue refused it for asking too often. `None` is
         # "now"; it is never set by anything but a rate-limit refusal.
@@ -4426,8 +4469,14 @@ class LiveApplication:
                 self._audit_ok = False
             await self._count_account_observation_failure(safety)
             return AccountObservation.FAILED
-        except Exception:
-            logger.exception("live account observation failed")
+        except Exception as failure:
+            outage = self._account_outage
+            if outage is None:
+                outage = self._account_outage = _AccountOutage(since=self._clock.now())
+            logger.exception(
+                "live account observation failed",
+                extra=None if outage.first(failure) else {ALERT_OWNED: True},
+            )
             if not healthy:
                 self._audit_ok = False
             await self._count_account_observation_failure(safety)
@@ -4438,6 +4487,11 @@ class LiveApplication:
         self._audit_failures_tripped = False
         self._account_observation_stand_downs = 0
         self._account_audited_at = time.monotonic()
+        outage, self._account_outage = self._account_outage, None
+        if outage is not None:
+            recovered = outage.recovery(self._clock.now())
+            logger.info("%s", recovered)
+            await self._alert(recovered)
         if not healthy:
             self._audit_ok = True
         if orders_due:

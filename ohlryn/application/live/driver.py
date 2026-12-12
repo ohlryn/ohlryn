@@ -69,6 +69,7 @@ from ohlryn.application.live.errors import LiveConfigError, LivePluginError
 from ohlryn.application.live.grid_state import grid_attempt_record
 from ohlryn.application.live.handler import CancelOrder, LiveContext, OrderCommand, SubmitOrder
 from ohlryn.application.live.monitoring import StrategyMarketState
+from ohlryn.application.live.notify import ALERT_OWNED
 from ohlryn.application.live.position_ledger import NET_TOLERANCE
 from ohlryn.application.live.selection_state import load_selection, save_selection
 from ohlryn.application.live.session_candles import SessionCandles
@@ -4575,7 +4576,7 @@ class LiveStrategyDriver:
                     symbol,
                     decision,
                     amount,
-                    extra={"live_protection_notice": True},
+                    extra={ALERT_OWNED: True},
                 )
             return True
         if position.get_custom_data(shortfall_key) is not None:
