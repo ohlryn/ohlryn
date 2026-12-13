@@ -214,25 +214,22 @@ downgrading requires an explicit migration, not loading stale v1 state.
 Split rebalance fills preserve their individual quantity/PnL history in the same
 ledger transaction and retain one cumulative order total for cost reconciliation.
 
-A round -- one target identity -- is reconciled instrument by instrument from
-its checkpoint (`ohlryn.application.live.portfolio_reconciliation`,
-`PortfolioRebalancer.reconciliation`). A new round records `slots`: each
-instrument's signed holding, sizing price, leverage and sized quantity at the
-start. `adjustments` names why a target quantity differs from the sized one:
+A round -- one target identity -- keeps its start in its checkpoint and in
+`portfolio.result:{strategy_id}:{target_id}`. `slots` holds, for every
+instrument the target names or the strategy held, the signed holding at the
+start (`held`), the sizing price (`price`), `leverage`, and the first sized
+quantity (`sized`, `0` for a slot left in cash). It is written once, before
+the first order, and is not changed by fills, restarts or later resizes.
+`adjustments` names why a frozen target quantity differs from `sized`:
 `below_minimum` (left in cash at the start), `kept_below_minimum` (a holding
 kept because its trade is under the minimum), `below_minimum_at_open` (a price
 move put an unopened slot under its minimum) and `funding_shortfall` (cut or
-dropped to fresh funds). Each order is classified as never sent (`planned` or
-`blocked`), rejected, ended unfilled (canceled or expired, including a
-withdrawn quote), filled or still working, and counts once at its cumulative
-fill by client identity. A row is `balanced` when its start plus the round's
-own fills equals the holding; anything else is a fill the round cannot
-account for. Restarts keep the same checkpoint and identities, so the same
-round reconciles to the same rows. `exposure` returns long and short target and
-held margin at the sizing prices and splits the unused budget into the funding
-cut, slots left in cash and the remainder. A split restates `slots` and marks
-the instrument `restated`; its earlier orders stay in the old units and its
-balance is not checked. Rounds started by an older engine have no `slots`.
+dropped to fresh funds). Orders, fills and recovery are unchanged; together
+with the existing `orders`, `amounts` and ledger fills these let a round be
+reconciled from target to holding outside the engine. A split restates the
+instrument's `slots` row into the new units and marks it `restated`; the
+round's earlier orders stay in the old units. Rounds stored by an older engine
+have neither key and restore as before.
 
 Successful fill/terminal projection queues a coalesced portfolio-only wakeup.
 The owning runner consumes it after coordinator locks release, rechecks admission
