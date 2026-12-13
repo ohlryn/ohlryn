@@ -14,7 +14,8 @@ use crate::trade::PositionSide;
 /// Long the `long_count` highest scores, short the `short_count` lowest.
 ///
 /// Longs run from the highest score down and shorts from the lowest up. Equal
-/// scores keep their input order. One instrument is never on both sides.
+/// scores keep their input order on either side. Shorts are picked from the
+/// instruments not taken long, so one instrument is never on both sides.
 pub fn rank(
     scores: &[(String, f64)],
     long_count: usize,
@@ -26,17 +27,22 @@ pub fn rank(
     if long_count + short_count > scores.len() {
         return Err("ranking counts exceed the scored instruments".into());
     }
-    let mut ordered: Vec<_> = scores.iter().collect();
-    // Stable, so equal scores keep their input order as Python's `sorted` does.
-    ordered.sort_by(|(_, a), (_, b)| b.total_cmp(a));
-    let longs = ordered[..long_count]
+    // Stable sorts, so equal scores keep their input order as Python's `sorted` does.
+    let mut descending: Vec<_> = scores.iter().collect();
+    descending.sort_by(|(_, a), (_, b)| b.total_cmp(a));
+    let longs: Vec<_> = descending[..long_count]
         .iter()
-        .map(|(pair, _)| (pair.clone(), PositionSide::Long));
-    let shorts = ordered[ordered.len() - short_count..]
+        .map(|(pair, _)| (pair.clone(), PositionSide::Long))
+        .collect();
+    let mut rest: Vec<_> = scores
         .iter()
-        .rev()
+        .filter(|(pair, _)| !longs.iter().any(|(long, _)| long == pair))
+        .collect();
+    rest.sort_by(|(_, a), (_, b)| a.total_cmp(b));
+    let shorts = rest[..short_count]
+        .iter()
         .map(|(pair, _)| (pair.clone(), PositionSide::Short));
-    Ok(longs.chain(shorts).collect())
+    Ok(longs.into_iter().chain(shorts).collect())
 }
 
 pub fn equal_weights(selection: &[(String, PositionSide)]) -> Vec<f64> {

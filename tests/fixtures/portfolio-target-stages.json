@@ -6,7 +6,7 @@
       "scores": [["DDD", 0.1], ["BBB", 0.3], ["AAA", 0.1], ["CCC", 0.1]],
       "long_count": 2,
       "short_count": 1,
-      "expected": [["BBB", "long"], ["DDD", "long"], ["CCC", "short"]]
+      "expected": [["BBB", "long"], ["DDD", "long"], ["AAA", "short"]]
     },
     {
       "name": "shorts_run_from_the_lowest_score",
@@ -14,6 +14,20 @@
       "long_count": 0,
       "short_count": 2,
       "expected": [["CCC", "short"], ["AAA", "short"]]
+    },
+    {
+      "name": "equal_short_scores_keep_input_order",
+      "scores": [["AAA", 0.0], ["BBB", 0.0], ["CCC", 0.0], ["DDD", 0.4]],
+      "long_count": 0,
+      "short_count": 2,
+      "expected": [["AAA", "short"], ["BBB", "short"]]
+    },
+    {
+      "name": "equal_scores_go_long_first_then_short_in_input_order",
+      "scores": [["AAA", 0.0], ["BBB", 0.0], ["CCC", 0.0]],
+      "long_count": 1,
+      "short_count": 2,
+      "expected": [["AAA", "long"], ["BBB", "short"], ["CCC", "short"]]
     },
     {
       "name": "one_instrument_cannot_take_both_sides",

@@ -36,18 +36,21 @@ def rank(
     """Long the ``long_count`` highest scores, short the ``short_count`` lowest.
 
     Longs run from the highest score down and shorts from the lowest up. Equal
-    scores keep their input order. One instrument is never on both sides.
+    scores keep their input order on either side. Shorts are picked from the
+    instruments not taken long, so one instrument is never on both sides.
     """
     if any(not math.isfinite(score) for _, score in scores):
         raise PortfolioTargetError("ranking scores must be finite")
     if long_count < 0 or short_count < 0 or long_count + short_count > len(scores):
         raise PortfolioTargetError("ranking counts exceed the scored instruments")
-    ordered = sorted(scores, key=lambda item: -item[1])
-    longs = [(pair, PositionSide.LONG) for pair, _ in ordered[:long_count]]
-    shorts = [
-        (pair, PositionSide.SHORT) for pair, _ in reversed(ordered[len(ordered) - short_count :])
-    ]
-    return (*longs, *shorts)
+    # sorted is stable: equal scores stay in input order in both directions.
+    longs = [pair for pair, _ in sorted(scores, key=lambda item: -item[1])[:long_count]]
+    rest = [item for item in scores if item[0] not in longs]
+    shorts = [pair for pair, _ in sorted(rest, key=lambda item: item[1])[:short_count]]
+    return (
+        *((pair, PositionSide.LONG) for pair in longs),
+        *((pair, PositionSide.SHORT) for pair in shorts),
+    )
 
 
 def equal_weights(selection: Selection) -> tuple[float, ...]:
