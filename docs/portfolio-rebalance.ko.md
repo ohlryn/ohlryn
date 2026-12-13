@@ -268,6 +268,18 @@ checkpoint 수동 수정은 자동 복구 절차가 아니다. 원인을 확인�
 새 context는 AllocationContext의 시점·가격 데이터·설정 개념을 확장한다.
 롱/숏·현금·목표 유지가 필요하므로 반환형은 단순 비중 dict와 구분한다.
 
+`ohlryn.strategy.target_stages`(Rust는 `crates/ohlryn-engine/src/target_stages.rs`)는
+판단을 교체할 수 있는 세 단계로 나눈다. `rank(scores, long_count=, short_count=)`가
+종목과 방향을 고르고(롱은 점수가 높은 순, 숏은 낮은 순, 같은 점수는 입력 순서),
+`equal_weights` 또는 `inverse_volatility_weights`가 비중을 나누며,
+`volatility_scale(realized, target)`가 노출을 정한다. `staged_target`이 셋을 합치고
+나머지를 현금으로 둔다. 점수, 변동성 추정치, 종목 수, 목표치는 전략의 파라미터로 남는다.
+전략은 어느 한 단계를 자기 함수로 바꿀 수 있다. `staged_target`은 단계별 결과를
+`diagnostics["stages"]`에 남기므로 두 판단이 처음 갈린 단계를 확인할 수 있다.
+`tests/fixtures/portfolio-target-stages.json`의 롱숏 예제와 현금 보유 롱 예제를 두 언어가
+한 단계씩 바꾼 경우까지 같은 값으로 재현해야 한다. `tests/fixtures/portfolio-decision-replay.json`은
+같은 종류의 예제를 Python 백테스트, Rust 백테스트, 라이브로 실행해 세 경로가 같은 주문을 내는지 확인한다.
+
 ### 주문 방식
 
 `execution`은 리밸런싱 차이 주문을 어떻게 낼지 정한다. 실행 설정이 아니라 선언인 이유는
