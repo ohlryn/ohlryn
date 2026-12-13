@@ -293,3 +293,88 @@ def test_a_frame_the_source_did_not_normalize_is_still_normalized() -> None:
     trades, _ = engine.run()
 
     assert len(trades) == 1
+
+
+def _store_pairs(root, count: int) -> list[str]:
+    venue = root / "binance"
+    venue.mkdir(parents=True)
+    pairs = []
+    for number in range(count):
+        frame = _frame([100.0] * 6, start_offset=number % 3)
+        frame = frame[["date", "open", "high", "low", "close", "volume"]]
+        frame.reset_index(drop=True).to_feather(venue / f"P{number}_USDT-1h.feather")
+        pairs.append(f"P{number}/USDT")
+    return pairs
+
+
+def test_deriving_both_window_bounds_reads_each_pair_file_once(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An unstated window costs one read per pair, not one per pair per bound."""
+
+    original = engine_data.read_table
+    tally = _Tally()
+
+    def counted(path, columns=None):
+        tally.calls += 1
+        return original(path, columns=columns)
+
+    reads = []
+    for count in (3, 30):
+        pairs = _store_pairs(tmp_path / str(count), count)
+        common = {
+            "data_dir": tmp_path / str(count),
+            "exchange": "binance",
+            "market_type": "crypto",
+        }
+        separately = (
+            engine_data.get_data_start_date(pairs, "1h", **common),
+            engine_data.get_data_end_date(pairs, "1h", delisted_after=timedelta(days=1), **common),
+        )
+        tally.calls = 0
+        monkeypatch.setattr(engine_data, "read_table", counted)
+        together = engine_data.get_data_bounds(
+            pairs, "1h", delisted_after=timedelta(days=1), **common
+        )
+        monkeypatch.setattr(engine_data, "read_table", original)
+        assert together == separately
+        reads.append(tally.calls)
+
+    assert reads == [3, 30]
+
+
+def test_validating_dates_already_parsed_does_not_parse_them_again(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A datetime column skips ``pd.to_datetime``, whose cache check hashes every row."""
+
+    from ohlryn.data import validate_market_series_frame
+
+    original = pd.to_datetime
+    tally = _Tally()
+
+    def counted(*args, **kwargs):
+        tally.calls += 1
+        return original(*args, **kwargs)
+
+    candles = _frame([100.0, 101.0, 102.0]).reset_index(drop=True)
+    candles["date"] = candles["date"].dt.tz_localize(None)
+    series = pd.DataFrame(
+        {
+            "date": pd.date_range("2026-01-01", periods=3, freq="1h", tz="UTC"),
+            "open_interest": [1.0, 2.0, 3.0],
+        }
+    )
+    monkeypatch.setattr(pd, "to_datetime", counted)
+    canonical = engine_data._canonical_strategy_frame(candles)
+    validate_market_series_frame(series, kind="open_interest", timeframe=timedelta(hours=1))
+    parsed = tally.calls
+    as_text = series.assign(date=series["date"].dt.strftime("%Y-%m-%dT%H:%M:%SZ"))
+    reparsed = validate_market_series_frame(
+        as_text, kind="open_interest", timeframe=timedelta(hours=1)
+    )
+
+    assert parsed == 0
+    assert tally.calls == 1
+    assert str(canonical["date"].dtype) == "datetime64[ns, UTC]"
+    assert list(reparsed["date"]) == list(series["date"])
