@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use ohlryn_engine::backtester::{BacktestConfig, Backtester, StrategyConfig};
 use ohlryn_engine::data::DataFrame;
@@ -9,7 +10,7 @@ use ohlryn_engine::portfolio::{
     PortfolioContext, PortfolioData, PortfolioWeight, RebalanceSchedule, TargetDecision,
 };
 use ohlryn_engine::quantity::QuantityRule;
-use ohlryn_engine::strategy::IStrategy;
+use ohlryn_engine::strategy::{IStrategy, ParamScheduleEntry, ScheduleEffect, ScheduledParam};
 use ohlryn_engine::trade::{OrderEffect, PositionSide};
 use serde::Deserialize;
 
@@ -33,6 +34,23 @@ struct Fixture {
     cases: Vec<Case>,
     rotation: Rotation,
     rule_history: RuleHistoryCase,
+    held_leverage: HeldLeverageCase,
+}
+
+#[derive(Deserialize)]
+struct RotationOverride {
+    long_weight: f64,
+    cash_weight: f64,
+    target: Vec<(String, String, f64)>,
+}
+
+#[derive(Deserialize)]
+struct HeldLeverageCase {
+    #[serde(flatten)]
+    case: Case,
+    rotation_leverage: i32,
+    rotation: RotationOverride,
+    rotation_orders: Vec<OrderPlan>,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +98,9 @@ struct Case {
 struct CandlePortfolio<'a> {
     fixture: &'a Fixture,
     case: &'a Case,
+    /// The rotation's weights when the case states its own.
+    rotation: Option<&'a RotationOverride>,
+    leverage: AtomicI32,
     decisions: Mutex<Vec<i64>>,
 }
 
@@ -93,7 +114,22 @@ impl IStrategy for CandlePortfolio<'_> {
     }
 
     fn custom_leverage(&self) -> i32 {
-        self.fixture.leverage
+        self.leverage.load(Ordering::SeqCst)
+    }
+
+    fn scheduled_params(&self) -> &'static [ScheduledParam] {
+        const PARAMS: &[ScheduledParam] =
+            &[ScheduledParam::new("custom_leverage", ScheduleEffect::RuntimeOnly)];
+        PARAMS
+    }
+
+    fn apply_schedule_params(&self, params: &serde_json::Value) {
+        let leverage = params["custom_leverage"].as_i64().expect("scheduled leverage");
+        self.leverage.store(leverage as i32, Ordering::SeqCst);
+    }
+
+    fn restore_schedule_params(&self) {
+        self.leverage.store(self.fixture.leverage, Ordering::SeqCst);
     }
 
     fn calculate_indicators(&self, _pair: &str, _df: &mut DataFrame) {}
@@ -181,7 +217,10 @@ impl IStrategy for CandlePortfolio<'_> {
         let mut weights = vec![PortfolioWeight {
             pair: ranked.last().unwrap().0.into(),
             side: PositionSide::Long,
-            weight: self.fixture.long_weight,
+            weight: match self.rotation {
+                Some(rotation) if rotated => rotation.long_weight,
+                _ => fixture.long_weight,
+            },
         }];
         let first_short = if rotated {
             fixture.rotation.first_short_weight
@@ -203,7 +242,10 @@ impl IStrategy for CandlePortfolio<'_> {
             .map(|w| (w.pair.clone(), entry_side(w.side).to_owned(), w.weight))
             .collect();
         let (expected, cash_weight) = if rotated {
-            (&fixture.rotation.target, fixture.rotation.cash_weight)
+            match self.rotation {
+                Some(rotation) => (&rotation.target, rotation.cash_weight),
+                None => (&fixture.rotation.target, fixture.rotation.cash_weight),
+            }
         } else {
             (&fixture.expected_target, fixture.cash_weight)
         };
@@ -227,9 +269,23 @@ fn replay(
     case: &Case,
     history: &BTreeMap<String, Vec<RuleEntry>>,
 ) -> BTreeMap<i64, Vec<OrderPlan>> {
+    replay_with(fixture, case, history, None, None)
+}
+
+/// `rotation_leverage` moves the strategy's leverage from just after the
+/// first decision through the rotation, as the Python replay's schedule does.
+fn replay_with(
+    fixture: &Fixture,
+    case: &Case,
+    history: &BTreeMap<String, Vec<RuleEntry>>,
+    rotation: Option<&RotationOverride>,
+    rotation_leverage: Option<i32>,
+) -> BTreeMap<i64, Vec<OrderPlan>> {
     let strategy = CandlePortfolio {
         fixture,
         case,
+        rotation,
+        leverage: AtomicI32::new(fixture.leverage),
         decisions: Mutex::new(Vec::new()),
     };
     let decision_hours = if case.rotate {
@@ -287,6 +343,16 @@ fn replay(
         pairs.clone(),
         1.0,
         strategy.name().into(),
+    )
+    .with_param_schedule(
+        rotation_leverage
+            .map(|leverage| ParamScheduleEntry {
+                start_ms: decision_times[0] + HOUR_MS,
+                end_ms: last_decision + HOUR_MS,
+                params: serde_json::json!({ "custom_leverage": leverage }),
+            })
+            .into_iter()
+            .collect(),
     );
     let config = BacktestConfig::single(
         strategy.name().into(),
@@ -428,5 +494,35 @@ fn rule_history_applies_the_rule_in_force_at_each_order() {
     assert_eq!(
         plans,
         BTreeMap::from([(decision, case.orders.clone()), (rotation, case.rotation_orders.clone())])
+    );
+}
+
+/// The Python twin is `test_held_position_keeps_the_leverage_it_was_opened_at`:
+/// BBB's short, opened at 1x, is increased at 1x after the leverage moves to 2x.
+#[test]
+fn held_position_keeps_the_leverage_it_was_opened_at() {
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/portfolio-decision-replay.json"
+    ))
+    .expect("valid portfolio replay fixture");
+    let case = &fixture.held_leverage;
+    let decision = fixture.start_ms + fixture.decision_hour as i64 * HOUR_MS;
+    let rotation = decision + fixture.interval_hours as i64 * HOUR_MS;
+    let opened: Vec<_> = fixture
+        .expected_target
+        .iter()
+        .zip(&case.case.backtest)
+        .map(|((pair, side, _), amount)| (pair.clone(), side.clone(), amount.unwrap(), false))
+        .collect();
+    let plans = replay_with(
+        &fixture,
+        &case.case,
+        &BTreeMap::new(),
+        Some(&case.rotation),
+        Some(case.rotation_leverage),
+    );
+    assert_eq!(
+        plans,
+        BTreeMap::from([(decision, opened), (rotation, case.rotation_orders.clone())])
     );
 }

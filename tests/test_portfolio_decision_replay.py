@@ -24,6 +24,7 @@ from _live_driver_fixtures import (
 )
 
 from ohlryn.application.live.driver import LiveStrategyDriver
+from ohlryn.application.live.errors import LiveConfigError
 from ohlryn.application.live.handler import LiveContext, LiveOrderBook
 from ohlryn.application.live.position_ledger import LedgerFedSink, LivePositionLedger
 from ohlryn.application.live.shared_config import StrategyDataRequirements
@@ -72,12 +73,30 @@ def order_side(side):
     return "buy" if side is PositionSide.LONG else "sell"
 
 
-def replay_strategy(decisions):
+def rotation_of(case):
+    return FIXTURE["rotation"] | case.get("rotation", {})
+
+
+def replay_strategy(decisions, case=None):
+    rotation = rotation_of(case or {})
+
     class CandlePortfolio(PortfolioStrategy):
         data = PortfolioData(history_bars=2, min_history_bars=2, include_holdings=True)
         schedule = IntervalSchedule(anchor=DECISION, interval=INTERVAL)
         can_short = True
         custom_leverage = FIXTURE["leverage"]
+        # Positions opened before the rotation keep the leverage they were opened at.
+        param_schedule = (
+            [
+                {
+                    "start": (DECISION + HOUR).isoformat(),
+                    "end": (ROTATION + HOUR).isoformat(),
+                    "params": {"custom_leverage": case["rotation_leverage"]},
+                }
+            ]
+            if case and "rotation_leverage" in case
+            else []
+        )
 
         async def compute_target(self, context):
             series = {pair: data["close"] for pair, data in context.price_data.items()}
@@ -87,19 +106,23 @@ def replay_strategy(decisions):
             rotated = context.data_through == ROTATION
             short_weight = FIXTURE["short_weight"]
             weights = (
-                PortfolioWeight(ranked[-1], PositionSide.LONG, FIXTURE["long_weight"]),
+                PortfolioWeight(
+                    ranked[-1],
+                    PositionSide.LONG,
+                    rotation.get("long_weight", FIXTURE["long_weight"])
+                    if rotated
+                    else FIXTURE["long_weight"],
+                ),
                 PortfolioWeight(
                     ranked[0],
                     PositionSide.SHORT,
-                    FIXTURE["rotation"]["first_short_weight"] if rotated else short_weight,
+                    rotation["first_short_weight"] if rotated else short_weight,
                 ),
                 PortfolioWeight(ranked[1], PositionSide.SHORT, short_weight),
             )
             decision = TargetDecision.allocate(
                 weights,
-                cash_weight=FIXTURE["rotation"]["cash_weight"]
-                if rotated
-                else FIXTURE["cash_weight"],
+                cash_weight=rotation["cash_weight"] if rotated else FIXTURE["cash_weight"],
             )
             decisions.append(
                 (
@@ -145,8 +168,8 @@ def assert_decisions(observed, case):
                         EXPECTED_TARGET, case["backtest"], strict=True
                     )
                 },
-                [tuple(slot) for slot in FIXTURE["rotation"]["target"]],
-                FIXTURE["rotation"]["cash_weight"],
+                [tuple(slot) for slot in rotation_of(case)["target"]],
+                rotation_of(case)["cash_weight"],
             )
         )
     assert observed == expected
@@ -183,7 +206,7 @@ async def backtest(case, tmp_path, run=None):
     engine = Backtester(
         START,
         end,
-        [StrategyRun("1h", list(PAIRS), replay_strategy(decisions), strategy_id=STRATEGY_ID)],
+        [StrategyRun("1h", list(PAIRS), replay_strategy(decisions, case), strategy_id=STRATEGY_ID)],
         data_dir=str(tmp_path),
         market_type="crypto",
         exchange="fixture",
@@ -401,6 +424,37 @@ async def test_portfolio_decision_replay(tmp_path, caplog):
     profile = os.environ.get("OHLRYN_REPLAY_MINIMUM_POLICY")
     if profile:
         assert observed_policies == {profile}
+
+
+async def test_held_position_keeps_the_leverage_it_was_opened_at(tmp_path):
+    """BBB's short was opened at 1x; the rotation raises the leverage to 2x.
+
+    Its increase is paid at the 1x it is held at, so the 24 USDT left in the
+    budget buys 2.4 rather than the 3.6 a 2x position would take. The Rust
+    twin is `held_position_keeps_the_leverage_it_was_opened_at`.
+    """
+    case = FIXTURE["held_leverage"]
+    orders, state = await backtest(case, tmp_path)
+    assert orders[DECISION] == [
+        (pair, side, amount, False)
+        for (pair, side, _), amount in zip(EXPECTED_TARGET, case["backtest"], strict=True)
+    ]
+    assert orders[ROTATION] == [tuple(order) for order in case["rotation_orders"]]
+    assert state["amounts"] == {PAIRS[3]: 230.4, PAIRS[1]: 4.8, PAIRS[0]: 2.4}
+    assert state["status"] == "INCOMPLETE"
+
+
+def test_live_refuses_the_leverage_change_a_held_position_needs():
+    """A live account holds one leverage, so the schedule above never starts."""
+    with pytest.raises(LiveConfigError, match="schedules custom_leverage"):
+        LiveStrategyDriver(
+            strategy_id=STRATEGY_ID,
+            strategy_type=replay_strategy([], FIXTURE["held_leverage"]),
+            params={},
+            instrument_ids=PAIRS,
+            capital_weight=1.0,
+            requirements=StrategyDataRequirements(primary_timeframe="1h", required_history_bars=2),
+        )
 
 
 def artifact_rules(run):
