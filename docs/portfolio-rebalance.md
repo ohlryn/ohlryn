@@ -366,6 +366,20 @@ weight given to a signal input is refused. See
 Return optional diagnostics and business state as finite JSON values; the engine
 owns hashing, caching, persistence and recovery.
 
+`ohlryn.strategy.target_stages` (mirrored in
+`crates/ohlryn-engine/src/target_stages.rs`) splits a decision into three
+replaceable steps: `rank(scores, long_count=, short_count=)` picks the slots
+(longs from the highest score, shorts from the lowest, equal scores in input
+order), `equal_weights` or `inverse_volatility_weights` allocates them, and
+`volatility_scale(realized, target)` sets the exposure; `staged_target` joins
+them and keeps the rest in cash. Scores, volatility estimates, counts and targets
+stay the strategy's parameters. A strategy can replace any one step with its own
+function; `staged_target` records each step's output in `diagnostics["stages"]`,
+so two decisions show the first step where they part.
+`tests/fixtures/portfolio-target-stages.json` holds a long/short and a long-only
+cash example that both languages must reproduce exactly, with one step replaced
+at a time.
+
 ### Order execution
 
 `execution` says how the rebalance's difference orders are sent. It is a

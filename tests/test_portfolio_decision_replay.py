@@ -39,6 +39,7 @@ from ohlryn.strategy.target import (
     PortfolioStrategy,
     TargetDecision,
 )
+from ohlryn.strategy.target_stages import rank
 
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures/portfolio-decision-replay.json").read_text()
@@ -81,19 +82,20 @@ def replay_strategy(decisions):
 
         async def compute_target(self, context):
             series = {pair: data["close"] for pair, data in context.price_data.items()}
-            ranked = sorted(
-                series, key=lambda pair: (series[pair].iloc[-1] / series[pair].iloc[0], pair)
+            # The shared ranking step picks the slots; the weights stay this strategy's.
+            selection = rank(
+                [(pair, data.iloc[-1] / data.iloc[0]) for pair, data in series.items()],
+                long_count=1,
+                short_count=2,
             )
             rotated = context.data_through == ROTATION
             short_weight = FIXTURE["short_weight"]
-            weights = (
-                PortfolioWeight(ranked[-1], PositionSide.LONG, FIXTURE["long_weight"]),
-                PortfolioWeight(
-                    ranked[0],
-                    PositionSide.SHORT,
-                    FIXTURE["rotation"]["first_short_weight"] if rotated else short_weight,
-                ),
-                PortfolioWeight(ranked[1], PositionSide.SHORT, short_weight),
+            first_short = FIXTURE["rotation"]["first_short_weight"] if rotated else short_weight
+            weights = tuple(
+                PortfolioWeight(pair, side, weight)
+                for (pair, side), weight in zip(
+                    selection, (FIXTURE["long_weight"], first_short, short_weight), strict=True
+                )
             )
             decision = TargetDecision.allocate(
                 weights,

@@ -10,6 +10,7 @@ use ohlryn_engine::portfolio::{
 };
 use ohlryn_engine::quantity::QuantityRule;
 use ohlryn_engine::strategy::IStrategy;
+use ohlryn_engine::target_stages::rank;
 use ohlryn_engine::trade::{OrderEffect, PositionSide};
 use serde::Deserialize;
 
@@ -155,31 +156,22 @@ impl IStrategy for CandlePortfolio<'_> {
                 .collect::<Vec<_>>()
         );
 
-        let mut ranked: Vec<_> = prices
+        // The shared ranking step picks the slots; the weights stay this strategy's.
+        let scores: Vec<_> = prices
             .iter()
-            .map(|(pair, values)| (*pair, values[1] / values[0]))
+            .map(|(pair, values)| (pair.to_string(), values[1] / values[0]))
             .collect();
-        ranked.sort_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| a.cmp(b)));
-        let mut weights = vec![PortfolioWeight {
-            pair: ranked.last().unwrap().0.into(),
-            side: PositionSide::Long,
-            weight: self.fixture.long_weight,
-        }];
         let first_short = if rotated {
             fixture.rotation.first_short_weight
         } else {
             fixture.short_weight
         };
-        weights.extend(
-            ranked[..2]
-                .iter()
-                .zip([first_short, fixture.short_weight])
-                .map(|((pair, _), weight)| PortfolioWeight {
-                    pair: (*pair).into(),
-                    side: PositionSide::Short,
-                    weight,
-                }),
-        );
+        let weights: Vec<_> = rank(&scores, 1, 2)
+            .unwrap()
+            .into_iter()
+            .zip([fixture.long_weight, first_short, fixture.short_weight])
+            .map(|((pair, side), weight)| PortfolioWeight { pair, side, weight })
+            .collect();
         let actual: Vec<_> = weights
             .iter()
             .map(|w| (w.pair.clone(), entry_side(w.side).to_owned(), w.weight))

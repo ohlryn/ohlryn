@@ -1,0 +1,101 @@
+{
+  "_comment": "Inputs and expected outputs for ohlryn.strategy.target_stages and crates/ohlryn-engine/src/target_stages.rs. Both languages must reproduce every value exactly; the volatilities are ones where a compensated sum would change the weights. Each example's swaps replace one step; holdings are the example's base amounts, so orders are the difference the swap alone causes.",
+  "rank": [
+    {
+      "name": "equal_scores_keep_input_order",
+      "scores": [["DDD", 0.1], ["BBB", 0.3], ["AAA", 0.1], ["CCC", 0.1]],
+      "long_count": 2,
+      "short_count": 1,
+      "expected": [["BBB", "long"], ["DDD", "long"], ["CCC", "short"]]
+    },
+    {
+      "name": "shorts_run_from_the_lowest_score",
+      "scores": [["AAA", -0.2], ["BBB", 0.3], ["CCC", -0.5], ["DDD", 0.0]],
+      "long_count": 0,
+      "short_count": 2,
+      "expected": [["CCC", "short"], ["AAA", "short"]]
+    },
+    {
+      "name": "one_instrument_cannot_take_both_sides",
+      "scores": [["AAA", 0.1], ["BBB", 0.2]],
+      "long_count": 2,
+      "short_count": 1,
+      "expected": null
+    }
+  ],
+  "examples": [
+    {
+      "name": "long_short_equal_weights",
+      "scores": [["AAA", 0.3], ["BBB", -0.1], ["CCC", 0.5], ["DDD", -0.4], ["EEE", 0.1], ["FFF", 0.1]],
+      "long_count": 2,
+      "short_count": 2,
+      "allocation": {"method": "equal"},
+      "risk": null,
+      "budget": 1000.0,
+      "price": 10.0,
+      "expected": {
+        "target": [["CCC", "long", 0.25], ["AAA", "long", 0.25], ["DDD", "short", 0.25], ["BBB", "short", 0.25]],
+        "cash_weight": 0.0,
+        "amounts": [["CCC", 25.0], ["AAA", 25.0], ["DDD", 25.0], ["BBB", 25.0]]
+      },
+      "swaps": [
+        {
+          "stage": "allocation",
+          "allocation": {"method": "inverse_volatility", "volatility": {"CCC": 0.1, "AAA": 0.2, "DDD": 0.3, "BBB": 0.7}},
+          "expected": {
+            "target": [
+              ["CCC", "long", 0.5060240963855422],
+              ["AAA", "long", 0.2530120481927711],
+              ["DDD", "short", 0.16867469879518077],
+              ["BBB", "short", 0.07228915662650603]
+            ],
+            "cash_weight": 0.0,
+            "amounts": [["CCC", 50.602], ["AAA", 25.301], ["DDD", 16.867], ["BBB", 7.228]],
+            "orders": [["CCC", "buy", 25.602], ["AAA", "buy", 0.301], ["DDD", "buy", 8.133], ["BBB", "buy", 17.772]]
+          }
+        }
+      ]
+    },
+    {
+      "name": "long_only_with_cash",
+      "scores": [["WWW", 0.08], ["XXX", 0.12], ["YYY", -0.02], ["ZZZ", 0.05]],
+      "long_count": 2,
+      "short_count": 0,
+      "allocation": {"method": "equal"},
+      "risk": {"realized": 0.25, "target": 0.2},
+      "budget": 1000.0,
+      "price": 10.0,
+      "expected": {
+        "target": [["XXX", "long", 0.4], ["WWW", "long", 0.4]],
+        "cash_weight": 0.19999999999999996,
+        "amounts": [["XXX", 40.0], ["WWW", 40.0]]
+      },
+      "swaps": [
+        {
+          "stage": "risk_scale",
+          "risk": {"realized": 0.25, "target": 0.3},
+          "expected": {
+            "target": [["XXX", "long", 0.5], ["WWW", "long", 0.5]],
+            "cash_weight": 0.0,
+            "amounts": [["XXX", 50.0], ["WWW", 50.0]],
+            "orders": [["XXX", "buy", 10.0], ["WWW", "buy", 10.0]]
+          }
+        },
+        {
+          "stage": "ranking",
+          "long_count": 3,
+          "expected": {
+            "target": [
+              ["XXX", "long", 0.26666666666666666],
+              ["WWW", "long", 0.26666666666666666],
+              ["ZZZ", "long", 0.26666666666666666]
+            ],
+            "cash_weight": 0.19999999999999996,
+            "amounts": [["XXX", 26.666], ["WWW", 26.666], ["ZZZ", 26.666]],
+            "orders": [["XXX", "sell", 13.334], ["WWW", "sell", 13.334], ["ZZZ", "buy", 26.666]]
+          }
+        }
+      ]
+    }
+  ]
+}
