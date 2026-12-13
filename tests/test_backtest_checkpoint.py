@@ -1722,7 +1722,14 @@ def test_instrument_quantity_constraints_survive_serialized_checkpoint():
     args = dict(original._constructor_arguments)
     pair = original.strategy_runs[0].pairs[0]
     args["instruments"] = [
-        replace(original.executor.instrument(pair), quantity_step=0.01, min_notional=5)
+        replace(
+            original.executor.instrument(pair),
+            quantity_step=0.01,
+            min_notional=5,
+            rule_history=[
+                {"effective_from": "2026-01-01T00:00:00Z", "observed_at": "2026-01-02T00:00:00Z"}
+            ],
+        )
     ]
     engine = Backtester(**args)
     result = engine.run_checkpointed(producer_fingerprint="lots-v1", generation_id="g1")

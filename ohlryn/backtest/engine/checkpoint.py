@@ -288,6 +288,11 @@ def _encode(value: Any) -> Any:
                     and getattr(value, f.name) is None
                 )
                 and not (
+                    isinstance(value, spec.InstrumentSpec)
+                    and f.name == "rule_history"
+                    and not value.rule_history
+                )
+                and not (
                     isinstance(value, trade.Order)
                     and f.name == "provenance"
                     and not value.provenance
@@ -320,6 +325,7 @@ def _decode(value: Any) -> Any:
         if cls is spec.InstrumentSpec:
             for key in ("quantity_step", "min_quantity", "min_notional"):
                 saved_fields.setdefault(key, None)
+            saved_fields.setdefault("rule_history", {"tuple": []})
         if cls is trade.Order:
             saved_fields.setdefault("reference_price", None)
             saved_fields.setdefault("provenance", {"mapping": []})

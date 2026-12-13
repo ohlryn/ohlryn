@@ -271,6 +271,7 @@ pub struct Backtester {
     funding_series: HashMap<String, FundingRateData>,
     /// Lot constraints per pair, for portfolio sizing (pair → rule).
     quantity_rules: HashMap<String, QuantityRule>,
+    quantity_rule_history: HashMap<String, Vec<(i64, QuantityRule)>>,
     /// Series portfolio strategies read beside their pairs ((pair, timeframe) → frame).
     auxiliary_frames: HashMap<(String, String), DataFrame>,
     /// Per-position leverage ceiling, matching the canonical account margin.
@@ -674,6 +675,7 @@ impl Backtester {
             config,
             funding_series: HashMap::new(),
             quantity_rules: HashMap::new(),
+            quantity_rule_history: HashMap::new(),
             auxiliary_frames: HashMap::new(),
             max_leverage: None,
             short_enabled: None,
@@ -755,6 +757,17 @@ impl Backtester {
     /// units.
     pub fn with_quantity_rules(mut self, rules: HashMap<String, QuantityRule>) -> Self {
         self.quantity_rules = rules;
+        self
+    }
+
+    /// Each pair's lot rule over time, as `(effective_from_ms, rule)` in
+    /// increasing order. A portfolio order uses the entry in force at its
+    /// candle; before a pair's first entry its fixed rule stands in.
+    pub fn with_quantity_rule_history(
+        mut self,
+        history: HashMap<String, Vec<(i64, QuantityRule)>>,
+    ) -> Self {
+        self.quantity_rule_history = history;
         self
     }
 
@@ -1220,6 +1233,7 @@ impl Backtester {
             &self.config.timeframe,
             &pair_to_global_idx,
             &self.quantity_rules,
+            &self.quantity_rule_history,
             &self.auxiliary_frames,
         )?;
         let portfolio_owned = portfolios.owned();

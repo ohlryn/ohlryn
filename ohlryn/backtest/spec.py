@@ -8,7 +8,9 @@ import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from enum import StrEnum
+from itertools import pairwise
 from types import MappingProxyType
 from typing import Any, ClassVar, Protocol, cast, runtime_checkable
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -26,6 +28,7 @@ from ohlryn.backtest._validation import (
     _require_nonempty_string,
     _require_sequence,
     _validate_mapping_fields,
+    require_utc_datetime,
 )
 
 _OPAQUE_PROFILE_FIELDS = frozenset({"data", "workspace"})
@@ -181,9 +184,58 @@ class InstrumentType(StrEnum):
     SYNTHETIC = "synthetic"
 
 
+_RULE_FIELDS = ("quantity_step", "min_quantity", "min_notional")
+
+
+@dataclass(frozen=True)
+class InstrumentRuleEntry:
+    """One venue lot rule, from when it was in force.
+
+    ``effective_from`` is when the venue started enforcing it and decides
+    which entry an order uses. ``observed_at`` is when it was seen; it is
+    recorded beside the order and never moves the entry's start. An omitted
+    constraint is not enforced while the entry is in force.
+    """
+
+    effective_from: datetime
+    observed_at: datetime
+    quantity_step: int | float | None = None
+    min_quantity: int | float | None = None
+    min_notional: int | float | None = None
+
+    def __post_init__(self) -> None:
+        for name in ("effective_from", "observed_at"):
+            value = getattr(self, name)
+            if isinstance(value, str):
+                try:
+                    value = datetime.fromisoformat(value)
+                except ValueError as exc:
+                    raise SpecValidationError(
+                        f"instrument rule_history {name} must be an ISO-8601 UTC time"
+                    ) from exc
+            object.__setattr__(
+                self, name, require_utc_datetime(value, f"instrument rule_history {name}")
+            )
+        _require_positive_rule_fields(self, "instrument rule_history")
+
+
+def _require_positive_rule_fields(value: object, label: str) -> None:
+    for name in _RULE_FIELDS:
+        number = getattr(value, name)
+        if number is not None and _require_finite_number(number, f"{label} {name}") <= 0:
+            raise SpecValidationError(f"{label} {name} must be greater than zero")
+
+
 @dataclass(frozen=True)
 class InstrumentSpec:
-    """Tradable instrument metadata independent of candle storage."""
+    """Tradable instrument metadata independent of candle storage.
+
+    ``quantity_step``, ``min_quantity`` and ``min_notional`` are the fixed
+    lot rule. ``rule_history`` is the venue's rule over time, as operations
+    supplied it; where it is given an order uses the entry in force at its
+    time, and before its first entry the rule of the time is unknown and the
+    fixed rule (or continuous units) stands in.
+    """
 
     id: str
     currency: str
@@ -198,6 +250,7 @@ class InstrumentSpec:
     quantity_step: int | float | None = None
     min_quantity: int | float | None = None
     min_notional: int | float | None = None
+    rule_history: Sequence[InstrumentRuleEntry | Mapping[str, Any]] = ()
 
     def __post_init__(self) -> None:
         for field_name in ("id", "currency", "settlement_currency"):
@@ -208,10 +261,16 @@ class InstrumentSpec:
             allowed = ", ".join(member.value for member in InstrumentType)
             raise SpecValidationError(f"instrument type must be one of {allowed}") from exc
         object.__setattr__(self, "instrument_type", instrument_type)
-        for name in ("quantity_step", "min_quantity", "min_notional"):
-            value = getattr(self, name)
-            if value is not None and _require_finite_number(value, f"instrument {name}") <= 0:
-                raise SpecValidationError(f"instrument {name} must be greater than zero")
+        _require_positive_rule_fields(self, "instrument")
+        history = tuple(
+            _coerce_rule_entry(entry, "instrument rule_history item")
+            for entry in _require_sequence(self.rule_history, "instrument rule_history")
+        )
+        if any(a.effective_from >= b.effective_from for a, b in pairwise(history)):
+            raise SpecValidationError(
+                "instrument rule_history must be in strictly increasing effective_from order"
+            )
+        object.__setattr__(self, "rule_history", history)
         if self.multiplier is None:
             return
         multiplier = _require_finite_number(self.multiplier, "instrument multiplier")
@@ -790,7 +849,7 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
         mapping,
         label,
         required={"id", "currency", "settlement_currency", "type"},
-        optional={"multiplier", "quantity_step", "min_quantity", "min_notional"},
+        optional={"multiplier", "quantity_step", "min_quantity", "min_notional", "rule_history"},
     )
     return InstrumentSpec(
         id=mapping["id"],
@@ -801,7 +860,23 @@ def _coerce_instrument(value: object, label: str) -> InstrumentSpec:
         quantity_step=mapping.get("quantity_step"),
         min_quantity=mapping.get("min_quantity"),
         min_notional=mapping.get("min_notional"),
+        rule_history=mapping.get("rule_history", ()),
     )
+
+
+def _coerce_rule_entry(value: object, label: str) -> InstrumentRuleEntry:
+    if isinstance(value, InstrumentRuleEntry):
+        return value
+    mapping = _require_mapping(value, label)
+    _validate_mapping_fields(
+        mapping,
+        label,
+        required={"effective_from", "observed_at"},
+        optional=set(_RULE_FIELDS),
+    )
+    for name in ("effective_from", "observed_at"):
+        _require_nonempty_string(mapping[name], f"{label} {name}")
+    return InstrumentRuleEntry(**mapping)
 
 
 def _derive_instrument_from_id(instrument_id: str, label: str) -> InstrumentSpec:
@@ -1276,7 +1351,22 @@ def _to_plain(value: object) -> object:
             "multiplier": value.multiplier,
             **{
                 name: getattr(value, name)
-                for name in ("quantity_step", "min_quantity", "min_notional")
+                for name in _RULE_FIELDS
+                if getattr(value, name) is not None
+            },
+            **(
+                {"rule_history": [_to_plain(entry) for entry in value.rule_history]}
+                if value.rule_history
+                else {}
+            ),
+        }
+    if isinstance(value, InstrumentRuleEntry):
+        return {
+            "effective_from": value.effective_from.isoformat(),
+            "observed_at": value.observed_at.isoformat(),
+            **{
+                name: getattr(value, name)
+                for name in _RULE_FIELDS
                 if getattr(value, name) is not None
             },
         }

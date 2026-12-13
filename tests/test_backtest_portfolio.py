@@ -463,3 +463,29 @@ def test_a_portfolio_cannot_fill_after_the_close():
             apply_funding_fee=False,
             pair_session_map=sessions,
         )
+
+
+def test_rule_at_marks_a_time_before_the_history_as_unknown():
+    from datetime import UTC, datetime
+
+    from ohlryn.backtest.engine.portfolio import rule_at
+    from ohlryn.backtest.spec import InstrumentSpec, InstrumentType
+    from ohlryn.strategy.quantity import PortfolioQuantityRule
+
+    start = datetime(2026, 3, 1, tzinfo=UTC)
+    history = [
+        {"effective_from": start.isoformat(), "observed_at": start.isoformat(), "min_quantity": 1}
+    ]
+    bare = InstrumentSpec("A", "A", "USD", InstrumentType.SPOT)
+    dated = InstrumentSpec("A", "A", "USD", InstrumentType.SPOT, rule_history=history)
+
+    rule, record = rule_at(bare, start)
+    assert rule == PortfolioQuantityRule()
+    assert (record["source"], record["missing"]) == ("continuous", False)
+    rule, record = rule_at(dated, start - timedelta(seconds=1))
+    assert rule == PortfolioQuantityRule()
+    assert (record["source"], record["missing"]) == ("continuous", True)
+    # In force from its own instant; a naive engine time is UTC.
+    rule, record = rule_at(dated, start.replace(tzinfo=None))
+    assert rule == PortfolioQuantityRule(min_quantity=1)
+    assert (record["source"], record["missing"]) == ("history", False)
