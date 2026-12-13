@@ -78,8 +78,8 @@ pending orders settle, if fresh free funds cannot cover the remaining target
 at the ladder ceiling, scale the remaining buys uniformly and round down to
 venue lots. Preserve already filled holdings and the captured budget; never
 sell holdings for this adjustment or grow the target again when funds recover.
-An empty slot that cannot meet its minimum keeps the whole adjustment
-`INCOMPLETE` and retryable. Market orders and opposing-owner net-margin plans
+If a scaled opening falls below its minimum, omit that opening. If fresh funds
+cover none of the remaining orders, keep the plan `INCOMPLETE` for a retry. Market orders and opposing-owner net-margin plans
 retain their existing funding rules.
 
 For example, with USD 672.36 free and RWM at 14.255, a saved 47-share target
@@ -121,8 +121,23 @@ minimum quantity/minimum notional is skipped or locally rejected, never
 raised to the minimum. Full closes retain the held-quantity cap and the existing
 reduce-only policy. For market orders without a price, notional validation still
 depends on the caller's price/preflight or the venue's rejection. Minimum quantity
-and notional checks apply after rounding down; an untradeable slot still aborts
-the entire preflight. Unsupported downward normalization fails closed.
+and notional checks apply after rounding down. Unsupported downward normalization
+and invalid inputs still fail preflight.
+
+Market and limit orders share the same minimum-order rule. Skip an undersized
+opening and leave its allocation in cash. Keep a same-side holding unchanged
+when its whole target is below minimum. Execute valid exits even when no
+openings are possible. If a holding cannot close, keep it and do not open
+the opposite side. Its margin stays locked and its marked value still counts
+toward the strategy budget. This also applies to a same-side holding retained
+because the whole target is too small. Keep skipped weights in the cash
+projection. Scale the remaining slots down together if needed
+to fit available funds and the remaining budget. No slot receives another
+slot's unused allocation. This can leave
+long and short exposure unequal. The checkpoint records `skipped_minimum` by
+instrument with `null` for cash, `1` for a retained long or `-1` for a retained
+short. Completion and restart use those frozen quantities. The next fresh
+target rechecks the minimums.
 Slot arithmetic and resize differences use decimal quantities before normalization;
 normalized slot costs and their total must fit the captured allocation and budget.
 Live execution no longer uses the relative size deadband: every tradable increase
@@ -130,8 +145,8 @@ or reduction is attempted. Only residuals that cannot form a valid lot/minimum
 quantity/minimum-notional order are dust. The same rule applies to final
 reconciliation and completed-target restart. `dust` in the transaction checkpoint
 records each residual's direction, quantity, notional and fraction of captured
-account equity. A missing or wrong-side slot is never dust. Untradeable full
-slots still fail preflight before any close.
+account equity. A missing or wrong-side slot is never dust. A completed
+rebalance can include skipped instruments.
 
 Held quantities use decimal reconstruction when either the binary or decimal
 fill total exactly matches the ledger. Legacy differences within four adjacent

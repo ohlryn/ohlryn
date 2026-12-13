@@ -218,6 +218,8 @@ struct Transaction {
     budget: f64,
     /// Quantity each slot is walked to, in target order.
     amounts: Vec<(usize, f64)>,
+    // Frozen holdings that cannot be resized or closed at this rebalance.
+    retained: HashMap<usize, PositionSide>,
     complete: bool,
     halted: bool,
 }
@@ -491,39 +493,69 @@ impl<'a> PortfolioBook<'a> {
                 pm.current_capital
             };
             let budget = capital * run.capital_weight;
-            let spendable = affordable_spend(pm, si, budget, &target.slots, &positions, prices, leverage);
-            if spendable <= 0.0 {
-                return Ok(());
+            let mut retained = HashMap::new();
+            for &pair in &positions {
+                let position = pm.position_of(pair, si).unwrap();
+                if slot_of(pair).is_some_and(|slot| slot.side == position.side) {
+                    continue;
+                }
+                match self.rule(&candle.all_pairs[pair]).normalize(position.current_amount, prices[pair], false) {
+                    Ok(_) => {}
+                    Err(QuantityError::BelowMinimum) => {
+                        retained.insert(pair, position.side);
+                    }
+                    Err(_) => return Ok(()),
+                }
             }
             let mut amounts = Vec::with_capacity(target.slots.len());
-            let mut refused = false;
-            for slot in &target.slots {
-                let rule = self.rule(&candle.all_pairs[slot.pair]);
-                let wanted = slot_quantity(spendable, slot.weight, f64::from(leverage), prices[slot.pair] * (1.0 + slippage));
-                match rule.normalize(wanted, prices[slot.pair], false) {
-                    Ok(amount) => amounts.push((slot.pair, amount)),
-                    Err(_) => {
-                        refused = true;
-                        break;
+            let mut spendable = budget;
+            // Reprice only when another same-side target falls below minimum.
+            // Retained holdings have no release credit. Keep each blocked
+            // slot's original share in the cash projection.
+            loop {
+                let previous = retained.len();
+                let locked: f64 = positions.iter().filter(|p| retained.contains_key(*p)).map(|&pair| {
+                    let p = pm.position_of(pair, si).unwrap();
+                    p.current_amount * prices[pair] / p.leverage as f64
+                }).sum();
+                let investment: f64 = target.slots.iter()
+                    .filter(|s| !retained.contains_key(&s.pair))
+                    .map(|s| s.weight).sum();
+                if locked > 0.0 && investment > 0.0 {
+                    spendable = spendable.min((budget - locked).max(0.0) / investment);
+                }
+                let available: Vec<_> = positions.iter().copied().filter(|p| !retained.contains_key(p)).collect();
+                spendable = affordable_spend(pm, si, spendable, &target.slots, &available, prices, leverage);
+                if spendable <= 0.0 && retained.is_empty() {
+                    return Ok(());
+                }
+                amounts.clear();
+                for slot in &target.slots {
+                    if retained.contains_key(&slot.pair) {
+                        continue;
+                    }
+                    let rule = self.rule(&candle.all_pairs[slot.pair]);
+                    let wanted = slot_quantity(spendable, slot.weight, f64::from(leverage), prices[slot.pair] * (1.0 + slippage));
+                    match rule.normalize(wanted, prices[slot.pair], false) {
+                        Ok(amount) => amounts.push((slot.pair, amount)),
+                        Err(QuantityError::BelowMinimum) => {
+                            if let Some(held) = pm.position_of(slot.pair, si).filter(|p| p.side == slot.side) {
+                                retained.insert(slot.pair, held.side);
+                            }
+                        }
+                        Err(_) => return Ok(()),
                     }
                 }
-            }
-            // A position the target drops must be closable as a whole.
-            for &pair in &positions {
-                if refused {
+                if retained.len() == previous {
                     break;
                 }
-                let position = pm.get_position(pair).unwrap();
-                if slot_of(pair).is_none_or(|slot| slot.side != position.side)
-                    && self.rule(&candle.all_pairs[pair]).normalize(position.current_amount, prices[pair], false).is_err()
-                {
-                    refused = true;
+            }
+            for &pair in &positions {
+                if retained.contains_key(&pair) {
+                    amounts.push((pair, pm.position_of(pair, si).unwrap().current_amount));
                 }
             }
-            if refused {
-                return Ok(());
-            }
-            run.transaction = Some(Transaction { target_id: target.id, budget, amounts, complete: false, halted: false });
+            run.transaction = Some(Transaction { target_id: target.id, budget, amounts, retained, complete: false, halted: false });
         }
         let transaction = run.transaction.clone().unwrap();
         let budget = transaction.budget;
@@ -536,7 +568,8 @@ impl<'a> PortfolioBook<'a> {
                 continue;
             }
             let Some(position) = pm.get_position(pair) else { continue };
-            if slot_of(pair).is_none_or(|slot| slot.side != position.side)
+            if !transaction.retained.contains_key(&pair)
+                && slot_of(pair).is_none_or(|slot| slot.side != position.side)
                 && pm.close_position(pair, prices[pair], now, Some(REBALANCE_TAG))
             {
                 notify_close(pm, strategy, now, &candle.all_pairs[pair]);
@@ -552,7 +585,7 @@ impl<'a> PortfolioBook<'a> {
                     if !candle.can_order(si, run.local(slot.pair), slot.pair) {
                         continue;
                     }
-                    if pm.has_position(slot.pair) {
+                    if pm.has_position(slot.pair) || transaction.retained.contains_key(&slot.pair) {
                         continue;
                     }
                     let pair_name = candle.all_pairs[slot.pair].as_str();
@@ -564,10 +597,10 @@ impl<'a> PortfolioBook<'a> {
                         f64::from(leverage),
                         price * (1.0 + slippage),
                     );
-                    let wanted = transaction.amount(slot.pair).unwrap();
+                    let Some(wanted) = transaction.amount(slot.pair) else { continue };
                     let opening = rule.normalize(wanted.min(limit), price, true).map_err(run_error)?;
                     if opening == 0.0 {
-                        break;
+                        continue;
                     }
                     let local = run.local(slot.pair);
                     engine.validate_entry_side(slot.side)?;
@@ -602,7 +635,7 @@ impl<'a> PortfolioBook<'a> {
                     continue;
                 }
                 let Some(position) = pm.get_position(slot.pair) else { continue };
-                if position.side != slot.side {
+                if transaction.retained.contains_key(&slot.pair) || position.side != slot.side {
                     continue;
                 }
                 let position_leverage = position.leverage;
@@ -813,18 +846,20 @@ impl<'a> PortfolioBook<'a> {
         if held != wanted {
             return Ok(false);
         }
-        for slot in &target.slots {
-            let position = pm.position_of(slot.pair, si).unwrap();
-            if position.side != slot.side {
+        for &(pair, amount) in &transaction.amounts {
+            let position = pm.position_of(pair, si).unwrap();
+            let side = transaction.retained.get(&pair).copied()
+                .or_else(|| target.slots.iter().find(|slot| slot.pair == pair).map(|slot| slot.side));
+            if side != Some(position.side) {
                 return Ok(false);
             }
-            let delta = quantity_delta(transaction.amount(slot.pair).unwrap(), position.current_amount);
+            let delta = quantity_delta(amount, position.current_amount);
             // Only floating arithmetic residue, never an investment deadband.
             if delta.abs() <= 1e-10 {
                 continue;
             }
-            let rule = self.rule(&candle.all_pairs[slot.pair]);
-            if rule.normalize(delta.abs(), candle.prices[slot.pair], true).map_err(run_error)? != 0.0 {
+            let rule = self.rule(&candle.all_pairs[pair]);
+            if rule.normalize(delta.abs(), candle.prices[pair], true).map_err(run_error)? != 0.0 {
                 return Ok(false);
             }
         }
