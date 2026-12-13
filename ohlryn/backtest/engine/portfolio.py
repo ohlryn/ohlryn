@@ -34,7 +34,13 @@ from ohlryn.strategy.quantity import (
     dust_record,
     executable_sides,
     quantity_delta,
-    slot_quantity,
+)
+from ohlryn.strategy.rebalance import (
+    Funding,
+    Holding,
+    TargetSlot,
+    headroom_quantity,
+    size_target,
 )
 from ohlryn.strategy.target import PortfolioStrategy, holding_inputs
 
@@ -44,59 +50,6 @@ if TYPE_CHECKING:
     from ohlryn.backtest.engine.loop import Backtester
 
 logger = logging.getLogger(__name__)
-
-
-def _affordable_spend(engine, sid, budget, weights, positions, prices):
-    """Project cash released by closes/reductions, never spend retained paper gains."""
-    executor = engine.executor
-
-    def remaining(spend):
-        free = executor.current_capital - executor.get_used_margin()
-        needed = 0.0
-        for pair, position in positions.items():
-            w = weights.get(pair)
-            desired = (
-                spend * w.weight * position.leverage / (prices[pair] * position.multiplier)
-                if w is not None and w.side == position.side
-                else 0.0
-            )
-            if position.current_amount > desired:
-                fraction = 1 - desired / position.current_amount
-                released = fraction * position.current_stake_amount
-                profit = fraction * position.calculate_unrealized_pnl(prices[pair])
-                costs = (
-                    fraction
-                    * position.current_amount
-                    * prices[pair]
-                    * position.multiplier
-                    * (executor.commission_rate + executor.slippage_rate)
-                )
-                free += released + profit - costs
-        for pair, w in weights.items():
-            leaf = engine.strategy_map[(pair, sid)]
-            desired = spend * w.weight
-            held = positions.get(pair)
-            current = (
-                held.current_amount * prices[pair] * held.multiplier / leaf.custom_leverage
-                if held is not None and held.side == w.side
-                else 0.0
-            )
-            if current < desired:
-                needed += (desired - current) * (
-                    1 + leaf.custom_leverage * (executor.commission_rate + executor.slippage_rate)
-                )
-        return free - needed
-
-    if remaining(budget) >= 0:
-        return budget
-    low, high = 0.0, budget
-    for _ in range(60):
-        mid = (low + high) / 2
-        if remaining(mid) >= 1e-8:
-            low = mid
-        else:
-            high = mid
-    return low
 
 
 async def rebalance_portfolios(
@@ -240,69 +193,48 @@ async def rebalance_portfolios(
             budget = executor.get_capital(sid, include_unrealized=include_unrealized)
             try:
                 # Locked exits stay in used margin and in the marked book.
-                retained = {}
-                for pair, position in positions.items():
-                    if pair in weights and position.side == weights[pair].side:
-                        continue
-                    if not _quantity_rule(engine, pair).normalize(
-                        position.current_amount, prices[pair] * position.multiplier, allow_dust=True
-                    ):
-                        retained[pair] = position.side.value
-                spendable = budget
-                while True:
-                    locked = sum(
-                        positions[p].current_amount
-                        * prices[p]
-                        * positions[p].multiplier
-                        / positions[p].leverage
-                        for p in retained
-                    )
-                    active = {p: w for p, w in weights.items() if p not in retained}
-                    investment = sum(w.weight for w in active.values())
-                    if locked and investment:
-                        spendable = min(spendable, max(0.0, budget - locked) / investment)
-                    # Keep all requested weights in the cash projection so a
-                    # skipped slot's share is never assigned to another slot.
-                    spendable = _affordable_spend(
-                        engine,
-                        sid,
-                        spendable,
-                        weights,
-                        {p: pos for p, pos in positions.items() if p not in retained},
-                        prices,
-                    )
-                    if spendable <= 0 and not retained:
-                        break
-                    amounts = {
-                        pair: _quantity_rule(engine, pair).normalize(
-                            slot_quantity(
-                                spendable,
-                                w.weight,
-                                engine.strategy_map[(pair, sid)].custom_leverage,
-                                prices[pair]
-                                * executor.instrument(pair).contract_size
-                                * (1 + executor.slippage_rate),
-                            ),
+                sized = size_target(
+                    budget,
+                    [
+                        TargetSlot(
+                            pair,
+                            w.side,
+                            w.weight,
+                            engine.strategy_map[(pair, sid)].custom_leverage,
+                            prices[pair]
+                            * executor.instrument(pair).contract_size
+                            * (1 + executor.slippage_rate),
                             prices[pair] * executor.instrument(pair).contract_size,
-                            allow_dust=True,
+                            _quantity_rule(engine, pair),
                         )
-                        for pair, w in active.items()
-                    }
-                    skipped = dict.fromkeys(pair for pair, amount in amounts.items() if not amount)
-                    previous = len(retained)
-                    for pair in skipped:
-                        del amounts[pair]
-                        if pair in positions and active[pair].side == positions[pair].side:
-                            retained[pair] = positions[pair].side.value
-                    if len(retained) == previous:
-                        break
-                if spendable <= 0 and not retained:
-                    continue
-                skipped.update(retained)
-                amounts.update({p: positions[p].current_amount for p in retained})
+                        for pair, w in weights.items()
+                    ],
+                    [
+                        Holding(
+                            pair,
+                            position.side,
+                            position.current_amount,
+                            prices[pair],
+                            position.multiplier,
+                            position.leverage,
+                            position.current_stake_amount,
+                            position.calculate_unrealized_pnl(prices[pair]),
+                            _quantity_rule(engine, pair),
+                        )
+                        for pair, position in positions.items()
+                    ],
+                    Funding(
+                        executor.current_capital - executor.get_used_margin(),
+                        executor.commission_rate,
+                        executor.slippage_rate,
+                    ),
+                )
             except PortfolioTargetError as exc:
                 logger.warning("portfolio %s INCOMPLETE: %s", sid, exc)
                 continue
+            if sized is None:
+                continue
+            spendable, amounts, skipped = sized.spendable, sized.amounts, sized.skipped
             state = {
                 "target_id": target.identity,
                 "capital_basis": capital_basis,
@@ -366,19 +298,15 @@ async def rebalance_portfolios(
                             for pair_id, owner, p in executor.get_all_positions()
                             if owner == sid
                         )
-                        rule = _quantity_rule(engine, pair)
-                        limit = slot_quantity(
-                            max(0, state["budget"] - marked),
-                            1,
+                        opening = headroom_quantity(
+                            amounts[pair],
+                            state["budget"] - marked,
                             leaf.custom_leverage,
                             prices[pair]
                             * executor.instrument(pair).contract_size
                             * (1 + executor.slippage_rate),
-                        )
-                        opening = rule.normalize(
-                            min(amounts[pair], limit),
                             prices[pair] * executor.instrument(pair).contract_size,
-                            allow_dust=True,
+                            _quantity_rule(engine, pair),
                         )
                         if not opening:
                             continue
@@ -424,19 +352,13 @@ async def rebalance_portfolios(
                         for pair_id, owner, p in executor.get_all_positions()
                         if owner == sid
                     )
-                    headroom = max(0, state["budget"] - marked)
-                    delta = rule.normalize(
-                        min(
-                            delta,
-                            slot_quantity(
-                                headroom,
-                                1,
-                                position.leverage,
-                                prices[pair] * position.multiplier * (1 + executor.slippage_rate),
-                            ),
-                        ),
+                    delta = headroom_quantity(
+                        delta,
+                        state["budget"] - marked,
+                        position.leverage,
+                        prices[pair] * position.multiplier * (1 + executor.slippage_rate),
                         prices[pair] * position.multiplier,
-                        allow_dust=True,
+                        rule,
                     )
                     if not delta:
                         continue

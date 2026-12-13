@@ -6,6 +6,7 @@ pub mod position_manager;
 pub mod backtester;
 pub mod data;
 pub mod quantity;
+pub mod rebalance;
 pub mod portfolio;
 pub mod daily;
 pub mod session;
