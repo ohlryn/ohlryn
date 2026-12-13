@@ -11,6 +11,9 @@ use ohlryn_engine::portfolio::{
 };
 use ohlryn_engine::quantity::QuantityRule;
 use ohlryn_engine::strategy::{IStrategy, ParamScheduleEntry, ScheduleEffect, ScheduledParam};
+use ohlryn_engine::target_stages::{
+    equal_weights, inverse_volatility_weights, rank, staged_target, volatility_scale,
+};
 use ohlryn_engine::trade::{OrderEffect, PositionSide};
 use serde::Deserialize;
 
@@ -33,6 +36,7 @@ struct Fixture {
     expected_target: Vec<(String, String, f64)>,
     cases: Vec<Case>,
     rotation: Rotation,
+    examples: Vec<Example>,
     rule_history: RuleHistoryCase,
     held_leverage: HeldLeverageCase,
 }
@@ -51,6 +55,26 @@ struct HeldLeverageCase {
     rotation_leverage: i32,
     rotation: RotationOverride,
     rotation_orders: Vec<OrderPlan>,
+}
+
+/// A target decided with the shared steps: ranked by the window's return.
+#[derive(Deserialize)]
+struct Example {
+    name: String,
+    long_count: usize,
+    short_count: usize,
+    capital: f64,
+    volatility: Option<HashMap<String, f64>>,
+    risk: Option<Risk>,
+    target: Vec<(String, String, f64)>,
+    cash_weight: f64,
+    orders: Vec<OrderPlan>,
+}
+
+#[derive(Deserialize)]
+struct Risk {
+    realized: f64,
+    target: f64,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +122,7 @@ struct Case {
 struct CandlePortfolio<'a> {
     fixture: &'a Fixture,
     case: &'a Case,
+    example: Option<&'a Example>,
     /// The rotation's weights when the case states its own.
     rotation: Option<&'a RotationOverride>,
     leverage: AtomicI32,
@@ -159,6 +184,9 @@ impl IStrategy for CandlePortfolio<'_> {
     fn compute_portfolio_target(&self, ctx: &PortfolioContext<'_>) -> TargetDecision {
         self.decisions.lock().unwrap().push(ctx.data_through);
         assert_eq!(ctx.as_of, ctx.data_through - HOUR_MS);
+        if let Some(example) = self.example {
+            return staged_example(example, ctx);
+        }
         let fixture = self.fixture;
         let rotated = ctx.data_through
             == fixture.start_ms + (fixture.decision_hour + fixture.interval_hours) as i64 * HOUR_MS;
@@ -209,34 +237,26 @@ impl IStrategy for CandlePortfolio<'_> {
                 .collect::<Vec<_>>()
         );
 
-        let mut ranked: Vec<_> = prices
+        // The shared ranking step picks the slots; the weights stay this strategy's.
+        let scores: Vec<_> = prices
             .iter()
-            .map(|(pair, values)| (*pair, values[1] / values[0]))
+            .map(|(pair, values)| (pair.to_string(), values[1] / values[0]))
             .collect();
-        ranked.sort_by(|(a, x), (b, y)| x.total_cmp(y).then_with(|| a.cmp(b)));
-        let mut weights = vec![PortfolioWeight {
-            pair: ranked.last().unwrap().0.into(),
-            side: PositionSide::Long,
-            weight: match self.rotation {
-                Some(rotation) if rotated => rotation.long_weight,
-                _ => fixture.long_weight,
-            },
-        }];
         let first_short = if rotated {
             fixture.rotation.first_short_weight
         } else {
             fixture.short_weight
         };
-        weights.extend(
-            ranked[..2]
-                .iter()
-                .zip([first_short, fixture.short_weight])
-                .map(|((pair, _), weight)| PortfolioWeight {
-                    pair: (*pair).into(),
-                    side: PositionSide::Short,
-                    weight,
-                }),
-        );
+        let long_weight = match self.rotation {
+            Some(rotation) if rotated => rotation.long_weight,
+            _ => fixture.long_weight,
+        };
+        let weights: Vec<_> = rank(&scores, 1, 2)
+            .unwrap()
+            .into_iter()
+            .zip([long_weight, first_short, fixture.short_weight])
+            .map(|((pair, side), weight)| PortfolioWeight { pair, side, weight })
+            .collect();
         let actual: Vec<_> = weights
             .iter()
             .map(|w| (w.pair.clone(), entry_side(w.side).to_owned(), w.weight))
@@ -257,6 +277,45 @@ impl IStrategy for CandlePortfolio<'_> {
     }
 }
 
+fn staged_example(example: &Example, ctx: &PortfolioContext<'_>) -> TargetDecision {
+    let scores: Vec<_> = ctx
+        .price_data
+        .iter()
+        .map(|window| {
+            let closes = &window.frame.close[window.rows()];
+            (
+                window.pair.to_string(),
+                closes[closes.len() - 1] / closes[0],
+            )
+        })
+        .collect();
+    let selection = rank(&scores, example.long_count, example.short_count).unwrap();
+    let weights = match &example.volatility {
+        None => equal_weights(&selection),
+        Some(volatility) => {
+            inverse_volatility_weights(&selection, |pair| volatility.get(pair).copied()).unwrap()
+        }
+    };
+    let scale = example.risk.as_ref().map_or(1.0, |risk| {
+        volatility_scale(risk.realized, risk.target).unwrap()
+    });
+    let decision = staged_target(&selection, &weights, scale).unwrap();
+    let TargetDecision::Allocate {
+        weights,
+        cash_weight,
+    } = &decision
+    else {
+        unreachable!()
+    };
+    let actual: Vec<_> = weights
+        .iter()
+        .map(|w| (w.pair.clone(), entry_side(w.side).to_owned(), w.weight))
+        .collect();
+    assert_eq!(actual, example.target, "{}", example.name);
+    assert_eq!(*cash_weight, example.cash_weight, "{}", example.name);
+    decision
+}
+
 fn entry_side(side: PositionSide) -> &'static str {
     match side {
         PositionSide::Long => "buy",
@@ -268,8 +327,9 @@ fn replay(
     fixture: &Fixture,
     case: &Case,
     history: &BTreeMap<String, Vec<RuleEntry>>,
+    example: Option<&Example>,
 ) -> BTreeMap<i64, Vec<OrderPlan>> {
-    replay_with(fixture, case, history, None, None)
+    replay_with(fixture, case, history, example, None, None)
 }
 
 /// `rotation_leverage` moves the strategy's leverage from just after the
@@ -278,12 +338,14 @@ fn replay_with(
     fixture: &Fixture,
     case: &Case,
     history: &BTreeMap<String, Vec<RuleEntry>>,
+    example: Option<&Example>,
     rotation: Option<&RotationOverride>,
     rotation_leverage: Option<i32>,
 ) -> BTreeMap<i64, Vec<OrderPlan>> {
     let strategy = CandlePortfolio {
         fixture,
         case,
+        example,
         rotation,
         leverage: AtomicI32::new(fixture.leverage),
         decisions: Mutex::new(Vec::new()),
@@ -380,7 +442,10 @@ fn replay_with(
                                 Some(entry.min_quantity),
                                 Some(entry.min_notional),
                             );
-                            (fixture.start_ms + entry.effective_hour * HOUR_MS, rule.unwrap())
+                            (
+                                fixture.start_ms + entry.effective_hour * HOUR_MS,
+                                rule.unwrap(),
+                            )
                         })
                         .collect();
                     (pair.clone(), entries)
@@ -443,7 +508,7 @@ fn portfolio_decision_replay() {
     let mut policies = ["before", "after"].to_vec();
     for case in &fixture.cases {
         let label = format!("{case:?}");
-        let mut plans = replay(&fixture, case, &BTreeMap::new());
+        let mut plans = replay(&fixture, case, &BTreeMap::new(), None);
         let initial = plans.remove(&decision).unwrap();
         let expected: Vec<_> = fixture
             .expected_target
@@ -480,6 +545,30 @@ fn portfolio_decision_replay() {
     }
 }
 
+#[test]
+fn stage_examples_replay() {
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/portfolio-decision-replay.json"
+    ))
+    .expect("valid portfolio replay fixture");
+    let decision = fixture.start_ms + fixture.decision_hour as i64 * HOUR_MS;
+    for example in &fixture.examples {
+        let case = Case {
+            capital: example.capital,
+            slippage: 0.0,
+            rotate: false,
+            backtest: Vec::new(),
+        };
+        let plans = replay(&fixture, &case, &BTreeMap::new(), Some(example));
+        assert_eq!(
+            plans,
+            BTreeMap::from([(decision, example.orders.clone())]),
+            "{}",
+            example.name
+        );
+    }
+}
+
 /// The Python twin is `test_rule_history_applies_the_rule_in_force_at_each_order`.
 #[test]
 fn rule_history_applies_the_rule_in_force_at_each_order() {
@@ -490,10 +579,13 @@ fn rule_history_applies_the_rule_in_force_at_each_order() {
     let case = &fixture.rule_history;
     let decision = fixture.start_ms + fixture.decision_hour as i64 * HOUR_MS;
     let rotation = decision + fixture.interval_hours as i64 * HOUR_MS;
-    let plans = replay(&fixture, &case.case, &case.history);
+    let plans = replay(&fixture, &case.case, &case.history, None);
     assert_eq!(
         plans,
-        BTreeMap::from([(decision, case.orders.clone()), (rotation, case.rotation_orders.clone())])
+        BTreeMap::from([
+            (decision, case.orders.clone()),
+            (rotation, case.rotation_orders.clone())
+        ])
     );
 }
 
@@ -518,6 +610,7 @@ fn held_position_keeps_the_leverage_it_was_opened_at() {
         &fixture,
         &case.case,
         &BTreeMap::new(),
+        None,
         Some(&case.rotation),
         Some(case.rotation_leverage),
     );
