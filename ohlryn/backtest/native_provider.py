@@ -54,6 +54,7 @@ from ohlryn.backtest.engine.assembly import (
 from ohlryn.backtest.engine.candle_cache import AFTER_CLOSE
 from ohlryn.backtest.engine.data import strategy_calendar_frame
 from ohlryn.backtest.engine.loop import _after_close_fills, _runtime_candle_frame
+from ohlryn.backtest.engine.portfolio import order_quantity_rule
 from ohlryn.backtest.engine.schedule_params import ScheduleContractError, build_parameter_schedule
 from ohlryn.backtest.engine.sessions import instant_runs, order_windows, strategy_history_start
 from ohlryn.backtest.spec import (
@@ -298,7 +299,16 @@ class NativeBackend:
             costs=ArtifactDataset.present(
                 _cost_records(request.run_id, trades, raw["funding_events"])
             ),
-            orders=ArtifactDataset.present(_order_records(request.run_id, trades)),
+            orders=ArtifactDataset.present(
+                _order_records(
+                    request.run_id,
+                    trades,
+                    {
+                        instrument.id: instrument
+                        for instrument in cast(tuple[InstrumentSpec, ...], spec.instruments)
+                    },
+                )
+            ),
             liquidations=ArtifactDataset.present(_liquidation_records(request.run_id, trades)),
             report_charts=native.report_charts,
         )
@@ -1247,12 +1257,26 @@ def _trades(run_id: str, trades: list[dict]) -> list[dict]:
     return records
 
 
-def _order_records(run_id: str, trades: list[dict]) -> list[dict]:
+def _order_records(
+    run_id: str, trades: list[dict], instruments: Mapping[str, InstrumentSpec] | None = None
+) -> list[dict]:
     """Every fill as a canonical order record — the canonical publisher's `_order_records`.
 
     `trades` are in the artifact's trade numbering. Fills are ordered by time, then by
-    the engine's run-wide fill number, exactly as the canonical ordering key does.
+    the engine's run-wide fill number, exactly as the canonical ordering key does. A
+    portfolio order on an instrument with a rule history carries the same
+    `quantity_rule` the canonical publisher records.
     """
+    instruments = instruments or {}
+
+    def quantity_rule(order: dict, pair: str) -> dict:
+        instrument = instruments.get(pair)
+        if instrument is None:
+            return {}
+        at = datetime.fromtimestamp(order["timestamp"] / 1000, UTC)
+        rule = order_quantity_rule(instrument, order.get("tag"), at)
+        return {} if rule is None else {"quantity_rule": rule}
+
     fills = sorted(
         ((order, index) for index, trade in enumerate(trades) for order in trade["orders"]),
         key=lambda fill: (fill[0]["timestamp"], fill[0]["order_id"]),
@@ -1268,6 +1292,7 @@ def _order_records(run_id: str, trades: list[dict]) -> list[dict]:
             "quantity": order["amount"],
             "realized_pnl": order["realized_pnl"],
         }
+        | quantity_rule(order, trades[index]["pair"])
         for position, (order, index) in enumerate(fills)
     ]
 

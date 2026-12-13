@@ -390,6 +390,7 @@ class MomentumPortfolio(PortfolioStrategy):
 두 백테스트는 주문마다 그 봉 시각에 발효 중인 항목으로 수량을 정한다. 어느 항목을 쓸지는
 `effective_from`만으로 정하고 `observed_at`은 기록만 한다. 첫 항목보다 이른 시점은 당시 규격을
 알 수 없는 구간이다. 이때는 고정 규격을 대신 쓰고, 고정 규격도 없으면 연속 수량으로 계산한다.
-Python 백테스트는 회차 상태의 `rules[종목]`에 `source`(`history`·`fixed`·`continuous`),
-`missing`(이력에 발효 중인 항목이 없음), `effective_from`, `observed_at`과 적용한 세 값을 남긴다.
-이력이 없으면 기존과 같다.
+실행 결과(run artifact)에서는 이력이 있는 종목의 포트폴리오 주문마다 `quantity_rule`이 붙는다.
+Python과 Rust 백테스트가 같은 필드를 남기며, 내용은 `source`(`history`·`fixed`·`continuous`),
+`missing`(이력에 발효 중인 항목이 없어 다른 규격으로 대체함), `effective_from`, `observed_at`과
+적용한 세 값이다. 이력이 없으면 동작과 발행 기록 모두 기존과 같다.

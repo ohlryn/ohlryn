@@ -53,6 +53,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _RULE_FIELDS = ("quantity_step", "min_quantity", "min_notional")
+PORTFOLIO_ORDER_TAG = "portfolio_rebalance"
 
 
 async def rebalance_portfolios(
@@ -250,9 +251,6 @@ async def rebalance_portfolios(
                 "status": "INCOMPLETE",
             }
             await engine.repository.set_kv(key, state)
-        state["rules"] = {
-            pair: rule_at(executor.instrument(pair), now)[1] for pair in sorted(involved)
-        }
         amounts = state["amounts"]
         skipped = state.get("skipped_minimum", {})
 
@@ -437,6 +435,20 @@ def _matches(engine, target, state, positions, prices, now):
 
 def _quantity_rule(engine, pair, now):
     return rule_at(engine.executor.instrument(pair), now)[0]
+
+
+def order_quantity_rule(instrument, tag, at):
+    """The ``quantity_rule`` a run artifact's order record carries, or ``None``.
+
+    Only a portfolio order on an instrument with a ``rule_history`` carries one,
+    so a run without a history publishes the same records as before. Both
+    backtests choose the rule the same way, so the record is read back from the
+    specification at the order's time rather than carried out of each engine.
+    """
+
+    if tag != PORTFOLIO_ORDER_TAG or not instrument.rule_history:
+        return None
+    return rule_at(instrument, at)[1]
 
 
 def rule_at(instrument, at):
