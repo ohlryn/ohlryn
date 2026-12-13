@@ -976,6 +976,28 @@ async def test_minimum_retains_existing_holding_and_blocked_flip_without_duplica
         assert position.current_amount == 1
 
 
+async def test_uncloseable_holding_cannot_fund_new_orders():
+    old = "OLD/USDT:USDT"
+
+    class Minimum(PortfolioVenue):
+        def get_min_notional_value(self, symbol):
+            return 900 if symbol == old else 5
+
+    run = Run(Minimum())
+    await run.seed(old, 8)
+    run.venue.margin_ceiling = 1300  # 800 locked, 500 still available.
+    await run.start()
+    for _ in range(20):
+        await run.tick()
+    await run.start()
+    await run.tick()
+    assert len(run.commands) == 10
+    assert {c.symbol for c in run.commands} == set(PAIRS)
+    assert all(c.amount == pytest.approx(0.5) for c in run.commands)
+    assert run.ledger.position(old, "portfolio").current_amount == 8
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+
+
 async def test_a_retired_filled_open_is_not_submitted_again():
     run = Run()
     await run.start()

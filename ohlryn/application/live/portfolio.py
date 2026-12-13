@@ -674,12 +674,24 @@ class PortfolioRebalancer:
                 budget = self._capital_executor.get_capital(
                     self.strategy_id, include_unrealized=include_unrealized
                 )
-                # Every owned slot can release its margin. Other strategies'
-                # commitments stay unavailable. One scale applies to all slots.
+                # An untradeable exit neither releases cash nor leaves room
+                # in the strategy allocation. Decide it before sizing opens.
+                weights = {w.instrument_id: w for w in target.weights}
+                owned = list(context.ledger.positions_of(self.strategy_id))
+                skipped: dict[str, int | None] = {}
+                locked = 0.0
                 released = 0.0
-                for owned_position in (
-                    () if self._net_margin_mode else context.ledger.positions_of(self.strategy_id)
-                ):
+                for owned_position in owned:
+                    pair = owned_position.pair
+                    if pair not in weights or weights[pair].side != owned_position.side:
+                        price = float(await context.market.get_current_price(pair))
+                        current = self._held_amount(owned_position)
+                        if not self._quantity(context, pair, current, price, allow_dust=True):
+                            skipped[pair] = owned_position.side.value
+                            locked += current * price / self.leverage_for(pair)
+                            continue
+                    if self._net_margin_mode:
+                        continue
                     observed = positions[owned_position.pair]
                     if observed is None or observed.releasable_margin is None:
                         released += owned_position.current_stake_amount
@@ -690,19 +702,25 @@ class PortfolioRebalancer:
                     released += credit * min(
                         1.0, self._held_amount(owned_position) / observed.position_amount
                     )
-                investment = sum(w.weight for w in target.weights)
+                investment = sum(w.weight for w in target.weights if w.instrument_id not in skipped)
                 spendable = min(
                     budget,
+                    max(0.0, budget - locked) / investment if locked and investment else budget,
                     budget
                     if self._net_margin_mode
                     else (max(0.0, balance.free + released) / investment if investment else budget),
                 )
-                if not math.isfinite(budget) or budget <= 0 or (target.weights and spendable <= 0):
+                if (
+                    not math.isfinite(budget)
+                    or budget <= 0
+                    or (investment and spendable <= 0 and not locked)
+                ):
                     raise PortfolioTargetError("no portfolio budget available")
                 amounts = {}
-                skipped: dict[str, int | None] = {}
                 allocated = Decimal(0)
                 for w in target.weights:
+                    if w.instrument_id in skipped:
+                        continue
                     price = float(await context.market.get_current_price(w.instrument_id))
                     leverage = self.leverage_for(w.instrument_id)
                     if not math.isfinite(price) or price <= 0 or leverage < 1:
@@ -723,16 +741,15 @@ class PortfolioRebalancer:
                     amounts[w.instrument_id] = quantity
                 if allocated > Decimal(str(spendable)):
                     raise PortfolioTargetError("normalized quantities exceed portfolio budget")
-                weights = {w.instrument_id: w for w in target.weights}
-                for p in context.ledger.positions_of(self.strategy_id):
-                    price = float(await context.market.get_current_price(p.pair))
+                for p in owned:
                     current = self._held_amount(p)
                     if p.pair not in weights or p.side != weights[p.pair].side:
-                        if self._quantity(context, p.pair, current, price, allow_dust=True):
+                        if skipped.get(p.pair) is None:
                             continue
                     elif p.pair in amounts:
                         delta = abs(self._delta(current, amounts[p.pair]))
                         if delta:
+                            price = float(await context.market.get_current_price(p.pair))
                             self._quantity(context, p.pair, delta, price, allow_dust=True)
                         continue
                     skipped[p.pair] = p.side.value

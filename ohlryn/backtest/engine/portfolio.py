@@ -238,17 +238,34 @@ async def rebalance_portfolios(
             continue
         if state is None or state["target_id"] != target.identity:
             budget = executor.get_capital(sid, include_unrealized=include_unrealized)
-            spendable = _affordable_spend(
-                engine,
-                sid,
-                budget,
-                weights,
-                positions,
-                prices,
-            )
-            if spendable <= 0:
-                continue
             try:
+                # Locked exits remain in used margin and in the marked book.
+                retained = {}
+                locked = 0.0
+                for pair, position in positions.items():
+                    if pair in weights and position.side == weights[pair].side:
+                        continue
+                    price = prices[pair] * position.multiplier
+                    if not _quantity_rule(engine, pair).normalize(
+                        position.current_amount, price, allow_dust=True
+                    ):
+                        retained[pair] = position.side.value
+                        locked += position.current_amount * price / position.leverage
+                active = {p: w for p, w in weights.items() if p not in retained}
+                investment = sum(w.weight for w in active.values())
+                ceiling = budget
+                if locked and investment:
+                    ceiling = min(budget, max(0.0, budget - locked) / investment)
+                spendable = _affordable_spend(
+                    engine,
+                    sid,
+                    ceiling,
+                    active,
+                    {p: pos for p, pos in positions.items() if p not in retained},
+                    prices,
+                )
+                if spendable <= 0 and not retained:
+                    continue
                 amounts = {
                     pair: _quantity_rule(engine, pair).normalize(
                         slot_quantity(
@@ -262,18 +279,14 @@ async def rebalance_portfolios(
                         prices[pair] * executor.instrument(pair).contract_size,
                         allow_dust=True,
                     )
-                    for pair, w in weights.items()
+                    for pair, w in active.items()
                 }
                 skipped = dict.fromkeys(pair for pair, amount in amounts.items() if not amount)
                 for pair in skipped:
                     del amounts[pair]
                 for pair, position in positions.items():
                     if pair not in weights or position.side != weights[pair].side:
-                        if _quantity_rule(engine, pair).normalize(
-                            position.current_amount,
-                            prices[pair] * position.multiplier,
-                            allow_dust=True,
-                        ):
+                        if pair not in retained:
                             continue
                     elif pair in amounts:
                         continue

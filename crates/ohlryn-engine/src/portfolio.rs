@@ -493,13 +493,38 @@ impl<'a> PortfolioBook<'a> {
                 pm.current_capital
             };
             let budget = capital * run.capital_weight;
-            let spendable = affordable_spend(pm, si, budget, &target.slots, &positions, prices, leverage);
-            if spendable <= 0.0 {
-                return Ok(());
-            }
             let mut amounts = Vec::with_capacity(target.slots.len());
             let mut retained = HashMap::new();
-            for slot in &target.slots {
+            let mut locked = 0.0;
+            for &pair in &positions {
+                let position = pm.position_of(pair, si).unwrap();
+                if slot_of(pair).is_some_and(|slot| slot.side == position.side) {
+                    continue;
+                }
+                match self.rule(&candle.all_pairs[pair]).normalize(position.current_amount, prices[pair], false) {
+                    Ok(_) => {}
+                    Err(QuantityError::BelowMinimum) => {
+                        // A blocked exit cannot release cash or fund a flip.
+                        locked += position.current_amount * prices[pair] / position.leverage as f64;
+                        retained.insert(pair, position.side);
+                        amounts.push((pair, position.current_amount));
+                    }
+                    Err(_) => return Ok(()),
+                }
+            }
+            let active: Vec<_> = target.slots.iter().filter(|s| !retained.contains_key(&s.pair)).cloned().collect();
+            let available: Vec<_> = positions.iter().copied().filter(|p| !retained.contains_key(p)).collect();
+            let investment: f64 = active.iter().map(|s| s.weight).sum();
+            let ceiling = if locked > 0.0 && investment > 0.0 {
+                budget.min((budget - locked).max(0.0) / investment)
+            } else {
+                budget
+            };
+            let spendable = affordable_spend(pm, si, ceiling, &active, &available, prices, leverage);
+            if spendable <= 0.0 && retained.is_empty() {
+                return Ok(());
+            }
+            for slot in &active {
                 let rule = self.rule(&candle.all_pairs[slot.pair]);
                 let wanted = slot_quantity(spendable, slot.weight, f64::from(leverage), prices[slot.pair] * (1.0 + slippage));
                 match rule.normalize(wanted, prices[slot.pair], false) {
@@ -511,21 +536,6 @@ impl<'a> PortfolioBook<'a> {
                         }
                     }
                     Err(_) => return Ok(()),
-                }
-            }
-            for &pair in &positions {
-                let position = pm.get_position(pair).unwrap();
-                if slot_of(pair).is_none_or(|slot| slot.side != position.side) {
-                    match self.rule(&candle.all_pairs[pair]).normalize(position.current_amount, prices[pair], false) {
-                        Ok(_) => {}
-                        Err(QuantityError::BelowMinimum) => {
-                            // A flip cannot open its new side if the old side cannot close.
-                            retained.insert(pair, position.side);
-                            amounts.retain(|(id, _)| *id != pair);
-                            amounts.push((pair, position.current_amount));
-                        }
-                        Err(_) => return Ok(()),
-                    }
                 }
             }
             run.transaction = Some(Transaction { target_id: target.id, budget, amounts, retained, complete: false, halted: false });

@@ -111,6 +111,33 @@ async def test_minimum_skips_one_open_and_rechecks_it_at_the_next_target():
     assert {t.pair for t in trades[1:]} == {PAIRS[0], PAIRS[2]}
 
 
+async def test_uncloseable_holding_cannot_fund_new_orders():
+    from ohlryn.backtest.spec import InstrumentSpec, InstrumentType
+
+    engine = rotating_engine(
+        False,
+        [
+            InstrumentSpec(
+                p,
+                p.split("/")[0],
+                "USDT",
+                InstrumentType.PERPETUAL,
+                min_notional=430 if p == PAIRS[1] else None,
+            )
+            for p in PAIRS
+        ],
+    )
+    trades, _ = await engine.run_async()
+    # B's 450 stake stays locked when its notional falls to 405. Closing
+    # A releases 450 plus 45 profit, in addition to the original 100 free.
+    # The tighter bound is the strategy allocation, 1090 * 0.9 - 405.
+    second = [t for t in trades if t.entry_date >= EPOCH + timedelta(hours=3)]
+    assert {t.pair for t in second} == {PAIRS[0], PAIRS[2]}
+    assert all(t.amount * t.entry_price == pytest.approx(288) for t in second)
+    state = await engine.repository.get_kv("portfolio.backtest.v1:portfolio")
+    assert state["status"] == "COMPLETE"
+
+
 @pytest.mark.parametrize("retain", [False, True])
 async def test_second_cycle_closes_exclusions_and_flips_before_reusing_profit(retain):
     engine = rotating_engine(retain)
