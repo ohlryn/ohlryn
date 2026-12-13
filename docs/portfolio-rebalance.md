@@ -214,6 +214,26 @@ downgrading requires an explicit migration, not loading stale v1 state.
 Split rebalance fills preserve their individual quantity/PnL history in the same
 ledger transaction and retain one cumulative order total for cost reconciliation.
 
+A round -- one target identity -- is reconciled instrument by instrument from
+its checkpoint (`ohlryn.application.live.portfolio_reconciliation`,
+`PortfolioRebalancer.reconciliation`). A new round records `slots`: each
+instrument's signed holding, sizing price, leverage and sized quantity at the
+start. `adjustments` names why a target quantity differs from the sized one:
+`below_minimum` (left in cash at the start), `kept_below_minimum` (a holding
+kept because its trade is under the minimum), `below_minimum_at_open` (a price
+move put an unopened slot under its minimum) and `funding_shortfall` (cut or
+dropped to fresh funds). Each order is classified as never sent (`planned` or
+`blocked`), rejected, ended unfilled (canceled or expired, including a
+withdrawn quote), filled or still working, and counts once at its cumulative
+fill by client identity. A row is `balanced` when its start plus the round's
+own fills equals the holding; anything else is a fill the round cannot
+account for. Restarts keep the same checkpoint and identities, so the same
+round reconciles to the same rows. `exposure` returns long and short target and
+held margin at the sizing prices and splits the unused budget into the funding
+cut, slots left in cash and the remainder. A split restates `slots` and marks
+the instrument `restated`; its earlier orders stay in the old units and its
+balance is not checked. Rounds started by an older engine have no `slots`.
+
 Successful fill/terminal projection queues a coalesced portfolio-only wakeup.
 The owning runner consumes it after coordinator locks release, rechecks admission
 and advances only while state changes. It neither reenters event delivery nor

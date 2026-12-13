@@ -21,6 +21,7 @@ from typing import Any
 from ohlryn.application.live.driven_services import DriverTradeExecutor
 from ohlryn.application.live.handler import LiveContext, SubmitOrder
 from ohlryn.application.live.portfolio_margin import NetMargin, opposing_owners
+from ohlryn.application.live.portfolio_reconciliation import RoundReconciliation, reconcile_round
 from ohlryn.calendar import OrderSession, get_calendar, order_session
 from ohlryn.live import ExecutionStatus, OrderIntent, OrderSide, StrategyRisk
 from ohlryn.live.errors import LiveError
@@ -792,7 +793,28 @@ class PortfolioRebalancer:
                             for pair, side in executable_sides(target, skipped).items()
                         },
                     )
+                # What a round is reconciled from (``portfolio_reconciliation``):
+                # each instrument's holding, price and quantity at the start.
+                sizing = {slot.instrument: slot.sizing_price for slot in slots}
+                basis = {
+                    pair: {
+                        "held": (
+                            owned[pair].side.value * self._held_amount(owned[pair])
+                            if pair in owned
+                            else 0.0
+                        ),
+                        "price": sizing.get(pair, prices[pair]),
+                        "leverage": self.leverage_for(pair),
+                        "sized": amounts.get(pair, 0.0),
+                    }
+                    for pair in sorted(symbols)
+                }
                 state = {
+                    "slots": basis,
+                    "adjustments": {
+                        pair: "below_minimum" if side is None else "kept_below_minimum"
+                        for pair, side in skipped.items()
+                    },
                     "capital_basis": self.capital_basis,
                     "net_margin": self._net_margin_mode,
                     "target_id": target.identity,
@@ -891,6 +913,7 @@ class PortfolioRebalancer:
                             # A price move since preflight can put an empty slot under its minimum.
                             skipped[pair] = None
                             del amounts[pair]
+                            state.setdefault("adjustments", {})[pair] = "below_minimum_at_open"
                             continue
                         required += (
                             Decimal(str(quantity))
@@ -1088,6 +1111,10 @@ class PortfolioRebalancer:
             "before": self.state["amounts"],
             "after": amounts,
         }
+        adjustments = self.state.setdefault("adjustments", {})
+        for pair in remaining:
+            if amounts.get(pair) != self.state["amounts"].get(pair):
+                adjustments[pair] = "funding_shortfall"
         self.state["amounts"] = amounts
         self.state["skipped_minimum"] = skipped
         await self._save(context)
@@ -1589,6 +1616,22 @@ class PortfolioRebalancer:
             "phase": state["phase"],
             "unfinished": self._unfinished(context),
         }
+
+    def reconciliation(self, context: LiveContext) -> RoundReconciliation | None:
+        """The current round, instrument by instrument, against the ledger's holdings now."""
+
+        if not self.state or not self.state.get("target_id"):
+            return None
+        held = {
+            p.pair: p.side.value * self._held_amount(p)
+            for p in context.ledger.positions_of(self.strategy_id)
+        }
+        fills = {}
+        for entry in self.state.get("orders", ()):
+            order = context.order_book.get(entry["client_order_id"])
+            if order is not None:
+                fills[entry["client_order_id"]] = order.cumulative_filled_quantity
+        return reconcile_round(self.state, held, fills=fills)
 
     async def prepare_submission(self, context: LiveContext, identity: str) -> bool | None:
         if self.state is None:
