@@ -41,8 +41,7 @@ from typing import Any
 
 from ohlryn.backtest.engine.data import (
     DELISTED_AFTER,
-    get_data_end_date,
-    get_data_start_date,
+    get_data_bounds,
     has_candle_file,
     resolve_data_file,
 )
@@ -811,21 +810,28 @@ def _run_window(
     for run in strategy_runs:
         source = (run.exchange or exchange, run.market_type or market_type, run.timeframe)
         pairs_by_source.setdefault(source, set()).update(run.pairs)
+    # Only the bound the config leaves open is read off the files, and each
+    # pair's file is read once for it. Every pair with a candle has both
+    # bounds, so the bound read finds a file exactly when the other would.
+    need_start, need_end = stated_start is None, stated_end is None
     starts, ends = [], []
     for (source_exchange, source_market_type, timeframe), pairs in sorted(pairs_by_source.items()):
-        located = {
-            "data_dir": data_dir,
-            "exchange": source_exchange,
-            "market_type": source_market_type,
-            "sources": sources,
-        }
-        first = get_data_start_date(sorted(pairs), timeframe, **located)
-        last = get_data_end_date(sorted(pairs), timeframe, delisted_after=DELISTED_AFTER, **located)
+        first, last = get_data_bounds(
+            sorted(pairs),
+            timeframe,
+            data_dir=data_dir,
+            exchange=source_exchange,
+            market_type=source_market_type,
+            need_start=need_start,
+            need_end=need_end,
+            delisted_after=DELISTED_AFTER,
+            sources=sources,
+        )
         if first is not None:
             starts.append(first)
         if last is not None:
             ends.append(last)
-    if not starts or not ends:
+    if (need_start and not starts) or (need_end and not ends):
         raise EngineAssemblyError(
             "no candle file was found for this run, so its window cannot be read "
             "from the data; state data start and end, or point data dir elsewhere"
@@ -837,7 +843,7 @@ def _run_window(
     # last, and Backtester.closes_ended_pairs decides whether a position still
     # open past its last is closed there, as for a delisted pair. Within a
     # group, a pair only a little behind the newest still bounds the end;
-    # get_data_end_date handles that distinction.
+    # get_data_bounds handles that distinction.
     start = stated_start if stated_start is not None else min(starts)
     end = stated_end if stated_end is not None else max(ends)
     if start >= end:
