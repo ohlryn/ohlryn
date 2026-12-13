@@ -394,6 +394,36 @@
       },
       "additionalProperties": false
     },
+    "instrumentRuleEntry": {
+      "type": "object",
+      "required": [
+        "effective_from",
+        "observed_at"
+      ],
+      "properties": {
+        "effective_from": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "quantity_step": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_quantity": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "min_notional": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
     "instrument": {
       "type": "object",
       "required": [
@@ -434,6 +464,12 @@
         "min_notional": {
           "type": ["number", "null"],
           "exclusiveMinimum": 0
+        },
+        "rule_history": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/instrumentRuleEntry"
+          }
         }
       },
       "additionalProperties": false

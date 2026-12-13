@@ -341,6 +341,7 @@ def test_complete_config_accepts_only_consumed_instrument_fields_and_calendar_id
         "quantity_step": None,
         "min_quantity": None,
         "min_notional": None,
+        "rule_history": (),
     }
 
 

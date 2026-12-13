@@ -69,6 +69,30 @@
       "orders": [["AAA/USDT:USDT", "buy", 60.0, false], ["DDD/USDT:USDT", "buy", 60.0, false]]
     }
   ],
+  "rule_history": {
+    "capital": 1200, "slippage": 0.0, "rotate": true,
+    "backtest": [106.8, 1.2, 1.2],
+    "history": {
+      "AAA/USDT:USDT": [
+        {"effective_hour": 0, "observed_hour": 30, "quantity_step": 0.001, "min_quantity": 0.001, "min_notional": 5.0},
+        {"effective_hour": 40, "observed_hour": 40, "quantity_step": 1.0, "min_quantity": 1.0, "min_notional": 5.0}
+      ],
+      "CCC/USDT:USDT": [
+        {"effective_hour": 50, "observed_hour": 50, "quantity_step": 0.001, "min_quantity": 0.001, "min_notional": 20.0}
+      ]
+    },
+    "orders": [
+      ["AAA/USDT:USDT", "buy", 106.8, false],
+      ["BBB/USDT:USDT", "sell", 1.2, false],
+      ["CCC/USDT:USDT", "sell", 1.2, false]
+    ],
+    "rotation_orders": [
+      ["AAA/USDT:USDT", "sell", 106.8, true],
+      ["DDD/USDT:USDT", "buy", 106.8, false],
+      ["AAA/USDT:USDT", "sell", 1.0, false],
+      ["BBB/USDT:USDT", "sell", 1.2, false]
+    ]
+  },
   "cases": [
     {
       "capital": 1200, "slippage": 0.0,

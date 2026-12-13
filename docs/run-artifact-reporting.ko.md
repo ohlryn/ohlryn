@@ -199,6 +199,7 @@ reader가 모르는 데이터셋 이름은 거부됩니다. equity 레코드 키
 | `fill_price` | what it got |
 | `quantity` | how much filled |
 | `realized_pnl` | what this fill banked |
+| `quantity_rule` | only on a portfolio order whose instrument has a `rule_history`: the lot rule it was sized by (see the portfolio rebalance guide) |
 
 `requested_price`와 `fill_price`를 **둘 다** 유지합니다. 둘의 차이가 그 체결에서
 런이 물린 슬리피지이고, 어느 하나만 두면 그것을 잃습니다.

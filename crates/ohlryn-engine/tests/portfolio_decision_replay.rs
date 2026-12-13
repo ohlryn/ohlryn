@@ -36,6 +36,7 @@ struct Fixture {
     cases: Vec<Case>,
     rotation: Rotation,
     examples: Vec<Example>,
+    rule_history: RuleHistoryCase,
 }
 
 /// A target decided with the shared steps: ranked by the window's return.
@@ -56,6 +57,23 @@ struct Example {
 struct Risk {
     realized: f64,
     target: f64,
+}
+
+#[derive(Deserialize)]
+struct RuleEntry {
+    effective_hour: i64,
+    quantity_step: f64,
+    min_quantity: f64,
+    min_notional: f64,
+}
+
+#[derive(Deserialize)]
+struct RuleHistoryCase {
+    #[serde(flatten)]
+    case: Case,
+    history: BTreeMap<String, Vec<RuleEntry>>,
+    orders: Vec<OrderPlan>,
+    rotation_orders: Vec<OrderPlan>,
 }
 
 #[derive(Deserialize)]
@@ -265,6 +283,7 @@ fn entry_side(side: PositionSide) -> &'static str {
 fn replay(
     fixture: &Fixture,
     case: &Case,
+    history: &BTreeMap<String, Vec<RuleEntry>>,
     example: Option<&Example>,
 ) -> BTreeMap<i64, Vec<OrderPlan>> {
     let strategy = CandlePortfolio {
@@ -343,6 +362,28 @@ fn replay(
     );
     let result = Backtester::new(config)
         .with_quantity_rules(rules)
+        .with_quantity_rule_history(
+            history
+                .iter()
+                .map(|(pair, entries)| {
+                    let entries = entries
+                        .iter()
+                        .map(|entry| {
+                            let rule = QuantityRule::new(
+                                Some(entry.quantity_step),
+                                Some(entry.min_quantity),
+                                Some(entry.min_notional),
+                            );
+                            (
+                                fixture.start_ms + entry.effective_hour * HOUR_MS,
+                                rule.unwrap(),
+                            )
+                        })
+                        .collect();
+                    (pair.clone(), entries)
+                })
+                .collect(),
+        )
         .run_with_analyzed_data(&[(&strategy, &entry)], &[frames])
         .expect("replay the portfolio");
     assert_eq!(*strategy.decisions.lock().unwrap(), decision_times);
@@ -399,7 +440,7 @@ fn portfolio_decision_replay() {
     let mut policies = ["before", "after"].to_vec();
     for case in &fixture.cases {
         let label = format!("{case:?}");
-        let mut plans = replay(&fixture, case, None);
+        let mut plans = replay(&fixture, case, &BTreeMap::new(), None);
         let initial = plans.remove(&decision).unwrap();
         let expected: Vec<_> = fixture
             .expected_target
@@ -450,7 +491,7 @@ fn stage_examples_replay() {
             rotate: false,
             backtest: Vec::new(),
         };
-        let plans = replay(&fixture, &case, Some(example));
+        let plans = replay(&fixture, &case, &BTreeMap::new(), Some(example));
         assert_eq!(
             plans,
             BTreeMap::from([(decision, example.orders.clone())]),
@@ -458,4 +499,24 @@ fn stage_examples_replay() {
             example.name
         );
     }
+}
+
+/// The Python twin is `test_rule_history_applies_the_rule_in_force_at_each_order`.
+#[test]
+fn rule_history_applies_the_rule_in_force_at_each_order() {
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/portfolio-decision-replay.json"
+    ))
+    .expect("valid portfolio replay fixture");
+    let case = &fixture.rule_history;
+    let decision = fixture.start_ms + fixture.decision_hour as i64 * HOUR_MS;
+    let rotation = decision + fixture.interval_hours as i64 * HOUR_MS;
+    let plans = replay(&fixture, &case.case, &case.history, None);
+    assert_eq!(
+        plans,
+        BTreeMap::from([
+            (decision, case.orders.clone()),
+            (rotation, case.rotation_orders.clone())
+        ])
+    );
 }
