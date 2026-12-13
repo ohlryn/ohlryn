@@ -11,6 +11,28 @@ from ohlryn.data.candles import CandleFrame
 STRATEGY_CANDLE_COLUMNS = ("date", "open", "high", "low", "close", "volume")
 
 
+def parse_dates(values: pd.Series) -> pd.Series:
+    """``pd.to_datetime(values)``, skipped when the column already holds datetimes.
+
+    Parsing a datetime column returns the same instants in the same dtype, but
+    pandas still hashes every value deciding whether to cache the parse. A
+    loaded or already-canonical column pays that on every validation, so it is
+    returned as it is; callers derive new series from it and never write to it.
+
+    Only a Series in numpy ``datetime64`` or pandas' tz-aware dtype is skipped.
+    Anything else -- a pyarrow timestamp, which ``pd.to_datetime`` converts to
+    numpy, or the frame a duplicated column name selects -- is parsed as before.
+    """
+
+    if isinstance(values, pd.Series):
+        dtype = values.dtype
+        if isinstance(dtype, pd.DatetimeTZDtype) or (
+            isinstance(dtype, np.dtype) and dtype.kind == "M"
+        ):
+            return values
+    return pd.to_datetime(values)
+
+
 def to_strategy_frame(frame: CandleFrame) -> pd.DataFrame:
     """Project a CandleFrame into the stable strategy callback shape."""
 
@@ -52,7 +74,7 @@ def validate_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
         raise ValueError(f"strategy candle view requires column: {missing[0]}")
     result = frame.copy(deep=False)
     try:
-        dates = pd.to_datetime(result["date"])
+        dates = parse_dates(result["date"])
     except (TypeError, ValueError) as exc:
         raise ValueError("strategy candle view date must contain UTC timestamps") from exc
     if dates.isna().any():
@@ -94,6 +116,7 @@ def validate_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
 __all__ = [
     "STRATEGY_CANDLE_COLUMNS",
     "empty_strategy_frame",
+    "parse_dates",
     "to_strategy_frame",
     "validate_strategy_frame",
 ]
