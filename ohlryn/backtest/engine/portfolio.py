@@ -239,59 +239,67 @@ async def rebalance_portfolios(
         if state is None or state["target_id"] != target.identity:
             budget = executor.get_capital(sid, include_unrealized=include_unrealized)
             try:
-                # Locked exits remain in used margin and in the marked book.
+                # Locked exits stay in used margin and in the marked book.
                 retained = {}
-                locked = 0.0
                 for pair, position in positions.items():
                     if pair in weights and position.side == weights[pair].side:
                         continue
-                    price = prices[pair] * position.multiplier
                     if not _quantity_rule(engine, pair).normalize(
-                        position.current_amount, price, allow_dust=True
+                        position.current_amount, prices[pair] * position.multiplier, allow_dust=True
                     ):
                         retained[pair] = position.side.value
-                        locked += position.current_amount * price / position.leverage
-                active = {p: w for p, w in weights.items() if p not in retained}
-                investment = sum(w.weight for w in active.values())
-                ceiling = budget
-                if locked and investment:
-                    ceiling = min(budget, max(0.0, budget - locked) / investment)
-                spendable = _affordable_spend(
-                    engine,
-                    sid,
-                    ceiling,
-                    active,
-                    {p: pos for p, pos in positions.items() if p not in retained},
-                    prices,
-                )
+                spendable = budget
+                while True:
+                    locked = sum(
+                        positions[p].current_amount
+                        * prices[p]
+                        * positions[p].multiplier
+                        / positions[p].leverage
+                        for p in retained
+                    )
+                    active = {p: w for p, w in weights.items() if p not in retained}
+                    investment = sum(w.weight for w in active.values())
+                    if locked and investment:
+                        spendable = min(spendable, max(0.0, budget - locked) / investment)
+                    # Keep all requested weights in the cash projection so a
+                    # skipped slot's share is never assigned to another slot.
+                    spendable = _affordable_spend(
+                        engine,
+                        sid,
+                        spendable,
+                        weights,
+                        {p: pos for p, pos in positions.items() if p not in retained},
+                        prices,
+                    )
+                    if spendable <= 0 and not retained:
+                        break
+                    amounts = {
+                        pair: _quantity_rule(engine, pair).normalize(
+                            slot_quantity(
+                                spendable,
+                                w.weight,
+                                engine.strategy_map[(pair, sid)].custom_leverage,
+                                prices[pair]
+                                * executor.instrument(pair).contract_size
+                                * (1 + executor.slippage_rate),
+                            ),
+                            prices[pair] * executor.instrument(pair).contract_size,
+                            allow_dust=True,
+                        )
+                        for pair, w in active.items()
+                    }
+                    skipped = dict.fromkeys(pair for pair, amount in amounts.items() if not amount)
+                    previous = len(retained)
+                    for pair in skipped:
+                        del amounts[pair]
+                        if pair in positions and active[pair].side == positions[pair].side:
+                            retained[pair] = positions[pair].side.value
+                    if len(retained) == previous:
+                        break
                 if spendable <= 0 and not retained:
                     continue
-                amounts = {
-                    pair: _quantity_rule(engine, pair).normalize(
-                        slot_quantity(
-                            spendable,
-                            w.weight,
-                            engine.strategy_map[(pair, sid)].custom_leverage,
-                            prices[pair]
-                            * executor.instrument(pair).contract_size
-                            * (1 + executor.slippage_rate),
-                        ),
-                        prices[pair] * executor.instrument(pair).contract_size,
-                        allow_dust=True,
-                    )
-                    for pair, w in active.items()
-                }
-                skipped = dict.fromkeys(pair for pair, amount in amounts.items() if not amount)
-                for pair in skipped:
-                    del amounts[pair]
-                for pair, position in positions.items():
-                    if pair not in weights or position.side != weights[pair].side:
-                        if pair not in retained:
-                            continue
-                    elif pair in amounts:
-                        continue
-                    skipped[pair] = position.side.value
-                    amounts[pair] = position.current_amount
+                skipped.update(retained)
+                amounts.update({p: positions[p].current_amount for p in retained})
             except PortfolioTargetError as exc:
                 logger.warning("portfolio %s INCOMPLETE: %s", sid, exc)
                 continue

@@ -129,7 +129,9 @@ opening and leave its allocation in cash. Keep a same-side holding unchanged
 when its whole target is below minimum. Execute valid exits even when no
 openings are possible. If a holding cannot close, keep it and do not open
 the opposite side. Its margin stays locked and its marked value still counts
-toward the strategy budget. Scale the remaining slots down together if needed
+toward the strategy budget. This also applies to a same-side holding retained
+because the whole target is too small. Keep skipped weights in the cash
+projection. Scale the remaining slots down together if needed
 to fit available funds and the remaining budget. No slot receives another
 slot's unused allocation. This can leave
 long and short exposure unequal. The checkpoint records `skipped_minimum` by

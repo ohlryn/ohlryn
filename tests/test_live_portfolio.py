@@ -976,9 +976,8 @@ async def test_minimum_retains_existing_holding_and_blocked_flip_without_duplica
         assert position.current_amount == 1
 
 
-async def test_uncloseable_holding_cannot_fund_new_orders():
-    old = "OLD/USDT:USDT"
-
+@pytest.mark.parametrize("old", ["OLD/USDT:USDT", PAIRS[0], PAIRS[5]])
+async def test_uncloseable_holding_cannot_fund_new_orders(old):
     class Minimum(PortfolioVenue):
         def get_min_notional_value(self, symbol):
             return 900 if symbol == old else 5
@@ -991,8 +990,9 @@ async def test_uncloseable_holding_cannot_fund_new_orders():
         await run.tick()
     await run.start()
     await run.tick()
-    assert len(run.commands) == 10
-    assert {c.symbol for c in run.commands} == set(PAIRS)
+    expected = set(PAIRS) - {old}
+    assert len(run.commands) == len(expected)
+    assert {c.symbol for c in run.commands} == expected
     assert all(c.amount == pytest.approx(0.5) for c in run.commands)
     assert run.ledger.position(old, "portfolio").current_amount == 8
     assert run.driver._portfolio.state["status"] == "COMPLETE"
