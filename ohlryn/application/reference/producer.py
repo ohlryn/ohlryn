@@ -1252,7 +1252,7 @@ def _refresh_strategy(
             else None
         )
         public_signals = []
-        for signal in requirements.signal_inputs:
+        for signal in requirements.candle_inputs:
             if not signal.market_type:
                 continue
             pair = signal.symbols[0]
@@ -1281,12 +1281,12 @@ def _refresh_strategy(
         signal_symbols = sorted(
             {
                 symbol
-                for declared in requirements.signal_inputs
+                for declared in requirements.candle_inputs
                 if declared.exchange == STOCK_MARKET
                 for symbol in declared.symbols
             }
         )
-        signal_sources = signal_input_sources(requirements.signal_inputs)
+        signal_sources = signal_input_sources(requirements.candle_inputs)
         if broker is None and signal_symbols:
             # No broker fills them here: a vendor that went without leaves the
             # stored sessions, and a decision that needs a later one waits for
@@ -1353,7 +1353,7 @@ def _refresh_strategy(
                     "name data.sources for them"
                 )
             read_sources = (
-                signal_input_sources(requirements.signal_inputs, sources)
+                signal_input_sources(requirements.candle_inputs, sources)
                 if broker_signals
                 else sources
             )
@@ -1586,7 +1586,7 @@ def _refresh_strategy(
             dividends=requirements.dividends,
             sources=sources,
             macro=requirements.macro,
-            signal_inputs=requirements.signal_inputs,
+            signal_inputs=requirements.candle_inputs,
         )
         flat_options: dict = {"flat_restart": None, "flat_fallback": None}
         if (

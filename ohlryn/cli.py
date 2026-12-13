@@ -1747,7 +1747,7 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
             found = path.is_file()
             complete = complete and found
             print(f"    {'ok' if found else 'MISSING'} signal {series.id} {path}")
-        for declared in requirements.signal_inputs:
+        for declared in requirements.candle_inputs:
             # Read, never traded: listed apart from the instruments, each layer
             # its main source reads first.
             for symbol in declared.symbols:

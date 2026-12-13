@@ -9,7 +9,14 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import Any
 
-from ohlryn.signal_inputs import SignalCandles, SignalSeries, parse_signal_inputs
+from ohlryn.signal_inputs import (
+    SignalCandles,
+    SignalInput,
+    SignalSeries,
+    candle_inputs,
+    parse_signal_inputs,
+    series_inputs,
+)
 from ohlryn.timeframes import parse_timeframe
 from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
@@ -72,9 +79,7 @@ class StrategyDataRequirements:
     #: Data the strategy decides on from a market store other than its venue's,
     #: such as the daily closes of the funds a crypto future tracks. Read, never
     #: traded: a symbol here is not an instrument unless also declared as one.
-    signal_inputs: tuple[SignalCandles, ...] = ()
-    #: Aliases for the published series already included in macro.
-    series_inputs: tuple[SignalSeries, ...] = ()
+    signal_inputs: tuple[SignalInput, ...] = ()
     #: The finer candles a 24-hour market's daily candles are built from, one
     #: per exchange session of the strategy's calendar. None reads the stored
     #: daily candles, which are UTC days.
@@ -144,6 +149,14 @@ class StrategyDataRequirements:
                 f"{self.event_timing!r} states a different relationship between a "
                 "candle and a decision"
             )
+
+    @property
+    def candle_inputs(self) -> tuple[SignalCandles, ...]:
+        return candle_inputs(self.signal_inputs)
+
+    @property
+    def series_inputs(self) -> tuple[SignalSeries, ...]:
+        return series_inputs(self.signal_inputs)
 
     @property
     def timeframes(self) -> tuple[str, ...]:
@@ -240,7 +253,7 @@ def strategy_data_requirements(
     if not isinstance(macro, (list, tuple)):
         raise ValueError(f"{label} macro must be an array of SOURCE:CODE:CADENCE series")
     inputs = parse_signal_inputs(entry.get("signal_inputs", []), label=label)
-    series = tuple(d for d in inputs if isinstance(d, SignalSeries))
+    series = series_inputs(inputs)
     named = tuple(dict.fromkeys(d.series_id for d in series if d.series_id not in macro))
     session_bars_from = entry.get("session_bars_from")
     return StrategyDataRequirements(
@@ -250,8 +263,7 @@ def strategy_data_requirements(
         event_timing=entry.get("event_timing", CLOSED_CANDLE_ONLY),
         dividends=tuple(dividends),
         macro=tuple(macro) + named,
-        signal_inputs=tuple(d for d in inputs if isinstance(d, SignalCandles)),
-        series_inputs=series,
+        signal_inputs=inputs,
         session_bars_from=(
             None if session_bars_from is None else timeframe(session_bars_from, "session_bars_from")
         ),

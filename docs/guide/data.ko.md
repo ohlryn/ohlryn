@@ -280,9 +280,14 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 **현물과 선물.** Binance와 Bybit의 마감 봉은 각 입력에 고유한 ID를 지정합니다.
 거래소와 시장이 달라도 같은 설정에 함께 선언할 수 있습니다. 아래 종목은 합성 예시입니다.
 
+ID로 선언한 봉은 `kind`를 생략하면 `candles`가 되고, 기본으로 마감 봉 한 개를 요구합니다.
+연속된 봉이 더 필요하면 `required_history_bars`에 개수를 적으세요.
+FRED 지표에는 `kind`를 `series`로 적습니다. `cadence`는 지표의 관측 주기이며,
+각 값을 읽을 수 있는 시점은 확인된 발표일로 결정합니다.
+
 ```jsonc
 "signal_inputs": [
-  {"id": "cash", "exchange": "bybit", "market_type": "spot",
+  {"id": "cash", "kind": "candles", "exchange": "bybit", "market_type": "spot",
    "symbol": "EXAMPLE/USDT", "timeframe": "15m", "required_history_bars": 32},
   {"id": "swap", "exchange": "binance", "market_type": "futures",
    "symbol": "EXAMPLE/USDT:USDT", "timeframe": "1h", "required_history_bars": 12}
@@ -343,7 +348,7 @@ KIS에서 거래하지 않는 종목은 KIS 봇의 신호 입력과 `data.source
 
 | 필드 | 뜻 |
 |---|---|
-| `kind` | 미국 주식 일봉은 `candles`, FRED 거시 지표는 `series` |
+| `kind` | 마감 봉은 `candles`, FRED 거시 지표는 `series` |
 | `exchange` | 읽을 시장 저장소. `data.exchange`와 같은 이름입니다: `us` |
 | `source` | 이 입력의 main 출처. 이 층을 먼저 읽고, 없는 날짜만 다른 층으로 채웁니다([출처별 저장](#출처별-저장과-하나로-합친-읽기)). 런의 `data.sources`는 신호 입력에 적용하지 않습니다 |
 | `delivery` | `closed`: 세션이 끝난 뒤 저장소에서 읽는 값. `live`(실시간 스트림)는 예약돼 있으며 거부합니다 |

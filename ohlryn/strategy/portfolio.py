@@ -17,7 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ohlryn.models.trade import PositionSide
-from ohlryn.signal_inputs import signal_payload
+from ohlryn.signal_inputs import candle_inputs, signal_payload
 
 if TYPE_CHECKING:
     from ohlryn.data.signal_inputs import SignalData
@@ -376,11 +376,7 @@ def candle_portfolio_request(
             "history_bars": history_bars,
             "min_history_bars": min_history_bars,
             **({"additional_data": additional_data} if additional_data else {}),
-            **(
-                {"signal_inputs": signal_payload(signal.inputs, signal.series_inputs)}
-                if signal.inputs or signal.series_inputs
-                else {}
-            ),
+            **({"signal_inputs": signal_payload(signal.inputs)} if signal.inputs else {}),
             **(
                 {
                     "execution": {
@@ -457,7 +453,7 @@ def candle_portfolio_request(
 
         at_through = signal.at(data_through)
         try:
-            frames = {key: d.timeframe for d in signal.inputs for key in d.keys}
+            frames = {key: d.timeframe for d in candle_inputs(signal.inputs) for key in d.keys}
             for symbol in sorted(signal.symbols):
                 frame = at_through.visible(symbol)
                 windows.append((f"signal:{symbol}", frames[symbol], frame, len(frame)))

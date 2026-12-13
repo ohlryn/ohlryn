@@ -466,7 +466,6 @@ def test_named_inputs_share_the_live_clock_and_hide_unconfirmed_values(tmp_path:
         auxiliary=StoreAuxiliaryReads(store, frozenset(), frozenset(req.macro)),
         signal_inputs=req.signal_inputs,
         signal_reader=StoredSignalCandles(tmp_path),
-        series_inputs=req.series_inputs,
     )
     signals = view.signal_data
     assert signals.candles("fund")["fund"]["close"].tolist() == [80.0]

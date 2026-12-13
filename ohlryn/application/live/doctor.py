@@ -190,7 +190,7 @@ def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) ->
     reader = None if data_directory is None else StoredSignalCandles(data_directory)
     for series in shared.requirements.series_inputs:
         yield f"  signal {series.id}: {series.series_id} (confirmed releases)"
-    for declared in shared.requirements.signal_inputs:
+    for declared in shared.requirements.candle_inputs:
         if declared.market_type:
             yield (
                 f"  signal {declared.id}: {declared.exchange} {declared.market_type} "
@@ -272,7 +272,7 @@ def _dividends(shared: SharedStrategyConfig, config: LiveRunConfig) -> Iterator[
         store,
         frozenset(shared.requirements.dividends),
         frozenset(),
-        shared.requirements.signal_inputs,
+        shared.requirements.candle_inputs,
     )
     for symbol in shared.requirements.dividends:
         try:

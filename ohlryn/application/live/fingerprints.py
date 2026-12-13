@@ -134,12 +134,10 @@ def resolve_fingerprints(
         "required_history_bars": _history_budget(requirements),
         "event_timing": requirements.event_timing,
     }
-    if requirements.signal_inputs or requirements.series_inputs:
+    if requirements.signal_inputs:
         # Absent when none are declared, so every existing release keeps its
         # data fingerprint.
-        data_payload["signal_inputs"] = signal_payload(
-            requirements.signal_inputs, requirements.series_inputs
-        )
+        data_payload["signal_inputs"] = signal_payload(requirements.signal_inputs)
     data = _digest("data", data_payload)
     execution_payload: dict[str, Any] = {
         "event_order": EVENT_ORDER,

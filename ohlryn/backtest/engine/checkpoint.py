@@ -601,16 +601,12 @@ def _identity(engine) -> str:
             **{
                 f.name: getattr(run, f.name)
                 for f in fields(run)
-                if f.name not in {"strategy_cls", "signal_inputs", "series_inputs"}
+                if f.name not in {"strategy_cls", "signal_inputs"}
                 and not (f.name in {"dividends", "macro"} and not getattr(run, f.name))
             },
             # Absent when none are declared, so runs without them keep the
             # identity they had.
-            **(
-                {"signal_inputs": signal_payload(run.signal_inputs, run.series_inputs)}
-                if run.signal_inputs or run.series_inputs
-                else {}
-            ),
+            **({"signal_inputs": signal_payload(run.signal_inputs)} if run.signal_inputs else {}),
             "class": run.strategy_cls.__module__ + "." + run.strategy_cls.__qualname__,
         }
         for run in engine.strategy_runs
@@ -786,7 +782,6 @@ class CheckpointSession:
                     dividends=run.dividends,
                     macro=run.macro,
                     signal_inputs=run.signal_inputs,
-                    series_inputs=run.series_inputs,
                     session_bars_from=run.session_bars_from,
                 )
                 primary_dates = None

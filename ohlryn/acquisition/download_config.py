@@ -97,7 +97,7 @@ def config_batches(
                 if not isinstance(declared_source, dict):
                     raise ValueError("strategy data must be an object")
                 requirements = strategy_data_requirements(strategy)
-                for signal in requirements.signal_inputs:
+                for signal in requirements.candle_inputs:
                     if signal.market_type:
                         since = args.start or data.get("start")
                         if since:

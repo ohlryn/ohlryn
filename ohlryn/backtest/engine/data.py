@@ -52,7 +52,7 @@ from ohlryn.data.equity_store import (
 )
 from ohlryn.data.frames import parse_dates
 from ohlryn.data.signal_inputs import SignalData, StoredSignalCandles, signal_data_sources
-from ohlryn.signal_inputs import SignalCandles, SignalSeries
+from ohlryn.signal_inputs import SignalCandles, SignalInput, candle_inputs
 from ohlryn.strategy import StrategyDataView
 from ohlryn.strategy.services import DataProvider as StrategyDataReads
 
@@ -1190,8 +1190,7 @@ class StrategyDataProxy:
         timeframes: tuple[str, ...] | None = None,
         dividends: tuple[str, ...] = (),
         macro: tuple[str, ...] = (),
-        signal_inputs: tuple[SignalCandles, ...] = (),
-        series_inputs: tuple[SignalSeries, ...] = (),
+        signal_inputs: tuple[SignalInput, ...] = (),
         session_bars_from: str | None = None,
     ) -> None:
         self._delegate = delegate
@@ -1208,7 +1207,9 @@ class StrategyDataProxy:
         self._macro = frozenset(macro)
         # Each signal input symbol's declaration: where its dividends are read.
         self._signal_inputs = {
-            symbol: declared for declared in signal_inputs for symbol in declared.symbols
+            symbol: declared
+            for declared in candle_inputs(signal_inputs)
+            for symbol in declared.symbols
         }
         # The dividends the strategy declared: the ones a live run's reference
         # keeps current, so the only ones a simulation may read.
@@ -1224,7 +1225,6 @@ class StrategyDataProxy:
             clock=lambda: _LATEST_UTC if self._market_time is None else self._market_time,
             timeframes=timeframes,
             signal_inputs=signal_inputs,
-            series_inputs=series_inputs,
             macro_reader=self.load_macro_series,
             signal_reader=getattr(delegate, "signal_candles", None),
             # A session candle is known at its session's close.

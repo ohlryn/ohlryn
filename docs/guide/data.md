@@ -299,9 +299,14 @@ data is declared on the strategy as `signal_inputs`.
 **Spot and futures.** Assign each Binance or Bybit candle input a unique ID.
 A strategy can read both venues and markets together. The example uses a synthetic pair.
 
+Named candles default to `kind: "candles"` and one required closed bar.
+Set `required_history_bars` to the number of consecutive bars your strategy needs.
+Use `kind: "series"` for a FRED observation. Its `cadence` describes the series.
+The confirmed release date determines when each value becomes visible.
+
 ```jsonc
 "signal_inputs": [
-  {"id": "cash", "exchange": "bybit", "market_type": "spot",
+  {"id": "cash", "kind": "candles", "exchange": "bybit", "market_type": "spot",
    "symbol": "EXAMPLE/USDT", "timeframe": "15m", "required_history_bars": 32},
   {"id": "swap", "exchange": "binance", "market_type": "futures",
    "symbol": "EXAMPLE/USDT:USDT", "timeframe": "1h", "required_history_bars": 12}
@@ -363,7 +368,7 @@ Existing `macro` arrays still work.
 
 | Field | Meaning |
 |---|---|
-| `kind` | `candles` for US session bars or `series` for FRED observations |
+| `kind` | `candles` for closed bars or `series` for FRED observations |
 | `exchange` | The market store read, named as `data.exchange` names it: `us` |
 | `source` | The input's main source. Its layer is read first and only the dates it lacks are filled from the others ([Storage by source](#storage-by-source-and-the-one-view-a-run-reads)). The run's `data.sources` does not apply to signal inputs |
 | `delivery` | `closed`: values read from the store once their session has closed. `live` (streamed) is reserved and refused |

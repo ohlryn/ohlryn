@@ -682,7 +682,7 @@ def _require_store_for_declared_reads(config: LiveRunConfig) -> None:
 def _signal_reader(config: LiveRunConfig) -> StoredSignalCandles | None:
     """Require vendor layers at startup. Exchange candles can recover on refresh."""
 
-    declared = [shared for shared in config.strategies if shared.requirements.signal_inputs]
+    declared = [shared for shared in config.strategies if shared.requirements.candle_inputs]
     if not declared:
         return None
     if config.data_directory is None:
@@ -692,7 +692,7 @@ def _signal_reader(config: LiveRunConfig) -> StoredSignalCandles | None:
         # must not prevent the running strategy from managing existing trades.
         missing = missing_signal_bars(
             config.data_directory,
-            (d for d in shared.requirements.signal_inputs if not d.market_type),
+            (d for d in shared.requirements.candle_inputs if not d.market_type),
         )
         if missing:
             raise LiveConfigError(

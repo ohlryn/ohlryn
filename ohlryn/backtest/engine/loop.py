@@ -65,7 +65,7 @@ from ohlryn.models.trade import (
     TakeProfitRequest,
     Trade,
 )
-from ohlryn.signal_inputs import SignalCandles, SignalSeries
+from ohlryn.signal_inputs import SignalInput
 from ohlryn.strategy import IStrategy, analyze_signals, entry_signals, wants_signal_exit
 from ohlryn.strategy.capabilities import preflight_strategy
 from ohlryn.strategy.portfolio_execution import portfolio_execution, require_one_execution
@@ -302,9 +302,8 @@ class StrategyRun:
     dividends: tuple[str, ...] = ()
     # The macro series it declared it reads, as SOURCE:CODE:CADENCE.
     macro: tuple[str, ...] = ()
-    # Closed candles it reads from another market store and does not trade.
-    signal_inputs: tuple[SignalCandles, ...] = ()
-    series_inputs: tuple[SignalSeries, ...] = ()
+    # Declarations shared by live and historical signal reads.
+    signal_inputs: tuple[SignalInput, ...] = ()
     # Finer candles its daily candles are built from, one per session of its
     # calendar, on a market that trades around the clock. They price the
     # instrument too.
@@ -512,7 +511,6 @@ class Backtester:
                 dividends=strategy_run.dividends,
                 macro=strategy_run.macro,
                 signal_inputs=strategy_run.signal_inputs,
-                series_inputs=strategy_run.series_inputs,
                 session_bars_from=strategy_run.session_bars_from,
             )
 
@@ -556,7 +554,6 @@ class Backtester:
                         dividends=strategy_run.dividends,
                         macro=strategy_run.macro,
                         signal_inputs=strategy_run.signal_inputs,
-                        series_inputs=strategy_run.series_inputs,
                         session_bars_from=strategy_run.session_bars_from,
                     )
                     pair_instance = strategy_run.strategy_cls(

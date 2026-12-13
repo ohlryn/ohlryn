@@ -46,7 +46,8 @@ from ohlryn.data.equity_store import (
     layer_files,
     load_adjusted_bars,
 )
-from ohlryn.signal_inputs import SignalCandles, SignalSeries
+from ohlryn.data.macro import MacroSeriesFrame
+from ohlryn.signal_inputs import SignalCandles, SignalInput, candle_inputs, series_inputs
 from ohlryn.timeframes import parse_timeframe
 
 logger = logging.getLogger(__name__)
@@ -315,24 +316,23 @@ class SignalData:
 
     def __init__(
         self,
-        inputs: tuple[SignalCandles, ...],
+        inputs: tuple[SignalInput, ...],
         reader: SignalCandleReader | None,
         clock: Callable[[], datetime],
         *,
-        series_inputs: tuple[SignalSeries, ...] = (),
-        macro_reader: Callable[[str], Any] | None = None,
+        macro_reader: Callable[[str], MacroSeriesFrame] | None = None,
     ) -> None:
-        self.series_inputs = series_inputs
+        self._series = {item.id: item for item in series_inputs(inputs)}
         self._macro_reader = macro_reader
         self._inputs = inputs
         self._reader = reader
         self._clock = clock
         self._declared: dict[str, SignalCandles] = {
-            symbol: declared for declared in inputs for symbol in declared.keys
+            symbol: declared for declared in candle_inputs(inputs) for symbol in declared.keys
         }
 
     @property
-    def inputs(self) -> tuple[SignalCandles, ...]:
+    def inputs(self) -> tuple[SignalInput, ...]:
         """The declarations, as the strategy config states them."""
 
         return self._inputs
@@ -352,13 +352,12 @@ class SignalData:
             self._inputs,
             self._reader,
             lambda: fixed,
-            series_inputs=self.series_inputs,
             macro_reader=self._macro_reader,
         )
 
     def series(self, name: str) -> pd.DataFrame:
         """Attested observations whose release day has ended by this decision."""
-        declared = next((d for d in self.series_inputs if d.id == name), None)
+        declared = self._series.get(name)
         if declared is None:
             raise ValueError(f"{name} is not a declared series signal input")
         moment = self._moment()

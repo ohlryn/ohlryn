@@ -140,7 +140,7 @@ def _signal_files(document: dict, data_dir: Path) -> set[Path]:
     declared = [
         inputs
         for entry in document["strategies"]
-        for inputs in strategy_data_requirements(entry).signal_inputs
+        for inputs in strategy_data_requirements(entry).candle_inputs
         if not inputs.market_type
     ]
     if not declared:
@@ -601,7 +601,7 @@ def _prepare_candidate_data(
     # Public market signals have their own venue, even for a stock bot.
     histories: dict[tuple[str, str, str], int] = {}
     for entry in document["strategies"]:
-        for signal in strategy_data_requirements(entry).signal_inputs:
+        for signal in strategy_data_requirements(entry).candle_inputs:
             if signal.market_type:
                 key = signal.exchange, signal.symbols[0], signal.timeframe
                 histories[key] = max(histories.get(key, 0), signal.required_history_bars)
@@ -719,7 +719,7 @@ def _declared_inputs(
         # A signal input's dividends are frozen with its other layers, from
         # its own market (``_signal_files``).
         signal_symbols = {
-            symbol for declared in requirements.signal_inputs for symbol in declared.symbols
+            symbol for declared in requirements.candle_inputs for symbol in declared.symbols
         }
         for symbol in requirements.dividends if sources is not None else ():
             if symbol in signal_symbols:

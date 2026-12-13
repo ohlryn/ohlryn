@@ -25,8 +25,9 @@ from ohlryn.data.series import MarketSeriesReader
 from ohlryn.data.timeframes import parse_timeframe
 
 if TYPE_CHECKING:
+    from ohlryn.data.macro import MacroSeriesFrame
     from ohlryn.data.signal_inputs import SignalCandleReader, SignalData
-    from ohlryn.signal_inputs import SignalCandles, SignalSeries
+    from ohlryn.signal_inputs import SignalInput
 
 
 class _AnalyzedSnapshot:
@@ -197,7 +198,7 @@ class AuxiliaryReads(Protocol):
 
     def dividends(self, symbol: str) -> Any: ...
 
-    def macro(self, series_id: str) -> Any: ...
+    def macro(self, series_id: str) -> MacroSeriesFrame: ...
 
 
 class StrategyDataView:
@@ -211,9 +212,8 @@ class StrategyDataView:
         series_reader: MarketSeriesReader | None = None,
         timeframes: tuple[str, ...] | None = None,
         auxiliary: AuxiliaryReads | None = None,
-        signal_inputs: tuple[SignalCandles, ...] = (),
-        series_inputs: tuple[SignalSeries, ...] = (),
-        macro_reader: Callable[[str], Any] | None = None,
+        signal_inputs: tuple[SignalInput, ...] = (),
+        macro_reader: Callable[[str], MacroSeriesFrame] | None = None,
         signal_reader: SignalCandleReader | None = None,
         session_calendars: Mapping[str, TradingCalendar] | None = None,
     ) -> None:
@@ -230,7 +230,6 @@ class StrategyDataView:
         # read at this view's clock. Declared ones without a reader are refused
         # when read, so a run composed without a data directory says so.
         self._signal_inputs = signal_inputs
-        self._series_inputs = series_inputs
         self._macro_reader = macro_reader
         self._signal_reader = signal_reader
         self._timeframes = None if timeframes is None else frozenset(timeframes)
@@ -256,7 +255,6 @@ class StrategyDataView:
             self._signal_inputs,
             self._signal_reader,
             self._clock,
-            series_inputs=self._series_inputs,
             macro_reader=self._macro_reader or self.load_macro_series,
         )
 
@@ -322,7 +320,7 @@ class StrategyDataView:
         as_of = require_utc_datetime(self._clock(), "strategy data clock")
         return history.known_by(as_of, include_unattested=include_unattested)
 
-    def load_macro_series(self, series_id: str) -> Any:
+    def load_macro_series(self, series_id: str) -> MacroSeriesFrame:
         """The declared macro series; read it as of a moment with ``visible_through``."""
 
         auxiliary = self._require_auxiliary("macro series")

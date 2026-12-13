@@ -757,6 +757,25 @@ def _market_signal(**changes: Any) -> dict[str, Any]:
     )
 
 
+def test_explicit_candles_and_series_use_their_own_fields_in_one_config() -> None:
+    market = _market_signal(kind="candles")
+    del market["required_history_bars"]
+    rate = {"id": "jobs", "kind": "series", "source": "fred", "code": "UNRATE", "cadence": "1mo"}
+    entries = [rate, market]
+    load_backtest_spec(json.dumps(_document(signal_inputs=entries)))
+    req = strategy_data_requirements({"timeframe": "15m", "signal_inputs": entries})
+    assert req.macro == ("FRED:UNRATE:1mo",)
+    assert req.candle_inputs == parse_signal_inputs([_market_signal(required_history_bars=1)])
+    assert len(req.signal_inputs) == 2
+    for bad in [
+        dict(rate, timeframe="15m"),
+        dict(market, kind="series"),
+        dict(market, code="VIXCLS"),
+    ]:
+        with pytest.raises(ValueError):
+            parse_signal_inputs([bad])
+
+
 def test_market_inputs_are_read_by_id_on_their_own_closed_grid(tmp_path: Path) -> None:
     from ohlryn.acquisition.store import resolve_candle_destination
     from ohlryn.application.live.candidate_data import prepare_candidate_data, read_seedable

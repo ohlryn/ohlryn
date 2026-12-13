@@ -82,10 +82,11 @@
         },
         {
           "type": "object",
-          "required": ["id", "exchange", "market_type", "symbol", "timeframe", "required_history_bars"],
+          "required": ["id", "exchange", "market_type", "symbol", "timeframe"],
           "properties": {
             "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
             "exchange": {"enum": ["binance", "bybit"]},
+            "kind": {"const": "candles"},
             "market_type": {"enum": ["spot", "futures"]},
             "symbol": {"$ref": "#/$defs/nonBlankString"},
             "timeframe": {"$ref": "#/$defs/timeframe"},
