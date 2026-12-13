@@ -1,0 +1,61 @@
+{
+  "start_ms": 1772323200000,
+  "decision_hour": 20,
+  "interval_hours": 48,
+  "price": 10.0,
+  "quantity_step": 0.001,
+  "min_quantity": 0.001,
+  "leverage": 1,
+  "instruments": [
+    {"pair": "AAA/USDT:USDT", "prior_close": 9.0, "rotation_prior_close": 11.0, "min_notional": 5.0},
+    {"pair": "BBB/USDT:USDT", "prior_close": 12.0, "rotation_prior_close": 12.0, "min_notional": 5.055},
+    {"pair": "CCC/USDT:USDT", "prior_close": 11.0, "rotation_prior_close": 10.0, "min_notional": 5.07},
+    {"pair": "DDD/USDT:USDT", "prior_close": 10.0, "rotation_prior_close": 9.0, "min_notional": 5.0}
+  ],
+  "long_weight": 0.89,
+  "short_weight": 0.01,
+  "cash_weight": 0.09,
+  "expected_target": [
+    ["AAA/USDT:USDT", "buy", 0.89],
+    ["BBB/USDT:USDT", "sell", 0.01],
+    ["CCC/USDT:USDT", "sell", 0.01]
+  ],
+  "rotation": {
+    "first_short_weight": 0.02,
+    "cash_weight": 0.08,
+    "target": [
+      ["DDD/USDT:USDT", "buy", 0.89],
+      ["BBB/USDT:USDT", "sell", 0.02],
+      ["AAA/USDT:USDT", "sell", 0.01]
+    ],
+    "orders": [
+      ["AAA/USDT:USDT", "sell", 106.8, true],
+      ["CCC/USDT:USDT", "buy", 1.2, true],
+      ["DDD/USDT:USDT", "buy", 106.8, false],
+      ["AAA/USDT:USDT", "sell", 1.2, false],
+      ["BBB/USDT:USDT", "sell", 1.2, false]
+    ]
+  },
+  "cases": [
+    {
+      "capital": 1200, "slippage": 0.0,
+      "backtest": [106.8, 1.2, 1.2], "live": [106.8, 1.2, 1.2]
+    },
+    {
+      "capital": 1200, "slippage": 0.002,
+      "backtest": [106.586, 1.197, 1.197], "live": [106.8, 1.2, 1.2]
+    },
+    {
+      "capital": 506, "slippage": 0.0,
+      "backtest": [45.034, 0.506, null], "live": [45.034, 0.506, null]
+    },
+    {
+      "capital": 506, "slippage": 0.002,
+      "backtest": [44.944, null, null], "live": [45.034, 0.506, null]
+    },
+    {
+      "capital": 1200, "slippage": 0.0, "rotate": true,
+      "backtest": [106.8, 1.2, 1.2], "live": [106.8, 1.2, 1.2]
+    }
+  ]
+}
