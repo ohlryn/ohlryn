@@ -478,8 +478,8 @@ increasing `effective_from` order. Both backtests then size each order by the en
 in force at its candle. `observed_at` (when the rule was seen) is recorded, but only
 `effective_from` decides which entry applies. Before the first entry the rule of the
 time is unknown: the fixed rule stands in, or continuous units when there is none.
-The Python backtest records what it used in the cycle state as
-`rules[instrument] = {source, missing, effective_from, observed_at, quantity_step,
-min_quantity, min_notional}`. `source` is `history`, `fixed` or `continuous`, and
-`missing` is true when the history had no entry in force. Without a history, the
+The Python backtest records what it used in the cycle state under
+`rules[instrument]`: `source` (`history`, `fixed` or `continuous`), `missing` (the
+history had no entry in force), `effective_from`, `observed_at` and the three values
+applied. Without a history, the
 behaviour is the same as before.
