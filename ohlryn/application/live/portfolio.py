@@ -792,7 +792,28 @@ class PortfolioRebalancer:
                             for pair, side in executable_sides(target, skipped).items()
                         },
                     )
+                # The round's start, kept with its result: each instrument's
+                # signed holding, sizing price, leverage and first sized quantity.
+                sizing = {slot.instrument: slot.sizing_price for slot in slots}
+                basis = {
+                    pair: {
+                        "held": (
+                            owned[pair].side.value * self._held_amount(owned[pair])
+                            if pair in owned
+                            else 0.0
+                        ),
+                        "price": sizing.get(pair, prices[pair]),
+                        "leverage": self.leverage_for(pair),
+                        "sized": amounts.get(pair, 0.0),
+                    }
+                    for pair in sorted(symbols)
+                }
                 state = {
+                    "slots": basis,
+                    "adjustments": {
+                        pair: "below_minimum" if side is None else "kept_below_minimum"
+                        for pair, side in skipped.items()
+                    },
                     "capital_basis": self.capital_basis,
                     "net_margin": self._net_margin_mode,
                     "target_id": target.identity,
@@ -891,6 +912,7 @@ class PortfolioRebalancer:
                             # A price move since preflight can put an empty slot under its minimum.
                             skipped[pair] = None
                             del amounts[pair]
+                            state.setdefault("adjustments", {})[pair] = "below_minimum_at_open"
                             continue
                         required += (
                             Decimal(str(quantity))
@@ -1088,6 +1110,10 @@ class PortfolioRebalancer:
             "before": self.state["amounts"],
             "after": amounts,
         }
+        adjustments = self.state.setdefault("adjustments", {})
+        for pair in remaining:
+            if amounts.get(pair) != self.state["amounts"].get(pair):
+                adjustments[pair] = "funding_shortfall"
         self.state["amounts"] = amounts
         self.state["skipped_minimum"] = skipped
         await self._save(context)

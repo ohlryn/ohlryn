@@ -214,6 +214,23 @@ downgrading requires an explicit migration, not loading stale v1 state.
 Split rebalance fills preserve their individual quantity/PnL history in the same
 ledger transaction and retain one cumulative order total for cost reconciliation.
 
+A round -- one target identity -- keeps its start in its checkpoint and in
+`portfolio.result:{strategy_id}:{target_id}`. `slots` holds, for every
+instrument the target names or the strategy held, the signed holding at the
+start (`held`), the sizing price (`price`), `leverage`, and the first sized
+quantity (`sized`, `0` for a slot left in cash). It is written once, before
+the first order, and is not changed by fills, restarts or later resizes.
+`adjustments` names why a frozen target quantity differs from `sized`:
+`below_minimum` (left in cash at the start), `kept_below_minimum` (a holding
+kept because its trade is under the minimum), `below_minimum_at_open` (a price
+move put an unopened slot under its minimum) and `funding_shortfall` (cut or
+dropped to fresh funds). Orders, fills and recovery are unchanged; together
+with the existing `orders`, `amounts` and ledger fills these let a round be
+reconciled from target to holding outside the engine. A split restates the
+instrument's `slots` row into the new units and marks it `restated`; the
+round's earlier orders stay in the old units. Rounds stored by an older engine
+have neither key and restore as before.
+
 Successful fill/terminal projection queues a coalesced portfolio-only wakeup.
 The owning runner consumes it after coordinator locks release, rechecks admission
 and advances only while state changes. It neither reenters event delivery nor

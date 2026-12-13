@@ -145,6 +145,16 @@ def restated_portfolio_state(
     if symbol in dust:
         # The same notional, in shares of the new size.
         restated["dust"][symbol]["quantity"] = scaled(dust[symbol]["quantity"], ratio)
+    slot = (restated.get("slots") or {}).get(symbol)
+    if slot is not None:
+        # The round's start in the new units. Its earlier orders stay in the
+        # old ones, so their fills no longer add up to the holding.
+        slot.update(
+            held=scaled(slot["held"], ratio),
+            sized=scaled(slot["sized"], ratio),
+            price=scaled(slot["price"], 1 / ratio),
+            restated=True,
+        )
     for held in (restated.get("result_snapshot") or {}).get("held", ()):
         if held.get("symbol") == symbol:
             held["amount"] = scaled(held["amount"], ratio)

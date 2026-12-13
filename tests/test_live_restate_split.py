@@ -106,12 +106,21 @@ def test_a_portfolio_target_is_restated_in_the_same_shares() -> None:
         "amounts": {"A": 3.0, "B": 1.0},
         "dust": {"A": {"quantity": 0.5, "notional": 50.0}},
         "result_snapshot": {"held": [{"symbol": "A", "amount": 3.0}]},
+        "slots": {"A": {"held": 1.0, "price": 100.0, "leverage": 1.0, "sized": 3.0}},
     }
 
     restated = restated_portfolio_state(state, "A", Fraction(2))
 
     assert restated is not None
     assert restated["amounts"] == {"A": 6.0, "B": 1.0}
+    # The round's start in the new shares, marked so its old-unit orders are not added to it.
+    assert restated["slots"]["A"] == {
+        "held": 2.0,
+        "price": 50.0,
+        "leverage": 1.0,
+        "sized": 6.0,
+        "restated": True,
+    }
     assert restated["dust"]["A"] == {"quantity": 1.0, "notional": 50.0}
     assert restated["result_snapshot"]["held"][0]["amount"] == 6.0
     # The checkpoint the strategy still holds is not edited behind it.
