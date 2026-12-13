@@ -20,9 +20,9 @@ import zipfile
 from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 
-MANIFEST = "private-name-hmac-sha256-v2.txt"
 FOLDED_DIGEST_PREFIX = "name-folded "
-EXCEPTIONS = "private-name-hmac-exceptions-v1.json"
+INVENTORY_FILE = "OHLRYN_PRIVATE_NAME_INVENTORY_FILE"
+EXCEPTIONS_FILE = "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE"
 KEY_FILE = "OHLRYN_PRIVATE_NAME_KEY_FILE"
 KEY_SECRET = "OHLRYN_PRIVATE_NAME_HMAC_KEY"
 HEX = re.compile(r"[0-9a-f]{64}")
@@ -51,21 +51,30 @@ def within_git(path: Path) -> bool:
     )
 
 
+def read_private_file(variable: str) -> bytes:
+    """Read a private input named by an environment variable, never from a Git checkout."""
+    filename = os.environ.get(variable)
+    if not filename:
+        raise BoundaryError(f"Set {variable} to a private file outside Git repositories.")
+    path = Path(filename).absolute()
+    resolved = path.resolve(strict=True)
+    if within_git(path) or within_git(resolved):
+        raise BoundaryError(f"Keep {variable} outside Git repositories.")
+    with os.fdopen(os.open(resolved, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
+        mode = os.fstat(stream.fileno()).st_mode
+        if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & ~0o600:
+            raise BoundaryError(f"Use a regular {variable} file with permissions at most 0600.")
+        return stream.read()
+
+
 def read_key() -> bytes:
     filename = os.environ.get(KEY_FILE)
     secret = os.environ.get(KEY_SECRET)
     if filename and secret:
         raise BoundaryError("Configure one HMAC key source.")
     if filename:
-        path = Path(filename).absolute()
-        resolved = path.resolve(strict=True)
-        if within_git(path) or within_git(resolved):
-            raise BoundaryError("Keep the HMAC key file outside Git repositories.")
-        with os.fdopen(os.open(resolved, os.O_RDONLY | os.O_NONBLOCK), "rb") as stream:
-            mode = os.fstat(stream.fileno()).st_mode
-            if not stat.S_ISREG(mode) or stat.S_IMODE(mode) & ~0o600:
-                raise BoundaryError("Use a regular HMAC key file with permissions at most 0600.")
-            secret = stream.read(66).decode("ascii").removesuffix("\n")
+        data = read_private_file(KEY_FILE)
+        secret = data.decode("ascii").removesuffix("\n") if len(data) <= 65 else None
     if secret is None or HEX.fullmatch(secret) is None:
         raise BoundaryError(f"Set {KEY_FILE} or {KEY_SECRET} to use the 32-byte hex HMAC key.")
     return bytes.fromhex(secret)
@@ -96,15 +105,13 @@ def read_inventory(data: bytes) -> tuple[set[str], set[str]]:
 
 
 def read_exceptions(
+    data: bytes,
     digests: set[str],
     folded: set[str],
 ) -> tuple[set[tuple[str, str, str]], dict[tuple[str, str], set[str]]]:
-    path = Path(EXCEPTIONS)
     result: set[tuple[str, str, str]] = set()
     history: dict[tuple[str, str], set[str]] = {}
-    if not path.exists():
-        return result, history
-    rows = json.loads(path.read_bytes())
+    rows = json.loads(data)
     if not isinstance(rows, list):
         raise BoundaryError("Expected an array of public-boundary exceptions.")
     for row in rows:
@@ -253,11 +260,17 @@ def private_imports(syntax: ast.AST) -> Iterator[int]:
 
 
 class Boundary:
-    def __init__(self, manifest: Path = Path(MANIFEST)) -> None:
+    def __init__(self, manifest: Path | None = None) -> None:
+        """Read the private inventory and exceptions, or a generated inventory without them."""
         self.key = read_key()
-        self.digests, self.folded_digests = read_inventory(manifest.read_bytes())
+        if manifest is None:
+            inventory = read_private_file(INVENTORY_FILE)
+            exceptions = read_private_file(EXCEPTIONS_FILE)
+        else:
+            inventory, exceptions = manifest.read_bytes(), b"[]"
+        self.digests, self.folded_digests = read_inventory(inventory)
         self.exceptions, self.history_exceptions = read_exceptions(
-            self.digests | self.folded_digests, self.folded_digests
+            exceptions, self.digests | self.folded_digests, self.folded_digests
         )
         self.failed = False
 

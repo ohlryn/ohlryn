@@ -9,6 +9,7 @@ Include every branch and tag intended for publication in that snapshot.
 
 ```sh
 export OHLRYN_PRIVATE_NAME_KEY_FILE=/absolute/path/outside/git/private-name.key
+export OHLRYN_PRIVATE_NAME_INVENTORY_FILE=/absolute/path/outside/git/private-name-hmac-sha256-v2.txt
 uv run python scripts/public_history/rewrite.py \
     --source "$LOCAL_SOURCE" \
     --q1-base "$Q1_BASE" \
@@ -25,9 +26,11 @@ derives excluded paths from that Q1 diff and the two D4 directory prefixes,
 then follows renames into those paths across the source refs. It also drops
 the retired reviewed-location file that used unkeyed path digests.
 It runs the verified Q6 collector against the local inventory inputs and
-requires the regenerated HMAC inventory to cover the baseline inventory.
-Use the same command with `--print-inventory` in place of the source and Q1
-options to emit the v2 inventory to `private-name-hmac-sha256-v2.txt`. The standalone
+requires the regenerated HMAC inventory to cover the baseline inventory read
+from `OHLRYN_PRIVATE_NAME_INVENTORY_FILE`.
+Use the same command with `--write-inventory NEW_PATH` in place of the source and Q1
+options to write only the v2 inventory. `NEW_PATH` must not exist and must lie
+outside any Git repository. The file is created with mode `0600`. The standalone
 private collector supplies inventory data and emits the old v1 format for its
 existing callers. The public checker requires the v2 typed folded records.
 

@@ -1,0 +1,23 @@
+name: Write private-name lists
+description: Write the HMAC inventory and exceptions from repository secrets outside the checkout
+inputs:
+  inventory:
+    description: gzip-compressed, base64-encoded v2 HMAC inventory
+    required: true
+  exceptions:
+    description: public-boundary exceptions JSON array
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        INVENTORY: ${{ inputs.inventory }}
+        EXCEPTIONS: ${{ inputs.exceptions }}
+      run: |
+        umask 077
+        lists=$(mktemp -d "${RUNNER_TEMP}/private-names.XXXXXX")
+        printf '%s' "$INVENTORY" | base64 --decode | gunzip > "$lists/inventory.txt"
+        printf '%s' "$EXCEPTIONS" > "$lists/exceptions.json"
+        echo "OHLRYN_PRIVATE_NAME_INVENTORY_FILE=$lists/inventory.txt" >> "$GITHUB_ENV"
+        echo "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE=$lists/exceptions.json" >> "$GITHUB_ENV"

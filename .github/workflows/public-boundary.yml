@@ -41,6 +41,10 @@ jobs:
           output = Path(os.environ["RUNNER_TEMP"]) / "pr-text.md"
           output.write_text(pr["title"] + "\n\n" + (pr["body"] or ""), encoding="utf-8")
           PY
+      - uses: ./.github/actions/private-name-lists
+        with:
+          inventory: ${{ secrets.OHLRYN_PRIVATE_NAME_INVENTORY }}
+          exceptions: ${{ secrets.OHLRYN_PRIVATE_NAME_EXCEPTIONS }}
       - name: Scan the committed tree and changes
         env:
           OHLRYN_PRIVATE_NAME_HMAC_KEY: ${{ secrets.OHLRYN_PRIVATE_NAME_HMAC_KEY }}
