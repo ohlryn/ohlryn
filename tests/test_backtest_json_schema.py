@@ -194,6 +194,7 @@ def test_the_schema_root_matches_the_one_config_authoring_surface() -> None:
         "quantity_step",
         "min_quantity",
         "min_notional",
+        "rule_history",
     }
     assert common["$defs"]["calendar"] == {
         "enum": ["always_open", "us_rth", "nyse_rth", "cme_globex", "off_us_rth"]

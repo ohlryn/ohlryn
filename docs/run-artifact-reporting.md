@@ -211,6 +211,7 @@ unwinds in pieces has its whole behavior inside a trade.
 | `fill_price` | what it got |
 | `quantity` | how much filled |
 | `realized_pnl` | what this fill banked |
+| `quantity_rule` | only on a portfolio order whose instrument has a `rule_history`: the lot rule it was sized by (see the portfolio rebalance guide) |
 
 `requested_price` and `fill_price` are both kept: they differ by whatever the
 run charged in slippage on that fill, and either alone loses it.

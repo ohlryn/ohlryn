@@ -165,7 +165,7 @@ def assert_admitted_target(target, decision):
     assert target.cash_weight == cash
 
 
-async def backtest(case, tmp_path):
+async def backtest(case, tmp_path, run=None):
     capital, slippage = case["capital"], case["slippage"]
     rotate = case.get("rotate", False)
     decisions = []
@@ -205,11 +205,21 @@ async def backtest(case, tmp_path):
                 quantity_step=FIXTURE["quantity_step"],
                 min_quantity=FIXTURE["min_quantity"],
                 min_notional=inst["min_notional"],
+                rule_history=[
+                    {
+                        "effective_from": (START + entry["effective_hour"] * HOUR).isoformat(),
+                        "observed_at": (START + entry["observed_hour"] * HOUR).isoformat(),
+                        **{k: v for k, v in entry.items() if not k.endswith("_hour")},
+                    }
+                    for entry in case.get("history", {}).get(pair, [])
+                ],
             )
             for pair, inst in INSTRUMENTS.items()
         ],
     )
     trades, _ = await engine.run_async()
+    if run is not None:
+        run.update(engine=engine, trades=trades)
     assert_decisions(decisions, case)
     target = engine.strategy_map[(PAIRS[0], STRATEGY_ID)].portfolio_snapshot
     assert_admitted_target(target, decisions[-1])
@@ -391,3 +401,108 @@ async def test_portfolio_decision_replay(tmp_path, caplog):
     profile = os.environ.get("OHLRYN_REPLAY_MINIMUM_POLICY")
     if profile:
         assert observed_policies == {profile}
+
+
+def artifact_rules(run):
+    """(time, instrument, quantity_rule) of every published order that carries one."""
+    from ohlryn.backtest.engine.artifact import _order_records, _ordered_trades
+
+    trades = _ordered_trades(run["trades"])
+    records = _order_records("run", trades, run["engine"])
+    pairs = {f"run:trade:{index:08d}": trade.pair for index, trade in enumerate(trades)}
+    return [
+        (record["timestamp"], pairs[record["trade_id"]], record.get("quantity_rule"))
+        for record in records
+    ], trades
+
+
+def native_rules(trades, instruments):
+    """The same fills as the native engine hands them over, through its publisher."""
+    from ohlryn.backtest.native_provider import _order_records
+
+    native = [
+        {
+            "pair": trade.pair,
+            "orders": [
+                {
+                    "timestamp": int(order.timestamp.timestamp() * 1000),
+                    "order_id": int(order.order_id),
+                    "tag": order.tag,
+                    "effect": order.position_effect.value,
+                    "requested_price": order.price,
+                    "price": order.avg_price,
+                    "amount": order.amount,
+                    "realized_pnl": order.realized_pnl,
+                }
+                for order in trade.orders
+            ],
+        }
+        for trade in trades
+    ]
+    pairs = {f"run:trade:{index:08d}": trade["pair"] for index, trade in enumerate(native)}
+    return [
+        (record["timestamp"], pairs[record["trade_id"]], record.get("quantity_rule"))
+        for record in _order_records("run", native, instruments)
+    ]
+
+
+async def test_rule_history_applies_the_rule_in_force_at_each_order(tmp_path):
+    """A rule that starts later is not used early; one in force is, whenever it was seen.
+
+    Every portfolio order of the run artifact says which rule it was sized by, so
+    an order placed before the history begins reads as unknown and substituted.
+    """
+    case = FIXTURE["rule_history"]
+    aaa, bbb, ccc, ddd = PAIRS
+
+    def hour(n):
+        return (START + n * HOUR).isoformat()
+
+    def rule(source, effective=None, observed=None, *, missing=False, step=0.001, notional):
+        return {
+            "source": source,
+            "missing": missing,
+            "effective_from": None if effective is None else hour(effective),
+            "observed_at": None if observed is None else hour(observed),
+            "quantity_step": step,
+            "min_quantity": step,
+            "min_notional": notional,
+        }
+
+    run = {}
+    orders, state = await backtest(case, tmp_path, run)
+    assert orders[DECISION] == [tuple(order) for order in case["orders"]]
+    assert orders[ROTATION] == [tuple(order) for order in case["rotation_orders"]]
+    # The 20 USDT minimum is in force at the rotation, so CCC's 12 USDT short
+    # cannot be closed and is kept.
+    assert state["amounts"] == {aaa: 1.0, bbb: 2.4, ccc: 1.2, ddd: 106.8}
+    assert state["skipped_minimum"] == {ccc: -1}
+    assert state["status"] == "COMPLETE"
+
+    published, trades = artifact_rules(run)
+    decided, rotated = (
+        (when.isoformat().replace("+00:00", ".000000Z")) for when in (DECISION, ROTATION)
+    )
+    # Instruments without a history keep the record they had: no field. Nor
+    # does the run's final close, which is not a portfolio order.
+    assert {item[2] for item in published if item[0] not in (decided, rotated)} == {None}
+    assert sorted(
+        (item for item in published if item[0] in (decided, rotated)),
+        key=lambda item: item[:2],
+    ) == [
+        (decided, aaa, rule("history", 0, 30, notional=5.0)),
+        (decided, bbb, None),
+        # CCC's only entry starts after this decision: its rule then is unknown
+        # and the fixed one stood in rather than the later 20 USDT minimum.
+        (decided, ccc, rule("fixed", missing=True, notional=INSTRUMENTS[ccc]["min_notional"])),
+        (rotated, aaa, rule("history", 40, 40, step=1.0, notional=5.0)),
+        (rotated, aaa, rule("history", 40, 40, step=1.0, notional=5.0)),
+        (rotated, bbb, None),
+        (rotated, ddd, None),
+    ]
+    instruments = {pair: run["engine"].executor.instrument(pair) for pair in PAIRS}
+    assert native_rules(trades, instruments) == published
+
+    plain = {}
+    await backtest(FIXTURE["cases"][4], tmp_path, plain)
+    assert all(item[2] is None for item in artifact_rules(plain)[0])

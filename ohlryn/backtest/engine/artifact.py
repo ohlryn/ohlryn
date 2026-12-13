@@ -341,7 +341,7 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
 
     for instrument in spec.instruments:
         actual = engine.executor.instrument(instrument.id)
-        for field in ("quantity_step", "min_quantity", "min_notional"):
+        for field in ("quantity_step", "min_quantity", "min_notional", "rule_history"):
             if getattr(instrument, field) != getattr(actual, field):
                 raise EngineArtifactError(
                     f"instrument {instrument.id} {field} differs from the run"
@@ -1094,8 +1094,18 @@ def _order_records(
                 else {}
             ),
         }
+        | _quantity_rule_field(engine, order.symbol, order.tag, moment)
         for index, (moment, _key, trade_id, order) in enumerate(fills)
     ]
+
+
+def _quantity_rule_field(engine, symbol, tag, moment) -> dict[str, Any]:
+    if engine is None:
+        return {}
+    from ohlryn.backtest.engine.portfolio import order_quantity_rule
+
+    rule = order_quantity_rule(engine.executor.instrument(symbol), tag, moment)
+    return {} if rule is None else {"quantity_rule": rule}
 
 
 def _order_ordering_key(order: Order) -> str:

@@ -32,7 +32,8 @@ The loop reads nothing from disk. A caller:
 4. computes parameter-schedule variants with `schedule_variant_params` when a
    strategy has a schedule;
 5. for a portfolio strategy, passes each pair's lot step and minimums with
-   `with_quantity_rules` (a pair without one trades continuous units) and the
+   `with_quantity_rules` (a pair without one trades continuous units), any
+   rule changes over time with `with_quantity_rule_history`, and the
    series its `PortfolioData::additional_data` declares with
    `with_auxiliary_frames` -- a declared series missing is an error;
 6. runs with `run_with_analyzed_data`, `run_with_analyzed_variants` or
