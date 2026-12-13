@@ -25,6 +25,7 @@ from _rust_engine_parity import (
 )
 
 from ohlryn.backtest.engine import portfolio
+from ohlryn.strategy import rebalance as sizing
 
 _REWRITE = "rewrite it with `uv run python -m tests._rust_engine_parity` and run `cargo test`"
 
@@ -121,14 +122,14 @@ def test_portfolio_scenarios_reach_the_paths_they_are_named_for(monkeypatch):
     # actually go. A generator change that stops reaching a path fails here
     # instead of leaving it unguarded.
     spends = []
-    original = portfolio._affordable_spend
+    original = sizing.affordable_spend
 
-    def recorded(engine, sid, budget, *args):
-        spend = original(engine, sid, budget, *args)
+    def recorded(budget, *args):
+        spend = original(budget, *args)
         spends.append(spend < budget)
         return spend
 
-    monkeypatch.setattr(portfolio, "_affordable_spend", recorded)
+    monkeypatch.setattr(sizing, "affordable_spend", recorded)
     states = []
     rebalance = portfolio.rebalance_portfolios
 

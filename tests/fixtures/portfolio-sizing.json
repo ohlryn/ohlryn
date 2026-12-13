@@ -1,0 +1,246 @@
+{
+  "_comment": "Inputs and expected sizing for ohlryn.strategy.rebalance and crates/ohlryn-engine/src/rebalance.rs. Both languages must reproduce every value exactly.",
+  "sizing": [
+    {
+      "name": "fees_zero_fund_every_slot",
+      "budget": 506.0,
+      "funding": {"free": 506.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.98, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.055}},
+        {"instrument": "CCC", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": {
+        "spendable": 506.0,
+        "amounts": [["AAA", 49.588], ["BBB", 0.506], ["CCC", 0.506]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "fees_cut_the_spend_and_drop_a_slot_at_its_minimum",
+      "budget": 506.0,
+      "funding": {"free": 506.0, "fee_rate": 0.0005, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.98, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.055}},
+        {"instrument": "CCC", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": {
+        "spendable": 505.74712642678656,
+        "amounts": [["AAA", 49.563], ["CCC", 0.505]],
+        "skipped": [["BBB", null]]
+      }
+    },
+    {
+      "name": "slippage_and_fees_add_up",
+      "budget": 506.0,
+      "funding": {"free": 506.0, "fee_rate": 0.0003, "slippage_rate": 0.0002},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.98, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.055}},
+        {"instrument": "CCC", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": {
+        "spendable": 505.74712642678656,
+        "amounts": [["AAA", 49.563], ["CCC", 0.505]],
+        "skipped": [["BBB", null]]
+      }
+    },
+    {
+      "name": "cash_weight_leaves_room_for_fees",
+      "budget": 1200.0,
+      "funding": {"free": 1200.0, "fee_rate": 0.002, "slippage_rate": 0.002},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.89, "leverage": 1, "sizing_price": 10.02, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.02, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.055}},
+        {"instrument": "CCC", "side": "short", "weight": 0.01, "leverage": 1, "sizing_price": 10.02, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.07}}
+      ],
+      "holdings": [],
+      "expected": {
+        "spendable": 1200.0,
+        "amounts": [["AAA", 106.586], ["BBB", 1.197], ["CCC", 1.197]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "short_free_funds_scale_every_slot_alike",
+      "budget": 1000.0,
+      "funding": {"free": 600.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.5, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.5, "leverage": 1, "sizing_price": 20.0, "notional_price": 20.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": {
+        "spendable": 599.99999999,
+        "amounts": [["AAA", 29.999], ["BBB", 14.999]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "a_reduction_releases_its_share_after_costs",
+      "budget": 1000.0,
+      "funding": {"free": 100.0, "fee_rate": 0.001, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.4, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "long", "weight": 0.6, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [
+        {"instrument": "AAA", "side": "long", "amount": 90.0, "price": 10.0, "multiplier": 1.0, "leverage": 1, "release": 850.0, "profit": 50.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "expected": {
+        "spendable": 998.9002199460108,
+        "amounts": [["AAA", 39.956], ["BBB", 59.934]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "a_flip_releases_the_whole_holding",
+      "budget": 1000.0,
+      "funding": {"free": 100.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "short", "weight": 1.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [
+        {"instrument": "AAA", "side": "long", "amount": 90.0, "price": 10.0, "multiplier": 1.0, "leverage": 1, "release": 900.0, "profit": 0.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "expected": {
+        "spendable": 1000.0,
+        "amounts": [["AAA", 100.0]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "an_unclosable_holding_stays_and_locks_its_margin",
+      "budget": 1000.0,
+      "funding": {"free": 990.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.5, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "long", "weight": 0.5, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [
+        {"instrument": "DDD", "side": "short", "amount": 0.4, "price": 10.0, "multiplier": 1.0, "leverage": 1, "release": 4.0, "profit": 0.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "expected": {
+        "spendable": 989.99999999,
+        "amounts": [["AAA", 49.499], ["BBB", 49.499], ["DDD", 0.4]],
+        "skipped": [["DDD", "short"]]
+      }
+    },
+    {
+      "name": "a_held_slot_below_its_minimum_keeps_its_holding",
+      "budget": 1000.0,
+      "funding": {"free": 990.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.996, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "long", "weight": 0.004, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [
+        {"instrument": "BBB", "side": "long", "amount": 0.45, "price": 10.0, "multiplier": 1.0, "leverage": 1, "release": 4.5, "profit": 0.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "expected": {
+        "spendable": 989.99999999,
+        "amounts": [["AAA", 98.603], ["BBB", 0.45]],
+        "skipped": [["BBB", "long"]]
+      }
+    },
+    {
+      "name": "a_skipped_share_stays_in_cash",
+      "budget": 1000.0,
+      "funding": {"free": 1000.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.6, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "long", "weight": 0.004, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "CCC", "side": "short", "weight": 0.396, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": {
+        "spendable": 1000.0,
+        "amounts": [["AAA", 60.0], ["CCC", 39.6]],
+        "skipped": [["BBB", null]]
+      }
+    },
+    {
+      "name": "a_tiny_increase_and_decrease_size_to_whole_lots",
+      "budget": 1000.0,
+      "funding": {"free": 0.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.5, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.5, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [
+        {"instrument": "AAA", "side": "long", "amount": 49.9995, "price": 10.0, "multiplier": 1.0, "leverage": 1, "release": 499.995, "profit": 0.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "amount": 50.0004, "price": 10.0, "multiplier": 1.0, "leverage": 1, "release": 500.004, "profit": 0.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "expected": {
+        "spendable": 999.9989999899999,
+        "amounts": [["AAA", 49.999], ["BBB", 49.999]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "slot_and_holding_leverage_differ",
+      "budget": 1000.0,
+      "funding": {"free": 300.0, "fee_rate": 0.0005, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.5, "leverage": 3, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.5, "leverage": 2, "sizing_price": 20.0, "notional_price": 20.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [
+        {"instrument": "AAA", "side": "long", "amount": 60.0, "price": 10.0, "multiplier": 1.0, "leverage": 2, "release": 300.0, "profit": 12.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "expected": {
+        "spendable": 533.9470655860595,
+        "amounts": [["AAA", 80.092], ["BBB", 26.697]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "net_margin_sizes_against_the_budget_alone",
+      "budget": 1000.0,
+      "funding": null,
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 0.5, "leverage": 2, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}},
+        {"instrument": "BBB", "side": "short", "weight": 0.5, "leverage": 2, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": {
+        "spendable": 1000.0,
+        "amounts": [["AAA", 100.0], ["BBB", 100.0]],
+        "skipped": []
+      }
+    },
+    {
+      "name": "nothing_fundable_sizes_nothing",
+      "budget": 1000.0,
+      "funding": {"free": 0.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 1.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": null
+    },
+    {
+      "name": "no_budget_sizes_nothing",
+      "budget": 0.0,
+      "funding": {"free": 100.0, "fee_rate": 0.0, "slippage_rate": 0.0},
+      "slots": [
+        {"instrument": "AAA", "side": "long", "weight": 1.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}}
+      ],
+      "holdings": [],
+      "expected": null
+    }
+  ],
+  "headroom": [
+    {"name": "first_slot_takes_its_whole_target", "wanted": 6.0, "headroom": 100.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}, "expected": 6.0},
+    {"name": "second_slot_gets_what_is_left", "wanted": 6.0, "headroom": 40.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}, "expected": 4.0},
+    {"name": "leverage_stretches_what_is_left", "wanted": 6.0, "headroom": 40.0, "leverage": 2, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}, "expected": 6.0},
+    {"name": "slippage_prices_what_is_left", "wanted": 6.0, "headroom": 40.0, "leverage": 1, "sizing_price": 10.02, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}, "expected": 3.992},
+    {"name": "a_slot_cut_under_its_minimum_sends_nothing", "wanted": 6.0, "headroom": 4.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}, "expected": 0.0},
+    {"name": "no_headroom_sends_nothing", "wanted": 6.0, "headroom": -3.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}, "expected": 0.0},
+    {"name": "room_left_never_grows_a_target", "wanted": 0.6, "headroom": 100.0, "leverage": 1, "sizing_price": 10.0, "notional_price": 10.0, "rule": {"step": 0.001, "min_quantity": 0.001, "min_notional": 5.0}, "expected": 0.6}
+  ]
+}

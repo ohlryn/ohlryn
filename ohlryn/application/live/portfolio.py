@@ -12,7 +12,7 @@ import hashlib
 import logging
 import math
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import ROUND_DOWN, ROUND_UP, Decimal
 from fractions import Fraction
@@ -32,7 +32,13 @@ from ohlryn.strategy.quantity import (
     dust_record,
     executable_sides,
     quantity_delta,
-    slot_quantity,
+)
+from ohlryn.strategy.rebalance import (
+    Funding,
+    Holding,
+    TargetSlot,
+    headroom_quantity,
+    size_target,
 )
 
 logger = logging.getLogger("ohlryn.live")
@@ -51,6 +57,20 @@ _BY_HAND = "enter by hand and adopt it to the strategy, or resume the rebalance"
 #: difference outlasting the wait is reported as before.
 _CONVERGENCE_WAIT = timedelta(seconds=60)
 _CONVERGENCE_POLL = timedelta(seconds=5)
+
+
+@dataclass(frozen=True, slots=True)
+class _VenueLots:
+    """The venue's lot step and minimums for one instrument, as the sizing reads them."""
+
+    rebalancer: PortfolioRebalancer
+    context: LiveContext
+    symbol: str
+
+    def normalize(self, amount: float, price: float, *, allow_dust: bool = False) -> float:
+        return self.rebalancer._quantity(
+            self.context, self.symbol, amount, price, allow_dust=allow_dust
+        )
 
 
 class _VenueBehind(PortfolioTargetError):
@@ -684,79 +704,82 @@ class PortfolioRebalancer:
                     if not math.isfinite(price) or price <= 0 or self.leverage_for(pair) < 1:
                         raise PortfolioTargetError("invalid portfolio price/leverage")
                     prices[pair] = price
-                retained = {}
-                credits = {}
+                if not math.isfinite(budget) or budget <= 0:
+                    raise PortfolioTargetError("no portfolio budget available")
+                holdings = []
                 for pair, position in owned.items():
                     current = self._held_amount(position)
-                    if pair not in weights or weights[pair].side != position.side:
-                        if not self._quantity(
-                            context, pair, current, prices[pair], allow_dust=True
-                        ):
-                            retained[pair] = position.side.value
-                            continue
-                    if self._net_margin_mode:
-                        continue
                     observed = positions[pair]
-                    if observed is None or observed.releasable_margin is None:
-                        credits[pair] = position.current_stake_amount
-                        continue
-                    credit = observed.releasable_margin
-                    if not math.isfinite(credit) or credit < 0 or observed.position_amount <= 0:
-                        raise PortfolioTargetError("invalid releasable position margin")
-                    credits[pair] = credit * min(1.0, current / observed.position_amount)
-
-                investment = math.fsum(w.weight for w in target.weights)
-                spendable = budget
-                while True:
-                    previous = len(retained)
-                    locked = math.fsum(
-                        self._held_amount(owned[p]) * prices[p] / self.leverage_for(p)
-                        for p in retained
+                    if self._net_margin_mode:
+                        credit = 0.0
+                    elif observed is None or observed.releasable_margin is None:
+                        credit = position.current_stake_amount
+                    else:
+                        credit = observed.releasable_margin
+                        if not math.isfinite(credit) or credit < 0 or observed.position_amount <= 0:
+                            raise PortfolioTargetError("invalid releasable position margin")
+                        credit *= min(1.0, current / observed.position_amount)
+                    # Unrealized PnL is already in free funds: a close adds none.
+                    holdings.append(
+                        Holding(
+                            pair,
+                            position.side,
+                            current,
+                            prices[pair],
+                            1.0,
+                            self.leverage_for(pair),
+                            credit,
+                            0.0,
+                            _VenueLots(self, context, pair),
+                        )
                     )
-                    active = math.fsum(w.weight for p, w in weights.items() if p not in retained)
-                    if locked and active:
-                        spendable = min(spendable, max(0.0, budget - locked) / active)
-                    if investment and not self._net_margin_mode:
-                        released = math.fsum(v for p, v in credits.items() if p not in retained)
-                        # Keep skipped slots' shares in cash, even when funds are tight.
-                        spendable = min(spendable, max(0.0, balance.free + released) / investment)
-                    if (
-                        not math.isfinite(budget)
-                        or budget <= 0
-                        or (active and spendable <= 0 and not retained)
-                    ):
-                        raise PortfolioTargetError("no portfolio budget available")
-
-                    amounts = {}
-                    skipped: dict[str, int | None] = dict(retained)
-                    allocated = Decimal(0)
-                    for pair, w in weights.items():
-                        if pair in retained:
-                            continue
-                        leverage = self.leverage_for(pair)
-                        price = self._cost_price(context, pair, w.side, prices[pair])
-                        slot_budget = Decimal(str(spendable)) * Decimal(str(w.weight))
-                        amount = slot_quantity(spendable, w.weight, leverage, price)
-                        quantity = self._quantity(context, pair, amount, price, allow_dust=True)
-                        if not quantity:
-                            skipped[pair] = None
-                            if pair in owned and w.side == owned[pair].side:
-                                retained[pair] = w.side.value
-                            continue
-                        cost = Decimal(str(quantity)) * Decimal(str(price)) / Decimal(str(leverage))
-                        if cost > slot_budget:
-                            raise PortfolioTargetError("normalized quantity exceeds slot budget")
-                        allocated += cost
-                        amounts[pair] = quantity
-                    if allocated > Decimal(str(spendable)):
-                        raise PortfolioTargetError("normalized quantities exceed portfolio budget")
-                    if len(retained) == previous:
-                        break
+                slots = []
+                for pair, w in weights.items():
+                    price = self._cost_price(context, pair, w.side, prices[pair])
+                    slots.append(
+                        TargetSlot(
+                            pair,
+                            w.side,
+                            w.weight,
+                            self.leverage_for(pair),
+                            price,
+                            price,
+                            _VenueLots(self, context, pair),
+                        )
+                    )
+                # Opposing owners prove funding by net margin preflight instead.
+                # Fees are not modelled here (rate 0); slippage only through the
+                # limit a ladder is sized at.
+                sized = size_target(
+                    budget,
+                    slots,
+                    holdings,
+                    None if self._net_margin_mode else Funding(balance.free, 0.0, 0.0),
+                )
+                if sized is None:
+                    raise PortfolioTargetError("no portfolio budget available")
+                spendable, amounts, skipped = sized.spendable, sized.amounts, sized.skipped
+                allocated = Decimal(0)
+                for slot in slots:
+                    if slot.instrument not in amounts or slot.instrument in skipped:
+                        continue
+                    cost = (
+                        Decimal(str(amounts[slot.instrument]))
+                        * Decimal(str(slot.sizing_price))
+                        / Decimal(str(slot.leverage))
+                    )
+                    if cost > Decimal(str(spendable)) * Decimal(str(slot.weight)):
+                        raise PortfolioTargetError("normalized quantity exceeds slot budget")
+                    allocated += cost
+                if allocated > Decimal(str(spendable)):
+                    raise PortfolioTargetError("normalized quantities exceed portfolio budget")
                 for pair, position in owned.items():
                     current = self._held_amount(position)
-                    if pair in retained:
-                        amounts[pair] = current
-                    elif pair in amounts and weights[pair].side == position.side:
+                    if (
+                        pair not in skipped
+                        and pair in amounts
+                        and weights[pair].side == position.side
+                    ):
                         delta = abs(self._delta(current, amounts[pair]))
                         if delta:
                             self._quantity(context, pair, delta, prices[pair], allow_dust=True)
@@ -1111,11 +1134,16 @@ class PortfolioRebalancer:
                 order_terms = {"reference_price": price}
             if adding:
                 price = self._cost_price(context, pair, side, price)
-                amount = min(
+                amount = headroom_quantity(
                     amount,
-                    slot_quantity(float(max(Decimal(0), headroom - reserve)), 1, leverage, price),
+                    float(headroom - reserve),
+                    leverage,
+                    price,
+                    price,
+                    _VenueLots(self, context, pair),
                 )
-            amount = self._quantity(context, pair, amount, price, allow_dust=True)
+            else:
+                amount = self._quantity(context, pair, amount, price, allow_dust=True)
             if not amount:
                 continue
             margin = (

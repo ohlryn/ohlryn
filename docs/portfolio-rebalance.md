@@ -138,6 +138,21 @@ long and short exposure unequal. The checkpoint records `skipped_minimum` by
 instrument with `null` for cash, `1` for a retained long or `-1` for a retained
 short. Completion and restart use those frozen quantities. The next fresh
 target rechecks the minimums.
+
+The live driver, the Python backtest and the Rust backtest size a new target
+with one calculation (`ohlryn.strategy.rebalance.size_target`, mirrored in
+`crates/ohlryn-engine/src/rebalance.rs`): budget, slot quantities, lot floors,
+minimums, kept holdings and the funding scale above. Each path reads its own
+account and passes free funds, released margin and cost rates as inputs, and
+`tests/fixtures/portfolio-sizing.json` holds cases both languages must
+reproduce exactly. The fee rate is one of those inputs: the backtests pass their
+commission and slippage, live passes no fee and sizes at the price (at market)
+or the ladder's ceiling limit. A held slot counts toward its target at its
+current mark, and a reduction releases its share of the holding's margin net of
+costs. Openings and increases go out in target slot order. When the money runs
+short while they are sent, the earlier slot is filled first and a later one is
+cut to what is left, or skipped under its minimum
+(`headroom_quantity`); no slot is sent more than its own target.
 Slot arithmetic and resize differences use decimal quantities before normalization;
 normalized slot costs and their total must fit the captured allocation and budget.
 Live execution no longer uses the relative size deadband: every tradable increase
