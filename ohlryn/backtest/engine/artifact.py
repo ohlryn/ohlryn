@@ -341,7 +341,7 @@ def _require_same_configuration(spec: BacktestSpec, engine: Backtester) -> None:
 
     for instrument in spec.instruments:
         actual = engine.executor.instrument(instrument.id)
-        for field in ("quantity_step", "min_quantity", "min_notional"):
+        for field in ("quantity_step", "min_quantity", "min_notional", "rule_history"):
             if getattr(instrument, field) != getattr(actual, field):
                 raise EngineArtifactError(
                     f"instrument {instrument.id} {field} differs from the run"

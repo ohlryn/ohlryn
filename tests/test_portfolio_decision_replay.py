@@ -205,6 +205,14 @@ async def backtest(case, tmp_path):
                 quantity_step=FIXTURE["quantity_step"],
                 min_quantity=FIXTURE["min_quantity"],
                 min_notional=inst["min_notional"],
+                rule_history=[
+                    {
+                        "effective_from": (START + entry["effective_hour"] * HOUR).isoformat(),
+                        "observed_at": (START + entry["observed_hour"] * HOUR).isoformat(),
+                        **{k: v for k, v in entry.items() if not k.endswith("_hour")},
+                    }
+                    for entry in case.get("history", {}).get(pair, [])
+                ],
             )
             for pair, inst in INSTRUMENTS.items()
         ],
@@ -391,3 +399,48 @@ async def test_portfolio_decision_replay(tmp_path, caplog):
     profile = os.environ.get("OHLRYN_REPLAY_MINIMUM_POLICY")
     if profile:
         assert observed_policies == {profile}
+
+
+async def test_rule_history_applies_the_rule_in_force_at_each_order(tmp_path):
+    """A rule that starts later is not used early; one in force is, whenever it was seen."""
+    case = FIXTURE["rule_history"]
+    aaa, bbb, ccc, ddd = PAIRS
+
+    def hour(n):
+        return (START + n * HOUR).isoformat()
+
+    def rule(source, effective=None, observed=None, *, missing=False, step=0.001, notional):
+        return {
+            "source": source,
+            "missing": missing,
+            "effective_from": None if effective is None else hour(effective),
+            "observed_at": None if observed is None else hour(observed),
+            "quantity_step": step,
+            "min_quantity": step,
+            "min_notional": notional,
+        }
+
+    orders, state = await backtest(case | {"rotate": False}, tmp_path)
+    assert orders[DECISION] == [tuple(order) for order in case["orders"]]
+    # CCC's only entry starts after this decision: its rule then is unknown and
+    # the fixed one stands in rather than the later 20 USDT minimum.
+    assert state["rules"] == {
+        aaa: rule("history", 0, 30, notional=5.0),
+        bbb: rule("fixed", notional=INSTRUMENTS[bbb]["min_notional"]),
+        ccc: rule("fixed", missing=True, notional=INSTRUMENTS[ccc]["min_notional"]),
+    }
+
+    orders, state = await backtest(case, tmp_path)
+    assert orders[DECISION] == [tuple(order) for order in case["orders"]]
+    assert orders[ROTATION] == [tuple(order) for order in case["rotation_orders"]]
+    # The 20 USDT minimum is in force at the rotation, so CCC's 12 USDT short
+    # cannot be closed and is kept.
+    assert state["amounts"] == {aaa: 1.0, bbb: 2.4, ccc: 1.2, ddd: 106.8}
+    assert state["skipped_minimum"] == {ccc: -1}
+    assert state["status"] == "COMPLETE"
+    assert state["rules"] == {
+        aaa: rule("history", 40, 40, step=1.0, notional=5.0),
+        bbb: rule("fixed", notional=INSTRUMENTS[bbb]["min_notional"]),
+        ccc: rule("history", 50, 50, notional=20.0),
+        ddd: rule("fixed", notional=INSTRUMENTS[ddd]["min_notional"]),
+    }

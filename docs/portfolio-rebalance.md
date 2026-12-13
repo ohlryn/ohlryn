@@ -471,3 +471,15 @@ are enforced by portfolio execution and included in canonical spec/artifact and
 checkpoint identity. Omission preserves continuous-unit simulation; it is not proof
 of exchange-minimum parity. The live adapter uses venue metadata. Price tick
 rounding and existing stake-driven signal strategies are unchanged.
+
+Those fields are the fixed rule. An instrument may also carry `rule_history`:
+entries of `effective_from`, `observed_at` and the same three constraints, in
+increasing `effective_from` order. Both backtests then size each order by the entry
+in force at its candle. `observed_at` (when the rule was seen) is recorded, but only
+`effective_from` decides which entry applies. Before the first entry the rule of the
+time is unknown: the fixed rule stands in, or continuous units when there is none.
+The Python backtest records what it used in the cycle state as
+`rules[instrument] = {source, missing, effective_from, observed_at, quantity_step,
+min_quantity, min_notional}`. `source` is `history`, `fixed` or `continuous`, and
+`missing` is true when the history had no entry in force. Without a history, the
+behaviour is the same as before.

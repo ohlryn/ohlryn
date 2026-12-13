@@ -131,7 +131,14 @@ struct ResolvedRun {
     /// the portfolio stage sizes by them (Python `InstrumentSpec`).
     #[serde(default)]
     quantity_rules: BTreeMap<String, [Option<f64>; 3]>,
+    /// `[effective_from_ms, quantity_step, min_quantity, min_notional]` entries
+    /// per instrument with a rule history (Python `InstrumentSpec.rule_history`).
+    #[serde(default)]
+    quantity_rule_history: BTreeMap<String, Vec<RuleHistoryEntry>>,
 }
+
+/// `[effective_from_ms, quantity_step, min_quantity, min_notional]`.
+type RuleHistoryEntry = (i64, Option<f64>, Option<f64>, Option<f64>);
 
 /// Parameter variants of a document's one strategy on one input.
 #[derive(Deserialize)]
@@ -412,6 +419,32 @@ fn quantity_rules_of(
         .collect()
 }
 
+fn quantity_rule_history_of(
+    history: &BTreeMap<String, Vec<RuleHistoryEntry>>,
+) -> Result<HashMap<String, Vec<(i64, QuantityRule)>>> {
+    history
+        .iter()
+        .map(|(pair, entries)| {
+            if entries.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+                return Err(Error::input(format!(
+                    "quantity rule history for {pair} is not in increasing effective order"
+                )));
+            }
+            entries
+                .iter()
+                .map(|(effective, step, min_quantity, min_notional)| {
+                    QuantityRule::new(*step, *min_quantity, *min_notional)
+                        .map(|rule| (*effective, rule))
+                        .map_err(|error| {
+                            Error::input(format!("quantity rule history for {pair}: {error:?}"))
+                        })
+                })
+                .collect::<Result<Vec<_>>>()
+                .map(|entries| (pair.clone(), entries))
+        })
+        .collect()
+}
+
 /// Digest of a frame exactly as it is analyzed and run: informative columns
 /// included, ordered by name, NaNs by their IEEE bits.
 fn frame_digest(df: &DataFrame) -> Vec<u8> {
@@ -512,6 +545,7 @@ fn backtester(
         apply_funding_fee: run.funding_enabled,
     })
     .with_quantity_rules(quantity_rules_of(&run.quantity_rules)?)
+    .with_quantity_rule_history(quantity_rule_history_of(&run.quantity_rule_history)?)
     .with_daily_candles(run.daily_candles.clone())
     .with_strict_market_orders(run.strict_market_orders)
     .with_max_leverage(run.max_leverage);
@@ -1346,6 +1380,26 @@ mod tests {
             columns: HashMap::new(),
             str_columns: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn quantity_rule_history_reads_the_python_entries_in_effective_order() {
+        let history: BTreeMap<String, Vec<RuleHistoryEntry>> =
+            serde_json::from_str(r#"{"A/USDT": [[1000, 0.1, null, 5.0], [2000, 1.0, 1.0, null]]}"#)
+                .unwrap();
+        let rules = quantity_rule_history_of(&history).unwrap();
+        assert_eq!(
+            rules["A/USDT"],
+            [
+                (1000, QuantityRule::new(Some(0.1), None, Some(5.0)).unwrap()),
+                (2000, QuantityRule::new(Some(1.0), Some(1.0), None).unwrap()),
+            ]
+        );
+        let unordered = BTreeMap::from([(
+            "A/USDT".to_string(),
+            vec![(2000, None, None, None), (1000, None, None, None)],
+        )]);
+        assert!(quantity_rule_history_of(&unordered).is_err());
     }
 
     #[test]

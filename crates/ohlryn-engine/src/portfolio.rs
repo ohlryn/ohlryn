@@ -22,7 +22,7 @@ use crate::backtester::{handle_stop_loss, Backtester, StrategyConfig};
 use crate::candle_cache::CandleCache;
 use crate::data::{self, DataFrame};
 use crate::position_manager::{AdjustResult, PositionManager};
-use crate::quantity::{quantity_delta, QuantityError, QuantityRule};
+use crate::quantity::{quantity_delta, rule_at, QuantityError, QuantityRule};
 use crate::rebalance::{headroom_quantity, size_target, Funding, Holding, TargetSlot};
 use crate::strategy::{IStrategy, StopLossContext, TakeProfitContext};
 use crate::trade::{PositionSide, StopLossTakeProfitContext};
@@ -306,6 +306,7 @@ impl PortfolioCandle<'_> {
 pub(crate) struct PortfolioBook<'a> {
     runs: Vec<Option<PortfolioRun>>,
     quantity_rules: &'a HashMap<String, QuantityRule>,
+    quantity_rule_history: &'a HashMap<String, Vec<(i64, QuantityRule)>>,
     auxiliary: &'a HashMap<(String, String), DataFrame>,
 }
 
@@ -323,6 +324,7 @@ impl<'a> PortfolioBook<'a> {
         run_timeframe: &str,
         pair_index: &HashMap<String, usize>,
         quantity_rules: &'a HashMap<String, QuantityRule>,
+        quantity_rule_history: &'a HashMap<String, Vec<(i64, QuantityRule)>>,
         auxiliary: &'a HashMap<(String, String), DataFrame>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let mut runs = Vec::with_capacity(strategies.len());
@@ -374,7 +376,7 @@ impl<'a> PortfolioBook<'a> {
                 admitted: 0,
             }));
         }
-        Ok(Self { runs, quantity_rules, auxiliary })
+        Ok(Self { runs, quantity_rules, quantity_rule_history, auxiliary })
     }
 
     /// Which strategies hold portfolio targets; their pairs skip the
@@ -383,8 +385,12 @@ impl<'a> PortfolioBook<'a> {
         self.runs.iter().map(Option::is_some).collect()
     }
 
-    fn rule(&self, pair: &str) -> QuantityRule {
-        self.quantity_rules.get(pair).copied().unwrap_or_default()
+    /// The lot rule an order on `pair` at `at` uses.
+    fn rule(&self, pair: &str, at: i64) -> QuantityRule {
+        let fixed = self.quantity_rules.get(pair).copied().unwrap_or_default();
+        self.quantity_rule_history
+            .get(pair)
+            .map_or(fixed, |history| rule_at(history, fixed, at))
     }
 
     /// Canonical `rebalance_portfolios`: every portfolio strategy, in run order,
@@ -504,7 +510,7 @@ impl<'a> PortfolioBook<'a> {
                     leverage: f64::from(leverage),
                     sizing_price: prices[slot.pair] * (1.0 + slippage),
                     notional_price: prices[slot.pair],
-                    rule: self.rule(&candle.all_pairs[slot.pair]),
+                    rule: self.rule(&candle.all_pairs[slot.pair], candle.current_time),
                 })
                 .collect();
             let holdings: Vec<Holding<usize>> = positions
@@ -520,7 +526,7 @@ impl<'a> PortfolioBook<'a> {
                         leverage: position.leverage as f64,
                         release: position.current_stake_amount,
                         profit: position.calculate_unrealized_pnl(prices[pair]),
-                        rule: self.rule(&candle.all_pairs[pair]),
+                        rule: self.rule(&candle.all_pairs[pair], candle.current_time),
                     }
                 })
                 .collect();
@@ -571,7 +577,7 @@ impl<'a> PortfolioBook<'a> {
                     }
                     let pair_name = candle.all_pairs[slot.pair].as_str();
                     let price = prices[slot.pair];
-                    let rule = self.rule(pair_name);
+                    let rule = self.rule(pair_name, candle.current_time);
                     let Some(wanted) = transaction.amount(slot.pair) else { continue };
                     let opening = headroom_quantity(
                         wanted,
@@ -628,7 +634,7 @@ impl<'a> PortfolioBook<'a> {
                 }
                 let pair_name = candle.all_pairs[slot.pair].as_str();
                 let price = prices[slot.pair];
-                let rule = self.rule(pair_name);
+                let rule = self.rule(pair_name, candle.current_time);
                 let tradable = rule.normalize(delta.abs(), price, true).map_err(run_error)?;
                 if tradable == 0.0 {
                     continue;
@@ -847,7 +853,7 @@ impl<'a> PortfolioBook<'a> {
             if delta.abs() <= 1e-10 {
                 continue;
             }
-            let rule = self.rule(&candle.all_pairs[pair]);
+            let rule = self.rule(&candle.all_pairs[pair], candle.current_time);
             if rule.normalize(delta.abs(), candle.prices[pair], true).map_err(run_error)? != 0.0 {
                 return Ok(false);
             }

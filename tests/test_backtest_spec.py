@@ -612,3 +612,39 @@ def test_quantity_constraints_roundtrip_and_change_spec_identity():
     assert replace(changed, instruments=changed.snapshot()["instruments"]) == changed
     with pytest.raises(SpecValidationError):
         InstrumentSpec("A", "A", "USD", InstrumentType.SPOT, quantity_step=0)
+
+
+def test_rule_history_roundtrips_and_is_kept_in_effective_order():
+    from dataclasses import replace
+
+    from test_engine_run_artifact import _spec
+
+    from ohlryn.backtest.spec import InstrumentSpec, InstrumentType, SpecValidationError
+
+    spec = _spec()
+    history = [
+        {"effective_from": "2026-01-01T00:00:00Z", "observed_at": "2026-02-01T00:00:00Z"},
+        {
+            "effective_from": "2026-03-01T00:00:00+00:00",
+            "observed_at": "2026-03-01T00:00:00+00:00",
+            "min_notional": 5,
+        },
+    ]
+    instrument = replace(spec.instruments[0], rule_history=history)
+    changed = replace(spec, instruments=(instrument,))
+    assert changed.fingerprint() != spec.fingerprint()
+    assert "rule_history" not in spec.snapshot()["instruments"][0]
+    assert changed.snapshot()["instruments"][0]["rule_history"][1] == {
+        "effective_from": "2026-03-01T00:00:00+00:00",
+        "observed_at": "2026-03-01T00:00:00+00:00",
+        "min_notional": 5,
+    }
+    assert replace(changed, instruments=changed.snapshot()["instruments"]) == changed
+    for bad in (
+        history[::-1],
+        [history[0], history[0]],
+        [{"effective_from": "2026-01-01T00:00:00", "observed_at": "2026-01-01T00:00:00Z"}],
+        [{**history[0], "min_notional": 0}],
+    ):
+        with pytest.raises(SpecValidationError):
+            InstrumentSpec("A", "A", "USD", InstrumentType.SPOT, rule_history=bad)

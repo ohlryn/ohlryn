@@ -374,6 +374,15 @@ impl std::fmt::Display for QuantityError {
 
 impl std::error::Error for QuantityError {}
 
+/// The rule an order at `at` uses -- canonical `rule_at` in the Python
+/// backtest. `history` holds `(effective_from_ms, rule)` in increasing order;
+/// the last entry effective by `at` applies. Before the first one the rule of
+/// the time is unknown and `fixed` stands in.
+pub fn rule_at(history: &[(i64, QuantityRule)], fixed: QuantityRule, at: i64) -> QuantityRule {
+    let index = history.partition_point(|(effective, _)| *effective <= at);
+    if index == 0 { fixed } else { history[index - 1].1 }
+}
+
 /// An instrument's lot constraints; an absent one means continuous units --
 /// canonical `PortfolioQuantityRule`.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

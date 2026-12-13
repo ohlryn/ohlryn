@@ -16,6 +16,7 @@ and is tried again on the next candle while the strategy would still start it.
 from __future__ import annotations
 
 import logging
+from bisect import bisect_right
 from datetime import UTC
 from typing import TYPE_CHECKING
 
@@ -50,6 +51,8 @@ if TYPE_CHECKING:
     from ohlryn.backtest.engine.loop import Backtester
 
 logger = logging.getLogger(__name__)
+
+_RULE_FIELDS = ("quantity_step", "min_quantity", "min_notional")
 
 
 async def rebalance_portfolios(
@@ -119,7 +122,7 @@ async def rebalance_portfolios(
                 positions = {
                     p: t for p, owner, t in engine.executor.get_all_positions() if owner == sid
                 }
-                matches, dust = _matches(engine, target, state, positions, prices)
+                matches, dust = _matches(engine, target, state, positions, prices, now)
                 if not matches:
                     state.update(status="INCOMPLETE", halted=True)
                     await engine.repository.set_kv(key, state)
@@ -205,7 +208,7 @@ async def rebalance_portfolios(
                             * executor.instrument(pair).contract_size
                             * (1 + executor.slippage_rate),
                             prices[pair] * executor.instrument(pair).contract_size,
-                            _quantity_rule(engine, pair),
+                            _quantity_rule(engine, pair, now),
                         )
                         for pair, w in weights.items()
                     ],
@@ -219,7 +222,7 @@ async def rebalance_portfolios(
                             position.leverage,
                             position.current_stake_amount,
                             position.calculate_unrealized_pnl(prices[pair]),
-                            _quantity_rule(engine, pair),
+                            _quantity_rule(engine, pair, now),
                         )
                         for pair, position in positions.items()
                     ],
@@ -247,6 +250,9 @@ async def rebalance_portfolios(
                 "status": "INCOMPLETE",
             }
             await engine.repository.set_kv(key, state)
+        state["rules"] = {
+            pair: rule_at(executor.instrument(pair), now)[1] for pair in sorted(involved)
+        }
         amounts = state["amounts"]
         skipped = state.get("skipped_minimum", {})
 
@@ -306,7 +312,7 @@ async def rebalance_portfolios(
                             * executor.instrument(pair).contract_size
                             * (1 + executor.slippage_rate),
                             prices[pair] * executor.instrument(pair).contract_size,
-                            _quantity_rule(engine, pair),
+                            _quantity_rule(engine, pair, now),
                         )
                         if not opening:
                             continue
@@ -339,7 +345,7 @@ async def rebalance_portfolios(
                 delta = quantity_delta(amounts[pair], position.current_amount)
                 if (delta > 0) != adding or abs(delta) <= 1e-10:
                     continue
-                rule = _quantity_rule(engine, pair)
+                rule = _quantity_rule(engine, pair, now)
                 tradable = rule.normalize(
                     abs(delta), prices[pair] * position.multiplier, allow_dust=True
                 )
@@ -396,7 +402,7 @@ async def rebalance_portfolios(
                 if adding and not await protect(pair):
                     break
         positions = {p: t for p, owner, t in executor.get_all_positions() if owner == sid}
-        complete, dust = _matches(engine, target, state, positions, prices)
+        complete, dust = _matches(engine, target, state, positions, prices, now)
         state["dust"] = dust
         marked = sum(
             p.current_amount * prices[pair] * p.multiplier / p.leverage
@@ -409,7 +415,7 @@ async def rebalance_portfolios(
     return owned
 
 
-def _matches(engine, target, state, positions, prices):
+def _matches(engine, target, state, positions, prices, now):
     if set(positions) != set(state["amounts"]):
         return False, {}
     dust = {}
@@ -422,15 +428,43 @@ def _matches(engine, target, state, positions, prices):
         if abs(delta) <= 1e-10:
             continue
         price = prices[p.pair] * p.multiplier
-        rule = _quantity_rule(engine, p.pair)
+        rule = _quantity_rule(engine, p.pair, now)
         if rule.normalize(abs(delta), price, allow_dust=True):
             return False, {}
         dust[p.pair] = dust_record(delta, price, state["equity"])
     return True, dust
 
 
-def _quantity_rule(engine, pair):
-    instrument = engine.executor.instrument(pair)
-    return PortfolioQuantityRule(
-        instrument.quantity_step, instrument.min_quantity, instrument.min_notional
-    )
+def _quantity_rule(engine, pair, now):
+    return rule_at(engine.executor.instrument(pair), now)[0]
+
+
+def rule_at(instrument, at):
+    """The lot rule an order at ``at`` uses, and the record of where it came from.
+
+    With a ``rule_history`` the entry in force at ``at`` applies. Before its
+    first entry the rule of the time is unknown (``missing``): the fixed rule
+    stands in, or continuous units when there is none. Without a history the
+    fixed rule applies as before.
+    """
+
+    at = at if at.tzinfo is not None else at.replace(tzinfo=UTC)
+    history = instrument.rule_history
+    index = bisect_right([entry.effective_from for entry in history], at)
+    entry = history[index - 1] if index else None
+    source = instrument if entry is None else entry
+    values = {name: getattr(source, name) for name in _RULE_FIELDS}
+    if entry is not None:
+        kind = "history"
+    elif any(value is not None for value in values.values()):
+        kind = "fixed"
+    else:
+        kind = "continuous"
+    record = {
+        "source": kind,
+        "missing": bool(history) and entry is None,
+        "effective_from": None if entry is None else entry.effective_from.isoformat(),
+        "observed_at": None if entry is None else entry.observed_at.isoformat(),
+        **values,
+    }
+    return PortfolioQuantityRule(*values.values()), record

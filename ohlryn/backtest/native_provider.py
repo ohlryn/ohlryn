@@ -60,6 +60,7 @@ from ohlryn.backtest.spec import (
     AccountSpec,
     CostModelSpec,
     ExecutionPolicySpec,
+    InstrumentRuleEntry,
     InstrumentSpec,
     LiquidationPolicySpec,
     MarginSpec,
@@ -905,6 +906,21 @@ class NativeBackend:
                 for instrument in cast(tuple[InstrumentSpec, ...], spec.instruments)
                 if (instrument.quantity_step, instrument.min_quantity, instrument.min_notional)
                 != (None, None, None)
+            },
+            # `[effective_from_ms, quantity_step, min_quantity, min_notional]`
+            # entries; an order uses the one in force at its candle.
+            "quantity_rule_history": {
+                instrument.id: [
+                    [
+                        _millis(entry.effective_from),
+                        entry.quantity_step,
+                        entry.min_quantity,
+                        entry.min_notional,
+                    ]
+                    for entry in cast(tuple[InstrumentRuleEntry, ...], instrument.rule_history)
+                ]
+                for instrument in cast(tuple[InstrumentSpec, ...], spec.instruments)
+                if instrument.rule_history
             },
         }
         return (

@@ -384,3 +384,12 @@ class MomentumPortfolio(PortfolioStrategy):
 `quantity_step`, `min_quantity`, `min_notional`에 기록한다. 명세·결과 아티팩트·checkpoint가
 이 값을 함께 보존한다. 생략하면 연속 수량 모의 실행이며 거래소 최소주문과의 일치 증거가 아니다.
 라이브는 거래소 metadata를 사용한다. 가격 tick 정책과 기존 stake 기반 일반 신호 전략은 유지한다.
+
+이 세 값은 고정 규격이다. 종목에 `rule_history`도 줄 수 있다. 각 항목은 `effective_from`(발효
+시점), `observed_at`(관측 시점)과 같은 세 제약을 담고 `effective_from` 오름차순이어야 한다. 그러면
+두 백테스트는 주문마다 그 봉 시각에 발효 중인 항목으로 수량을 정한다. 어느 항목을 쓸지는
+`effective_from`만으로 정하고 `observed_at`은 기록만 한다. 첫 항목보다 이른 시점은 당시 규격을
+알 수 없는 구간이다. 이때는 고정 규격을 대신 쓰고, 고정 규격도 없으면 연속 수량으로 계산한다.
+Python 백테스트는 회차 상태의 `rules[종목]`에 `source`(`history`·`fixed`·`continuous`),
+`missing`(이력에 발효 중인 항목이 없음), `effective_from`, `observed_at`과 적용한 세 값을 남긴다.
+이력이 없으면 기존과 같다.
