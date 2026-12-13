@@ -1195,6 +1195,90 @@ async def test_partial_fill_cannot_advance_or_complete():
     assert len(run.commands) == 10
 
 
+async def _answer(run, intent, status, filled):
+    """The venue reports ``filled`` of ``intent`` done so far, with ``status``."""
+    order = run.venue.orders[intent.client_order_id]
+    if filled > order.exec_qty:
+        run.venue._apply_fill(intent.symbol, intent.side, filled - order.exec_qty, 100)
+    update = replace(order, status=status, exec_qty=filled, avg_price=100, exec_quote=100 * filled)
+    run.venue.orders[intent.client_order_id] = update
+    await run.coordinator.on_exchange_update(update)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_a_market_open_cancelled_part_filled_is_retried_for_only_its_remainder(restart):
+    from ohlryn.live import OrderStatus
+
+    run = Run(PortfolioVenue(defer_fills=True))
+    await run.start()
+    for _ in range(3):
+        if run.commands:
+            break
+        await run.tick()
+    cut, *rest = run.commands
+    assert len(rest) == 9
+    await _answer(run, cut, OrderStatus.PARTIALLY_FILLED, 0.5)
+    if restart:
+        await run.start()
+    await _answer(run, cut, OrderStatus.CANCELED, 0.5)
+    for intent in rest:
+        await _answer(run, intent, OrderStatus.FILLED, intent.amount)
+    await run.tick()
+    state = run.driver._portfolio.state
+    assert (state["status"], state["reason"]) == ("INCOMPLETE", "order canceled")
+    assert run.ledger.position(cut.symbol, "portfolio").current_amount == pytest.approx(0.5)
+
+    run.venue._defer_fills = False
+    for _ in range(30):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    (retry,) = run.commands[10:]
+    assert (retry.symbol, retry.side) == (cut.symbol, cut.side)
+    assert retry.amount == pytest.approx(cut.amount - 0.5)
+    assert retry.client_order_id not in {c.client_order_id for c in run.commands[:10]}
+    assert run.ledger.position(cut.symbol, "portfolio").current_amount == pytest.approx(cut.amount)
+    assert run.venue.positions[cut.symbol].position_amount == pytest.approx(cut.amount)
+
+
+@pytest.mark.parametrize("restart", [False, True])
+async def test_a_reversal_whose_close_is_cancelled_part_filled_closes_the_rest_before_opening(
+    restart,
+):
+    from ohlryn.live import OrderStatus, StrategyRisk
+
+    run = Run(PortfolioVenue(defer_fills=True))
+    pair = PAIRS[6]  # target SHORT; start with a LONG of the same symbol
+    await run.seed(pair, 2)
+    await run.start()
+    await run.tick()
+    (close,) = run.commands
+    await _answer(run, close, OrderStatus.PARTIALLY_FILLED, 0.5)
+    if restart:
+        await run.start()
+    await _answer(run, close, OrderStatus.CANCELED, 0.5)
+    for _ in range(3):
+        await run.tick()
+    state = run.driver._portfolio.state
+    assert (state["status"], state["reason"]) == ("INCOMPLETE", "order canceled")
+    assert run.commands == [close]
+    assert run.ledger.position(pair, "portfolio").side is PositionSide.LONG
+
+    run.venue._defer_fills = False
+    for _ in range(30):
+        await run.tick()
+    assert run.driver._portfolio.state["status"] == "COMPLETE"
+    remainder, *opens = run.commands[1:]
+    assert (remainder.symbol, remainder.side) == (pair, OrderSide.SELL)
+    assert remainder.logical_risk is StrategyRisk.DECREASE
+    assert remainder.amount == pytest.approx(1.5)
+    assert len(opens) == 10
+    assert all(o.logical_risk is StrategyRisk.INCREASE for o in opens)
+    assert run.ledger.position(pair, "portfolio").side is PositionSide.SHORT
+    assert run.venue.positions[pair].position_amount == pytest.approx(
+        next(o.amount for o in opens if o.symbol == pair)
+    )
+
+
 async def test_stop_during_open_phase_halts_target_across_restart(monkeypatch):
     run = Run()
     await run.start()
