@@ -129,3 +129,34 @@ async def test_a_funding_cut_keeps_the_first_sized_quantities_and_names_its_reas
     assert (stored["slots"][first]["sized"], stored["slots"][second]["sized"]) == (9, 9)
     assert stored["slots"][first]["held"] == 5
     assert stored["adjustments"] == dict.fromkeys((first, second), "funding_shortfall")
+
+
+async def test_a_slot_falling_under_its_minimum_before_it_opens_keeps_its_first_size():
+    pairs = test_live_portfolio.PAIRS
+
+    class Moving(PortfolioVenue):
+        moved: dict = {}
+
+        def get_min_notional_value(self, symbol):
+            return 100.0 if symbol == pairs[0] else None
+
+        async def get_current_price(self, symbol):
+            return self.moved.get(symbol, await super().get_current_price(symbol))
+
+    run = Run(Moving())
+    await run.start()
+    await run.tick()
+    state = run.driver._portfolio.state
+    # Sized at 100 (1.9 units, 190 of notional) and not yet sent.
+    assert (state["phase"], run.commands) == ("SYNC", [])
+    # Only after sizing does the price put 1.9 units under the 100 minimum.
+    run.venue.moved = {pairs[0]: 50.0}
+    for _ in range(5):
+        await run.tick()
+    stored = await stored_result(run)
+    assert (stored["slots"][pairs[0]]["sized"], stored["slots"][pairs[0]]["price"]) == (1.9, 100.0)
+    assert stored["skipped_minimum"] == {pairs[0]: None}
+    assert stored["adjustments"] == {pairs[0]: "below_minimum_at_open"}
+    # The rest of the target still goes out, and completes without it.
+    assert sorted(c.symbol for c in run.commands) == sorted(pairs[1:])
+    assert stored["status"] == "COMPLETE"
