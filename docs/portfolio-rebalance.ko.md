@@ -277,7 +277,8 @@ checkpoint 수동 수정은 자동 복구 절차가 아니다. 원인을 확인�
 전략은 어느 한 단계를 자기 함수로 바꿀 수 있다. `staged_target`은 단계별 결과를
 `diagnostics["stages"]`에 남기므로 두 판단이 처음 갈린 단계를 확인할 수 있다.
 `tests/fixtures/portfolio-target-stages.json`의 롱숏 예제와 현금 보유 롱 예제를 두 언어가
-한 단계씩 바꾼 경우까지 같은 값으로 재현해야 한다.
+한 단계씩 바꾼 경우까지 같은 값으로 재현해야 한다. `tests/fixtures/portfolio-decision-replay.json`은
+같은 종류의 예제를 Python 백테스트, Rust 백테스트, 라이브로 실행해 세 경로가 같은 주문을 내는지 확인한다.
 
 ### 주문 방식
 

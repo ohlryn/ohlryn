@@ -10,7 +10,9 @@ use ohlryn_engine::portfolio::{
 };
 use ohlryn_engine::quantity::QuantityRule;
 use ohlryn_engine::strategy::IStrategy;
-use ohlryn_engine::target_stages::rank;
+use ohlryn_engine::target_stages::{
+    equal_weights, inverse_volatility_weights, rank, staged_target, volatility_scale,
+};
 use ohlryn_engine::trade::{OrderEffect, PositionSide};
 use serde::Deserialize;
 
@@ -33,6 +35,27 @@ struct Fixture {
     expected_target: Vec<(String, String, f64)>,
     cases: Vec<Case>,
     rotation: Rotation,
+    examples: Vec<Example>,
+}
+
+/// A target decided with the shared steps: ranked by the window's return.
+#[derive(Deserialize)]
+struct Example {
+    name: String,
+    long_count: usize,
+    short_count: usize,
+    capital: f64,
+    volatility: Option<HashMap<String, f64>>,
+    risk: Option<Risk>,
+    target: Vec<(String, String, f64)>,
+    cash_weight: f64,
+    orders: Vec<OrderPlan>,
+}
+
+#[derive(Deserialize)]
+struct Risk {
+    realized: f64,
+    target: f64,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +86,7 @@ struct Case {
 struct CandlePortfolio<'a> {
     fixture: &'a Fixture,
     case: &'a Case,
+    example: Option<&'a Example>,
     decisions: Mutex<Vec<i64>>,
 }
 
@@ -106,6 +130,9 @@ impl IStrategy for CandlePortfolio<'_> {
     fn compute_portfolio_target(&self, ctx: &PortfolioContext<'_>) -> TargetDecision {
         self.decisions.lock().unwrap().push(ctx.data_through);
         assert_eq!(ctx.as_of, ctx.data_through - HOUR_MS);
+        if let Some(example) = self.example {
+            return staged_example(example, ctx);
+        }
         let fixture = self.fixture;
         let rotated = ctx.data_through
             == fixture.start_ms + (fixture.decision_hour + fixture.interval_hours) as i64 * HOUR_MS;
@@ -189,6 +216,45 @@ impl IStrategy for CandlePortfolio<'_> {
     }
 }
 
+fn staged_example(example: &Example, ctx: &PortfolioContext<'_>) -> TargetDecision {
+    let scores: Vec<_> = ctx
+        .price_data
+        .iter()
+        .map(|window| {
+            let closes = &window.frame.close[window.rows()];
+            (
+                window.pair.to_string(),
+                closes[closes.len() - 1] / closes[0],
+            )
+        })
+        .collect();
+    let selection = rank(&scores, example.long_count, example.short_count).unwrap();
+    let weights = match &example.volatility {
+        None => equal_weights(&selection),
+        Some(volatility) => {
+            inverse_volatility_weights(&selection, |pair| volatility.get(pair).copied()).unwrap()
+        }
+    };
+    let scale = example.risk.as_ref().map_or(1.0, |risk| {
+        volatility_scale(risk.realized, risk.target).unwrap()
+    });
+    let decision = staged_target(&selection, &weights, scale).unwrap();
+    let TargetDecision::Allocate {
+        weights,
+        cash_weight,
+    } = &decision
+    else {
+        unreachable!()
+    };
+    let actual: Vec<_> = weights
+        .iter()
+        .map(|w| (w.pair.clone(), entry_side(w.side).to_owned(), w.weight))
+        .collect();
+    assert_eq!(actual, example.target, "{}", example.name);
+    assert_eq!(*cash_weight, example.cash_weight, "{}", example.name);
+    decision
+}
+
 fn entry_side(side: PositionSide) -> &'static str {
     match side {
         PositionSide::Long => "buy",
@@ -196,10 +262,15 @@ fn entry_side(side: PositionSide) -> &'static str {
     }
 }
 
-fn replay(fixture: &Fixture, case: &Case) -> BTreeMap<i64, Vec<OrderPlan>> {
+fn replay(
+    fixture: &Fixture,
+    case: &Case,
+    example: Option<&Example>,
+) -> BTreeMap<i64, Vec<OrderPlan>> {
     let strategy = CandlePortfolio {
         fixture,
         case,
+        example,
         decisions: Mutex::new(Vec::new()),
     };
     let decision_hours = if case.rotate {
@@ -328,7 +399,7 @@ fn portfolio_decision_replay() {
     let mut policies = ["before", "after"].to_vec();
     for case in &fixture.cases {
         let label = format!("{case:?}");
-        let mut plans = replay(&fixture, case);
+        let mut plans = replay(&fixture, case, None);
         let initial = plans.remove(&decision).unwrap();
         let expected: Vec<_> = fixture
             .expected_target
@@ -362,5 +433,29 @@ fn portfolio_decision_replay() {
     );
     if let Ok(profile) = std::env::var("OHLRYN_REPLAY_MINIMUM_POLICY") {
         assert_eq!(policies, [profile]);
+    }
+}
+
+#[test]
+fn stage_examples_replay() {
+    let fixture: Fixture = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/portfolio-decision-replay.json"
+    ))
+    .expect("valid portfolio replay fixture");
+    let decision = fixture.start_ms + fixture.decision_hour as i64 * HOUR_MS;
+    for example in &fixture.examples {
+        let case = Case {
+            capital: example.capital,
+            slippage: 0.0,
+            rotate: false,
+            backtest: Vec::new(),
+        };
+        let plans = replay(&fixture, &case, Some(example));
+        assert_eq!(
+            plans,
+            BTreeMap::from([(decision, example.orders.clone())]),
+            "{}",
+            example.name
+        );
     }
 }

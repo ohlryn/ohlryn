@@ -39,7 +39,13 @@ from ohlryn.strategy.target import (
     PortfolioStrategy,
     TargetDecision,
 )
-from ohlryn.strategy.target_stages import rank
+from ohlryn.strategy.target_stages import (
+    equal_weights,
+    inverse_volatility_weights,
+    rank,
+    staged_target,
+    volatility_scale,
+)
 
 FIXTURE = json.loads(
     (Path(__file__).parent / "fixtures/portfolio-decision-replay.json").read_text()
@@ -73,7 +79,7 @@ def order_side(side):
     return "buy" if side is PositionSide.LONG else "sell"
 
 
-def replay_strategy(decisions):
+def replay_strategy(decisions, example=None):
     class CandlePortfolio(PortfolioStrategy):
         data = PortfolioData(history_bars=2, min_history_bars=2, include_holdings=True)
         schedule = IntervalSchedule(anchor=DECISION, interval=INTERVAL)
@@ -82,6 +88,10 @@ def replay_strategy(decisions):
 
         async def compute_target(self, context):
             series = {pair: data["close"] for pair, data in context.price_data.items()}
+            if example is not None:
+                decision = staged_example(example, series)
+                decisions.append(recorded(context, series, decision))
+                return decision
             # The shared ranking step picks the slots; the weights stay this strategy's.
             selection = rank(
                 [(pair, data.iloc[-1] / data.iloc[0]) for pair, data in series.items()],
@@ -103,22 +113,50 @@ def replay_strategy(decisions):
                 if rotated
                 else FIXTURE["cash_weight"],
             )
-            decisions.append(
-                (
-                    context.data_through,
-                    context.as_of,
-                    tuple(sorted((pair, list(closes)) for pair, closes in series.items())),
-                    {
-                        pair: (order_side(PositionSide(holding["side"])), holding["amount"])
-                        for pair, holding in context.holdings.items()
-                    },
-                    [(w.instrument_id, order_side(w.side), w.weight) for w in decision.weights],
-                    decision.cash_weight,
-                )
-            )
+            decisions.append(recorded(context, series, decision))
             return decision
 
     return CandlePortfolio
+
+
+def staged_example(example, series):
+    """Rank by the window's return, then allocate and scale with the shared steps."""
+    selection = rank(
+        [(pair, data.iloc[-1] / data.iloc[0]) for pair, data in series.items()],
+        long_count=example["long_count"],
+        short_count=example["short_count"],
+    )
+    volatility = example.get("volatility")
+    weights = (
+        equal_weights(selection)
+        if volatility is None
+        else inverse_volatility_weights(selection, volatility)
+    )
+    risk = example.get("risk")
+    scale = 1.0 if risk is None else volatility_scale(risk["realized"], risk["target"])
+    return staged_target(selection, weights, scale)
+
+
+def recorded(context, series, decision):
+    return (
+        context.data_through,
+        context.as_of,
+        tuple(sorted((pair, list(closes)) for pair, closes in series.items())),
+        {
+            pair: (order_side(PositionSide(holding["side"])), holding["amount"])
+            for pair, holding in context.holdings.items()
+        },
+        [(w.instrument_id, order_side(w.side), w.weight) for w in decision.weights],
+        decision.cash_weight,
+    )
+
+
+def assert_example_decision(decisions, example):
+    assert [d[0] for d in decisions] == [DECISION]
+    assert decisions[0][4:] == (
+        [tuple(slot) for slot in example["target"]],
+        example["cash_weight"],
+    )
 
 
 def assert_decisions(observed, case):
@@ -167,7 +205,7 @@ def assert_admitted_target(target, decision):
     assert target.cash_weight == cash
 
 
-async def backtest(case, tmp_path):
+async def backtest(case, tmp_path, example=None):
     capital, slippage = case["capital"], case["slippage"]
     rotate = case.get("rotate", False)
     decisions = []
@@ -185,7 +223,11 @@ async def backtest(case, tmp_path):
     engine = Backtester(
         START,
         end,
-        [StrategyRun("1h", list(PAIRS), replay_strategy(decisions), strategy_id=STRATEGY_ID)],
+        [
+            StrategyRun(
+                "1h", list(PAIRS), replay_strategy(decisions, example), strategy_id=STRATEGY_ID
+            )
+        ],
         data_dir=str(tmp_path),
         market_type="crypto",
         exchange="fixture",
@@ -212,7 +254,10 @@ async def backtest(case, tmp_path):
         ],
     )
     trades, _ = await engine.run_async()
-    assert_decisions(decisions, case)
+    if example is None:
+        assert_decisions(decisions, case)
+    else:
+        assert_example_decision(decisions, example)
     target = engine.strategy_map[(PAIRS[0], STRATEGY_ID)].portfolio_snapshot
     assert_admitted_target(target, decisions[-1])
     entries = sorted(
@@ -277,7 +322,7 @@ class Venue(ReplayVenue):
         return order
 
 
-async def live(case):
+async def live(case, example=None):
     slippage = case["slippage"]
     decisions = []
     venue = Venue(case)
@@ -293,7 +338,7 @@ async def live(case):
     )
     driver = LiveStrategyDriver(
         strategy_id=STRATEGY_ID,
-        strategy_type=replay_strategy(decisions),
+        strategy_type=replay_strategy(decisions, example),
         params={},
         instrument_ids=PAIRS,
         capital_weight=1.0,
@@ -325,7 +370,10 @@ async def live(case):
                 await coordinator.submit(intent)
                 assert await driver.portfolio_order_result(context(), command)
 
-    assert_decisions(decisions, case)
+    if example is None:
+        assert_decisions(decisions, case)
+    else:
+        assert_example_decision(decisions, example)
     assert [plan[:3] for batch in plans.values() for plan in batch] == [
         (o.symbol, o.side.value.lower(), o.orig_qty) for o in venue.orders.values()
     ]
@@ -393,3 +441,14 @@ async def test_portfolio_decision_replay(tmp_path, caplog):
     profile = os.environ.get("OHLRYN_REPLAY_MINIMUM_POLICY")
     if profile:
         assert observed_policies == {profile}
+
+
+@pytest.mark.parametrize("example", FIXTURE["examples"], ids=lambda example: example["name"])
+async def test_stage_examples_replay(example, tmp_path):
+    """Each stage example, and each one-step swap, gives the same orders on every path."""
+    case = {"capital": example["capital"], "slippage": 0.0}
+    expected = [tuple(order) for order in example["orders"]]
+    for orders, state in (await backtest(case, tmp_path, example), await live(case, example)):
+        assert orders == {DECISION: expected, ROTATION: []}, example["name"]
+        assert state["status"] == "COMPLETE", example["name"]
+        assert state["amounts"] == {pair: amount for pair, _, amount, _ in expected}

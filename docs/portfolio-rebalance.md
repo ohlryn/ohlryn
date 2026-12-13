@@ -378,7 +378,9 @@ function; `staged_target` records each step's output in `diagnostics["stages"]`,
 so two decisions show the first step where they part.
 `tests/fixtures/portfolio-target-stages.json` holds a long/short and a long-only
 cash example that both languages must reproduce exactly, with one step replaced
-at a time.
+at a time. `tests/fixtures/portfolio-decision-replay.json` runs the same kinds of
+example through the Python backtest, the Rust backtest and the live driver, which
+must send the same orders.
 
 ### Order execution
 

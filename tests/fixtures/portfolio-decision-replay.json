@@ -36,6 +36,39 @@
       ["BBB/USDT:USDT", "sell", 1.2, false]
     ]
   },
+  "examples": [
+    {
+      "name": "long_short_equal",
+      "long_count": 2, "short_count": 2, "capital": 1200,
+      "target": [["AAA/USDT:USDT", "buy", 0.25], ["DDD/USDT:USDT", "buy", 0.25], ["BBB/USDT:USDT", "sell", 0.25], ["CCC/USDT:USDT", "sell", 0.25]],
+      "cash_weight": 0.0,
+      "orders": [["AAA/USDT:USDT", "buy", 30.0, false], ["DDD/USDT:USDT", "buy", 30.0, false], ["BBB/USDT:USDT", "sell", 30.0, false], ["CCC/USDT:USDT", "sell", 30.0, false]]
+    },
+    {
+      "name": "long_short_inverse_volatility",
+      "long_count": 2, "short_count": 2, "capital": 1200,
+      "volatility": {"AAA/USDT:USDT": 0.1, "DDD/USDT:USDT": 0.2, "BBB/USDT:USDT": 0.3, "CCC/USDT:USDT": 0.7},
+      "target": [["AAA/USDT:USDT", "buy", 0.5060240963855422], ["DDD/USDT:USDT", "buy", 0.2530120481927711], ["BBB/USDT:USDT", "sell", 0.16867469879518077], ["CCC/USDT:USDT", "sell", 0.07228915662650603]],
+      "cash_weight": 0.0,
+      "orders": [["AAA/USDT:USDT", "buy", 60.722, false], ["DDD/USDT:USDT", "buy", 30.361, false], ["BBB/USDT:USDT", "sell", 20.24, false], ["CCC/USDT:USDT", "sell", 8.674, false]]
+    },
+    {
+      "name": "long_only_with_cash",
+      "long_count": 2, "short_count": 0, "capital": 1200,
+      "risk": {"realized": 0.25, "target": 0.2},
+      "target": [["AAA/USDT:USDT", "buy", 0.4], ["DDD/USDT:USDT", "buy", 0.4]],
+      "cash_weight": 0.19999999999999996,
+      "orders": [["AAA/USDT:USDT", "buy", 48.0, false], ["DDD/USDT:USDT", "buy", 48.0, false]]
+    },
+    {
+      "name": "long_only_risk_swapped",
+      "long_count": 2, "short_count": 0, "capital": 1200,
+      "risk": {"realized": 0.25, "target": 0.3},
+      "target": [["AAA/USDT:USDT", "buy", 0.5], ["DDD/USDT:USDT", "buy", 0.5]],
+      "cash_weight": 0.0,
+      "orders": [["AAA/USDT:USDT", "buy", 60.0, false], ["DDD/USDT:USDT", "buy", 60.0, false]]
+    }
+  ],
   "cases": [
     {
       "capital": 1200, "slippage": 0.0,
