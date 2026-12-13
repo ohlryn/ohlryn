@@ -66,7 +66,6 @@ def object_reader(repo: Path) -> Iterator[Callable[[bytes, bytes], bytes]]:
 class HistoryBoundary(Boundary):
     def __init__(self, manifest: Path, names: frozenset[str], folded: frozenset[str]) -> None:
         super().__init__(manifest)
-        self.exceptions.clear()
         self.names = names
         self.folded = folded
         self.findings: dict[str, set[str]] = defaultdict(set)

@@ -23,19 +23,40 @@ a text file and pass that file to the hook. Use the same text when opening or
 updating the PR.
 
 ```sh
-export OHLRYN_PRIVATE_NAME_KEY_FILE=/path/outside/git/private-name.key
+export OHLRYN_PRIVATE_NAME_KEY_FILE=~/.config/ohlryn/private-name.key
+export OHLRYN_PRIVATE_NAME_INVENTORY_FILE=~/.config/ohlryn/private-name-hmac-sha256-v2.txt
+export OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE=~/.config/ohlryn/private-name-hmac-exceptions-v1.json
 OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 ```
 
-The maintainer provisions the matching 32-byte key as 64 lowercase hex
-characters in a regular file with permissions at most `0600` outside any Git
-repository. A single trailing newline is allowed. In GitHub Actions, set the
-matching repository secret `OHLRYN_PRIVATE_NAME_HMAC_KEY`. Keep the key out of command
-arguments and logs. The checked-in v2 inventory declares folded digests explicitly. Regenerate it
-with the [public history inventory command](../scripts/public_history/README.md).
-That command uses the private Q6 collector as input. Its standalone v1 output
-cannot serve as the v2 inventory. Key rotation requires regenerating the list
-and the reviewed history path and blob HMACs.
+The key, the HMAC inventory and the exceptions list are private inputs. None of
+them is stored in this repository. The maintainer keeps each one in a regular
+file with permissions at most `0600` outside any Git repository, such as
+`~/.config/ohlryn/`, and names it with the variable above. The check fails if
+any of the three is missing or lies inside a Git repository. The exceptions
+file may contain an empty JSON array.
+
+The key is 32 bytes written as 64 lowercase hex characters. A single trailing
+newline is allowed. Keep the key out of command arguments and logs. The v2
+inventory declares folded digests explicitly. Regenerate it with the
+[public history inventory command](../scripts/public_history/README.md). That
+command uses the private Q6 collector as input. Its standalone v1 output cannot
+serve as the v2 inventory. Key rotation requires regenerating the list and the
+reviewed history path and blob HMACs.
+
+GitHub Actions reads the same inputs from repository secrets.
+`OHLRYN_PRIVATE_NAME_HMAC_KEY` holds the key.
+`OHLRYN_PRIVATE_NAME_INVENTORY` holds the gzip-compressed, base64-encoded
+inventory, which keeps it well under the 48 KB secret limit.
+`OHLRYN_PRIVATE_NAME_EXCEPTIONS` holds the exceptions JSON. The workflows write
+them to files under the runner's temporary directory. After regenerating a list,
+update its secret:
+
+```sh
+gzip -9c "$OHLRYN_PRIVATE_NAME_INVENTORY_FILE" | base64 \
+    | gh secret set OHLRYN_PRIVATE_NAME_INVENTORY
+gh secret set OHLRYN_PRIVATE_NAME_EXCEPTIONS < "$OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE"
+```
 
 ## Require checks before merging
 
@@ -46,8 +67,8 @@ to be up to date with `main` and apply the ruleset to maintainers as well.
 and its title and body using the same checks as the pre-push hook.
 
 Contributors can run the individual development checks with
-`uv run --group dev pre-commit run --all-files`. GitHub withholds the inventory
-key from fork PRs. To accept an external contribution, a maintainer reviews
+`uv run --group dev pre-commit run --all-files`. GitHub withholds the key and
+lists from fork PRs. To accept an external contribution, a maintainer reviews
 the changes and runs the keyed check locally before opening a PR with those
 reviewed commits on a branch in this repository. The required check runs on
 that PR with the repository secret.
@@ -76,7 +97,7 @@ to PR text with these limits in mind.
 
 If a public file legitimately needs a matching value, record the exact
 `scope` (`tree`, `sdist`, or `wheel`), relative POSIX `path`, inventory
-`hmac`, and public `reason` in `private-name-hmac-exceptions-v1.json`.
+`hmac`, and public `reason` in the private exceptions file.
 Exceptions apply only to file contents at the specified path.
 
 A reviewed overlap in outgoing history may use `scope: history` with the exact
