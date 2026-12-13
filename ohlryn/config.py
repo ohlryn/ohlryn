@@ -819,7 +819,7 @@ def _require_agreed_signal_sources(data: Mapping[str, Any], strategies: Sequence
     if "sources" not in data:
         return
     from ohlryn.data.equity_store import BARS, DIVIDENDS, SPLITS, parse_data_sources
-    from ohlryn.signal_inputs import parse_signal_inputs
+    from ohlryn.signal_inputs import SignalSeries, parse_signal_inputs
 
     sources = parse_data_sources(data["sources"], label="data sources")
     for strategy in strategies:
@@ -828,7 +828,7 @@ def _require_agreed_signal_sources(data: Mapping[str, Any], strategies: Sequence
         read = {*payload.get("instrument_ids", ()), *payload.get("dividends", ()), *sources.symbols}
         label = f"strategy {payload.get('id')!r}"
         for declared in parse_signal_inputs(payload.get("signal_inputs", []), label=label):
-            if declared.exchange != market:
+            if isinstance(declared, SignalSeries) or declared.exchange != market:
                 continue
             for symbol in sorted(set(declared.symbols) & read):
                 for kind in (BARS, SPLITS, DIVIDENDS):

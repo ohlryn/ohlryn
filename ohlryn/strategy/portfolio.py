@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ohlryn.models.trade import PositionSide
+from ohlryn.signal_inputs import signal_payload
 
 if TYPE_CHECKING:
     from ohlryn.data.signal_inputs import SignalData
@@ -376,8 +377,8 @@ def candle_portfolio_request(
             "min_history_bars": min_history_bars,
             **({"additional_data": additional_data} if additional_data else {}),
             **(
-                {"signal_inputs": [declared.to_payload() for declared in signal.inputs]}
-                if signal.inputs
+                {"signal_inputs": signal_payload(signal.inputs, signal.series_inputs)}
+                if signal.inputs or signal.series_inputs
                 else {}
             ),
             **(

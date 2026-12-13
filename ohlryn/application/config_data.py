@@ -74,6 +74,7 @@ class ConfigDataPlan:
     macro: list[str] = field(default_factory=list)
     #: How many strategies read exchange candles, which the candle download keeps.
     market_strategies: int = 0
+    broker_symbols: set[str] = field(default_factory=set)
 
     @property
     def empty(self) -> bool:
@@ -206,6 +207,10 @@ def _plan_signal_inputs(
         if declared.market_type:
             plan.market_strategies += 1
             continue
+        if declared.id and declared.source == "kis":
+            # The KIS bot keeps its own layer. Never send it to a keyed vendor.
+            plan.broker_symbols.update(declared.symbols)
+            continue
         stated = VENDOR_BAR_TIMEFRAMES.get(declared.source)
         for symbol in declared.symbols:
             _require_vendor(label, symbol, declared.source, BARS)
@@ -272,6 +277,13 @@ def run_config_data(
 ) -> int:
     """Prepare everything the plan names, then write all of it or none; 0 or 2."""
 
+    if plan.broker_symbols:
+        from ohlryn.data.equity_store import source_file
+
+        for symbol in sorted(plan.broker_symbols):
+            path = source_file(plan.data_dir, "kis", STOCK_MARKET, "1d", symbol)
+            status = "stored" if path.is_file() else "missing"
+            report(f"kis {symbol} ({status}): maintained by the KIS bot's reference refresh")
     try:
         apply_config_data(
             plan,

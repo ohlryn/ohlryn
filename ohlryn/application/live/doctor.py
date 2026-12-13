@@ -188,6 +188,8 @@ def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) ->
     from ohlryn.data.signal_inputs import SignalInputUnavailable, StoredSignalCandles
 
     reader = None if data_directory is None else StoredSignalCandles(data_directory)
+    for series in shared.requirements.series_inputs:
+        yield f"  signal {series.id}: {series.series_id} (confirmed releases)"
     for declared in shared.requirements.signal_inputs:
         if declared.market_type:
             yield (
@@ -196,6 +198,8 @@ def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) ->
                 f"{declared.required_history_bars} closed bars"
             )
         else:
+            if declared.id:
+                yield f"  signal {declared.id} requires {declared.required_history_bars} sessions"
             yield (
                 f"  signal candles {declared.exchange}/{declared.source} {declared.timeframe} "
                 f"on {declared.calendar} sessions, {declared.delivery}: "

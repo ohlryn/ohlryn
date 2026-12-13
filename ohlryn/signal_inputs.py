@@ -5,8 +5,7 @@ what fills are priced and orders are sized against. What it decides *on* may
 come from somewhere else -- a crypto future's target set from the daily closes
 of the exchange-traded funds it tracks. Each signal input says three things:
 
-* what it is (``kind``): candles here; series are declared the same way and
-  refused until they are delivered;
+* what it is (``kind``): closed candles or published economic series;
 * how fresh it is (``delivery``): ``closed`` values read from the store once
   their session has closed; ``live`` values streamed from a connection are
   refused until they are delivered;
@@ -41,7 +40,17 @@ _SESSION_CALENDARS: Final = frozenset({"nyse_rth"})
 _SESSION_TIMEFRAMES: Final = frozenset({"1d"})
 _SYMBOL: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*\Z")
 _CANDLE_FIELDS: Final = frozenset(
-    {"kind", "exchange", "source", "delivery", "timeframe", "calendar", "symbols"}
+    {
+        "kind",
+        "exchange",
+        "source",
+        "delivery",
+        "timeframe",
+        "calendar",
+        "symbols",
+        "id",
+        "required_history_bars",
+    }
 )
 
 
@@ -77,6 +86,11 @@ class SignalCandles:
                 "required_history_bars": self.required_history_bars,
             }
         return {
+            **(
+                {"id": self.id, "required_history_bars": self.required_history_bars}
+                if self.id
+                else {}
+            ),
             "kind": CANDLES,
             "exchange": self.exchange,
             "source": self.source,
@@ -87,17 +101,55 @@ class SignalCandles:
         }
 
 
-def parse_signal_inputs(value: object, *, label: str = "strategy") -> tuple[SignalCandles, ...]:
+@dataclass(frozen=True, slots=True)
+class SignalSeries:
+    """A lookup name for a published FRED series in the macro store."""
+
+    id: str
+    code: str
+    cadence: str
+
+    @property
+    def series_id(self) -> str:
+        return f"FRED:{self.code}:{self.cadence}"
+
+    def to_payload(self) -> dict[str, str]:
+        return {
+            "id": self.id,
+            "kind": SERIES,
+            "source": "fred",
+            "code": self.code,
+            "cadence": self.cadence,
+        }
+
+
+def _identifier(entry: Mapping, label: str) -> str:
+    name = entry.get("id")
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", name):
+        raise ValueError(f"{label} invalid signal id")
+    return name
+
+
+def _history(entry: Mapping, label: str) -> int:
+    count = entry.get("required_history_bars", 1)
+    if type(count) is not int or count < 1:
+        raise ValueError(f"{label} required_history_bars must be a positive integer")
+    return count
+
+
+def parse_signal_inputs(
+    value: object, *, label: str = "strategy"
+) -> tuple[SignalCandles | SignalSeries, ...]:
     """Validate a strategy's ``signal_inputs`` list, refusing what is not delivered yet."""
 
     if not isinstance(value, (list, tuple)):
         raise ValueError(f"{label} signal_inputs must be an array of signal input objects")
-    parsed: list[SignalCandles] = []
+    parsed: list[SignalCandles | SignalSeries] = []
     for position, entry in enumerate(value):
         parsed.append(_signal_input(entry, f"{label} signal_inputs[{position}]"))
     owners: dict[str, int] = {}
     for position, declared in enumerate(parsed):
-        for symbol in declared.keys:
+        for symbol in (declared.id,) if isinstance(declared, SignalSeries) else declared.keys:
             if symbol in owners:
                 raise ValueError(
                     f"{label} signal_inputs declares {symbol} in both entry {owners[symbol]} "
@@ -107,17 +159,30 @@ def parse_signal_inputs(value: object, *, label: str = "strategy") -> tuple[Sign
     return tuple(parsed)
 
 
-def _signal_input(entry: object, label: str) -> SignalCandles:
+def _signal_input(entry: object, label: str) -> SignalCandles | SignalSeries:
     if not isinstance(entry, Mapping):
         raise ValueError(f"{label} must be an object")
     if "market_type" in entry:
         return _market_input(entry, label)
     kind = entry.get("kind")
     if kind == SERIES:
-        raise ValueError(
-            f"{label} is a series signal input, which is not supported yet; "
-            "only candle signal inputs are delivered"
-        )
+        if set(entry) != {"id", "kind", "source", "code", "cadence"} or entry["source"] != "fred":
+            raise ValueError(f"{label} series needs id, kind, source 'fred', code and cadence")
+        code, cadence = entry["code"], entry["cadence"]
+        if not isinstance(code, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", code):
+            raise ValueError(f"{label} invalid FRED code")
+        if not isinstance(cadence, str) or not re.fullmatch(r"[1-9][0-9]*(d|w|mo|q|y)", cadence):
+            raise ValueError(f"{label} invalid FRED cadence")
+        return SignalSeries(_identifier(entry, label), code, cadence)
+    if "symbol" in entry and "id" in entry:
+        if "symbols" in entry:
+            raise ValueError(f"{label} declare a single symbol for an id")
+        fields = dict(entry)
+        fields["symbols"] = [fields.pop("symbol")]
+        fields.setdefault("kind", CANDLES)
+        fields.setdefault("calendar", "nyse_rth")
+        fields.setdefault("delivery", CLOSED)
+        return _signal_input(fields, label)
     if kind != CANDLES:
         raise ValueError(f"{label} kind must be {CANDLES!r}, not {kind!r}")
     unknown = sorted(set(entry) - _CANDLE_FIELDS)
@@ -167,7 +232,14 @@ def _signal_input(entry: object, label: str) -> SignalCandles:
         raise ValueError(f"{label} symbols must name tickers such as 'SPY'")
     if len(set(symbols)) != len(symbols):
         raise ValueError(f"{label} symbols must not repeat a ticker")
+    name = _identifier(entry, label) if "id" in entry else None
+    if name and len(symbols) != 1:
+        raise ValueError(f"{label} an id must name exactly one ticker")
+    if not name and "required_history_bars" in entry:
+        raise ValueError(f"{label} required_history_bars requires an id")
     return SignalCandles(
+        id=name,
+        required_history_bars=_history(entry, label),
         exchange=exchange,
         source=source,
         timeframe=timeframe,
@@ -180,10 +252,8 @@ def _market_input(entry: Mapping, label: str) -> SignalCandles:
     fields = {"id", "exchange", "market_type", "symbol", "timeframe", "required_history_bars"}
     if set(entry) != fields:
         raise ValueError(f"{label} market candle fields must be {sorted(fields)}")
-    name, venue, market = entry["id"], entry["exchange"], entry["market_type"]
-    symbol, tf, count = entry["symbol"], entry["timeframe"], entry["required_history_bars"]
-    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", name):
-        raise ValueError(f"{label} invalid signal id")
+    name, venue, market = _identifier(entry, label), entry["exchange"], entry["market_type"]
+    symbol, tf = entry["symbol"], entry["timeframe"]
     if venue not in ("binance", "bybit") or market not in ("spot", "futures"):
         raise ValueError(f"{label} expected binance or bybit and spot or futures")
     pattern = r"[A-Z0-9]+/" + (r"(USDT|USDC):\1" if market == "futures" else r"[A-Z0-9]+")
@@ -192,8 +262,6 @@ def _market_input(entry: Mapping, label: str) -> SignalCandles:
     frames = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d")
     if tf not in frames and not (venue == "binance" and tf == "8h"):
         raise ValueError(f"{label} unsupported {venue} signal timeframe {tf!r}")
-    if type(count) is not int or count < 1:
-        raise ValueError(f"{label} required_history_bars must be a positive integer")
     return SignalCandles(
         venue,
         venue,
@@ -202,8 +270,15 @@ def _market_input(entry: Mapping, label: str) -> SignalCandles:
         (symbol,),
         id=name,
         market_type=market,
-        required_history_bars=count,
+        required_history_bars=_history(entry, label),
     )
+
+
+def signal_payload(
+    candles: tuple[SignalCandles, ...], series: tuple[SignalSeries, ...]
+) -> list[dict[str, Any]]:
+    """Canonical input identity for checkpoint, portfolio and live decisions."""
+    return [item.to_payload() for item in candles] + [item.to_payload() for item in series]
 
 
 def signal_symbols(inputs: tuple[SignalCandles, ...]) -> frozenset[str]:
@@ -218,6 +293,8 @@ __all__ = [
     "LIVE",
     "SERIES",
     "SignalCandles",
+    "SignalSeries",
+    "signal_payload",
     "parse_signal_inputs",
     "signal_symbols",
 ]

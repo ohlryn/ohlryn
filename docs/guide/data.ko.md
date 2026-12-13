@@ -300,6 +300,38 @@ last_cash = bars["cash"]["close"].iloc[-1]
 `download --config`와 서버 참조 갱신이 해당 거래소의 저장소를 채우고 배포 후보는
 입력 파일을 고정합니다. 서버가 갱신하기 전에는 방금 닫힌 봉이 아직 없을 수 있습니다.
 
+**미국 주식과 거시 지표를 ID로 읽기.** 각 이름은 한 전략 안에서 고유해야 합니다.
+미국 주식은 정규장 마감 일봉을, FRED는 발표일이 확인된 관측값을 제공합니다.
+
+```jsonc
+"signal_inputs": [
+  {"id": "fund", "exchange": "us", "source": "eodhd", "symbol": "SPY", "timeframe": "1d"},
+  {"id": "bond", "exchange": "us", "source": "kis", "symbol": "TLT", "timeframe": "1d"},
+  {"id": "jobs", "kind": "series", "source": "fred", "code": "UNRATE", "cadence": "1mo"}
+]
+```
+
+```python
+signals = self.dp.signal_data.at(decision_time)
+bars = signals.candles(["fund", "bond"])
+rate = signals.series("jobs")
+latest_value = rate["value"].iloc[-1]
+latest_release = rate["released_date"].iloc[-1]
+```
+
+`decision_time`은 UTC 판단 시각입니다. 전체 이력을 한 번에 분석할 때는 각 판단 시각을
+`at`으로 지정하세요. 실시간 판단에서는 현재 시각을 기본으로 쓰며 미래를 지정해도 현재까지만 읽습니다.
+거시 지표는 관측일과 발표일이 다를 수 있습니다. 발표일이 UTC 기준으로 끝난 뒤부터 공개된
+관측값만 읽습니다. 그때까지 확인된 값이 없으면 `SignalInputUnavailable`이 발생합니다.
+마지막 공개값이 얼마나 오래됐는지는 `released_date`로 확인하세요.
+
+`download --config`와 서버 참조 갱신은 EODHD와 FRED에 각각 `EODHD_API_KEY`,
+`FRED_API_KEY`를 사용합니다. KIS는 같은 저장소를 사용하는 KIS 봇이 갱신합니다.
+KIS에서 거래하지 않는 종목은 KIS 봇의 신호 입력과 `data.sources`에 맞춰 준비해야 합니다.
+다른 거래소 봇은 그 저장소를 읽으며 KIS에 직접 접속하지 않습니다.
+입력의 `source`가 주 출처이고 비어 있는 날짜는 기존 저장소 결합 규칙을 따릅니다.
+기존 `macro` 배열은 그대로 쓸 수 있습니다.
+
 **미국 주식.** 세션 기준 일봉은 기존 티커로 조회합니다.
 
 ```jsonc
@@ -311,7 +343,7 @@ last_cash = bars["cash"]["close"].iloc[-1]
 
 | 필드 | 뜻 |
 |---|---|
-| `kind` | `candles`. `series`는 예약돼 있으며, 시리즈를 전달하기 전까지 거부합니다 |
+| `kind` | 미국 주식 일봉은 `candles`, FRED 거시 지표는 `series` |
 | `exchange` | 읽을 시장 저장소. `data.exchange`와 같은 이름입니다: `us` |
 | `source` | 이 입력의 main 출처. 이 층을 먼저 읽고, 없는 날짜만 다른 층으로 채웁니다([출처별 저장](#출처별-저장과-하나로-합친-읽기)). 런의 `data.sources`는 신호 입력에 적용하지 않습니다 |
 | `delivery` | `closed`: 세션이 끝난 뒤 저장소에서 읽는 값. `live`(실시간 스트림)는 예약돼 있으며 거부합니다 |

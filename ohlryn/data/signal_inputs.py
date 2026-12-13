@@ -46,7 +46,7 @@ from ohlryn.data.equity_store import (
     layer_files,
     load_adjusted_bars,
 )
-from ohlryn.signal_inputs import SignalCandles
+from ohlryn.signal_inputs import SignalCandles, SignalSeries
 from ohlryn.timeframes import parse_timeframe
 
 logger = logging.getLogger(__name__)
@@ -318,7 +318,12 @@ class SignalData:
         inputs: tuple[SignalCandles, ...],
         reader: SignalCandleReader | None,
         clock: Callable[[], datetime],
+        *,
+        series_inputs: tuple[SignalSeries, ...] = (),
+        macro_reader: Callable[[str], Any] | None = None,
     ) -> None:
+        self.series_inputs = series_inputs
+        self._macro_reader = macro_reader
         self._inputs = inputs
         self._reader = reader
         self._clock = clock
@@ -342,9 +347,32 @@ class SignalData:
         """The same inputs read as of ``moment`` rather than the run's clock."""
 
         fixed = require_utc_datetime(moment, "signal data moment")
-        if any(d.market_type for d in self._inputs):
-            fixed = min(fixed, self._moment())
-        return SignalData(self._inputs, self._reader, lambda: fixed)
+        fixed = min(fixed, self._moment())
+        return SignalData(
+            self._inputs,
+            self._reader,
+            lambda: fixed,
+            series_inputs=self.series_inputs,
+            macro_reader=self._macro_reader,
+        )
+
+    def series(self, name: str) -> pd.DataFrame:
+        """Attested observations whose release day has ended by this decision."""
+        declared = next((d for d in self.series_inputs if d.id == name), None)
+        if declared is None:
+            raise ValueError(f"{name} is not a declared series signal input")
+        moment = self._moment()
+        if moment == _LATEST:
+            raise ValueError("a whole-history analysis must name a decision time with at(moment)")
+        if self._macro_reader is None:
+            raise SignalInputUnavailable(f"{name} needs a macro store")
+        try:
+            frame = self._macro_reader(declared.series_id).visible_through(moment)
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SignalInputUnavailable(f"{name}: {exc}") from exc
+        if frame.empty:
+            raise SignalInputUnavailable(f"{name} has no confirmed release by {moment.isoformat()}")
+        return frame
 
     def candles(self, symbols: str | Iterable[str] | None = None) -> Mapping[str, pd.DataFrame]:
         """Each symbol's closed bars by this moment, through its expected session.
@@ -415,6 +443,8 @@ class SignalData:
                 expected = expected.where(closes <= moment, pd.NaT)
         else:
             expected = _expected_sessions(get_calendar(declared.calendar), closes)
+            if declared.id and self._moment() != _LATEST:
+                expected = expected.where(closes <= self._moment(), pd.NaT)
         aligned = frame.reindex(expected)
         aligned.index = candles.index
         aligned.insert(0, "session", expected)
@@ -444,9 +474,7 @@ class SignalData:
             )
         if self._reader is None:
             raise ValueError("signal inputs need a run with a data directory to read them from")
-        return declared, self._reader.read(
-            declared, declared.symbols[0] if declared.market_type else symbol
-        )
+        return declared, self._reader.read(declared, declared.symbols[0] if declared.id else symbol)
 
     def _visible(self, symbol: str, moment: datetime) -> tuple[pd.DataFrame, str | None]:
         declared, frame = self._read(symbol)
@@ -475,6 +503,8 @@ class SignalData:
         stop = int(frame.index.searchsorted(pd.Timestamp(expected, tz=UTC), side="right"))
         visible = frame.iloc[:stop]
         if stop and visible.index[-1].date() == expected:
+            if len(visible) < declared.required_history_bars:
+                return visible, f"{symbol} needs {declared.required_history_bars} sessions"
             return visible, None
         latest = visible.index[-1].date().isoformat() if stop else "none"
         return visible, (

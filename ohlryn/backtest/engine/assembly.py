@@ -682,6 +682,7 @@ def _strategy_run(
         dividends=requirements.dividends,
         macro=requirements.macro,
         signal_inputs=requirements.signal_inputs,
+        series_inputs=requirements.series_inputs,
         session_bars_from=requirements.session_bars_from,
         after_close_fill=requirements.after_close_fill,
     )

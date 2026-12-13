@@ -93,7 +93,7 @@ def test_a_candle_declaration_parses_and_spells_back() -> None:
 @pytest.mark.parametrize(
     ("changes", "refusal"),
     [
-        ({"kind": "series", "name": "UNRATE"}, "series signal input, which is not supported yet"),
+        ({"kind": "series", "name": "UNRATE"}, "series needs id"),
         ({"delivery": "live"}, "live delivery, which is not supported yet"),
         ({"exchange": "binance"}, "exchange 'binance' is not supported yet"),
         ({"source": "EODHD"}, "lowercase source name"),

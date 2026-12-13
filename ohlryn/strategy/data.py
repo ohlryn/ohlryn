@@ -26,7 +26,7 @@ from ohlryn.data.timeframes import parse_timeframe
 
 if TYPE_CHECKING:
     from ohlryn.data.signal_inputs import SignalCandleReader, SignalData
-    from ohlryn.signal_inputs import SignalCandles
+    from ohlryn.signal_inputs import SignalCandles, SignalSeries
 
 
 class _AnalyzedSnapshot:
@@ -212,6 +212,8 @@ class StrategyDataView:
         timeframes: tuple[str, ...] | None = None,
         auxiliary: AuxiliaryReads | None = None,
         signal_inputs: tuple[SignalCandles, ...] = (),
+        series_inputs: tuple[SignalSeries, ...] = (),
+        macro_reader: Callable[[str], Any] | None = None,
         signal_reader: SignalCandleReader | None = None,
         session_calendars: Mapping[str, TradingCalendar] | None = None,
     ) -> None:
@@ -228,6 +230,8 @@ class StrategyDataView:
         # read at this view's clock. Declared ones without a reader are refused
         # when read, so a run composed without a data directory says so.
         self._signal_inputs = signal_inputs
+        self._series_inputs = series_inputs
+        self._macro_reader = macro_reader
         self._signal_reader = signal_reader
         self._timeframes = None if timeframes is None else frozenset(timeframes)
         # Open interest and taker volume are optional capabilities, so a view
@@ -248,7 +252,13 @@ class StrategyDataView:
 
         from ohlryn.data.signal_inputs import SignalData
 
-        return SignalData(self._signal_inputs, self._signal_reader, self._clock)
+        return SignalData(
+            self._signal_inputs,
+            self._signal_reader,
+            self._clock,
+            series_inputs=self._series_inputs,
+            macro_reader=self._macro_reader or self.load_macro_series,
+        )
 
     def require_timeframe(self, timeframe: str) -> None:
         """Refuse reads outside this strategy's authored candle declaration."""

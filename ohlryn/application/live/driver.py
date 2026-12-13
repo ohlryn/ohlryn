@@ -726,6 +726,7 @@ class LiveStrategyDriver:
                 self._requirements.signal_inputs,
             ),
             signal_inputs=self._requirements.signal_inputs,
+            series_inputs=self._requirements.series_inputs,
             signal_reader=self._signal_reader,
             # A session candle is known at its session's close.
             session_calendars=(

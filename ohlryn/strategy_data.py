@@ -9,7 +9,7 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import Any
 
-from ohlryn.signal_inputs import SignalCandles, parse_signal_inputs
+from ohlryn.signal_inputs import SignalCandles, SignalSeries, parse_signal_inputs
 from ohlryn.timeframes import parse_timeframe
 from ohlryn.warmup import DEFAULT_WARMUP_BARS
 
@@ -73,6 +73,8 @@ class StrategyDataRequirements:
     #: such as the daily closes of the funds a crypto future tracks. Read, never
     #: traded: a symbol here is not an instrument unless also declared as one.
     signal_inputs: tuple[SignalCandles, ...] = ()
+    #: Aliases for the published series already included in macro.
+    series_inputs: tuple[SignalSeries, ...] = ()
     #: The finer candles a 24-hour market's daily candles are built from, one
     #: per exchange session of the strategy's calendar. None reads the stored
     #: daily candles, which are UTC days.
@@ -237,7 +239,9 @@ def strategy_data_requirements(
     macro = entry.get("macro", [])
     if not isinstance(macro, (list, tuple)):
         raise ValueError(f"{label} macro must be an array of SOURCE:CODE:CADENCE series")
-    signal_inputs = parse_signal_inputs(entry.get("signal_inputs", []), label=label)
+    inputs = parse_signal_inputs(entry.get("signal_inputs", []), label=label)
+    series = tuple(d for d in inputs if isinstance(d, SignalSeries))
+    named = tuple(dict.fromkeys(d.series_id for d in series if d.series_id not in macro))
     session_bars_from = entry.get("session_bars_from")
     return StrategyDataRequirements(
         primary_timeframe=primary,
@@ -245,8 +249,9 @@ def strategy_data_requirements(
         required_history_bars=entry.get("required_history_bars", DEFAULT_WARMUP_BARS),
         event_timing=entry.get("event_timing", CLOSED_CANDLE_ONLY),
         dividends=tuple(dividends),
-        macro=tuple(macro),
-        signal_inputs=signal_inputs,
+        macro=tuple(macro) + named,
+        signal_inputs=tuple(d for d in inputs if isinstance(d, SignalCandles)),
+        series_inputs=series,
         session_bars_from=(
             None if session_bars_from is None else timeframe(session_bars_from, "session_bars_from")
         ),
