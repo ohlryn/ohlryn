@@ -32,6 +32,7 @@ from ohlryn.strategy.portfolio_execution import LimitLadder, portfolio_execution
 from ohlryn.strategy.quantity import (
     PortfolioQuantityRule,
     dust_record,
+    executable_sides,
     quantity_delta,
     slot_quantity,
 )
@@ -237,36 +238,68 @@ async def rebalance_portfolios(
             continue
         if state is None or state["target_id"] != target.identity:
             budget = executor.get_capital(sid, include_unrealized=include_unrealized)
-            spendable = _affordable_spend(
-                engine,
-                sid,
-                budget,
-                weights,
-                positions,
-                prices,
-            )
-            if spendable <= 0:
-                continue
             try:
-                amounts = {
-                    pair: _quantity_rule(engine, pair).normalize(
-                        slot_quantity(
-                            spendable,
-                            w.weight,
-                            engine.strategy_map[(pair, sid)].custom_leverage,
-                            prices[pair]
-                            * executor.instrument(pair).contract_size
-                            * (1 + executor.slippage_rate),
-                        ),
-                        prices[pair] * executor.instrument(pair).contract_size,
-                    )
-                    for pair, w in weights.items()
-                }
+                # Locked exits stay in used margin and in the marked book.
+                retained = {}
                 for pair, position in positions.items():
-                    if pair not in weights or position.side != weights[pair].side:
-                        _quantity_rule(engine, pair).normalize(
-                            position.current_amount, prices[pair] * position.multiplier
+                    if pair in weights and position.side == weights[pair].side:
+                        continue
+                    if not _quantity_rule(engine, pair).normalize(
+                        position.current_amount, prices[pair] * position.multiplier, allow_dust=True
+                    ):
+                        retained[pair] = position.side.value
+                spendable = budget
+                while True:
+                    locked = sum(
+                        positions[p].current_amount
+                        * prices[p]
+                        * positions[p].multiplier
+                        / positions[p].leverage
+                        for p in retained
+                    )
+                    active = {p: w for p, w in weights.items() if p not in retained}
+                    investment = sum(w.weight for w in active.values())
+                    if locked and investment:
+                        spendable = min(spendable, max(0.0, budget - locked) / investment)
+                    # Keep all requested weights in the cash projection so a
+                    # skipped slot's share is never assigned to another slot.
+                    spendable = _affordable_spend(
+                        engine,
+                        sid,
+                        spendable,
+                        weights,
+                        {p: pos for p, pos in positions.items() if p not in retained},
+                        prices,
+                    )
+                    if spendable <= 0 and not retained:
+                        break
+                    amounts = {
+                        pair: _quantity_rule(engine, pair).normalize(
+                            slot_quantity(
+                                spendable,
+                                w.weight,
+                                engine.strategy_map[(pair, sid)].custom_leverage,
+                                prices[pair]
+                                * executor.instrument(pair).contract_size
+                                * (1 + executor.slippage_rate),
+                            ),
+                            prices[pair] * executor.instrument(pair).contract_size,
+                            allow_dust=True,
                         )
+                        for pair, w in active.items()
+                    }
+                    skipped = dict.fromkeys(pair for pair, amount in amounts.items() if not amount)
+                    previous = len(retained)
+                    for pair in skipped:
+                        del amounts[pair]
+                        if pair in positions and active[pair].side == positions[pair].side:
+                            retained[pair] = positions[pair].side.value
+                    if len(retained) == previous:
+                        break
+                if spendable <= 0 and not retained:
+                    continue
+                skipped.update(retained)
+                amounts.update({p: positions[p].current_amount for p in retained})
             except PortfolioTargetError as exc:
                 logger.warning("portfolio %s INCOMPLETE: %s", sid, exc)
                 continue
@@ -278,10 +311,12 @@ async def rebalance_portfolios(
                 "dust": {},
                 "scale": spendable / budget,
                 "amounts": amounts,
+                "skipped_minimum": skipped,
                 "status": "INCOMPLETE",
             }
             await engine.repository.set_kv(key, state)
         amounts = state["amounts"]
+        skipped = state.get("skipped_minimum", {})
 
         async def protect(pair, *, state=state, executor=executor, sid=sid):
             had_position = executor.get_position(pair, strategy_id=sid) is not None
@@ -307,7 +342,9 @@ async def rebalance_portfolios(
         for pair, position in positions.items():
             if not can_order(pair):
                 continue
-            if pair not in weights or position.side != weights[pair].side:
+            if skipped.get(pair) is None and (
+                pair not in weights or position.side != weights[pair].side
+            ):
                 await engine.close_position(
                     pair=pair,
                     price=prices[pair],
@@ -320,7 +357,7 @@ async def rebalance_portfolios(
         for adding in (False, True):
             if adding:
                 for pair, w in weights.items():
-                    if not can_order(pair):
+                    if pair in skipped or not can_order(pair):
                         continue
                     if executor.get_position(pair, strategy_id=sid) is None:
                         leaf = engine.strategy_map[(pair, sid)]
@@ -344,7 +381,7 @@ async def rebalance_portfolios(
                             allow_dust=True,
                         )
                         if not opening:
-                            break
+                            continue
                         stake = (
                             opening
                             * prices[pair]
@@ -366,7 +403,7 @@ async def rebalance_portfolios(
             if engine.margin_mode == MarginPolicy.CROSS and liquidated:
                 break
             for pair, w in weights.items():
-                if not can_order(pair):
+                if pair in skipped or not can_order(pair):
                     continue
                 position = executor.get_position(pair, strategy_id=sid)
                 if position is None or position.side != w.side:
@@ -454,9 +491,9 @@ def _matches(engine, target, state, positions, prices):
     if set(positions) != set(state["amounts"]):
         return False, {}
     dust = {}
-    for w in target.weights:
-        p = positions[w.instrument_id]
-        if p.side != w.side:
+    for pair, side in executable_sides(target, state.get("skipped_minimum", {})).items():
+        p = positions[pair]
+        if p.side != side:
             return False, {}
         delta = quantity_delta(state["amounts"][p.pair], p.current_amount)
         # Only floating arithmetic residue, never an investment deadband.

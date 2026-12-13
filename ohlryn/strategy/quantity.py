@@ -6,7 +6,25 @@ import math
 from dataclasses import dataclass
 from decimal import ROUND_DOWN, Decimal
 
+from ohlryn.models.trade import PositionSide
 from ohlryn.strategy.portfolio import PortfolioTargetError
+
+
+def executable_sides(target, skipped):
+    """Frozen sides after minimum checks. None leaves a slot in cash.
+
+    A retained holding can be outside the new selection or opposite a flip.
+    Keep the original target and its identity intact across retries.
+    """
+    sides = {w.instrument_id: w.side for w in target.weights}
+    for pair, side in skipped.items():
+        if side is None:
+            if pair not in sides:
+                raise PortfolioTargetError("unknown skipped slot")
+            del sides[pair]
+        else:
+            sides[pair] = PositionSide(side)
+    return sides
 
 
 def quantity_delta(left: float, right: float) -> float:
