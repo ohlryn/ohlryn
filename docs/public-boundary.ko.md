@@ -20,19 +20,34 @@ git config --local core.hooksPath .githooks
 수정할 때 같은 텍스트를 사용합니다.
 
 ```sh
-export OHLRYN_PRIVATE_NAME_KEY_FILE=/path/outside/git/private-name.key
+export OHLRYN_PRIVATE_NAME_KEY_FILE=~/.config/ohlryn/private-name.key
+export OHLRYN_PRIVATE_NAME_INVENTORY_FILE=~/.config/ohlryn/private-name-hmac-sha256-v2.txt
+export OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE=~/.config/ohlryn/private-name-hmac-exceptions-v1.json
 OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 ```
 
-관리자는 목록에 맞는 32바이트 키를 소문자 16진수 64자로 준비합니다. 키 파일은 모든
-Git 저장소 바깥의 일반 파일로 두고 권한은 최대 `0600`으로 설정합니다. 끝의 LF 하나를
-허용합니다. GitHub Actions에는 동일한 값을 저장소 시크릿
-`OHLRYN_PRIVATE_NAME_HMAC_KEY`로 설정합니다.
-키를 명령 인자나 로그에 넣지 않습니다.
+키, HMAC 목록, 예외 목록은 모두 비공개 입력이며 이 저장소에 두지 않습니다. 관리자는
+각각을 `~/.config/ohlryn/`처럼 모든 Git 저장소 바깥의 일반 파일로 두고 권한은 최대
+`0600`으로 설정한 뒤 위 환경 변수로 경로를 지정합니다. 셋 중 하나라도 없거나 Git
+저장소 안에 있으면 검사는 실패합니다. 예외 목록은 빈 JSON 배열이어도 됩니다.
 
-올린 목록 갱신은 [공개 이력 목록 생성 명령](../scripts/public_history/README.md)을
-사용합니다. 비공개 Q6 수집기는 입력을 제공합니다. 수집기의 단독 v1 출력은 v2
-목록으로 쓸 수 없습니다. 키 교체 시 목록과 검토 완료 경로와 판본의 HMAC을 새로 만듭니다.
+키는 32바이트를 소문자 16진수 64자로 씁니다. 끝의 LF 하나를 허용합니다. 키를 명령
+인자나 로그에 넣지 않습니다. v2 목록 갱신은
+[공개 이력 목록 생성 명령](../scripts/public_history/README.md)을 사용합니다. 비공개 Q6
+수집기는 입력을 제공합니다. 수집기의 단독 v1 출력은 v2 목록으로 쓸 수 없습니다. 키
+교체 시 목록과 검토 완료 경로와 판본의 HMAC을 새로 만듭니다.
+
+GitHub Actions는 같은 입력을 저장소 시크릿에서 받습니다.
+`OHLRYN_PRIVATE_NAME_HMAC_KEY`에는 키를, `OHLRYN_PRIVATE_NAME_INVENTORY`에는 시크릿
+크기 한도 48 KB 안에 넉넉히 들도록 gzip으로 압축해 base64로 인코딩한 목록을,
+`OHLRYN_PRIVATE_NAME_EXCEPTIONS`에는 예외 JSON을 넣습니다. 워크플로는 이 값을 실행기의
+임시 폴더 아래 파일로 씁니다. 목록을 다시 만들면 시크릿도 갱신합니다.
+
+```sh
+gzip -9c "$OHLRYN_PRIVATE_NAME_INVENTORY_FILE" | base64 \
+    | gh secret set OHLRYN_PRIVATE_NAME_INVENTORY
+gh secret set OHLRYN_PRIVATE_NAME_EXCEPTIONS < "$OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE"
+```
 
 ## 병합 필수 검사 설정
 
@@ -42,7 +57,7 @@ Git 저장소 바깥의 일반 파일로 두고 권한은 최대 `0600`으로 �
 검사로 병합 예정 트리, PR에 포함된 발신 커밋, PR 제목과 본문을 확인합니다.
 
 외부 기여자는 `uv run --group dev pre-commit run --all-files`로 개발 검사를 실행할
-수 있습니다. GitHub는 fork PR에 검사 키를 전달하지 않습니다. 외부 기여를 수락하려면
+수 있습니다. GitHub는 fork PR에 검사 키와 목록을 전달하지 않습니다. 외부 기여를 수락하려면
 관리자가 변경을 검토하고 로컬에서 키 대조를 실행한 뒤, 검토한 커밋으로 이 저장소
 브랜치에서 PR을 엽니다. 필수 검사는 그 PR에서 저장소 시크릿을 사용해 실행됩니다.
 
@@ -65,7 +80,7 @@ python3 scripts/check_public_boundary.py \
 대조합니다. 흔한 이름, 루프백 주소, 짧은 이름, 문자로만 된 전략 ID는 목록에서
 제외되므로 전략 코드·설정·PR 텍스트도 직접 검토합니다.
 
-정당한 파일 내용 일치는 `private-name-hmac-exceptions-v1.json`에 정확한 `scope`
+정당한 파일 내용 일치는 비공개 예외 목록에 정확한 `scope`
 (`tree`, `sdist`, `wheel`), 상대 POSIX `path`, 목록의 `hmac`, 공개 가능한 `reason`을
 기록합니다. 예외는 지정된 경로의 파일 내용에만 적용합니다.
 

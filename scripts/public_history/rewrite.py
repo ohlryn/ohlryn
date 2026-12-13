@@ -33,17 +33,18 @@ from audit import (  # noqa: E402
 )
 from check_public_boundary import (  # noqa: E402
     FOLDED_DIGEST_PREFIX,
-    MANIFEST,
+    INVENTORY_FILE,
     BoundaryError,
     fold_name,
     read_key,
+    read_private_file,
     within_git,
 )
 from replacements import COUNT_FILE, RULE_FILE, NameRewriter, Rules  # noqa: E402
 from short_names import audit_short_names, load_review, path_versions, rule_indexes  # noqa: E402
 
 REVIEWED_CREDENTIALS = Path(__file__).with_name("reviewed-gitleaks-hmac.json")
-LEGACY_MANIFEST = "private-name-hmac-sha256-v1.txt"
+MANIFEST = "inventory.txt"
 LEGACY_REVIEWED_PATH = b"scripts/public_history/reviewed-gitleaks.json"
 Q6_TOOL = "scripts/refresh_private_name_hashes.py"
 EXCLUDED_ROOTS = (b"docs/measurements/", b"spec/")
@@ -69,13 +70,6 @@ def q6_tool(private_repo: Path, q6_ref: str, scratch: Path) -> ModuleType:
     sys.modules[tool.__name__] = tool
     exec(compile(source, str(scratch / "inventory.py"), "exec"), vars(tool))
     return tool
-
-
-def source_manifest(source: Path, head: str) -> bytes:
-    for path in (MANIFEST, LEGACY_MANIFEST):
-        if git(source, "ls-tree", "-z", head, "--", path):
-            return git(source, "show", f"{head}:{path}")
-    raise BoundaryError("Source HEAD has no HMAC inventory.")
 
 
 def replacement_rules(
@@ -324,7 +318,7 @@ def run(args: argparse.Namespace, scratch: Path, report: dict[str, object]) -> b
     report["stage"] = "mirror"
     local_clone(source, mirror)
     report["stage"] = "replacement rules"
-    initial_rules = replacement_rules(args, scratch, source_manifest(source, baseline))
+    initial_rules = replacement_rules(args, scratch, read_private_file(INVENTORY_FILE))
     short_rules = review["rules"]
     scoped_paths = {rule["path"] for rule in short_rules if rule["path"] != "*"}
     initial_rules["short_rules"] = short_rules
@@ -442,10 +436,12 @@ def main() -> int:
         "--output", type=Path, help="new local mirror path, retained only after passing"
     )
     parser.add_argument(
-        "--print-inventory", action="store_true", help="emit the extended HMAC inventory only"
+        "--write-inventory",
+        type=Path,
+        help="write only the extended HMAC inventory to a new 0600 file outside Git",
     )
     args = parser.parse_args()
-    if not args.print_inventory and not (
+    if not args.write_inventory and not (
         args.source and args.q1_base and args.q1_head and args.short_name_review
     ):
         parser.error(
@@ -457,6 +453,10 @@ def main() -> int:
         args.output = args.output.resolve()
         if args.output.exists() or within_git(args.output):
             parser.error("output must be a new path outside any Git repository")
+    if args.write_inventory is not None:
+        args.write_inventory = args.write_inventory.absolute()
+        if args.write_inventory.exists() or within_git(args.write_inventory):
+            parser.error("inventory must be a new path outside any Git repository")
 
     started = time.monotonic()
     report: dict[str, object] = {"stage": "inputs"}
@@ -465,9 +465,13 @@ def main() -> int:
             scratch = Path(directory).resolve()
             if within_git(scratch):
                 raise BoundaryError("Set TMPDIR to a directory outside Git repositories.")
-            if args.print_inventory:
+            if args.write_inventory:
                 replacement_rules(args, scratch)
-                sys.stdout.buffer.write((scratch / MANIFEST).read_bytes())
+                descriptor = os.open(
+                    args.write_inventory, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+                )
+                with os.fdopen(descriptor, "wb") as stream:
+                    stream.write((scratch / MANIFEST).read_bytes())
                 return 0
             passed = run(args, scratch, report)
     except (
@@ -481,7 +485,7 @@ def main() -> int:
     ):
         passed = False
         report["error"] = "stage did not complete"
-    if args.print_inventory:
+    if args.write_inventory:
         print("Could not generate the HMAC inventory.", file=sys.stderr)
         return 1
     report.update(passed=passed, seconds=round(time.monotonic() - started, 2))

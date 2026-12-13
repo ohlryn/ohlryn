@@ -43,13 +43,22 @@ def boundary(tmp_path):
     key.chmod(0o600)
     digest = hmac.new(KEY, b"name\0" + CANARY.encode(), hashlib.sha256).hexdigest()
     params = hmac.new(KEY, b'params\0{"alpha":1,"beta":2}', hashlib.sha256).hexdigest()
-    inventory = repo / "private-name-hmac-sha256-v2.txt"
+    inventory = tmp_path / "inventory.txt"
     compact = CANARY.replace("_", "").replace("-", "")
     folded = hmac.digest(KEY, b"name-folded\0" + compact.encode(), "sha256").hex()
     inventory.write_text("\n".join(sorted([digest, params, f"name-folded {folded}"])) + "\n")
+    exceptions = tmp_path / "exceptions.json"
+    exceptions.write_text("[]")
+    for private in (inventory, exceptions):
+        private.chmod(0o600)
     git(repo, "add", ".")
     git(repo, "commit", "-m", "base")
-    env = {**os.environ, "OHLRYN_PRIVATE_NAME_KEY_FILE": str(key)}
+    env = {
+        **os.environ,
+        "OHLRYN_PRIVATE_NAME_KEY_FILE": str(key),
+        "OHLRYN_PRIVATE_NAME_INVENTORY_FILE": str(inventory),
+        "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE": str(exceptions),
+    }
     env.pop("OHLRYN_PRIVATE_NAME_HMAC_KEY", None)
     env.pop("OHLRYN_PR_BODY_FILE", None)
     return repo, env, digest
@@ -88,7 +97,7 @@ def test_pre_push_blocks_proposed_commit(boundary, content, reason):
 def test_artifact_checks_paths_configs_and_content_exceptions(boundary):
     repo, env, digest = boundary
     wheel = repo / "sample.whl"
-    exceptions = repo / "private-name-hmac-exceptions-v1.json"
+    exceptions = Path(env["OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE"])
     compact = CANARY.replace("_", "").replace("-", "")
     folded = hmac.digest(KEY, b"name-folded\0" + compact.encode(), "sha256").hex()
     exceptions.write_text(
@@ -162,7 +171,7 @@ def test_outgoing_messages_and_pr_body_are_checked(boundary):
 
 def test_plain_inventory_cannot_disable_folded_name_checks(boundary):
     repo, env, _ = boundary
-    inventory = repo / "private-name-hmac-sha256-v2.txt"
+    inventory = Path(env["OHLRYN_PRIVATE_NAME_INVENTORY_FILE"])
     lines = [line for line in inventory.read_text().splitlines() if " " not in line]
     inventory.write_text("\n".join(lines) + "\n")
     result = subprocess.run(
@@ -188,7 +197,7 @@ def test_history_overlap_is_limited_to_the_reviewed_path_blob_and_domain(boundar
     digest = hmac.digest(KEY, b"name-folded\0" + compact.encode(), "sha256").hex()
     blob = git(repo, "rev-parse", "HEAD:old-example.txt")
     blob_hmac = hmac.digest(KEY, b"history-blob\0" + blob.encode(), "sha256").hex()
-    (repo / "private-name-hmac-exceptions-v1.json").write_text(
+    Path(env["OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE"]).write_text(
         json.dumps(
             [
                 {
@@ -231,3 +240,36 @@ def test_history_overlap_is_limited_to_the_reviewed_path_blob_and_domain(boundar
     result = check("HEAD")
     assert result.returncode == 1
     assert "history 'different.txt': private-name" in result.stderr
+
+
+def check_tree(repo, env):
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts/check_public_boundary.py"), "--tree", "HEAD"],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_private_lists_come_from_files_outside_git(boundary):
+    repo, env, _ = boundary
+    assert check_tree(repo, env).returncode == 0
+
+    for variable in (
+        "OHLRYN_PRIVATE_NAME_KEY_FILE",
+        "OHLRYN_PRIVATE_NAME_INVENTORY_FILE",
+        "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE",
+    ):
+        missing = {name: value for name, value in env.items() if name != variable}
+        result = check_tree(repo, missing)
+        assert result.returncode == 1
+        assert variable in result.stderr
+
+    for variable in ("OHLRYN_PRIVATE_NAME_INVENTORY_FILE", "OHLRYN_PRIVATE_NAME_EXCEPTIONS_FILE"):
+        tracked = repo / Path(env[variable]).name
+        copyfile(env[variable], tracked)
+        tracked.chmod(0o600)
+        result = check_tree(repo, {**env, variable: str(tracked)})
+        assert result.returncode == 1
+        assert f"Keep {variable} outside Git repositories." in result.stderr

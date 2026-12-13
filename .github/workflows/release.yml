@@ -35,6 +35,10 @@ jobs:
             exit 1
           fi
       - uses: ./.github/actions/install-gitleaks
+      - uses: ./.github/actions/private-name-lists
+        with:
+          inventory: ${{ secrets.OHLRYN_PRIVATE_NAME_INVENTORY }}
+          exceptions: ${{ secrets.OHLRYN_PRIVATE_NAME_EXCEPTIONS }}
       - name: Scan sdist and wheel before uploading
         env:
           OHLRYN_PRIVATE_NAME_HMAC_KEY: ${{ secrets.OHLRYN_PRIVATE_NAME_HMAC_KEY }}
