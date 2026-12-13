@@ -1,6 +1,7 @@
 import math
 import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 
@@ -111,6 +112,7 @@ class Run:
         *,
         store=None,
         repository=None,
+        execution_policy=None,
         strategy_type=None,
     ):
         self.strategy_type = strategy_type
@@ -124,6 +126,7 @@ class Run:
             self.venue,
             repository or MemoryRepository(),
             LedgerFedSink(self.ledger, MemoryEventSink(), {"portfolio": 1}),
+            policy=execution_policy,
             clock=self.clock,
         )
         self.commands = []
@@ -236,6 +239,63 @@ async def test_partial_dispatch_restart_submits_only_saved_unsent_identities():
         c.intent.client_order_id for c in commands[2:]
     ]
     assert len(run.venue.orders) == 10
+
+
+async def test_market_close_keeps_its_planned_price_through_restarts_and_partial_fills(tmp_path):
+    from ohlryn.application.live.persistence import FileExecutionRepository
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import ExecutionPolicy, OrderStatus
+    from ohlryn.server.console.stats import trade_order
+
+    pair = "OLD/USDT:USDT"
+    venue = PortfolioVenue(defer_fills=True)
+    path = tmp_path / "trades.db"
+    repository = FileExecutionRepository(tmp_path / "orders.json")
+    policy = ExecutionPolicy(defer_market_partial_fills=False)
+    with closing(SqliteTradeStore(path)) as store:
+        original = Run(venue, store=store, repository=repository)
+        await original.seed(pair, 2)
+        await original.start()
+        (planned,) = await original.driver.on_candle_close(original.context())
+
+    venue.price_override = 101
+    with closing(SqliteTradeStore(path)) as store:
+        resumed = Run(venue, store=store, repository=repository, execution_policy=policy)
+        await resumed.ledger.restore()
+        await resumed.start()
+        await resumed.tick()
+        assert resumed.commands == [planned.intent]
+        order = venue.orders[planned.intent.client_order_id]
+        partial = replace(order, status=OrderStatus.PARTIALLY_FILLED, exec_qty=0.5, exec_quote=49.5)
+        venue.orders[order.client_order_id] = partial
+        venue._apply_fill(pair, OrderSide.SELL, 0.5, 99)
+        await resumed.coordinator.on_exchange_update(partial)
+
+    with closing(SqliteTradeStore(path)) as store:
+        restarted = Run(venue, store=store, repository=repository, execution_policy=policy)
+        await restarted.ledger.restore()
+        await restarted.coordinator.recover([partial])
+        await restarted.start()
+        for status, cumulative, quote, quantity, price in (
+            (OrderStatus.PARTIALLY_FILLED, 1, 99.5, 0.5, 100),
+            (OrderStatus.FILLED, 2, 200.5, 1, 101),
+        ):
+            venue._apply_fill(pair, OrderSide.SELL, quantity, price)
+            await restarted.coordinator.on_exchange_update(
+                replace(order, status=status, exec_qty=cumulative, exec_quote=quote)
+            )
+        (trade,) = await store.get_trades(pair=pair)
+
+    assert trade.pnl == pytest.approx(0.5)
+    legacy, *fills = [trade_order(fill, costs_known=True) for fill in trade.orders]
+    assert legacy["slippage_availability"] == "unavailable"
+    assert legacy["slippage_pct"] is None
+    assert [fill["client_order_id"] for fill in fills] == [order.client_order_id] * 3
+    assert [fill["reference_price"] for fill in fills] == [100, 100, 100]
+    assert [fill["price"] for fill in fills] == [99, 100, 101]
+    assert [fill["amount"] for fill in fills] == [0.5, 0.5, 1]
+    assert [fill["slippage_availability"] for fill in fills] == ["available"] * 3
+    assert [fill["slippage_pct"] for fill in fills] == pytest.approx([1, 0, -1])
 
 
 @pytest.mark.parametrize("reflected", [False, True])
@@ -1880,8 +1940,8 @@ async def test_a_venue_taking_market_orders_is_still_sent_them():
         await run.tick()
 
     assert run.driver._portfolio.state["status"] == "COMPLETE"
-    assert {(c.order_type, c.price, c.timeout) for c in run.commands} == {
-        (OrderType.MARKET, None, None)
+    assert {(c.order_type, c.price, c.timeout, c.reference_price) for c in run.commands} == {
+        (OrderType.MARKET, None, None, 100)
     }
 
 
