@@ -1102,12 +1102,13 @@ class PortfolioRebalancer:
             price = float(await context.market.get_current_price(pair))
             leverage = self.leverage_for(pair)
             order_side = OrderSide.BUY if (side is PositionSide.LONG) == adding else OrderSide.SELL
-            quoting: dict[str, Any] = {}
             if session is not None:
-                quoting = self._quote(context, pair, order_side, session)
-                quoting["price"] = self._limit_price(
-                    context, pair, order_side, price, quoting["offset_bps"]
+                order_terms = self._quote(context, pair, order_side, session)
+                order_terms["price"] = self._limit_price(
+                    context, pair, order_side, price, order_terms["offset_bps"]
                 )
+            else:
+                order_terms = {"reference_price": price}
             if adding:
                 price = self._cost_price(context, pair, side, price)
                 amount = min(
@@ -1143,7 +1144,7 @@ class PortfolioRebalancer:
                     "status": "planned",
                     "reserved_margin": float(margin),
                     "filled_quantity": 0.0,
-                    **quoting,
+                    **order_terms,
                 }
             )
         if not entries:
@@ -1800,6 +1801,7 @@ class PortfolioRebalancer:
             },
             order_type=OrderType.LIMIT if limit else OrderType.MARKET,
             price=pending["price"] if limit else None,
+            reference_price=pending.get("reference_price"),
             timeout=timedelta(seconds=pending["timeout_seconds"]) if limit else None,
             tag="portfolio_rebalance",
         )
