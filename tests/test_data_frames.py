@@ -108,3 +108,24 @@ def test_strategy_frame_validation_uses_copy_on_write_snapshot() -> None:
     validated.loc[:, "close"] = 101
     assert validated["close"].tolist() == [101, 101]
     assert frame["close"].tolist() == [105, 105]
+
+
+def test_dates_outside_the_numpy_datetime_fast_path_are_parsed_as_before() -> None:
+    import pandas as pd
+    import pytest
+
+    from ohlryn.backtest.engine.data import _canonical_strategy_frame
+    from ohlryn.data.frames import parse_dates
+
+    arrow = pd.Series(
+        pd.date_range("2026-01-01", periods=2, freq="1h", tz="UTC").as_unit("us")
+    ).astype("timestamp[us, tz=UTC][pyarrow]")
+    assert parse_dates(arrow).dtype == pd.to_datetime(arrow).dtype
+    assert str(parse_dates(arrow).dtype) == "datetime64[us, UTC]"
+
+    duplicated = pd.DataFrame(
+        [[arrow[0], arrow[0], 1.0, 1.0, 1.0, 1.0, 1.0]],
+        columns=["date", "date", "open", "high", "low", "close", "volume"],
+    )
+    with pytest.raises(ValueError, match="duplicate keys"):
+        _canonical_strategy_frame(duplicated)

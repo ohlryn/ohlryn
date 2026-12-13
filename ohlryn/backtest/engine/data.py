@@ -50,6 +50,7 @@ from ohlryn.data.equity_store import (
     load_adjusted_bars,
     load_dividend_history,
 )
+from ohlryn.data.frames import parse_dates
 from ohlryn.data.signal_inputs import SignalData, StoredSignalCandles, signal_data_sources
 from ohlryn.signal_inputs import SignalCandles
 from ohlryn.strategy import StrategyDataView
@@ -116,7 +117,7 @@ def _canonical_strategy_frame(frame: pd.DataFrame) -> pd.DataFrame:
         if not isinstance(result.index, pd.DatetimeIndex):
             raise ValueError("strategy candle view requires a date column")
         result["date"] = result.index
-    dates = pd.to_datetime(result["date"])
+    dates = parse_dates(result["date"])
     if dates.dt.tz is None:
         dates = dates.dt.tz_localize("UTC")
     else:
@@ -439,6 +440,90 @@ def has_candle_file(
     ).is_file()
 
 
+def _pair_date_bounds(
+    pair: str,
+    timeframe: str,
+    *,
+    data_dir: Path,
+    exchange: str,
+    market_type: MarketType,
+    sources: DataSources | None,
+    need_start: bool,
+    need_end: bool,
+) -> tuple[datetime, datetime] | None:
+    """One pair's first and last candle instant from a single read, or None if none.
+
+    A crypto series' last instant is read as the run will load it, its settled
+    tail trimmed; the trim never removes the first candle, so both bounds come
+    from the one trimmed frame.
+    """
+    if sources is not None and market_type is MarketType.STOCK:
+        return bar_date_bounds(data_dir, exchange, pair, timeframe, sources)
+    file_path = prefer_parquet(
+        resolve_data_file(
+            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
+        )
+    )
+    if not file_path.exists():
+        if need_start:
+            logger.warning("Data file not found for start-date check: %s", file_path)
+        return None
+    df = (
+        trim_settled_tail(read_table(file_path, columns=_TRIM_COLUMNS))
+        if need_end and market_type is MarketType.CRYPTO
+        else _read_date_column(file_path)
+    )
+    if df.empty:
+        return None
+    dates = df["date"]
+    return dates.iloc[0].to_pydatetime(), dates.iloc[-1].to_pydatetime()
+
+
+def get_data_bounds(
+    pairs: list[str],
+    timeframe: str,
+    *,
+    data_dir: Path,
+    exchange: str,
+    market_type: MarketType | str,
+    need_start: bool = True,
+    need_end: bool = True,
+    delisted_after: timedelta | None = None,
+    sources: DataSources | None = None,
+) -> tuple[datetime | None, datetime | None]:
+    """``get_data_start_date`` and ``get_data_end_date`` from one read per pair.
+
+    A bound not asked for is answered None and costs nothing it alone needs:
+    the start alone reads only the date column, as the start always has.
+    """
+    market = MarketType(market_type)
+    firsts: list[datetime] = []
+    last_dates: list[datetime] = []
+    for pair in pairs:
+        bounds = _pair_date_bounds(
+            pair,
+            timeframe,
+            data_dir=data_dir,
+            exchange=exchange,
+            market_type=market,
+            sources=sources,
+            need_start=need_start,
+            need_end=need_end,
+        )
+        if bounds is None:
+            continue
+        firsts.append(bounds[0])
+        last_dates.append(bounds[1])
+
+    start = min(firsts) if need_start and firsts else None
+    if not need_end or not last_dates:
+        return start, None
+    if delisted_after is not None:
+        listed_since = max(last_dates) - delisted_after
+        last_dates = [last for last in last_dates if last >= listed_since]
+    return start, min(last_dates)
+
+
 def get_data_start_date(
     pairs: list[str],
     timeframe: str,
@@ -452,32 +537,16 @@ def get_data_start_date(
 
     This is the outer bound of a run: no pair has data before it.
     """
-    earliest_start: datetime | None = None
-    for pair in pairs:
-        if sources is not None and MarketType(market_type) is MarketType.STOCK:
-            bounds = bar_date_bounds(data_dir, exchange, pair, timeframe, sources)
-            if bounds is not None and (earliest_start is None or bounds[0] < earliest_start):
-                earliest_start = bounds[0]
-            continue
-        file_path = prefer_parquet(
-            resolve_data_file(
-                pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
-            )
-        )
-
-        if not file_path.exists():
-            logger.warning("Data file not found for start-date check: %s", file_path)
-            continue
-
-        df = _read_date_column(file_path)
-        if df.empty:
-            continue
-
-        first_date = df["date"].iloc[0].to_pydatetime()
-        if earliest_start is None or first_date < earliest_start:
-            earliest_start = first_date
-
-    return earliest_start
+    start, _ = get_data_bounds(
+        pairs,
+        timeframe,
+        data_dir=data_dir,
+        exchange=exchange,
+        market_type=market_type,
+        need_end=False,
+        sources=sources,
+    )
+    return start
 
 
 def get_data_end_date(
@@ -506,39 +575,17 @@ def get_data_end_date(
     A crypto series is read as the run will load it, its settled tail trimmed,
     so a contract quoted flat after settlement stops where it stopped trading.
     """
-    crypto = MarketType(market_type) is MarketType.CRYPTO
-    last_dates: list[datetime] = []
-    for pair in pairs:
-        if sources is not None and MarketType(market_type) is MarketType.STOCK:
-            bounds = bar_date_bounds(data_dir, exchange, pair, timeframe, sources)
-            if bounds is not None:
-                last_dates.append(bounds[1])
-            continue
-        file_path = prefer_parquet(
-            resolve_data_file(
-                pair, timeframe, data_dir=data_dir, exchange=exchange, market_type=market_type
-            )
-        )
-
-        if not file_path.exists():
-            continue
-
-        df = (
-            trim_settled_tail(read_table(file_path, columns=_TRIM_COLUMNS))
-            if crypto
-            else _read_date_column(file_path)
-        )
-        if df.empty:
-            continue
-
-        last_dates.append(df["date"].iloc[-1].to_pydatetime())
-
-    if not last_dates:
-        return None
-    if delisted_after is not None:
-        listed_since = max(last_dates) - delisted_after
-        last_dates = [last for last in last_dates if last >= listed_since]
-    return min(last_dates)
+    _, end = get_data_bounds(
+        pairs,
+        timeframe,
+        data_dir=data_dir,
+        exchange=exchange,
+        market_type=market_type,
+        need_start=False,
+        delisted_after=delisted_after,
+        sources=sources,
+    )
+    return end
 
 
 def load_eod_adjustment_factors(data_dir: Path, exchange: str, pair: str) -> pd.DataFrame | None:
@@ -1435,6 +1482,7 @@ __all__ = [
     "load_stock_data",
     "load_eod_adjustment_factors",
     "apply_adjustment_factors",
+    "get_data_bounds",
     "get_data_end_date",
     "get_data_start_date",
     "normalize_ohlcv_dates_for_calendar",

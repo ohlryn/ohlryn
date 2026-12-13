@@ -40,6 +40,7 @@ from ohlryn._validation import (
     require_positive_timeframe,
     require_utc_datetime,
 )
+from ohlryn.data.frames import parse_dates
 from ohlryn.data.timeframes import format_timeframe
 
 MARKET_SERIES_VALUE_COLUMNS: Mapping[str, tuple[str, ...]] = {
@@ -111,7 +112,7 @@ def validate_market_series_frame(
 
     result = frame.copy(deep=False)
     try:
-        dates = pd.to_datetime(result["date"])
+        dates = parse_dates(result["date"])
     except (TypeError, ValueError) as exc:
         raise SpecValidationError("market series date must contain UTC timestamps") from exc
     if dates.isna().any():

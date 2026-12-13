@@ -1142,6 +1142,31 @@ def test_a_stated_start_governs_even_without_a_stated_end(workspace: Path) -> No
     assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T05:00", tz="UTC")
 
 
+def test_a_stated_end_governs_even_without_a_stated_start(workspace: Path) -> None:
+    document = _spec_document()
+    document["data"]["end"] = "2026-01-01T03:00:00Z"
+
+    engine = _build(workspace, document)
+
+    assert engine.start_date == pd.Timestamp("2026-01-01", tz="UTC").to_pydatetime()
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-01T03:00", tz="UTC")
+
+
+@pytest.mark.parametrize("stated", ["start", "end"])
+def test_a_half_stated_window_with_no_candle_file_says_so(workspace: Path, stated: str) -> None:
+    # Reading only the open bound must still notice there is nothing to read.
+    document = _spec_document()
+    document["data"][stated] = "2026-01-01T03:00:00Z"
+    (workspace / "elsewhere" / "example-venue").mkdir(parents=True)
+
+    with pytest.raises(EngineAssemblyError, match="window"):
+        build_engine(
+            load_backtest_spec(json.dumps(document)),
+            config_root=workspace,
+            data_dir=workspace / "elsewhere",
+        )
+
+
 def test_the_history_a_strategy_reads_sets_the_warmup_a_late_start_loads(
     workspace: Path,
 ) -> None:
