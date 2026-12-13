@@ -189,18 +189,28 @@ def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) ->
 
     reader = None if data_directory is None else StoredSignalCandles(data_directory)
     for declared in shared.requirements.signal_inputs:
-        yield (
-            f"  signal candles {declared.exchange}/{declared.source} {declared.timeframe} "
-            f"on {declared.calendar} sessions, {declared.delivery}: "
-            f"{', '.join(declared.symbols)} (read, never traded)"
-        )
+        if declared.market_type:
+            yield (
+                f"  signal {declared.id}: {declared.exchange} {declared.market_type} "
+                f"{declared.symbols[0]} {declared.timeframe}, "
+                f"{declared.required_history_bars} closed bars"
+            )
+        else:
+            yield (
+                f"  signal candles {declared.exchange}/{declared.source} {declared.timeframe} "
+                f"on {declared.calendar} sessions, {declared.delivery}: "
+                f"{', '.join(declared.symbols)} (read, never traded)"
+            )
         if reader is None:
             continue
         newest: dict[str, list[str]] = {}
         for symbol in declared.symbols:
             try:
                 frame = reader.read(declared, symbol)
-                stated = frame.index[-1].date().isoformat() if len(frame) else "none"
+                if declared.market_type:
+                    stated = frame.index[-1].isoformat() if len(frame) else "none"
+                else:
+                    stated = frame.index[-1].date().isoformat() if len(frame) else "none"
             except SignalInputUnavailable as exc:
                 stated = f"unreadable ({exc})"
             newest.setdefault(stated, []).append(symbol)

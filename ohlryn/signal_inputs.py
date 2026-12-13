@@ -14,6 +14,7 @@ of the exchange-traded funds it tracks. Each signal input says three things:
   name a ``data.exchange`` gives) and, for a stock market, the source whose
   layer is the main one (``source``, the vendor name the store files it under).
 
+A named spot or futures input reads one pair on its own UTC clock.
 Only the declaration lives here, so every mode reads it with the one parser
 without importing the numeric stack. Reading, session alignment and the
 freshness rule are in :mod:`ohlryn.data.signal_inputs`.
@@ -55,9 +56,26 @@ class SignalCandles:
     symbols: tuple[str, ...]
     delivery: str = CLOSED
 
+    id: str | None = None
+    market_type: str | None = None
+    required_history_bars: int = 1
+
+    @property
+    def keys(self) -> tuple[str, ...]:
+        return (self.id,) if self.id else self.symbols
+
     def to_payload(self) -> dict[str, Any]:
         """The declaration as a strategy config spells it."""
 
+        if self.market_type:
+            return {
+                "id": self.id,
+                "exchange": self.exchange,
+                "market_type": self.market_type,
+                "symbol": self.symbols[0],
+                "timeframe": self.timeframe,
+                "required_history_bars": self.required_history_bars,
+            }
         return {
             "kind": CANDLES,
             "exchange": self.exchange,
@@ -79,7 +97,7 @@ def parse_signal_inputs(value: object, *, label: str = "strategy") -> tuple[Sign
         parsed.append(_signal_input(entry, f"{label} signal_inputs[{position}]"))
     owners: dict[str, int] = {}
     for position, declared in enumerate(parsed):
-        for symbol in declared.symbols:
+        for symbol in declared.keys:
             if symbol in owners:
                 raise ValueError(
                     f"{label} signal_inputs declares {symbol} in both entry {owners[symbol]} "
@@ -92,6 +110,8 @@ def parse_signal_inputs(value: object, *, label: str = "strategy") -> tuple[Sign
 def _signal_input(entry: object, label: str) -> SignalCandles:
     if not isinstance(entry, Mapping):
         raise ValueError(f"{label} must be an object")
+    if "market_type" in entry:
+        return _market_input(entry, label)
     kind = entry.get("kind")
     if kind == SERIES:
         raise ValueError(
@@ -156,10 +176,40 @@ def _signal_input(entry: object, label: str) -> SignalCandles:
     )
 
 
+def _market_input(entry: Mapping, label: str) -> SignalCandles:
+    fields = {"id", "exchange", "market_type", "symbol", "timeframe", "required_history_bars"}
+    if set(entry) != fields:
+        raise ValueError(f"{label} market candle fields must be {sorted(fields)}")
+    name, venue, market = entry["id"], entry["exchange"], entry["market_type"]
+    symbol, tf, count = entry["symbol"], entry["timeframe"], entry["required_history_bars"]
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]*", name):
+        raise ValueError(f"{label} invalid signal id")
+    if venue not in ("binance", "bybit") or market not in ("spot", "futures"):
+        raise ValueError(f"{label} expected binance or bybit and spot or futures")
+    pattern = r"[A-Z0-9]+/" + (r"(USDT|USDC):\1" if market == "futures" else r"[A-Z0-9]+")
+    if not isinstance(symbol, str) or not re.fullmatch(pattern, symbol):
+        raise ValueError(f"{label} invalid {market} symbol {symbol!r}")
+    frames = ("1m", "3m", "5m", "15m", "30m", "1h", "2h", "4h", "6h", "12h", "1d")
+    if tf not in frames and not (venue == "binance" and tf == "8h"):
+        raise ValueError(f"{label} unsupported {venue} signal timeframe {tf!r}")
+    if type(count) is not int or count < 1:
+        raise ValueError(f"{label} required_history_bars must be a positive integer")
+    return SignalCandles(
+        venue,
+        venue,
+        tf,
+        "always_open",
+        (symbol,),
+        id=name,
+        market_type=market,
+        required_history_bars=count,
+    )
+
+
 def signal_symbols(inputs: tuple[SignalCandles, ...]) -> frozenset[str]:
     """Every symbol the declarations read."""
 
-    return frozenset(symbol for declared in inputs for symbol in declared.symbols)
+    return frozenset(symbol for declared in inputs for symbol in declared.keys)
 
 
 __all__ = [

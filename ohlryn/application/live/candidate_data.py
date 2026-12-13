@@ -141,6 +141,7 @@ def _signal_files(document: dict, data_dir: Path) -> set[Path]:
         inputs
         for entry in document["strategies"]
         for inputs in strategy_data_requirements(entry).signal_inputs
+        if not inputs.market_type
     ]
     if not declared:
         # Imported only when there is something to read: this preparation runs
@@ -332,6 +333,7 @@ def _prepare_candidate_data(
     # Whether a host acquires this candidate's candles and funding itself,
     # whatever this run was asked to do: the local check never downloads.
     host_acquires = market_type == "crypto" and venue in {"binance", "bybit"}
+    acquire_signals = acquire
     acquire = acquire and host_acquires
     sources = None
     if market_type == "stock" and "sources" in spec.data:
@@ -596,6 +598,34 @@ def _prepare_candidate_data(
     # dividend ledgers, signal inputs -- it reads from a store a keyed refresh
     # keeps, and a host the bot has never run on has none of it yet.
     acquired = set(paths) if host_acquires else set()
+    # Public market signals have their own venue, even for a stock bot.
+    histories: dict[tuple[str, str, str], int] = {}
+    for entry in document["strategies"]:
+        for signal in strategy_data_requirements(entry).signal_inputs:
+            if signal.market_type:
+                key = signal.exchange, signal.symbols[0], signal.timeframe
+                histories[key] = max(histories.get(key, 0), signal.required_history_bars)
+    for (exchange, pair, timeframe), bars in sorted(histories.items()):
+        path = resolve_data_file(
+            pair, timeframe, data_dir=data_dir, exchange=exchange, market_type="crypto"
+        )
+        if acquire_signals and (path not in acquired or "start" in spec.data):
+            result = ensure_candle_coverage(
+                pair,
+                timeframe,
+                data_dir=data_dir,
+                venue=exchange,
+                as_of=end,
+                start=start - _timeframe_step(timeframe) * bars if "start" in spec.data else start,
+            )
+            if not result.complete or len(result.frame) < bars:
+                raise ValueError(
+                    f"candidate signal input incomplete: {exchange} {pair} {timeframe}"
+                )
+        if not path.is_file():
+            raise ValueError(f"candidate signal input data missing: {exchange} {pair} {timeframe}")
+        acquired.add(path)
+        paths.add(path)
     paths.update(_declared_inputs(document, data_dir=data_dir, venue=venue, sources=sources))
     signal_files = _signal_files(document, data_dir)
     if signal_files:

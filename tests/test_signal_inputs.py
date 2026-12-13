@@ -741,3 +741,124 @@ def test_a_signal_symbol_data_sources_never_reads_needs_no_agreement() -> None:
     document = _stock_reading({**massive, "symbols": {"SPY": {"bars": "massive"}}})
     document["data"]["exchange"] = "example-venue"
     load_backtest_spec(json.dumps(document))
+
+
+def _market_signal(**changes: Any) -> dict[str, Any]:
+    return dict(
+        {
+            "id": "cash",
+            "exchange": "bybit",
+            "market_type": "spot",
+            "symbol": "EXAMPLE/USDT",
+            "timeframe": "15m",
+            "required_history_bars": 2,
+        },
+        **changes,
+    )
+
+
+def test_market_inputs_are_read_by_id_on_their_own_closed_grid(tmp_path: Path) -> None:
+    from ohlryn.acquisition.store import resolve_candle_destination
+    from ohlryn.application.live.candidate_data import prepare_candidate_data, read_seedable
+
+    signals = [
+        _market_signal(),
+        _market_signal(
+            id="swap", exchange="binance", market_type="futures", symbol="EXAMPLE/USDT:USDT"
+        ),
+    ]
+    inputs = parse_signal_inputs(signals)
+    assert [d.to_payload() for d in inputs] == signals
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps(_document(signal_inputs=signals)))
+    data = tmp_path / "data"
+    snapshot = tmp_path / "snapshot"
+    dates = pd.date_range("2025-01-01", periods=4, freq="15min", tz=UTC)
+    for offset, (venue, pair, tf) in enumerate(
+        [
+            ("example-venue", "EXAMPLE/USDT", "1d"),
+            ("bybit", "EXAMPLE/USDT", "15m"),
+            ("binance", "EXAMPLE/USDT:USDT", "15m"),
+        ]
+    ):
+        path = resolve_candle_destination(pair, tf, data_dir=data, venue=venue)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame = pd.DataFrame(
+            {
+                "date": dates,
+                "open": 10.0,
+                "close": 10.0 + offset,
+                "high": 15.0,
+                "low": 8.0,
+                "volume": 1.0,
+            }
+        )
+        frame.to_feather(path)
+    result = prepare_candidate_data(config, data_dir=data, snapshot_dir=snapshot, acquire=False)
+    assert len(result["files"]) == 3
+    assert len(read_seedable(snapshot)) == 1
+    view = SignalData(inputs, StoredSignalCandles(snapshot), lambda: dates[2].to_pydatetime())
+    visible = view.at(dates[3].to_pydatetime()).candles()
+    assert visible["cash"]["close"].tolist() == [11.0, 11.0]
+    assert visible["swap"]["close"].tolist() == [12.0, 12.0]
+    assert view.aligned_to(frame, "swap", "15m")["close"].isna().tolist() == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    with pytest.raises(SignalInputUnavailable, match="2 consecutive"):
+        view.at(dates[1].to_pydatetime()).candles("swap")
+    frame.drop(index=1).to_feather(path)
+    with pytest.raises(SignalInputUnavailable, match="swap"):
+        SignalData(inputs, StoredSignalCandles(data), lambda: dates[3].to_pydatetime()).candles(
+            "swap"
+        )
+    path.unlink()
+    with pytest.raises(ValueError, match="signal input data missing"):
+        prepare_candidate_data(config, data_dir=data, acquire=False)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": "cash"},
+        {"market_type": "futures"},
+        {"required_history_bars": 0},
+        {"symbol": "../USDT"},
+        {"timeframe": "7m"},
+        {"exchange": "us"},
+    ],
+)
+def test_ambiguous_or_invalid_signal_declarations_fail(change: dict) -> None:
+    with pytest.raises(ValueError):
+        parse_signal_inputs([_market_signal(), _market_signal(**{"id": "other", **change})])
+
+
+def test_market_download_includes_history_even_when_trading_elsewhere(tmp_path):
+    from types import SimpleNamespace
+
+    from ohlryn.acquisition.download_config import config_batches
+
+    config = tmp_path / "run.json"
+    doc = _document(signal_inputs=[_market_signal()])
+    doc["data"]["exchange"] = "binance"
+    config.write_text(json.dumps(doc))
+    args = SimpleNamespace(
+        config=[config],
+        data=tmp_path,
+        start="2025-01-01",
+        end=None,
+        source=None,
+        venue=None,
+        pair=None,
+        timeframe=None,
+        all=False,
+        funding=None,
+    )
+    batches = config_batches(args, policy=None)
+    (batch,) = [b for b in batches if b.source == "bybit"]
+    assert batch.pairs == ("EXAMPLE/USDT",)
+    assert batch.timeframes == ("15m",)
+    assert batch.start == "2024-12-31T23:30:00Z"
+    assert not batch.funding

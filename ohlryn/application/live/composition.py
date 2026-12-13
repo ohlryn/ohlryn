@@ -680,12 +680,7 @@ def _require_store_for_declared_reads(config: LiveRunConfig) -> None:
 
 
 def _signal_reader(config: LiveRunConfig) -> StoredSignalCandles | None:
-    """The run's signal input reader, refusing a declared input nothing has stored.
-
-    A missing file is a declaration naming the wrong market or source, or data
-    never downloaded -- not a refresh running late, which the decision holds
-    for -- so ``live doctor`` and the run refuse it before anything starts.
-    """
+    """Require vendor layers at startup. Exchange candles can recover on refresh."""
 
     declared = [shared for shared in config.strategies if shared.requirements.signal_inputs]
     if not declared:
@@ -693,7 +688,12 @@ def _signal_reader(config: LiveRunConfig) -> StoredSignalCandles | None:
     if config.data_directory is None:
         raise LiveConfigError("signal inputs need a data directory to read them from")
     for shared in declared:
-        missing = missing_signal_bars(config.data_directory, shared.requirements.signal_inputs)
+        # Public market files can be restored by Reference. An unavailable read
+        # must not prevent the running strategy from managing existing trades.
+        missing = missing_signal_bars(
+            config.data_directory,
+            (d for d in shared.requirements.signal_inputs if not d.market_type),
+        )
         if missing:
             raise LiveConfigError(
                 f"strategy {shared.strategy_id!r} declares signal inputs no source layer under "

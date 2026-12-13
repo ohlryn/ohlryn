@@ -203,6 +203,9 @@ def _plan_signal_inputs(
 
     label = f"strategy {strategy.get('id')!r}"
     for declared in requirements.signal_inputs:
+        if declared.market_type:
+            plan.market_strategies += 1
+            continue
         stated = VENDOR_BAR_TIMEFRAMES.get(declared.source)
         for symbol in declared.symbols:
             _require_vendor(label, symbol, declared.source, BARS)

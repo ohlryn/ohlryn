@@ -435,6 +435,14 @@ def _history_fingerprint(
                 data_dir, declared.exchange, segment, symbol, main=declared.source
             )
         ]
+        for signal in signal_inputs:
+            if signal.market_type:
+                path = resolve_candle_destination(
+                    signal.symbols[0], signal.timeframe, data_dir=data_dir, venue=signal.exchange
+                )
+                document["signals"].append(
+                    [signal.id, signal.exchange, signal.timeframe, digest(path)]
+                )
     if sources is not None:
         # Every layer a view is read from: a correction in any of them voids it.
         layered = []
@@ -1087,6 +1095,7 @@ def _refresh_bot(
     funding_download = _acquire_funding if funding is None else funding
     outcomes = {}
     funding_cache: dict[tuple, dict] = {}
+    signal_cache: dict[tuple, tuple[int, str]] = {}
     producer_error = None
     if producers is None:
         try:
@@ -1111,6 +1120,7 @@ def _refresh_bot(
                 producers=producers,
                 producer_error=producer_error,
                 funding_cache=funding_cache,
+                signal_cache=signal_cache,
                 result_sink=result_sink,
             )
         finally:
@@ -1136,6 +1146,7 @@ def _refresh_strategy(
     producers,
     producer_error,
     funding_cache,
+    signal_cache,
     result_sink,
 ) -> bool:
     """Own the complete planning, execution and publication of one strategy."""
@@ -1240,6 +1251,32 @@ def _refresh_strategy(
             if "sources" in native["data"]
             else None
         )
+        public_signals = []
+        for signal in requirements.signal_inputs:
+            if not signal.market_type:
+                continue
+            pair = signal.symbols[0]
+            signal_key = (resolved_data_dir, signal.exchange, pair, signal.timeframe)
+            if signal_key not in signal_cache:
+                observed = ensure_candle_coverage(
+                    pair,
+                    signal.timeframe,
+                    data_dir=resolved_data_dir,
+                    venue=signal.exchange,
+                    as_of=moment,
+                    download=candles if signal.exchange == venue else None,
+                )
+                if not observed.complete or observed.frame.empty:
+                    raise ValueError(f"signal input incomplete: {signal.id} {signal_key[1:]}")
+                signal_cache[signal_key] = (
+                    len(observed.frame),
+                    observed.frame["date"].iloc[-1].isoformat(),
+                )
+                del observed
+            count, last_open = signal_cache[signal_key]
+            if count < signal.required_history_bars:
+                raise ValueError(f"signal input too short: {signal.id} {signal_key[1:]}")
+            public_signals.append({"id": signal.id, "last_open": last_open})
         # Stock symbols the decision reads as signal inputs, each from its own source.
         signal_symbols = sorted(
             {
@@ -1497,6 +1534,8 @@ def _refresh_strategy(
                 }
                 for symbol in signal_symbols
             ]
+        if public_signals:
+            coverage.setdefault("signals", []).extend(public_signals)
         input_fingerprint = _reference_input_fingerprint(coverage, end)
         plan = plan_reference_refresh(
             ReferenceRefreshContext(

@@ -456,9 +456,10 @@ def candle_portfolio_request(
 
         at_through = signal.at(data_through)
         try:
+            frames = {key: d.timeframe for d in signal.inputs for key in d.keys}
             for symbol in sorted(signal.symbols):
                 frame = at_through.visible(symbol)
-                windows.append((f"signal:{symbol}", "1d", frame, len(frame)))
+                windows.append((f"signal:{symbol}", frames[symbol], frame, len(frame)))
         except SignalInputUnavailable as exc:
             raise PortfolioTargetError(f"signal inputs cannot be read: {exc}") from exc
     request = PortfolioRequest(

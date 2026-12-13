@@ -1741,6 +1741,16 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
             # Read, never traded: listed apart from the instruments, each layer
             # its main source reads first.
             for symbol in declared.symbols:
+                if declared.market_type:
+                    from ohlryn.acquisition.store import resolve_candle_destination
+
+                    path = resolve_candle_destination(
+                        symbol, declared.timeframe, data_dir=data_dir, venue=declared.exchange
+                    )
+                    found = path.is_file()
+                    complete = complete and found
+                    print(f"    {'ok' if found else 'MISSING'} signal {declared.id} {path}")
+                    continue
                 layers = layer_files(
                     data_dir, declared.exchange, declared.timeframe, symbol, main=declared.source
                 )

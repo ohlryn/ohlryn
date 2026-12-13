@@ -277,6 +277,31 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 펀드를 추종하는 코인 선물을 그 펀드의 일봉 종가로 리밸런싱할 수 있습니다. 이런
 데이터는 전략에 `signal_inputs`로 선언합니다.
 
+**현물과 선물.** Binance와 Bybit의 마감 봉은 각 입력에 고유한 ID를 지정합니다.
+거래소와 시장이 달라도 같은 설정에 함께 선언할 수 있습니다. 아래 종목은 합성 예시입니다.
+
+```jsonc
+"signal_inputs": [
+  {"id": "cash", "exchange": "bybit", "market_type": "spot",
+   "symbol": "EXAMPLE/USDT", "timeframe": "15m", "required_history_bars": 32},
+  {"id": "swap", "exchange": "binance", "market_type": "futures",
+   "symbol": "EXAMPLE/USDT:USDT", "timeframe": "1h", "required_history_bars": 12}
+]
+```
+
+```python
+bars = self.dp.signal_data.candles(["cash", "swap"])
+last_cash = bars["cash"]["close"].iloc[-1]
+```
+
+인덱스는 UTC 봉 시작 시각입니다. 판단 시각까지 마감된 최근 봉이 선언한 개수만큼 연속되지
+않으면 `SignalInputUnavailable`이 발생합니다. 전체 이력을 한 번에 계산할 때는
+`self.dp.signal_data.aligned_to(frame, "swap", "15m")`으로 각 행의 마감에 맞추세요.
+`download --config`와 서버 참조 갱신이 해당 거래소의 저장소를 채우고 배포 후보는
+입력 파일을 고정합니다. 서버가 갱신하기 전에는 방금 닫힌 봉이 아직 없을 수 있습니다.
+
+**미국 주식.** 세션 기준 일봉은 기존 티커로 조회합니다.
+
 ```jsonc
 "signal_inputs": [
   {"kind": "candles", "exchange": "us", "source": "eodhd", "delivery": "closed",

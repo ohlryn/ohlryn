@@ -50,6 +50,24 @@
       "additionalProperties": false
     },
     "signalInput": {
+      "oneOf": [
+        {"$ref": "#/$defs/sessionSignalInput"},
+        {
+          "type": "object",
+          "required": ["id", "exchange", "market_type", "symbol", "timeframe", "required_history_bars"],
+          "properties": {
+            "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+            "exchange": {"enum": ["binance", "bybit"]},
+            "market_type": {"enum": ["spot", "futures"]},
+            "symbol": {"$ref": "#/$defs/nonBlankString"},
+            "timeframe": {"$ref": "#/$defs/timeframe"},
+            "required_history_bars": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "sessionSignalInput": {
       "$comment": "Data a strategy decides on from a market store other than its venue's: what (kind), how fresh (delivery) and where from (exchange, source). Only closed candles are delivered yet; the engine refuses series and live delivery with a message saying so.",
       "type": "object",
       "required": ["kind", "delivery"],

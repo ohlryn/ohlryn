@@ -35,6 +35,7 @@ from typing import Any, Protocol
 import pandas as pd
 
 from ohlryn._validation import require_utc_datetime
+from ohlryn.acquisition.errors import AcquisitionError
 from ohlryn.calendar import TradingCalendar, get_calendar, session_bounds
 from ohlryn.data.equity_store import (
     BARS,
@@ -166,6 +167,14 @@ class StoredSignalCandles:
     def files(self, declared: SignalCandles, symbol: str) -> list[Path]:
         """Every stored layer file a read of ``symbol`` is built from."""
 
+        if declared.market_type:
+            from ohlryn.acquisition.store import resolve_candle_destination
+
+            return [
+                resolve_candle_destination(
+                    symbol, declared.timeframe, data_dir=self._data_dir, venue=declared.exchange
+                )
+            ]
         sources = signal_data_sources(declared)
         found: list[Path] = []
         for segment, kind in ((declared.timeframe, BARS), (SPLITS, SPLITS), (DIVIDENDS, DIVIDENDS)):
@@ -192,6 +201,21 @@ class StoredSignalCandles:
         held = self._read.get(key)
         if held is not None and held[0] == stamp:
             return held[1]
+        if declared.market_type:
+            from ohlryn.acquisition.store import read_stored_candles
+
+            try:
+                bars = read_stored_candles(files[0])
+            except (AcquisitionError, OSError, ValueError) as exc:
+                raise SignalInputUnavailable(f"{label}: {exc}") from exc
+            step = parse_timeframe(declared.timeframe)
+            index = pd.DatetimeIndex(bars["date"])
+            if bars.empty or not index.equals(index.floor(step)):
+                raise SignalInputUnavailable(f"{label}: missing or misaligned candles")
+            bars["raw_close"] = bars["close"]
+            aligned = bars.set_index("date")
+            self._read[key] = (stamp, aligned)
+            return aligned
         try:
             bars, receipt = load_adjusted_bars(
                 self._data_dir,
@@ -227,7 +251,16 @@ def missing_signal_bars(data_dir: Path, inputs: Iterable[SignalCandles]) -> list
     """The declared symbols no source layer under ``data_dir`` holds bars for."""
 
     missing = []
+    reader = StoredSignalCandles(data_dir)
     for declared in inputs:
+        if declared.market_type:
+            path = reader.files(declared, declared.symbols[0])[0]
+            if not path.is_file():
+                missing.append(
+                    f"{declared.id} ({declared.exchange} "
+                    f"{declared.symbols[0]} {declared.timeframe})"
+                )
+            continue
         main = declared.source
         for symbol in declared.symbols:
             if not layer_files(
@@ -248,6 +281,12 @@ def ending_before(data_dir: Path, inputs: Iterable[SignalCandles], moment: datet
     reader = StoredSignalCandles(data_dir)
     behind = []
     for declared in inputs:
+        if declared.market_type:
+            frame = reader.read(declared, declared.symbols[0])
+            step = parse_timeframe(declared.timeframe)
+            if frame.index[-1] < pd.Timestamp(moment).floor(step) - step:
+                behind.append(f"{declared.id} (latest open {frame.index[-1].isoformat()})")
+            continue
         expected = last_closed_session(get_calendar(declared.calendar), moment)
         for symbol in declared.symbols:
             frame = reader.read(declared, symbol)
@@ -284,7 +323,7 @@ class SignalData:
         self._reader = reader
         self._clock = clock
         self._declared: dict[str, SignalCandles] = {
-            symbol: declared for declared in inputs for symbol in declared.symbols
+            symbol: declared for declared in inputs for symbol in declared.keys
         }
 
     @property
@@ -303,6 +342,8 @@ class SignalData:
         """The same inputs read as of ``moment`` rather than the run's clock."""
 
         fixed = require_utc_datetime(moment, "signal data moment")
+        if any(d.market_type for d in self._inputs):
+            fixed = min(fixed, self._moment())
         return SignalData(self._inputs, self._reader, lambda: fixed)
 
     def candles(self, symbols: str | Iterable[str] | None = None) -> Mapping[str, pd.DataFrame]:
@@ -366,7 +407,14 @@ class SignalData:
         if opens.tz is None:
             raise ValueError("candles to align signal inputs to must carry UTC open times")
         closes = opens.tz_convert(UTC) + parse_timeframe(timeframe)
-        expected = _expected_sessions(get_calendar(declared.calendar), closes)
+        if declared.market_type:
+            step = parse_timeframe(declared.timeframe)
+            expected = closes.floor(step) - step
+            moment = self._moment()
+            if moment != _LATEST:
+                expected = expected.where(closes <= moment, pd.NaT)
+        else:
+            expected = _expected_sessions(get_calendar(declared.calendar), closes)
         aligned = frame.reindex(expected)
         aligned.index = candles.index
         aligned.insert(0, "session", expected)
@@ -396,13 +444,32 @@ class SignalData:
             )
         if self._reader is None:
             raise ValueError("signal inputs need a run with a data directory to read them from")
-        return declared, self._reader.read(declared, symbol)
+        return declared, self._reader.read(
+            declared, declared.symbols[0] if declared.market_type else symbol
+        )
 
     def _visible(self, symbol: str, moment: datetime) -> tuple[pd.DataFrame, str | None]:
         declared, frame = self._read(symbol)
         if moment == _LATEST:
             # A whole-history analysis: every session, as every candle.
             return frame, None
+        if declared.market_type:
+            step = parse_timeframe(declared.timeframe)
+            last = pd.Timestamp(moment).floor(step) - step
+            visible = frame.iloc[: frame.index.searchsorted(last, side="right")]
+            count = declared.required_history_bars
+            first = last - step * (count - 1)
+            if (
+                len(visible) >= count
+                and visible.index[-count] == first
+                and visible.index[-1] == last
+            ):
+                return visible, None
+            return (
+                visible,
+                f"{symbol} needs {count} consecutive {declared.timeframe} bars "
+                f"through {last.isoformat()} from {declared.exchange}",
+            )
         calendar = get_calendar(declared.calendar)
         expected = last_closed_session(calendar, moment)
         stop = int(frame.index.searchsorted(pd.Timestamp(expected, tz=UTC), side="right"))

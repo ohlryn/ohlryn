@@ -6,6 +6,7 @@ prepare inputs before it can build a resolved backtest specification.
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from ohlryn.application.root import resolve_ohlryn_root
 from ohlryn.backtest.spec import _coerce_instrument
 from ohlryn.config import resolve_backtest_document
 from ohlryn.strategy_data import strategy_data_requirements
+from ohlryn.timeframes import parse_timeframe
 
 
 @dataclass(frozen=True)
@@ -94,6 +96,28 @@ def config_batches(
                 declared_source = strategy.get("data", data)
                 if not isinstance(declared_source, dict):
                     raise ValueError("strategy data must be an object")
+                requirements = strategy_data_requirements(strategy)
+                for signal in requirements.signal_inputs:
+                    if signal.market_type:
+                        since = args.start or data.get("start")
+                        if since:
+                            begin = datetime.fromisoformat(since)
+                            since = (
+                                begin
+                                - signal.required_history_bars * parse_timeframe(signal.timeframe)
+                            ).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        batches.append(
+                            DownloadBatch(
+                                signal.exchange,
+                                signal.exchange,
+                                signal.symbols,
+                                (signal.timeframe,),
+                                since or "2017-01-01",
+                                args.end or data.get("end"),
+                                root,
+                                False,
+                            )
+                        )
                 if args.source is None and declared_source.get("exchange") == "us":
                     # A stock strategy's data is the config-data plan's, read from
                     # the equity vendors its data.sources names.
@@ -102,7 +126,6 @@ def config_batches(
                 if source not in {"binance", "bybit", "okx", "hyperliquid"}:
                     raise ValueError(f"data.exchange {source!r} has no candle downloader")
                 venue = args.venue or source
-                requirements = strategy_data_requirements(strategy)
                 timeframes = tuple(args.timeframe or requirements.stored_timeframes)
                 declared = args.pair or strategy.get("instruments", document.get("instruments"))
                 selector = (strategy.get("live") or {}).get("instrument_universe")

@@ -1163,3 +1163,30 @@ def test_a_venue_bot_without_signal_inputs_asks_no_vendor(tmp_path, monkeypatch)
     assert succeeded
     assert asked == []
     assert not stem.with_suffix(".vendor.json").exists()
+
+
+def test_reference_requires_the_signal_venues_own_closed_history(tmp_path, monkeypatch):
+    import pandas as pd
+
+    from ohlryn.acquisition.store import resolve_candle_destination
+
+    pair = "EXAMPLE/USDT"
+    path = resolve_candle_destination(pair, "1h", data_dir=tmp_path / "data", venue="bybit")
+    path.parent.mkdir(parents=True)
+    dates = pd.date_range("2026-09-27T10:00Z", periods=2, freq="1h")
+    pd.DataFrame(
+        {"date": dates, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}
+    ).to_feather(path)
+    signal = {
+        "id": "other",
+        "exchange": "bybit",
+        "market_type": "spot",
+        "symbol": pair,
+        "timeframe": "1h",
+        "required_history_bars": 2,
+    }
+    ok, stem, requested, _ = _refresh_trailing_store(
+        tmp_path, monkeypatch, trading={"BTC/USDT:USDT", "ETH/USDT:USDT"}, signal_inputs=[signal]
+    )
+    assert ok, stem.with_suffix(".failure.json").read_text()
+    assert requested[pair] == _AS_OF

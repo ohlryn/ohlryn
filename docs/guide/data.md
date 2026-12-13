@@ -296,6 +296,32 @@ there. What it decides *on* can come from another market's store: a crypto
 future that tracks a fund can be rebalanced on the fund's daily closes. That
 data is declared on the strategy as `signal_inputs`.
 
+**Spot and futures.** Assign each Binance or Bybit candle input a unique ID.
+A strategy can read both venues and markets together. The example uses a synthetic pair.
+
+```jsonc
+"signal_inputs": [
+  {"id": "cash", "exchange": "bybit", "market_type": "spot",
+   "symbol": "EXAMPLE/USDT", "timeframe": "15m", "required_history_bars": 32},
+  {"id": "swap", "exchange": "binance", "market_type": "futures",
+   "symbol": "EXAMPLE/USDT:USDT", "timeframe": "1h", "required_history_bars": 12}
+]
+```
+
+```python
+bars = self.dp.signal_data.candles(["cash", "swap"])
+last_cash = bars["cash"]["close"].iloc[-1]
+```
+
+The index is the UTC opening time. At decision time, `candles` raises
+`SignalInputUnavailable` if the last `required_history_bars` closed bars are not consecutive.
+For whole-history analysis use `self.dp.signal_data.aligned_to(frame, "swap", "15m")`
+to align each row to its close. Both `download --config` and Reference refresh the
+venue store. A candidate freezes the input files. A newly closed bar may be
+unavailable until the next refresh.
+
+**US stocks.** Session-based daily inputs continue to use tickers.
+
 ```jsonc
 "signal_inputs": [
   {"kind": "candles", "exchange": "us", "source": "eodhd", "delivery": "closed",
