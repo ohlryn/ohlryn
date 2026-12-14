@@ -213,6 +213,7 @@ class StrategyDataView:
         timeframes: tuple[str, ...] | None = None,
         auxiliary: AuxiliaryReads | None = None,
         signal_inputs: tuple[SignalInput, ...] = (),
+        signal_at_limit: Callable[[], datetime | None] | None = None,
         macro_reader: Callable[[str], MacroSeriesFrame] | None = None,
         signal_reader: SignalCandleReader | None = None,
         session_calendars: Mapping[str, TradingCalendar] | None = None,
@@ -230,6 +231,7 @@ class StrategyDataView:
         # read at this view's clock. Declared ones without a reader are refused
         # when read, so a run composed without a data directory says so.
         self._signal_inputs = signal_inputs
+        self._signal_at_limit = signal_at_limit
         self._macro_reader = macro_reader
         self._signal_reader = signal_reader
         self._timeframes = None if timeframes is None else frozenset(timeframes)
@@ -255,6 +257,7 @@ class StrategyDataView:
             self._signal_inputs,
             self._signal_reader,
             self._clock,
+            at_limit=self._signal_at_limit,
             macro_reader=self._macro_reader or self.load_macro_series,
         )
 

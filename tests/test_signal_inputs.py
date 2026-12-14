@@ -664,6 +664,32 @@ async def test_a_candle_strategy_puts_each_session_on_the_candles_that_could_see
     assert pd.isna(by_day["2026-03-03"][1])
 
 
+async def test_backtest_exit_reads_signals_at_the_callback_time(backtest_root: Path) -> None:
+    source = (
+        _CANDLE_STRATEGY.replace(
+            '(rows["spy_close"] > 103).astype(int)', '(rows["spy_close"] == 101).astype(int)'
+        )
+        + """
+
+    async def custom_exit(self, current_time, pair, trade, current_rate):
+        signals = self.dp.signal_data
+        current = signals.at(current_time).candles("SPY")["SPY"]
+        future = signals.at(current_time + timedelta(days=10)).candles("SPY")["SPY"]
+        assert current.index[-1] == future.index[-1]
+        assert signals.candles("SPY")["SPY"]["close"].iloc[-1] == 101.0
+        return current["close"].iloc[-1] == 105.0
+"""
+    )
+    (backtest_root / "workspace/strategies/fund_filter.py").write_text(
+        "from datetime import timedelta\n" + source, encoding="utf-8"
+    )
+    engine = _engine(backtest_root, _document(class_name="FundFilter"))
+
+    trades, _ = await engine.run_async()
+
+    assert trades[0].exit_date == datetime(2026, 3, 3, tzinfo=UTC)
+
+
 def test_a_resumed_backtest_is_held_to_the_signal_inputs_it_started_with(
     backtest_root: Path,
 ) -> None:

@@ -602,7 +602,7 @@ async def prepare_portfolio_target(
 
 
 def _require_current_signal(strategy: IStrategy, request: PortfolioRequest) -> None:
-    """Refuse a new decision unless every signal input holds its expected session.
+    """Refuse a new decision until its candle inputs and named series are available.
 
     The target is held, not decided on yesterday's data: a backtest logs the
     cycle as incomplete and a live run reports it to the operator and asks
@@ -614,7 +614,7 @@ def _require_current_signal(strategy: IStrategy, request: PortfolioRequest) -> N
     from ohlryn.data.signal_inputs import SignalInputUnavailable
 
     signal = strategy_signal_data(strategy)
-    if not signal.symbols:
+    if not signal.inputs:
         return
     try:
         signal.at(request.data_through).require_current()

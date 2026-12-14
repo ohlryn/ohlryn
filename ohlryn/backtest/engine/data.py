@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import weakref
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -1192,6 +1192,8 @@ class StrategyDataProxy:
         macro: tuple[str, ...] = (),
         signal_inputs: tuple[SignalInput, ...] = (),
         session_bars_from: str | None = None,
+        *,
+        signal_at_limit: Callable[[], datetime | None] | None = None,
     ) -> None:
         self._delegate = delegate
         self._source = source
@@ -1222,10 +1224,11 @@ class StrategyDataProxy:
         self._market_time: datetime | None = None
         self._view = StrategyDataView(
             self._reader,
-            clock=lambda: _LATEST_UTC if self._market_time is None else self._market_time,
+            clock=lambda: self._market_time or _LATEST_UTC,
             timeframes=timeframes,
             signal_inputs=signal_inputs,
-            macro_reader=self.load_macro_series,
+            signal_at_limit=signal_at_limit,
+            macro_reader=lambda series_id: self._delegate.load_macro_series(series_id),
             signal_reader=getattr(delegate, "signal_candles", None),
             # A session candle is known at its session's close.
             session_calendars=(

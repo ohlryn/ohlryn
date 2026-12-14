@@ -320,6 +320,7 @@ class SignalData:
         reader: SignalCandleReader | None,
         clock: Callable[[], datetime],
         *,
+        at_limit: Callable[[], datetime | None] | None = None,
         macro_reader: Callable[[str], MacroSeriesFrame] | None = None,
     ) -> None:
         self._series = {item.id: item for item in series_inputs(inputs)}
@@ -327,6 +328,7 @@ class SignalData:
         self._inputs = inputs
         self._reader = reader
         self._clock = clock
+        self._at_limit = at_limit
         self._declared: dict[str, SignalCandles] = {
             symbol: declared for declared in candle_inputs(inputs) for symbol in declared.keys
         }
@@ -347,7 +349,8 @@ class SignalData:
         """The same inputs read as of ``moment`` rather than the run's clock."""
 
         fixed = require_utc_datetime(moment, "signal data moment")
-        fixed = min(fixed, self._moment())
+        limit = self._at_limit() if self._at_limit is not None else None
+        fixed = min(fixed, limit if limit is not None else self._moment())
         return SignalData(
             self._inputs,
             self._reader,
@@ -406,9 +409,11 @@ class SignalData:
         return MappingProxyType(frames)
 
     def require_current(self) -> None:
-        """Refuse unless every declared symbol holds its expected session."""
+        """Require current candles and at least one confirmed release per named series."""
 
         self.candles()
+        for name in self._series:
+            self.series(name)
 
     def visible(self, symbol: str) -> pd.DataFrame:
         """``symbol``'s closed bars by this moment, current or not."""

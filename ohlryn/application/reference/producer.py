@@ -1266,11 +1266,20 @@ def _refresh_strategy(
                     as_of=moment,
                     download=candles if signal.exchange == venue else None,
                 )
-                if not observed.complete or observed.frame.empty:
+                gaps = _source_gaps(observed) if observed.source_answered_gaps else None
+                step = parse_timeframe(signal.timeframe)
+                last_open = pd.Timestamp(moment).floor(step) - step
+                dates = observed.frame["date"]
+                if (
+                    (not observed.complete and gaps is None)
+                    or dates.empty
+                    or dates.iloc[-1] != last_open
+                ):
                     raise ValueError(f"signal input incomplete: {signal.id} {signal_key[1:]}")
+                first_consecutive = max(end for _, end in gaps) + step if gaps else dates.iloc[0]
                 signal_cache[signal_key] = (
-                    len(observed.frame),
-                    observed.frame["date"].iloc[-1].isoformat(),
+                    (last_open - first_consecutive) // step + 1,
+                    last_open.isoformat(),
                 )
                 del observed
             count, last_open = signal_cache[signal_key]

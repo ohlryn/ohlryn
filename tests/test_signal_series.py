@@ -420,7 +420,9 @@ async def test_named_fund_and_rate_reach_the_backtest_and_frozen_candidate(
 
     data = backtest_root / "data"
     path = _mkdir(data / "fred/macro/UNRATE-1mo.parquet")
-    _unrate(["2026-02-27"]).observations.to_parquet(path, index=False)
+    rates = _unrate(["2026-01-06", "2026-02-27"]).observations
+    rates["release_attested"] = [False, True]
+    rates.to_parquet(path, index=False)
     strategy = _MACRO_STRATEGY.replace(
         "type(self)._decided.append(context.data_through)",
         "rate = context.signal_data.series('jobs')\n"
