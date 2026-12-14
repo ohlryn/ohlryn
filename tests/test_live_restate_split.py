@@ -529,6 +529,29 @@ async def test_a_restatement_stored_while_its_command_is_cancelled_still_lands_i
         store.close()
 
 
+def test_a_round_recorded_only_in_its_slot_is_restated_in_the_new_shares() -> None:
+    # The target no longer plans A (sold out), but this round's start of A is recorded.
+    state = {
+        "amounts": {"B": 1.0},
+        "orders": [{"symbol": "A", "status": "filled", "reserved_margin": 5.0}],
+        "slots": {"A": {"held": 4.0, "price": 100.0, "leverage": 1.0, "sized": 0.0}},
+    }
+
+    restated = restated_portfolio_state(state, "A", Fraction(2))
+
+    assert restated is not None
+    assert restated["slots"]["A"] == {
+        "held": 8.0,
+        "price": 50.0,
+        "leverage": 1.0,
+        "sized": 0.0,
+        "restated": True,
+    }
+    # Nothing that orders is touched: the target and the orders stay as they were.
+    assert restated["amounts"] == {"B": 1.0}
+    assert restated["orders"] == state["orders"]
+
+
 def test_never_sent_orders_are_released_with_the_restated_target() -> None:
     state = {
         "amounts": {"A": 3.0},
