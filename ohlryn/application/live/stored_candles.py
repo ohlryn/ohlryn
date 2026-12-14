@@ -35,6 +35,7 @@ from ohlryn.backtest.engine.market import MarketType
 from ohlryn.calendar import TradingCalendar
 from ohlryn.data.candles import CandleFrame
 from ohlryn.data.equity_store import DataSources
+from ohlryn.data.macro import MacroSeries, MacroSeriesFrame
 from ohlryn.data.sources.tabular import (
     NoCandlesOpen,
     load_local_feather_candle_tail,
@@ -461,9 +462,8 @@ class StoreAuxiliaryReads:
             )
         return history
 
-    def macro(self, series_id: str) -> Any:
+    def macro(self, series_id: str) -> MacroSeriesFrame:
         from ohlryn.backtest.engine.data import load_macro_series
-        from ohlryn.data.macro import MacroSeries
 
         source, code, cadence = series_id.split(":")
         return load_macro_series(

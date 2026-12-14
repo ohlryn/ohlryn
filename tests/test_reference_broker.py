@@ -724,7 +724,8 @@ def test_a_vendor_history_too_far_behind_fails_rather_than_being_filled(tmp_path
     assert "more than 5 sessions before 2026-07-20 for SPY (6)" in reason
 
 
-def test_a_declared_macro_series_is_refreshed_with_or_without_sources(tmp_path, monkeypatch):
+@pytest.mark.parametrize("named", [False, True])
+def test_a_declared_macro_series_is_refreshed_with_or_without_sources(tmp_path, monkeypatch, named):
     from ohlryn.acquisition.macro import macro_destination
     from ohlryn.data.macro import MacroSeries
 
@@ -741,7 +742,12 @@ def test_a_declared_macro_series_is_refreshed_with_or_without_sources(tmp_path, 
     monkeypatch.setenv("FRED_API_KEY", "f-key")
     monkeypatch.setattr("ohlryn.application.config_data._fetch_fred", fetch)
     document = kis_bot()
-    document["strategies"][0]["macro"] = ["FRED:UNRATE:1mo"]
+    if named:
+        document["strategies"][0]["signal_inputs"] = [
+            {"id": "jobs", "kind": "series", "source": "fred", "code": "UNRATE", "cadence": "1mo"}
+        ]
+    else:
+        document["strategies"][0]["macro"] = ["FRED:UNRATE:1mo"]
 
     succeeded, stem = refresh(tmp_path, monkeypatch, FakeKis(), document)
 
@@ -907,3 +913,22 @@ def test_a_kis_bots_vendor_refresh_asks_kis_and_keeps_what_it_settled(tmp_path, 
     assert asked_kis == ["SPY"]
     (settled,) = json.loads(stem.with_suffix(".vendor.json").read_text())["disagreements"]
     assert "KIS sides with the rebuild" in settled
+
+
+def test_a_named_kis_signal_is_refreshed_by_the_broker(tmp_path, monkeypatch):
+    from ohlryn.data.signal_inputs import SignalData, StoredSignalCandles
+    from ohlryn.strategy_data import strategy_data_requirements
+
+    asked = _vendor(tmp_path, monkeypatch)
+    client = FakeKis()
+    document = _layered_bot()
+    strategy = document["strategies"][0]
+    strategy["signal_inputs"] = [
+        {"id": "bond", "exchange": "us", "source": "kis", "symbol": "TLT", "timeframe": "1d"}
+    ]
+    succeeded, stem = refresh(tmp_path, monkeypatch, client, document)
+    assert succeeded, stem.with_suffix(".failure.json").read_text()
+    assert "TLT" not in asked
+    req = strategy_data_requirements(strategy)
+    view = SignalData(req.signal_inputs, StoredSignalCandles(tmp_path / "data"), lambda: AS_OF)
+    assert view.candles("bond")["bond"].index[-1].date().isoformat() == "2026-07-20"

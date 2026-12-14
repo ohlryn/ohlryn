@@ -1737,10 +1737,30 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
                 found = candles.exists()
                 complete = complete and found
                 print(f"    {'ok     ' if found else 'MISSING'} {instrument}  {candles}")
-        for declared in requirements.signal_inputs:
+        for series in requirements.series_inputs:
+            from ohlryn.backtest.engine.data import locate_macro_series_file
+            from ohlryn.data.macro import MacroSeries
+
+            path = locate_macro_series_file(
+                MacroSeries("FRED", series.code, series.cadence), data_dir=data_dir
+            )
+            found = path.is_file()
+            complete = complete and found
+            print(f"    {'ok' if found else 'MISSING'} signal {series.id} {path}")
+        for declared in requirements.candle_inputs:
             # Read, never traded: listed apart from the instruments, each layer
             # its main source reads first.
             for symbol in declared.symbols:
+                if declared.market_type:
+                    from ohlryn.acquisition.store import resolve_candle_destination
+
+                    path = resolve_candle_destination(
+                        symbol, declared.timeframe, data_dir=data_dir, venue=declared.exchange
+                    )
+                    found = path.is_file()
+                    complete = complete and found
+                    print(f"    {'ok' if found else 'MISSING'} signal {declared.id} {path}")
+                    continue
                 layers = layer_files(
                     data_dir, declared.exchange, declared.timeframe, symbol, main=declared.source
                 )
@@ -1751,7 +1771,8 @@ def _report_declared_inputs(spec: object, data_dir: Path) -> bool:
                         f"(main {declared.source})"
                     )
                 for layer, path in layers:
-                    print(f"    signal  {symbol}  {path}  ({layer})")
+                    name = f"{declared.id} {symbol}" if declared.id else symbol
+                    print(f"    signal  {name}  {path}  ({layer})")
     _report_source_keys(data, spec.strategies)  # type: ignore[attr-defined]
     return complete
 

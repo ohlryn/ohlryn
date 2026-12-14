@@ -93,7 +93,7 @@ def test_a_candle_declaration_parses_and_spells_back() -> None:
 @pytest.mark.parametrize(
     ("changes", "refusal"),
     [
-        ({"kind": "series", "name": "UNRATE"}, "series signal input, which is not supported yet"),
+        ({"kind": "series", "name": "UNRATE"}, "series needs id"),
         ({"delivery": "live"}, "live delivery, which is not supported yet"),
         ({"exchange": "binance"}, "exchange 'binance' is not supported yet"),
         ({"source": "EODHD"}, "lowercase source name"),
@@ -664,6 +664,32 @@ async def test_a_candle_strategy_puts_each_session_on_the_candles_that_could_see
     assert pd.isna(by_day["2026-03-03"][1])
 
 
+async def test_backtest_exit_reads_signals_at_the_callback_time(backtest_root: Path) -> None:
+    source = (
+        _CANDLE_STRATEGY.replace(
+            '(rows["spy_close"] > 103).astype(int)', '(rows["spy_close"] == 101).astype(int)'
+        )
+        + """
+
+    async def custom_exit(self, current_time, pair, trade, current_rate):
+        signals = self.dp.signal_data
+        current = signals.at(current_time).candles("SPY")["SPY"]
+        future = signals.at(current_time + timedelta(days=10)).candles("SPY")["SPY"]
+        assert current.index[-1] == future.index[-1]
+        assert signals.candles("SPY")["SPY"]["close"].iloc[-1] == 101.0
+        return current["close"].iloc[-1] == 105.0
+"""
+    )
+    (backtest_root / "workspace/strategies/fund_filter.py").write_text(
+        "from datetime import timedelta\n" + source, encoding="utf-8"
+    )
+    engine = _engine(backtest_root, _document(class_name="FundFilter"))
+
+    trades, _ = await engine.run_async()
+
+    assert trades[0].exit_date == datetime(2026, 3, 3, tzinfo=UTC)
+
+
 def test_a_resumed_backtest_is_held_to_the_signal_inputs_it_started_with(
     backtest_root: Path,
 ) -> None:
@@ -741,3 +767,143 @@ def test_a_signal_symbol_data_sources_never_reads_needs_no_agreement() -> None:
     document = _stock_reading({**massive, "symbols": {"SPY": {"bars": "massive"}}})
     document["data"]["exchange"] = "example-venue"
     load_backtest_spec(json.dumps(document))
+
+
+def _market_signal(**changes: Any) -> dict[str, Any]:
+    return dict(
+        {
+            "id": "cash",
+            "exchange": "bybit",
+            "market_type": "spot",
+            "symbol": "EXAMPLE/USDT",
+            "timeframe": "15m",
+            "required_history_bars": 2,
+        },
+        **changes,
+    )
+
+
+def test_explicit_candles_and_series_use_their_own_fields_in_one_config() -> None:
+    market = _market_signal(kind="candles")
+    del market["required_history_bars"]
+    rate = {"id": "jobs", "kind": "series", "source": "fred", "code": "UNRATE", "cadence": "1mo"}
+    entries = [rate, market]
+    load_backtest_spec(json.dumps(_document(signal_inputs=entries)))
+    req = strategy_data_requirements({"timeframe": "15m", "signal_inputs": entries})
+    assert req.macro == ("FRED:UNRATE:1mo",)
+    assert req.candle_inputs == parse_signal_inputs([_market_signal(required_history_bars=1)])
+    assert len(req.signal_inputs) == 2
+    for bad in [
+        dict(rate, timeframe="15m"),
+        dict(market, kind="series"),
+        dict(market, code="VIXCLS"),
+    ]:
+        with pytest.raises(ValueError):
+            parse_signal_inputs([bad])
+
+
+def test_market_inputs_are_read_by_id_on_their_own_closed_grid(tmp_path: Path) -> None:
+    from ohlryn.acquisition.store import resolve_candle_destination
+    from ohlryn.application.live.candidate_data import prepare_candidate_data, read_seedable
+
+    signals = [
+        _market_signal(),
+        _market_signal(
+            id="swap", exchange="binance", market_type="futures", symbol="EXAMPLE/USDT:USDT"
+        ),
+    ]
+    inputs = parse_signal_inputs(signals)
+    assert [d.to_payload() for d in inputs] == signals
+    config = tmp_path / "run.json"
+    config.write_text(json.dumps(_document(signal_inputs=signals)))
+    data = tmp_path / "data"
+    snapshot = tmp_path / "snapshot"
+    dates = pd.date_range("2025-01-01", periods=4, freq="15min", tz=UTC)
+    for offset, (venue, pair, tf) in enumerate(
+        [
+            ("example-venue", "EXAMPLE/USDT", "1d"),
+            ("bybit", "EXAMPLE/USDT", "15m"),
+            ("binance", "EXAMPLE/USDT:USDT", "15m"),
+        ]
+    ):
+        path = resolve_candle_destination(pair, tf, data_dir=data, venue=venue)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        frame = pd.DataFrame(
+            {
+                "date": dates,
+                "open": 10.0,
+                "close": 10.0 + offset,
+                "high": 15.0,
+                "low": 8.0,
+                "volume": 1.0,
+            }
+        )
+        frame.to_feather(path)
+    result = prepare_candidate_data(config, data_dir=data, snapshot_dir=snapshot, acquire=False)
+    assert len(result["files"]) == 3
+    assert len(read_seedable(snapshot)) == 1
+    view = SignalData(inputs, StoredSignalCandles(snapshot), lambda: dates[2].to_pydatetime())
+    visible = view.at(dates[3].to_pydatetime()).candles()
+    assert visible["cash"]["close"].tolist() == [11.0, 11.0]
+    assert visible["swap"]["close"].tolist() == [12.0, 12.0]
+    assert view.aligned_to(frame, "swap", "15m")["close"].isna().tolist() == [
+        False,
+        False,
+        True,
+        True,
+    ]
+    with pytest.raises(SignalInputUnavailable, match="2 consecutive"):
+        view.at(dates[1].to_pydatetime()).candles("swap")
+    frame.drop(index=1).to_feather(path)
+    with pytest.raises(SignalInputUnavailable, match="swap"):
+        SignalData(inputs, StoredSignalCandles(data), lambda: dates[3].to_pydatetime()).candles(
+            "swap"
+        )
+    path.unlink()
+    with pytest.raises(ValueError, match="signal input data missing"):
+        prepare_candidate_data(config, data_dir=data, acquire=False)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"id": "cash"},
+        {"market_type": "futures"},
+        {"required_history_bars": 0},
+        {"symbol": "../USDT"},
+        {"timeframe": "7m"},
+        {"exchange": "us"},
+    ],
+)
+def test_ambiguous_or_invalid_signal_declarations_fail(change: dict) -> None:
+    with pytest.raises(ValueError):
+        parse_signal_inputs([_market_signal(), _market_signal(**{"id": "other", **change})])
+
+
+def test_market_download_includes_history_even_when_trading_elsewhere(tmp_path):
+    from types import SimpleNamespace
+
+    from ohlryn.acquisition.download_config import config_batches
+
+    config = tmp_path / "run.json"
+    doc = _document(signal_inputs=[_market_signal()])
+    doc["data"]["exchange"] = "binance"
+    config.write_text(json.dumps(doc))
+    args = SimpleNamespace(
+        config=[config],
+        data=tmp_path,
+        start="2025-01-01",
+        end=None,
+        source=None,
+        venue=None,
+        pair=None,
+        timeframe=None,
+        all=False,
+        funding=None,
+    )
+    batches = config_batches(args, policy=None)
+    (batch,) = [b for b in batches if b.source == "bybit"]
+    assert batch.pairs == ("EXAMPLE/USDT",)
+    assert batch.timeframes == ("15m",)
+    assert batch.start == "2024-12-31T23:30:00Z"
+    assert not batch.funding

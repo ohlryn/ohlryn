@@ -30,6 +30,7 @@ from ohlryn.backtest import accounting, ledger, spec
 from ohlryn.backtest.engine import numbers
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.models import trade
+from ohlryn.signal_inputs import signal_payload
 from ohlryn.strategy.portfolio import _RUN_ATTESTS_INPUTS, PortfolioTarget, target_document_key
 from ohlryn.warmup import resolve_warmup_budget
 
@@ -605,11 +606,7 @@ def _identity(engine) -> str:
             },
             # Absent when none are declared, so runs without them keep the
             # identity they had.
-            **(
-                {"signal_inputs": [declared.to_payload() for declared in run.signal_inputs]}
-                if run.signal_inputs
-                else {}
-            ),
+            **({"signal_inputs": signal_payload(run.signal_inputs)} if run.signal_inputs else {}),
             "class": run.strategy_cls.__module__ + "." + run.strategy_cls.__qualname__,
         }
         for run in engine.strategy_runs

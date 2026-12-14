@@ -17,6 +17,7 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from ohlryn.models.trade import PositionSide
+from ohlryn.signal_inputs import candle_inputs, signal_payload
 
 if TYPE_CHECKING:
     from ohlryn.data.signal_inputs import SignalData
@@ -375,11 +376,7 @@ def candle_portfolio_request(
             "history_bars": history_bars,
             "min_history_bars": min_history_bars,
             **({"additional_data": additional_data} if additional_data else {}),
-            **(
-                {"signal_inputs": [declared.to_payload() for declared in signal.inputs]}
-                if signal.inputs
-                else {}
-            ),
+            **({"signal_inputs": signal_payload(signal.inputs)} if signal.inputs else {}),
             **(
                 {
                     "execution": {
@@ -456,9 +453,10 @@ def candle_portfolio_request(
 
         at_through = signal.at(data_through)
         try:
+            frames = {key: d.timeframe for d in candle_inputs(signal.inputs) for key in d.keys}
             for symbol in sorted(signal.symbols):
                 frame = at_through.visible(symbol)
-                windows.append((f"signal:{symbol}", "1d", frame, len(frame)))
+                windows.append((f"signal:{symbol}", frames[symbol], frame, len(frame)))
         except SignalInputUnavailable as exc:
             raise PortfolioTargetError(f"signal inputs cannot be read: {exc}") from exc
     request = PortfolioRequest(
@@ -604,7 +602,7 @@ async def prepare_portfolio_target(
 
 
 def _require_current_signal(strategy: IStrategy, request: PortfolioRequest) -> None:
-    """Refuse a new decision unless every signal input holds its expected session.
+    """Refuse a new decision until its candle inputs and named series are available.
 
     The target is held, not decided on yesterday's data: a backtest logs the
     cycle as incomplete and a live run reports it to the operator and asks
@@ -616,7 +614,7 @@ def _require_current_signal(strategy: IStrategy, request: PortfolioRequest) -> N
     from ohlryn.data.signal_inputs import SignalInputUnavailable
 
     signal = strategy_signal_data(strategy)
-    if not signal.symbols:
+    if not signal.inputs:
         return
     try:
         signal.at(request.data_through).require_current()

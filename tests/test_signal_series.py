@@ -399,3 +399,84 @@ def test_a_live_run_with_no_data_store_refuses_the_reads_it_could_not_make(
         f"  refused: strategy 'probe' declares {named}, which a live run reads from its data "
         "store; declare the bot's data block"
     )
+
+
+_NAMED_RATE = {"id": "jobs", "kind": "series", "source": "fred", "code": "UNRATE", "cadence": "1mo"}
+_NAMED_FUND = {
+    "id": "fund",
+    "exchange": "us",
+    "source": "eodhd",
+    "symbol": "SPY",
+    "timeframe": "1d",
+}
+
+
+async def test_named_fund_and_rate_reach_the_backtest_and_frozen_candidate(
+    backtest_root: Path,  # noqa: F811
+) -> None:
+    from ohlryn.application.config_data import plan_config_data
+    from ohlryn.application.live.candidate_data import prepare_candidate_data
+    from ohlryn.application.live.deploy import declared_source_keys
+
+    data = backtest_root / "data"
+    path = _mkdir(data / "fred/macro/UNRATE-1mo.parquet")
+    rates = _unrate(["2026-01-06", "2026-02-27"]).observations
+    rates["release_attested"] = [False, True]
+    rates.to_parquet(path, index=False)
+    strategy = _MACRO_STRATEGY.replace(
+        "type(self)._decided.append(context.data_through)",
+        "rate = context.signal_data.series('jobs')\n"
+        "        fund = context.signal_data.candles('fund')['fund']\n"
+        "        sample = (context.data_through, rate.value.iloc[-1], fund.close.iloc[-1])\n"
+        "        type(self)._decided.append(sample)",
+    )
+    (backtest_root / "workspace/strategies/rate.py").write_text(strategy)
+    doc = _document(class_name="FollowTheRate", signal_inputs=[_NAMED_FUND, _NAMED_RATE])
+    config = backtest_root / "run.json"
+    config.write_text(json.dumps(doc))
+    plan = plan_config_data([config], data_dir=data)
+    assert plan.macro == ["FRED:UNRATE:1mo"]
+    assert ("eodhd", "SPY") in plan.layers
+    assert set(declared_source_keys([config])) == {"FRED_API_KEY", "EODHD_API_KEY"}
+    frozen = prepare_candidate_data(
+        config, data_dir=data, acquire=False, snapshot_dir=backtest_root / "frozen"
+    )
+    assert "fred/macro/UNRATE-1mo.parquet" in frozen["files"]
+    engine = _engine(backtest_root, doc)
+    (cls,) = {type(s) for s in engine.strategy_map.values()}
+    await engine.run_async()
+    assert cls._decided[0] == (datetime(2026, 2, 28, tzinfo=UTC), 4.1, 104.0)
+
+
+def test_named_inputs_share_the_live_clock_and_hide_unconfirmed_values(tmp_path: Path) -> None:
+    from ohlryn.data.signal_inputs import SignalInputUnavailable
+    from ohlryn.strategy.data import StrategyDataView
+    from ohlryn.strategy_data import strategy_data_requirements
+
+    entries = [dict(_NAMED_FUND, source="kis"), _NAMED_RATE]
+    req = strategy_data_requirements({"timeframe": "15m", "signal_inputs": entries})
+    _write(_bars(["2026-02-27"], [80.0]), source_file(tmp_path, "kis", "us", "1d", "SPY"))
+    path = _mkdir(tmp_path / "fred/macro/UNRATE-1mo.parquet")
+    rates = _unrate(["2026-01-03", "2026-02-27", "2026-03-03"]).observations
+    rates["release_attested"] = [False, True, True]
+    rates.to_parquet(path, index=False)
+    store = LocalCandleStore(directory=tmp_path, exchange="binance", market_type=MarketType.CRYPTO)
+    now = datetime(2026, 2, 28, tzinfo=UTC)
+    view = StrategyDataView(
+        None,
+        clock=lambda: now,
+        auxiliary=StoreAuxiliaryReads(store, frozenset(), frozenset(req.macro)),
+        signal_inputs=req.signal_inputs,
+        signal_reader=StoredSignalCandles(tmp_path),
+    )
+    signals = view.signal_data
+    assert signals.candles("fund")["fund"]["close"].tolist() == [80.0]
+    with pytest.raises(SignalInputUnavailable, match="no confirmed"):
+        signals.at(datetime(2026, 2, 27, 23, 59, tzinfo=UTC)).series("jobs")
+    assert signals.at(datetime(2026, 4, 1, tzinfo=UTC)).series("jobs")["value"].tolist() == [4.1]
+    with pytest.raises(ValueError, match="not a declared"):
+        signals.series("other")
+    with pytest.raises(ValueError, match="declares fund"):
+        strategy_data_requirements(
+            {"timeframe": "1d", "signal_inputs": [_NAMED_FUND, dict(_NAMED_RATE, id="fund")]}
+        )

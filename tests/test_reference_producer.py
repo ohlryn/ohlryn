@@ -312,6 +312,7 @@ def _refresh_trailing_store(
     selector_only: bool = False,
     membership: dict | None = None,
     signal_inputs: list | None = None,
+    signal_gaps_are_attested: bool | None = None,
 ):
     """Refresh a strategy whose OLD pair stopped 26 days before the others.
 
@@ -371,7 +372,17 @@ def _refresh_trailing_store(
             frame = pd.concat([frame, frame.iloc[: len(extra)].assign(date=extra)])
         last = frame["date"].max().to_pydatetime() + pd.Timedelta(hours=1)
         gaps = () if last >= as_of.replace(minute=0) else ((last, as_of),)
-        return CandleAcquisitionResult(path, frame, False, remaining_gaps=gaps)
+        if venue == "bybit" and signal_gaps_are_attested is not None:
+            from ohlryn.acquisition.store import find_gaps
+
+            gaps += find_gaps(frame, pd.Timedelta(hours=1))
+        return CandleAcquisitionResult(
+            path,
+            frame,
+            False,
+            remaining_gaps=gaps,
+            source_answered_gaps=venue == "bybit" and bool(signal_gaps_are_attested),
+        )
 
     listings = []
 
@@ -1163,3 +1174,51 @@ def test_a_venue_bot_without_signal_inputs_asks_no_vendor(tmp_path, monkeypatch)
     assert succeeded
     assert asked == []
     assert not stem.with_suffix(".vendor.json").exists()
+
+
+@pytest.mark.parametrize(
+    ("hours", "attested", "failure"),
+    [
+        ([10, 11], True, None),
+        ([7, 9, 10, 11], True, None),
+        ([7, 9, 10, 11], False, "signal input incomplete"),
+        ([7, 8, 9, 11], True, "signal input too short"),
+        ([11], True, "signal input too short"),
+        ([10], True, "signal input incomplete"),
+    ],
+)
+def test_reference_requires_the_signal_venues_own_closed_history(
+    tmp_path, monkeypatch, hours, attested, failure
+):
+    import pandas as pd
+
+    from ohlryn.acquisition.store import resolve_candle_destination
+
+    pair = "EXAMPLE/USDT"
+    path = resolve_candle_destination(pair, "1h", data_dir=tmp_path / "data", venue="bybit")
+    path.parent.mkdir(parents=True)
+    dates = [pd.Timestamp(_AS_OF.replace(hour=hour, minute=0)) for hour in hours]
+    pd.DataFrame(
+        {"date": dates, "open": 1.0, "high": 1.0, "low": 1.0, "close": 1.0, "volume": 1.0}
+    ).to_feather(path)
+    signal = {
+        "id": "other",
+        "exchange": "bybit",
+        "market_type": "spot",
+        "symbol": pair,
+        "timeframe": "1h",
+        "required_history_bars": 2,
+    }
+    ok, stem, requested, _ = _refresh_trailing_store(
+        tmp_path,
+        monkeypatch,
+        trading={"BTC/USDT:USDT", "ETH/USDT:USDT"},
+        signal_inputs=[signal],
+        signal_gaps_are_attested=attested,
+    )
+    assert requested[pair] == _AS_OF
+    if failure is None:
+        assert ok, stem.with_suffix(".failure.json").read_text()
+    else:
+        assert not ok
+        assert failure in stem.with_suffix(".failure.json").read_text()

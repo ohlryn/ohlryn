@@ -723,7 +723,7 @@ class LiveStrategyDriver:
                 self._candle_store,
                 frozenset(self._requirements.dividends),
                 frozenset(self._requirements.macro),
-                self._requirements.signal_inputs,
+                self._requirements.candle_inputs,
             ),
             signal_inputs=self._requirements.signal_inputs,
             signal_reader=self._signal_reader,

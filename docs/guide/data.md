@@ -296,6 +296,69 @@ there. What it decides *on* can come from another market's store: a crypto
 future that tracks a fund can be rebalanced on the fund's daily closes. That
 data is declared on the strategy as `signal_inputs`.
 
+**Spot and futures.** Assign each Binance or Bybit candle input a unique ID.
+A strategy can read both venues and markets together. The example uses a synthetic pair.
+
+Named candles default to `kind: "candles"` and one required closed bar.
+Set `required_history_bars` to the number of consecutive bars your strategy needs.
+Use `kind: "series"` for a FRED observation. Its `cadence` describes the series.
+The confirmed release date determines when each value becomes visible.
+
+```jsonc
+"signal_inputs": [
+  {"id": "cash", "kind": "candles", "exchange": "bybit", "market_type": "spot",
+   "symbol": "EXAMPLE/USDT", "timeframe": "15m", "required_history_bars": 32},
+  {"id": "swap", "exchange": "binance", "market_type": "futures",
+   "symbol": "EXAMPLE/USDT:USDT", "timeframe": "1h", "required_history_bars": 12}
+]
+```
+
+```python
+bars = self.dp.signal_data.candles(["cash", "swap"])
+last_cash = bars["cash"]["close"].iloc[-1]
+```
+
+The index is the UTC opening time. At decision time, `candles` raises
+`SignalInputUnavailable` if the last `required_history_bars` closed bars are not consecutive.
+For whole-history analysis use `self.dp.signal_data.aligned_to(frame, "swap", "15m")`
+to align each row to its close. Both `download --config` and Reference refresh the
+venue store. A candidate freezes the input files. A newly closed bar may be
+unavailable until the next refresh.
+
+**Read US stocks and macro series by ID.** Use unique names within a strategy.
+US stocks provide regular-session daily closes. FRED provides observations with confirmed release dates.
+
+```jsonc
+"signal_inputs": [
+  {"id": "fund", "exchange": "us", "source": "eodhd", "symbol": "SPY", "timeframe": "1d"},
+  {"id": "bond", "exchange": "us", "source": "kis", "symbol": "TLT", "timeframe": "1d"},
+  {"id": "jobs", "kind": "series", "source": "fred", "code": "UNRATE", "cadence": "1mo"}
+]
+```
+
+```python
+signals = self.dp.signal_data.at(decision_time)
+bars = signals.candles(["fund", "bond"])
+rate = signals.series("jobs")
+latest_value = rate["value"].iloc[-1]
+latest_release = rate["released_date"].iloc[-1]
+```
+
+Pass a UTC decision time to `at` in whole-history analysis. At a live decision the
+default is the current clock, which also caps a requested future time. A series
+becomes visible after its confirmed release day ends in UTC. Its observation date
+may differ. An empty confirmed history raises `SignalInputUnavailable`. Check
+`released_date` for the age of the last available value.
+
+Configuration downloads and Reference use `EODHD_API_KEY` and `FRED_API_KEY`.
+KIS history comes from a KIS bot refreshing the same store. For symbols it
+does not trade, configure that bot's signal inputs and `data.sources`.
+A different venue's bot reads the store without connecting to KIS.
+The input's preferred source and the normal gap-filling rules apply.
+Existing `macro` arrays still work.
+
+**US stocks.** Session-based daily inputs continue to use tickers.
+
 ```jsonc
 "signal_inputs": [
   {"kind": "candles", "exchange": "us", "source": "eodhd", "delivery": "closed",
@@ -305,7 +368,7 @@ data is declared on the strategy as `signal_inputs`.
 
 | Field | Meaning |
 |---|---|
-| `kind` | `candles`. `series` is reserved and refused until series are delivered |
+| `kind` | `candles` for closed bars or `series` for FRED observations |
 | `exchange` | The market store read, named as `data.exchange` names it: `us` |
 | `source` | The input's main source. Its layer is read first and only the dates it lacks are filled from the others ([Storage by source](#storage-by-source-and-the-one-view-a-run-reads)). The run's `data.sources` does not apply to signal inputs |
 | `delivery` | `closed`: values read from the store once their session has closed. `live` (streamed) is reserved and refused |

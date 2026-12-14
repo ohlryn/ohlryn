@@ -90,7 +90,7 @@ def test_the_bot_document_reads_signal_inputs_with_the_one_parser(tmp_path: Path
     ("declared", "refusal"),
     [
         (_declaration(delivery="live"), "live delivery, which is not supported yet"),
-        (_declaration(kind="series"), "series signal input, which is not supported yet"),
+        (_declaration(kind="series"), "series needs id"),
         (_declaration(window=3), "unknown field 'window'"),
     ],
 )
