@@ -93,6 +93,27 @@
       ["BBB/USDT:USDT", "sell", 1.2, false]
     ]
   },
+  "held_leverage": {
+    "capital": 1200, "slippage": 0.0, "rotate": true,
+    "backtest": [106.8, 1.2, 1.2],
+    "rotation_leverage": 2,
+    "rotation": {
+      "long_weight": 0.96,
+      "cash_weight": 0.01,
+      "target": [
+        ["DDD/USDT:USDT", "buy", 0.96],
+        ["BBB/USDT:USDT", "sell", 0.02],
+        ["AAA/USDT:USDT", "sell", 0.01]
+      ]
+    },
+    "rotation_orders": [
+      ["AAA/USDT:USDT", "sell", 106.8, true],
+      ["CCC/USDT:USDT", "buy", 1.2, true],
+      ["DDD/USDT:USDT", "buy", 230.4, false],
+      ["AAA/USDT:USDT", "sell", 2.4, false],
+      ["BBB/USDT:USDT", "sell", 2.4, false]
+    ]
+  },
   "cases": [
     {
       "capital": 1200, "slippage": 0.0,
