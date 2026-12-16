@@ -33,7 +33,7 @@ OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 
 키는 32바이트를 소문자 16진수 64자로 씁니다. 끝의 LF 하나를 허용합니다. 키를 명령
 인자나 로그에 넣지 않습니다. v2 목록 갱신은
-[공개 이력 목록 생성 명령](../scripts/public_history/README.md)을 사용합니다. 비공개 Q6
+[공개 이력 목록 생성 명령](https://github.com/ohlryn/ohlryn/blob/main/scripts/public_history/README.md)을 사용합니다. 비공개 Q6
 수집기는 입력을 제공합니다. 수집기의 단독 v1 출력은 v2 목록으로 쓸 수 없습니다. 키
 교체 시 목록과 검토 완료 경로와 판본의 HMAC을 새로 만듭니다.
 

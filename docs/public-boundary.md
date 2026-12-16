@@ -39,7 +39,7 @@ file may contain an empty JSON array.
 The key is 32 bytes written as 64 lowercase hex characters. A single trailing
 newline is allowed. Keep the key out of command arguments and logs. The v2
 inventory declares folded digests explicitly. Regenerate it with the
-[public history inventory command](../scripts/public_history/README.md). That
+[public history inventory command](https://github.com/ohlryn/ohlryn/blob/main/scripts/public_history/README.md). That
 command uses the private Q6 collector as input. Its standalone v1 output cannot
 serve as the v2 inventory. Key rotation requires regenerating the list and the
 reviewed history path and blob HMACs.
