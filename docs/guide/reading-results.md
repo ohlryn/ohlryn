@@ -1,4 +1,37 @@
-# Reading results
+---
+title: "Read the results"
+section: "Get started"
+open_sections: 2
+---
+
+# Read the results {#reading-results}
+
+Check **what one trade cost** in the first example. All values here come from synthetic prices.
+
+## The first trade {#follow-the-first-trade}
+
+The `DEMO/USDT` position opened on February 10 and closed on March 4. Costs increased the loss by about 4.80 USDT.
+
+<figure class="loss"><figcaption>DEMO/USDT &nbsp; · &nbsp; USDT</figcaption><div><span>Before costs</span><i style="width:59.7%"></i><b>−7.11</b></div><div><span>After costs</span><i style="width:100%"></i><b>−11.91</b></div></figure>
+
+Compare `gross_pnl` and `net_pnl` in `trades.parquet`. Slippage is already in the fill price. Deducting it again would count it twice.
+
+## The whole account {#compare-with-the-full-run}
+
+```bash
+ohlryn report runs/walkthrough --definition generic-summary
+```
+
+| Metric | Example | Meaning |
+|---|---:|---|
+| Trades | 5 | All trades, including the one above |
+| Return | 13.84% | Change from starting to final equity |
+| Maximum drawdown | −1.07% | Largest decline from a previous equity peak |
+
+[Metric definitions](../report-metrics.md) · [Download market data →](market-data.md)
+
+<details class="opt" markdown="1">
+<summary>Files and raw records</summary>
 
 Open the artifact folder printed at the end of the run. It contains
 `manifest.json` and five datasets under `data/`. Start with trades and costs
@@ -18,7 +51,9 @@ one column per record field; `pandas.read_parquet` opens any of them. A
 computed report is not saved inside it: you can calculate a report from those
 records whenever you need one.
 
-## The five datasets
+</details>
+
+## Trade and cost files {#the-five-datasets}
 
 Use this list to choose which file to inspect:
 
@@ -82,7 +117,7 @@ slippage entries here are for reporting.
 zero rows. An empty recorded list confirms there were no liquidations;
 a missing list cannot confirm that.
 
-## What the manifest records
+## Inputs recorded in the manifest {#what-the-manifest-records}
 
 Use the manifest to find out which inputs produced the result:
 
@@ -112,7 +147,7 @@ The manifest records neither a seed nor a build version: the loop uses no
 randomness, and this layer does not record release identity. See the
 [run artifact reporting contract](../run-artifact-reporting.md) for the full rules.
 
-## Reports — registered metric sets
+## Report definitions {#reports--registered-metric-sets}
 
 Run the report commands below against the saved artifact. The
 [report metric reference](../report-metrics.md) explains summary labels, cost
@@ -169,7 +204,7 @@ so the two answers can differ. See
 Report output keeps ten digits rather than rounding values for display.
 Round them yourself if needed.
 
-## What `unavailable` means
+## Missing values {#what-unavailable-means}
 
 Read the metric's `state` as well as its value. The states are `present`,
 `not_applicable`, and `unavailable`:

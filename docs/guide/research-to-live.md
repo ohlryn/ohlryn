@@ -1,3 +1,9 @@
+---
+title: "Validate a strategy"
+section: "Research"
+purpose: "Evaluate the chosen parameters on data held out of the search."
+---
+
 # Parameter search and further validation
 
 Use this optional chapter when you want to compare parameters, evaluate unseen

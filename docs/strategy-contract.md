@@ -1,3 +1,9 @@
+---
+title: "Strategy interface"
+section: "Configuration and data"
+purpose: "Check required strategy methods and the inputs supplied by the engine."
+---
+
 # Strategy Source Contract
 
 External strategies import callback contracts from `ohlryn.strategy` and

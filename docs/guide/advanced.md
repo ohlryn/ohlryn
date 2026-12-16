@@ -1,3 +1,9 @@
+---
+title: "Advanced settings"
+section: "Research"
+purpose: "Look up a specific account limit or strategy override."
+---
+
 # Advanced settings — when defaults are not enough
 
 Use this chapter when you need an account limit, a different strategy setting,

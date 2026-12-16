@@ -1,3 +1,9 @@
+---
+title: "설정 파일 검증"
+section: "설정과 데이터 규격"
+purpose: "JSON 스키마로 설정 파일의 구조를 검사합니다."
+---
+
 # 백테스트 config JSON Schema v1
 
 Ohlryn은 에디터 자동완성, 이식 가능한 작성 검사, 오프라인 검증을 위해 Draft

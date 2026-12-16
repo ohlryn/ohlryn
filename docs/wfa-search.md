@@ -1,3 +1,9 @@
+---
+title: "Walk-forward search"
+section: "Analysis and validation"
+purpose: "See how parameter candidates are compared within each window."
+---
+
 # Walk-forward search
 
 For a CLI that writes adjacent JSON schedules and accepts installed window policies, use the

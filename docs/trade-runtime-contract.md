@@ -1,3 +1,9 @@
+---
+title: "Trade types"
+section: "Configuration and data"
+purpose: "Look up the position and trade types passed to strategy callbacks."
+---
+
 # Trade runtime contract
 
 The domain types a strategy callback receives and returns, and exactly what each

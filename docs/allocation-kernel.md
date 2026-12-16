@@ -1,3 +1,9 @@
+---
+title: "Weights to quantities"
+section: "Engine behavior"
+purpose: "Convert an account snapshot and target weights to integer order quantities."
+---
+
 # Read-only allocation kernel
 
 `ohlryn.allocation` separates portfolio allocation from the candle-oriented

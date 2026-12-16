@@ -1,3 +1,9 @@
+---
+title: "Project layout"
+section: "Research"
+purpose: "Locate your strategy code, configuration, inputs and run outputs."
+---
+
 # Strategy project layout
 
 `ohlryn init PATH` creates a strategy project. The directory holding

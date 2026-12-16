@@ -1,6 +1,26 @@
-# 실행 정책과 단계 순서
+---
+title: "한 봉 안의 체결 순서"
+section: "엔진 동작 원리"
+---
 
-한 캔들의 단계가 풀리는 순서, 그리고 왜 청산이 선언된 스톱보다 먼저 해석되는지.
+# 한 봉 안의 체결 순서 {#실행-정책과-단계-순서}
+
+예를 들어 손절가는 95, 목표가는 105인데 한 봉의 저가는 94, 고가는 106입니다. 두 가격에 모두 닿았지만 어느 쪽이 먼저였는지는 알 수 없습니다. 올린은 이때 손절 조건을 먼저 검사합니다.
+
+<figure class="candle"><figcaption>같은 봉에서 가능한 두 경로 · 고가 106, 저가 94인 가상 사례</figcaption>
+<svg role="img" aria-label="목표가에 먼저 도달 / 손절가에 먼저 도달" viewBox="0 0 510 206">
+<path d="M15 43H390M15 163H390" stroke="currentColor" stroke-opacity=".4" stroke-dasharray="4 4"/>
+<text x="409" y="48">목표가 105</text><text x="409" y="168">손절가 95</text>
+<path d="M24 103L141 31L270 175L386 91" fill="none" stroke-width="3.5" stroke="#078266" stroke-linejoin="round"/>
+<path d="M24 103L141 175L270 31L386 91" fill="none" stroke-width="3.5" stroke="#c46a3c" stroke-linejoin="round" stroke-dasharray="7 5"/>
+<circle cx="24" cy="103" r="4" fill="currentColor"/><circle cx="386" cy="91" r="4" fill="currentColor"/>
+<text x="12" y="76">시가 100</text><text x="400" y="98">종가 101</text>
+</svg>
+<div class="legend"><span>목표가에 먼저 도달</span><span>손절가에 먼저 도달</span></div></figure>
+
+<div class="flow"><b>1 · 강제 청산</b><span>→</span><b>2 · 손절</b><span>→</span><b>3 · 익절</b></div>
+
+위 그림은 세 조건 사이의 상대적 우선순위입니다. 전체 처리 순서는 아래와 같습니다.
 
 모든 런은 `execution_policy.event_order`를 반드시 진술해야 하며 암묵적 기본값은
 없습니다. 현재 공개 식별자는 `candle_event_order_v1` 하나뿐이고, 불변

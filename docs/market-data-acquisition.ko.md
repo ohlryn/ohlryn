@@ -1,3 +1,9 @@
+---
+title: "데이터 수집 규칙"
+section: "설정과 데이터 규격"
+purpose: "원천별 수집 범위와 누락 구간 처리 방식을 확인합니다."
+---
+
 # 시장 데이터 수집 계약
 
 `ohlryn.acquisition`은 공개 거래소 소스 — Binance, Bybit, OKX, Hyperliquid —

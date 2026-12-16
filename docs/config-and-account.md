@@ -1,3 +1,9 @@
+---
+title: "Account settings"
+section: "Configuration and data"
+purpose: "Check how starting capital, account rules and costs affect a run."
+---
+
 # Configuration, account and costs
 
 What one resolved configuration states: the account it settles in, the instruments it may trade, what trading costs, and when the market is open.

@@ -1,3 +1,8 @@
+---
+template: home.html
+hide: [navigation, toc, footer]
+---
+
 # Ohlryn
 
 Ohlryn is a trading framework for strategy research and live trading.

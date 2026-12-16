@@ -1,3 +1,9 @@
+---
+title: "Public release checks"
+section: "Project maintenance"
+purpose: "Check files and history for material that must stay out of a public release."
+---
+
 # Public-boundary checks
 
 Maintainers run these checks before pushing. The checks compare files and

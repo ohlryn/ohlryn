@@ -1,3 +1,9 @@
+---
+title: "Schedule parameters"
+section: "Research"
+purpose: "Apply different strategy parameters to successive periods."
+---
+
 # Parameter schedules
 
 Use a parameter schedule when a strategy should use different settings during

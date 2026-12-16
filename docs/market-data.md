@@ -1,3 +1,9 @@
+---
+title: "Market data formats"
+section: "Configuration and data"
+purpose: "Compare requested market series with the data supplied."
+---
+
 # Market Data Contract
 
 `ohlryn.data` owns the public Python candle mechanism shared by bounded

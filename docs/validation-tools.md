@@ -1,3 +1,9 @@
+---
+title: "Robustness checks"
+section: "Analysis and validation"
+purpose: "Resample completed runs to see how sensitive the outcome is."
+---
+
 # Generic validation tools
 
 `ohlryn.validation` owns the post-run analysis mechanisms that ask how much of a

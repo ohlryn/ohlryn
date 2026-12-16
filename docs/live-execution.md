@@ -1,3 +1,9 @@
+---
+title: "Track and recover orders"
+section: "Engine behavior"
+purpose: "Order IDs and cumulative fills help recover state after a lost response."
+---
+
 # Live execution lifecycle
 
 `ohlryn.live.execution` is the canonical single source of truth for a live

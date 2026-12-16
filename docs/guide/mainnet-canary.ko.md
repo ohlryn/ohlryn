@@ -1,3 +1,9 @@
+---
+title: "실서비스 관측"
+section: "실거래와 운영"
+purpose: "주문을 비활성화한 상태에서 수집할 관측 기록을 정리합니다."
+---
+
 # 메인넷 canary 관측
 
 이 runbook은 라이브 canary를 검토할 evidence surface를 세운다. production 접근이나

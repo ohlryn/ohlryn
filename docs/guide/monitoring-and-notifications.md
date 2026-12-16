@@ -1,4 +1,7 @@
 ---
+title: "Monitoring and alerts"
+section: "Live operations"
+purpose: "Inspect bot status and choose where to receive alerts."
 hide:
   - footer
 ---

@@ -1,3 +1,9 @@
+---
+title: "Training and test windows"
+section: "Analysis and validation"
+purpose: "Separate parameter selection from evaluation in time."
+---
+
 # Walk-forward windows
 
 A walk-forward search fits parameters on one stretch of history and measures

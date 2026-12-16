@@ -1,3 +1,9 @@
+---
+title: "Write a Python strategy"
+section: "Research"
+purpose: "Define entry and exit rules, then select the class in your configuration."
+---
+
 # Writing a strategy
 
 A strategy is Python code that calculates when to enter and exit a trade.

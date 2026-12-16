@@ -1,3 +1,9 @@
+---
+title: "포트폴리오 비중 조정"
+section: "엔진 동작 원리"
+purpose: "여러 종목의 비중을 함께 조정하는 전략에 사용하는 콜백을 확인합니다."
+---
+
 # 포트폴리오 목표
 
 `IStrategy.portfolio_rebalance_enable = True`로 이벤트 기반 백테스트와 라이브의

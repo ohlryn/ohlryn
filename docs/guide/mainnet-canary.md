@@ -1,3 +1,9 @@
+---
+title: "Observe a live canary"
+section: "Live operations"
+purpose: "Collect evidence with order placement disabled."
+---
+
 # Observing a mainnet canary
 
 This runbook establishes the evidence surface needed to review a live canary.

@@ -1,3 +1,9 @@
+---
+title: "Python and Rust"
+section: "Engine behavior"
+purpose: "Python is the default. A ported strategy can run with an installed Rust provider."
+---
+
 # Backtest execution providers
 
 The Rust research WFA provider additionally implements optional

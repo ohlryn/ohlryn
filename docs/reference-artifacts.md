@@ -1,3 +1,9 @@
+---
+title: "Reference backtests"
+section: "Live operations"
+purpose: "Identify the strategy and data behind a reference result in the console."
+---
+
 # Hourly reference backtests
 
 A reference is a historical simulation for one configured strategy. The

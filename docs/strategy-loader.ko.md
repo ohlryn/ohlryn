@@ -1,3 +1,9 @@
+---
+title: "전략 불러오기"
+section: "설정과 데이터 규격"
+purpose: "클래스를 찾지 못하면 설정의 이름과 전략 파일의 선언을 대조하세요."
+---
+
 # 외부 전략 로더
 
 `ohlryn.strategy.loader`는 신뢰된 로컬 Python 코드에서 전략 클래스를

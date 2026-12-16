@@ -1,3 +1,9 @@
+---
+title: "Run files"
+section: "Analysis and validation"
+purpose: "Check which inputs and random seeds are recorded for replay."
+---
+
 # Run artifacts and randomness
 
 What a published run attests, how it is stored, and where a seed does and does not belong.

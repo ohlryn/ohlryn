@@ -1,3 +1,9 @@
+---
+title: "Configuration fields"
+section: "Configuration and data"
+purpose: "Find the type and allowed values for a setting."
+---
+
 # Backtest config field reference
 
 This page answers two different questions for every v1 config field:

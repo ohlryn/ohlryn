@@ -1,3 +1,9 @@
+---
+title: "Trading calendars"
+section: "Configuration and data"
+purpose: "The calendar determines trading hours and which candles qualify."
+---
+
 # Trading Calendar Runtime
 
 Ohlryn owns a small, deterministic trading-calendar runtime for order

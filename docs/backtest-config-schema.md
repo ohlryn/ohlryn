@@ -1,3 +1,9 @@
+---
+title: "Configuration schema"
+section: "Configuration and data"
+purpose: "Validate the structure of a configuration against the JSON schema."
+---
+
 # Backtest Config JSON Schema v1
 
 Ohlryn publishes Draft 2020-12 JSON Schema resources for editor completion,

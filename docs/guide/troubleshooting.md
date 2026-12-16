@@ -1,3 +1,9 @@
+---
+title: "Troubleshooting"
+section: "Get started"
+purpose: "Start with the step that failed and the error printed by the command."
+---
+
 # When a run is refused
 
 Start with the error message, then find it below. Ohlryn stops when it cannot

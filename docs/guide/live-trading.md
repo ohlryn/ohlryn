@@ -1,3 +1,9 @@
+---
+title: "Live setup and recovery"
+section: "Live operations"
+purpose: "Review offline checks, read-only access and restart recovery."
+---
+
 # Trading live
 
 Ohlryn does not provide investment advice. Live orders can cause real financial

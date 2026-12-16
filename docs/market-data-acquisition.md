@@ -1,3 +1,9 @@
+---
+title: "Download rules"
+section: "Configuration and data"
+purpose: "Check source coverage and how gaps are handled."
+---
+
 # Market Data Acquisition Contract
 
 `ohlryn.acquisition` obtains candles and derivative series from public exchange

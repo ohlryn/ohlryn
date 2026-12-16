@@ -1,3 +1,9 @@
+---
+title: "거래일과 세션"
+section: "설정과 데이터 규격"
+purpose: "캘린더가 주문 가능 시간과 사용할 봉을 결정합니다."
+---
+
 # trading calendar 런타임
 
 Ohlryn은 주문 가능성과 캔들 구간 필터링을 위한 작고 결정적인 trading-calendar

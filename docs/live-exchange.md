@@ -1,3 +1,9 @@
+---
+title: "Exchange support"
+section: "Engine behavior"
+purpose: "Compare the order types and queries each connector supports."
+---
+
 # Live exchange access
 
 `ohlryn.live` reads and writes a real exchange account: balances, positions,

@@ -1,3 +1,9 @@
+---
+title: "Download market data"
+section: "Research"
+purpose: "Download public prices without an account key."
+---
+
 # 1. Get market data
 
 Choose the market, instrument, timeframe and dates you want to test.

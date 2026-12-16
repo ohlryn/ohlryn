@@ -1,3 +1,9 @@
+---
+title: "Walk-forward commands"
+section: "Analysis and validation"
+purpose: "Run a windowed search from the command line and inspect the results."
+---
+
 # Research WFA CLI
 
 `ohlryn wfa` runs a single strategy against existing candles, compares the

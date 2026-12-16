@@ -1,3 +1,9 @@
+---
+title: "Report calculation"
+section: "Analysis and validation"
+purpose: "Reports are calculated on demand from the saved records."
+---
+
 # Run Artifact Reporting
 
 Ohlryn reports are query-time projections from immutable raw run artifacts.

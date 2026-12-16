@@ -1,3 +1,9 @@
+---
+title: "Metric definitions"
+section: "Analysis and validation"
+purpose: "Check the formula Ohlryn uses for each metric."
+---
+
 # Report metric reference
 
 This page explains the metrics as Ohlryn computes and renders them. It is not a

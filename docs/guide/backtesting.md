@@ -1,3 +1,9 @@
+---
+title: "Test on market data"
+section: "Research"
+open_sections: 2
+---
+
 # 2. Backtest the strategy
 
 Use the prices from [Get market data](market-data.md) to run a strategy and

@@ -1,3 +1,8 @@
+---
+template: home.html
+hide: [navigation, toc, footer]
+---
+
 # Ohlryn
 
 Ohlryn(올린)은 전략 연구부터 실제 투자까지 이어주는 트레이딩 프레임워크입니다.

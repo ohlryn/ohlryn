@@ -1,6 +1,26 @@
-# Execution policy and stage order
+---
+title: "Order of fills within a candle"
+section: "Engine behavior"
+---
 
-The order the stages of one candle resolve in, and why liquidation is resolved before a declared stop.
+# Order of fills within a candle {#execution-policy-and-stage-order}
+
+Consider a stop at 95 and a target at 105. A candle with a low of 94 and a high of 106 reaches both levels. The candle cannot tell us which came first. Ohlryn checks the stop first.
+
+<figure class="candle"><figcaption>Two paths through the same candle · Illustration with a high of 106 and a low of 94</figcaption>
+<svg role="img" aria-label="Target reached first / Stop reached first" viewBox="0 0 510 206">
+<path d="M15 43H390M15 163H390" stroke="currentColor" stroke-opacity=".4" stroke-dasharray="4 4"/>
+<text x="409" y="48">Target 105</text><text x="409" y="168">Stop 95</text>
+<path d="M24 103L141 31L270 175L386 91" fill="none" stroke-width="3.5" stroke="#078266" stroke-linejoin="round"/>
+<path d="M24 103L141 175L270 31L386 91" fill="none" stroke-width="3.5" stroke="#c46a3c" stroke-linejoin="round" stroke-dasharray="7 5"/>
+<circle cx="24" cy="103" r="4" fill="currentColor"/><circle cx="386" cy="91" r="4" fill="currentColor"/>
+<text x="12" y="76">Open 100</text><text x="400" y="98">Close 101</text>
+</svg>
+<div class="legend"><span>Target reached first</span><span>Stop reached first</span></div></figure>
+
+<div class="flow"><b>1 · Liquidation</b><span>→</span><b>2 · Stop</b><span>→</span><b>3 · Target</b></div>
+
+This diagram compares three priorities. The full sequence follows.
 
 Every run must declare `execution_policy.event_order`; there is no implicit
 default. The only public identifier is currently `candle_event_order_v1`, resolved

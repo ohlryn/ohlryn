@@ -1,3 +1,9 @@
+---
+title: "Mark prices and liquidation"
+section: "Engine behavior"
+purpose: "Check which prices drive valuation and liquidation decisions."
+---
+
 # Mark and liquidation policy
 
 How an open position is marked, and how a breach is decided under cross and isolated margin.

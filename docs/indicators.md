@@ -1,3 +1,9 @@
+---
+title: "Indicators"
+section: "Configuration and data"
+purpose: "Look up inputs and outputs for an indicator."
+---
+
 # Indicator Reference
 
 Import indicators from the module that owns the public surface:

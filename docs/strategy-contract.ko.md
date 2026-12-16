@@ -1,3 +1,9 @@
+---
+title: "전략 인터페이스"
+section: "설정과 데이터 규격"
+purpose: "전략이 제공해야 할 함수와 엔진이 전달하는 입력을 확인합니다."
+---
+
 # 전략 소스 계약
 
 외부 전략은 `ohlryn.strategy`에서 콜백 계약을, `ohlryn.models.trade`에서

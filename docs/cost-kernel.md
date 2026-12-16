@@ -1,3 +1,9 @@
+---
+title: "Cost accounting"
+section: "Engine behavior"
+purpose: "Trace the fees and funding charges applied to a position."
+---
+
 # Cost accounting kernel
 
 Proportional commission and slippage, funding, and the ledger that records them without double-charging execution.

@@ -1,3 +1,9 @@
+---
+title: "Connect an account"
+section: "Live operations"
+purpose: "Live orders can lose money. Check the reviewed configuration and order permissions before connecting."
+---
+
 # 3. Connect your account and run
 
 Continue with the same `examples/trading-workflow/bot.jsonc` used in

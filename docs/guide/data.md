@@ -1,3 +1,9 @@
+---
+title: "Store and load data"
+section: "Research"
+purpose: "If a file is missing, check the root, exchange, instrument and candle interval in order."
+---
+
 # Preparing data
 
 Ohlryn keeps market data under the selected storage root. A project with

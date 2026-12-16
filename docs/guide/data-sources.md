@@ -1,3 +1,9 @@
+---
+title: "Choose a data source"
+section: "Research"
+purpose: "Check the available sources and inputs for your market."
+---
+
 # Data sources
 
 This page covers each source Ohlryn reads data from: what it provides, how to connect it, and

@@ -1,3 +1,9 @@
+---
+title: "Rust 실행 모듈"
+section: "엔진 동작 원리"
+purpose: "Rust로 옮긴 전략을 공통 캔들 처리 코드에 연결합니다."
+---
+
 # Rust provider
 
 전략 저장소는 Python 전략을 Rust로 옮겨 `ohlryn backtest`, `ohlryn wfa`,

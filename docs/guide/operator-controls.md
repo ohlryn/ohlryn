@@ -1,3 +1,9 @@
+---
+title: "Operator controls"
+section: "Live operations"
+purpose: "Distinguish status checks from commands that change the running bot."
+---
+
 # Operator commands
 
 Basic credentials are the operator's identity: a server that declares them can

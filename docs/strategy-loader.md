@@ -1,3 +1,9 @@
+---
+title: "Strategy loading"
+section: "Configuration and data"
+purpose: "If loading fails, compare the configured class name with the class in the source."
+---
+
 # External Strategy Loader
 
 `ohlryn.strategy.loader` discovers strategy classes from trusted local Python

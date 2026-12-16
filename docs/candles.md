@@ -1,3 +1,9 @@
+---
+title: "Candle inputs"
+section: "Configuration and data"
+purpose: "Check the price and time fields for each candle."
+---
+
 # Candle inputs
 
 The immutable candle and frame contracts every data source normalises into.

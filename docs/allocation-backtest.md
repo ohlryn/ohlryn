@@ -1,3 +1,9 @@
+---
+title: "Allocation backtests"
+section: "Engine behavior"
+purpose: "Follow the steps that apply target weights over historical data."
+---
+
 # Allocation backtest loop
 
 `ohlryn.backtest.allocation` backtests a portfolio that rebalances on a calendar.

@@ -1,3 +1,9 @@
+---
+title: "Backtest engine"
+section: "Engine behavior"
+purpose: "Follow prices through strategy evaluation and simulated fills."
+---
+
 # Backtest engine
 
 `ohlryn backtest --config <path>` runs the event-driven engine. It is the only

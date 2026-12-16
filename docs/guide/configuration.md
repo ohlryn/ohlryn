@@ -1,3 +1,9 @@
+---
+title: "Configure a backtest"
+section: "Research"
+purpose: "Choose strategies, instruments and account settings for a run."
+---
+
 # Set up a backtest
 
 The config file tells Ohlryn what to trade, how much money to start with,

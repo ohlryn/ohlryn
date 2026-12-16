@@ -1,3 +1,9 @@
+---
+title: "Python과 Rust 비교"
+section: "엔진 동작 원리"
+purpose: "기본 엔진은 Python입니다. Rust로 옮긴 전략은 별도 실행 모듈을 설치해 선택합니다."
+---
+
 # 백테스트 실행 provider
 
 연구 WFA의 Rust provider는 단일 실행 `run(request)` 외에 선택적

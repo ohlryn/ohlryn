@@ -1,3 +1,9 @@
+---
+title: "Rebalancing"
+section: "Engine behavior"
+purpose: "Find the callbacks that adjust multiple instruments together."
+---
+
 # Portfolio targets
 
 `IStrategy.portfolio_rebalance_enable = True` opts into a portfolio transaction

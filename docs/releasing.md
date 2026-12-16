@@ -1,3 +1,9 @@
+---
+title: "Package releases"
+section: "Project maintenance"
+purpose: "Follow the packaging and verification steps for a release."
+---
+
 # Releases
 
 ## Python versioning policy

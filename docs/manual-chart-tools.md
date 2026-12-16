@@ -1,3 +1,9 @@
+---
+title: "Chart tools"
+section: "Live operations"
+purpose: "Chart lookups run independently of order commands."
+---
+
 # Manual chart tools
 
 Manual keeps chart reads separate from order commands. The optional authenticated

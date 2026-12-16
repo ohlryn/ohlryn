@@ -1,3 +1,9 @@
+---
+title: "Rust providers"
+section: "Engine behavior"
+purpose: "Connect a ported strategy to the shared Rust candle loop."
+---
+
 # Rust providers
 
 A strategy project can port its Python strategies to Rust and run them with

@@ -1,11 +1,16 @@
-# Install and first run
+---
+title: "Run your first backtest"
+section: "Get started"
+open_sections: 3
+---
 
-Use Git and Python 3.12 or newer. The repository includes synthetic prices
-and two example strategies. No API keys or trading account are required.
-On Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`
-and enter multi-line commands on one line without the `\` characters.
+# Run your first backtest {#install-and-first-run}
 
-## Installing from source
+Use Git and Python 3.12 or later. The example runs two strategies on 180 days of synthetic data. No account or API keys are needed.
+
+## 1. Check the installation {#installing-from-source}
+
+On macOS or Linux, run the commands below. In Windows PowerShell replace the `source` line with `.\.venv\Scripts\Activate.ps1` and join multi-line commands without the trailing `\`.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
@@ -16,24 +21,34 @@ python -m pip install -e .
 ohlryn doctor
 ```
 
-Look for `status: ok` from `ohlryn doctor`. If a dependency is missing,
-it prints `status: error` and tells you what to install. See
-[When a run is refused](troubleshooting.md) to check a specific config and
-[Deploying a bot](deploying.md) to build a deployment candidate.
+**Check** · Look for `status: ok`. If it fails, see [troubleshooting](troubleshooting.md). To build a deployment candidate, see [Deploying a bot](deploying.md).
 
-## Running the committed example
+## 2. Run the example {#running-the-committed-example}
 
-Run this from the repository directory. `--run-id walkthrough` names the result
-folder. For another run, choose a new ID and use its printed `artifact` path
-in subsequent commands.
+Run this in the repository directory. For another run, change `walkthrough` to a fresh name and use the same name in the report command.
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
-Check that the output reports five trades and gives the artifact folder.
-An **artifact** is the set of files saved by a run. The example prints:
+```text
+trades: 5
+artifact: runs/walkthrough
+```
+
+Look for **five trades**. The `artifact` path points to your saved run.
+
+## 3. Open the report
+
+```bash
+ohlryn report runs/walkthrough --definition generic-summary
+```
+
+[Inspect the first trade and its costs →](reading-results.md)
+
+<details class="opt" markdown="1">
+<summary>Full output and diagnostics</summary>
 
 ```
 run_id: walkthrough
@@ -116,24 +131,24 @@ Progress messages, such as a reduced order size or a forced close, go to
 **stderr**, the diagnostic output. Results go to stdout. This keeps a command
 such as `ohlryn backtest ... | grep artifact` separate from the diagnostics.
 
+</details>
+
 ## Checking that it reproduces
 
 Fix the run ID and creation time, then compare the saved files with the
-repository's expected result. Success prints `IDENTICAL`:
+repository's expected datasets. Success prints `IDENTICAL`:
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data \
   --run-id walkthrough --created-at 2026-07-01T00:00:00Z --output out
 
-diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL
+diff -r out/walkthrough/data examples/guide-walkthrough/expected/data && echo IDENTICAL
 ```
 
-With those two values fixed, the files should match **byte for byte**.
-If you omit them, each run gets a fresh `run_id` and the current time; only
-those values change. If other bytes differ, check whether the config, strategy
-source, or candles changed. The manifest described in
-[Reading results](reading-results.md) records which inputs were used.
+The data files should match byte for byte. The `manifest.json` described in
+[Reading results](reading-results.md) also records the inputs and engine version.
+A different engine version can change the manifest and its fingerprint.
 
 ---
 

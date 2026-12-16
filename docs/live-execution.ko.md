@@ -1,3 +1,9 @@
+---
+title: "주문 추적과 복구"
+section: "엔진 동작 원리"
+purpose: "주문 응답이 끊겼을 때 주문 ID와 누적 체결량으로 이전 상태를 확인합니다."
+---
+
 # 라이브 실행 생명주기
 
 `ohlryn.live.execution`은 라이브 주문의 정체성, 상태, 누적 체결 watermark,

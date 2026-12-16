@@ -1,3 +1,9 @@
+---
+title: "Deploy a bot"
+section: "Live operations"
+purpose: "Review the target environment and the rollback procedure."
+---
+
 # Deploying a bot
 
 A deployment turns one or more backtested strategy documents into one bot. The

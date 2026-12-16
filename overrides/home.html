@@ -1,0 +1,103 @@
+{% extends "main.html" %}
+{% set ko = config.theme.language == "ko" %}
+
+{% block hero %}
+<section class="hero-c">
+  <div class="wrap split">
+    <div class="message">
+      <div class="kicker"><i></i> OHLRYN &nbsp; / &nbsp; PRE-ALPHA</div>
+      <h1>
+        {{ '하나의 Python 전략으로' if ko else 'One Python strategy.' }}<br>
+        <em>{{ '백테스트부터 실거래까지' if ko else 'From backtest to live.' }}</em>
+      </h1>
+      <p>
+        {{ '같은 코드로 과거 데이터를 검증하고 실거래에 연결하세요. 결과가 다르면 신호와 주문, 체결 기록을 거래별로 비교할 수 있습니다.' if ko
+           else 'Run the same strategy on historical and live data. When results diverge, compare signals, orders and fills one trade at a time.' }}
+      </p>
+      <nav class="actions" aria-label="{{ '시작하기' if ko else 'Get started' }}">
+        <a href="guide/installation/">{{ '첫 백테스트 실행' if ko else 'Run a backtest' }} &nbsp; →</a>
+        <a href="design/">{{ '설계 살펴보기' if ko else 'Explore the design' }}</a>
+      </nav>
+      <small>{{ '예제 실행에는 계좌나 API 키가 필요 없습니다.' if ko else 'Try the example without an account or API key.' }}</small>
+      <p class="strategy-languages">
+        {{ '전략은 Python으로 작성하고, 백테스트에서는' if ko else 'Write strategies in Python or backtest a port with the optional' }}
+        <a href="rust-providers/">{{ '선택 사항인 Rust 엔진' if ko else 'Rust engine' }}</a>{{ '으로 이식한 전략을 실행할 수 있습니다.' if ko else '.' }}
+      </p>
+    </div>
+    <div class="screen" data-trade-chart>
+      <div class="between cap">
+        <strong>{{ '예제 계좌의 자산 변화' if ko else 'Example account equity' }}</strong>
+        <span>{{ '합성 데이터' if ko else 'Synthetic data' }}</span>
+      </div>
+      <p>{{ '2026년 1월 – 6월  ·  시작 자산 = 100' if ko else 'Jan – Jun 2026  ·  Starting equity = 100' }}</p>
+      <div class="graph">{% include 'partials/trade-chart.html' %}</div>
+      <div class="trade">
+        <div class="between">
+          <div class="ctrl">
+            <button type="button" id="prev" hidden aria-label="{{ '이전 거래' if ko else 'Previous trade' }}">←</button>
+            <span id="counter">{{ '거래' if ko else 'Trade' }} 1 / 5</span>
+            <button type="button" id="next" hidden aria-label="{{ '다음 거래' if ko else 'Next trade' }}">→</button>
+          </div>
+          <a href="guide/reading-results/">{{ '비용과 손익 읽기' if ko else 'Understand costs' }} ↗</a>
+        </div>
+        <div id="receipt" role="status">
+          <span>DEMO &nbsp; 02.10 – 03.04</span>
+          <b class="neg">{{ '순손익' if ko else 'Net' }} −11.91 USDT</b>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+<div class="wrap entry">
+  <div class="between">
+    <h2>{{ '무엇을 해보고 싶으세요?' if ko else 'Where to start' }}</h2>
+    <a href="guide/">{{ '전체 가이드' if ko else 'All guides' }} →</a>
+  </div>
+  {% set routes = [
+    ('guide/installation/', '예제 실행' if ko else 'Run the example',
+      '합성 데이터 180일과 전략 두 개로 첫 거래 5건을 확인합니다.' if ko
+      else 'Run two strategies on 180 days of synthetic data to reproduce five trades.'),
+    ('guide/writing-a-strategy/', '내 전략 작성' if ko else 'Write a strategy',
+      'Python으로 진입과 청산 조건을 정하고 시장 데이터에 적용합니다.' if ko
+      else 'Set entry and exit rules in Python and test them on market data.'),
+    ('guide/reading-results/', '거래 분석' if ko else 'Inspect a trade',
+      '비용을 반영하기 전과 후의 손익을 비교하고 원본 기록을 찾습니다.' if ko
+      else 'Compare profit before and after costs, then open the underlying records.'),
+  ] %}
+  <div class="routes">
+    {% for path, label, description in routes %}
+      <a href="{{ path }}">
+        <h3>{{ label }} <b aria-hidden="true">↗</b></h3>
+        {{ description }}
+      </a>
+    {% endfor %}
+  </div>
+</div>
+<div class="case">
+  <div class="wrap">
+    <div>
+      <div class="kicker">{{ '설계 사례' if ko else 'DESIGN NOTE' }}</div>
+      <h2>{{ '여러 전략이 한 계좌를 공유합니다' if ko else 'Multiple strategies share one account' }}</h2>
+      <p>
+        {{ '첫 주문이 사용한 자금은 다음 주문에 쓸 수 없습니다. 올린은 주문을 시간순으로 처리해 전략을 따로 실행할 때 놓치기 쉬운 자금 제약을 드러냅니다.' if ko
+           else 'Once the first order uses cash, the next order has less to spend. Processing orders in time order reveals constraints separate tests can miss.' }}
+      </p>
+      <a href="design/">{{ '다섯 가지 설계 사례 읽기' if ko else 'Explore five design choices' }} →</a>
+    </div>
+    <figure class="funds">
+      <figcaption>{{ '설명용 예시 · 현금 100' if ko else 'Illustration · 100 in cash' }}</figcaption>
+      <div>
+        <b>{{ '첫 주문 70' if ko else 'First order 70' }}</b>
+        <span>{{ '잔여 30' if ko else 'Left 30' }}</span>
+      </div>
+    </figure>
+  </div>
+</div>
+{% endblock %}
+
+{% block content %}
+<details class="opt full">
+  <summary>{{ '전체 지원 범위와 문서 목록' if ko else 'Support and reference index' }}</summary>
+  {{ page.content }}
+</details>
+{% endblock %}
