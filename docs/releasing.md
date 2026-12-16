@@ -51,12 +51,13 @@ cargo test
 Before pushing a release tag, a repository administrator configures the
 following on the public `ohlryn/ohlryn` repository:
 
-- Create the GitHub environments `testpypi` and `pypi`. In both, require
-  maintainer approval, disable administrator bypass and allow deployments
-  only from tags matching `v*`.
-- Register a GitHub Actions Trusted Publisher on each index for the `ohlryn`
-  project, using owner `ohlryn`, repository `ohlryn`, workflow filename
-  `release.yml`, and the corresponding environment name.
+- Create the GitHub environment `pypi`. Require maintainer approval, disable
+  administrator bypass and allow deployments only from tags matching `v*`.
+- In [PyPI account publishing settings](https://pypi.org/manage/account/publishing/),
+  register a GitHub Actions publisher. Set the project name, owner and
+  repository to `ohlryn`, workflow filename to `release.yml` and environment
+  to `pypi`. A [pending publisher](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)
+  stays pending until the first upload and does not reserve the name.
 - Set the [public-boundary inventory secret](public-boundary.md) in the repository.
 - Enable [private vulnerability reporting](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)
   so the reporting form in the security policy is available.
@@ -77,10 +78,13 @@ Cut releases manually as needed.
    ```
 
 3. The tag push runs `release.yml`, which checks the sdist and wheel versions
-   against the tag and scans both files. Approve the `testpypi` deployment and
-   verify installation from TestPyPI. Approve the `pypi` deployment after the
-   rehearsal passes. Both jobs use Trusted Publishing and upload the same
-   checked files. Treat published tags and distribution filenames as permanent.
+   against the tag and scans both files. A separate job installs that wheel
+   in a clean environment without a source checkout. It runs `ohlryn doctor`
+   and `ohlryn init`, backtests synthetic data and reads a summary from the
+   saved run.
+4. After verification passes, review the logs and version before approving the
+   `pypi` deployment. Trusted Publishing uploads the same checked sdist and
+   wheel. Treat published tags and distribution filenames as permanent.
 
 ## Updating live bots
 

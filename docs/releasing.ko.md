@@ -44,11 +44,12 @@ cargo test
 
 릴리스 tag를 push하기 전에 저장소 관리자가 공개 `ohlryn/ohlryn` 저장소를 설정합니다.
 
-- GitHub 환경 `testpypi`와 `pypi`를 만듭니다. 두 환경 모두 관리자 승인을 요구하고,
-  관리자 우회를 끄고, `v*` 패턴에 맞는 tag에서만 배포를 허용합니다.
-- 두 인덱스의 `ohlryn` 프로젝트에 각각 GitHub Actions Trusted Publisher를
-  등록합니다. 소유자와 저장소는 모두 `ohlryn`, 워크플로 파일 이름은 `release.yml`로
-  지정하고 인덱스에 맞는 환경 이름을 입력합니다.
+- GitHub 환경 `pypi`를 만들고 관리자의 승인을 요구합니다. 관리자 우회를 끄고
+  `v*` 패턴에 맞는 태그에서만 배포를 허용합니다.
+- PyPI의 [게시자 설정](https://pypi.org/manage/account/publishing/)에서 GitHub Actions를
+  등록합니다. 프로젝트 이름, 소유자, 저장소는 각각 `ohlryn`, 워크플로 파일 이름은
+  `release.yml`, 환경은 `pypi`입니다. [첫 업로드 전](https://docs.pypi.org/trusted-publishers/creating-a-project-through-oidc/)에는
+  게시자가 대기 상태로 표시되며 프로젝트 이름은 예약되지 않습니다.
 - 저장소에 [공개 경계 검사 시크릿](public-boundary.md)을 설정합니다.
 - 보안 정책의 신고 양식을 사용할 수 있도록
   [비공개 취약점 신고](https://docs.github.com/en/code-security/how-tos/report-and-fix-vulnerabilities/configure-vulnerability-reporting/configure-for-a-repository)를 켭니다.
@@ -68,10 +69,13 @@ cargo test
    git push origin refs/tags/v0.1.0a1
    ```
 
-3. 태그 push로 실행된 `release.yml`은 sdist와 wheel의 버전을 태그와 대조하고 두
-   파일을 검사합니다. `testpypi` 배포를 승인하고 TestPyPI에서 설치를 검증합니다.
-   리허설이 통과하면 `pypi` 배포를 승인합니다. 두 작업은 Trusted Publishing으로
-   검사한 동일 파일을 올립니다. 공개한 태그와 배포 파일 이름은 다시 쓰지 않습니다.
+3. 태그를 push하면 `release.yml`이 sdist와 wheel의 버전을 태그와 대조한 뒤 두
+   파일을 검사합니다. 별도 작업에서 소스 코드를 복제하지 않고 검사한 wheel을 새
+   환경에 설치합니다. `ohlryn doctor`와 `ohlryn init`을 실행하고 합성 데이터로
+   백테스트한 뒤 저장된 결과에서 요약 보고서를 생성합니다.
+4. 검증이 통과하면 실행 로그와 버전을 확인하고 `pypi` 배포를 승인합니다.
+   Trusted Publishing으로 검사한 sdist와 wheel을 그대로 올립니다. 공개한 태그와
+   배포 파일 이름은 다시 쓰지 않습니다.
 
 ## 라이브 봇 버전 올리기
 
