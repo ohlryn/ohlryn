@@ -2,31 +2,45 @@
 title: "결과 읽기"
 section: "처음 시작하기"
 open_sections: 2
+guide_step: reading-results
 ---
 
-# 결과 읽기
+# 첫 거래에 든 비용 확인하기 {#결과-읽기}
 
-첫 예제에서 **한 거래에 비용이 얼마나 들었는지** 확인해 봅시다. 아래 값은 합성 데이터로 계산한 예시입니다.
+합성 데이터로 실행한 첫 거래는 비용을 반영하면 손실이 약 **4.80 USDT** 늘어납니다.
 
 ## 첫 거래의 손익 {#첫-거래를-따라가세요}
 
-2월 10일에 진입해 3월 4일에 청산한 `DEMO/USDT` 거래입니다. 비용을 반영하니 손실이 약 4.80 USDT 늘었습니다.
+<figure class="loss"><figcaption>DEMO/USDT · 2월 10일 → 3월 4일 · USDT</figcaption><div><span>비용 전 손익</span><i style="width:59.7%"></i><b>−7.11</b></div><div><span>비용 반영 후</span><i style="width:100%"></i><b>−11.91</b></div></figure>
 
-<figure class="loss"><figcaption>DEMO/USDT &nbsp; · &nbsp; USDT</figcaption><div><span>비용 전 손익</span><i style="width:59.7%"></i><b>−7.11</b></div><div><span>비용 반영 후</span><i style="width:100%"></i><b>−11.91</b></div></figure>
+슬리피지(예상 가격과 체결 가격의 차이)는 체결가에 이미 반영돼 있으므로 한 번 더 빼지 마세요.
 
-`trades.parquet`에서 `gross_pnl`과 `net_pnl`을 비교하세요. 슬리피지(예상 가격과 체결 가격의 차이)는 체결 가격에 이미 반영돼 있습니다. 한 번 더 빼지 마세요.
+<details class="opt" markdown="1">
+<summary>어느 파일에서 확인하나요?</summary>
+
+`runs/walkthrough/data/trades.parquet`에서 첫 거래의 `gross_pnl`과 `net_pnl`을 비교하세요.
+
+</details>
 
 ## 계좌 전체의 결과 {#실행-전체와-비교하세요}
-
-```bash
-ohlryn report runs/walkthrough --definition generic-summary
-```
 
 | 지표 | 예제 값 | 읽는 법 |
 |---|---:|---|
 | 거래 수 | 5건 | 위에서 본 거래를 포함한 전체 건수 |
 | 수익률 | 13.84% | 시작 자산 대비 마지막 자산의 변화 |
 | 최대 낙폭 | −1.07% | 평가 자산이 이전 고점에서 가장 크게 하락한 폭 |
+
+<details class="opt" markdown="1">
+<summary>보고서 다시 열기</summary>
+
+```bash
+ohlryn report runs/walkthrough --definition generic-summary
+```
+
+</details>
+
+[예제 시세 파일 찾기 →](data.md)
+{ .guide-next }
 
 [지표 계산법](../report-metrics.md) · [다음 예제에 쓸 시장 데이터 받기 →](market-data.md)
 

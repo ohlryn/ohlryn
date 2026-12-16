@@ -1,10 +1,45 @@
 ---
 title: "데이터 저장과 불러오기"
 section: "전략 연구"
-purpose: "데이터가 보이지 않으면 저장 폴더, 거래소 이름, 종목과 봉 주기를 차례로 확인하세요."
+open_sections: 1
+guide_step: data
 ---
 
-# 데이터 준비
+# 시세 파일 찾기 {#데이터-준비}
+
+첫 백테스트가 읽는 `DEMO/USDT`의 일봉 파일입니다.
+
+## 합성 예제의 시세 파일
+
+```text
+examples/guide-walkthrough/data/
+└── demo-venue/
+    └── DEMO_USDT-1d.feather
+```
+
+<details class="opt" markdown="1">
+<summary>터미널에서 파일 확인하기</summary>
+
+```bash
+python -c "from pathlib import Path; print(Path('examples/guide-walkthrough/data/demo-venue/DEMO_USDT-1d.feather').is_file())"
+```
+
+저장소 폴더에서 실행하면 `True`가 표시됩니다.
+
+</details>
+
+| 확인할 값 | 예제 값 |
+|---|---|
+| 데이터 폴더 | `examples/guide-walkthrough/data` |
+| 거래소 | `demo-venue` |
+| 종목 · 주기 | `DEMO/USDT` · `1d` |
+
+찾을 수 없다면 저장소 폴더에서 실행 중인지 먼저 확인하세요. 다른 프로젝트의 기본 저장 위치와 파일명 규칙은 아래에서 확인할 수 있습니다.
+
+[시장 데이터 내려받기 →](market-data.md)
+{ .guide-next }
+
+## 저장 경로와 파일 이름
 
 Ohlryn은 선택한 저장 루트에서 시장 데이터를 읽습니다. `[paths].root`를 선언한
 프로젝트는 별도 `[paths].data`가 없으면 `<root>/data`를 사용합니다. 기존 로컬

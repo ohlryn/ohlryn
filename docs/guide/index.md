@@ -11,7 +11,9 @@ Start with the **bundled example**. No exchange account or market download is ne
 
 1. [Install and run](installation.md) · Run two strategies on synthetic data.
 2. [Read the results](reading-results.md) · Check the costs of the first of five trades.
-3. [Explore the design](../design.md) · See how strategies share an account.
+3. [Find the example data file](data.md) · Locate the daily candles used in the first trade.
+
+[Explore the design](../design.md) · See how strategies share an account.
 
 ## Research on market data
 

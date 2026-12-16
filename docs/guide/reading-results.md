@@ -2,31 +2,45 @@
 title: "Read the results"
 section: "Get started"
 open_sections: 2
+guide_step: reading-results
 ---
 
-# Read the results {#reading-results}
+# Check the first trade’s costs {#reading-results}
 
-Check **what one trade cost** in the first example. All values here come from synthetic prices.
+Costs increase the first trade’s loss by about **4.80 USDT** in the synthetic example.
 
 ## The first trade {#follow-the-first-trade}
 
-The `DEMO/USDT` position opened on February 10 and closed on March 4. Costs increased the loss by about 4.80 USDT.
+<figure class="loss"><figcaption>DEMO/USDT · Feb 10 → Mar 4 · USDT</figcaption><div><span>Before costs</span><i style="width:59.7%"></i><b>−7.11</b></div><div><span>After costs</span><i style="width:100%"></i><b>−11.91</b></div></figure>
 
-<figure class="loss"><figcaption>DEMO/USDT &nbsp; · &nbsp; USDT</figcaption><div><span>Before costs</span><i style="width:59.7%"></i><b>−7.11</b></div><div><span>After costs</span><i style="width:100%"></i><b>−11.91</b></div></figure>
+The fill price already accounts for slippage. Deducting it again would count it twice.
 
-Compare `gross_pnl` and `net_pnl` in `trades.parquet`. Slippage is already in the fill price. Deducting it again would count it twice.
+<details class="opt" markdown="1">
+<summary>Find the trade in the saved file</summary>
+
+Compare `gross_pnl` and `net_pnl` for the first row in `runs/walkthrough/data/trades.parquet`.
+
+</details>
 
 ## The whole account {#compare-with-the-full-run}
-
-```bash
-ohlryn report runs/walkthrough --definition generic-summary
-```
 
 | Metric | Example | Meaning |
 |---|---:|---|
 | Trades | 5 | All trades, including the one above |
 | Return | 13.84% | Change from starting to final equity |
 | Maximum drawdown | −1.07% | Largest decline from a previous equity peak |
+
+<details class="opt" markdown="1">
+<summary>Reopen the report</summary>
+
+```bash
+ohlryn report runs/walkthrough --definition generic-summary
+```
+
+</details>
+
+[Find the example data file →](data.md)
+{ .guide-next }
 
 [Metric definitions](../report-metrics.md) · [Download market data →](market-data.md)
 

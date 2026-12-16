@@ -1,15 +1,11 @@
 ---
 title: "Configure a backtest"
 section: "Research"
-purpose: "Choose strategies, instruments and account settings for a run."
 ---
 
 # Set up a backtest
 
-The config file tells Ohlryn what to trade, how much money to start with,
-which costs to include, and where to read the data and strategy code.
-Start with the example you ran in the installation chapter. Use the tables
-below to check a setting before you change it.
+Open `examples/guide-walkthrough/config.jsonc` from the first run. Before changing instruments, starting cash, costs or data paths, check the effect of each field below.
 
 This smaller example uses the strategy class's default parameters and a capital
 weight of `1.0`. For cross and isolated accounts, it leaves account-level

@@ -2,42 +2,57 @@
 title: "첫 백테스트 실행하기"
 section: "처음 시작하기"
 open_sections: 3
+guide_step: installation
 ---
 
 # 첫 백테스트 실행하기 {#설치와-첫-실행}
 
-Git과 Python 3.12 이상을 준비하세요. 저장소에 든 180일치 합성 데이터로 두 전략을 실행합니다. 계좌와 API 키는 필요 없습니다.
+Git과 Python 3.12 이상을 준비하세요. 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
 
 ## 1. 설치 확인 {#소스에서-설치하기}
 
-macOS와 Linux에서는 아래 명령을 실행하세요. Windows PowerShell에서는 `source` 줄을 `.\.venv\Scripts\Activate.ps1`으로 바꾸고, 여러 줄 명령은 줄 끝의 `\`를 빼고 한 줄로 입력하세요.
+=== "macOS / Linux"
 
-```bash
-git clone https://github.com/ohlryn/ohlryn.git
-cd ohlryn
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
-ohlryn doctor
-```
+    ```bash
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install -e .
+    ohlryn doctor
+    ```
 
-**확인** · `status: ok`가 나오면 준비됐습니다. 오류가 나오면 [설치와 설정 문제](troubleshooting.md)를 확인하세요. 배포 후보를 만들려면 [봇 배포하기](deploying.md)를 참고하세요.
+=== "Windows PowerShell"
+
+    ```powershell
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install -e .
+    ohlryn doctor
+    ```
+
+**설치 확인** · `status: ok`
+
+[설치 문제](troubleshooting.md) · [봇 배포하기](deploying.md)
 
 ## 2. 예제 실행 {#커밋된-예제-그대로-돌리기}
 
-저장소 폴더에서 실행하세요. 다시 실행할 때는 `walkthrough`를 새 이름으로 바꾸고 다음 명령에도 같은 이름을 쓰세요.
+저장소 폴더에서 실행하세요.
 
 ```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data --run-id walkthrough --output runs
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
-```text
-trades: 5
-artifact: runs/walkthrough
-```
+**결과 확인** · `trades: 5` · 저장 위치 `runs/walkthrough`
 
-거래가 **5건**이면 성공입니다. `artifact`는 실행 기록을 저장한 폴더입니다.
+<details class="opt" markdown="1">
+<summary>같은 예제를 다시 실행하려면?</summary>
+
+다시 실행할 때는 `--run-id walkthrough`의 이름을 바꾸고 결과를 열 때도 같은 이름을 쓰세요.
+
+</details>
 
 ## 3. 결과 열기
 
@@ -46,6 +61,7 @@ ohlryn report runs/walkthrough --definition generic-summary
 ```
 
 [첫 거래의 손익과 비용 확인하기 →](reading-results.md)
+{ .guide-next }
 
 <details class="opt" markdown="1">
 <summary>전체 출력과 진단 메시지</summary>

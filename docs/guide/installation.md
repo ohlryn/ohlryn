@@ -2,42 +2,57 @@
 title: "Run your first backtest"
 section: "Get started"
 open_sections: 3
+guide_step: installation
 ---
 
 # Run your first backtest {#install-and-first-run}
 
-Use Git and Python 3.12 or later. The example runs two strategies on 180 days of synthetic data. No account or API keys are needed.
+Use Git and Python 3.12 or later to reproduce five trades on synthetic data. No account or API key is needed.
 
 ## 1. Check the installation {#installing-from-source}
 
-On macOS or Linux, run the commands below. In Windows PowerShell replace the `source` line with `.\.venv\Scripts\Activate.ps1` and join multi-line commands without the trailing `\`.
+=== "macOS / Linux"
 
-```bash
-git clone https://github.com/ohlryn/ohlryn.git
-cd ohlryn
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
-ohlryn doctor
-```
+    ```bash
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install -e .
+    ohlryn doctor
+    ```
 
-**Check** · Look for `status: ok`. If it fails, see [troubleshooting](troubleshooting.md). To build a deployment candidate, see [Deploying a bot](deploying.md).
+=== "Windows PowerShell"
+
+    ```powershell
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install -e .
+    ohlryn doctor
+    ```
+
+**Installation check** · `status: ok`
+
+[Installation help](troubleshooting.md) · [Deploy a bot](deploying.md)
 
 ## 2. Run the example {#running-the-committed-example}
 
-Run this in the repository directory. For another run, change `walkthrough` to a fresh name and use the same name in the report command.
+Run this from the repository directory.
 
 ```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data --run-id walkthrough --output runs
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
-```text
-trades: 5
-artifact: runs/walkthrough
-```
+**Expected result** · `trades: 5` · saved to `runs/walkthrough`
 
-Look for **five trades**. The `artifact` path points to your saved run.
+<details class="opt" markdown="1">
+<summary>Run the example again</summary>
+
+Choose a fresh name for `--run-id walkthrough` and use that name when you open the report.
+
+</details>
 
 ## 3. Open the report
 
@@ -46,6 +61,7 @@ ohlryn report runs/walkthrough --definition generic-summary
 ```
 
 [Inspect the first trade and its costs →](reading-results.md)
+{ .guide-next }
 
 <details class="opt" markdown="1">
 <summary>Full output and diagnostics</summary>

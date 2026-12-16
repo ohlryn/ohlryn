@@ -17,10 +17,11 @@ function prepareArticle(reader) {
 
   const headings = Array.from(article.querySelectorAll(":scope > h2"));
   const openSections = reader.dataset.openSections;
+  // Guides choose what to fold so prerequisites and warnings stay with commands.
   if (
     openSections !== "" ||
-    headings.length > 7 ||
-    article.textContent.length > 5300
+    (!reader.hasAttribute("data-guide") &&
+      (headings.length > 7 || article.textContent.length > 5300))
   ) {
     for (const heading of headings.slice(Number(openSections))) {
       const content = [];

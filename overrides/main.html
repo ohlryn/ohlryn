@@ -26,9 +26,20 @@
 
 {% block content %}
   {% if page and page.meta.section %}
-    <div class="kicker" data-reader data-open-sections="{{ page.meta.open_sections | default('') }}">
-      {{ page.meta.section }}
-    </div>
+    <div class="kicker" data-reader data-open-sections="{{ page.meta.open_sections | default('') }}"
+      {% if page.file.src_uri.startswith('guide/') %}data-guide{% endif %}>{{ page.meta.section }}</div>
+  {% endif %}
+  {% if page and page.meta.guide_step %}
+    {% set ko = config.theme.language == 'ko' %}
+    <nav class="guide-steps" aria-label="{{ '합성 예제 따라 하기' if ko else 'Synthetic example' }}">
+      {% for slug, title in [
+        ('installation', '첫 실행' if ko else 'First run'),
+        ('reading-results', '손익 확인' if ko else 'Read results'),
+        ('data', '시세 파일 찾기' if ko else 'Find data'),
+      ] %}
+        <a href="../{{ slug }}/"{% if page.meta.guide_step == slug %} aria-current="page"{% endif %}>{{ title }}</a>
+      {% endfor %}
+    </nav>
   {% endif %}
   {% if page and page.meta.purpose %}
     <template id="reader-intro"><p class="intro-text">{{ page.meta.purpose }}</p></template>

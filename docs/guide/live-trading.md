@@ -1,7 +1,6 @@
 ---
 title: "Live setup and recovery"
 section: "Live operations"
-purpose: "Review offline checks, read-only access and restart recovery."
 ---
 
 # Trading live
@@ -10,14 +9,12 @@ Ohlryn does not provide investment advice. Live orders can cause real financial
 losses. Use Ohlryn at your own risk. The software is provided without warranty
 under the [license](https://github.com/ohlryn/ohlryn/blob/main/LICENSE).
 
-Live trading is the one place in this framework where being wrong costs money,
-so the whole shape of this chapter is: prove it without an account, then prove
-it against an account without orders, and only then open orders deliberately.
+1. Run the [offline example](#run-the-offline-example) without an account.
+2. Follow the [account guide](account-and-trading.md) to check the connection with orders disabled.
+3. Review the prerequisites and stop conditions under [Opening orders](#opening-orders) before enabling orders.
 
-The default is not a setting you remember to leave alone. A run whose config
-does not enable orders, or whose strategies no longer match their verified
-runs, holds a venue capability that **has no order-writing method at all**. It
-cannot place an order by mistake, because there is nothing to call.
+If the config disables orders or the strategy no longer matches its verified run, the bot has no order-writing method.
+For stopping and restarting, see [State and recovery](#state-shutdown-and-restart).
 
 ## What Ohlryn owns, and what you bring
 

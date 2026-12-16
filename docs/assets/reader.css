@@ -8,11 +8,11 @@ body {
     "Apple SD Gothic Neo",
     Arial,
     sans-serif;
-  --ink: #102d39;
-  --sea: #096957;
-  --soft: #f1f6f4;
-  --line: #d7e3e1;
-  --muted: #495e65;
+  --ink: #232b28;
+  --sea: #075847;
+  --soft: #f4f6f5;
+  --line: #dce3df;
+  --muted: #52605a;
   --md-typeset-a-color: var(--sea);
   --md-accent-fg-color: var(--sea);
   --md-primary-fg-color: var(--sea);
@@ -21,12 +21,12 @@ body {
   --md-default-fg-color--light: var(--muted);
 }
 body[data-md-color-scheme="slate"] {
-  --ink: #f5f9fd;
-  --sea: #80efd0;
-  --soft: #22313d;
-  --line: #3f555f;
-  --muted: #c0cdd1;
-  --md-default-bg-color: #12212d;
+  --ink: #eef2ef;
+  --sea: #8de0be;
+  --soft: #252f2b;
+  --line: #3c4a43;
+  --muted: #bbc9c0;
+  --md-default-bg-color: #19211e;
 }
 .md-header {
   background: var(--md-default-bg-color);
@@ -68,16 +68,16 @@ body[data-md-color-scheme="slate"] {
   line-height: 1.5;
 }
 .md-nav__item {
-  padding-top: 3px;
-  padding-bottom: 3px;
+  padding-block: 2px;
 }
 .md-nav__link {
   margin-top: 0;
-  padding: 6px 8px;
-  border-radius: 5px;
+  padding: 4px 9px;
+  border-inline-start: 2px solid transparent;
 }
-.md-nav__link--active {
-  background: var(--soft);
+.md-nav .md-nav__item > .md-nav__link--active {
+  border-inline-start-color: var(--sea);
+  color: var(--sea);
   font-weight: 700;
 }
 .md-nav__title {
@@ -88,11 +88,12 @@ body[data-md-color-scheme="slate"] {
 }
 .md-typeset {
   font-size: 16px;
-  line-height: 1.8;
+  line-height: 1.65;
   overflow-wrap: anywhere;
 }
 .md-content__inner {
-  margin-top: 12px;
+  margin-top: 6px;
+  padding-top: 8px;
 }
 .md-content {
   min-width: 0;
@@ -112,11 +113,11 @@ body[data-md-color-scheme="slate"] {
 }
 .md-typeset h1 {
   font-size: 35px;
-  margin: 14px 0 20px;
+  margin: 14px 0 16px;
 }
 .md-typeset h2 {
   font-size: 23px;
-  margin: 2em 0 0.65em;
+  margin: 1.6em 0 0.55em;
 }
 .md-typeset h3 {
   font-size: 19px;
@@ -130,17 +131,14 @@ body[data-md-color-scheme="slate"] {
   margin: 1em 0;
 }
 .md-typeset .intro-text {
-  color: var(--sea);
-  font-weight: 600;
-  padding: 12px 18px;
-  border-left: 3px solid var(--sea);
-  background: var(--soft);
+  color: var(--muted);
+  font-size: 15px;
 }
 .md-typeset pre > code {
-  padding: 18px 42px 18px 20px;
+  padding: 13px 48px 13px 16px;
   line-height: 1.7;
   font-size: 13px;
-  border-radius: 9px;
+  border-radius: 6px;
 }
 .md-typeset code {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -149,24 +147,25 @@ body[data-md-color-scheme="slate"] {
 .md-typeset table:not([class]) {
   font-size: 14px;
   line-height: 1.6;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+  border: 0;
+  border-collapse: collapse;
 }
 .md-typeset table:not([class]) th {
   background: var(--soft);
   min-width: 94px;
 }
 .md-typeset .opt {
-  border: 1px solid var(--line);
+  border: 0;
+  border-block-start: 1px solid var(--line);
+  border-radius: 0;
   box-shadow: none;
   font-size: inherit;
-  border-radius: 9px;
   scroll-margin-top: 85px;
   margin: 12px 0;
 }
 .md-typeset .opt summary {
-  background: var(--soft);
-  padding: 14px 40px 14px 16px;
+  background: transparent;
+  padding: 10px 32px 10px 4px;
   font-weight: 600;
   line-height: 1.5;
 }
@@ -189,11 +188,7 @@ body[data-md-color-scheme="slate"] {
   overflow-wrap: anywhere;
 }
 .hero-c {
-  background: linear-gradient(
-    115deg,
-    var(--md-default-bg-color) 12%,
-    var(--soft)
-  );
+  background: var(--md-default-bg-color);
   border-bottom: 1px solid var(--line);
 }
 .split,
@@ -204,7 +199,7 @@ body[data-md-color-scheme="slate"] {
   gap: 5%;
 }
 .split {
-  padding: 68px 0;
+  padding: 56px 0;
 }
 .message h1 {
   font-size: clamp(33px, 3.8vw, 54px);
@@ -274,8 +269,7 @@ body[data-md-color-scheme="slate"] {
   color: #f9ffff;
   border: 1px solid #253f50;
   padding: 26px 30px 22px;
-  border-radius: 16px;
-  box-shadow: 0 12px 30px #0a243316;
+  border-radius: 10px;
 }
 .between,
 .ctrl,
@@ -371,7 +365,7 @@ body[data-md-color-scheme="slate"] {
   color: var(--sea);
 }
 .case {
-  background: var(--soft);
+  border-block: 1px solid var(--line);
 }
 .case h2 {
   margin: 12px 0;
@@ -408,12 +402,12 @@ body[data-md-color-scheme="slate"] {
   margin: 10px 0;
 }
 .loss i {
-  height: 19px;
-  background: #d4754c;
-  border-radius: 3px;
+  height: 10px;
+  background: var(--sea);
+  border-radius: 2px;
 }
 .loss div:first-of-type i {
-  background: #e3ad91;
+  background: var(--muted);
 }
 .loss b {
   text-align: right;
@@ -679,4 +673,81 @@ body[data-md-color-scheme="slate"] {
 .strategy-languages a {
   color: var(--sea);
   text-decoration: underline;
+}
+
+.md-typeset .guide-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.1rem;
+  margin: 0.55rem 0 0.9rem;
+  border-block-end: 1px solid var(--line);
+}
+
+.md-typeset .guide-steps a {
+  padding: 0.3rem 0;
+  border-block-end: 2px solid transparent;
+  color: var(--muted);
+  font-size: 14px;
+  text-decoration: none;
+}
+
+.md-typeset .guide-steps a[aria-current="page"],
+.md-typeset .guide-steps a:hover {
+  border-block-end-color: var(--sea);
+  color: var(--sea);
+  font-weight: 650;
+}
+
+.md-typeset .guide-next {
+  margin-block: 1.2rem 0.75rem;
+  font-weight: 700;
+}
+
+.md-typeset .tabbed-labels > label {
+  color: var(--muted);
+  min-height: 40px;
+}
+
+.js .md-typeset .tabbed-labels::before {
+  background: var(--sea);
+}
+
+.md-typeset .tabbed-labels > label:hover {
+  color: var(--sea);
+}
+
+.md-typeset:has(.guide-steps) .highlight:not(details .highlight) pre > code {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 610px) {
+  .md-typeset:has(.guide-steps) .highlight pre > code {
+    font-size: 12.5px;
+    padding-inline-end: 34px;
+  }
+}
+
+.md-typeset .md-code__button {
+  opacity: 1;
+  color: var(--muted);
+  padding: 5px;
+}
+
+.md-typeset .md-code__button:hover {
+  color: var(--sea);
+}
+
+.md-typeset :is(a, button, summary):focus-visible,
+.md-typeset .tabbed-set > input:focus-visible ~ .tabbed-labels,
+.ctrl button:focus-visible {
+  outline: 2px solid var(--sea);
+  outline-offset: 3px;
+}
+
+.md-typeset figure.loss {
+  border: 0;
+  border-block: 1px solid var(--line);
+  border-radius: 0;
+  padding-inline: 0;
 }

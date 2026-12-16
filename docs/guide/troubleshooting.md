@@ -1,14 +1,11 @@
 ---
 title: "Troubleshooting"
 section: "Get started"
-purpose: "Start with the step that failed and the error printed by the command."
 ---
 
 # When a run is refused
 
-Start with the error message, then find it below. Ohlryn stops when it cannot
-apply a requested setting. It does not silently ignore the setting or replace
-it with a default. The output blocks below are real examples.
+When a command stops, find its error below. Ohlryn stops if it cannot apply a requested setting.
 
 ## First: ask without running
 

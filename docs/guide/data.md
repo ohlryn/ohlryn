@@ -1,10 +1,45 @@
 ---
 title: "Store and load data"
 section: "Research"
-purpose: "If a file is missing, check the root, exchange, instrument and candle interval in order."
+open_sections: 1
+guide_step: data
 ---
 
-# Preparing data
+# Find market data files {#preparing-data}
+
+The first backtest reads this daily candle file for `DEMO/USDT`.
+
+## Find the synthetic candle file
+
+```text
+examples/guide-walkthrough/data/
+└── demo-venue/
+    └── DEMO_USDT-1d.feather
+```
+
+<details class="opt" markdown="1">
+<summary>Check the file from your terminal</summary>
+
+```bash
+python -c "from pathlib import Path; print(Path('examples/guide-walkthrough/data/demo-venue/DEMO_USDT-1d.feather').is_file())"
+```
+
+Run this from the repository directory and look for `True`.
+
+</details>
+
+| Check | Example |
+|---|---|
+| Data directory | `examples/guide-walkthrough/data` |
+| Exchange | `demo-venue` |
+| Instrument · interval | `DEMO/USDT` · `1d` |
+
+If the check fails, start in the repository directory. See the next section for default storage paths and filename rules.
+
+[Download market data →](market-data.md)
+{ .guide-next }
+
+## Storage paths and filenames
 
 Ohlryn keeps market data under the selected storage root. A project with
 `[paths].root` reads `<root>/data` unless it declares `[paths].data`; older
