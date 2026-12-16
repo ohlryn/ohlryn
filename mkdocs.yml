@@ -1,7 +1,12 @@
 site_name: Ohlryn
 site_description: A trading framework for strategy research and live trading
+site_url: !ENV [MKDOCS_SITE_URL, 'https://ohlryn.github.io/ohlryn/']
 repo_url: https://github.com/ohlryn/ohlryn
 docs_dir: docs
+
+validation:
+  links:
+    anchors: warn
 
 theme:
   name: material
