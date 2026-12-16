@@ -1,29 +1,10 @@
 # 설치와 첫 실행
 
-Python 3.12 이상을 준비하세요. PyPI에서 가상 환경에 CLI를 설치하고 함께 제공되는
-예제를 실행합니다. 사전 릴리스만 있는 동안은 설치 단계에서
-`python -m pip install --pre ohlryn`을 사용하세요. Windows PowerShell에서는
-`.\.venv\Scripts\Activate.ps1`로 가상 환경을 활성화합니다.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install ohlryn
-ohlryn doctor
-ohlryn init my-project
-cd my-project
-ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
-```
-
-`ohlryn doctor`로 설치 상태를 확인합니다. `status: ok`가 나오는지 보세요. 필요한
-패키지가 빠졌으면 `status: error`와 함께 설치할 항목을 알려줍니다.
-특정 설정 파일 검사 방법은 [막히는 지점 진단](troubleshooting.md)을, 배포 후보 빌드
-절차는 [봇 배포하기](deploying.md)를 참고하세요.
+Git과 Python 3.12 이상을 준비하세요. 저장소에 포함된 합성 데이터와 예제 전략 두 개를
+사용하므로 거래 계좌나 API 키가 필요 없습니다. Windows PowerShell에서는 가상 환경을
+`.\.venv\Scripts\Activate.ps1`로 활성화하고 아래의 여러 줄 명령은 `\`를 빼고 한 줄로 입력하세요.
 
 ## 소스에서 설치하기
-
-Ohlryn 자체를 개발하거나 저장소에 있는 예제를 실행하려면 저장소를 복제하고
-가상 환경에 설치하세요.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
@@ -34,13 +15,18 @@ python -m pip install -e .
 ohlryn doctor
 ```
 
+`ohlryn doctor`가 `status: ok`를 출력하면 설치가 끝난 것입니다.
+필요한 패키지가 없으면 `status: error`와 함께 설치할 항목을 표시합니다.
+[설정 파일 진단](troubleshooting.md)과 [봇 배포하기](deploying.md)도 참고하세요.
+
 ## 커밋된 예제 그대로 돌리기
 
-저장소 폴더에서 다음 명령을 실행하세요.
+저장소 폴더에서 다음 명령을 실행하세요. `--run-id walkthrough`로 결과 폴더 이름을 정합니다.
+다시 실행할 때는 새 이름을 쓰고 이후 명령에도 출력된 `artifact` 경로를 사용하세요.
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data
+  --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
 거래 수가 5이고 결과 폴더가 표시되는지 확인하세요.
@@ -146,3 +132,18 @@ diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL
 [결과 읽기](reading-results.md)의 manifest에는 실행에 사용한 입력이 기록됩니다.
 
 ---
+
+## 별도 프로젝트 만들기
+
+위 예제와 별개로, `ohlryn init`은 합성 데이터를 담은 새 Git 저장소를 만들고 첫 커밋을 남깁니다.
+Git에 이름과 이메일을 설정한 후 가상 환경을 켠 채 저장소 밖에서 실행하세요.
+
+```bash
+ohlryn init my-project
+cd my-project
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+```
+
+이 예제는 `artifact`에 표시된 폴더에 결과를 저장합니다. 앞에서 실행한 `runs/walkthrough`와는
+다른 예제입니다. PyPI에 버전이 게시되면 별도 프로젝트용 CLI는 `python -m pip install ohlryn`으로도
+설치할 수 있습니다. 사전 릴리스만 게시된 경우에는 `python -m pip install --pre ohlryn`을 사용하세요.

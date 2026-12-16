@@ -1,29 +1,11 @@
 # Install and first run
 
-Use Python 3.12 or newer. Install the CLI from PyPI in a virtual environment and
-run the bundled example. While only pre-releases are available, use
-`python -m pip install --pre ohlryn` for the install step. On Windows PowerShell,
-activate the environment with `.\.venv\Scripts\Activate.ps1`.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install ohlryn
-ohlryn doctor
-ohlryn init my-project
-cd my-project
-ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
-```
-
-`ohlryn doctor` checks the installation. Look for `status: ok`. If a dependency
-is missing, it prints `status: error` and tells you what to install.
-See [When a run is refused](troubleshooting.md) to check a specific config and
-[Deploying a bot](deploying.md) to build a deployment candidate.
+Use Git and Python 3.12 or newer. The repository includes synthetic prices
+and two example strategies. No API keys or trading account are required.
+On Windows PowerShell, activate the environment with `.\.venv\Scripts\Activate.ps1`
+and enter multi-line commands on one line without the `\` characters.
 
 ## Installing from source
-
-To develop Ohlryn itself or use the checked-in examples, clone the repository
-and install the checkout in a virtual environment.
 
 ```bash
 git clone https://github.com/ohlryn/ohlryn.git
@@ -34,13 +16,20 @@ python -m pip install -e .
 ohlryn doctor
 ```
 
+Look for `status: ok` from `ohlryn doctor`. If a dependency is missing,
+it prints `status: error` and tells you what to install. See
+[When a run is refused](troubleshooting.md) to check a specific config and
+[Deploying a bot](deploying.md) to build a deployment candidate.
+
 ## Running the committed example
 
-From the repository directory, run:
+Run this from the repository directory. `--run-id walkthrough` names the result
+folder. For another run, choose a new ID and use its printed `artifact` path
+in subsequent commands.
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data
+  --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
 Check that the output reports five trades and gives the artifact folder.
@@ -147,3 +136,20 @@ source, or candles changed. The manifest described in
 [Reading results](reading-results.md) records which inputs were used.
 
 ---
+
+## Create a separate project
+
+For a project of your own, `ohlryn init` creates a new Git repository with
+synthetic data and makes its first commit. Configure your Git name and email
+first. Run this outside the checkout with the virtual environment active.
+
+```bash
+ohlryn init my-project
+cd my-project
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+```
+
+This example saves its own results at the printed `artifact` path. It uses
+different inputs from `runs/walkthrough`. Once a release is available on PyPI,
+you can also install the CLI for this project with `python -m pip install ohlryn`.
+If only pre-releases are available, use `python -m pip install --pre ohlryn`.

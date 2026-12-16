@@ -1,73 +1,69 @@
 # Ohlryn
 
-A trading framework for strategy research and live trading.
+Write a Python strategy, backtest it on historical candles and run the same
+strategy code against a supported live venue. Ohlryn records orders, trades,
+costs and equity so you can trace a result back to individual fills.
+
+[User guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/index.md) · [한국어 시작 안내](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/installation.ko.md) · [Supported markets and limits](https://github.com/ohlryn/ohlryn/blob/main/docs/index.md)
+
+## First backtest
+
+Start with Git and Python 3.12 or newer. This example uses two strategies and
+synthetic prices in the repository. It needs no API keys or trading account.
+Run these commands in a new directory on macOS or Linux. For Windows, see
+[installation](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/installation.md).
+
+```bash
+git clone https://github.com/ohlryn/ohlryn.git
+cd ohlryn
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e .
+ohlryn doctor --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
+  --data examples/guide-walkthrough/data --run-id walkthrough --output runs
+```
+
+`doctor` checks the strategy code and candle files without placing orders.
+Look for `status: ok`. The backtest then prints a summary starting with:
+
+```text
+run_id: walkthrough
+trades: 5
+artifact: runs/walkthrough
+```
+
+The five trades are a check that the example ran as expected. Inspect the
+saved run without running the strategies again:
+
+```bash
+ohlryn report runs/walkthrough --definition generic-summary
+```
+
+Under `runs/walkthrough/data/`, compare `orders.parquet` for fill prices,
+`trades.parquet` for gross and net profit, and `costs.parquet` for the charges.
+See [reading results](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/reading-results.md) for a worked example.
+Use a different `--run-id` for a new run and pass its printed `artifact` path to `ohlryn report`.
+
+## Build your own project
+
+`ohlryn init my-project` creates a separate Git repository with sample
+strategies, configurations and synthetic data. Run it outside the checkout
+with the virtual environment active. Once a release is available on PyPI,
+`python -m pip install ohlryn` is an alternative to the source install for
+this workflow. The walkthrough above requires the checkout.
+
+| Question | Where to look |
+| --- | --- |
+| How do I supply my own candles? | [Data preparation](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/data.md) and [configuration](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/configuration.md) |
+| How does a strategy produce signals? | [Write a strategy](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/writing-a-strategy.md) |
+| Which event wins if a stop and a target fall in the same candle? | [Execution order](https://github.com/ohlryn/ohlryn/blob/main/docs/execution-policy.md) |
+| How are orders tracked after a restart? | [Live order recovery](https://github.com/ohlryn/ohlryn/blob/main/docs/live-execution.md#order-identity-and-state) |
 
 Ohlryn is software for research and execution. It does not provide investment
 advice. Use it at your own risk. The software is provided without warranty under
 the [license](https://github.com/ohlryn/ohlryn/blob/main/LICENSE).
-
-Get market data, backtest your strategy, connect it to your account, and monitor
-the running bot with Telegram or another notification provider.
-
-The [guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/index.md) follows those four steps with one bot config.
-See [current support](https://github.com/ohlryn/ohlryn/blob/main/docs/index.md) for supported data sources and live venues.
-
-## Install
-
-Ohlryn requires Python 3.12 or newer.
-
-Install the CLI in a virtual environment and create a strategy project with
-the bundled example. While only pre-releases are available, use
-`python -m pip install --pre ohlryn` for the install step.
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install ohlryn
-ohlryn doctor
-ohlryn init my-project
-cd my-project
-ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
-```
-
-See the [installation guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/installation.md)
-for Windows activation and source installs.
-
-To develop Ohlryn from a checkout:
-
-```bash
-pip install .               # from a clone of this repository
-ohlryn doctor               # names every input a run reads, and what is missing
-```
-
-`doctor` opens what a run opens rather than only importing the package, so an
-installation it calls `ok` is one the next command can actually run on. Given a
-config it also answers for the run:
-
-```bash
-ohlryn doctor --config examples/guide-walkthrough/config.jsonc
-```
-
-It resolves the config, loads every strategy, holds each to the capability
-manifest, and names the candle file each instrument resolves to -- then stops
-without executing anything. Nearly everything a run refuses, it refuses before
-the first candle, so there is no reason to walk six months of them to find out.
-
-## First backtest
-
-From a source checkout, run the committed example as-is:
-
-```bash
-ohlryn backtest --config examples/engine-backtest/config.jsonc \
-  --data examples/engine-backtest/data
-```
-
-The explicit `--data` reads the committed fixture; normal commands default to
-the shared `<OHLRYN_ROOT>/data` store. The config points to its strategy
-workspace, and the run prints its summary and publishes an artifact. Start with
-the [configuration guide](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/configuration.md)
-when creating your own run and [reading results](https://github.com/ohlryn/ohlryn/blob/main/docs/guide/reading-results.md)
-when the first one finishes.
 
 ## Run your strategy on your account
 
