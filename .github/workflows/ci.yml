@@ -25,23 +25,46 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      # Keep the required check names even when only Markdown changed.
+      - &scope
+        name: Detect documentation-only changes
+        id: scope
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n "$BASE" ]] && sh scripts/docs-only.sh "$BASE" HEAD; then
+            echo "docs=true" >> "$GITHUB_OUTPUT"
+          fi
       - uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
+        if: steps.scope.outputs.docs != 'true' || matrix.python == '3.12'
         with:
           version: '0.12.18'
+      - name: Check the guide, examples and documentation contracts
+        if: steps.scope.outputs.docs == 'true' && matrix.python == '3.12'
+        env:
+          UV_PYTHON: "3.12"
+        run: uv run --locked --all-extras --group dev --group docs sh scripts/check-docs.sh
       - name: Make Python 3.12 available to capsule tests
+        if: steps.scope.outputs.docs != 'true'
         # Capsule subprocesses discard UV_* variables and discover Python on PATH.
         run: |
           uv python install 3.12
           python312="$(uv python find --managed-python 3.12)"
           dirname "$python312" >> "$GITHUB_PATH"
       - uses: ./.github/actions/install-gitleaks
+        if: steps.scope.outputs.docs != 'true'
       - run: uv sync --python "${{ matrix.python }}" --locked --all-extras --group dev
+        if: steps.scope.outputs.docs != 'true'
       - name: Ruff
+        if: steps.scope.outputs.docs != 'true'
         run: |
           uvx ruff@0.14.14 check .
           uvx ruff@0.14.14 format --check .
       - run: uv run --no-sync python -m mypy ohlryn
+        if: steps.scope.outputs.docs != 'true'
       - run: uv run --no-sync python -m pytest -q -n 2 -m 'not integration'
+        if: steps.scope.outputs.docs != 'true'
 
   rust:
     name: Rust
@@ -50,4 +73,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - *scope
       - run: cargo test --locked --workspace --quiet
+        if: steps.scope.outputs.docs != 'true'
