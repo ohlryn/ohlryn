@@ -228,5 +228,5 @@ settlement currency requires an exact directed `from_currency` → reporting
 Set `TradingCalendarSpec` to one of `always_open`, `us_rth`, `nyse_rth`, `cme_globex` or `off_us_rth`. The manifest records ID, kind, version and timezone.
 
 - `us_rth` uses weekdays. `nyse_rth` also accounts for NYSE holidays and early closes. Next-open calculations respect DST.
-- Loading retains candles overlapping eligible moments. Custom providers, early-close overrides and reaggregation are unsupported. [Trading calendars](trading-calendar.md)
-- Runs reject external FX inputs. Proportional costs apply to market entries and exits. Only next-open execution is supported.
+- Candles are filtered into the declared profile at load time. Only bars overlapping eligible moments remain. Custom providers, early-close overrides and reaggregation are unsupported. [Trading calendars](trading-calendar.md)
+- Runs reject external FX inputs. Proportional cost application is owned at market entry and exit fills. Only next-open execution is supported.

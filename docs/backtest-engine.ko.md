@@ -131,7 +131,7 @@ Copy-on-Write working frame을 받습니다. 이 pass는 캔들마다가 아니�
 
 | 시점 | `DataProvider`에서 읽을 수 있는 데이터 |
 | --- | --- |
-| `bot_start` | 시각 없음. 원본과 분석 결과 모두 빈 DataFrame |
+| 시작 (`bot_start`) | 시각 없음. 원본과 분석 결과 모두 빈 DataFrame |
 | 신호 분석 중 | 모든 종목의 전체 실행 구간. 최초 분석 프레임은 원본과 동일 |
 | 그 밖의 시점 | 현재 봉까지 |
 
@@ -293,12 +293,10 @@ simulation을 0회 수행하고, 연장된 target은 cursor 다음 event부터 �
 
 **봉 사이에 유지할 상태**는 저장소(`set_kv`)나 포트폴리오 결정의 `state`에 두세요. 체크포인트는 전략 객체를 저장하지 않습니다. 전체 실행과 재개 모두 `bot_start()`를 호출합니다.
 
-| 진단 | 원인과 동작 |
-| --- | --- |
-| `strategy_state_mutated:<strategy_id>.<attribute>,...` | 시작 후 전략 속성이 바뀌어 저장하지 않습니다. 스케줄 파라미터는 적용된 값과 비교합니다. |
-| `checkpoint_declined:strategy_state_undigestible:...` | 클라이언트나 함수처럼 지문을 만들 수 없는 속성이 있습니다. |
-| `strategy_start_revision:...` | 재개 시 시작 지문이 달라 전체 실행으로 돌아갑니다. |
-| `checkpoint_unavailable:CheckpointError:unsupported_engine_state:numpy.datetime64` | 지원하지 않는 상태 형식입니다. |
+- **속성 변경** (`strategy_state_mutated:<strategy_id>.<attribute>,...`) — 시작 후 전략 속성이 바뀌어 저장하지 않습니다. 스케줄 파라미터는 적용된 값과 비교합니다.
+- **지문 생성 실패** (`checkpoint_declined:strategy_state_undigestible:...`) — 클라이언트나 함수처럼 지문을 만들 수 없는 속성이 있습니다.
+- **시작 상태 불일치** (`strategy_start_revision:...`) — 재개 시 시작 지문이 달라 전체 실행으로 돌아갑니다.
+- **저장 불가** (`checkpoint_unavailable:CheckpointError:unsupported_engine_state:numpy.datetime64`) — 지원하지 않는 상태 형식입니다.
 
 **검증 범위**
 

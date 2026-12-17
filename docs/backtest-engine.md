@@ -142,7 +142,7 @@ The engine supplies in-memory `TradeExecutor`, `DataProvider` and `Repository` i
 
 | Phase | Data visible through `DataProvider` |
 | --- | --- |
-| `bot_start` | No market time. Empty raw and analyzed DataFrames |
+| Startup (`bot_start`) | No market time. Empty raw and analyzed DataFrames |
 | Signal analysis | Full run timeline for all instruments. Analyzed frames start as raw frames |
 | Otherwise | Through the current candle |
 
@@ -325,12 +325,10 @@ valuation.
 
 **Persist state between candles** in the repository (`set_kv`) or portfolio decision `state`. Checkpoints omit the strategy object. Both full and resumed runs call `bot_start()`.
 
-| Diagnostic | Cause and effect |
-| --- | --- |
-| `strategy_state_mutated:<strategy_id>.<attribute>,...` | A strategy attribute changed after startup. Skip the checkpoint. Scheduled parameters are compared with installed values. |
-| `checkpoint_declined:strategy_state_undigestible:...` | An attribute such as a client or callable has no data digest. |
-| `strategy_start_revision:...` | Startup digest differs on resume. Fall back to a full run. |
-| `checkpoint_unavailable:CheckpointError:unsupported_engine_state:numpy.datetime64` | Unsupported state type. |
+- **Changed attribute** (`strategy_state_mutated:<strategy_id>.<attribute>,...`) — A strategy attribute changed after startup. Skip the checkpoint. Scheduled parameters are compared with installed values.
+- **Missing digest** (`checkpoint_declined:strategy_state_undigestible:...`) — An attribute such as a client or callable has no data digest.
+- **Startup mismatch** (`strategy_start_revision:...`) — Startup digest differs on resume. Fall back to a full run.
+- **Unsupported state** (`checkpoint_unavailable:CheckpointError:unsupported_engine_state:numpy.datetime64`) — Unsupported state type.
 
 **Scope**
 
