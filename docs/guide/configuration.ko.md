@@ -1,8 +1,11 @@
+---
+title: "백테스트 설정"
+section: "전략 연구"
+---
+
 # 백테스트 설정하기
 
-설정 파일에는 무엇을 사고팔지, 얼마로 시작할지, 어떤 비용을 계산할지,
-데이터와 전략 코드를 어디서 읽을지 적습니다. 설치 장에서 실행한 예제를 열고,
-값을 바꾸기 전에 아래 표에서 뜻을 확인하세요.
+첫 실행에서 쓴 `examples/guide-walkthrough/config.jsonc`를 엽니다. 종목, 시작 자산, 비용, 데이터 위치를 바꾸기 전에 아래 표에서 각 항목의 효과를 확인하세요.
 
 아래의 작은 예제는 전략 클래스의 기본 설정값과 자본 비중 `1.0`을 사용합니다.
 `cross`와 `isolated` 계좌에서는 계좌 전체의 레버리지 상한을 두지 않고 공매도 체결을
@@ -43,19 +46,14 @@
 `mark_policy`는 bare policy 이름, `liquidation_policy`는 bare rate로 적습니다. 이
 스칼라 형태가 이 필드들을 적는 기본 방식이며, 엔진은 런 산출물에 이를 typed 객체로
 기록합니다([설정·계좌·비용](../config-and-account.md) 참고).
+
 각 전략의 `instruments` 항목은 `DEMO/USDT`(spot)나
 `BTC/USDT:USDT`(perpetual — 정산 통화 앞에 `:`를 붙임) 같은 bare id로 쓸 수
 있으며, Ohlryn이 id 자체에서 currency·settlement_currency·type을 알아냅니다.
 이 페이지 아래에 나오는 더 긴 instrument 객체는 id로 표현할 수 없는 경우에만
 씁니다.
 
-위 형태가 기본값 중심의 출발점입니다. 실제
-`examples/guide-walkthrough/config.jsonc`에는 뒤쪽 가이드에서 설명할 기능을 실제로
-보여주기 위해 strategy parameter·parameter schedule·capital weight·계좌 guardrail을
-추가했습니다. 필요해지기 전에는 그 옵션을 복사하지 마세요. 각 field의 허용값과 현재
-runtime 지원 범위는
-[backtest config field reference](../backtest-config-reference.md)를 참고하세요.
-[backtest config JSON Schema](../backtest-config-schema.md)는 editor·구조 검증 방식을 소유합니다.
+예제 파일의 파라미터, 스케줄, 자본 비중, 계좌 제한은 필요할 때만 추가하세요. [필드별 허용값과 지원 범위](../backtest-config-reference.md) · [편집기용 JSON Schema](../backtest-config-schema.md)
 
 ## 무엇을 반드시 써야 하는가
 
@@ -117,10 +115,7 @@ runtime 지원 범위는
 **`calendar`는 각 전략 안에 적으세요.** 최상위에 적으면 거부합니다.
 등록된 캘린더 ID 하나를 쓰면 Ohlryn이 종류, 버전, 시간대를 찾아 manifest에 기록합니다.
 
-calendar는 전략이 언제 행동하는지를 말하지, 시장에 캔들이 있는지를 말하지 않습니다.
-두 전략이 서로 다른 calendar를 진술할 수 있으며, 같은 instrument에 대해서도 그렇습니다
-— 한 전략은 장중을, 다른 전략은 같은 날의 나머지를 다룰 수 있습니다. 각 전략은 자기
-calendar가 남긴 캔들만 읽습니다.
+같은 종목이라도 전략마다 거래 시간을 다르게 정할 수 있습니다. 각 전략은 자기 달력에 포함된 봉만 읽습니다.
 
 런은 자료가 있는 시각의 합집합을 걷고, 그 시각에 캔들이 없는 instrument는 그 step에서
 건너뜁니다.
@@ -139,7 +134,9 @@ calendar가 남긴 캔들만 읽습니다.
 
 **전략 안의 `instruments`의 각 항목은 canonical bare id이거나 완전한 instrument
 객체입니다.** `BASE/QUOTE`(spot) 또는 `BASE/QUOTE:QUOTE`(perpetual) 형태의 bare
-id는 스스로에서 메타데이터를 유도합니다. 그 외 — canonical하지 않은 id, 1이 아닌
+id는 스스로에서 메타데이터를 유도합니다.
+
+그 외 — canonical하지 않은 id, 1이 아닌
 `multiplier`, id의 base와 다른 currency — 는 완전한 객체가 필요합니다. 두 전략이
 같은 instrument id를 공유하려면 선언이 정확히 일치해야 합니다. 그리고
 `timeframe`은 전략이 선언하며, [데이터 준비](data.md)에서 보듯 **데이터 파일

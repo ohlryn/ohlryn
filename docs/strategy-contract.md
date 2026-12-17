@@ -1,3 +1,9 @@
+---
+title: "Strategy interface"
+section: "Configuration and data"
+purpose: "Check required strategy methods and the inputs supplied by the engine."
+---
+
 # Strategy Source Contract
 
 External strategies import callback contracts from `ohlryn.strategy` and
@@ -37,10 +43,13 @@ attribute. It is the strategy's `required_history_bars` setting, stated beside
 `required_history_bars[timeframe]` bars of every timeframe the strategy reads
 -- exactly that many live and on resume; a full backtest reads one shared
 source from the deepest start any timeframe or strategy asks for.
+
 Only a strategy with no setting gets the default 1000; a stated 0 asks for no
 history before the start. A small declaration is taken at its word: an exponential average seeded
 on 80 bars is not the one seeded on a thousand, so declare the history the
-indicators actually need. The class attribute `warmup_bars` is retired: it used to be
+indicators actually need.
+
+The class attribute `warmup_bars` is retired: it used to be
 read beside the setting, so the same budget was written twice, once in code
 that did not change when the parameters it followed from did. A strategy that
 still declares it -- on the class, a base, or the instance -- is refused by
@@ -79,7 +88,9 @@ requires a `float` default.
 existing `ParameterContract` mapping (`kind`, `schedulable`, `effect`). The
 resolver reads inherited annotations and the selected subclass's current
 defaults without instantiating a strategy. Walk-forward schedule producers pass
-that resolved mapping as `parameter_contracts`. The same mapping controls
+that resolved mapping as `parameter_contracts`.
+
+The same mapping controls
 backtest and live validation, indicator reuse, and release fingerprints.
 The event-driven engine consumes the declaration. A configuration that
 schedules a parameter the class declares not schedulable is refused before the
@@ -134,37 +145,17 @@ methods have neutral source-compatible defaults. The engine executes the
 signal and lifecycle groups only; presence of any other callback does not claim
 general engine execution.
 
-The three signal callbacks retain the legacy backtester Python strategy
-surface as an explicit `pandas.DataFrame → pandas.DataFrame` contract. An
-existing strategy can keep its three signal callback shapes while changing the
-canonical base-class import to Ohlryn. Entry target callbacks instead receive
-an explicit `EntryTargetContext(time, pair, market_price, candle_open)` plus
-their existing `tag`: `market_price` preserves the runtime's executable price,
-while `candle_open` is the only current-candle value exposed. Strategies may
-add derived indicator and boolean signal columns with vectorized pandas
-operations. During one analysis pass, the engine owns one shallow Copy-on-Write
-working frame and passes it through the three signal callbacks in order. A
-callback may update it in place and return it, or return a new DataFrame; it
-does not need a defensive deep copy. Parameter-schedule variants receive
-separate working frames that share untouched raw buffers. The strategy view
-uses an aware UTC `date` column and an identical stable ascending unique UTC
-`DatetimeIndex`; the domain `CandleFrame` retains `open_time`. Engine-owned
-index, row order, `date`, OHLCV values, and canonical dtypes are immutable at
-the callback boundary. `DataProvider` exposes raw and analyzed frames as
-mutation-isolated pandas Copy-on-Write snapshots. Read-only snapshots share
-physical buffers and detach on pandas-managed writes; callers must not
-force-write low-level NumPy buffers. Mutable Python objects nested inside
-object-dtype extension columns are not recursively copied and remain
-strategy-owned.
-Analyzed column names must be unique exact strings. An explicit point-in-time
-read includes only bars whose interval end is less than or equal to the cutoff;
-the lifecycle that consumes it is defined in `backtest-engine.md`.
-`EntryTargetContext` is engine-owned: the backtest loop creates it from its
-current raw candle and a live engine creates it from its own raw current-candle
-source. `DataProvider` intentionally exposes no current-candle raw field, so a
-strategy cannot bypass the context to read high, low, or close. The former
-positional `current_rate` target callback signature has no compatibility adapter
-because its live and backtest-open meanings differ.
+**The three signal callbacks** keep the legacy `pandas.DataFrame → pandas.DataFrame` signature. Switch the base-class import to Ohlryn.
+
+| Item | Rule |
+| --- | --- |
+| Input | One Copy-on-Write frame passes through all three callbacks per analysis. Schedule variants have separate frames sharing unchanged buffers. |
+| May change | Add indicators and boolean signals with unique string column names. Return the same frame or a new DataFrame. No deep copy is needed. |
+| Must preserve | Index, row order, `date`, OHLCV and canonical dtypes. UTC `date` matches the unique, ascending UTC `DatetimeIndex`. `CandleFrame` retains `open_time`. |
+
+`DataProvider` exposes raw and analyzed snapshots that detach on pandas writes. Never write directly to NumPy buffers. Mutable objects nested in object columns remain strategy-owned and are not copied. Point-in-time reads include only candles closed by the cutoff (`backtest-engine.md`).
+
+**Entry targets** receive `EntryTargetContext(time, pair, market_price, candle_open)` and `tag`. The engine supplies the executable price and only the open of the current candle. `DataProvider` also hides its high, low and close. The legacy positional `current_rate` argument is unsupported.
 
 Python source adapters that already hold the canonical strategy DataFrame may
 publish that raw frame directly through `StrategyDataView.publish_raw`. This is
@@ -202,7 +193,9 @@ a group it does not execute is refused rather than silently ignored.
 `get_grid_entries_cache` is an inherited helper in the baseline rather than a
 user override, and Ohlryn keeps that cache helper contract. The baseline's
 filter callback is not kept: the builder/filter coupling behind it is
-deliberately not copied. A non-empty legacy filter request is unsupported and
+deliberately not copied.
+
+A non-empty legacy filter request is unsupported and
 fails instead of being ignored, and so does a strategy that still defines that
 callback -- nothing calls it, so defining it would otherwise leave that code
 unreachable rather than wrong. A strategy that filters does so inside the signal
@@ -261,42 +254,27 @@ top of this page.
   backtests value every open holding at the current marked prices. Missing
   account PnL or a required mark fails explicitly.
 
-  **Compatibility change:** previously the True option added only this
-  strategy's unrealized PnL, unweighted. Existing opt-in sizing/resize callers
-  now respond to other owners' profit and loss too; default/False remains
-  realized capital. No additional public asset API is needed.
-- Native portfolio strategies select the existing bool option with
-  `strategy_params: {"capital_basis": "realized"}` or
-  `strategy_params: {"capital_basis": "account_equity"}`. `PortfolioStrategy`
-  defaults to `account_equity`; a subclass's declared `realized` default is
-  preserved. Legacy portfolio classes must declare `capital_basis` to accept
-  it in configuration. Other callbacks keep choosing the bool explicitly;
-  the setting does not change `get_capital()`'s realized default. Unsupported
-  values fail validation. The chosen basis is saved with the frozen portfolio
-  budget; changing it requires a new target/cycle, not refilling the old one.
-- `TradeExecutor.get_capital` accepts the same optional `include_unrealized`
-  flag; `IStrategy` passes its strategy id. The executor's existing
-  `get_equity` diagnostic retains its own-position valuation. `has_position`
-  and `current_capital` remain available; the latter is the whole realized
-  account before weighting. Strategy source should use `get_capital` rather
-  than reading `current_capital` or calling `executor.get_trades`.
-- `DataProvider` exposes defensive OHLCV and analyzed DataFrames plus
-  self-contained immutable point-in-time latest-bar mappings.
-  `OpenInterestProvider`, `TakerVolumeProvider`, and `FundingRateProvider` are
-  separate optional capabilities. The first two are served where a run declares
-  them, bounded by each series' own timeframe rather than by the reading
-  strategy's; see the [market data contract](market-data.md). Public mutable
-  `dataframes` storage and `start_date`/`end_date` lifecycle fields are not part
-  of the minimal protocol. In the engine, market reads are empty during
-  `bot_start`; each candle event advances them only to the current prefix.
-- `Repository` exposes key/value state and trade history. It is the executable
-  trade-history dependency; it is not interchangeable with the concrete
-  executor.
+**Compatibility change** — `include_unrealized=True` now reflects other owners’ P&L. Previously it added only the strategy’s unweighted P&L. The default `False` retains realized capital.
+
+| Caller | Usage |
+| --- | --- |
+| Ordinary strategy | Use `get_capital()`. `IStrategy` passes the strategy ID and `TradeExecutor.get_capital` accepts the same option. |
+| Portfolio | Set `capital_basis` in `strategy_params` to `realized` or `account_equity`. `PortfolioStrategy` defaults to `account_equity` and respects subclass defaults of `realized`. |
+| Diagnostics | `get_equity` values the strategy’s own positions. `current_capital` is realized account balance before weighting. |
+
+Legacy portfolios must declare `capital_basis`. The choice is fixed with the budget. Changes require a new target and cycle without automatically refilling existing targets.
+
+**Data and state**
+
+- `DataProvider` exposes isolated OHLCV and analyzed frames and immutable latest candles. Reads start empty at `bot_start` and advance through the current candle. Mutable `dataframes` and `start_date` or `end_date` are outside the minimum contract.
+- `OpenInterestProvider`, `TakerVolumeProvider` and `FundingRateProvider` are optional. The first two use [each declared series’ own timeframe](market-data.md).
+- `Repository` supplies key-value state and trade history. It cannot replace the executor.
 
 These protocols describe what strategy source can ask for. The engine
 injects market reads, an in-memory repository and an account-backed executor
 for multi-strategy, multi-instrument cross/isolated runs. These backtest services
 are simulation-scoped, not live transports or durable deployment stores.
+
 Risk policy is not among them. The engine neither scales nor closes a
 strategy's exposure on an account-level risk state; a process that manages that
 risk runs outside the engine and acts through the operator command API.
@@ -316,17 +294,23 @@ states, and capability IDs are errors. `capabilities_for_strategy_type` detects
 the mandatory signal group, optional callback overrides, adjustment/ranking
 attributes, explicit `required_capabilities`, and any name the contract has
 retired -- `apply_filters` is reserved for that reason, whether the strategy
-declares it or inherits it. A retired *declaration* is refused by name rather
+declares it or inherits it.
+
+A retired *declaration* is refused by name rather
 than by capability: `warmup_bars` and the checkpoint hooks raise
 `RetiredDeclarationError` (an `UnavailableCapabilityError`) saying where the
 value now lives. `preflight_strategy` then
 accepts either a class or an initialized instance and rejects any unavailable
-group before execution. Engines must run instance preflight after constructor
+group before execution.
+
+Engines must run instance preflight after constructor
 injection and before the first callback, because only the instance exposes
 non-empty legacy `filters`. The event-driven engine does so for every strategy
 it builds, so a strategy needing a capability the manifest does not mark
 supported is refused before the run walks a candle rather than executed with
-that part of its behaviour dropped. That engine executes the mandatory signal
+that part of its behaviour dropped.
+
+That engine executes the mandatory signal
 group, `bot_start`, and the
 optional entry-control, risk-exit, adjustment, grid, ranking and order
 callbacks. The filter group remains unsupported.
@@ -336,11 +320,14 @@ candles that have closed -- or, when the strategy states
 `live.entry_lead_seconds`, also on the forming candle within that many seconds
 of its close, read as if it had closed: every callback in the table above, together with
 `can_short`, `exit_profit_only`, `max_open_trades`, `position_adjustment_enable`
-and the declared leverage. It applies the same instance preflight. Both an
+and the declared leverage.
+
+It applies the same instance preflight. Both an
 inline `parameter_schedule` and the strategy's `param_schedule` are supported;
 live applies the current interval and holds the last one after its range ends.
 Scheduled keys must satisfy the strategy's parameter contracts, and live refuses
 scheduled `custom_leverage` because venue leverage is bound before the first decision.
+
 The manifest entry states the same callback inventory. Both runtimes compose
 signals through `ohlryn.strategy.analyze_signals`; backtest prepares causal
 columns over the full executed frame, while live analyzes the closed prefix,
@@ -353,7 +340,9 @@ canonical non-symlink strategy tree of ordinary modules and regular packages,
 multi-strategy and
 multi-instrument backtests with cash/cross/isolated margin, all five public calendar
 profiles, local RunArtifact publication, and public WFA windows/search with
-`sqn`, `sortino`, `cagr` and `calmar` fitness. The event-driven backtest consumes
+`sqn`, `sortino`, `cagr` and `calmar` fitness.
+
+The event-driven backtest consumes
 no randomness and records no seed.
 Neighbor selection, legacy migration adapters, production strategy catalogs
 and Rust strategy acceleration remain private extensions. See

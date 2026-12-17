@@ -1,10 +1,12 @@
+---
+title: "Observe a live canary"
+section: "Live operations"
+purpose: "Collect evidence with order placement disabled."
+---
+
 # Observing a mainnet canary
 
-This runbook establishes the evidence surface needed to review a live canary.
-It does **not** authorize production access or orders. Account provisioning,
-credentials, venue endpoints, order enablement, safety-control initialization,
-actual circuit breaker thresholds and rollback control are separate operational
-decisions.
+Use this checklist to collect evidence for a limited live trial. **Production access and orders require separate approval.** Decide on the account, credentials, endpoint, order enablement, safety initialization, breaker thresholds and rollback separately.
 
 Read [Trading live](live-trading.md) first. Keep `runtime.orders` disabled
 through the read-only stages below.
@@ -110,7 +112,9 @@ incident, process lifecycle, coordinator-owned orders, strategy trades and
 positions, and summarized evidence. It does not expose filesystem paths,
 credentials, account ids, raw
 venue payloads or private strategy/config fields. See the validated
-[example v1 snapshot](../examples/live-observation-v1.json). `safety` is a
+[example v1 snapshot](../examples/live-observation-v1.json).
+
+`safety` is a
 direct effective projection with its own `artifact_status`; it remains
 `entry-halted` when the safety artifact is missing or invalid. The process
 value's `order_mode` is `disabled`, `paper` or `enabled`; `orders_enabled` is
@@ -130,7 +134,9 @@ Reasons are stable v1 strings: `observation-not-recorded`,
 `account-observation-failed`, `account-ledger-unsupported`,
 `account-baseline-unavailable`, `market-observation-failed`,
 `cost-reconcile-pending`, `cost-reconcile-failed` and
-`cost-history-unavailable`. A running process becomes `runtime-stale` after
+`cost-history-unavailable`.
+
+A running process becomes `runtime-stale` after
 three heartbeat intervals -- the run's thirty-second internal sweep -- without
 a heartbeat. A stale process value is
 returned for diagnosis, but its availability is still `unknown`.
@@ -175,7 +181,9 @@ still does not authorize P2 or P3 by itself.
 Non-empty reconciliation evidence and an increased unmanaged-order count mean
 that the shared account changed outside Ohlryn. Review and retain them, but do
 not stop the process, close the order gate, or block a strategy decision for that
-reason alone. The venue is authoritative for actual account state; the
+reason alone.
+
+The venue is authoritative for actual account state; the
 strategy ledger remains authoritative only for attribution of Ohlryn-owned
 fills. Do not adopt an external quantity into a strategy, overwrite the venue
 with the ledger, or cancel, replace or flatten an external order.

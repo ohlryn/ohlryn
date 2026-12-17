@@ -1,3 +1,9 @@
+---
+title: "거래소별 지원 범위"
+section: "엔진 동작 원리"
+purpose: "거래소마다 지원하는 주문과 조회 방법을 비교합니다."
+---
+
 # 라이브 거래소 접속
 
 `ohlryn.live`는 실제 거래소 계좌를 읽고 씁니다. 잔고, 포지션, 주문, 체결,
@@ -22,9 +28,8 @@
 pip install '.[live]'
 ```
 
-기본 설치에는 HTTP·WebSocket 클라이언트가 아예 없습니다. 백테스트는 소켓을 열지
-않기 때문입니다. extra 없이 `ohlryn.live`를 호출하면 `LiveDependencyError`가
-나며, transport 계층 내부에서 나온 `ImportError` 대신 위 명령을 알려줍니다.
+인증용 HTTP·WebSocket은 선택 의존성입니다. extra 없이 `ohlryn.live`를 호출하면 위 설치 명령을 담은
+`LiveDependencyError`가 납니다.
 
 ## credential은 주입받지, 찾지 않습니다
 
@@ -65,6 +70,7 @@ frame = await market.fetch_ohlcv("BTC/USDT:USDT", "1m", limit=100)
 이런 클라이언트는 봉·가격·종목 규칙·정산된 펀딩비를 읽고, 계좌에 속한 것은
 읽지 않습니다. 서명이 필요한 요청은 아무것도 보내기 전에 `CredentialsNotGiven`을
 냅니다. Binance에서는 주문이 rate-limit 슬롯을 잡기 전에 거부됩니다.
+
 Binance에서 `initialize()`는 계좌에만 물을 수 있는 주문 rate limit을 건너뛰고,
 `get_max_leverage()`는 계좌의 레버리지 브래킷을 묻지 않고 `None`(모름)을
 답합니다. 스트리밍할 계좌가 없으므로 `order_stream()`은 `UnsupportedOperation`을 냅니다. 어떤 클라이언트인지는
@@ -88,7 +94,9 @@ Binance와 Bybit에서 `initialize()`는 먼저 거래소의 public server-time 
 recovery는 위의 parsed venue refusal만으로 시작합니다. timeout, connection loss,
 ambiguous HTTP 5xx, unknown error는 이 recovery에 들어오거나 clock refresh를
 시작하지 않으며, 이번 변경은 connector의 기존 transport/error retry 정책을 넓히지
-않습니다. 그 기존 정책은 일부 connection·server·rate-limit 실패 뒤 signed write를
+않습니다.
+
+그 기존 정책은 일부 connection·server·rate-limit 실패 뒤 signed write를
 별도로 다시 보낼 수 있습니다. timestamp recovery 직후 한 번 보낸 요청은 최종
 시도이며, 그 transport 또는 application error는 기존 정책에 다시 넣지 않고 그대로
 올립니다. startup 동기화가 실패하면 host clock으로 initialization을 계속합니다.
@@ -187,7 +195,9 @@ live runner는 binding batch마다 `ensure_margin_mode(symbols, desired_mode)`�
 
 Bybit linear는 비어 있지 않은 batch에 signed `GET /v5/account/info`를 한 번
 호출합니다. 알려진 UTA status(`3`, `4`, `5`, `6`)에서 `cross`는 `REGULAR_MARGIN`,
-`isolated`는 `ISOLATED_MARGIN`과 정확히 일치해야 합니다. Portfolio margin,
+`isolated`는 `ISOLATED_MARGIN`과 정확히 일치해야 합니다.
+
+Portfolio margin,
 classic·미지 계정, 필수 필드 누락·미지 값, 불일치·조회 실패는 leverage·주문 전에
 중단합니다. 무관한 optional/deprecated 필드는 무시합니다. 폐기된 symbol endpoint와
 account-wide margin write는 호출하지 않으며 계정 mode 변경은 별도 operator 행동입니다.
@@ -243,7 +253,9 @@ Private 주문 push에는 주문이 여러 개 들어올 수 있습니다. `pars
 
 **binding의 manager가 갖춰야 하는 것.** 거래소는 스트림을 `MarketStreamBinding`이나
 `OrderStreamBinding`으로 실행에 건넵니다. 그 `manager`의 타입은 실행이 실제로 부르는
-멤버만 적은 Protocol인 `MarketStreamManager`와 `OrderStreamManager`입니다. 그래서
+멤버만 적은 Protocol인 `MarketStreamManager`와 `OrderStreamManager`입니다.
+
+그래서
 모든 `BaseStreamManager`가 여기에 해당하고, 다른 거래소의 스트림을 감싼 객체처럼 그
 멤버를 가진 것이면 무엇이든 됩니다. 실행은 manager에 `get_subscription_status()`,
 `connected`, `connection_epoch`가 있으면 그것도 읽습니다. 뒤의 둘이 없으면 살아 있는
@@ -332,12 +344,16 @@ stream](https://developers.binance.com/docs/derivatives/usds-margined-futures/us
 
 어댑터에 주는 결론은 둘이다. Bybit 은 **중복 제거**가 필요하다 — 푸시가 곧
 무엇이 움직였다는 증거가 아니며, 반복과 구분해 주는 것은 `seq` 다. Binance 는
-**사유 코드를 읽어야** 한다. `a.m` 이 푸시를 서로 구분하는 유일한 수단이다:
+**사유 코드를 읽어야** 한다.
+
+`a.m` 이 푸시를 서로 구분하는 유일한 수단이다:
 `ORDER`, `FUNDING_FEE`, `DEPOSIT`, `WITHDRAW`, `WITHDRAW_REJECT`, `ADJUSTMENT`,
 `INSURANCE_CLEAR`, `ADMIN_DEPOSIT`, `ADMIN_WITHDRAW`, `MARGIN_TRANSFER`,
 `MARGIN_TYPE_CHANGE`, `ASSET_TRANSFER`, `OPTIONS_PREMIUM_FEE`,
 `OPTIONS_SETTLE_PROFIT`, `AUTO_EXCHANGE`, `COIN_SWAP_DEPOSIT`,
-`COIN_SWAP_WITHDRAW`. 펀딩은 잔고를 움직이고 포지션은 움직이지 않으며, 입금은
+`COIN_SWAP_WITHDRAW`.
+
+펀딩은 잔고를 움직이고 포지션은 움직이지 않으며, 입금은
 어떤 체결로도 설명되지 않는 잔고 변화다. 둘 중 하나를 주문으로 취급하면
 틀리고, 잔고 변화를 설명되지 않는 것으로 남겨 두면 더 나쁘다 — 그 런은 감사와
 감사 사이에 계좌 이력을 아예 갖지 못한다.
@@ -349,7 +365,9 @@ stream](https://developers.binance.com/docs/derivatives/usds-margined-futures/us
 그 자리는 이미 있다. `project_capital` 은 인증된 baseline 대비 수익률과 낙폭을
 재면서 비교 대상 에쿼티에서 순현금흐름을 뺀다 — `kind` 가 `deposit` 또는
 `withdrawal` 인 `flows`, 각각 `observed_from`/`observed_to` 창 안에 있고, 그
-창들이 덮는 지점만 complete 로 친다. 오늘 그 기록은 `import_capital_evidence`
+창들이 덮는 지점만 complete 로 친다.
+
+오늘 그 기록은 `import_capital_evidence`
 를 통해 **운영자가 서명한 문서**로 들어온다. `DEPOSIT`·`WITHDRAW` 를 `bc` 와
 함께 발행하는 스트림은 같은 흐름을 공급할 수 있고, 그때 주장할 커버리지 창은
 **스트림이 연결돼 있던 시간**이다 — 그 창이 가정이 아니라 실재해야 하는 이유이기도
@@ -357,7 +375,9 @@ stream](https://developers.binance.com/docs/derivatives/usds-margined-futures/us
 
 두 거래소 모두 변화의 사실만이 아니라 **권위값**을 함께 민다. Binance 는 포지션의
 `pa`/`ep` 와 잔고의 `wb`/`cw`/`bc` 를, Bybit 은 `size`/`entryPrice` 와 계정 블록
-전체를 보낸다. 따라서 소비자는 받는 이벤트마다 자기 누적값을 거래소 값으로
+전체를 보낸다.
+
+따라서 소비자는 받는 이벤트마다 자기 누적값을 거래소 값으로
 스냅할 수 있고, 그것은 **감사를 기다리지 않는 드리프트 교정**이다. Bybit 은
 `liqPrice` 와 `adlRankIndicator` 까지 밀어 주므로, 그 거래소에서는 ADL 위험이
 사후에 발견되는 것이 아니라 사전에 통보된다.
@@ -389,7 +409,9 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 거부를 큐 안에서 잠들어 응답하면 거래소 혼잡이 그대로 거래 지연이 된다. 그래서
 감사가 하는 계좌 읽기는 잠들지 않는 읽기다. `get_positions` 와 `get_open_orders`
 는 `retry_rate_limit=False` 를 받고, 커넥터는 기다렸다 다시 묻는 대신
-`ExchangeRateLimited` 를 올린다. 자기 숫자 중 어느 것이 「너무 자주」인지는
+`ExchangeRateLimited` 를 올린다.
+
+자기 숫자 중 어느 것이 「너무 자주」인지는
 커넥터가 아는 것이다 — `-1003` 과 `10006` 을 직접 비교하는 런은 최신으로 유지할
 방법이 없는 표를 들고 다니게 되고, 한 거래소의 혼잡을 다른 거래소의 침묵으로
 세게 된다.
@@ -403,7 +425,9 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 계좌를 다시 읽을 때까지 (`account_not_reconciled`) 거절되고, 위험을 줄이는 명령은
 그대로 나간다. Binance 와 Bybit 은 요청 빈도 거절과, 오류 코드 문서가 요청·주문
 검사로 명시한 다른 거절을 `DefinitiveOrderRejection` 으로 내므로, 거절된 주문은
-들어갔을 수도 있는 모호한 제출이 아니라 거절된 것으로 읽힌다. 문서가 명시한
+들어갔을 수도 있는 모호한 제출이 아니라 거절된 것으로 읽힌다.
+
+문서가 명시한
 계정 제한 거절과, 문서에 없는 두 코드도 포함한다. Binance `-4411`(TradFi-Perps
 약관 미서명)과 Bybit `110126`(필수 약관 미서명)이며, 둘 다 2026-10-13 진입을
 거절한 응답에서 확인했다. 거절된 진입은 그 캔들이 결정 대상인 동안 다시 나간다.
@@ -412,6 +436,7 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 코드로 보고한다 — Binance 는 `-1003` 의 메시지에 `banned until` 을 담는다. 그래서
 런이 한 window 를 통째로 묻지 않고 쉰 다음에도 살아남은 거부는 다른 실패한 관측과
 똑같이 세고, 주문 스트림이 없는 런은 계좌를 다시 볼 때까지 「보지 못했다」고 보고한다.
+
 그러지 않으면 ban 당한 런이 쉬고, 스스로를 reconciled 로 보고하고, ban 이 끝날
 때까지 아무도 감사하지 않은 계좌를 상대로 계속 거래한다 — threshold 를 생략한 기본
 설정에서는 그것을 막을 다른 것이 없다. 다시 묻는 대신 계속 쉰다. ban 당한 IP 는
@@ -432,14 +457,18 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 
 4 번은 인터페이스가 되묻는 질문이기도 하다. `get_positions`·`get_open_orders`·
 `get_balance` 는 키워드 전용 `retry_rate_limit` 을 받으며, 그것을 받지 않는
-어댑터에 대해서는 런이 시작을 거부한다. `retry_rate_limit=False` 에서 어댑터는 자지 않아야 하고
+어댑터에 대해서는 런이 시작을 거부한다.
+
+`retry_rate_limit=False` 에서 어댑터는 자지 않아야 하고
 `ExchangeRateLimited` 를 올려야 한다 — 요청 빈도 때문이었던 거부를 평범한
 `ExchangeAPIError` 로 올리면 런은 그것을 「계좌를 볼 수 없다」로 읽고, 몇 번
 쌓이면 스스로 진입을 halt 한다.
 
 ## KIS 미국 주식 계좌가 답하는 것과 답하지 않는 것
 
-`KisUsStockClient`는 한국투자증권 해외주식 계좌를 미국 3개 시장(나스닥·뉴욕·아멕스)에 대해 읽습니다. 현금 계좌이며, 그 사실을 삼키지 않고 선언합니다 — `MAX_ACCOUNT_LEVERAGE`가 `1`, `MARGIN_SUPPORTED`와 `SHORT_SELLING_SUPPORTED`가 `False`이고, 세 축을 Ohlryn이 강제합니다 — 각각 실제로 강제할 수 있는 자리에서이며, 그 자리는 하나가 아닙니다. 레버리지 상한은 조립에서 거절합니다. 선언된 레버리지가 모든 주문 크기를 정하므로, 봉마다 발견하면 런 전체를 걸어가 "한 번도 거래하지 않은 전략"을 보고하게 됩니다. 마진 바인딩은 생략됩니다. runner가 `MARGIN_SUPPORTED`를 보고 마진 모드도 레버리지도 거래소에 설정하지 않습니다. 마진이 없는 거래소에는 그 호출 자체가 성립하지 않기 때문이며, 누군가 호출하면 커넥터가 거절합니다. 같은 이유로 조립은 bot 문서의 `account.margin.policy`가 `cash`가 아니면 거부합니다 — 콘솔은 문서의 정책을, 알림·비용 장부는 venue 선언을 읽으므로 둘이 어긋나면 한 봇이 곳에 따라 다른 계좌로 보입니다.
+`KisUsStockClient`는 나스닥·뉴욕·아멕스의 **현금 계좌**를 지원합니다. 시작 전에 `account.margin.policy`가 `cash`인지, 레버리지가 상한(`MAX_ACCOUNT_LEVERAGE = 1`) 이내인지 확인합니다.
+
+`MARGIN_SUPPORTED`와 `SHORT_SELLING_SUPPORTED`는 모두 `False`입니다. 실행기는 마진·레버리지 설정을 건너뛰며 직접 호출해도 거절됩니다.
 
 **숏은 intent 가 실제로 숏일 때 거절합니다** — `LiveExecutionCoordinator.submit` 이고, 조립이 아닙니다. 전략의 `can_short` 기본값이 참이라 선언으로 막으면 숏을 쓰지 않는 전략까지 전부 거부됩니다. 무엇이 숏인지는 **매도로 노출을 여는가**이고(driver 가 진입에 `INCREASE`, 청산에 `DECREASE` 를 답니다), 계좌가 들고 있는 주식을 파는 것은 영향받지 않습니다 — 현금 계좌가 하는 일의 대부분이 그것입니다.
 
@@ -455,6 +484,7 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 `free + used`, 지갑 `total`은 equity에서 미실현 손익을 뺀 값입니다. 매도대금은
 `free`에서 한 번만 반영하고 미체결 매도는 현금을 예약하지 않습니다. 조회는 여전히
 서로 다른 시점의 관측이며 커넥터가 명시한 수수료·시점 차이의 한계가 있습니다.
+
 필드와 실전·모의 TR은 2026-11-02에 [KIS 공식 예제](https://github.com/koreainvestment/open-trading-api/tree/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/overseas_stock/inquire_psamount)로 확인했습니다.
 
 ### 거래소가 선언하는 것과, 각각이 강제되는 자리
@@ -463,7 +493,9 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 무엇을 해주는지라서 우리 행동을 바꿀 뿐이며, 하나는 커넥터를 만들기 전에 필요한
 것입니다. **강제 지점이 다른 것은 의도입니다** — 모든 주문 크기를 정하는 상한은
 첫 주문까지 기다릴 수 없고, intent 가 실제로 무엇인지에 달린 거절은 조립에서 할 수
-없습니다. 다르지 않은 것은 선언을 **읽는 방법**입니다.
+없습니다.
+
+다르지 않은 것은 선언을 **읽는 방법**입니다.
 `VenueDeclarations.of(venue)` 가 모두를 한 번에, 커넥터가 어디에 선언했든
 읽고, 잘못된 선언을 관대한 기본값으로 삼키는 대신 거절합니다.
 
@@ -487,11 +519,15 @@ Bybit 공개 봉 조회 응답에는 사용량 헤더가 없어 미리 속도를
 지정가만 받습니다. KIS는 해외주식에 시장가를 공개하지 않으므로 `create_order`가
 시장가를 이름을 불러 거절합니다 — 아무도 고르지 않은 가격의 공격적 지정가로
 바꾸지 않습니다. 주문은 당일 유효하며 `create_order`가 돌려주는 주문의
-`time_in_force`는 `DAY`입니다. 장 마감에 거래소가 미체결을 취소하는데 그것을
+`time_in_force`는 `DAY`입니다.
+
+장 마감에 거래소가 미체결을 취소하는데 그것을
 `GTC`로 보고하면 장 종이 치면 사라질 것을 "취소 전까지 유효"라고 말하는 셈입니다.
 미체결·이력 조회로 다시 읽은 주문은 아직 `GTC`로 보고됩니다.
 커넥터는 `MARKET_ORDERS_SUPPORTED = False`를 선언하고, 가격을 고르는 일은 엔진이
-맡습니다. 여기서 포트폴리오 전략은 `execution = LimitLadder(...)`를 선언하고, 리밸런싱은
+맡습니다.
+
+여기서 포트폴리오 전략은 `execution = LimitLadder(...)`를 선언하고, 리밸런싱은
 현재가에서 그 단계만큼 불리한 지정가로 나가고, 기한 안에 체결되지 않으면 한 단계 넓혀 다시 호가하며, 마지막
 단계까지 남으면 다음 세션을 기다립니다.
 
@@ -505,7 +541,9 @@ coordinator의 로컬 id이지 거래소가 저장한 값이 아닙니다.
 
 커넥터가 이것을 선언합니다 — `CLIENT_ORDER_ID_SUPPORTED` 가 `False` 이고, 이것은
 거래소가 그 값을 **저장하는가**를 말하지 무엇이 이 거래소를 몰 수 있는가를 말하지
-않습니다. `LiveExecutionCoordinator` 는 이 거래소를 몹니다. 자기 장부를 키잉하는
+않습니다. `LiveExecutionCoordinator` 는 이 거래소를 몹니다.
+
+자기 장부를 키잉하는
 id 는 **로컬**입니다 — 거래소를 부르기 전에 정해지고, 체크포인트·락·조회가 전부
 그것을 씁니다. 선언은 그 id 를 **보내는 것**만 막고, 이름표 없이 오는 업데이트는
 `_find_order` 가 거래소 번호로 되돌립니다.
@@ -524,7 +562,9 @@ live 드라이버 옆에서 도는 allocation 제출. 서로 다른 락을 쥐�
 
 이 기계 안에서는 이제 닫혔습니다. 계좌를 말할 수 있는 거래소는 문서가 지정한
 디렉터리가 아니라 **계좌로** 잠깁니다 — `~/.ohlryn/accounts/<지문>/account.lock`
-이고, live 런과 allocation 명령이 둘 다 이 파일을 잡습니다. **주문을 낼 수 있는
+이고, live 런과 allocation 명령이 둘 다 이 파일을 잡습니다.
+
+**주문을 낼 수 있는
 런만 잡습니다** — `runtime.orders` 가 꺼진 런은 쓰기가 불가능하므로, 그것까지
 잠그면 live 드라이버 옆의 모니터링 런이나 읽기 전용 점검을 거절하면서 얻는 것은
 없습니다. 경로를 계좌에서만
@@ -536,7 +576,9 @@ live 드라이버 옆에서 도는 allocation 제출. 서로 다른 락을 쥐�
 account` 와 함께 2 로 끝납니다 — `ohlryn.application.accounts` 의 `AccountInUse`
 이고, 런타임 디렉터리 거절과 같은 모양입니다. allocation 명령은 같은 파일 위에서
 `AllocationRunInProgress` 를 냅니다 — "allocation 런이 이미 돈다" 가 *그* 명령의
-운영자에게 필요한 말이기 때문입니다. 락 트리를 옮기려면
+운영자에게 필요한 말이기 때문입니다.
+
+락 트리를 옮기려면
 `OHLRYN_ACCOUNT_LOCK_ROOT` 를 씁니다. 문서 설정이 아니라 기계 상태인 이유는,
 문서가 적을 수 있는 경로는 두 문서가 서로 다르게 적을 수 있는 경로이고 그것이
 이 락이 막으려는 사고이기 때문입니다.
@@ -579,7 +621,9 @@ KIS가 **답한** 거절이 definitive인 이유는 이 거래소가 HTTP 200 �
 
 취소는 그 주문의 잔량을 미체결 목록에서 다시 읽어서 적습니다. 다른 수량을 적으면 그만큼만
 취소되고 나머지가 남습니다 — 거래소가 받아주므로 조용히 그렇게 됩니다. 일괄
-취소가 없으므로 `cancel_all_open_orders`는 미체결마다 한 번씩 부릅니다. 첫
+취소가 없으므로 `cancel_all_open_orders`는 미체결마다 한 번씩 부릅니다.
+
+첫
 실패에서 멈추지 않고 전부 시도하며 — 중간에 멈추면 어느 것이 남았는지 기록도
 없이 호가에 남습니다 — 전부 성공했을 때만 반환하고, 아니면 남은 것을 한 번에
 이름으로 말합니다. 다른 커넥터가 공개하는 계약이 그것입니다: 반환됐다면 호가가
@@ -619,7 +663,11 @@ KIS는 분봉을 대략 04:00~19:00 ET로 발행하므로, 한 세션 봉의 절
 
 같은 KIS 클라이언트의 가격·체결통보는 하나의 물리 연결을 공유합니다. 각 feed는 자기 구독의 ACK를 받아야 정상이며, 체결통보는 복호화 key/iv도 필요합니다. 가격 유니버스 변경이나 한 feed의 종료는 다른 feed의 구독·연결을 닫지 않고, 마지막 feed가 종료될 때 소켓을 닫습니다. 소켓 재연결뿐 아니라 같은 소켓에서 체결통보를 다시 시작해도 계좌 대조를 마치기 전에는 새 진입을 허용하지 않습니다.
 
-[KIS의 2026-04-20 공지](https://apiportal.koreainvestment.com/community/10000000-0000-0011-0000-000000000001/post/d0d1a83f-6f8d-4437-9700-6d26702fd989)에 따라 계좌의 연결 하나에 총 41개를 등록할 수 있습니다. 체결통보는 HTS ID로 한 번 구독하여 연결된 여러 계좌의 주문을 받을 수 있으므로 가격에는 40개가 남습니다. 커넥터는 통보의 전체 계좌번호(10자리 또는 8-2 표기)가 설정된 계좌와 정확히 일치할 때만 전달합니다. 상품코드 없는 8자리·누락·잘못된 번호·다른 계좌는 전달하지 않고 REST 계좌 조회로 체결을 확인합니다. 실제 운영 통보의 계좌번호 표기는 아직 검증하지 않았습니다. 합계 한도를 넘으면 `KisSubscriptionLimitReached`를 냅니다. HTS ID가 없는 계정은 가격 연결만 사용하며 체결은 REST 조회로 확인합니다. HTS ID·인증키·복호화 key/iv·계좌가 포함된 이벤트 본문은 로그에 남기지 않습니다.
+[KIS의 2026-04-20 공지](https://apiportal.koreainvestment.com/community/10000000-0000-0011-0000-000000000001/post/d0d1a83f-6f8d-4437-9700-6d26702fd989)에 따라 계좌의 연결 하나에 총 41개를 등록할 수 있습니다.
+
+체결통보는 HTS ID로 한 번 구독하여 연결된 여러 계좌의 주문을 받을 수 있으므로 가격에는 40개가 남습니다. 커넥터는 통보의 전체 계좌번호(10자리 또는 8-2 표기)가 설정된 계좌와 정확히 일치할 때만 전달합니다. 상품코드 없는 8자리·누락·잘못된 번호·다른 계좌는 전달하지 않고 REST 계좌 조회로 체결을 확인합니다.
+
+실제 운영 통보의 계좌번호 표기는 아직 검증하지 않았습니다. 합계 한도를 넘으면 `KisSubscriptionLimitReached`를 냅니다. HTS ID가 없는 계정은 가격 연결만 사용하며 체결은 REST 조회로 확인합니다. HTS ID·인증키·복호화 key/iv·계좌가 포함된 이벤트 본문은 로그에 남기지 않습니다.
 
 ## 관련 문서
 
