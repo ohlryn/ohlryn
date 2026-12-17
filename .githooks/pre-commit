@@ -1,4 +1,7 @@
 #!/bin/sh
 set -eu
+if sh scripts/docs-only.sh --cached; then
+    export SKIP="${SKIP:+$SKIP,}mypy"
+fi
 unset $(git rev-parse --local-env-vars)
 exec uv run --group dev pre-commit run --hook-stage pre-commit
