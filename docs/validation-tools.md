@@ -1,3 +1,9 @@
+---
+title: "Robustness checks"
+section: "Analysis and validation"
+purpose: "Resample completed runs to see how sensitive the outcome is."
+---
+
 # Generic validation tools
 
 `ohlryn.validation` owns the post-run analysis mechanisms that ask how much of a
@@ -40,14 +46,10 @@ produced and is not a scratch pad.
 
 ## `ohlryn.validation.perturbation`
 
-`perturb_ohlcv(frame, spec, generator) -> DataFrame` returns a jittered copy of
-an OHLCV frame, leaving index, `date` and `volume` untouched. Each OHLC point is
-displaced by `noise_frac` of the bar's ATR, with the displacements block
-bootstrapped from the series' own standardized log returns so that short-range
-autocorrelation survives. Noise is centered on the original path, so the
-close-to-close trend is preserved: this tests fill and path sensitivity, not
-regime dependence. OHLC bounds are re-established afterwards and every price is
-floored above zero.
+`perturb_ohlcv(frame, spec, generator) -> DataFrame` tests **fill and price-path sensitivity**. It cannot assess regime dependence.
+
+- Perturb each OHLC price by `noise_frac` of ATR on a copy, preserving index, `date` and `volume`.
+- Block-bootstrap standardized log returns around the original path to retain short-range autocorrelation and trend. Restore OHLC bounds and enforce positive prices.
 
 `require_valid_ohlc(frame)` raises `ValueError` unless every bar brackets its own
 body and stays positive. `original_percentile(original, simulated)` reports where
@@ -72,7 +74,9 @@ indicator keeps smoothing and the scale does not.
 
 `binomial_test_p_value(successes, trials, null_rate) -> float` is the exact
 two-sided binomial test: the probability of an outcome no more likely than the
-one observed, under independent trials each succeeding at `null_rate`. It sums
+one observed, under independent trials each succeeding at `null_rate`.
+
+It sums
 every such outcome directly rather than approximating with a normal, which
 drifts precisely where the question is usually asked — few trials, or a rate far
 from even. Outcomes within a relative `1e-7` of the observed probability are

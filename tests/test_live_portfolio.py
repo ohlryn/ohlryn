@@ -1240,6 +1240,91 @@ async def test_a_market_open_cancelled_part_filled_is_retried_for_only_its_remai
     assert run.venue.positions[cut.symbol].position_amount == pytest.approx(cut.amount)
 
 
+async def test_market_cancel_pending_restart_restores_fills_and_retries_only_remainder(tmp_path):
+    from ohlryn.application.live.persistence import FileExecutionRepository
+    from ohlryn.application.live.trade_store import SqliteTradeStore
+    from ohlryn.live import ExecutionPolicy, ExecutionStatus, OrderStatus
+    from ohlryn.models.trade import OrderType
+
+    venue = PortfolioVenue(defer_fills=True)
+    database = tmp_path / "trades.db"
+    checkpoint = tmp_path / "orders.json"
+    # Persist part of the fill before shutdown so the cancellation can report
+    # both already accounted for and newly executed quantities.
+    policy = ExecutionPolicy(defer_market_partial_fills=False)
+    with closing(SqliteTradeStore(database)) as store:
+        run = Run(
+            venue,
+            store=store,
+            repository=FileExecutionRepository(checkpoint),
+            execution_policy=policy,
+        )
+        await run.start()
+        await run.tick()
+        await run.tick()
+        cut, *rest = run.commands
+        assert len(rest) == 9
+        assert cut.order_type is OrderType.MARKET
+        for intent in rest:
+            await _answer(run, intent, OrderStatus.FILLED, intent.amount)
+        await _answer(run, cut, OrderStatus.PARTIALLY_FILLED, 0.5)
+        pending = await run.coordinator.cancel(cut.client_order_id)
+        assert pending.status is ExecutionStatus.CANCEL_PENDING
+
+    submitted = set(venue.orders)
+    submission_count = venue._sequence
+    # The venue fills another 0.25 before confirming cancellation while the
+    # application is down. No update is delivered to the old coordinator.
+    venue._apply_fill(cut.symbol, cut.side, 0.25, 100)
+    venue.orders[cut.client_order_id] = replace(
+        venue.orders[cut.client_order_id], status=OrderStatus.CANCELED, exec_qty=0.75, exec_quote=75
+    )
+
+    with closing(SqliteTradeStore(database)) as store:
+        restarted = Run(
+            venue,
+            store=store,
+            repository=FileExecutionRepository(checkpoint),
+            execution_policy=policy,
+        )
+        restarted.now = pending.deadline
+        restarted.clock.set(restarted.now)
+        venue.now = restarted.now
+        await restarted.ledger.restore()
+        assert restarted.ledger.position(cut.symbol, "portfolio").current_amount == pytest.approx(
+            0.5
+        )
+
+        await restarted.coordinator.recover(await venue.get_open_orders())
+        recovered = restarted.coordinator.get_order(cut.client_order_id)
+        assert recovered is not None
+        assert recovered.status is ExecutionStatus.CANCEL_PENDING
+        await restarted.coordinator.tick(restarted.now)
+        settled = restarted.coordinator.get_order(cut.client_order_id)
+        assert settled is not None
+        assert settled.status is ExecutionStatus.CANCELED
+        assert restarted.ledger.position(cut.symbol, "portfolio").current_amount == pytest.approx(
+            0.75
+        )
+
+        await restarted.start()
+        venue._defer_fills = False
+        for _ in range(30):
+            await restarted.tick()
+
+        (retry,) = restarted.commands
+        assert (retry.symbol, retry.side) == (cut.symbol, cut.side)
+        assert retry.amount == pytest.approx(cut.amount - 0.75)
+        assert retry.client_order_id not in submitted
+        assert set(venue.orders) == submitted | {retry.client_order_id}
+        assert venue._sequence == submission_count + 1
+        assert restarted.driver._portfolio.state["status"] == "COMPLETE"
+        assert restarted.ledger.position(cut.symbol, "portfolio").current_amount == pytest.approx(
+            cut.amount
+        )
+        assert venue.positions[cut.symbol].position_amount == pytest.approx(cut.amount)
+
+
 @pytest.mark.parametrize("restart", [False, True])
 async def test_a_reversal_whose_close_is_cancelled_part_filled_closes_the_rest_before_opening(
     restart,

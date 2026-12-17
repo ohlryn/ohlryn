@@ -115,7 +115,7 @@ def restated_portfolio_state(
     """A portfolio checkpoint with ``symbol``'s target quantity in post-split units.
 
     Its orders of ``symbol`` that were never sent are released. ``None`` when
-    the checkpoint plans nothing of ``symbol``. Its target quantity
+    the checkpoint neither plans nor records a round of ``symbol``. Its target quantity
     is what a finished rebalance is compared against: left in the old units, a
     holding restated to twice as many shares reads as a portfolio that changed
     behind the strategy's back, and the strategy halts.
@@ -132,7 +132,8 @@ def restated_portfolio_state(
         and not entry.get("retired")
         and entry.get("status") in ("planned", "blocked")
     ]
-    if symbol not in amounts and symbol not in dust and not unsent:
+    slots = state.get("slots") or {}
+    if symbol not in amounts and symbol not in dust and symbol not in slots and not unsent:
         return None
     restated = copy.deepcopy(state)
     # An order that never left the run was sized in the old units. It is let

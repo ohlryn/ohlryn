@@ -1,10 +1,19 @@
+---
+title: "Account settings"
+section: "Configuration and data"
+purpose: "Check how starting capital, account rules and costs affect a run."
+---
+
 # Configuration, account and costs
 
-What one resolved configuration states: the account it settles in, the instruments it may trade, what trading costs, and when the market is open.
+A resolved config specifies settlement currency, tradable instruments, costs and market
+hours.
 
 `ohlryn.backtest.ledger` owns the canonical single-settlement-currency cash
 account ledger: additive cash movement, position lifecycle,
-realized/unrealized PnL, and deterministic fill/trade/equity events. The engine
+realized/unrealized PnL, and deterministic fill/trade/equity events.
+
+The engine
 consumes it for every fill and equity observation, resolving per-candle
 stages through the `candle_event_order_v1` execution policy, including
 declared stop-loss/take-profit stage closes with historical gap semantics; isolated
@@ -25,7 +34,9 @@ remain compatible and re-export the exact canonical type objects from
 A document carries no format version; an older one that still states
 `schema_version: 1` reads the same, the field ignored. The Profile config owns
 account, cost model, execution policy, mark policy, liquidation policy, data,
-and workspace inputs. It does not own an instrument registry or a calendar:
+and workspace inputs.
+
+It does not own an instrument registry or a calendar:
 each strategy declares the instruments it trades and its own `calendar`
 (default `always_open`), and a run-level `calendar` is refused. Strategy config files only own a
 single `strategy` payload; profile-owned fields in strategy config files are
@@ -48,6 +59,7 @@ For cross and isolated runs, `max_leverage` is an account permission ceiling rat
 than a value applied to every position; each strategy still requests its own
 `custom_leverage`. The engine checks the strategy instance's current value at
 each entry fill, so a runtime reassignment cannot exceed the account ceiling.
+
 `short_enabled` is checked at the same boundary. It is independent of
 strategy `can_short`: the strategy flag states whether the strategy may emit a
 short, while the account flag states whether such a fill is permitted. Either
@@ -109,7 +121,9 @@ A strategy's `instruments` array holds either a bare id in canonical
 `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (linear perpetual) form -- which
 derives `currency`, `settlement_currency`, and `type` from the id itself -- or
 the full object shown above, needed for an id outside that grammar (as `BTC-USD`
-is here) or a non-unit `multiplier`. It must be a non-empty array with no
+is here) or a non-unit `multiplier`.
+
+It must be a non-empty array with no
 duplicate IDs. Two strategies may declare the same instrument id, but only
 when every declaration resolves to identical metadata; a mismatch is refused.
 An executable `BacktestSpec` requires at least one strategy and one instrument
@@ -164,6 +178,7 @@ Resolved values use JSON-compatible types with string object keys. Integers are
 limited to 512 decimal digits in both JSONC and direct constructors. This
 resource bound is far above domain-scale money and precision inputs while
 preventing parser or fingerprint failures on adversarial integer literals.
+
 Duplicate JSONC object keys are rejected at every depth, and direct-constructor
 containers must be acyclic. Container nesting is limited to 64: a root mapping,
 list, or tuple has depth 1, each nested container adds 1, and scalar values do
@@ -172,7 +187,9 @@ not add depth.
 Rates are decimal fractions, not basis points. Write `commission` and
 `slippage` as a number to enable a proportional cost at that rate
 (`"commission": 0.0004`), or `false` to disable it. Negative commission
-represents a rebate and slippage cannot be negative. Write `funding` as `true`
+represents a rebate and slippage cannot be negative.
+
+Write `funding` as `true`
 or `false`; it has no configured model or rate: `true` consumes the
 perpetual's observed 8h settlement series, where a positive rate makes longs
 pay and shorts receive and a negative rate reverses that direction. A
@@ -208,17 +225,8 @@ The only supported FX conversion model is `external_series`. Each mixed
 settlement currency requires an exact directed `from_currency` → reporting
 `to_currency` route; reverse routes and currency aliases are not inferred.
 
-`TradingCalendarSpec` identifies one canonical order-eligibility profile. The
-public runtime supports `always_open`, `us_rth`, `nyse_rth`, `cme_globex`, and
-`off_us_rth`, including DST-aware next openings and separate candle interval
-filtering. A config states only this ID; the registry resolves kind, version,
-and timezone, and the run manifest records all four resolved fields.
-`nyse_rth` adds library-backed NYSE holiday and early-close session
-boundaries; `us_rth` remains weekday-only. Candles are filtered into the declared profile at load time, keeping every bar whose interval overlaps an order-eligible instant, so session judgement never enters an execution loop.
-Custom-provider, custom early-close override, and reaggregation behavior remain
-unsupported. See the
-[trading calendar runtime contract](trading-calendar.md). The public spec can
-declare external FX inputs, but no runtime applies them, so a run declaring one
-is refused rather than run without it. Proportional cost application is owned at
-market entry and exit fills; execution timing other than the next candle's open
-remains unsupported.
+Set `TradingCalendarSpec` to one of `always_open`, `us_rth`, `nyse_rth`, `cme_globex` or `off_us_rth`. The manifest records ID, kind, version and timezone.
+
+- `us_rth` uses weekdays. `nyse_rth` also accounts for NYSE holidays and early closes. Next-open calculations respect DST.
+- Candles are filtered into the declared profile at load time. Only bars overlapping eligible moments remain. Custom providers, early-close overrides and reaggregation are unsupported. [Trading calendars](trading-calendar.md)
+- Runs reject external FX inputs. Proportional cost application is owned at market entry and exit fills. Only next-open execution is supported.

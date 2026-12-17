@@ -1,11 +1,16 @@
+---
+title: "Download market data"
+section: "Research"
+purpose: "Download public prices without an account key."
+---
+
 # 1. Get market data
 
 Choose the market, instrument, timeframe and dates you want to test.
 
 ## Currently supported data
 
-`ohlryn download` can fetch **candles (open, high, low, close and volume)**
-from the following exchanges. These are public data; no account keys are needed.
+`ohlryn download` fetches public **candles (open, high, low, close and volume)** without account keys.
 
 | Exchange | Supported markets | `--source` |
 | --- | --- | --- |
@@ -42,10 +47,7 @@ python -m pip install -e '.[live,server]'
 ohlryn download --source binance --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --end 2024-04-01 --data ./data
 ```
 
-The command reads public market data and needs no account keys. A successful
-run stores candles at `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`.
-Exit code `0` means the requested range is complete. If the command reports a
-gap or an error, inspect that before using the file.
+Find the candles in `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`. Exit code `0` means full coverage. Check any gaps or errors before using the file.
 
 The starter reads its sibling `data/` folder and sets `data.exchange` to `binance`.
 

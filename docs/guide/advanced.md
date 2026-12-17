@@ -1,3 +1,9 @@
+---
+title: "Advanced settings"
+section: "Research"
+purpose: "Look up a specific account limit or strategy override."
+---
+
 # Advanced settings — when defaults are not enough
 
 Use this chapter when you need an account limit, a different strategy setting,
@@ -51,22 +57,7 @@ The current public value is `candle_event_order_v1`. It uses this order:
 funding → liquidation → stop_loss → entry → position_adjustment → exit → grid → ranking_entry → take_profit
 ```
 
-Liquidation is checked before the stop loss. A long's stop usually sits above
-its liquidation price, but a candle may cross both. Ohlryn uses the more
-conservative order for three reasons:
-
-- **The path inside the candle is unknown.** Assuming the stop filled first
-  would choose the most favorable path through a bad candle.
-- **A stop does not guarantee a fill.** In a fast move, it may fill beyond its
-  trigger or lose the race to the exchange's liquidation engine.
-- **The default should not overstate performance.** Treating a candle that
-  reaches the liquidation price as liquidated helps avoid an optimistic
-  deployment decision.
-
-Another valid model could fill the stop first when the candle opens above it,
-and use liquidation first only when the opening price gaps through it.
-That model is not part of `candle_event_order_v1`. Adding it would require a
-new versioned identifier so old runs keep their original meaning.
+If one candle hits both prices, `candle_event_order_v1` checks **liquidation first**. The candle cannot tell you which price came first, and a stop may fill late in a fast market.
 
 ## `liquidation_policy` — the maintenance margin rate
 
@@ -83,13 +74,12 @@ closes, and the rest of the account continues.
 
 ## Accounting basis — gross and net
 
-Choose a report by the question you want to answer. `trade-quality` uses
-`net_pnl`, profit after costs. Definitions with a `gross-` prefix use `gross_pnl`,
-profit before costs.
+Fees can turn a profit into a loss. Check the metric ID before comparing reports.
 
-Fees can turn a profitable trade into a loss. Both views are useful, but they
-answer different questions. Check the definition ID: choosing the wrong basis
-can produce different numbers without an error.
+| Metric ID | Profit and loss |
+| --- | --- |
+| `trade-quality` | After costs, `net_pnl` |
+| Starts with `gross-` | Before costs, `gross_pnl` |
 
 ## Slippage is not paid twice
 

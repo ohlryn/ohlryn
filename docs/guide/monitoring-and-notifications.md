@@ -1,13 +1,14 @@
 ---
+title: "Monitoring and alerts"
+section: "Live operations"
+purpose: "Inspect bot status and choose where to receive alerts."
 hide:
   - footer
 ---
 
 # 4. Monitor and receive notifications
 
-Watch the bot from [Connect your account and run](account-and-trading.md) on the
-monitor, and receive events through Telegram or another notification provider.
-Both use the same bot and runtime records.
+Monitor the runtime of the [connected bot](account-and-trading.md) and receive alerts through Telegram or another channel.
 
 ## Open the monitor
 
@@ -68,7 +69,9 @@ If token/chat values are missing, the provider only logs. Delivery can be lost
 or duplicated, so keep the monitor and saved records available as well.
 
 An error alert carries the logged line and, when an exception caused it, one
-`Cause: <ExceptionType>: <message>` line; the traceback stays in the log. A
+`Cause: <ExceptionType>: <message>` line; the traceback stays in the log.
+
+A
 refused order names the strategy, instrument, side, quantity, tag, logical risk
 and the venue's own refusal code and message, for example `SubmitOrder
 PUMP/USDT:USDT BUY 1234 MARKET tag=stop_loss risk=decrease (…) was refused:
@@ -108,6 +111,7 @@ Supply a notifier plugin for the channel you use. Set
 when selecting that plugin. The factory is called with one keyword,
 `runtime_directory`, and must accept it. The plugin supplies
 `notify(level, message)` and `drain(timeout)`; event-specific notifications can also use the event integration.
+
 `level` is `"info"`, `"warning"` (the account-state alerts above) or `"error"`,
 and `message` is plain text.
 [Live execution details](live-trading.md) describe provider selection and delivery.

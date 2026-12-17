@@ -1,6 +1,12 @@
+---
+title: "Configuration fields"
+section: "Configuration and data"
+purpose: "Find the type and allowed values for a setting."
+---
+
 # Backtest config field reference
 
-This page answers two different questions for every v1 config field:
+For each v1 field, check both:
 
 1. What values does the config contract accept?
 2. Does the current `ohlryn backtest` runtime actually use that value?
@@ -57,7 +63,9 @@ selectors. See [historical discovery](#historical-instrument-discovery).
 
 `ohlryn backtest --config a.json b.json` (or repeated `--config`) composes a
 single shared-account portfolio. File-local project/schedule paths resolve first;
-strategy order, IDs, weights and parameters remain intact. Common account/window/
+strategy order, IDs, weights and parameters remain intact.
+
+Common account/window/
 policy/workspace conflicts are refused; cost/exchange differences become existing
 strategy overrides. `--strategy` selects across all input IDs. Single allocation
 configs retain their own route. See [the browser workflow and input semantics](guide/backtesting.md#several-configs-and-a-local-browser-report).
@@ -97,10 +105,14 @@ Each strategy's `instruments` array holds a mix of two forms. A **bare id**
 string in canonical `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE` (linear
 perpetual, settlement suffix must repeat the quote) form derives `currency`,
 `settlement_currency`, and `type` from itself, with `multiplier` left
-undeclared. A **full object** is required for an id outside that grammar, a
+undeclared.
+
+A **full object** is required for an id outside that grammar, a
 non-unit `multiplier`, or a `currency` that differs from the id's base; it is
 closed, with `id`, `currency`, `settlement_currency`, and `type` required and
-`multiplier` optional. Instrument IDs are the join key between config, candle
+`multiplier` optional.
+
+Instrument IDs are the join key between config, candle
 storage, strategy assignment, and run provenance. The engine reads each
 strategy's declared instruments directly and refuses a traded ID that is
 absent from them. Two strategies may declare the same id only when every
@@ -178,7 +190,9 @@ location and market type instead of accepting duplicate settings.
 `strategies[].data.exchange` selects that strategy's candle venue; when absent,
 it inherits `data.exchange`. The same instrument ID cannot select different
 sources within one run. Exchange `us` uses the stock file layout; other values
-use the crypto layout. A mixed-source run refuses a missing primary candle file
+use the crypto layout.
+
+A mixed-source run refuses a missing primary candle file
 and reports its resolved path. Whether a run reads one source or several, an
 unstated window spans all of them, so a strategy whose instrument is listed late
 does not cut another strategy's history.
@@ -188,7 +202,9 @@ override, including resolved run-manifest entries. It must contain only a
 non-blank `exchange` string; empty, null, malformed and extra-field objects
 are refused, and surrounding whitespace is trimmed. Live retains it as
 historical metadata: every strategy still uses the run-level candle store
-and the single `venue` feed/order connector. For example, root
+and the single `venue` feed/order connector.
+
+For example, root
 `data.exchange: binance` with only WFA's `data.exchange: bybit` leaves Grid's
 historical source on Binance and selects Bybit candles for WFA backtests.
 It does not select a second live feed or store. Historical exchange metadata
@@ -207,7 +223,9 @@ For stock daily candles, a source date labels the exchange session: its open is
 the executable timestamp, and its close becomes available at the actual NYSE
 close (including early closes and DST). A close signal can fill at the next
 eligible session open. A daily close also updates the last known valuation mark;
-it does not create a fill. Existing protective orders follow the market's
+it does not create a fill.
+
+Existing protective orders follow the market's
 trading calendar even when the strategy's calendar is closed. If only a daily
 OHLC range reveals a protective trigger, the simulation submits a market exit
 at the next eligible session open; it cannot reconstruct the intraday fill.
@@ -294,7 +312,9 @@ On Binance, `contract: perpetual` selects the perpetual family. `PERPETUAL`
 COIN/INDEX products are crypto; `TRADIFI_PERPETUAL` EQUITY, HK_EQUITY, KR_EQUITY,
 CN_EQUITY, and PREMARKET products (including ETFs/pre-IPO) are equity, and
 COMMODITY products are commodity. FX, unsupported TradFi subtypes, and dated
-contracts are excluded for every supported combination. Unclear crypto metadata
+contracts are excluded for every supported combination.
+
+Unclear crypto metadata
 remains unclassified. PAXG/XAUT-type tokens keep their venue crypto classification;
 commodity opt-in does not reclassify those tokens. Historical selection uses
 preserved product evidence without a current TRADING intersection; live selection
@@ -305,11 +325,14 @@ The source is `strategies[].data.exchange` or inherited `data.exchange`.
 Discovery examines `<effective data root>/<exchange>/futures/`, requires preserved
 [product classifications](guide/data.md#prepare-historical-product-classifications), and accepts
 canonical `BASE_QUOTE_QUOTE-<primary timeframe>-futures.feather` candle names.
+
 Funding, spot, unrelated sources/timeframes, and non-candle files are excluded.
 Unclassified local candidates stop discovery; asset classes outside the requested policy are
 excluded before timeframe checks. Every selected candidate must also have the declared informative candle timeframes;
 missing required inputs and ambiguous settlement metadata are errors, with the
-selector field and source directory identified. No download or live venue call
+selector field and source directory identified.
+
+No download or live venue call
 occurs. `status: trading` retains the live selector vocabulary; backtests retain
 historical delisted members. A file's existence is a candidate identity, never a
 future price/volume filter. Strategy listing/history and candle visibility rules
@@ -321,21 +344,15 @@ workspace/schedule paths. Discovery runs independently for each strategy's
 source and timeframe. An explicit root registry freezes selector membership;
 fixed strategy arrays remain fixed even when a live selector is also present.
 
-The manifest's `spec.instruments` records the resolved registry and
-`spec.universe_membership` freezes each file's selector membership. Optional
-`spec.universe_sources` records strategy membership, discovery file paths,
-classification snapshot hashes and excluded candidates.
-These receipts participate in the effective spec fingerprint; existing candle
-and auxiliary-series fingerprints attest the data actually consumed. A stored
-candidate without candles in the window and warmup retains its registry identity
-with a deterministic empty-input fingerprint over instrument, timeframe, and
-reader window. Missing files remain errors; no price candle is invented. New cache
-files may expand the next run's cohort, changing its receipt/fingerprint/results.
-For replay, retain the manifest and its data, or declare the same instruments
-explicitly. Load and execute with the same `data_dir`; a conflicting execution
-root is refused before simulation. Filename shorthand derives base currency,
-quote settlement, perpetual type, and no non-unit contract multiplier. Special
-metadata requires an explicit instrument object/registry.
+**Keep the manifest and data together for replay.** New cached files can change membership and results. The loader and run must use the same `data_dir`.
+
+| Manifest field | Contents |
+| --- | --- |
+| `spec.instruments` | Resolved registry |
+| `spec.universe_membership` | Selection per file |
+| `spec.universe_sources` | Members by strategy, paths, classification hashes and exclusions |
+
+The spec fingerprint includes the selection receipt. Files without candles in the window or warmup stay registered with an empty fingerprint for that period, instrument and timeframe. Missing files remain distinct. No candles are invented. Filenames supply base, settlement currency and contract type. Specify non-unit multipliers and special metadata explicitly.
 
 From this checkout, the small runnable example uses existing guide strategies:
 
@@ -353,7 +370,9 @@ or `load_backtest_spec_files`, then to `run_backtest`/`build_engine`.
 Implementation baseline: Ohlryn `0cb314afc6723a957d596211b6ec07219458e163`
 (2026-10-07). Backtest discovery uses local candle names and preserved product
 metadata; a deployed reference does not rediscover, it reads the membership its
-candidate resolved (`application/reference/producer.py::candidate_cohort`). Engine contract
+candidate resolved (`application/reference/producer.py::candidate_cohort`).
+
+Engine contract
 checks live in `tests/test_historical_universe.py`; compiled Python/Rust CLI
 parity is in `tests/test_rust_provider_example.py` (selector-only case). Both
 backends produce the same trades, equity, and costs as the explicit cohort.
