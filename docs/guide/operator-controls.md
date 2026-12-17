@@ -1,13 +1,15 @@
+---
+title: "Operator controls"
+section: "Live operations"
+purpose: "Distinguish status checks from commands that change the running bot."
+---
+
 # Operator commands
 
-Basic credentials are the operator's identity: a server that declares them can
-be commanded, and one that declares only a monitor Bearer token stays read-only.
-There is no separate opt-in flag, because the existing UI signs in with the same
-Basic pair to read -- a switch that had to be on wherever anyone logs in could
-only ever be wrong.
+Basic credentials grant operator access. A server with only a monitor Bearer token is
+read-only. Basic access has no separate opt-in flag.
 
-The inbox lives in the runtime's own ledger (`trades.db`). There is no second
-path to configure, and so none to point at the wrong runtime:
+The command inbox uses the runtime ledger (`trades.db`) without a separate path:
 
 ```python
 application = LiveApplication(composition, clock=clock)
@@ -24,17 +26,12 @@ app = create_app(
 application.attach(YourHttpService(app))
 ```
 
-The existing order-enable gate and safety latch still apply. Neither command
-configuration nor `start` enables orders or rearms a safety halt. Runtime JSON
-configuration is unchanged.
+The order-enable gate and safety latch still apply. Configuring commands or calling
+`start` leaves both unchanged. Runtime JSON configuration is unchanged.
 
-Submitting a command writes to the runtime's ledger, and that file write access
-is itself an operator capability. The runner holds the existing exclusive
-runtime lock and writes its canonical order, fill and position state to the same
-file; because the inbox lives in that ledger, there is no path by which another
-runtime's inbox can be picked up. Without `operator_commands` the inbox still
-records commands, but every order command is refused as `bot_not_running`.
-Basic credentials require HTTPS or an SSH tunnel when transport leaves the host.
+**Ledger write access grants operator privileges.** Protect remote Basic authentication with HTTPS or an SSH tunnel.
+
+The runner locks the runtime and records commands, orders, fills and positions in one ledger. Without `operator_commands`, the inbox records requests but rejects orders with `bot_not_running`.
 
 ## HTTP contract
 
@@ -85,7 +82,9 @@ Each outcome reports `client_order_id`, `strategy_id`, `instrument_id`, `status`
 and nullable `error`. Statuses are `planned`, `waiting_for_cancellation`,
 `submitted`, `cancel_requested`, `deferred`, `rejected`, or `uncertain`. Mixed batch
 results remain visible individually. `completed` means the bot handled the
-request; it does **not** mean the exchange filled or cancelled every order. A
+request; it does **not** mean the exchange filled or cancelled every order.
+
+A
 close that has to wait for an increase's cancellation to settle stays
 `executing` with `waiting_for_cancellation`, and is carried on by that order's
 own update -- pushed or polled -- rather than by a clock.
@@ -95,7 +94,9 @@ and order event stream, not the command receipt.
 
 `GET /api/v1/control/status` returns `enabled`, `runtime_identity` and persisted `paused`. There
 is no heartbeat field: the process that executes commands is the process
-answering this, so being answered at all is that evidence. Python consumers can use
+answering this, so being answered at all is that evidence.
+
+Python consumers can use
 `ohlryn.application.live.control.read_control_status(runtime_directory)` to read
 the same state without creating files; it returns `None` when the run has no
 ledger -- which is not the same answer as "running and not paused" -- and raises
@@ -126,20 +127,15 @@ ledger -- which is not the same answer as "running and not paused" -- and raises
 | `lift_entry_block` | `block_id`, optional `reason`. Ends a block now, or cancels one that has not started. |
 | `resume_portfolio` | `strategy_id`. Resumes that portfolio strategy's stopped target -- halted, or carried to the next session -- planned again from what the strategy holds, its limit ladder from the first step. A resumed target is carried from session to session until it completes, past its start window. Refused with `strategy_missing_or_ambiguous`, `portfolio_not_configured` (not a portfolio strategy), `portfolio_not_started`, `portfolio_complete`, `portfolio_not_stopped` or `portfolio_orders_pending`, and like any increase while paused or before the account is reconciled. See [portfolio rebalancing](../portfolio-rebalance.md). |
 
-A strategy's manual orders are market orders. `stake_amount` is quote-currency margin, converted
-using the current price and the strategy's leverage. A strategy's manual order
-cannot choose another leverage: a `leverage` that differs from the one bound to
-the symbol (its leverage record, or the strategy's declared value) is refused
-with `leverage_fixed_by_strategy`, and the same value is accepted. A
-`limit` order is refused with `limit_requires_manual_owner` and an `amount`
-with `amount_requires_manual_owner`; both are only for the operator's own
-holding. Each such order is tagged `operator_*`, and the console marks the
-trades it opens or closes as Operator (`entry_origin`/`exit_origin`) rather
-than Signal.
-Strategy/instrument selection must resolve to one
-configured strategy for single-position operations; ambiguous or unknown targets
-are rejected. Symbols use configured canonical instrument spelling. Global
-`*_all_*` operations intentionally cover all eligible configured strategies.
+Manual orders for a strategy are **market orders**. Size comes from quote-currency margin (`stake_amount`), current price and strategy leverage.
+
+| Input | Rejection |
+| --- | --- |
+| `leverage` differs from the instrument record or, if absent, the strategy declaration | `leverage_fixed_by_strategy` |
+| `limit` | `limit_requires_manual_owner` |
+| `amount` | `amount_requires_manual_owner` |
+
+Use the configured instrument ID to identify exactly one strategy for a single order. `*_all_*` applies to all matching strategies. The console maps `operator_*` tags to Operator in `entry_origin` and `exit_origin`.
 
 Closures first cancel this strategy's pending increases, wait for terminal order
 and fill projection, then size the remaining strategy-owned position. New strategy
@@ -151,7 +147,9 @@ still pass runner limits, order-enable and exposure safety admission.
 `stop` pauses every strategy callback, including local stop-loss logic. Venue
 protectors and canonical order/fill reconciliation continue, and so does placing
 the venue stop of a position that fills while paused — an entry sent just before
-the pause, or a manual one — which asks that strategy's stop callback once. A pause that lands
+the pause, or a manual one — which asks that strategy's stop callback once.
+
+A pause that lands
 while a round is deciding asks no strategy that has not started deciding, and
 holds back the exposure-increasing orders the others answer; their decreases —
 stop losses, exits — are still sent. Use the safety latch
@@ -217,10 +215,14 @@ kept; that strategy's increases are refused by leverage admission.
 Each manual holding carries closing levels: a take profit (`tp`) or stop loss
 (`sl`), at a price, for the whole holding (Full) or a fixed share. A take profit
 is a resting `limit` or a `market` order at its trigger; a stop loss is always
-a stop market (`stop_loss_is_stop_market`). Set them with `manual_exit_set`, or
+a stop market (`stop_loss_is_stop_market`).
+
+Set them with `manual_exit_set`, or
 attach them to an entry with `exits` (a list of `{role, kind, price, size?}`,
 `size` a share of the entry's fill); attached levels are created from what
-fills, and a Full one replaces the Full level already on that side. Refusals:
+fills, and a Full one replaces the Full level already on that side.
+
+Refusals:
 `exit_on_the_wrong_side` (a take profit sits beyond the entry in the holding's
 favour, a stop loss against it), `exit_would_fire_now` (against the mark),
 `full_level_exists`, `exits_exceed_holding`, `exit_not_found`, `invalid_size`,
@@ -270,7 +272,9 @@ Every change to a manual holding's quantity or stops appends a row to
 moment, the risk if they all fired (`Σ (entry − stop) × side × quantity`, a
 negative value being profit locked), that risk as a share of capital and of
 equity as the account was then read, the coverage, and the cause (dashboard,
-venue app, registered, exit fill, released). The console reads it per position
+venue app, registered, exit fill, released).
+
+The console reads it per position
 (`/api/v1/console/manual/risk?position_id=`) and lists closed holdings with the
 largest risk they carried (`/manual/history`).
 
@@ -282,29 +286,12 @@ entries back nor raises a disagreement alert. What is left over is the
 unexplained difference, `venue − strategies − manual`, and it is still treated
 exactly as before.
 
-**Fills placed outside Ohlryn are booked to the manual owner on their own.**
-When an audit finds an unexplained difference, the run reads the account's
-order history for that symbol back to when it last matched (with five minutes'
-margin, at most seven days). It leaves out every order an Ohlryn run placed
-(its client ids), every order the venue placed itself -- liquidation,
-auto-deleveraging and delisting settlement, as Binance (`autoclose-`,
-`adl_autoclose`, `settlement_autoclose-`, type `LIQUIDATION`) and Bybit
-(`createType`) document them -- and every order this run already knows. A Binance
-conditional order that fires is placed as a separate order under the venue's own
-client id; the history names its parent (the algo order's `actualOrderId`), and
-one whose parent Ohlryn placed is left out too. Before booking, the run also asks
-the venue about each stop or take profit of its own still resting on that
-symbol: one that is no longer waiting for its trigger may be the fill, not yet in
-the ledger, that the difference is made of, and nothing is booked. When the venue's answer cannot
-say who placed a fill -- an order rebuilt from its fills because the order read
-failed, or one whose fired parents could not all be read -- nothing is booked.
-Only when
-the fills left add up to exactly the difference are they booked, each under
-`external:<venue order id>` so the same fill is never booked twice. The same
-difference is read once, and not within 30 seconds of a fill landing in the
-ledger. Orders from another automated system on the same account are booked
-the same way: anything not placed by Ohlryn or by the venue is the operator's.
-A difference the history does not explain exactly stays a difference.
+**External fills enter `manual` only when they explain the exact discrepancy.** This includes other bots on the account.
+
+1. Read orders from five minutes before the last match, up to seven days. Read each discrepancy once and wait 30 seconds after a ledger fill.
+2. Exclude known orders, Ohlryn orders and their children (Binance `actualOrderId`), plus venue liquidations, auto-deleveraging and delisting settlements. Check Binance `autoclose-`, `adl_autoclose`, `settlement_autoclose-`, `LIQUIDATION` and Bybit `createType`.
+3. Verify managed stops and take profits are still awaiting triggers. Leave the discrepancy unresolved if fills may be in flight or order or parent origin is unclear.
+4. When the remaining sum matches exactly, record each order once as `external:<venue order id>`.
 
 `adopt_residual` is the fallback for a difference with no fills to prove it,
 which the operator recognizes as their own. It is compare-and-set: the command
@@ -327,7 +314,9 @@ reads the account again, and anything else is refused. Refusals:
 Naming a `strategy_id` books the difference to that strategy instead: what the
 operator entered by hand on its behalf, which it then holds and plans from. This
 is how a portfolio target that stopped short is completed by hand without the
-next resume or cycle buying the same quantity again. The strategy must trade the
+next resume or cycle buying the same quantity again.
+
+The strategy must trade the
 instrument (`strategy_missing_or_ambiguous`, `instrument_not_traded_by_strategy`).
 A fill the run already booked as the operator's from the account history has to
 be released with `release_manual` first; it is then unexplained again and can be
@@ -346,26 +335,23 @@ informational notifications.
 A split is not a fill. The morning after one the account holds the new number of
 shares, the ledger still holds the old one, and every strategy holding the share
 stops on the disagreement -- a portfolio target retries every minute and plans
-nothing new. On a venue that trades shares the disagreement alert names the
+nothing new.
+
+On a venue that trades shares the disagreement alert names the
 ratio it is shaped like and the `restate_split` that would answer it. Registering
 the difference with `adopt_residual` instead would book it as a fill at today's
 price and get the cost and the profit wrong.
 
-`restate_split` rewrites every owner's holding of the instrument -- each
-strategy's and the operator's -- in post-split units: quantities times the
-ratio, prices (average, entry, stop, target, and the fills the holding is made
-of) divided by it, the money paid and made left as it was. A portfolio target
-that counts the holding is restated with it, in the same transaction, so a
-finished rebalance does not read as one that changed. It is compare-and-set: the
-account is read again and the command goes through only when it holds exactly
-the ledger times the ratio (`account_is_not_this_split` otherwise -- a cash-in-lieu
-remainder is refused, not rounded) and exactly `expected_venue_amount`
-(`venue_amount_changed`). It is refused while an order on the instrument is open
-(`orders_pending`), while the operator's closing levels are set on it
-(`manual_exits_set`; their prices are in the old units -- remove and set them
-again), while a fill is landing, and when nothing is held (`nothing_held`). Run
-again after it has gone through, it finds the account agreeing and is refused,
-so it is never applied twice. Nothing restates a holding unasked.
+`restate_split` multiplies each owner’s quantity by the split ratio and divides fill, average, entry, stop and take-profit prices by it. Paid and realized amounts stay fixed. Portfolio targets update atomically.
+
+| Rejection | Check |
+| --- | --- |
+| `account_is_not_this_split` | Venue quantity must equal ledger quantity × ratio exactly. Fractional residuals are never rounded. |
+| `venue_amount_changed` | The fresh read differs from `expected_venue_amount`. |
+| `orders_pending`, `manual_exits_set` | Check open orders. Clear manual exits and reset them after the split. |
+| `nothing_held` | No holding exists. |
+
+Pending fills and a previously applied split also prevent the update.
 
 ## Entry blocks
 
@@ -373,7 +359,9 @@ so it is never applied twice. Nothing restates a holding unasked.
 instrument (every strategy on it) or one strategy (every instrument it trades).
 While a block is in force, a strategy signal that would open or add is not
 sent, and because a candle is decided once, that signal is skipped rather than
-saved for after the block. Reductions, closes, stop losses and take profits keep
+saved for after the block.
+
+Reductions, closes, stop losses and take profits keep
 running. With `cancel_pending` the run cancels the resting entry orders the
 block covers once, when it starts. Operator entries -- a strategy's manual
 order, or the manual owner's -- are held back only when `include_operator` is
@@ -401,23 +389,11 @@ is `unknown`.
 
 ## The console's manual screen
 
-The bundled console gives each connection a manual trading screen
-(`/manual/:connectionId`): the account and the manual holdings, a search over the
-venue's perpetuals and a watchlist (`manual_watch`, stored per connection), a
-chart of any instrument with the holding, its levels and resting orders drawn on
-it, an order panel (limit or market, size in coin or USDT, the leverage the table
-above fixes, closing levels, the margin it uses, an estimated liquidation price
-and the stop-loss risk), and tabs for positions, open orders, closed positions
-with their risk history, and the differences that need review. A new order and a
-registration are confirmed before they go; moving a resting order or a level by
-dragging is applied at once and offered back with Undo. Its reads are
-`/api/v1/console/manual`, `/manual/instruments`, `/manual/quote`,
-`/manual/candles`, `/manual/risk`, `/manual/history` and `/entry_blocks` (screen
-routes, below); prices, mark, funding and candles of an instrument no strategy
-streams are read over REST only while the screen asks. The bot screen shows the
-signal state, the strategy's operator orders, entry blocks and the Origin of each
-trade. The public `/api/v1/snapshot` lists the manual holding as the owner
-`manual`, beside the strategies.
+Open `/manual/:connectionId` for account and Manual holdings, watchlists (`manual_watch`), orders, exit levels and risk history. Confirm new orders and registrations. Dragging an order or level applies immediately with undo.
+
+- Review limit or market type, coin or USDT size, leverage, margin, estimated liquidation and stop risk in the order panel.
+- Instruments without streams use REST on demand. Read routes are `/api/v1/console/manual`, `/manual/instruments`, `/manual/quote`, `/manual/candles`, `/manual/risk`, `/manual/history`, `/manual/chart/fills` and `/entry_blocks`.
+- The bot view shows signals, operator orders, entry blocks and trade origin. `/api/v1/snapshot` identifies Manual holdings as `manual`.
 
 ## Restart and incomplete outcomes
 
@@ -450,7 +426,9 @@ does not carry them at all.
 `position_side` and `unrealized_pnl_pct` state what a dashboard
 needs to draw, not what the run is. Nothing in `ohlryn.server.console` is
 exported from `ohlryn.server`, whose public surface stays `create_app`,
-`ApiService`, `SnapshotDTO`, `ServedRuntime` and `require_operator`. No stability is
+`ApiService`, `SnapshotDTO`, `ServedRuntime` and `require_operator`.
+
+No stability is
 promised to an outside consumer for these paths, these field names or these
 values -- they move when the screen moves. Read the run itself through
 `/api/v1/snapshot` and `/api/v1/performance`.
@@ -460,7 +438,9 @@ values -- they move when the screen moves. Read the run itself through
 There is no `operator.db` and no public observation reader any more. The run
 keeps its current state in memory, its logs in `bot.log` in the runtime
 directory (rotated at midnight, 30 days kept; `events.jsonl` is read when it is
-absent), and its capital beside the trades in `trades.db`. Read them from inside
+absent), and its capital beside the trades in `trades.db`.
+
+Read them from inside
 the run through the observation API -- `/api/v1/snapshot` and
 `/api/v1/performance` -- and, for the bundled UI, the console routes above
 (`/api/v1/console/logs` takes `limit` 1–5,000, a `cursor` and a minimum `level`).

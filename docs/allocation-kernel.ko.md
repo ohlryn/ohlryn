@@ -1,3 +1,9 @@
+---
+title: "목표 비중과 주문 수량"
+section: "엔진 동작 원리"
+purpose: "계좌 상태와 목표 비중에서 정수 주문 수량을 계산합니다."
+---
+
 # 읽기 전용 자산배분 커널
 
 `ohlryn.allocation`은 포트폴리오 자산배분을 캔들 중심의
@@ -7,9 +13,8 @@ package에는 주문을 제출할 수 있는 기능이 없습니다.
 
 ## 전략과 완료 기간 context
 
-전체 전략 계약은 `IAllocationStrategy.compute_weights(context)`입니다. 구조적
-계약이므로 ordinary Python class가 framework base class를 상속하거나 scorer,
-recipe, DSL을 선언하지 않고도 이 메서드를 구현할 수 있습니다.
+Python 클래스에 `IAllocationStrategy.compute_weights(context)`를 구현하면 됩니다.
+상속·scorer·recipe·DSL은 필요 없습니다.
 
 ```python
 from decimal import Decimal
@@ -32,7 +37,9 @@ signal = compute_allocation_signal(
 signal 경계는 `as_of`를 UTC로 변환하고 모든 가격 frame에 latest completed
 business month-end가 존재할 것을 요구합니다. 현재의 partial month는 존재할 수
 있고 `data_cutoff`으로 보고되지만, 전략에 전달되는 context는 완료된
-`signal_date`보다 never exposes later rows. 완료 기간 데이터가 missing,
+`signal_date`보다 never exposes later rows.
+
+완료 기간 데이터가 missing,
 incomplete, stale이면 이전 판단으로 fallback하지 않고
 `AllocationValidationError`를 발생시킵니다.
 
@@ -79,13 +86,7 @@ order state machine, reconciliation, partial fill은 이 커널 밖입니다. ap
 
 ## 실계좌에 대고 한 번 돌리기
 
-`ohlryn live allocation-dry-run --config <문서>` 가 이 커널의 바깥을 채우는
-애플리케이션입니다. KIS 계좌를 읽고, 문서가 지명한 전략을 일봉 위에서 돌리고,
-리밸런스가 요구할 정수 주문을 찍습니다. **아무것도 제출하지 않으며**, 주문
-경로는 런타임 거절이 아니라 **이름 부를 수 있는 것**으로 닫혀 있습니다 —
-실행은 `KisAllocationClient`(계획에 필요한 거래소 호출 넷)를 쥐고, 그것이
-만드는 reader 는 더 좁은 `KisAccountReadClient` 를 쥡니다. 둘 다 `create_order`
-가 scope 에 없으므로 제출을 더하는 것은 리뷰에서 물을 일이 아니라 타입 오류입니다.
+`ohlryn live allocation-dry-run --config <문서>`는 KIS 계좌와 일봉으로 전략을 실행해 리밸런싱 주문 수량을 정수로 표시합니다. **주문은 전송하지 않습니다.** `KisAllocationClient`와 `KisAccountReadClient` 모두 `create_order`가 없습니다.
 
 ```jsonc
 {

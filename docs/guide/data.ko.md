@@ -1,20 +1,57 @@
-# 데이터 준비
+---
+title: "데이터 저장과 불러오기"
+section: "전략 연구"
+open_sections: 1
+guide_step: data
+---
 
-Ohlryn은 선택한 저장 루트에서 시장 데이터를 읽습니다. `[paths].root`를 선언한
-프로젝트는 별도 `[paths].data`가 없으면 `<root>/data`를 사용합니다. 기존 로컬
-기본값은 `~/.local/share/ohlryn/data`, 서버 기본값은 `/var/lib/ohlryn/data`입니다.
-절대 경로인 `OHLRYN_ROOT`는 루트를, `--data`는 한 명령의 데이터 경로를
-덮어씁니다. 종목과 시간 단위마다 파일 하나를 사용합니다. 암호화폐는
-**feather**, 주식은 **parquet** 형식입니다. parquet 사본이 있으면 reader는 그것을 먼저
-읽고, 주식 벤더 같은 원천은 자기 디렉터리를 가집니다([출처별 저장](#출처별-저장과-하나로-합친-읽기)).
+# 시세 파일 찾기 {#데이터-준비}
 
-전체 로컬 디렉터리 구조는 [프로젝트 경로](project-layout.md#프로젝트-경로)에
-정리되어 있습니다. 현재 서버 구조는 서버 루트에서 `runtime/`, `reference/`,
-공유 `data/`를 유도합니다. Config 파일은 생성 디렉터리 밖에 있는 작성
-입력으로 남습니다.
+첫 백테스트가 읽는 `DEMO/USDT`의 일봉 파일입니다.
 
-Ohlryn은 파일 경로로 어떤 데이터인지 알아냅니다. 행만으로는 종목을 구분할 수 없습니다.
-경로는 `data.exchange`, 등록된 종목 ID, 전략의 시간 단위를 합쳐 만듭니다.
+## 합성 예제의 시세 파일
+
+```text
+examples/guide-walkthrough/data/
+└── demo-venue/
+    └── DEMO_USDT-1d.feather
+```
+
+<details class="opt" markdown="1">
+<summary>터미널에서 파일 확인하기</summary>
+
+```bash
+python -c "from pathlib import Path; print(Path('examples/guide-walkthrough/data/demo-venue/DEMO_USDT-1d.feather').is_file())"
+```
+
+저장소 폴더에서 실행하면 `True`가 표시됩니다.
+
+</details>
+
+| 확인할 값 | 예제 값 |
+|---|---|
+| 데이터 폴더 | `examples/guide-walkthrough/data` |
+| 거래소 | `demo-venue` |
+| 종목 · 주기 | `DEMO/USDT` · `1d` |
+
+파일이 없으면 저장소 폴더에서 실행했는지 먼저 확인하세요. 저장 경로 규칙은 아래에 있습니다.
+
+[시장 데이터 내려받기 →](market-data.md)
+{ .guide-next }
+
+## 저장 경로와 파일 이름
+
+`[paths].root` 프로젝트는 `[paths].data`가 없으면 `<root>/data`를 읽습니다. 기존 기본값은 로컬
+`~/.local/share/ohlryn/data`, 서버 `/var/lib/ohlryn/data`입니다.
+
+절대 경로 `OHLRYN_ROOT`는 루트를,
+`--data`는 한 명령의 데이터 경로를 덮어씁니다. 종목·주기당 파일 하나를 둡니다. 암호화폐는 feather, 주식은 parquet이며 parquet 사본을
+우선합니다. 벤더별 층은 [출처별 저장](#출처별-저장과-하나로-합친-읽기)을 참고하세요.
+
+[프로젝트 경로](project-layout.md#프로젝트-경로)를 참고하세요. 서버는 루트 아래에 `runtime/`·`reference/`·공유
+`data/`를 두며, 작성한 설정은 생성 폴더 밖에 둡니다.
+
+파일 경로는 `data.exchange`, 등록한 종목 ID, 전략 주기로 종목을 식별합니다.
 
 | 종목 | data root 아래의 경로 |
 |---|---|
@@ -22,9 +59,7 @@ Ohlryn은 파일 경로로 어떤 데이터인지 알아냅니다. 행만으로�
 | 무기한 계약 `DEMOPERP/USDT:USDT` | `demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather` |
 | 주식 `AAPL` | `stocks/{exchange}/1d/AAPL.parquet` |
 
-파일 이름을 만들 때 종목 ID의 `/`와 `:`를 각각 `_`로 바꾸세요.
-Ohlryn은 설정에 등록된 종목과 맞는 파일만 엽니다. 폴더의 다른 파일에서 종목을
-자동으로 찾아 추가하지 않습니다.
+파일명에서 종목 ID의 `/`와 `:`를 `_`로 바꿉니다. 설정에 등록한 종목만 읽습니다.
 
 ## 데이터는 어디서 오는가
 
@@ -37,17 +72,13 @@ ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./
 
 [설치와 첫 실행](installation.md)의 기본 설치에 다운로드 의존성이 포함됩니다.
 
-종목 표기로 시장을 고릅니다. `BTC/USDT`는 현물, `BTC/USDT:USDT`는 USD 증거금
-선물입니다. `--source`로 `binance`, `bybit`, `okx`, `hyperliquid` 중 거래소를 고릅니다.
-실행 설정에도 그 거래소의 폴더 이름을 쓰세요. 공개 주소만 사용하므로 API 키를
-읽거나 요구하거나 입력받지 않습니다.
+`BTC/USDT`는 현물, `BTC/USDT:USDT`는 USD 증거금 선물입니다. `--source`로
+`binance`·`bybit`·`okx`·`hyperliquid` 중 고르고 실행 설정에는 그 폴더 이름을 씁니다. 거래소 다운로드는 공개 비인증 주소를
+사용합니다.
 
-미국 주식은 `--source eodhd --pair SPY`처럼 받습니다. 이때는 키가 필요하며
-`EODHD_API_KEY` 환경변수나 `~/.config/ohlryn/.env`에서 읽습니다. 원가격 일봉과
-분할·배당을 [원천 자신의 층](#출처별-저장과-하나로-합친-읽기)에 씁니다. 자세한 규칙은
-[시장 데이터 수집](../market-data-acquisition.md)을
-보세요. 원천마다 키 발급, 플랜 제약, 명령, 대조 실패 대처는 [데이터 원천](data-sources.md)에
-정리되어 있습니다.
+미국 주식은 `--source eodhd --pair SPY`로 받습니다. `EODHD_API_KEY`는 환경 또는 `~/.config/ohlryn/.env`에
+둡니다. 원가격 일봉·분할·배당은 [원천별 층](#출처별-저장과-하나로-합친-읽기)에 저장합니다. 규칙은 [시장 데이터
+수집](../market-data-acquisition.md), 키·플랜·명령·문제 해결은 [데이터 원천](data-sources.md)을 보세요.
 
 다운로드한 데이터를 쓰기 전에 다음을 확인하세요.
 
@@ -73,7 +104,9 @@ process 안에서 공유합니다.
 
 TTY에서는 임시 Rich 화면에 완료/전체 수, 활성 종목·timeframe, 경과 시간과 최근 결과,
 네트워크·재시도·요청 제한 대기를 표시합니다. 좁은 창과 resize는 실제 terminal cell
-폭에 맞추고, 알 수 없는 page 진행률은 만들지 않습니다. Worker 로그도 하나의 terminal
+폭에 맞추고, 알 수 없는 page 진행률은 만들지 않습니다.
+
+Worker 로그도 하나의 terminal
 writer를 거칩니다. 완료·취소 시 임시 화면을 복원한 뒤 결과와 최종 요약을 한 번 남깁니다.
 Non-TTY에서는 cursor 제어 없이 계획·시작·대기·완료·오류를 flush하는 append-only 로그를 씁니다.
 
@@ -145,7 +178,9 @@ pd.DataFrame({
 실행 설정의 `data.sources`가 데이터 종류마다 **main 출처**를 정합니다. 종류는
 `bars`(봉), `splits`, `dividends`입니다. `symbols` 아래에서 종목마다 다른 main 출처를
 지정할 수 있고, 종목 지정이 기본값보다 우선합니다. 봉은 timeframe마다 출처를 따로 정할 수도
-있습니다. 예를 들어 `"bars": {"1d": "eodhd", "1m": "massive"}`라고 적으면 긴 일봉 이력은
+있습니다.
+
+예를 들어 `"bars": {"1d": "eodhd", "1m": "massive"}`라고 적으면 긴 일봉 이력은
 EODHD에서, 분봉은 Massive에서 받습니다. 지정하지 않은 timeframe은 기본값을 따릅니다.
 
 ```jsonc
@@ -201,7 +236,9 @@ live와 백테스트의 값이 정확히 같다고 보장되지 않습니다.
 
 `data.sources`를 쓴 실행은 run manifest의 `input_sources`에 무엇을 읽었는지 남깁니다.
 키는 `SYMBOL:segment`(`AAPL:1d`, `SPY:dividends`)입니다. 층마다 출처, 경로, 파일
-sha256, 그 층이 view에 넣은 행 수가 들어갑니다. 대조 결과와 조정 방식(`ledger`,
+sha256, 그 층이 view에 넣은 행 수가 들어갑니다.
+
+대조 결과와 조정 방식(`ledger`,
 `stored`, `none`), 조정에 쓴 원장 파일도 함께 남습니다. 배당을 읽은 실행은
 `data.sources`가 없어도 `SPY:dividends` 항목을 남깁니다. 둘 다 없는 실행의 manifest에는
 이 키가 없습니다.
@@ -210,7 +247,9 @@ sha256, 그 층이 view에 넣은 행 수가 들어갑니다. 대조 결과와 �
 
 분할·배당 행은 `observed_at`을 가집니다. Ohlryn이 **그 값을 처음 본 시각**입니다.
 정정은 기존 행을 바꾸지 않고, 더 늦은 `observed_at`을 가진 새 행으로 남습니다. 시점
-기준으로 읽으면 사건마다 그 시점까지 관측된 가장 늦은 행을 씁니다. 금액이 있는 배당은
+기준으로 읽으면 사건마다 그 시점까지 관측된 가장 늦은 행을 씁니다.
+
+금액이 있는 배당은
 같은 배당락일의 `pending` 공지를 대신합니다. 전체 이력을 다시 받았는데 원천이 더는 말하지
 않는 사건에는 `withdrawn` 행이 쌓이고, 최신 행이 철회인 사건은 읽지 않습니다. 원천이 같은
 배당의 종류를 바꿔 말해도 원장에 두 번 들어가지 않습니다. 빈 응답은 아무것도 철회하지
@@ -225,7 +264,9 @@ sha256, 그 층이 view에 넣은 행 수가 들어갑니다. 대조 결과와 �
 전략은 `dividends`로 선언한 종목의 배당을 읽습니다. 선언하지 않은 종목은 읽을 수
 없습니다. 선언한 종목만 live 레퍼런스 갱신이 최신으로 유지하기 때문입니다. 엔진이 봉
 하나를 판단하는 중에 읽으면, 그 봉의 시각까지 알려진 행만 받습니다. 행마다 알려진 시각은
-`known_at`에 있습니다. 전체 프레임을 한 번에 계산하는 분석 단계처럼 판단 중인 봉이 없을
+`known_at`에 있습니다.
+
+전체 프레임을 한 번에 계산하는 분석 단계처럼 판단 중인 봉이 없을
 때는 모든 행을 받습니다. 이때 `current()`는 거부되므로, 행마다 그 시점을 지정해
 `visible_through(t)`로 읽어야 합니다. 그렇지 않으면 과거 행이 미래 배당을 보게 됩니다.
 
@@ -257,7 +298,9 @@ ohlryn data legacy --data ~/.local/share/ohlryn/data
 이 명령은 아무것도 바꾸지 않습니다. 파일을 지워도 되는지는 그 root를 읽는 모든 쪽에 달려 있기
 때문입니다. 다른 config, 이전 엔진으로 만든 봇, 다른 도구가 그런 쪽입니다. 그것은 root의 목록만으로는
 알 수 없으므로, 삭제는 그 소비자들을 확인한 사람이 정합니다. 다른 이름 규칙으로 저장된 macro 파일은
-형식을 변환하지 않습니다. 발표일(`released_date`)을 지어내야 하기 때문입니다. 대신 `macro`로 선언해
+형식을 변환하지 않습니다.
+
+발표일(`released_date`)을 지어내야 하기 때문입니다. 대신 `macro`로 선언해
 FRED에서 다시 받습니다. 이전 경로의 FRED 파일만 있는 시리즈는 다음 갱신이 그 내용을 원천 디렉터리의
 parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새 파일의 경로와 지문을 남깁니다.
 
@@ -265,7 +308,9 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 
 새 원천은 parquet(zstd)으로 씁니다. reader는 parquet과 feather를 모두 읽습니다. 같은
 데이터가 두 형식으로 있으면 parquet을 읽고, 내용이 다르면 경고합니다. 기존 feather는
-강제로 변환하지 않습니다. 증분 갱신이 기존 feather 파일에 닿으면, 합친 결과를 parquet으로
+강제로 변환하지 않습니다.
+
+증분 갱신이 기존 feather 파일에 닿으면, 합친 결과를 parquet으로
 원자적으로 쓴 뒤 feather를 지웁니다. 두 파일을 남겨 두면 다른 내용이 영구히 공존하기
 때문입니다. 이 규칙은 거래소 캔들 다운로드가 parquet으로 바뀔 때 적용됩니다. 그 전까지
 거래소 다운로드는 feather를 씁니다.
@@ -277,6 +322,69 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 펀드를 추종하는 코인 선물을 그 펀드의 일봉 종가로 리밸런싱할 수 있습니다. 이런
 데이터는 전략에 `signal_inputs`로 선언합니다.
 
+**현물과 선물.** Binance와 Bybit의 마감 봉은 각 입력에 고유한 ID를 지정합니다.
+거래소와 시장이 달라도 같은 설정에 함께 선언할 수 있습니다. 아래 종목은 합성 예시입니다.
+
+ID로 선언한 봉은 `kind`를 생략하면 `candles`가 되고, 기본으로 마감 봉 한 개를 요구합니다.
+연속된 봉이 더 필요하면 `required_history_bars`에 개수를 적으세요.
+FRED 지표에는 `kind`를 `series`로 적습니다. `cadence`는 지표의 관측 주기이며,
+각 값을 읽을 수 있는 시점은 확인된 발표일로 결정합니다.
+
+```jsonc
+"signal_inputs": [
+  {"id": "cash", "kind": "candles", "exchange": "bybit", "market_type": "spot",
+   "symbol": "EXAMPLE/USDT", "timeframe": "15m", "required_history_bars": 32},
+  {"id": "swap", "exchange": "binance", "market_type": "futures",
+   "symbol": "EXAMPLE/USDT:USDT", "timeframe": "1h", "required_history_bars": 12}
+]
+```
+
+```python
+bars = self.dp.signal_data.candles(["cash", "swap"])
+last_cash = bars["cash"]["close"].iloc[-1]
+```
+
+인덱스는 UTC 봉 시작 시각입니다. 판단 시각까지 마감된 최근 봉이 선언한 개수만큼 연속되지
+않으면 `SignalInputUnavailable`이 발생합니다. 전체 이력을 한 번에 계산할 때는
+`self.dp.signal_data.aligned_to(frame, "swap", "15m")`으로 각 행의 마감에 맞추세요.
+`download --config`와 서버 참조 갱신이 해당 거래소의 저장소를 채우고 배포 후보는
+입력 파일을 고정합니다. 서버가 갱신하기 전에는 방금 닫힌 봉이 아직 없을 수 있습니다.
+
+**미국 주식과 거시 지표를 ID로 읽기.** 각 이름은 한 전략 안에서 고유해야 합니다.
+미국 주식은 정규장 마감 일봉을, FRED는 발표일이 확인된 관측값을 제공합니다.
+
+```jsonc
+"signal_inputs": [
+  {"id": "fund", "exchange": "us", "source": "eodhd", "symbol": "SPY", "timeframe": "1d"},
+  {"id": "bond", "exchange": "us", "source": "kis", "symbol": "TLT", "timeframe": "1d"},
+  {"id": "jobs", "kind": "series", "source": "fred", "code": "UNRATE", "cadence": "1mo"}
+]
+```
+
+```python
+signals = self.dp.signal_data.at(decision_time)
+bars = signals.candles(["fund", "bond"])
+rate = signals.series("jobs")
+latest_value = rate["value"].iloc[-1]
+latest_release = rate["released_date"].iloc[-1]
+```
+
+`decision_time`은 UTC 판단 시각입니다. 전체 이력을 한 번에 분석할 때는 각 판단 시각을
+`at`으로 지정하세요. 실시간 판단에서는 현재 시각을 기본으로 쓰며 미래를 지정해도 현재까지만 읽습니다.
+거시 지표는 관측일과 발표일이 다를 수 있습니다. 발표일이 UTC 기준으로 끝난 뒤부터 공개된
+관측값만 읽습니다. 그때까지 확인된 값이 없으면 `SignalInputUnavailable`이 발생합니다.
+마지막 공개값이 얼마나 오래됐는지는 `released_date`로 확인하세요.
+
+`download --config`와 서버 참조 갱신은 EODHD와 FRED에 각각 `EODHD_API_KEY`,
+`FRED_API_KEY`를 사용합니다. KIS는 같은 저장소를 사용하는 KIS 봇이 갱신합니다.
+KIS에서 거래하지 않는 종목은 KIS 봇의 신호 입력과 `data.sources`에 맞춰 준비해야 합니다.
+
+다른 거래소 봇은 그 저장소를 읽으며 KIS에 직접 접속하지 않습니다.
+입력의 `source`가 주 출처이고 비어 있는 날짜는 기존 저장소 결합 규칙을 따릅니다.
+기존 `macro` 배열은 그대로 쓸 수 있습니다.
+
+**미국 주식.** 세션 기준 일봉은 기존 티커로 조회합니다.
+
 ```jsonc
 "signal_inputs": [
   {"kind": "candles", "exchange": "us", "source": "eodhd", "delivery": "closed",
@@ -286,7 +394,7 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 
 | 필드 | 뜻 |
 |---|---|
-| `kind` | `candles`. `series`는 예약돼 있으며, 시리즈를 전달하기 전까지 거부합니다 |
+| `kind` | 마감 봉은 `candles`, FRED 거시 지표는 `series` |
 | `exchange` | 읽을 시장 저장소. `data.exchange`와 같은 이름입니다: `us` |
 | `source` | 이 입력의 main 출처. 이 층을 먼저 읽고, 없는 날짜만 다른 층으로 채웁니다([출처별 저장](#출처별-저장과-하나로-합친-읽기)). 런의 `data.sources`는 신호 입력에 적용하지 않습니다 |
 | `delivery` | `closed`: 세션이 끝난 뒤 저장소에서 읽는 값. `live`(실시간 스트림)는 예약돼 있으며 거부합니다 |
@@ -300,6 +408,7 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 **세션 정렬.** 같은 일봉도 출처마다 시각 표기가 다릅니다. 연구용 벤더는 세션 날짜의
 00:00 UTC, 브로커는 뉴욕 시각 00:00으로 적고, 출처별 층을 합친 view에는 둘이 함께
 있을 수 있습니다. 엔진은 각 봉을 그 봉 구간과 겹치는 단 하나의 세션에 붙입니다.
+
 전략은 세션 날짜의 00:00 UTC를 인덱스로 하는 `open`·`high`·`low`·`close`·`volume`·`raw_close`
 프레임을 받습니다. 어느 세션과도 겹치지 않는 봉(주말 placeholder)은 빼고, 두 세션에
 걸친 봉이나 한 세션에 두 봉이 있으면 거부합니다.
@@ -307,6 +416,7 @@ parquet으로 이어 씁니다. 그 뒤로 실행 기록과 배포 후보는 새
 **조정 가격과 원가 종가.** `open`·`high`·`low`·`close`는 저장소에 있는 모든 분할·배당으로
 [조정](#조정-가격은-기업행동에서-다시-계산합니다)한 값이고, 판단 시각 뒤의 배당도 들어갑니다.
 그래서 두 종가의 비율은 언제 읽어도 같은 총수익률이지만, 종가의 수준은 그렇지 않습니다.
+
 백테스트의 저장소에는 판단 뒤의 배당이 있고 실거래 저장소에는 아직 없으므로, `close`로
 계산한 수준 값은 둘이 서로 다릅니다. 배당수익률이나 가격 임계값 같은 수준 값은 그 세션에
 실제로 거래된 종가인 `raw_close`로 계산하세요.
@@ -380,36 +490,26 @@ async def compute_target(self, context):  # a PortfolioStrategy
 채우는데 판단은 신호 입력의 층을 읽게 되기 때문입니다.
 
 **기록되는 것.** run manifest의 `input_sources`에 종목마다
-`signal:{exchange}:{source}:{SYMBOL}:{timeframe}`로 main 출처, 층 파일, sha256을 남깁니다. 신호 입력
+`signal:{exchange}:{source}:{SYMBOL}:{timeframe}`로 main 출처, 층 파일, sha256을 남깁니다.
+
+신호 입력
 종목의 배당은 `signal:{exchange}:{source}:{SYMBOL}:dividends`로 남깁니다.
 후보는 같은 층 파일을 다른 입력과 함께 얼립니다. 선언은 release data fingerprint와
 verified run 대조에 들어가므로, 선언을 바꾸면 백테스트를 다시 해야 합니다.
 
 ## KIS 봇이 잇는 미국 주식 이력
 
-> `data.sources`를 정한 KIS 봇은 아래 방식 대신 출처별 층을 씁니다. 레퍼런스 갱신은 먼저
-> main 출처(EODHD 등)의 층과 선언된 macro를 같은 다운로드 규칙으로 갱신합니다. 키는 봇
-> 환경 파일의 고정 이름을 씁니다. 그다음 KIS 이력을 `kis/us/1d/`에 원가격으로,
-> `kis/us/dividends/`에 배당으로 잇습니다. main 출처가 아직 올리지 않은 최근 세션만
-> KIS 층에서 채워지고, 조정은 main 출처의 원장에서 다시 계산합니다.
->
-> vendor는 갱신 slot(일봉 전략이면 하루)마다 많아야 한 번 부릅니다. 한 번 응답했으면 같은
-> slot의 재시도(예: KIS가 아직 세션을 올리지 않은 경우)에서는 다시 부르지 않습니다. 예외는
-> 저장된 원장에 없는 분할·배당을 KIS가 이미 반영해 거부된 경우입니다. 그것은 vendor만 올릴 수
-> 있으므로 그 거부 뒤 한 시간이 지나면 다시 부릅니다. KIS 조정의 계단(직전 세션의 계수에서
-> 1.5센트 또는 0.01% 넘게 벗어난 세션) 하나하나가 그 세션과 직전 세션 사이의 원장 행동과 짝을
-> 이뤄야 하며, 다른 날의 행동으로는 설명되지 않습니다. KIS 종가는 센트 단위라, 어느 원천에도
-> 없는 주당 1.5센트 이하의 배당은 이 방식으로 잡히지 않고 vendor가 올린 뒤에 조정됩니다.
->
-> vendor 갱신이 실패해도 main 층에 이전 이력이 있으면 갱신을 이어 갑니다. KIS가 그 이력 뒤
-> 세션을 원장으로 조정해 채웁니다. journal에 `WARNING vendor refresh: ...`를 남기고 레퍼런스의
-> `refresh.warnings`에도 기록합니다. 실패한 vendor는 한 시간 동안 다시 부르지 않습니다. 다음
-> 경우에는 여전히 갱신이 실패하고 그래서 알림이 납니다: 원장에 없는 행동을 KIS가 반영한 경우,
-> 종목의 main 봉 원천에 아직 이력이 없거나 원천을 정하지 않은 경우, 그 이력이 받아야 할 최신
-> 세션보다 다섯 세션 넘게 뒤처진 경우. 상태는
-> `reference/<runtime-id>/<strategy-id>.vendor.json`에 남습니다. 선언된 macro 시리즈는 대체
-> 원천이 없어 실패하면 지금처럼 갱신이 실패합니다. 아래는 `data.sources`가 없는 봇의
-> 방식입니다.
+**`data.sources`가 있는 KIS 봇**은 봇 환경 파일의 키로 기본 출처(EODHD 등)와 거시 지표를 먼저 갱신합니다. KIS 원가격은 `kis/us/1d/`, 배당은 `kis/us/dividends/`에 저장합니다. 기본 출처에 없는 최근 세션만 KIS로 채우고 기본 원장에서 가격을 조정합니다.
+
+| 상황 | 처리 |
+| --- | --- |
+| 정상 | 갱신 주기마다 한 번만 공급자에 요청합니다. 일봉이면 하루 한 번입니다. |
+| 공급자 오류 | 한 시간 뒤 재시도합니다. 기존 이력이 충분하면 KIS로 이어 채우고 journal의 `WARNING vendor refresh: ...`와 `refresh.warnings`에 남깁니다. |
+| 갱신 중단 | 기본 출처·이력 누락, 5세션 초과 지연, 거시 지표 오류, 원장에 없는 분할·배당을 KIS가 반영한 경우입니다. 마지막 경우 한 시간 뒤 공급자에 다시 요청합니다. |
+
+직전 세션 대비 조정 차이가 1.5센트 또는 0.01%를 넘으면 해당 구간의 기업행동과 일치해야 합니다. 주당 1.5센트 이하의 미기록 배당은 공급자가 발표한 뒤 반영될 수 있습니다. 상태는 `reference/<runtime-id>/<strategy-id>.vendor.json`에서 확인하세요.
+
+아래는 `data.sources`가 없는 봇의 처리 방식입니다.
 
 KIS 봇의 레퍼런스 갱신은 봇의 키로 서명해 KIS 데이터로 연구 저장소를 잇습니다. 종목마다
 연구 봉 옆에 파일 두 개가 있습니다.
@@ -429,17 +529,15 @@ KIS 봇의 레퍼런스 갱신은 봇의 키로 서명해 KIS 데이터로 연�
   버전마다 한 행이고, `currency` 기준 주당 `amount`, `record_date`, `pay_date`, `announced_date`,
   `confirmed`, `withdrawn`, `observed_at`을 담습니다.
 
-KIS는 배당 금액을 지급 무렵에야 알려 줍니다. 배당락 몇 주 뒤입니다. 그때까지 그 배당은
-`pending` 종류의 행입니다 — 날짜는 있고 `amount`는 없으며 `confirmed`가 아닙니다. 그래서
-최근 1년 배당을 합하는 전략은 "배당 없음"과 "금액을 아직 모르는 배당"을 구분하고, 뒤의
-경우를 어떻게 할지 정할 수 있습니다. 파일은 들은 버전을 모두 처음 본 시각(`observed_at`)과
-함께 남깁니다. 금액이 확정되면 공지 옆에 새 버전이, 금액이 바뀌면 또 다른 버전이 생깁니다.
-이후 조회가 더는 말하지 않는 공지는 행을 지우지 않고 `withdrawn` 버전을 남깁니다. 확정 배당은
-이후 조회가 빠뜨려도 철회하지 않습니다. 시점 기준으로 읽는 쪽은 그 시각까지 본 최신 버전을
-쓰므로, 배당락 전에 공지된 배당은 금액을 실제로 본 시각까지 `pending`으로 남습니다. 공지를
-덮어썼다면 금액이 배당락일부터 알려진 것처럼 보였을 것입니다. 버전을 남기기 전에 쓴 파일은
-그대로 읽습니다. 배당은 T+1 결제(2024-05-28)부터 읽습니다. 그때부터 KIS가 알려 주는
-기준일이 배당락일과 같습니다.
+KIS는 보통 배당락 몇 주 뒤 지급 무렵에 금액을 알립니다. 배당락일과 기준일이 같아진 2024-05-28(T+1)부터 조회합니다.
+
+| 상태 | 해석 |
+| --- | --- |
+| `pending` | 날짜만 확인했습니다. `amount`가 없어도 배당이 0이라는 뜻은 아닙니다. |
+| `confirmed` | 금액이 확정됐습니다. 정정되면 새 버전을 남깁니다. |
+| `withdrawn` | 미확정 공지가 사라졌습니다. 확정 배당은 조회에서 빠져도 유지합니다. |
+
+과거 시점에는 그때까지 관측한 최신 버전(`observed_at` 기준)을 씁니다. 버전 기록이 없는 기존 파일도 읽을 수 있습니다.
 
 ```jsonc
 {"id": "income", "timeframe": "1d", "instruments": ["AAPL"], "dividends": ["AAPL"]}
@@ -523,17 +621,11 @@ ohlryn download --config configs/demo-rank.json --start 2019-09-01
 ohlryn download --config configs/demo-rank.json --all --start 2019-09-01
 ```
 
-첫 명령은 설정의 종목 목록을 받고, 두 번째는 같은 source/상품/quote의 전종목을
-받습니다. `live.instrument_universe`만 선언한 설정은 공개 historical 목록으로
-자동 bootstrap하되, 분류 증거(저장된 관측과 이번 download가 기록할 exchangeInfo,
-`--no-universe-metadata`이면 저장된 관측만)로 class를 정할 수 없는 종목은 뺍니다. 그 봉은
-다음 selector-only 백테스트를 미분류로 멈추게 하므로, 제외한 종목을
-`left out N unclassified selector pairs: ...` 줄로 알리고 `0`으로 종료합니다. 고정 목록이나
-`--pair`로 지정한 종목과 `--all`은 지정한 대로 받습니다. 여러 `--config` 입력도 받으며 각 전략의 필요한 timeframe만
-요청하고 중복 요청은 합칩니다. 명시적인 CLI pair/timeframe/source/venue/기간/data는
-해당 설정값을 덮어씁니다. 기본 저장 경로는 config의 project/Ohlryn root입니다.
-`data.start/end`를 생략하면 시작은 2017-01-01, 종료는 현재입니다. 준비할 이력 범위는
-`--start`로 지정할 수 있습니다.
+첫 명령은 설정된 종목을, 두 번째는 같은 출처·상품·기준 통화의 모든 종목을 받습니다.
+
+- **종목 선택** — `live.instrument_universe`만 있으면 공개 이력에서 시작합니다. 저장된 관측과 새 exchangeInfo(`--no-universe-metadata`면 저장분만)로 분류할 수 없는 종목은 제외하고 `left out N unclassified selector pairs: ...`와 종료 코드 `0`을 반환합니다. 고정 목록·`--pair`·`--all`은 그대로 받습니다.
+- **설정 우선순위** — 여러 `--config`에서 필요한 봉 주기만 모아 중복을 제거합니다. 명령줄의 종목·주기·출처·거래소·기간·데이터 경로가 우선합니다.
+- **기본값** — 프로젝트 또는 Ohlryn 루트에 저장합니다. `data.start/end` 생략 시 2017-01-01부터 현재까지 받습니다. 시작일은 `--start`로 바꿉니다.
 
 ### 주식 전략과 macro 시리즈
 
@@ -558,7 +650,9 @@ ohlryn download --config configs/income.json --full
 `2`로 끝납니다. 한 전략이 읽는 입력이 반만 갱신되지 않게 하기 위해서입니다. 이 점은
 받은 것은 쓰고 `1`로 끝나는 거래소 캔들 다운로드와 다릅니다. 한 config에 거래소 전략도
 있으면 그쪽은 거래소 캔들 다운로드 규칙을 따릅니다. 키는 원천마다 고정 이름
-(`EODHD_API_KEY`·`MASSIVE_API_KEY`·`FRED_API_KEY`)으로 찾습니다. 하나라도 없으면 아무
+(`EODHD_API_KEY`·`MASSIVE_API_KEY`·`FRED_API_KEY`)으로 찾습니다.
+
+하나라도 없으면 아무
 요청도 보내기 전에 멈춥니다. main 출처를 정하지 않은 종목, 받을 수 없는 종류가 main인
 경우(봇 reference가 맡는 `kis`, EODHD의 분봉 등), main 출처가 말하지 않는 timeframe은
 요청 전에 거부합니다. 분봉을 읽는 전략은 그 분봉을 조정할 일봉도 함께 받습니다.
@@ -587,6 +681,7 @@ ohlryn download --all --source binance --market-type spot --quote USDT \
 현재 `--all`은 Binance를 지원합니다. 기본 상품은 perpetual, quote는 USDT이며
 config가 있으면 그 상품·quote를 사용합니다. 일간·월간 공개 archive를 페이지 끝까지
 읽고 현재 신규 종목을 더하므로 현재 상장 목록에 없는 과거 종목도 포함합니다.
+
 현재 metadata에서 다른 계약 상품으로 확인된 종목(예: TRADIFI_PERPETUAL)은
 ordinary perpetual 목록에서 제외합니다. 이는 과거 모든 종목의 경제적 분류를
 증명하는 crypto 전용 catalog는 아닙니다. 다른 거래소의 명시적 종목 다운로드는
@@ -595,7 +690,9 @@ ordinary perpetual 목록에서 제외합니다. 이는 과거 모든 종목의 
 funding 비용이 켜진 config는 필요한 perpetual의 실제 funding 정산을 함께 받습니다.
 `--funding`/`--no-funding`으로 덮어쓸 수 있고, 현물에는 funding을 요청하지 않습니다.
 일부 종목/구간을 못 받으면 나머지는 계속하고 기존 0(완전)/1(부분)/2(실패) 종료 코드를
-유지합니다. OI/taker-volume 다운로드는 여전히 라이브러리 경로를 사용합니다.
+유지합니다.
+
+OI/taker-volume 다운로드는 여전히 라이브러리 경로를 사용합니다.
 백테스트는 준비된 로컬 데이터만 읽으며 다운로드를 자동으로 실행하지 않습니다.
 공개 목록과 source 가용성이 변하면 다음 다운로드 후보도 달라질 수 있습니다.
 
@@ -604,7 +701,9 @@ funding 비용이 켜진 config는 필요한 perpetual의 실제 funding 정산�
 selector-only 백테스트에는 봉 외에 로컬 분류 증거가 필요합니다. `ohlryn download`가
 이를 함께 기록합니다. USDⓈ-M 무기한 선물이 포함된 Binance download(종목 지정,
 `--config`, `--all`)는 봉 job이 이미 읽은 exchangeInfo를 데이터 디렉터리와 venue마다
-한 번 저장합니다. 저장된 관측에 없는 종목 분류가 생길 때만 저장하므로, 반복
+한 번 저장합니다.
+
+저장된 관측에 없는 종목 분류가 생길 때만 저장하므로, 반복
 download가 이력을 키우거나 selector receipt가 기록하는 snapshot 목록을 바꾸지 않습니다.
 이때는 `unchanged`로 표시합니다. 실패하거나 저장된 증거와 분류가 충돌하면 봉은 남기고
 아무것도 쓰지 않은 채 `1`로 종료합니다. `--no-universe-metadata`로 건너뛸 수 있으며
@@ -625,6 +724,7 @@ ohlryn download-universe-metadata --data /path/to/data --input old-exchange-info
 
 저장 위치는 `<data>/<venue>/futures/universe-metadata/<sha256>.json`입니다.
 version 1 record는 `source: binance`, UTC `observed_at`, raw `payload`를 보존합니다.
+
 파일명은 payload의 canonical JSON hash이며 reader가 다시 검증합니다. 재현하려면
 봉과 이 파일들을 함께 보존합니다. 시각은 capture/import 시점이지 과거 거래 가능
 시점이 아닙니다. 현재 체결 제약을 과거 봉에 적용하는 것도 아닙니다.
@@ -638,20 +738,13 @@ version 1 record는 `source: binance`, UTC `observed_at`, raw `payload`를 보�
 ohlryn download-universe-metadata --data /isolated/data --announcements assessment.json
 ```
 
-`--announcements`와 `--input`은 함께 쓸 수 없습니다. 이 경로는 네트워크를 쓰지
-않습니다. 현재 exchangeInfo 원문과 공지 원문 파일을 준비하고, 파일이 선언한 공식
-URL에서 온 것인지 입력자가 확인해야 합니다. 상대 파일 경로는 manifest를 기준으로
-해석하며 절대 경로도 지원합니다. 각 source는 `path`, 공개 `url`, 실제 요청한
-`request_url`, UTC `retrieved_at`,
-JSON/HTML 처리 전 **원본 바이트**의 소문자 SHA-256을 가집니다.
-`current_exchange_info.url`은 `https://fapi.binance.com/fapi/v1/exchangeInfo`여야 합니다.
-공지 URL은 HTTPS `binance.com` 또는 `www.binance.com`의 support announcement detail
-주소만 허용합니다. CMS JSON은 대응하는 공개 공지를 `url`, 실제 요청한 CMS API
-주소를 `request_url`로 선언합니다. 요청 URL은 공개 공지 자체 또는 같은 공지 코드의
-공식 CMS `article/detail/query?articleCode=<article-code>` 주소여야 합니다.
-현재 exchangeInfo의 두 URL은 모두 위 공식 endpoint여야 합니다.
-importer는 URL을 다시 받거나 capture의 최신성을 확인하지 않습니다. hash는 무결성을
-확인하며 출처의 진위나 판단의 정확성을 인증하지 않습니다.
+`--announcements`와 `--input` 중 하나만 쓰세요. 가져오기는 오프라인입니다. **해시로는 출처와 최신성을 확인할 수 없습니다.** 공식 원문인지 직접 확인하세요.
+
+| 입력 | 규칙 |
+| --- | --- |
+| 파일 | `path`는 절대 경로 또는 manifest 기준 상대 경로입니다. UTC `retrieved_at`과 변환 전 원본 바이트의 소문자 SHA-256을 기록합니다. |
+| `current_exchange_info` | `url`과 `request_url` 모두 `https://fapi.binance.com/fapi/v1/exchangeInfo` |
+| 공지 | `url`은 HTTPS `binance.com` 또는 `www.binance.com`의 공지 상세 주소입니다. `request_url`은 실제 요청한 공지 주소나 같은 코드의 공식 CMS `article/detail/query?articleCode=<article-code>` 주소입니다. |
 
 manifest에는 `version: 1`, `current_exchange_info` source 하나와 비어 있지 않은
 `instruments` 배열을 둡니다. 각 instrument는 로컬 `pair`(예: `DOTECO/USDT:USDT`),
@@ -674,6 +767,7 @@ manifest에는 `version: 1`, `current_exchange_info` source 하나와 비어 있
 각각 이유와 source index를 하나 이상 남깁니다. DOTECO basket을 `crypto_index`로
 판단하는 것은 해석이며 exchangeInfo `underlyingType: INDEX`를 확보했다는 뜻이 아닙니다.
 보존한 원문에 결제자산이 명시되지 않았으면 빈틈을 그대로 보존합니다.
+
 `{"value": null, "basis": "unknown", "rationale": "Not specified in retained sources.", "sources": []}`.
 로컬 `:USDT` 파일명은 결제자산을 입증하는 공지 근거가 아닙니다.
 폐지 시각을 모르면 `delisted_at`을 생략하며 endpoint나 wire field를 지어내지 않습니다.
@@ -728,18 +822,12 @@ manifest = {
 Path("assessment.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 ```
 
-전체 batch 검증 뒤 한 번 기록하므로, 현재 멤버·비공식 URL·원문 변조·일치하지 않는
-pair·불완전한 판단이 있으면 일부 근거만 쓰지 않습니다. version-2 저장 record는
-`evidence_kind: announcement`로 종류를 명시하고 공지 원문 바이트(base64), 공개/요청
-URL, 취득 시각, hash, 판단을 자체 보존합니다. 현재 exchangeInfo 원문은
-`universe-metadata/current-exchange-info/<sha256>.json`에 한 번만 저장하고 각 공지
-record에는 hash·URL·취득 시각·metadata 폴더 기준 상대 `reference`만 남깁니다.
-이 capture는 부재 확인용이며 종목 분류 근거로 승격하지 않습니다.
-파일명은 canonical payload hash입니다. 읽을 때 파일명과 원문 hash 및 참조한 capture
-hash를 재검증합니다. 참조가 없거나 변조됐으면 실패하며 재수입으로 손상 파일을
-덮어쓰지 않습니다. 같은 유효 내용의 재수입은 모든 시각과 바이트를 유지합니다.
-candidate data snapshot은 record와 참조 capture를 함께 담으므로 원래 입력 디렉터리나
-네트워크 없이 같은 멤버를 해석할 수 있습니다. 둘 다 봉과 함께 보존합니다.
+현재 구성 종목, 비공식 주소, 변조된 원문, 종목 불일치, 불완전한 판단이 하나라도 있으면 전체 저장을 중단합니다.
+
+- 버전 2 공지(`evidence_kind: announcement`)에 원문(base64), 두 URL, 취득 시각, 해시와 판단을 보존합니다.
+- 현재 목록은 `universe-metadata/current-exchange-info/<sha256>.json`에 한 번 저장합니다. 각 공지는 상대 `reference`와 해시·URL·취득 시각을 남깁니다. 목록은 부재 확인에만 씁니다.
+- 읽을 때 파일명과 원문·참조 해시를 검증합니다. 참조 누락이나 변조 시 실패하며 재수입으로 손상을 덮어쓰지 않습니다. 같은 입력은 기존 시각과 내용을 유지합니다.
+- 오프라인 재현을 위해 후보 스냅샷에 공지와 참조 파일을 모두 넣고 봉과 함께 보관하세요.
 
 같은 pair의 raw version-1 exchangeInfo가 있으면 import 순서와 무관하게 우선합니다.
 공지 판단과 다르거나 원본이 미분류여도 원본을 따릅니다. raw 관측끼리의 충돌은 계속
@@ -750,7 +838,9 @@ candidate data snapshot은 record와 참조 capture를 함께 담으므로 원�
 historical/live의 공통 분류는 Binance `PERPETUAL`과 `COIN`/`INDEX` underlying을
 암호화폐로 인정합니다. 오래된 응답의 underlying 생략도 지원합니다.
 `TRADIFI_PERPETUAL`은 기본 제외하며 asset_classes로 equity/commodity를 명시적으로
-포함할 수 있습니다. 만기 계약은 계속 제외합니다. INDEX는 BTCDOM뿐 아니라 과거 DEFI처럼
+포함할 수 있습니다.
+
+만기 계약은 계속 제외합니다. INDEX는 BTCDOM뿐 아니라 과거 DEFI처럼
 Crypto subtype이 없던 암호화폐 지수도 포함합니다. 낯설거나 충돌하는 분류는 미분류로
 남깁니다. PAXG/XAUT 계열 crypto token은 이 계약상 암호화폐이며 원자재 기반 token의
 추가 제외 정책은 별도 결정입니다.
@@ -760,6 +850,7 @@ Crypto subtype이 없던 암호화폐 지수도 포함합니다. 낯설거나 �
 exchangeInfo 또는 위 공식 공지 판단을 import해야 합니다. 이름이나 archive 존재로
 crypto를 추정하지 않습니다.
 loader는 미분류 후보 전체를 보고하고 실행을 멈추며 조용히 cohort를 줄이지 않습니다.
+
 이전 crypto 증거는 새 snapshot에서 사라져도 보존하고 현재 non-TRADING 상태도 과거
 후보 제외에 쓰지 않습니다. 분류 충돌과 손상된 snapshot은 오류입니다.
 명시적 instruments를 쓰는 주식·원자재 연구나 검토된 고정 cohort는 자동 발견을
@@ -767,7 +858,9 @@ loader는 미분류 후보 전체를 보고하고 실행을 멈추며 조용히 
 
 새 receipt는 `local-asset-class-candle-files-v3`와 classification basis
 `binance-asset-class-v2`를 사용하며 선택 정책·상품 class·증거 hash·snapshot 경로·시각과
-제외 후보를 기록합니다. 기존 v1/v2 discovery receipt는 고정 registry로 계속 읽습니다.
+제외 후보를 기록합니다.
+
+기존 v1/v2 discovery receipt는 고정 registry로 계속 읽습니다.
 v2의 `other`는 other 그대로 보존하며 equity/commodity로 재해석하지 않습니다.
 legacy receipt에 새 non-default 자산군 정책을 붙이면 거부하며 보존한 입력에서
 selector를 다시 해석해야 합니다.
@@ -776,7 +869,9 @@ selector를 다시 해석해야 합니다.
 
 `live.instrument_universe.asset_classes`는 선택 항목이며 기본값은 `["crypto"]`입니다.
 허용값은 `crypto`, `equity`, `commodity`이며 비어 있지 않은 모든 조합을 지원합니다.
-equity만 또는 commodity만 선택할 수도 있습니다. 배열은 중복 없는 정확한 문자열로
+equity만 또는 commodity만 선택할 수도 있습니다.
+
+배열은 중복 없는 정확한 문자열로
 구성해야 합니다. 빈 배열·null·문자열·bool·중복·unknown 값은 config 오류입니다.
 배열 순서는 선정 결과를 바꾸지 않습니다. 별도 자산군 CLI flag는 없습니다.
 예를 들어 selector 값은 다음과 같습니다.
@@ -792,7 +887,9 @@ equity만 또는 commodity만 선택할 수도 있습니다. 배열은 중복 �
 Binance의 `contract: perpetual`은 perpetual family를 뜻합니다. `PERPETUAL`의
 COIN/INDEX 상품은 crypto, `TRADIFI_PERPETUAL`의 EQUITY·HK_EQUITY·KR_EQUITY·CN_EQUITY·
 PREMARKET(ETF/pre-IPO 포함)은 equity, COMMODITY는 commodity입니다. FX·지원되지 않는
-TradFi subtype·만기 계약은 지원하는 모든 조합에서 제외합니다. 불명확한 crypto
+TradFi subtype·만기 계약은 지원하는 모든 조합에서 제외합니다.
+
+불명확한 crypto
 metadata는 미분류로 남깁니다. PAXG/XAUT 계열 token은 거래소의 crypto 분류를 유지하며
 commodity opt-in이 이 token을 재분류하지 않습니다. Historical은 보존한 상품 증거를
 사용하며 현재 TRADING 목록과 교집합을 취하지 않습니다. Live는 여전히 TRADING을

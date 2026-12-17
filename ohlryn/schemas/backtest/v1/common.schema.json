@@ -50,11 +50,60 @@
       "additionalProperties": false
     },
     "signalInput": {
-      "$comment": "Data a strategy decides on from a market store other than its venue's: what (kind), how fresh (delivery) and where from (exchange, source). Only closed candles are delivered yet; the engine refuses series and live delivery with a message saying so.",
+      "oneOf": [
+        {"$ref": "#/$defs/sessionSignalInput"},
+        {
+          "type": "object",
+          "required": ["id", "kind", "source", "code", "cadence"],
+          "properties": {
+            "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+            "kind": {"const": "series"},
+            "source": {"const": "fred"},
+            "code": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+            "cadence": {"type": "string", "pattern": "^[1-9][0-9]*(d|w|mo|q|y)$"}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["id", "exchange", "source", "symbol", "timeframe"],
+          "properties": {
+            "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+            "exchange": {"const": "us"},
+            "kind": {"const": "candles"},
+            "source": {"$ref": "#/$defs/dataSourceName"},
+            "symbol": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9.-]*$"},
+            "timeframe": {"const": "1d"},
+            "delivery": {"const": "closed"},
+            "calendar": {"const": "nyse_rth"},
+            "required_history_bars": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "required": ["id", "exchange", "market_type", "symbol", "timeframe"],
+          "properties": {
+            "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+            "exchange": {"enum": ["binance", "bybit"]},
+            "kind": {"const": "candles"},
+            "market_type": {"enum": ["spot", "futures"]},
+            "symbol": {"$ref": "#/$defs/nonBlankString"},
+            "timeframe": {"$ref": "#/$defs/timeframe"},
+            "required_history_bars": {"type": "integer", "minimum": 1}
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "sessionSignalInput": {
+      "$comment": "US session candles. A named entry declares one ticker.",
       "type": "object",
-      "required": ["kind", "delivery"],
+      "required": ["kind", "delivery", "symbols"],
       "properties": {
-        "kind": {"enum": ["candles", "series"]},
+        "kind": {"const": "candles"},
+        "id": {"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_.-]*$"},
+        "required_history_bars": {"type": "integer", "minimum": 1},
         "delivery": {"enum": ["closed", "live"]},
         "exchange": {"$ref": "#/$defs/nonBlankString"},
         "source": {"$ref": "#/$defs/dataSourceName"},

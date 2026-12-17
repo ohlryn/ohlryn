@@ -67,6 +67,7 @@ from ohlryn.data.signal_inputs import (
     ending_before,
     missing_signal_bars,
 )
+from ohlryn.signal_inputs import candle_inputs
 from ohlryn.strategy import (
     DiagnosticStatus,
     IStrategy,
@@ -348,14 +349,15 @@ def build_engine(
     for run in strategy_runs:
         # Refused here rather than at each decision: a run whose signal inputs
         # were never stored would otherwise hold every cycle and still succeed.
-        missing = missing_signal_bars(resolved_data_dir, run.signal_inputs)
+        candles = candle_inputs(run.signal_inputs)
+        missing = missing_signal_bars(resolved_data_dir, candles)
         if missing:
             raise EngineAssemblyError(
                 f"strategy {run.strategy_id!r} declares signal inputs no source layer under "
                 f"{resolved_data_dir} holds bars for: {', '.join(missing)}"
             )
         try:
-            behind = ending_before(resolved_data_dir, run.signal_inputs, start)
+            behind = ending_before(resolved_data_dir, candles, start)
         except SignalInputUnavailable as exc:
             raise EngineAssemblyError(f"strategy {run.strategy_id!r}: {exc}") from exc
         if behind:

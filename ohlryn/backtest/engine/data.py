@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import logging
 import weakref
-from collections.abc import Iterator, Mapping, MutableMapping
+from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
@@ -52,7 +52,7 @@ from ohlryn.data.equity_store import (
 )
 from ohlryn.data.frames import parse_dates
 from ohlryn.data.signal_inputs import SignalData, StoredSignalCandles, signal_data_sources
-from ohlryn.signal_inputs import SignalCandles
+from ohlryn.signal_inputs import SignalCandles, SignalInput, candle_inputs
 from ohlryn.strategy import StrategyDataView
 from ohlryn.strategy.services import DataProvider as StrategyDataReads
 
@@ -1190,8 +1190,10 @@ class StrategyDataProxy:
         timeframes: tuple[str, ...] | None = None,
         dividends: tuple[str, ...] = (),
         macro: tuple[str, ...] = (),
-        signal_inputs: tuple[SignalCandles, ...] = (),
+        signal_inputs: tuple[SignalInput, ...] = (),
         session_bars_from: str | None = None,
+        *,
+        signal_at_limit: Callable[[], datetime | None] | None = None,
     ) -> None:
         self._delegate = delegate
         self._source = source
@@ -1207,7 +1209,9 @@ class StrategyDataProxy:
         self._macro = frozenset(macro)
         # Each signal input symbol's declaration: where its dividends are read.
         self._signal_inputs = {
-            symbol: declared for declared in signal_inputs for symbol in declared.symbols
+            symbol: declared
+            for declared in candle_inputs(signal_inputs)
+            for symbol in declared.symbols
         }
         # The dividends the strategy declared: the ones a live run's reference
         # keeps current, so the only ones a simulation may read.
@@ -1220,9 +1224,11 @@ class StrategyDataProxy:
         self._market_time: datetime | None = None
         self._view = StrategyDataView(
             self._reader,
-            clock=lambda: _LATEST_UTC if self._market_time is None else self._market_time,
+            clock=lambda: self._market_time or _LATEST_UTC,
             timeframes=timeframes,
             signal_inputs=signal_inputs,
+            signal_at_limit=signal_at_limit,
+            macro_reader=lambda series_id: self._delegate.load_macro_series(series_id),
             signal_reader=getattr(delegate, "signal_candles", None),
             # A session candle is known at its session's close.
             session_calendars=(

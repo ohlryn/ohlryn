@@ -1,3 +1,9 @@
+---
+title: "Package releases"
+section: "Project maintenance"
+purpose: "Follow the packaging and verification steps for a release."
+---
+
 # Releases
 
 ## Python versioning policy
@@ -28,13 +34,7 @@ provider compatibility.
 
 ## Rust providers and Ohlryn changes
 
-A Rust provider is compiled against one Ohlryn: the Git commit its crates came
-from, or the crate sources of the checkout it was built from. It records that
-build and refuses to load beside any other, so nothing has to be raised by
-hand when the candle loop changes: every other Ohlryn is another build. A
-project that installs its provider with uv rebuilds it when its Ohlryn pin
-moves, since the project's lock is one of the provider's cache keys; a provider
-installed beside a global CLI is rebuilt with `ohlryn provider build`.
+A Rust provider loads only with the Ohlryn commit or local crate source it was built against. In uv projects the lock triggers a rebuild when the pin changes. For a global CLI run `ohlryn provider build`.
 
 The parity fixture, `crates/ohlryn-engine/tests/fixtures/python_parity.json`,
 holds the Rust loop to the Python engine's results; it is a test, not a

@@ -188,19 +188,33 @@ def _signal_inputs(shared: SharedStrategyConfig, data_directory: Path | None) ->
     from ohlryn.data.signal_inputs import SignalInputUnavailable, StoredSignalCandles
 
     reader = None if data_directory is None else StoredSignalCandles(data_directory)
-    for declared in shared.requirements.signal_inputs:
-        yield (
-            f"  signal candles {declared.exchange}/{declared.source} {declared.timeframe} "
-            f"on {declared.calendar} sessions, {declared.delivery}: "
-            f"{', '.join(declared.symbols)} (read, never traded)"
-        )
+    for series in shared.requirements.series_inputs:
+        yield f"  signal {series.id}: {series.series_id} (confirmed releases)"
+    for declared in shared.requirements.candle_inputs:
+        if declared.market_type:
+            yield (
+                f"  signal {declared.id}: {declared.exchange} {declared.market_type} "
+                f"{declared.symbols[0]} {declared.timeframe}, "
+                f"{declared.required_history_bars} closed bars"
+            )
+        else:
+            if declared.id:
+                yield f"  signal {declared.id} requires {declared.required_history_bars} sessions"
+            yield (
+                f"  signal candles {declared.exchange}/{declared.source} {declared.timeframe} "
+                f"on {declared.calendar} sessions, {declared.delivery}: "
+                f"{', '.join(declared.symbols)} (read, never traded)"
+            )
         if reader is None:
             continue
         newest: dict[str, list[str]] = {}
         for symbol in declared.symbols:
             try:
                 frame = reader.read(declared, symbol)
-                stated = frame.index[-1].date().isoformat() if len(frame) else "none"
+                if declared.market_type:
+                    stated = frame.index[-1].isoformat() if len(frame) else "none"
+                else:
+                    stated = frame.index[-1].date().isoformat() if len(frame) else "none"
             except SignalInputUnavailable as exc:
                 stated = f"unreadable ({exc})"
             newest.setdefault(stated, []).append(symbol)
@@ -258,7 +272,7 @@ def _dividends(shared: SharedStrategyConfig, config: LiveRunConfig) -> Iterator[
         store,
         frozenset(shared.requirements.dividends),
         frozenset(),
-        shared.requirements.signal_inputs,
+        shared.requirements.candle_inputs,
     )
     for symbol in shared.requirements.dividends:
         try:

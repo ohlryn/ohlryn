@@ -1,23 +1,29 @@
+---
+title: "Python과 Rust 비교"
+section: "엔진 동작 원리"
+purpose: "기본 엔진은 Python입니다. Rust로 옮긴 전략은 별도 실행 모듈을 설치해 선택합니다."
+---
+
 # 백테스트 실행 provider
 
-연구 WFA의 Rust provider는 단일 실행 `run(request)` 외에 선택적
-`run_batch(base_request, variants)`와 `schedulable_keys(class_name, fixed_params)`를
-구현합니다. Host는 정본 문서를 창마다 한 번 해석하고 후보별 전체
-`strategy_params`만 순서대로 보냅니다. `run_batch`는 각 후보에
-`CandidateRun`을 반환하며, `candidate_run_id(base_fingerprint, base_run_id, index,
-variant)`로 순서·값·기본 spec을 결합한 ID를 붙입니다. Host는 수, 순서,
-backend identity, 유한한 거래·equity 값을 검증합니다. 이 연구 결과는
-`RunArtifact`가 아니며 artifact 저장소에 발행하지 않습니다. 기본 fitness는
-각 후보의 `equity_timestamps` NumPy `datetime64` 배열과 선택적
-`min_equity`도 읽습니다. Provider가 이
-공유 입력 실행을 지원하지 않으면 명확히 거부해야 합니다.
+Rust WFA provider는 `run(request)` 외에 `run_batch(base_request, variants)`와
+`schedulable_keys(class_name, fixed_params)`를 선택 구현합니다. 호스트는 창당 기본 spec 하나를 해석해 후보별 전체
+`strategy_params`를 순서대로 보냅니다.
+
+`CandidateRun`의 ID는 `candidate_run_id(base_fingerprint,
+base_run_id, index, variant)`로 계산합니다. 호스트는 개수·순서·백엔드·유한한 거래 및 자산 값을 검사합니다. 기본 점수는
+`equity_timestamps`(NumPy `datetime64`)와 선택적 `min_equity`도 읽습니다. 결과는 `RunArtifact`로 발행하지
+않습니다. 지원하지 않는 배치는 명시적으로 거부합니다.
 
 `ohlryn backtest --config config.jsonc`는 기본 Python backend를 사용합니다.
 `--engine python`도 같습니다. `--engine rust`는 `rust`라는 이름으로 설치된
 provider를 선택합니다. Ohlryn은 전략 catalog를 포함하지 않습니다.
+
 [Rust 캔들 루프 코어](#rust-candle-loop-core)와, 전략 저장소의 Rust 전략을 그 위에서
 돌리는 공통 provider 라이브러리를 포함하며, 이것을 `ohlryn provider build`가 빌드·설치합니다
-([Rust provider](rust-providers.md)). 없거나 중복되거나 로드가 깨진 provider는 Python으로
+([Rust provider](rust-providers.md)).
+
+없거나 중복되거나 로드가 깨진 provider는 Python으로
 대체하지 않고 실패합니다. Allocation 문서는 기존 Python allocation runner를
 사용하며, 외부 backend 선택은 거부합니다.
 
@@ -103,7 +109,9 @@ host는 누락이나 다른 identity를 거부합니다. `engine_version`은 계
 
 `backend` 생략은 저장된 `engine_version`의 기존 Python 실행 의미를 유지합니다.
 기존 기본 Python artifact 바이트, dataset 값, config fingerprint와 CLI 출력이
-보존됩니다. 기본 provider identity는 `ohlryn.python`이며 외부 provider는 이
+보존됩니다.
+
+기본 provider identity는 `ohlryn.python`이며 외부 provider는 이
 이름을 사용할 수 없습니다. Manifest의 허용 key가 닫혀 있는 예전 Ohlryn reader는
 새 선택 필드를 읽지 못합니다. 그래서 provider는 자기가 빌드된 Ohlryn을 요구합니다.
 설정 schema 필드는 추가하지 않습니다.
@@ -113,7 +121,9 @@ host는 누락이나 다른 identity를 거부합니다. `engine_version`은 계
 `BackendError.code`는 안정적인 분류이며 메시지는 거부 이유를 설명합니다. CLI는
 종료 코드 2와 `backtest error:` 접두사를 유지합니다. Host 코드는 `unavailable`,
 `ambiguous`, `load_failed`, `invalid_result`, `publication_failed`입니다. Provider는
-`unsupported_spec`과 `execution_failed`를 사용합니다. 예상 밖 provider 예외는
+`unsupported_spec`과 `execution_failed`를 사용합니다.
+
+예상 밖 provider 예외는
 원인을 연결한 `execution_failed`로 변환됩니다. 기존 Python 거부 메시지와 결함의
 traceback은 유지됩니다. `KeyboardInterrupt`와 `SystemExit`은 전파됩니다.
 Native abort는 잡을 수 없습니다. 다른 Ohlryn으로 컴파일된 provider는 로드에서
@@ -127,14 +137,19 @@ backtest error: load_failed: cannot load engine 'rust': this provider was compil
 전략의 검증 근거가 됩니다. 증거 없는 연구 artifact는 거부됩니다.
 `ohlryn build-candidate --engine`은 검증 백테스트의 backend를 같은 `python|rust`
 선택으로 받습니다. `--engine rust`는 그 CLI 옆에 설치된 provider를 씁니다.
+
 Capsule은 index·Git의 정확한 고정 버전만 받으므로, provider의 설치 배포본을 그
 한 번의 실행 동안 capsule runtime 옆에 복사해 둡니다. `maturin develop`처럼
 `.pth`에 소스 트리 경로를 적는 editable 설치는 그 경로도 함께 올립니다. Provider가
 없거나, editable 설치가 경로 대신 import hook을 쓰면 빌드 단계 전에 거부하고
-Python으로 대신 돌리지 않습니다. 후보는 run
+Python으로 대신 돌리지 않습니다.
+
+후보는 run
 manifest와 요약에 provider identity를 남긴 채 봉인되고, 다른 backend의 후보로
 재사용되지 않으며, Python으로 검증한 후보와 똑같이 배포됩니다. 라이브 주문 게이트는 여전히
-provider가 attest한 Python 전략 소스와 후보가 묶은 capsule을 요구합니다. 추가로 믿는 것은
+provider가 attest한 Python 전략 소스와 후보가 묶은 capsule을 요구합니다.
+
+추가로 믿는 것은
 그 전략을 옮긴 provider의 포트입니다.
 후보가 담을 엔진 revision은 `--engine-source`로 따로 고릅니다. Live Rust
 실행과, 빌드한 provider wheel을 서버로 배포하는 일은 제공하지 않습니다. `ohlryn
@@ -145,7 +160,9 @@ provider build`는 로컬 환경에 설치합니다. Private 전략은
 
 `crates/ohlryn-engine`은 Python 캔들 루프를 옮긴 순수 Rust 라이브러리입니다.
 이벤트 순서, 체결, 비용, 증거금, 펀딩, parameter schedule, grid 레벨, 랭킹,
-포트폴리오 리밸런스를 옮겼습니다. Python binding, 전략 catalog, config parser, 파일 reader는 없습니다. Provider가
+포트폴리오 리밸런스를 옮겼습니다. Python binding, 전략 catalog, config parser, 파일 reader는 없습니다.
+
+Provider가
 이 crate를 링크하고, 해석된 run의 캔들과 펀딩 시리즈를 직접 읽고, 자기
 `IStrategy` 구현을 공급하고, 결과를 canonical `RunArtifact`로 옮깁니다. 호출자가
 공급할 것은 crate README에 있습니다.
@@ -165,23 +182,13 @@ provider build`는 로컬 환경에 설치합니다. Private 전략은
   옮기지 않았습니다. 이 단계는 시장가로 체결하므로, `execution = LimitLadder(...)`를
   선언한 Python 전략은 시장가로 돌리지 않고 거부합니다.
 
-대조 fixture가 두 루프를 맞춰 둡니다. Python suite는 시나리오를 다시 돌려
-`crates/ohlryn-engine/tests/fixtures/python_parity.json`이 현재 Python 엔진과
-같은지 보고, `cargo test`는 같은 파일에 기록된 거래 필드, 청산 사유, 모든 equity
-봉을 Rust 루프가 재현하는지 봅니다. 시나리오는 신호 진입·청산, 초기·추적 손절,
-전량 익절, 증액, 수수료, 슬리피지, 펀딩, 롱·숏 격리 증거금 청산, 보유 한도 아래
-랭킹 진입, 혼합 timeframe의 여러 전략(가격·손절·걸린 익절을 종목의 가장 촘촘한
-candle로 판정), 부분 익절, 자기 candle이 없는 종목을 candle이 올 때까지 보류하는
-교차 증거금 청산, 전략별 수수료·슬리피지·펀딩, 그리고 포트폴리오 목표를 다룹니다.
-포트폴리오 시나리오는 계좌가 일부만 댈 수 있는 예산으로 정한 신규 슬롯, 슬롯의
-증감, 빠지거나 방향이 바뀐 슬롯의 청산, dust를 남기는 수량 step과 최소값, 이력
-부족·결정 불가·유지·현금으로 건너뛴 주기, 고정 예산 안에서 다시 시도하는 거래,
-청산으로 잃은 주기, 거래를 멈추게 하는 손절, 신호 전략과 계좌를 나눠 쓰는
-포트폴리오입니다. 런타임 전용 파라미터와 지표 파라미터를 공백·마지막 구간 이후까지
-여러 창에 걸쳐 바꾸는 parameter schedule, 기준 봉이 빠진 곳의 informative timeframe
-결합, 체결하고 증액하는 grid 레벨도 다룹니다. Python 결과를 의도적으로 바꾸면 fixture를 다시 쓰고, Rust
-루프가 따라올 때까지 `cargo test`가 실패합니다. 그런 변경 전에 컴파일된 provider는
-다른 빌드이므로, 변경을 담은 Ohlryn이 로드를 거부합니다:
+Python 시험은 현재 엔진 결과를 `crates/ohlryn-engine/tests/fixtures/python_parity.json`과 비교합니다. `cargo test`는 Rust의 거래 필드·청산 사유·모든 봉의 계좌 가치가 같은지 검사합니다.
+
+- 주문과 비용 — 진입·청산 신호, 손절·추적 손절, 전량·부분 익절, 증액·그리드, 전략별 수수료·슬리피지·펀딩
+- 계좌 — 롱·숏 격리 청산, 봉 누락 시 교차 청산 보류, 보유 한도와 순위, 여러 전략의 계좌 공유
+- 데이터와 배분 — 혼합 봉 주기, 보조 봉 결합, 파라미터 스케줄 공백, 예산·최소 수량, 목표 변경·재시도·중단
+
+Python 동작을 바꾸면 기준 파일을 갱신하고 Rust 결과를 맞추세요. 이전 빌드로 컴파일한 provider는 다시 빌드해야 합니다.
 
 ```bash
 uv run python -m tests._rust_engine_parity

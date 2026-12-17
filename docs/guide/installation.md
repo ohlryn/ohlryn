@@ -1,50 +1,70 @@
-# Install and first run
+---
+title: "Run your first backtest"
+section: "Get started"
+open_sections: 3
+guide_step: installation
+---
 
-Use Python 3.12 or newer. Install the CLI from PyPI in a virtual environment and
-run the bundled example. While only pre-releases are available, use
-`python -m pip install --pre ohlryn` for the install step. On Windows PowerShell,
-activate the environment with `.\.venv\Scripts\Activate.ps1`.
+# Run your first backtest {#install-and-first-run}
+
+Use Git and Python 3.12 or later to reproduce five trades on synthetic data. No account or API key is needed.
+
+## 1. Check the installation {#installing-from-source}
+
+=== "macOS / Linux"
+
+    ```bash
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install -e .
+    ohlryn doctor
+    ```
+
+=== "Windows PowerShell"
+
+    ```powershell
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install -e .
+    ohlryn doctor
+    ```
+
+**Installation check** · `status: ok`
+
+[Installation help](troubleshooting.md) · [Deploy a bot](deploying.md)
+
+## 2. Run the example {#running-the-committed-example}
+
+Run this from the repository directory.
 
 ```bash
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install ohlryn
-ohlryn doctor
-ohlryn init my-project
-cd my-project
-ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
-`ohlryn doctor` checks the installation. Look for `status: ok`. If a dependency
-is missing, it prints `status: error` and tells you what to install.
-See [When a run is refused](troubleshooting.md) to check a specific config and
-[Deploying a bot](deploying.md) to build a deployment candidate.
+**Expected result** · `trades: 5` · saved to `runs/walkthrough`
 
-## Installing from source
+<details class="opt" markdown="1">
+<summary>Run the example again</summary>
 
-To develop Ohlryn itself or use the checked-in examples, clone the repository
-and install the checkout in a virtual environment.
+Choose a fresh name for `--run-id walkthrough` and use that name when you open the report.
+
+</details>
+
+## 3. Open the report
 
 ```bash
-git clone https://github.com/ohlryn/ohlryn.git
-cd ohlryn
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
-ohlryn doctor
+ohlryn report runs/walkthrough --definition generic-summary
 ```
 
-## Running the committed example
+[Inspect the first trade and its costs →](reading-results.md)
+{ .guide-next }
 
-From the repository directory, run:
-
-```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data
-```
-
-Check that the output reports five trades and gives the artifact folder.
-An **artifact** is the set of files saved by a run. The example prints:
+<details class="opt" markdown="1">
+<summary>Full output and diagnostics</summary>
 
 ```
 run_id: walkthrough
@@ -98,9 +118,7 @@ Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00
 -----------------------------------------------------------------------------------------------------------------------------
 ```
 
-The config contains the settings needed for this run. Paths *inside* the config
-are relative to the config file. You can therefore run it from another directory
-by passing the correct path to that config in `--config`.
+From another directory, pass the config path to `--config`. Relative paths inside it resolve from its directory.
 
 Read the headline numbers first, then the costs and monthly returns.
 Use bare `--report` to open the local interactive browser viewer. Query a named metric set
@@ -123,27 +141,42 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data --renderer plain
 ```
 
-Progress messages, such as a reduced order size or a forced close, go to
-**stderr**, the diagnostic output. Results go to stdout. This keeps a command
-such as `ohlryn backtest ... | grep artifact` separate from the diagnostics.
+Results go to stdout. Size reductions and liquidations go to **stderr**, so `ohlryn backtest ... | grep artifact` searches results only.
+
+</details>
 
 ## Checking that it reproduces
 
 Fix the run ID and creation time, then compare the saved files with the
-repository's expected result. Success prints `IDENTICAL`:
+repository's expected datasets. Success prints `IDENTICAL`:
 
 ```bash
 ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data \
   --run-id walkthrough --created-at 2026-07-01T00:00:00Z --output out
 
-diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL
+diff -r out/walkthrough/data examples/guide-walkthrough/expected/data && echo IDENTICAL
 ```
 
-With those two values fixed, the files should match **byte for byte**.
-If you omit them, each run gets a fresh `run_id` and the current time; only
-those values change. If other bytes differ, check whether the config, strategy
-source, or candles changed. The manifest described in
-[Reading results](reading-results.md) records which inputs were used.
+The data files should match byte for byte. The `manifest.json` described in
+[Reading results](reading-results.md) also records the inputs and engine version.
+A different engine version can change the manifest and its fingerprint.
 
 ---
+
+## Create a separate project
+
+For a project of your own, `ohlryn init` creates a new Git repository with
+synthetic data and makes its first commit. Configure your Git name and email
+first. Run this outside the checkout with the virtual environment active.
+
+```bash
+ohlryn init my-project
+cd my-project
+ohlryn backtest --config configs/crossover-spot.json --output runs --no-report
+```
+
+This example saves its own results at the printed `artifact` path. It uses
+different inputs from `runs/walkthrough`. Once a release is available on PyPI,
+you can also install the CLI for this project with `python -m pip install ohlryn`.
+If only pre-releases are available, use `python -m pip install --pre ohlryn`.

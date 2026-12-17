@@ -1,3 +1,9 @@
+---
+title: "공개 전 검사"
+section: "프로젝트 관리"
+purpose: "공개할 파일과 이력에 포함되지 않아야 하는 항목을 확인합니다."
+---
+
 # 공개 경계 검사
 
 관리자는 push 전에 파일과 메타데이터를 비공개 이름·파라미터 객체의 키 기반 해시
@@ -33,7 +39,7 @@ OHLRYN_PR_BODY_FILE=/path/to/pr-text.md git push
 
 키는 32바이트를 소문자 16진수 64자로 씁니다. 끝의 LF 하나를 허용합니다. 키를 명령
 인자나 로그에 넣지 않습니다. v2 목록 갱신은
-[공개 이력 목록 생성 명령](../scripts/public_history/README.md)을 사용합니다. 비공개 Q6
+[공개 이력 목록 생성 명령](https://github.com/ohlryn/ohlryn/blob/main/scripts/public_history/README.md)을 사용합니다. 비공개 Q6
 수집기는 입력을 제공합니다. 수집기의 단독 v1 출력은 v2 목록으로 쓸 수 없습니다. 키
 교체 시 목록과 검토 완료 경로와 판본의 HMAC을 새로 만듭니다.
 
@@ -71,14 +77,11 @@ python3 scripts/check_public_boundary.py \
     --artifact dist/ohlryn-VERSION.tar.gz --artifact dist/ohlryn-VERSION-py3-none-any.whl
 ```
 
-이름은 Unicode NFKC 정규화와 casefold를 적용합니다. 전체 토큰과 점·하이픈·밑줄로
-나눈 연속 구성 요소를 대조합니다. 이름에 붙은 한글은 별도 경계로 처리합니다.
-전략 ID와 봇 이름은 밑줄·하이픈을 없앤 형태도 `name-folded\0` 도메인으로
-대조하므로 구분자를 바꿔 쓰거나 붙여 써도 잡습니다. v2 목록에는 기존
-이름·파라미터 해시와 `name-folded` 줄이 함께 있어야 합니다.
-파라미터 객체는 키를 정렬한 간결한 JSON으로
-대조합니다. 흔한 이름, 루프백 주소, 짧은 이름, 문자로만 된 전략 ID는 목록에서
-제외되므로 전략 코드·설정·PR 텍스트도 직접 검토합니다.
+이름은 Unicode NFKC와 casefold로 정규화합니다. 전체 토큰과 점·하이픈·밑줄로 나눈 연속 부분을 대조하며 한글은 별도 경계로 봅니다.
+
+- v2 목록에는 기존 이름·파라미터 해시와 `name-folded`가 모두 필요합니다. 전략 ID와 봇 이름은 밑줄·하이픈을 뺀 값도 `name-folded\0` 도메인에서 검사합니다.
+- 파라미터는 키를 정렬한 간결한 JSON으로 비교합니다.
+- 흔하거나 짧은 이름, 루프백 주소, 문자로만 된 전략 ID는 제외되므로 코드·설정·PR 본문도 직접 검토하세요.
 
 정당한 파일 내용 일치는 비공개 예외 목록에 정확한 `scope`
 (`tree`, `sdist`, `wheel`), 상대 POSIX `path`, 목록의 `hmac`, 공개 가능한 `reason`을

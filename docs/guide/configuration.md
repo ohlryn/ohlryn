@@ -1,9 +1,11 @@
+---
+title: "Configure a backtest"
+section: "Research"
+---
+
 # Set up a backtest
 
-The config file tells Ohlryn what to trade, how much money to start with,
-which costs to include, and where to read the data and strategy code.
-Start with the example you ran in the installation chapter. Use the tables
-below to check a setting before you change it.
+Open `examples/guide-walkthrough/config.jsonc` from the first run. Before changing instruments, starting cash, costs or data paths, check the effect of each field below.
 
 This smaller example uses the strategy class's default parameters and a capital
 weight of `1.0`. For cross and isolated accounts, it leaves account-level
@@ -46,20 +48,14 @@ cost at that rate, or `false` to turn the cost off. `funding` is a bare
 bare rate. This scalar form is the normal way to write these fields; the
 engine records them as typed objects in run artifacts, described in
 [Configuration, account and costs](../config-and-account.md).
+
 Each strategy's `instruments` entry can be a bare id such as `DEMO/USDT`
 (spot) or `BTC/USDT:USDT` (perpetual -- note the `:` before the settlement
 currency); Ohlryn works out the currency, settlement currency, and type from
 the id itself. The longer instrument object shown
 further down this page is only for what an id cannot say.
 
-The shape above is the defaults-first starting point. The committed
-`examples/guide-walkthrough/config.jsonc` adds strategy parameters, a parameter
-schedule, capital weighting, and account guardrails so later guide chapters have
-real features to explain; do not copy those options until you need them. For
-every field's accepted values and current runtime support, use the
-[backtest config field reference](../backtest-config-reference.md). The
-[backtest config JSON Schema](../backtest-config-schema.md) owns editor and
-structural validation mechanics.
+Add the example’s parameters, schedule, capital weights and account limits only as needed. [Field values and support](../backtest-config-reference.md) · [Editor JSON Schema](../backtest-config-schema.md)
 
 ## What you must state
 
@@ -124,10 +120,7 @@ points (6 bp), or `0.06%`. One basis point is `0.01%`.
 Use one registered calendar ID. Ohlryn looks up its kind, version, and timezone
 and records all three in the manifest.
 
-A calendar says when a strategy acts, not when the market has candles. Two
-strategies may state different ones -- including for the same instrument, where
-one works a market's regular hours and another what is left of the same day.
-Each reads only the candles its own calendar keeps.
+Strategies can trade the same instrument at different times. Each reads only the candles its calendar admits.
 
 The run walks the union of the instants that have data, and an instrument
 without a candle at one of them is skipped for that step.
@@ -150,7 +143,9 @@ values and see [Advanced settings](advanced.md) before changing them.
 instrument object.** A bare id in `BASE/QUOTE` (spot) or `BASE/QUOTE:QUOTE`
 (perpetual) form derives its metadata from itself; anything else -- a
 non-canonical id, a non-unit `multiplier`, a currency that isn't the id's base
--- needs the full object. Two strategies may share an instrument id only when
+-- needs the full object.
+
+Two strategies may share an instrument id only when
 their declarations agree exactly. The `timeframe` is declared by the strategy
 and, as [Preparing data](data.md) shows, becomes **part of the data file's
 path**.

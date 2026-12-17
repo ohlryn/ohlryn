@@ -1,9 +1,12 @@
+---
+title: "Validate a strategy"
+section: "Research"
+purpose: "Evaluate the chosen parameters on data held out of the search."
+---
+
 # Parameter search and further validation
 
-Use this optional chapter when you want to compare parameters, evaluate unseen
-periods or rehearse on testnet. For the basic data → backtest → account → monitor
-workflow, follow the [four-chapter guide](index.md). The examples below extend
-that workflow with recorded research decisions and comparison tools.
+After the [basic guide](index.md), compare parameters, evaluate them on unseen data and rehearse on testnet.
 
 ## 1. Complete an offline research run
 
@@ -17,17 +20,15 @@ python examples/research-to-live/research.py --output /tmp/ohlryn-research
 The example makes 73 days of synthetic hourly candles and uses the same
 `MomentumStrategy` as the [live walkthrough](live-trading.md). It compares
 `lookback` values 5, 10 and 20. Each window trains on 30 days and measures the
-winner on the next 14 days. Each window's run loads the history the strategy's
+winner on the next 14 days.
+
+Each window's run loads the history the strategy's
 `required_history_bars` setting asks for -- 200 hourly bars in the shipped bot
 -- from before its start, as far as the data holds; the first window, at the
 start of the data, reads less. It saves all candidate scores, including
 unscorable reasons.
 
-The selection rule is written before the search: take the training winner of
-the last complete window. The following test period does not choose the winner.
-The published backtest covers that winner's test period; it is **not** a stitched
-performance report for all walk-forward windows. CAGR ranks candidates here;
-a higher training score does not establish that a strategy is ready for investment.
+Set the rule before searching. The example ranks candidates by **training CAGR** in the last complete window and saves only the winner’s evaluation run. Never reselect on evaluation scores. Training performance alone cannot establish live readiness.
 
 | File in the output directory | What to inspect |
 |---|---|
@@ -67,6 +68,7 @@ Use the shipped `examples/live-walkthrough/bot.jsonc` as the starting document.
 Keep one `MomentumStrategy`, set the workspace to its strategy directory, and
 put the local market data beside the config under `data/` and set `data.exchange`. State UTC
 `data.start` and `data.end` ending in `Z`; this example treats the end as exclusive.
+
 The chosen span must contain 30 training days and at least 14 test days. To give
 the first window its full history as well, start `data.start` that much after
 the first candle you hold.
@@ -131,6 +133,7 @@ without submitting orders. It does not test fills or cancellation.
 For an order rehearsal, explicitly set `runtime.orders` to `enabled`, repeat
 `live doctor`, and follow the [order and safety controls](live-trading.md) to
 initialize safety. Run on testnet long enough to observe a strategy signal.
+
 Record order submission, fills, cancellation or timeout, and a controlled restart
 using the **same runtime directory**. A period with no signals proves none of the
 order path. A market fill alone does not test cancellation; exercise a supported

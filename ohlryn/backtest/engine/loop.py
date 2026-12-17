@@ -65,7 +65,7 @@ from ohlryn.models.trade import (
     TakeProfitRequest,
     Trade,
 )
-from ohlryn.signal_inputs import SignalCandles
+from ohlryn.signal_inputs import SignalInput
 from ohlryn.strategy import IStrategy, analyze_signals, entry_signals, wants_signal_exit
 from ohlryn.strategy.capabilities import preflight_strategy
 from ohlryn.strategy.portfolio_execution import portfolio_execution, require_one_execution
@@ -302,8 +302,8 @@ class StrategyRun:
     dividends: tuple[str, ...] = ()
     # The macro series it declared it reads, as SOURCE:CODE:CADENCE.
     macro: tuple[str, ...] = ()
-    # Closed candles it reads from another market store and does not trade.
-    signal_inputs: tuple[SignalCandles, ...] = ()
+    # Declarations shared by live and historical signal reads.
+    signal_inputs: tuple[SignalInput, ...] = ()
     # Finer candles its daily candles are built from, one per session of its
     # calendar, on a market that trades around the clock. They price the
     # instrument too.
@@ -372,6 +372,7 @@ class Backtester:
         self._cross_liquidation_pending = False
         self._active_market_pairs: set[str] | None = None
         self._active_market_timeframes: set[tuple[str, str]] | None = None
+        self._signal_market_time: datetime | None = None
         self.maintenance_margin_rate = maintenance_margin_rate
         # Portfolio margin lets collateral in one instrument support margin in
         # another, so a long spot and short perpetual on the same underlying net
@@ -512,6 +513,7 @@ class Backtester:
                 macro=strategy_run.macro,
                 signal_inputs=strategy_run.signal_inputs,
                 session_bars_from=strategy_run.session_bars_from,
+                signal_at_limit=lambda: self._signal_market_time,
             )
 
             strategy_instance = strategy_run.strategy_cls(
@@ -555,6 +557,7 @@ class Backtester:
                         macro=strategy_run.macro,
                         signal_inputs=strategy_run.signal_inputs,
                         session_bars_from=strategy_run.session_bars_from,
+                        signal_at_limit=lambda: self._signal_market_time,
                     )
                     pair_instance = strategy_run.strategy_cls(
                         timeframe=strategy_run.timeframe,
@@ -1523,6 +1526,7 @@ class Backtester:
         _flat_points=None,
     ) -> tuple[list[Trade], pd.DataFrame]:
         self._has_run = True
+        self._signal_market_time = None
         session = _checkpoint_session
         # A resume starts the strategies as the full run did: bot_start() is
         # where a strategy turns its parameters into the settings it trades by.
@@ -1930,6 +1934,7 @@ class Backtester:
                 if current_time.tzinfo is not None
                 else current_time.replace(tzinfo=UTC)
             )
+            self._signal_market_time = current_utc
             calendar_eligible.clear()
             ci = step + 1  # Current index into the cache arrays.
             low_prices = {}

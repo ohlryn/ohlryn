@@ -27,6 +27,7 @@ from ohlryn.application.live.shared_config import (
     StrategyDataRequirements,
 )
 from ohlryn.backtest.engine.artifact import strategy_source_fingerprint
+from ohlryn.signal_inputs import signal_payload
 from ohlryn.strategy import IStrategy
 from ohlryn.strategy.loader import StrategyLoader, WorkspaceStrategySource
 from ohlryn.strategy.schedule_metadata import resolve_parameter_contracts
@@ -136,9 +137,7 @@ def resolve_fingerprints(
     if requirements.signal_inputs:
         # Absent when none are declared, so every existing release keeps its
         # data fingerprint.
-        data_payload["signal_inputs"] = [
-            declared.to_payload() for declared in requirements.signal_inputs
-        ]
+        data_payload["signal_inputs"] = signal_payload(requirements.signal_inputs)
     data = _digest("data", data_payload)
     execution_payload: dict[str, Any] = {
         "event_order": EVENT_ORDER,
