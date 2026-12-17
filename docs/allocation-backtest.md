@@ -1,3 +1,9 @@
+---
+title: "Allocation backtests"
+section: "Engine behavior"
+purpose: "Follow the steps that apply target weights over historical data."
+---
+
 # Allocation backtest loop
 
 `ohlryn.backtest.allocation` backtests a portfolio that rebalances on a calendar.
@@ -6,10 +12,8 @@ the kernel validates one target and plans one account, while this loop walks a
 price history, asks a strategy for a target on the sessions the frequency names,
 fills the whole portfolio into it, and charges what that costs.
 
-Both halves ask the same question of the same object. A strategy is an ordinary
-Python class implementing `compute_weights(context)` over an
-`AllocationContext`, so research and live run the same decision code; what
-differs is who answers it with money.
+Research and live use the same Python strategy method, `compute_weights(context)`, with an
+`AllocationContext`.
 
 ```python
 from ohlryn.backtest.allocation import (
@@ -78,6 +82,7 @@ open.
 already is does not sell it and buy it back: a real account would not, and
 neither does the live planner, which reaches the same decision through
 `rebalance_tolerance_pct` in [the allocation kernel](allocation-kernel.md).
+
 Turning the whole book over every period charges commission and slippage on
 positions that never moved, which makes a strategy look worse than it is and
 makes this engine disagree with the live one about the same rebalance.
@@ -230,14 +235,7 @@ closed, so an allocation run that never drops a name closes nothing.
 
 ## Outside this loop
 
-Loading price history, building a universe, reconstructing or extending price
-series, macro data providers, configuration dialects and report metrics are the
-caller's. So is every risk decision a target can express: holding cash, rotating
-into a defensive universe, or refusing to be invested at all are target weights,
-and the strategy decides them. The loop has no risk rule of its own beyond
-refusing to trade what it cannot price. So is the strategy's policy: which assets a target names, and why,
-belongs to the strategy, and this package never edits a target it is given
-beyond converting it to the account's float arithmetic.
+The caller supplies price history, universe, series adjustments, macro data, configuration and reports. The strategy expresses cash, defensive allocations or staying out through weights. The loop has no risk rule of its own beyond skipping assets it cannot price.
 
 Live order submission is outside it too. A backtest fills at a price it read
 from a frame; placing an order against an account is the allocation kernel's

@@ -1,3 +1,9 @@
+---
+title: "Indicators"
+section: "Configuration and data"
+purpose: "Look up inputs and outputs for an indicator."
+---
+
 # Indicator Reference
 
 Import indicators from the module that owns the public surface:
@@ -12,7 +18,9 @@ The package root does not re-export these functions. Every function accepts a
 `pandas.DataFrame`, preserves its index, and returns a `pandas.Series` or
 `pandas.DataFrame` without mutating the input. The module defines no uniform
 validation or error hierarchy; missing columns and invalid parameters retain
-their underlying pandas or NumPy behavior. Exact exception types are not part
+their underlying pandas or NumPy behavior.
+
+Exact exception types are not part
 of the public contract. Warm-up rows remain causal: unavailable values are
 `NaN` (or `pd.NA` for Supertrend's nullable trend state), never values filled
 backward from future rows.
@@ -340,15 +348,7 @@ bar shape can come out of opposite order flow, because a hundred contracts
 lifted from the offer and a hundred rested on the bid leave the same high, low
 and total.
 
-What the engine does hold is coarser than a trade and finer than a candle. The
-`taker_volume` market series carries `taker_buy_volume` and
-`taker_buy_quote_volume` per interval -- aggressor-side volume, already
-aggregated -- so a bar's signed imbalance is
-`2 * taker_buy_volume - volume` without inferring anything. A strategy reads it
-through the market series reader described in the
-[market data contract](market-data.md), bounded by that series' own timeframe.
-Two limits apply today: only the Binance source supplies it, and no callable in
-this module consumes it, because every one of them takes a candle frame.
+Binance’s `taker_volume` provides `taker_buy_volume` and `taker_buy_quote_volume` per interval. Read the [market series](market-data.md) at its own timeframe. Signed imbalance is `2 * taker_buy_volume - volume`. Built-in indicators accept candles only.
 
 Three inputs are absent entirely, and each rules out a family of readings.
 

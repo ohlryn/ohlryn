@@ -1,4 +1,51 @@
-# Reading results
+---
+title: "Read the results"
+section: "Get started"
+open_sections: 2
+guide_step: reading-results
+---
+
+# Check the first trade’s costs {#reading-results}
+
+Costs increase the first trade’s loss by about **4.80 USDT** in the synthetic example.
+
+## The first trade {#follow-the-first-trade}
+
+<figure class="loss"><figcaption>DEMO/USDT · Feb 10 → Mar 4 · USDT</figcaption><div><span>Before costs</span><i style="width:59.7%"></i><b>−7.11</b></div><div><span>After costs</span><i style="width:100%"></i><b>−11.91</b></div></figure>
+
+The fill price already accounts for slippage. Deducting it again would count it twice.
+
+<details class="opt" markdown="1">
+<summary>Find the trade in the saved file</summary>
+
+Compare `gross_pnl` and `net_pnl` for the first row in `runs/walkthrough/data/trades.parquet`.
+
+</details>
+
+## The whole account {#compare-with-the-full-run}
+
+| Metric | Example | Meaning |
+|---|---:|---|
+| Trades | 5 | All trades, including the one above |
+| Return | 13.84% | Change from starting to final equity |
+| Maximum drawdown | −1.07% | Largest decline from a previous equity peak |
+
+<details class="opt" markdown="1">
+<summary>Reopen the report</summary>
+
+```bash
+ohlryn report runs/walkthrough --definition generic-summary
+```
+
+</details>
+
+[Find the example data file →](data.md)
+{ .guide-next }
+
+[Metric definitions](../report-metrics.md) · [Download market data →](market-data.md)
+
+<details class="opt" markdown="1">
+<summary>Files and raw records</summary>
 
 Open the artifact folder printed at the end of the run. It contains
 `manifest.json` and five datasets under `data/`. Start with trades and costs
@@ -13,12 +60,11 @@ runs/walkthrough/data/costs.parquet
 runs/walkthrough/data/liquidations.parquet
 ```
 
-The artifact keeps the raw records unchanged. Every dataset is a Parquet table,
-one column per record field; `pandas.read_parquet` opens any of them. A
-computed report is not saved inside it: you can calculate a report from those
-records whenever you need one.
+The artifact stores raw records. Open each table with `pandas.read_parquet` or recompute reports from the records.
 
-## The five datasets
+</details>
+
+## Trade and cost files {#the-five-datasets}
 
 Use this list to choose which file to inspect:
 
@@ -82,7 +128,7 @@ slippage entries here are for reporting.
 zero rows. An empty recorded list confirms there were no liquidations;
 a missing list cannot confirm that.
 
-## What the manifest records
+## Inputs recorded in the manifest {#what-the-manifest-records}
 
 Use the manifest to find out which inputs produced the result:
 
@@ -106,13 +152,9 @@ A **fingerprint** is a digest that changes when the recorded input changes.
 source changes. `data_fingerprints` tracks candle changes. The `funding:8h`
 series fingerprint tracks changes to recorded funding settlements.
 
-Strategy fingerprints cover the source text. Even a docstring edit changes
-them, though the strategy may behave exactly the same.
-The manifest records neither a seed nor a build version: the loop uses no
-randomness, and this layer does not record release identity. See the
-[run artifact reporting contract](../run-artifact-reporting.md) for the full rules.
+Even a docstring edit can change the strategy fingerprint. The manifest omits the random seed and build version. [Recording rules](../run-artifact-reporting.md)
 
-## Reports — registered metric sets
+## Report definitions {#reports--registered-metric-sets}
 
 Run the report commands below against the saved artifact. The
 [report metric reference](../report-metrics.md) explains summary labels, cost
@@ -169,7 +211,7 @@ so the two answers can differ. See
 Report output keeps ten digits rather than rounding values for display.
 Round them yourself if needed.
 
-## What `unavailable` means
+## Missing values {#what-unavailable-means}
 
 Read the metric's `state` as well as its value. The states are `present`,
 `not_applicable`, and `unavailable`:

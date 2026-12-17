@@ -1,3 +1,9 @@
+---
+title: "Mark prices and liquidation"
+section: "Engine behavior"
+purpose: "Check which prices drive valuation and liquidation decisions."
+---
+
 # Mark and liquidation policy
 
 How an open position is marked, and how a breach is decided under cross and isolated margin.
@@ -13,7 +19,9 @@ With `position_worst`, each position is marked against itself: a long at the
 candle low and a short at the candle high. `underlying_netting` groups positions
 by their instrument's declared `currency` and marks every member of a group in
 the group's net notional direction: a net-long group at its lows, a net-short
-group at its highs, and a flat group with no intra-candle shock at all. A long spot and a short perpetual on the same coin therefore cancel
+group at its highs, and a flat group with no intra-candle shock at all.
+
+A long spot and a short perpetual on the same coin therefore cancel
 instead of both being marked against themselves. The equity curve and the
 liquidation check use the same marks, so one run never reports one book two
 ways.
@@ -24,20 +32,21 @@ positions in the settlement currency. Equity from one position offsets another u
 breach occurs at `equity <= maintenance`: every open position is closed at its
 mark, and once none remains the account's cash is set to zero.
 
-Isolated evaluates each position on its own. Its liquidation prices are
-`entry * (1 - 1 / leverage + rate)` for a long and
-`entry * (1 + 1 / leverage - rate)` for a short. A candle low at or below a
-long's price, or a high at or above a short's, is a breach; only that position
-is closed, at its liquidation price, and the rest stay open.
-`ohlryn.backtest.resolve_isolated_liquidation_price` is the function the engine
-prices them with. It is public so a caller holding its own positions gets the
-same number; it requires a strictly positive entry price and a leverage of at
-least `1`, and refuses a result that is not finite.
+Isolated margin closes only the breached position at its liquidation price.
+
+| Side | Liquidation price | Trigger |
+| --- | --- | --- |
+| Long | `entry * (1 - 1 / leverage + rate)` | Low ≤ liquidation price |
+| Short | `entry * (1 + 1 / leverage - rate)` | High ≥ liquidation price |
+
+`ohlryn.backtest.resolve_isolated_liquidation_price` requires positive entry and leverage of at least `1`. It rejects nonfinite results.
 
 `margin.cash` covers one long cash position, the entry sufficiency check, and
 per-event cash risk evaluation. The event-driven runtime runs a cash account at
 leverage 1 with no short and resolves no liquidation for it, since it owes no
-margin on what it paid for. `margin.cross` and `margin.isolated` are applied
+margin on what it paid for.
+
+`margin.cross` and `margin.isolated` are applied
 by that runtime, long and short alike, at the leverage each strategy declares.
 Neither implements partial liquidation or ADL, and the capability manifest
 states what each runtime applies of what it offers.

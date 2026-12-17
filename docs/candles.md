@@ -1,43 +1,37 @@
+---
+title: "Candle inputs"
+section: "Configuration and data"
+purpose: "Check the price and time fields for each candle."
+---
+
 # Candle inputs
 
-The immutable candle and frame contracts every data source normalises into.
+The immutable candle and frame contracts shared by all data sources.
 
 `ohlryn.data.candles` owns the immutable, storage-agnostic `CandleFrame`
 contract. A candle is one row of a frame: an aware UTC `open_time` and finite
 OHLCV numbers. Volume cannot be negative, and high/low must enclose open and
-close. Its interval is half-open: `[open_time, open_time + timeframe)`. There is
+close.
+
+Its interval is half-open: `[open_time, open_time + timeframe)`. There is
 no object per candle: a frame holds its candles as read-only columns --
 `open_time` as `datetime64[us]` (UTC instants, naive by NumPy's convention) and
 `open`, `high`, `low`, `close` and `volume` as float64 -- all of one length.
 `len(frame)` is the candle count and `frame.open_time_at(i)` is one open time as
 an aware UTC `datetime`.
 
-A frame belongs to one non-empty instrument ID and one positive `timedelta`.
-Rows must already be strictly ascending, unique, and non-overlapping by their
-half-open intervals. The next candle may begin exactly at the previous endpoint;
-later starts preserve gaps. Construction does not sort, fill gaps, filter
-sessions, or aggregate bars. Every interval endpoint must fit Python's
-`datetime` range. A frame is built from mapping rows, each validated against
-the exact OHLCV shape and copied into the frame's columns, or from columns
-already laid out, through `CandleFrame.from_columns(instrument_id, timeframe,
-open_times, columns)`. Both are held to the same rules, and a frame that breaks
-several is refused with its earliest row's first fault either way. Integers are
-held as the float64 they equal, so an integer column projects to float64 in the
-strategy view. Zero-offset timestamps normalize to
-`datetime.UTC`, while naive and non-zero offset timestamps are rejected.
-UTC validation reads `utcoffset()` exactly once; failures are reported as
-`SpecValidationError`. After that zero-offset check, normalization detaches the
-original calendar fields and `fold` into a base `datetime` with `datetime.UTC`.
-It does not invoke an overridable `astimezone()` implementation or repeat a
-stateful offset lookup. `CandleFrame.fingerprint()` is deterministic and treats
-integral integers and floats as the same numeric value. It is the SHA-256 of the
-frame's columns: the domain `ohlryn.candle-frame.columns.v1`, the instrument id,
-the timeframe and candle count, the open times as little-endian microseconds, and
-open, high, low, close and volume as little-endian float64 (zero written as positive
-zero). An integer that float64 cannot hold exactly is refused rather than rounded.
-`candle_columns_fingerprint` gives the same digest for the same rows stated as
-columns, holding them to the same candle contract, so a table is attested without
-a frame being kept.
+Build from mapping rows or `CandleFrame.from_columns(instrument_id, timeframe, open_times, columns)`. Both report the first violation in the earliest invalid row.
+
+| Field | Validation |
+| --- | --- |
+| Instrument and interval | One nonempty ID and one positive `timedelta` |
+| Order | Unique ascending half-open intervals without overlap. Adjacent intervals may touch. Gaps remain. No sorting, filling, session filtering or merging. |
+| Time | Both endpoints must fit Python `datetime`. Check `utcoffset()` once. Naive and nonzero-offset times are rejected. Failures raise `SpecValidationError`. |
+| Numbers | OHLCV uses float64. Reject integers that cannot be represented exactly. |
+
+UTC normalization preserves calendar fields and `fold` with `datetime.UTC` without calling `astimezone()`.
+
+`CandleFrame.fingerprint()` and `candle_columns_fingerprint` return the same SHA-256. Hash `ohlryn.candle-frame.columns.v1`, instrument ID, timeframe, row count, open times in microseconds and OHLCV in order. Times and float64 values are little-endian, with zeros encoded as positive zero.
 
 ```python
 from datetime import UTC, datetime, timedelta

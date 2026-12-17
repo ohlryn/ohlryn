@@ -1,3 +1,9 @@
+---
+title: "결과의 안정성"
+section: "분석과 검증"
+purpose: "완료한 실행의 기록을 다시 표본으로 뽑아 결과가 얼마나 달라지는지 확인합니다."
+---
+
 # 범용 검증 도구
 
 `ohlryn.validation`은 실현된 결과가 재표본추출을 얼마나 견디는지 묻는 사후 분석
@@ -37,13 +43,10 @@ ruin_threshold, cone_percentiles, seed=None) -> MonteCarloResult`
 
 ## `ohlryn.validation.perturbation`
 
-`perturb_ohlcv(frame, spec, generator) -> DataFrame`는 OHLCV 프레임의 흔들린
-사본을 돌려주며, 인덱스·`date`·`volume`은 건드리지 않습니다. 각 OHLC 지점은 그
-봉 ATR의 `noise_frac`만큼 변위되고, 그 변위는 시리즈 자신의 표준화된 로그
-수익률에서 블록 부트스트랩되어 단거리 자기상관이 살아남습니다. 잡음은 원래 경로를
-중심으로 하므로 종가 대 종가 추세가 보존됩니다 — 이것은 **체결과 경로 민감도를
-검정하는 것이지 국면 의존성을 검정하는 것이 아닙니다.** 이후 OHLC 경계가 다시
-세워지고 모든 가격은 0보다 크게 바닥이 깔립니다.
+`perturb_ohlcv(frame, spec, generator) -> DataFrame`은 **체결과 가격 경로에 대한 민감도**를 검사합니다. 시장 국면별 성과를 판별할 수는 없습니다.
+
+- 인덱스·`date`·`volume`을 유지한 사본에서 각 OHLC 가격을 ATR의 `noise_frac`만큼 흔듭니다.
+- 표준화한 로그 수익률을 블록 단위로 재표본화해 단기 자기상관과 원래 추세를 보존합니다. 이후 OHLC 경계를 복원하고 가격을 양수로 제한합니다.
 
 `require_valid_ohlc(frame)`은 모든 봉이 자기 몸통을 감싸고 양수로 남지 않는 한
 `ValueError`를 냅니다. `original_percentile(original, simulated)`은 실현된 지표가
@@ -66,7 +69,9 @@ range를 평균하며 Wilder 평활이 seed되는 봉에서는 값이 정확히 
 
 `binomial_test_p_value(successes, trials, null_rate) -> float`는 정확한 양측
 이항 검정입니다 — 각 시행이 `null_rate`로 성공하는 독립 시행에서, 관측된 것보다
-더 있을 법하지 않은 결과가 나올 확률입니다. 정규 근사 대신 그런 결과를 직접
+더 있을 법하지 않은 결과가 나올 확률입니다.
+
+정규 근사 대신 그런 결과를 직접
 합산하는데, 근사는 대개 이 질문이 던져지는 바로 그 지점에서 어긋나기
 때문입니다 — 시행이 적거나 비율이 반반에서 멀 때. 관측 확률과 상대 `1e-7` 이내인
 결과는 인정되므로, 대칭 꼬리의 두 절반이 마지막 비트 차이로 갈라지지 않습니다.

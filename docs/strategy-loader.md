@@ -1,3 +1,9 @@
+---
+title: "Strategy loading"
+section: "Configuration and data"
+purpose: "If loading fails, compare the configured class name with the class in the source."
+---
+
 # External Strategy Loader
 
 `ohlryn.strategy.loader` discovers strategy classes from trusted local Python
@@ -26,7 +32,9 @@ The loader temporarily displaces conflicting preloaded module trees, removes
 every new key under the active directory's importable top-level roots, then
 restores the exact preloaded snapshot after every successful or failed import.
 This key-scoped transaction covers valid symlinked helpers without deleting
-unrelated import roots. Same-named helpers in different nested directories
+unrelated import roots.
+
+Same-named helpers in different nested directories
 therefore do not share identity.
 The caller does not need to run from the Ohlryn repository. An installed
 package can discover an absolute external workspace path in a fresh process.
@@ -90,16 +98,10 @@ reload mechanism.
 
 ## Phase 2.1 attested execution profile
 
-The attested strategy profile deliberately accepts a smaller source shape than
-the generic loader. It first validates one canonical, non-symlink
-`workspace/strategies` tree, then calls the loader with `attested_sources=True`
-to prevent an imported local root from falling through to external or
-non-source machinery. Only ordinary `.py` modules and regular packages with a
-physical `__init__.py` beneath that tree are executable. Namespace packages,
-workspace or helper symlinks, sourceless bytecode, extensions, custom or
-originless local loaders, and outside-tree local resolution fail before any
-strategy callback or artifact publication. Standard-library and installed
-imports remain available when no colliding local-root candidate exists.
+With `attested_sources=True`, validate a single canonical, non-symlink `workspace/strategies` tree.
+
+- Allowed — local `.py` modules, packages with physical `__init__.py` files and standard or installed imports without local conflicts.
+- Rejected before callbacks or publication — namespace packages, symlinks, sourceless bytecode, extensions, custom or originless loaders and local imports resolved outside the tree.
 
 This profile is a deterministic receipt boundary for cooperative trusted
 strategy code, not a sandbox. A strategy module that intentionally mutates

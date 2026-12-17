@@ -1,12 +1,14 @@
+---
+title: "보고서 계산 원리"
+section: "분석과 검증"
+purpose: "보고서는 저장된 원본 기록을 읽어 필요할 때 다시 계산합니다."
+---
+
 # 런 아티팩트 리포팅
 
-Ohlryn의 리포트는 불변 raw 런 아티팩트로부터의 **query-time 투영**입니다.
-canonical 런 상태가 아닙니다. 같은 아티팩트 바이트와 리포트 definition 버전을
-쓸 수 있는 한 호출자는 리포트를 버리고 다시 만들 수 있습니다.
+보고서는 불변 원본 아티팩트에서 조회 시 계산합니다. 같은 바이트와 보고서 정의 버전으로 재생성할 수 있습니다.
 
-아티팩트 스키마 버전 `1`이 canonical 사전 릴리스 raw 계약입니다. writer, reader,
-CLI fixture, query 투영이 모두 그 하나의 배치를 쓰며, 이전 초안 배치를 위한 호환
-reader는 남아 있지 않습니다.
+writer·reader·CLI 시험 자료·조회 투영은 사전 릴리스 아티팩트 스키마 `1`을 사용합니다. 이전 초안은 지원하지 않습니다.
 
 ## 공개 질의 경로
 
@@ -18,9 +20,7 @@ report = build_generic_summary(model)
 payload = report.canonical_json_bytes()
 ```
 
-리포팅은 **지표 묶음 축**으로 확장됩니다. `REPORT_DEFINITIONS`가 이름 붙은
-definition의 레지스트리이고, `build_generic_summary`는 `generic-summary` 하나를
-만드는 얇은 별칭입니다.
+`REPORT_DEFINITIONS`는 지표 묶음을 등록하고 `build_generic_summary`는 `generic-summary`를 만듭니다.
 
 ```python
 from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
@@ -61,7 +61,9 @@ profit factor가 없습니다 — 그 항목은 JSON `null`입니다. 답인 척
 
 `ArtifactReader`는 닫힌 콘텐츠 인덱스, canonical 경로, 데이터셋 availability,
 해시, 행 수, 정렬 키, strict JSON 자원 경계, 내장된 spec과 그 지문을 검증한 뒤 불변
-`CanonicalReportModel`을 생성합니다. 이전의 flat 초안 배치는 fail-close합니다.
+`CanonicalReportModel`을 생성합니다.
+
+이전의 flat 초안 배치는 fail-close합니다.
 형식 버전을 없애기 전에 쓴 아티팩트는 manifest에 `schema_version`, 존재하는 각
 데이터셋에 `record_schema_version`을 지니는데, 둘 다 받아들이되 읽지 않으며 콘텐츠
 지문은 쓰인 그대로 이 키들까지 덮습니다.
@@ -110,7 +112,9 @@ manifest 서술자에 대한 도메인 분리 SHA-256입니다. present인 각 �
 묶습니다.
 
 Native manifest는 strategy/instrument별 run·history window, 내부 resample timeframe,
-보조 series column 이름을 optional `price_inputs`에 기록할 수 있습니다. 이 선언도
+보조 series column 이름을 optional `price_inputs`에 기록할 수 있습니다.
+
+이 선언도
 content hash에 포함하며 viewer는 전략 코드를 불러오지 않고 원본 저장 값으로
 `ohlryn.native.inputs.v1` 지문을 재구성합니다. 기존 manifest와 candle digest domain은
 변경하지 않으며 과거 artifact를 다시 쓰지 않습니다.
@@ -119,7 +123,9 @@ content hash에 포함하며 viewer는 전략 코드를 불러오지 않고 원�
 optional `chart_frames`는 producer가 실제 계산한 지표 snapshot을 같은 content 지문에
 묶습니다. strategy/pair/timeframe별 runtime main/subplot 선언, numeric field,
 unavailable 이유, 행 수, canonical `data/chart-<identity-sha256>.parquet` 경로와 SHA-256을
-기록합니다. 파일에는 UTC 마이크로초 timestamp와 nullable Float64 값이 담깁니다.
+기록합니다.
+
+파일에는 UTC 마이크로초 timestamp와 nullable Float64 값이 담깁니다.
 파라미터 window와 마지막 window의 유지 구간까지 실제 분석 프레임에서 가져오며,
 viewer는 별도로 검증한 OHLCV와 정확한 timestamp로 연결합니다. 이 추가 필드가 없는
 기존 manifest도 유효하고 실행 ledger는 바뀌지 않습니다.
@@ -162,7 +168,9 @@ present인 데이터셋은 모두 zstd로 압축한 Parquet 파일 하나이며 
 
 `RunArtifact`는 equity를 뺀 모든 데이터셋을 `ArtifactDataset` 값으로 지니므로 그
 구분이 균일합니다 — 아무것도 거래하지 않은 런은 present인 빈 거래 데이터셋을
-진술하며, 그것은 아예 발행하지 않은 생산자와 **다른 주장**입니다. `trades`는
+진술하며, 그것은 아예 발행하지 않은 생산자와 **다른 주장**입니다.
+
+`trades`는
 canonical 배치가 요구하므로 present여야 합니다. equity는 항상 present이고 비어 있지
 않으므로 스트림 자체, 즉 `ArtifactEquityColumns`로 지닙니다. 인메모리 런 요약은 아티팩트가 아니라 `BacktestRunResult.report`에
 있습니다 — 영속화된 구성원이었던 적이 없고, 아티팩트에 두면 그런 것처럼
@@ -177,7 +185,9 @@ reader가 모르는 데이터셋 이름은 거부됩니다. equity 레코드 키
 `dataset-not-indexed` 사유와 함께 `unavailable`로 읽힙니다. 발행된 아티팩트는
 불변이므로 어떤 스트림이 존재하기 전에 쓰인 아티팩트를 그것을 진술하도록 다시 쓸
 수 없고, 그렇다고 읽기를 거부하면 어휘가 늘어날 때마다 이전 런이 전부 읽을 수
-없게 됩니다. 그 부재는 생산자가 스트림을 unavailable로 진술한 것과 다릅니다 —
+없게 됩니다.
+
+그 부재는 생산자가 스트림을 unavailable로 진술한 것과 다릅니다 —
 후자는 아티팩트가 쓰인 시점의 어휘가 아니라 **그 런에 대한** 진술입니다. 오늘
 쓰는 생산자는 자기가 아는 모든 스트림을 진술하므로, `dataset-not-indexed`는
 언제나 그 이름보다 오래된 아티팩트만을 서술합니다.
@@ -271,14 +281,18 @@ reader가 모르는 데이터셋 이름은 거부됩니다. equity 레코드 키
 availability는 명시적입니다. present인 빈 거래 데이터셋은 `trade_count = 0`을
 만들며, 이는 unavailable 데이터셋과 같지 않습니다. 비용 원장과 청산 스트림도
 마찬가지입니다 — `cost_total`과 `liquidation_count`는 자기 데이터셋이 진술한
-availability를 사유까지 그대로 지니며, 인덱싱된 레코드에서만 계산됩니다. 범용
+availability를 사유까지 그대로 지니며, 인덱싱된 레코드에서만 계산됩니다.
+
+범용
 리포트는 두 값 중 어느 것도 거래 레코드에 박힌 수수료 필드나 인메모리 요약이나
 설정 진술에서 추론하지 않습니다. 커밋된 예제 fixture는 두 데이터셋을 모두
 unavailable로 진술하므로 그 리포트도 그렇게 보고합니다.
 
 이제 지표가 자기 데이터셋의 상태를 그대로 물려받으므로, `cost_total`과
 `liquidation_count`는 `present`·`unavailable`뿐 아니라 `not_applicable`도
-직렬화할 수 있습니다. **소비자는 세 상태 전부를 분기해야 합니다.** 또한 지표는
+직렬화할 수 있습니다.
+
+**소비자는 세 상태 전부를 분기해야 합니다.** 또한 지표는
 데이터셋이 없어서가 아니라 값이 정의되지 않아서 `unavailable`일 수도 있습니다 —
 손실 거래가 없는 `profit_factor`, 채점된 거래가 없는 `win_rate`. 어느 쪽인지는
 상태가 아니라 `reason` 문자열이 말합니다.
@@ -334,7 +348,9 @@ producer가 하므로 아티팩트가 반올림 방식을 대신 고르지 않�
 
 파일은 Zstd level 3, row group 65,536, dictionary 없음, `DELTA_BINARY_PACKED` 시각,
 `BYTE_STREAM_SPLIT` double, 열 통계 없음으로 쓰며, 서술자의 `media_type`은
-`application/vnd.apache.parquet`입니다. 같은 pyarrow 버전에서 같은 스트림은 같은
+`application/vnd.apache.parquet`입니다.
+
+같은 pyarrow 버전에서 같은 스트림은 같은
 바이트가 되고, footer가 그 버전을 기록합니다. reader는 파일을 읽기 전에 경계를
 둡니다 — 파일 크기와, 이어서 footer가 선언한 압축 해제 크기가 1 MiB + 선언 행당
 48바이트를 넘으면 안 됩니다. 그다음 SHA-256, 행 수, 정확한 스키마와 압축을 확인하고,
@@ -343,6 +359,7 @@ producer가 하므로 아티팩트가 반올림 방식을 대신 고르지 않�
 `min_equity`는 `equity`가 가진 비음수 바닥을 **의도적으로** 적용받지 않습니다.
 캔들 안의 최악 가격은 그것을 해소하는 청산 이전에 계좌를 0 아래로 놓을 수 있고,
 그것을 거부하면 생산자에게 자기 breach를 반올림해 없애라고 요구하는 셈입니다.
+
 다만 종가 마크를 넘을 수는 없습니다 — "최악"이 그 필드가 하는 주장 전부이기
 때문입니다. 별도의 worst 마크를 공급하지 않는 생산자는 그것을 `equity`와 같게
 기록하며, 그것은 종가만으로 마킹했을 때의 계좌 최악값이지 종가 사이의 가격에
@@ -360,16 +377,11 @@ producer가 하므로 아티팩트가 반올림 방식을 대신 고르지 않�
 무엇을 걸었는지를 서술합니다 — `initial_quantity`, `initial_entry_price`,
 `initial_stop_loss`.
 
-이것들은 `quantity`·`entry_execution_price`와 **의도적으로 분리**돼 있습니다.
-후자는 각각 개시가 아니라 라운드트립을 서술하지만, 둘이 짝을 이루지도 않고 그
-곱이 원가 기준도 아닙니다 — `entry_execution_price`는 포지션이 마감 시점에 여전히
-지니고 있던 원가이고, `quantity`가 세는 것은 생산자에 따라 다릅니다(엔진은 들어온
-것 전부를, 원장은 남은 것을 보고합니다). 진입 명목금액을 원하는 리포트는 주문
-스트림의 진입 체결을 합합니다. 분할 진입한 포지션은 열었을 때보다 크게, 다른 보유
-원가로 끝납니다. 부분 청산한 포지션은 작게 끝나지만 `gross_pnl`은 여전히 노출
-전체의 결과를 담습니다. 개시 스톱을 그 어느 집계로 값매기든 포지션이 취한 적 없는
-리스크를 재게 됩니다 — 증량 후에는 거의 두 배로, 부분 청산 후에는 절반으로, 그러면
-리스크 단위당 보고 결과가 두 배가 됩니다.
+**진입 명목금액은 주문 기록의 진입 체결을 합산하세요.** `quantity`와 `entry_execution_price`를 곱하면 분할 진입·부분 청산 뒤 원가가 달라집니다.
+
+- `quantity`는 엔진에서는 총 진입량, 원장에서는 잔량입니다.
+- `entry_execution_price`는 청산 시점의 보유 원가입니다.
+- `gross_pnl`은 거래 전체 손익입니다. 최초 손절 위험은 진입 당시 값으로 계산합니다.
 
 `initial_entry_price`는 진입이 **실제로 체결된** 가격이지, 그 체결이 요청된 기준
 시그널 가격이 아닙니다.
@@ -452,7 +464,9 @@ unavailable입니다.
 
 개시 마크가 양수가 아니거나(`non-positive-first-equity`), 자본이 0에서
 벗어나거나(`equity-recovers-from-zero`), 자본 데이터셋이 없으면 definition 전체가
-모든 지표에 걸쳐 하나의 사유로 사절합니다. `cagr`만은 아주 짧은 창에 대한 연환산이
+모든 지표에 걸쳐 하나의 사유로 사절합니다.
+
+`cagr`만은 아주 짧은 창에 대한 연환산이
 double이 담을 수 있는 범위를 넘을 때 `growth-exceeds-representable-range`로
 사절합니다 — canonical 봉투는 유한한 수를 담으므로, 지표는 무한대를 직렬화하는
 대신 값이 왜 없는지를 말합니다. 0으로 소진된 계좌는 `-100`으로 보고되고, 0에
@@ -516,7 +530,9 @@ double이 담을 수 있는 범위를 넘을 때 `growth-exceeds-representable-r
 ## cost breakdown 버전 1
 
 `cost-breakdown`은 비용 원장을 `commission_cost_total`·`slippage_cost_total`·
-`funding_cost_total`로 나누며 각각 `amount` 단위입니다. 모든 지표가 원장 자신의
+`funding_cost_total`로 나누며 각각 `amount` 단위입니다.
+
+모든 지표가 원장 자신의
 availability를 지니므로, 원장이 없는 런은 비용 0이 아니라 **부재한 성분**을
 보고합니다 — 그렇지 않으면 공짜로 거래한 런처럼 읽힙니다. `cost_total`과
 마찬가지로 이것들은 인덱싱된 비용 레코드에서만 나오며, 거래 레코드에 박힌 수수료
@@ -542,7 +558,9 @@ availability를 지니므로, 원장이 없는 런은 비용 0이 아니라 **�
 각 지표는 자기 입력에 대해 답하므로, 장중 경계는 기록하지만 실현 자본은 기록하지
 않는 생산자도 자기가 뒷받침할 수 있는 쪽은 얻습니다. 시계열 어디든 관측이 하나라도
 빠지면 그 지표 전체가 사절합니다(`intrabar-equity-not-recorded`,
-`realized-equity-not-recorded`). 공백을 건너뛰면 두 마킹 기준을 한 시계열로
+`realized-equity-not-recorded`).
+
+공백을 건너뛰면 두 마킹 기준을 한 시계열로
 이어붙여, 관측된 적 없는 곡선의 최저점을 보고하게 되기 때문입니다. 개시 수준이
 양수가 아니어도 사절합니다(`non-positive-first-equity`,
 `non-positive-first-realized-equity`) — 최고점이 그 아래로 내려가지 않으므로 비율에
@@ -550,7 +568,9 @@ availability를 지니므로, 원장이 없는 런은 비용 0이 아니라 **�
 
 현재 event-driven runner는 candle low/high를 position manager의 equity
 update에 전달하고 `min_equity`와 실현 자본을 발행합니다. 따라서 `intrabar_mdd`는
-`mtm_mdd`와 다를 수 있습니다. 이는 캔들 이벤트 처리 후 관측 시점에 남은
+`mtm_mdd`와 다를 수 있습니다.
+
+이는 캔들 이벤트 처리 후 관측 시점에 남은
 포지션의 mark이며, 캔들 내부의 모든 계좌 값을 재구성한 것은 아닙니다.
 underlying netting은 계좌의 공통 worst-mark policy를 사용합니다. 과거 close-only
 reporting fixture에서는 두 낙폭이 같지만 현재 runtime 계약이 아닙니다. 해당
@@ -584,7 +604,9 @@ reporting fixture에서는 두 낙폭이 같지만 현재 runtime 계약이 아�
 창은 연환산을 멈추지만 채점을 멈추지는 않고, 재구성된 자본이 0에 닿는 런은 채점을
 멈추지만 빈도를 멈추지는 않습니다. 채점된 거래가 하나면 평균은 있지만 산포가
 없으므로 `r_multiple_std_dev`와 `r_multiple_signal_to_noise`가
-`fewer-than-two-scored-trades`로 사절합니다. 모든 거래가 같은 R로 채점되면 산포가
+`fewer-than-two-scored-trades`로 사절합니다.
+
+모든 거래가 같은 R로 채점되면 산포가
 정확히 0이 되어 비율에 분모가 없습니다 — `0`이 아니라
 `r-multiples-do-not-vary`인데, 0은 변하지 않는 분포가 보여주지 않는 "신호 부재"를
 보고하게 되기 때문입니다.
@@ -597,7 +619,9 @@ reporting fixture에서는 두 낙폭이 같지만 현재 runtime 계약이 아�
 속성**입니다. 어떤 거래든 스톱을 진술한 런은 그 진술된 리스크에 대해 채점됩니다.
 그 런 안에서 자기 스톱이 없는 거래는 나머지가 통상 걸었던 것에 대해
 채점되는데, 그것을 0R로 취급하면 아무도 취하지 않은 리스크에 대해 공을 주거나 탓을
-씌우게 되기 때문입니다. 스톱은 진술했지만 그것을 값매길 크기나 가격을 영속화하지
+씌우게 되기 때문입니다.
+
+스톱은 진술했지만 그것을 값매길 크기나 가격을 영속화하지
 않은 거래는 다른 거래의 리스크를 빌리는 대신 R을 아예 채점하지 않습니다 — 그것이
 진술한 리스크가 여기서는 알 수 없기 때문입니다. 어디에도 스톱이 없는 런에는 사전에
 진술된 리스크가 없으므로, 남는 유일한 단위는 그 런이 실제로 평균한 손실입니다 —
@@ -626,7 +650,9 @@ reporting fixture에서는 두 낙폭이 같지만 현재 runtime 계약이 아�
 
 `gross-running-capital-quality`는 각 거래가 열릴 때 런이 쌓아 올린 자본에 대해
 거래를 채점합니다. `gross-trade-quality`는 진입 시점에 **관측된** 자본에 대해
-재는데, 거기에는 그 순간 열린 포지션들의 값어치가 포함됩니다. 이쪽은 실현 결과만으로
+재는데, 거기에는 그 순간 열린 포지션들의 값어치가 포함됩니다.
+
+이쪽은 실현 결과만으로
 자본을 재구성하고 각 거래가 그중 얼마를 돌려줬는지 묻습니다. 둘은 다른 질문에
 답합니다 — 계좌가 얼마의 값어치였나, 그리고 런이 실제로 얼마를 벌어들였나 — 그리고
 같은 거래들에 대해 다른 수치를 냅니다. 그래서 분모가 ID의 일부입니다.

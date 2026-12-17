@@ -1,21 +1,25 @@
+---
+title: "Deploy a bot"
+section: "Live operations"
+purpose: "Review the target environment and the rollback procedure."
+---
+
 # Deploying a bot
 
-A deployment turns one or more backtested strategy documents into one bot. The
-deployment manifest says where that bot runs and which operator-owned
-environment file it uses. Ohlryn assembles the bot document, seals the exact
-installed engine and resolved dependencies into a verified candidate, and then
-shows a deployment plan. Apply deploys that candidate by digest.
+A deployment combines backtested strategy documents into one bot. Its manifest selects the
+target and operator-owned environment file. Ohlryn seals the installed engine and resolved
+dependencies, verifies the candidate and shows a plan. Apply selects the candidate by
+digest.
 
 [Trading live](live-trading.md) explains the live process itself. This chapter
 covers the standalone deployment boundary.
 
 ## Start from a new project
 
-Install Ohlryn as a CLI tool, then let `ohlryn init` create a demo project.
-It includes two strategy documents, their source, a local deployment manifest,
-synthetic candle data, and fixture-only credentials. The initializer creates
-the project's first Git commit. Python 3.12+, `uv`, Git, and a configured Git
-author are required for the full walkthrough.
+Install the CLI and run `ohlryn init` to create a demo with two strategies and their
+documents, a local deployment manifest, synthetic candles and fixture-only credentials.
+The initializer creates the first Git commit. Use Python 3.12+, `uv`, Git and a configured
+Git author.
 
 ```bash
 uv tool install "ohlryn @ git+https://github.com/ohlryn/ohlryn.git"
@@ -28,79 +32,29 @@ ohlryn build-candidate --deploy deploy.toml --bot demo
 ohlryn deploy plan --deploy deploy.toml --bot demo
 ```
 
-The [project layout](project-layout.md) puts source in `strategies/`, run
-documents in `configs/`, market data in `data/`, and generated state in
-`.ohlryn/`. `ohlryn.toml` supplies the default paths; a strategy document may
-override its source directory. The candidate captures the installed CLI's
-exact Git revision, engine wheel, and dependency lock. An editable CLI uses
-the current commit of its clean local Git checkout without a remote URL.
-The candidate locks the `ohlryn[deploy]` runtime, including data acquisition,
-live exchange access, and the operator server. Package installation details
-are hidden in normal progress output and available with `build-candidate --verbose`.
-Check that the checkout is on the intended branch before building. If the CLI
-was installed from a wheel, pass `--engine-source git+URL@FULL_40_CHARACTER_COMMIT`
-to `build-candidate` instead. Its `--engine` option is the backtest backend, as
-for `backtest` and `wfa`. `--engine rust` verifies the candidate with the
-provider installed beside the CLI; the candidate deploys like any other. A
-`uv tool` CLI does not install the project, so build the project's provider into
-it first with `ohlryn provider build`, run from the project. A provider runs
-only beside the Ohlryn it was compiled against, and the candidate carries the
-CLI's: keep the project's two Ohlryn pins (`pyproject.toml` and
-`crates/strategies/Cargo.toml`) at the CLI's commit, move both and rebuild
-after updating the CLI, and let `ohlryn doctor` in the project say when they
-part. A provider compiled from an editable checkout cannot verify a candidate,
-which carries a commit; pin the commit instead.
-The `.gitignore` excludes credentials, newly downloaded market data, candidate
-state, run output, and virtual environments. The small synthetic fixture data
-is committed so a clone can repeat the walkthrough. If `ohlryn` is not on your
-`PATH`, run `uv tool update-shell`. After cloning or moving the project, update
-the committed `[paths].root` to its new absolute path before running the demo.
+See [Project layout](project-layout.md) for `strategies/`, `configs/`, `data/` and `.ohlryn/`. `ohlryn.toml` sets defaults. A strategy document can override its source directory. After cloning or moving the project, update `[paths].root` to its new absolute path. `.gitignore` excludes credentials, new market data, candidate state, outputs and virtual environments. The committed synthetic data makes the demo reproducible. If the CLI is missing from `PATH`, run `uv tool update-shell`.
+
+The candidate seals the CLI's Git revision, wheel and lock for `ohlryn[deploy]` (downloads, live connectors and operator server). Check the intended branch. An editable CLI uses its clean local commit without a remote URL. A wheel install needs `build-candidate --engine-source git+URL@FULL_40_CHARACTER_COMMIT`. Use `build-candidate --verbose` for installation logs.
+
+As in `backtest` and `wfa`, `--engine` selects the verifier backend. With `--engine rust`, compile the provider beside the CLI using `ohlryn provider build` from the project. A `uv tool` install does not install it. Keep `pyproject.toml` and `crates/strategies/Cargo.toml` pinned to the CLI commit and rebuild when upgrading. `ohlryn doctor` detects mismatches. The verifier requires a commit-pinned provider. Deployment is the same for both backends.
 
 Expect one trade from `crossover-spot.json`, two from `crossover-oi.json`, then a printed candidate
 digest. `plan` reports a local execution target and unresolved remote rollout
 steps. These commands do not start a live bot, contact an exchange, or deploy.
 
-`build-candidate` shows five English progress stages: preparing the capsule,
-checking existing local data, the local backtest, verifying the target
-environment, and sealing the candidate. The local input check downloads
-nothing, and the remote target's data check and refresh run only after the
-local backtest succeeds. The remote stage neither runs a backtest on the server
-nor changes a live bot. The build does not check checkpoint resumes; a
-strategy project's tests do that (`ohlryn candidate-resume-check`, see the
-backtest engine guide). The local backtest runs in the local candidate
-store's `verify-runtime/`, which later builds reuse: one whose dependency
-closure and engine an earlier build installed skips the install and the slow
-first start of a fresh environment.
-A build of an engine commit
-the store has built before (`--engine-source`, or a Git-installed CLI) reuses
-the wheel kept under the store's `engine-builds/` instead of cloning and
-building it again; an entry whose bytes no longer match its record is rebuilt.
-On a TTY, detailed progress
-appears beneath the current stage and is cleared when it finishes; completed
-stages and their durations remain. With output redirected, stage starts and
-completions and a bounded set of progress messages are written as new lines.
-Other tools' own output (git, uv, the installed package list) is shown only with
-`build-candidate --verbose`, together with lasting per-instrument and
-per-timeframe detail; each verbose line starts with the seconds into its stage.
-Each finished stage says how long it took and what it reused or did afresh:
-whether the engine wheel was reused from the store, built for a commit new to
-the store, or built from an editable checkout (rebuilt every build); whether
-the local check environment was reused or installed; how many local files were
-checked (nothing is downloaded); whether the verified local run was reused or
-the backtest ran; and whether the server check environment was reused or
-installed, with the server's file counts and any inputs seeded from local.
-The completed output leads with the verdict -- ready and not deployed, how
-long the build took and the short candidate digest -- then the candidate's
-verification backtest as one table (period, days, trades, return, CAGR, MDD),
-marked as a check rather than a forecast, then the next commands: `deploy
-apply`, and `deploy plan` as an optional preview. A data line appears only when
-the local and server sides prepared different file sets; their fingerprints
-differing is normal, since each side refreshes its own copy and the backtest
-read only the local data. `--verbose` adds the full candidate and capsule
-digests, both data fingerprints and how they relate, the provider's full
-version and every metric. A failure names its stage and then, each on its own
-line, its cause, that no running bot changed, and what to do next; a failed
-candidate is neither sealed nor deployed.
+`build-candidate` **verifies and seals a candidate. Deployment is separate.**
+
+| Stage | What to check |
+| --- | --- |
+| 1. Prepare capsule | Reuses the engine commit’s wheel in `engine-builds/`. Changed bytes and editable installs trigger a rebuild. |
+| 2. Check local inputs | Checks existing files without downloading. |
+| 3. Backtest locally | Reuses `verify-runtime/` when the engine and dependencies match. |
+| 4. Verify target | Updates server data only after local success. No remote backtest or live bot changes. |
+| 5. Seal | Check elapsed time, candidate digest, dates, days, trades, return, CAGR and MDD. These are historical results. |
+
+On failure, read the stage, cause and next action. The candidate stays unsealed. Test checkpoint resume separately in your strategy project with `ohlryn candidate-resume-check`.
+
+The terminal retains stage times and reuse details. Redirected output also keeps limited progress messages. Use `--verbose` for full logs, versions, fingerprints and metrics. Independent refreshes can produce different local and remote fingerprints.
 
 Numbers read the same way in `build-candidate` and `deploy` output: counts
 with thousands separated (`7,944`), percentages to two decimals (`79.63%`),
@@ -130,7 +84,9 @@ The host checks execution compatibility separately from the recorded target
 identity. A change in only `platform_release` or `platform_version` (kernel
 observations) prints `WARNING kernel observations changed` with the old and
 current values; launch, inspect and materialize can continue. Python version,
-implementation, ABI, CPU, OS and platform-tag changes still fail. Missing,
+implementation, ABI, CPU, OS and platform-tag changes still fail.
+
+Missing,
 unknown or invalid target fields also fail. Capsule, dependency and receipt
 digests retain their original target; these documents are never resealed for a
 kernel update. Materialize/inspect still verify payload, installed dependency,
@@ -141,19 +97,7 @@ operator's CLI does not replace an older release's immutable bootstrap. A releas
 whose bootstrap still rejects kernel drift needs a newly built and explicitly
 deployed candidate; do not edit its stored capsule, receipt or launcher.
 
-A dependency environment is installed without bytecode, and a release runs
-with `-B`, so its processes compile their imports as they start. Compiling the
-environment ahead was tried and dropped: the launcher checks every file of the
-environment on every start, and the compiled files made that check slower by
-about as much as they saved importing (on a two-core host, about 0.9 seconds
-more per start against 1.7 seconds saved by a process that imports the engine
-and its data stack, so a small step such as registering a candidate got
-slower). It changes nothing once a process runs. Capsules built while it was
-tried carry `"bytecode": "compiled"` in their dependencies, and that marker
-names an environment of their own, compiled when it is installed; they still
-deploy and roll back as built. A capsule without the marker uses the
-uncompiled environment of the same dependency closure, so returning to it
-installs nothing on a host that still has that environment.
+Releases run with `-B` and compile imports at startup. Older capsules marked `"bytecode": "compiled"` retain their precompiled environment on deployment and rollback. Unmarked capsules reuse a matching uncompiled environment.
 
 `local` means **where the process executes**, not paper trading or a testnet.
 The assembled bot has orders enabled and a live endpoint by default; a bot
@@ -161,7 +105,9 @@ trades a paper account instead only when its environment file says
 `ACCOUNT=paper` (see
 [Strategy documents and the environment file](#strategy-documents-and-the-environment-file)).
 Never use
-`ohlryn live run --deploy ...` with fixture credentials. For a real remote bot,
+`ohlryn live run --deploy ...` with fixture credentials.
+
+For a real remote bot,
 change the manifest to a reviewed `[servers.NAME]` and `server = "NAME"`, use
 real reviewed data and credentials, build a candidate, inspect
 `deploy plan --candidate DIGEST`, and explicitly run
@@ -206,12 +152,16 @@ In an `ohlryn.toml` project, authored data defaults to `data/` and generated
 state defaults to `.ohlryn/`. The data path may be changed in `ohlryn.toml`;
 with `[paths].root`, data and backtest runs use `<root>/data` and `<root>/runs`,
 while local bot state, candidates and receipts use `<root>/.ohlryn/`.
-`OHLRYN_ROOT` overrides the project root locally. Older projects keep the
+`OHLRYN_ROOT` overrides the project root locally.
+
+Older projects keep the
 machine-wide default under `~/.local/share/ohlryn`.
 On a server the default is `/var/lib/ohlryn`. When the server root or its
 `runtime`, `data` and `reference` directories are missing, deploy creates them
 with sudo and leaves them owned by the ssh login account; directories that
-already exist keep their ownership. A bot's runtime directory must belong to
+already exist keep their ownership.
+
+A bot's runtime directory must belong to
 that account and be writable by nobody else. Bots and the reference timer run
 as the same account. There is no setting for a separate runtime account: it is
 whatever `user@` in `host` or `User` in `~/.ssh/config` resolves to, and it
@@ -238,7 +188,9 @@ or `kis`). It decides the fixed credential variable names, the venue the bot
 trades on, and the data the assembled bot document reads, so candidate
 verification and references run on the exchange the bot trades. A US stock
 broker publishes no history of its own to verify against: a `kis` bot reads the
-`us` store, the same one its strategies were researched on. A strategy
+`us` store, the same one its strategies were researched on.
+
+A strategy
 document's `data.exchange` applies only when that document is backtested on its
 own, and bots on different exchanges can share one strategy document. A
 missing, empty or unsupported `EXCHANGE` is refused; the refusal names only the
@@ -246,7 +198,9 @@ file and the variable, never a value from the file.
 
 A strategy document's `data.start`, by contrast, is carried into the bot: it
 is where the history that candidate verification downloads and walks begins,
-and so where every reference refresh begins too. Without it that history runs
+and so where every reference refresh begins too.
+
+Without it that history runs
 from each instrument's listing, which for a one-minute strategy is millions of
 candles walked again on every refresh. Every strategy document of one bot
 states the same `data.start` or none. `data.end` is not carried, because a
@@ -317,22 +271,11 @@ TELEGRAM_CHAT_ID=...
 SERVER_NAME=trading1
 ```
 
-The assembled document states `venue.market: "stock"` and the KIS credential
-names, and names `KIS_HTS_ID` only when the file holds it. The account is the
-connector's to declare: KIS has no margin, so a KIS bot's strategy documents
-must state `account.margin.policy: "cash"` -- which also holds them to leverage
-1 and no shorts in the backtest that verifies them -- and assembly refuses any
-other policy. With `ACCOUNT=paper` a KIS bot holds `KIS_APP_KEY` and
-`KIS_APP_SECRET` only, because KIS signs every quote: the document names those
-two and no account number, and its paper book is a cash account in the
-exchange's hours ([Paper trading](live-trading.md#paper-trading)). Its file
-must not hold `KIS_ACCOUNT_NO`: beside the app's keys it is all an order takes.
-Its keys claim no account, but an app is one request budget at KIS, so two
-enabled bots -- paper or funded -- may not use the same `KIS_APP_KEY`; give a
-paper bot an app of its own. Both are deploy check findings. A KIS bot's reference refresh
-keeps its own history current with the bot's key: its reference unit loads the
-same environment file as the bot, and reads with the bot's token and at most two
-requests a second ([Keep references fresh](#keep-references-fresh)).
+KIS bots record `venue.market: "stock"` and credential names, including `KIS_HTS_ID` only when set. They require `account.margin.policy: "cash"`. Verification backtests use leverage 1 and disallow shorts.
+
+- [Paper trading](live-trading.md#paper-trading) — For `ACCOUNT=paper` supply only `KIS_APP_KEY` and `KIS_APP_SECRET` to sign quotes. **Adding `KIS_ACCOUNT_NO` supplies everything needed for real orders.** The paper account follows venue hours.
+- Use a separate app key per active bot. Each app has one request budget. Deployment checks catch shared keys and account numbers in paper configs.
+- [Reference refresh](#keep-references-fresh) — The service uses the bot’s environment file and token at up to two requests per second.
 
 Use mode `0600`. Set `notifications = "none"` for a bot that should not require
 the three Telegram variables. Ohlryn hashes the API key (for `kis`, the
@@ -344,7 +287,9 @@ and states `venue.paper` in place of credentials, so the bot decides on the
 venue's real market and fills its orders in a paper account in its runtime
 directory at the cash, commission and slippage its backtest assumed
 ([Paper trading](live-trading.md#paper-trading)). It is held to the same
-verified-run gate. It needs only the keys reading its venue's market takes --
+verified-run gate.
+
+It needs only the keys reading its venue's market takes --
 none on Binance and Bybit, the app's two on KIS -- and none of its keys claims
 an account. `ACCOUNT` is `paper` or unset, and any other
 value is refused rather than guessed. Give a paper bot a name of its own: a
@@ -426,13 +371,17 @@ the build; this step does not download or copy market data from the server.
 The server's data check is stricter than the local one about *why* a series is
 incomplete, with one exception. For a strategy that declares
 `live.instrument_universe`, the fixed `instruments` are only a historical
-snapshot: live trades what the exchange lists as trading. An instrument such
+snapshot: live trades what the exchange lists as trading.
+
+An instrument such
 a strategy alone requires is **excluded with a `WARNING excluded` line** instead
 of failing the candidate when the source positively says nothing can fill it:
 Binance answers its klines with `-1121 Invalid symbol` (a delisted contract),
 or the venue's current listing no longer trades it, or the source was asked
 for every missing span and answered nothing (a permanent hole at the exchange,
-such as ICP's 2022-09 daily candles). Any other incompleteness (a span never
+such as ICP's 2022-09 daily candles).
+
+Any other incompleteness (a span never
 requested, a failed request, data not yet downloaded) still fails, an instrument
 any fixed strategy also uses is never excluded, and a universe strategy left
 with no instrument fails. Excluded instruments contribute no files to the
@@ -442,7 +391,9 @@ The server acquires only the public candles and funding of a `binance` or
 `bybit` candidate. What it does not -- a stock's bars, `data.sources` layers,
 macro series, dividend ledgers, `signal_inputs` -- it reads from stores a keyed
 refresh keeps, and before a bot first runs there it holds none, with no vendor
-key to fetch them. So each such input the server lacks is **seeded** from the
+key to fetch them.
+
+So each such input the server lacks is **seeded** from the
 frozen local file the local backtest read: copied by `scp`, its bytes checked
 against the local digest, and placed only where nothing is yet. One the server
 already holds is left as it is; from then on the bot's own reference refresh
@@ -453,31 +404,20 @@ once, from the local data root's candles and preserved classification
 observations, and carries them in the capsule as
 `candidate/universe-membership.json`. The server prepares exactly those
 members, without the history they were resolved from, and treats every one as
-a snapshot member above. The local snapshot also freezes the classification
+a snapshot member above.
+
+The local snapshot also freezes the classification
 observations, so a new observation changes the local data fingerprint. A
 server starting the bot validates the document without resolving any history,
 and its reference refresh is run on that same membership, read from the
 release beside the bot document (see [Reference artifacts](../reference-artifacts.md)).
 
-For a remote bot, a separate capsule is built for the target. Both capsules
-must carry the same engine commit and wheel bytes, strategy source, bot documents
-and dependency lock. Their platform-selected dependencies and capsule digests
-remain distinct. The capsule is shipped as one archive over one ssh session,
-and every file is read back from the server's disk against its digest before
-anything uses it. The server materializes it in `<OHLRYN_ROOT>/verify-runtime/`,
-a runtime root of its own beside the deployment's (`runtime/`, never touched by a
-check), and keeps it: the next build with the same dependency closure reuses the
-installed environment. Each build leases the release it checks, and when it
-finishes, releases that are not leased and that no build has used for seven
-days are removed, then every wheel and dependency layer that no remaining
-release needs and no build has used for seven days; a release it cannot
-classify leaves every layer in place. The capsule itself is staged per build under
-`<OHLRYN_ROOT>/verify-incoming/` and removed afterwards. Then one process of
-that release prepares missing public Binance/Bybit candles and funding in the
-server's own `<OHLRYN_ROOT>/data` and checks that the strategy imports and
-fingerprints resolve (60-second import-check timeout). It does not run a
-backtest or send market data back. Without a data start, acquisition checks from 2017-01-01,
-limited by the exchange's published listing boundary.
+Remote and local capsules must match on engine commit, wheel bytes, strategy source, bot document and dependency lock. Platform-specific dependencies and digests are recorded separately.
+
+- **Transfer** — Verify the SSH archive in `<OHLRYN_ROOT>/verify-incoming/` and remove it after the build.
+- **Install** — Recheck file digests on disk before installing under `verify-runtime/`. Reuse matching dependencies and leave the live `runtime/` untouched.
+- **Verify** — Fill missing Binance and Bybit candles and funding under `<OHLRYN_ROOT>/data`. Check strategy imports (60-second limit) and fingerprints. The default start is 2017-01-01, subject to listing dates. Market data stays on the server.
+- **Clean up** — Remove unleased releases and unreferenced wheels and layers after seven unused days. Keep all layers if any release cannot be classified.
 
 The candidate records `local-performance-target-smoke` evidence: the actual
 local execution capsule, original run manifest, local data fingerprint, and the
@@ -493,39 +433,15 @@ a new run. Both the CLI and the selected engine wheel must support this evidence
 contract; a target running an older engine is rejected by the import check.
 Local-only bots retain the existing same-capsule verification path.
 
-`deploy plan` is an **optional read-only preview**; `deploy apply` does not
-require running it first, because apply shows the same candidate, changes and
-performance summary, rechecks server state, and then asks before deploying.
-`plan` reads the manifest, local candidate store and (for a remote bot)
-the target registry. It does not build a candidate, upload anything, run a
-backtest, change a unit or registry, or write a receipt. If no candidate digest
-is supplied, the current project's candidate match and exact rollout steps are
-unknown; the output says that a build or candidate selection is needed. A
-registry read failure is shown as unknown, never as a first deployment.
-With a selected candidate, plan reviews it against the active one. One table
-puts the two verification backtests side by side -- period, days, trades,
-return, CAGR and MDD -- and its title says whether they cover the same period;
-when they do not, it says the comparison is not like-for-like, since those
-numbers then measure more than the strategy change. Below the table is what
-changed: the engine revisions with their commit titles, newest first, when this
-CLI's editable Git checkout holds both commits (otherwise the revisions alone;
-nothing is fetched); the changed strategy source files; packages whose version
-changed, as `name old -> new`; the first changed fields of the bot document;
-other changed documents; and, when the periods differ, how far each end moved.
-What was verified is said once: a local backtest, a server install and import
-check, no server backtest, and that the server's own data normally differs from
-the local copy. Data detail appears only when the two sides prepared different
-file sets. A first deployment, or the active candidate again, shows the new
-candidate alone. An active candidate that cannot be read -- an unreachable
-registry, or one this store no longer holds -- is said in a `cannot compare`
-line before the new candidate is shown alone, and a review that cannot be
-rendered falls back to the new candidate alone and then to one line; it never
-fails the command. The default view also shows the target service, the number
-of managed environment files and rollout steps, and the execution flow.
-`--verbose` adds every changed field and commit title, each candidate's full
-digest, evidence, data fingerprints and metrics, and the step names;
-`--show-commands` adds the actual commands. Plan is read-only and apply
-rechecks target state.
+`deploy plan` is an **optional, read-only preview** of the manifest, local candidates and remote registry. `deploy apply` shows the same review and rechecks the server before asking for confirmation.
+
+| Display | Meaning |
+| --- | --- |
+| No digest | Build or select a candidate to see exact steps. |
+| Comparison with active candidate | Compare dates, days, trades, return, CAGR and MDD. Different periods cannot isolate the effect of strategy changes. |
+| New candidate only | First deployment or already active. With `cannot compare` the active candidate was unreadable. A registry error leaves deployment history unknown. |
+
+Review engine revisions, strategy files, packages, bot settings, service and steps. Commit titles require both revisions locally. Use `--verbose` for all changes and evidence, and `--show-commands` for the commands.
 
 ```bash
 ohlryn deploy plan --deploy deploy.toml --bot bot_a
@@ -538,11 +454,14 @@ ohlryn deploy plan --deploy deploy.toml --bot bot_a --candidate <digest> --show-
 target registry and first shows the new and current candidates, performance,
 changes and an execution summary. In a terminal it asks for confirmation after
 showing them; declining writes no receipt and changes nothing on the server.
+
 In scripts, supply `--yes`; without a terminal or `--yes`, it exits before
 deployment. `--yes` skips only that question. Right after confirmation it
 reads target state again and stops if it changed during review. Execution is
 reported in stages -- shipping and verifying the release, activating the
-candidate, installing the service, restarting and checking status. On
+candidate, installing the service, restarting and checking status.
+
+On
 completion it sums up the deploy: the bot, the previous and new candidate and
 the total time; how the bot started; its startup warnings counted by kind; the
 three slowest steps; and the command that undoes it -- then the receipt path. A
@@ -553,92 +472,41 @@ ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest>
 ohlryn deploy apply --deploy deploy.toml --bot bot_a --candidate <digest> --yes
 ```
 
-Naming the candidate that is already active makes apply **reapply** it, the
-path for changing only an environment file or the unit. Nothing is shipped or
-materialized and the registry is not prepared or activated: apply installs the
-verified run and managed environment files, checks the release with
-`live doctor`, confirms in place of activating that the candidate is still the
-active one, then reinstalls the unit, restarts and checks startup. As with
-`ohlryn rollback`, a missing ready line is only a warning, since the release
-being reapplied may predate it. Nor are its sealed bot documents read again
-with this CLI's loader: `live doctor` on the server checks them with the
-release's own engine, so a candidate stays reapplicable after document rules
-change. The registry
-and its event history are unchanged, and the receipt records `reapply: true`.
-If another deploy replaced the active candidate before the confirmation, apply
-stops before touching the unit. `plan` and the apply review list the reapply
-steps, and a reapplied bot that does not finish starting is shown the command
-that restores the replaced `.before` unit. Under earlier versions, an apply of
-the active candidate registered it and then failed to activate it, which can
-leave the active candidate pending as well. That pointer drives nothing and the
-next deploy of another candidate overwrites it; `plan` and apply say it is not
-a candidate waiting to be activated.
+**To change only environment files or the service unit**, select the active candidate again. `plan` and `apply` show the reapply steps.
+
+1. Install the verified run and managed environment files. Server-side `live doctor` checks the sealed document with the release’s own engine.
+2. Confirm the candidate is still active. A concurrent deployment changing it stops the operation before the unit changes.
+3. Reinstall the unit and restart. A missing ready line on older releases is a warning. On startup failure use the printed command to restore `.before`.
+
+Reapply skips capsule transfer, installation, `prepare` and `activate`. Registry and history stay unchanged. The receipt records `reapply: true`. A stale pending marker for the active candidate is overwritten on the next deployment.
 
 Bare `ohlryn deploy --bot ...` and its old `--yes` form are rejected; state
 `plan` or `apply`. `ohlryn deploy` alone prints the available actions. A bot
 with `server = "local"` can be planned and have a candidate built locally, but
 `apply` has no server to deploy to.
 
-The remote flow ships and verifies immutable bytes (the capsule and its sealed
-candidate in one archive, then the verified run in another, each file checked
-against its digest on the target before it takes its name; managed environment
-files are still copied and checked one by one), materializes the release,
-runs `live doctor`, activates the candidate, installs one stable `.before` unit
-backup, verifies the needrestart exclusion, and only then restarts the bot.
-Just before that restart, an apply that starts the bot arms its safety latch
-if the runtime directory has never had one: a new bot's directory starts
-entry-halted under the `uninitialized` incident (see
-[Runtime safety-control](live-trading.md#runtime-safety-control)), and
-applying a plan that starts the bot is the decision to let it trade, made with
-the plan in view. Nothing else is armed: a halt an incident latched still waits
-for `live safety re-arm` with that incident's id, and a latch that cannot be
-read is left for an operator. A bot declared `enabled = false` is not armed.
-Apply reports `deployed` only after the restarted run prints
-`live run ready: recovered and started every strategy` -- once startup recovery
-has passed and every strategy has started -- in that unit invocation's journal,
-within 120 seconds, and the same main process has stayed active for at least 10
-seconds. A run that exits, restarts or stays silent until then fails the apply
-step, and apply prints where the replaced unit is kept (`.before`) and the
-`ohlryn rollback` command back to the previous candidate. `ohlryn rollback`
-waits the same way but only warns when the line never comes, because a release
-built before the line existed never prints it; a crash or restart still fails it.
-Once the run is up, apply reads the WARNING and ERROR lines that invocation
-logged (by the `[WARNING]`/`[ERROR]`/`[CRITICAL]` level text the run writes, up to 200) and
-prints them under `Startup warnings`, naming venue orders the run does not own
-and ledger/venue disagreements apart from the rest. The receipt keeps them in
-`startup_warnings`. Apply still succeeds with warnings; `--strict` makes it exit
-3 when there are any. Either way the new release is already running and nothing
-is rolled back.
-The bot document is sealed before its verification backtest exists, so it
-cannot name a `verified_run` itself. Instead the deploy ships the one
-`manifest.json` of the run the candidate sealed (never its datasets), checks
-its digest, places it under `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`,
-and the unit names that directory through `OHLRYN_VERIFIED_RUN` as the verified
-run of every strategy. Local-performance candidates also ship `candidate.json`
-to that directory. The order gate verifies this evidence, the original manifest
-hash, the local execution identity and the current target capsule before checking
-strategy source and settings. Missing or mismatched evidence is rejected; legacy
-runs retain their existing exact-build check. A strategy that also names its own `verified_run` is
-refused. No manifest ships with the release, so the unit states the monitor the
-manifest declares (`monitor_port`, and `host`/`allow_origin` under `[monitor]`)
-through `live run`'s `--serve-id`, `--serve-host`, `--serve-port` and
-`--allow-origin`.
-A receipt keeps every completed step with the seconds it took, and a failed
-step with its exit code and seconds. A failure is printed as the failed step,
-then its cause (the step's last lines, each on its own line), what it left
-running, read from where the step stopped -- before activation the bot still
-runs the previous candidate; after it, the registry names the new one while the
-old process runs until the restart; from the restart on, the bot may be down --
-and the next thing to do. `--verbose` lists each finished step and its time, and
-completion prints the total. A receipt records a run; it is never resumed: a
-retry is a new `deploy apply`, which plans again from the target's current state.
-For projects with `[paths].root`, local receipts go to
-`<root>/.ohlryn/deploy-records`; older local layouts use
-`<OHLRYN_ROOT>/deploy-records`. Remote receipts go to
-`<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json` on the target. Registry
-`prepare`, `activate`, `rollback`, and `retire` events are appended to per-bot
-JSONL history. Read all remote events, or only one bot's, as timestamp-ordered
-JSON Lines:
+**Remote deployment**
+
+1. Send the capsule and sealed candidate together, then the verified run. Check each file’s digest on the target and verify managed environment files individually.
+2. Install the release and run `live doctor`. Activate the candidate, back up the unit to `.before` and check the needrestart exclusion.
+3. **Starting a bot with apply can authorize its first entry.** Just before restart, apply arms only a new runtime with no previous latch (`uninitialized`). Disabled bots (`enabled = false`) and unreadable latches stay untouched. Existing incidents require `live safety re-arm` with the incident ID. [Safety controls](live-trading.md#runtime-safety-control)
+
+**Check the result**
+
+| State | Criteria and next steps |
+| --- | --- |
+| `deployed` | The unit journal must show `live run ready: recovered and started every strategy` within 120 seconds and the same main process must stay active for at least 10 seconds. |
+| `Startup warnings` | `startup_warnings` records up to 200 lines at WARNING or higher. Review external orders and ledger discrepancies. With warnings, `--strict` exits with code 3 and leaves the new release running. |
+| Startup failed | For a missing ready message, exit or restart, check `.before` and the printed `ohlryn rollback` command. When rolling back to older releases only a missing ready message is a warning. |
+
+Before activation the old candidate keeps running. Between activation and restart only the registry has switched. After restart the bot may be down. Retrying `deploy apply` creates a new plan from the current state.
+
+**Verification and records**
+
+- `OHLRYN_VERIFIED_RUN` points all strategies to `<OHLRYN_ROOT>/runtime/verified/<candidate-digest>/`. Only the verified `manifest.json` and, for local performance candidates, `candidate.json` are transferred. Datasets stay local. A separate `verified_run`, missing or inconsistent evidence, or mismatched source or settings blocks verification.
+- The unit passes `monitor_port` and `[monitor]` settings to `live run` through `--serve-id`, `--serve-host`, `--serve-port` and `--allow-origin`.
+- Stage durations and failure codes appear in `<root>/.ohlryn/deploy-records` (legacy settings use `<OHLRYN_ROOT>/deploy-records`) and on the server in `<OHLRYN_ROOT>/runtime/receipts/<receipt-id>.json`. Use `--verbose` for timing.
+- Read the append-only JSONL history of `prepare`, `activate`, `rollback` and `retire` events across all bots or by bot.
 
 ```bash
 ohlryn deploy history --deploy deploy.toml
@@ -699,10 +567,13 @@ history comes from their public, unauthenticated sources. A `kis` bot's comes
 from KIS itself, signed with the bot's key: the daily bars of every instrument,
 and the cash dividends of every symbol a strategy declares under `dividends`
 ([US equity history a KIS bot keeps](data.md#us-equity-history-a-kis-bot-keeps)).
+
 KIS keeps daily history only, so a strategy reading any other timeframe fails
 with `reference-unavailable`; and until KIS has published the newest NYSE
 session closed an hour ago, the refresh fails rather than publishing a reference
-a session short. A KIS bot that names `data.sources` goes on past a failed vendor
+a session short.
+
+A KIS bot that names `data.sources` goes on past a failed vendor
 refresh when an earlier vendor history is stored, for up to five sessions: the unit
 succeeds and the journal says `WARNING vendor refresh: ...`
 ([US equity history a KIS bot keeps](data.md#us-equity-history-a-kis-bot-keeps)).
@@ -729,7 +600,9 @@ The Console's Reference summary reads `GET /api/v1/console/risk_status` (or
 `availability.reference` field for each strategy: `available` shows historical
 backtest figures; `stale` means coverage is behind the required completed bar;
 `unavailable` with `reference-not-found` means no artifact exists yet, while
-`reference-refresh-failed` reports a failed attempt. `unverified` and
+`reference-refresh-failed` reports a failed attempt.
+
+`unverified` and
 `mismatch` mean the artifact cannot be trusted for this identity. Read
 `ref_data_end`, `ref_generated_at`, `reference_reason`, and any
 `reference_failure` beside the status. The answer describes the historical

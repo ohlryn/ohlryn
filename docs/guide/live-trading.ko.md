@@ -1,51 +1,35 @@
+---
+title: "실거래 준비와 복구"
+section: "실거래와 운영"
+---
+
 # 라이브 거래
 
 Ohlryn은 투자 조언을 제공하지 않습니다. 실계좌 주문은 금전 손실을 일으킬 수
 있으며 사용에 따른 위험은 사용자에게 있습니다. 소프트웨어는
 [라이선스](https://github.com/ohlryn/ohlryn/blob/main/LICENSE)에 따라 보증 없이 제공됩니다.
 
-라이브 거래는 이 프레임워크에서 틀리면 돈이 나가는 유일한 자리다. 그래서 이
-장의 순서 자체가 방어다. 계좌 없이 먼저 증명하고, 계좌를 붙이되 주문 없이
-증명하고, 그다음에야 의도적으로 주문을 연다.
+1. 계좌 없이 [오프라인 예제](#오프라인-예제-실행)를 돌립니다.
+2. [계좌 연결 가이드](account-and-trading.md)에서 주문을 끈 채 연결을 확인합니다.
+3. [주문 열기](#주문-열기)의 전제와 중단 조건을 검토한 뒤 주문을 엽니다.
 
-기본값은 「건드리지 않기로 기억해 두는 설정」이 아니다. 설정이 주문을 열지
-않거나 전략이 자기를 검증한 실행과 더 이상 맞지 않으면, 그 실행이 쥐는 것은
-**주문 쓰기 메서드가 아예 없는** 거래소 능력이다. 실수로 주문을 낼 수 없다.
-부를 것이 없기 때문이다.
+설정에서 주문을 끄거나 전략이 검증한 실행과 다르면, 실행 중인 봇에 주문 쓰기 메서드가 없습니다.
+중단과 재시작은 [상태와 복구](#상태-종료-재시작)를 참고하세요.
 
 ## Ohlryn이 소유하는 것과 당신이 가져오는 것
 
-Ohlryn은 프로세스를 소유한다. 설정 하나를 읽고, venue credential이 가리키는
-환경변수를 secret 값으로 묶고, 당신의 전략을 로드하고, 주문 게이트를
-판정하고, 거래소를 열고, 마지막 checkpoint를 복구하고, 마지막으로 닫힌 봉을 판단하고, 멈추거나
-멈춰질 때 획득한 순서의 역순으로 전부 되돌린다.
+백테스트에 쓴 `IStrategy`를 그대로 사용합니다. [실거래에서 지원하지 않는 콜백](#driver가-구동하는-것과-거부하는-것)이 있으면 시작 전에 이름을 표시하고 실행을 거부합니다.
 
-당신이 가져오는 것은 전략이다 — 백테스트한 그 `IStrategy` 그대로다. 두 모드
-사이에서 달라지는 것은 전부 Ohlryn의 라이브 driver가 소유한다. 전략이 선언한
-캔들을 갱신하고, 그중 무엇이 닫혔는지 판정하고, 그 prefix 위에서 당신의 지표·
-신호 콜백을 실행하고, owned-fill 원장에서 전략별 포지션을 읽고, 마지막으로 닫힌 캔들의
-신호를 재시작이 재현할 수 있는 id를 단 주문으로 옮긴다.
-
-!!! note "전략 계약은 둘이 아니라 하나다"
-
-    백테스트한 전략이 곧 라이브로 돌릴 수 있는 전략이다. 라이브용 버전을 따로
-    쓰지 않으며, 전략 안에는 타이머도 커넥터도 credential도 checkpoint도 주문
-    id도 등장하지 않는다. 그것들은 driver의 것이고, 전략이 그것을 볼 수
-    있다면 잘못된 쪽에 맞춰 쓰일 수도 있다는 뜻이다.
-
-    손을 뻗을 두 번째 계약이 없고, 설정이 가리킬 수 있는 것은 전략뿐이다.
-    driver가 구동하지 **않는** 것은 조용히 버리지 않고 시작 자체를 거부한다.
-    stop loss, take profit, grid 사다리, 포지션 증감, 돌파 진입 목표가, 랭킹
-    가운데 이번 릴리스가 라이브로 돌릴 수 없는 것이 있으면 preflight에서
-    콜백 이름을 하나씩 들어 거부한다.
-    [driver가 구동하는 것과 거부하는 것](#driver가-구동하는-것과-거부하는-것)을
-    보라.
+| 단계 | Ohlryn이 하는 일 |
+| --- | --- |
+| 시작 | 설정·인증 정보·전략·주문 권한 확인 후 거래소 연결과 체크포인트 복구 |
+| 신호 계산 | 캔들을 갱신하고 마감된 봉까지만 지표와 신호 계산 |
+| 주문 | 체결 원장에서 전략별 포지션 확인 후 마지막 마감 봉의 신호를 재시작해도 같은 ID로 주문 |
+| 종료 | 자원을 연 순서의 역순으로 해제 |
 
 ## 설치
 
-라이브 커넥터는 이 패키지에서 인증하고 소켓을 여는 유일한 부분이므로 그
-전송 의존성은 optional extra다. [설치와 첫 실행](installation.md)을 먼저 마친
-뒤 extra를 더한다.
+[설치와 첫 실행](installation.md)을 마친 뒤 거래소 연결 패키지를 추가하세요.
 
 ```bash
 uv sync --extra live
@@ -337,15 +321,26 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 | `live.take_profit` | target에 대해 같은 것 |
 | `live.entry_target` | 돌파 진입(`long_entry_target`·`short_entry_target`)의 목표가에 시장이 아직 닿지 않았을 때 어디서 기다리는가: `venue`(기본)면 거래소 stop-market 주문으로, `local`이면 엔진이 가격 스트림으로 감시하다 닿으면 시장가로 들어간다. 어느 쪽이든 그 봉이 끝나면 거둔다 |
 
-`timeframe`, `informative_timeframes`, `required_history_bars`는 전략 공통 입력이다. 저장소나 다른 전략의 cache에 데이터가 있어도, 이 전략이 선언하지 않은 candle timeframe 요청은 데이터 제공 전에 오류로 거부한다. 이미 제공받은 봉을 전략 내부에서 재집계하는 계산은 저장 시리즈 요청이 아니다. `data_requirements`와 `live.informative_timeframes`는 migration 오류로 거부하며, 같은 값의 중복 선언도 허용하지 않는다. 기존 `primary_timeframe`은 `timeframe`으로, 나머지 데이터 항목은 그 옆으로 옮긴다. 이벤트 시점을 명시하려면 공통 `event_timing: "closed-candle-only"`만 지원한다. 선언한 `required_history_bars`가 그대로 불러오는 이력이다. 설정이 없거나 0을 적어 선언하지 않은 timeframe만 기본 1000개를 받는다. 봉 수는 calendar 필터 뒤에 센다. venue가 공개한 닫힌 봉이 전략 목표보다 적다는 시작 경고도 같은 선언값과 비교한다.
+`timeframe`, `informative_timeframes`, `required_history_bars`는 전략 공통 입력이다. 저장소나 다른 전략의 cache에 데이터가 있어도, 이 전략이 선언하지 않은 candle timeframe 요청은 데이터 제공 전에 오류로 거부한다. 이미 제공받은 봉을 전략 내부에서 재집계하는 계산은 저장 시리즈 요청이 아니다.
+
+`data_requirements`와 `live.informative_timeframes`는 migration 오류로 거부하며, 같은 값의 중복 선언도 허용하지 않는다. 기존 `primary_timeframe`은 `timeframe`으로, 나머지 데이터 항목은 그 옆으로 옮긴다. 이벤트 시점을 명시하려면 공통 `event_timing: "closed-candle-only"`만 지원한다.
+
+선언한 `required_history_bars`가 그대로 불러오는 이력이다. 설정이 없거나 0을 적어 선언하지 않은 timeframe만 기본 1000개를 받는다. 봉 수는 calendar 필터 뒤에 센다. venue가 공개한 닫힌 봉이 전략 목표보다 적다는 시작 경고도 같은 선언값과 비교한다.
 
 엔진과 설정을 함께 갱신하고, 새 보조 봉을 포함해 백테스트·후보 검증 run을 다시 만든 뒤 배포한다. Rust provider도 새 엔진으로 rebuild한다. 이전 Reference identity와 checkpoint/flat-resume은 재사용하지 않고 full refresh한다. 15m이 최신이어도 1h·4h가 누락되거나 오래됐으면 Reference는 unavailable 또는 stale이다. 코드 검증이 운영 다운로드·배포·실거래 대조를 완료했다는 뜻은 아니다.
 
 ### 전략별 거래소 손절의 범위
 
-위 예시의 `"stop_loss": "venue"`는 전략 원장의 남은 수량으로 거래소 조건부 시장가 손절을 접수한다. Binance USD-M은 `CONTRACT_PRICE`, Bybit는 `LastPrice`를 발동 기준으로 쓴다. 두 전략이 같은 종목에서 반대 방향을 보유해도 각 손절은 해당 전략 수량을 대상으로 한다. 따라서 손절 주문에는 계좌 순포지션 기준의 `reduceOnly`를 사용하지 않는다. 예를 들어 A가 long 3, B가 short 2라면 A의 sell 3 체결 뒤 원장에는 B의 short 2가 남는다. 거래소 주문은 발동 시 증거금이나 수량 제한 때문에 거절될 수 있다.
+위 예시의 `"stop_loss": "venue"`는 전략 원장의 남은 수량으로 거래소 조건부 시장가 손절을 접수한다. Binance USD-M은 `CONTRACT_PRICE`, Bybit는 `LastPrice`를 발동 기준으로 쓴다. 두 전략이 같은 종목에서 반대 방향을 보유해도 각 손절은 해당 전략 수량을 대상으로 한다.
 
-손절 가격이나 수량이 바뀌면 기존 주문의 취소가 확정되고 그 사이 체결이 원장에 반영된 뒤 새 주문을 접수한다. 거래소에 살아 있는 손절이 없는 수량 — 그 취소와 재접수 사이, 접수 거부 뒤, 첫 확인 전, 조건부 주문을 아예 받지 않는 거래소 — 은 엔진이 가격 스트림으로 감시하다 손절선에 닿으면 시장가로 닫는다. 거래소가 살아 있는 손절을 쥔 수량은 거래소에 맡기므로 같은 수량을 양쪽에서 닫는 경로는 없다. 최초 진입 체결부터 첫 손절까지의 공백은 짧게 유지된다. 진입·증량 체결이 원장에 반영되면 봉 조회나 봉 마감을 기다리지 않고 그 포지션의 손절을 바로 등록하고 — 거래소에, 또는 `local`이면 가격 감시에 — 손절이 방금 포지션을 닫은 경우가 아니면 거래소에 두는 `take_profit`도 함께 접수한다. 이어지는 봉 마감은 이미 걸린 두 주문을 확인하고 새 주문을 내지 않는다. 접수 응답은 보호 확인이 아니다. 관측 API의 `positions[].stop_protection`에서 요청 수량, 거래소에서 별도로 관측된 잔량, 미보호 수량, 상태 불명 여부와 마지막 확인 시각을 확인한다. 이 값은 미래 발동·체결 보장이 아니다.
+따라서 손절 주문에는 계좌 순포지션 기준의 `reduceOnly`를 사용하지 않는다. 예를 들어 A가 long 3, B가 short 2라면 A의 sell 3 체결 뒤 원장에는 B의 short 2가 남는다. 거래소 주문은 발동 시 증거금이나 수량 제한 때문에 거절될 수 있다.
+
+손절을 교체하기 전에 기존 주문의 취소를 확인하고 그 사이 체결을 원장에 반영한다. 취소 공백·거부·확인 대기·조건부 주문 미지원으로 보호되지 않는 수량은 가격
+스트림으로 감시해 손절선에서 시장가로 닫는다. 거래소 손절이 살아 있는 수량은 거래소가 맡는다. 진입·증량 체결 뒤 봉 조회나 마감 없이 즉시 손절을 등록한다.
+
+`local` 손절은 가격을 감시한다. 손절로 이미 닫혔으면 거래소 `take_profit`을 내지 않는다. 다음 봉 마감에도 중복 주문은 없다.
+`positions[].stop_protection`에서 요청·별도 관측된 잔량·미보호 수량, 상태 불명 여부, 마지막 확인 시각을 본다. 접수 응답은 보호나
+미래 체결을 보장하지 않는다.
 
 손절 접수 거절이나 상태 불명 알림을 받으면 해당 전략의 원장 잔량, 거래소 조건부 주문, 계좌 순포지션을 대조한 뒤 보호를 복구한다. 외부·수동 주문은 이 런이 소유한 손절로 자동 편입하거나 취소하지 않으며, 순포지션 불일치는 별도 조정 대상으로 기록한다. 실계좌 활성화 전에는 취소 후 재접수 공백을 허용할지와 실패 시 신규 진입 보류·복구 해제 조건을 결정해야 한다.
 
@@ -380,7 +375,9 @@ bot 문서의 `strategies[]` 항목마다 전략 하나의 의미를 서술하�
 주식 저장소는 봉을 체결된 가격 그대로 두고, 전략이 읽는 계열은 백테스트와 같은
 분할·배당 조정을 거친다. 각 봉에 저장소 일봉의 그날 계수를 백테스트 로더와 같은
 함수로 곱하고, 저장소의 최신 봉 뒤에 거래소가 덧붙인 봉은 최신 계수(배당락이 새로
-생기기 전까지는 1)를 받는다. 계수는 갱신할 때마다 다시 구하므로 실행 중 reference
+생기기 전까지는 1)를 받는다.
+
+계수는 갱신할 때마다 다시 구하므로 실행 중 reference
 refresh가 새 배당락이나 분할을 기록하면 이미 들고 있던 봉도 함께 옮겨진다. 콘솔
 차트도 이 조정된 계열을 그리므로 분할 지점에 계단이 생기지 않는다. 저장소가 아직
 모르는 기업행동이 그 사이에 지나면 다음 refresh 전까지는 그 날짜에 계단이 남는다.
@@ -454,7 +451,9 @@ Canonical bot document는 production 실행이 adapter에서 재구성하면 안
 
 먼저 `strategy_params`를 적용하고 종목의 `pair_params`가 그 위를 덮는다. 이어서
 문서의 `parameter_schedule`을 backtest와 같은 interval 의미로 모든 해석된 종목
-instance에 적용한다. 종목별 override는 backtest identity에 포함된다. live 주문·안전 설정은 backtest spec에서
+instance에 적용한다.
+
+종목별 override는 backtest identity에 포함된다. live 주문·안전 설정은 backtest spec에서
 빠집니다. instruments를 생략하면 instrument_universe는 historical selector로 보존하고
 그 정책을 해석된 run identity에 포함합니다.
 
@@ -466,6 +465,7 @@ venue capability validation, driver, live release identity는 모두 이 effecti
 
 전략은 재현 가능한 historical snapshot인 고정 `instruments`, `live.instrument_universe`만
 (selector-only), 또는 둘 다를 진술한다. 둘 다 없으면 config 오류다.
+
 `live.instrument_universe`는 초기화된 exchange connector가 발행한 catalog에서 해석되고 선언된
 주기로 갱신되며, 결정론적인 `sha256:` snapshot identity를 남긴다. Selector에서 빠진
 종목은 이 전략이 소유한 포지션이나 pending order가 있을 때만 유지한다. 외부·수동
@@ -479,7 +479,9 @@ Live는 거래소 catalog의 현재 거래 가능 종목을 해석하며 검증�
 
 `live.instrument_universe.asset_classes`는 선택 항목이며 기본값은 `["crypto"]`입니다.
 허용값은 `crypto`, `equity`, `commodity`이며 비어 있지 않은 모든 조합을 지원합니다.
-equity만 또는 commodity만 선택할 수도 있습니다. 배열은 중복 없는 정확한 문자열로
+equity만 또는 commodity만 선택할 수도 있습니다.
+
+배열은 중복 없는 정확한 문자열로
 구성해야 합니다. 빈 배열·null·문자열·bool·중복·unknown 값은 config 오류입니다.
 배열 순서는 선정 결과를 바꾸지 않습니다. 별도 자산군 CLI flag는 없습니다.
 예를 들어 selector 값은 다음과 같습니다.
@@ -495,7 +497,9 @@ equity만 또는 commodity만 선택할 수도 있습니다. 배열은 중복 �
 Binance의 `contract: perpetual`은 perpetual family를 뜻합니다. `PERPETUAL`의
 COIN/INDEX 상품은 crypto, `TRADIFI_PERPETUAL`의 EQUITY·HK_EQUITY·KR_EQUITY·CN_EQUITY·
 PREMARKET(ETF/pre-IPO 포함)은 equity, COMMODITY는 commodity입니다. FX·지원되지 않는
-TradFi subtype·만기 계약은 지원하는 모든 조합에서 제외합니다. 불명확한 crypto
+TradFi subtype·만기 계약은 지원하는 모든 조합에서 제외합니다.
+
+불명확한 crypto
 metadata는 미분류로 남깁니다. PAXG/XAUT 계열 token은 거래소의 crypto 분류를 유지하며
 commodity opt-in이 이 token을 재분류하지 않습니다. Historical은 보존한 상품 증거를
 사용하며 현재 TRADING 목록과 교집합을 취하지 않습니다. Live는 여전히 TRADING을
@@ -504,7 +508,9 @@ commodity opt-in이 이 token을 재분류하지 않습니다. Historical은 보
 선택한 TradFi 상품도 canonical perpetual InstrumentSpec을 사용하지만 계좌 권한은
 별도의 거래소 요건입니다. Binance는 서명된
 [TradFi 약정 endpoint](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)를
-문서화합니다. 주문 활성화 전 운영자가 거래소 약정과 계좌·상품 거래 자격을 준비해야
+문서화합니다.
+
+주문 활성화 전 운영자가 거래소 약정과 계좌·상품 거래 자격을 준비해야
 합니다. 이 selector는 약정을 서명하거나 계좌를 활성화하지 않습니다. 가격·수량
 increment와 거래 상태는 계속 거래소 정보를 사용합니다.
 
@@ -585,44 +591,32 @@ client order id가 붙는다. 세는 것도 시계를 읽는 것도 없으므로
 
 ### 공유 계좌와 authoritative 거래소 상태
 
-라이브 계좌가 Ohlryn 전용이라고 가정하지 않는다. startup 전에도, 어느
-순간에도 사람이나 다른 시스템이 주문·체결·취소·포지션 변경을 만들 수 있다. 계좌가
-실제로 무엇을 보유하고 어떤 주문이 열려 있는지는 거래소 snapshot이 정본이다.
-전략 원장은 다른 질문에 답한다. Ohlryn-owned fill을 전략별로 귀속해 그 전략이
-판단할 포지션과 PnL을 정한다.
+거래소에서 실제 보유량과 미체결 주문을 확인합니다. 전략별 포지션과 손익은 Ohlryn이 관리하는 체결 원장으로 계산합니다. 다른 주문이나 잔고를 임의로 전략에 배정하지 않습니다.
 
-runner는 startup, 주문 스트림이 끊겼다 재연결될 때, 그리고 감사 주기마다 포지션과 미체결 주문을 읽는다. 포지션 차이는
-advisory reconciliation event가 된다. expected/observed direction과 quantity가
-같으면 다시 발행하지 않고, 수량이나 방향이 바뀌면 새 evidence를 남긴다.
-coordinator가 소유하지 않은 미체결 주문은 identity가 새로 관측될 때마다 누적
-`unmanaged_orders` evidence를 올린다. 뒤이은 외부 체결·취소로 open snapshot에서
-사라져도 그 관측 이력은 남는다. 읽기 전용 실행이 수동적으로 남겨야 하는 복구된
-Ohlryn 주문도 이 counter에 포함된다. Ohlryn은 외부 주문을 가져오거나 취소·교체·
-flatten하지 않는다.
+| 상황 | 노출을 늘리는 주문 |
+| --- | --- |
+| 시작·재연결 | 전체 대조를 마칠 때까지 보류합니다. 거래소와 원장 수량이 다르면 해당 종목이 다시 일치할 때까지 기다립니다. |
+| 외부 조건부 주문 | 전체 미체결 목록에서 사라질 때까지 보류합니다. 일반 지정가와 일반 주문으로 조회되는 Bybit 조건부 지정가는 막지 않습니다. |
+| 정상 스트림 | 주기 감사는 차이를 알리고 해소된 보류를 풉니다. 새 보류를 걸지 않습니다. 스트림이 없는 거래소는 최근 감사 결과를 씁니다. |
 
-같은 symbol 충돌은 order gate를 닫거나 전략 판단을 멈추지 않고, 위험을 줄이는
-주문은 그대로 나간다. 이 실행이 소유하지 않은 일반 거래소 주문(운영자의 수동 지정가
-주문 등)은 아무것도 막지 않는다. 전체 대조 — startup, 그리고 주문 스트림 재연결 뒤 — 는
-거래소 포지션이 전략 합과 다른 symbol(이후 조회에서 맞을 때까지)과, 소유하지 않은
-조건부 주문(다른 엔진이나 수동으로 건 손절)이 걸린 symbol(완전한 미체결 조회에 더 이상
-보이지 않을 때까지)의 노출 증가 주문을 보류한다. 그런 손절은 새 진입이 연 포지션에서
-발동해 장부 모르게 닫을 수 있기 때문이다. 주기 감사는 주문 스트림이 정상인 동안 그런
-불일치를 알리고 둘이 다시 맞으면 보류를 풀 뿐, 새로 보류하지 않는다. 노출 증가 주문이
-나갈 수 있는지는 스트림이 답한다. 소켓이 살아 있고 마지막 전체 대조가 덮은 소켓이면
-나가고, 끊긴 순간부터 재연결 대조가 끝날 때까지 보류한다. 주문 스트림이 없는
-거래소는 마지막 감사로 답한다. (Bybit의
-조건부 **지정가** 주문은 일반 지정가로 조회되므로 진입을 보류하지 않는다.) 그 밖에는 Ohlryn이
-verified-run, 명시적 order enable, margin/leverage, safety limit을
-그대로 거쳐 전략 주문을 제출한다. 이후 one-way netting, reduce-only 강제, rejection의
-실제 결과는 거래소가 판정하고 Ohlryn은 그 결과를 관측한다. 실제 계좌 상태를
-감추려고 전략 원장을 바꾸거나 외부 수량을 임의 전략 trade로 채택하지 않는다.
+**수동 보호 주문 예외** — 거래소가 단방향 `BOTH`, `reduceOnly=true`, `closePosition=false`를 모두 확인해야 합니다. 대기 중인 청산과 이번 주문을 반영한 뒤에도 보호 주문 잔량 합계가 수동 보유량 이내이고 같은 방향의 계좌 순보유량 이내여야 합니다. 표시 누락·전량 청산·초과 예약·방향 반전 가능성이 있으면 보류합니다.
+
+허용 기록은 재시작 후에도 유지하며 체결과 감사 뒤 다시 확인합니다. 예외로 외부 주문을 취소·교체할 권한이 생기지 않습니다. 전략 판단과 위험 축소 주문은 계속됩니다. 검증 실행·주문 활성화·마진·레버리지·안전 한도는 그대로 적용하며 최종 체결과 거절은 거래소가 결정합니다.
+
+**기록 확인** — 수량·방향이 바뀔 때만 차이를 기록합니다. `unmanaged_orders`에는 처음 본 외부 주문과 읽기 전용 실행에서 건드릴 수 없는 복구 주문을 누적합니다. 원래 출처는 `origin_detail`로만 표시합니다.
+
+수동 거래 화면에서는 보유분, 미체결, 주문 이력, 청산·체결을 따로 봅니다. 200행 캐시보다 오래된 기록은 페이지로 조회합니다. 수집하지 않은 이력은 표시할 수 없습니다. **수동 보유량만 청산하세요.** 계좌 전체를 닫으면 전략 수량까지 닫혀 수동 잔고가 반대로 바뀔 수 있습니다. 경고만 표시하고 보정 주문은 내지 않습니다.
+
+익절별 손익은 선형 계약의 수량과 승수로 추정하며 수수료·펀딩·슬리피지는 제외합니다. 역계약·수량 미상·초과·전량 청산은 추정하지 않습니다. 취소하려면 X를 누르고 주문 ID·방향·잔량·가격을 확인하세요. 내용이 달라지면 다시 검토하고, 접수 여부가 불명확하면 같은 요청 ID를 유지합니다.
 
 #### 운영자 자신의 보유분
 
 운영자는 같은 계좌에서 자기 몫의 포지션을 예약 owner `manual` 아래에 둘 수 있다
 ([운영자 제어](operator-controls.md) 참조). 그러면 계좌가 들고 있어야 할
 수량은 `Σ strategies + manual`이고, 그 나머지만 진입을 보류하고 불일치 알림을 일으키는
-설명되지 않는 차이가 된다. portfolio 전략의 계좌 확인과 펀딩 귀속도 같은 정의를 쓴다. 수동
+설명되지 않는 차이가 된다. portfolio 전략의 계좌 확인과 펀딩 귀속도 같은 정의를 쓴다.
+
+수동
 보유분은 그 owner 이름으로 낸 주문, 계좌 주문 이력이 Ohlryn 밖(거래소 앱이나 API)에서 낸 것으로
 보여 주는 체결 -- 거래소가 스스로 낸 강제청산·자동 디레버리징·정산은 제외 -- , 운영자가
 명시적으로 등록한 차이로 생긴다. 어떤 전략에게도 넘기지 않는다. 수동 보유분의 청산 단계, 손절
@@ -655,7 +649,9 @@ position side가 없다.
 `custom_stop_loss`와 `custom_take_profit`은 포지션이 열려 있는 동안 봉마다 한 번,
 update 컨텍스트와 새 봉의 시가로 묻는다 — 백테스트가 묻는 방식 그대로다. 봉 마감
 사이에는 마지막으로 답한 수준을 가격 스트림과 대조할 뿐, 가격 때문에 콜백을 다시
-부르지 않는다. 백테스트와 다른 것은 그 답을 **어디서 강제하는가**뿐이다. 백테스트는 자기 거래소 규칙이 없어 어느 쪽이든 해석한 가격에
+부르지 않는다.
+
+백테스트와 다른 것은 그 답을 **어디서 강제하는가**뿐이다. 백테스트는 자기 거래소 규칙이 없어 어느 쪽이든 해석한 가격에
 체결한다. 다만 각각이 **언제** 발동할 수 있는지는 따르며, 표 아래에 적었다. 각각
 자기 `placement`를 갖는다. 프로세스보다 오래 살아야 하는 stop과
 그럴 필요 없는 target은 다른 결정이기 때문이다.
@@ -672,7 +668,9 @@ target은 엔진이 `local`처럼 감시한다. 전략마다 어느 쪽인지는
 
 전략의 `calendar` 밖에서는 보유 포지션에 대해 아무것도 판정하지 않는다. 로컬로
 감시하는 stop·target, 청산 신호, 증감, 그리드 사다리 모두 멈춘다. session이
-닫힌 동안 뚫린 stop은 session이 열릴 때 처리한다. 거래소에 걸어 둔
+닫힌 동안 뚫린 stop은 session이 열릴 때 처리한다.
+
+거래소에 걸어 둔
 주문은 거래소가 그대로 체결하므로, `venue` stop은 닫힌 session 동안에도
 포지션을 보호한다. 대신 전략이 거래하지 않는 시간의 움직임에 발동할 수 있다.
 백테스트도 같은 규칙을 따른다. 로컬로만 감시하는 전략은 calendar 밖의 candle을
@@ -754,7 +752,9 @@ checkpoint를 잃은 프로세스가 남겼거나 손으로 건 것은 startup�
 parameter schedule은 백테스트와 같은 builder로 해석한다. 봉 마감마다 그 시점을
 덮는 구간을 적용하며, 선언 구간이 끝난 뒤에는 base 값으로 돌아가지 않고 마지막으로
 시작한 구간 값을 유지한다. scheduled key는 전략이 runtime-only라고 선언하지
-않으면 분석을 다시 수행한다. `custom_leverage`는 schedule할 수 없다. 주문 활성
+않으면 분석을 다시 수행한다.
+
+`custom_leverage`는 schedule할 수 없다. 주문 활성
 실행은 첫 판단 전에 계좌 leverage를 한 번 적용하므로 이후 sizing leverage가
 움직이면 계좌 상태와 전략 산술이 갈리기 때문이다.
 
@@ -779,7 +779,9 @@ process lifecycle과 시장 상태는 여기 없다. 예전에는 `observation.j
 `monitor.json`으로 썼고, 그것은 자기 것이 아닌 runtime을 다른 프로세스가 지켜보라고
 있었다. 이제 그런 프로세스는 없고 — 관측 API는 run 안에서 서빙된다 — 멀리서 읽는
 리더는 그 거리를 두 번 치렀다. 한 번은 쓰는 쪽에서, 또 한 번은 run이 밑에서
-움직이지 않았음을 증명할 수 없을 때 거절하는 쪽에서. API는 대신 run 자신의 상태를
+움직이지 않았음을 증명할 수 없을 때 거절하는 쪽에서.
+
+API는 대신 run 자신의 상태를
 받는다 — recorder가 쥐고 있는 문서와 coordinator 자신의 주문 snapshot이다. 둘 다
 마지막 task만큼 신선하고 따라잡힐 대상이 아니므로, `runtime-updating`이라는 답은 이제
 존재하지 않는다. 프로세스보다 오래 살아야 하는 것 — 수익률을 재는 계좌 baseline은
@@ -788,7 +790,9 @@ process lifecycle과 시장 상태는 여기 없다. 예전에는 `observation.j
 각 거래는 진입할 때의 계정도 함께 기록한다. 전략 weight를 곱하기 전 계정의 실현 자본
 (`entry_account_capital`, 지갑 잔고), 그때 계정 전체의 미실현 손익, 그 전략의
 `capital_weight`다. 콘솔은 비율을 저장하지 않고, 물을 때 이 값으로 거래의 리스크를
-계산한다. 초기 손절이 그 실현 자본(`risk_pct`) 또는 equity(`risk_pct_equity`)에서
+계산한다.
+
+초기 손절이 그 실현 자본(`risk_pct`) 또는 equity(`risk_pct_equity`)에서
 차지했을 비율이다. 백테스트도 거래에 같은 세 값을 기록한다. 미실현 값은 run이 이미 하는
 계정 읽기에서 가져오므로 최대 한 번의 읽기만큼 지난 값일 수 있다. `trades.db`는 run이
 열 때 스키마에 추가된 컬럼을 덧붙이므로, 오래된 장부도 따로 마이그레이션할 필요가 없다.
@@ -845,7 +849,9 @@ notifications = "none"
 
 전략 경로는 `repository`를, environment 경로는 manifest를 기준으로 해석한다.
 Environment 파일은 `EXCHANGE`(`binance` 또는 `bybit`)로 거래소를 선언하며, 이
-값이 자격증명 환경변수 이름, 거래소, candidate 검증 데이터를 정한다. 로컬 봇은 `server = "local"`을 반드시 쓰고, 원격 봇은 선언한 서버를
+값이 자격증명 환경변수 이름, 거래소, candidate 검증 데이터를 정한다.
+
+로컬 봇은 `server = "local"`을 반드시 쓰고, 원격 봇은 선언한 서버를
 이름 붙인다. Monitor host와 허용 browser origin은 공통이다. 각 봇은 port를
 정하며 Basic 인증은 environment 파일의 `WEB_USERNAME`과 `WEB_PASSWORD`를
 항상 읽는다.
@@ -955,7 +961,9 @@ candidate가 아직 활성인지 확인한다. 환경 파일과 unit만 다시 �
 이미 만든 백테스트 실행 디렉터리다. 조립 시 manifest의 엔진 version 문자열과
 전략 source digest를 대조한다. resolved `spec` object가 있으면 strategy params,
 종목별 params, inline schedule, 고정 historical instruments, timeframe, 보조 봉·이력 예산·event timing, calendar도
-비교한다. 이 검사 항목이 다르면 시작을 거부한다. selector-only 전략은 비교할 고정 목록이
+비교한다.
+
+이 검사 항목이 다르면 시작을 거부한다. selector-only 전략은 비교할 고정 목록이
 없으므로 selector의 membership 정책(historical 종목을 정하지 않는 `refresh_interval_seconds`를
 뺀 모든 필드)을 대신 비교한다. 따라서 고정 목록 run은 selector-only 문서를 검증하지 못하고,
 그 반대도 마찬가지다.
@@ -963,23 +971,17 @@ candidate가 아직 활성인지 확인한다. 환경 파일과 unit만 다시 �
 계산한 fingerprint component를 **전부 대조하는 것은 아니다.** margin과
 live 갱신 주기·order-policy 선언은 저장된 run과 비교하지 않으며, 계산한 semantic
 aggregate도 저장 aggregate와 대조하지 않는다. resolved `spec` object가 없는
-manifest는 거부하므로 봇 문서를 다시 backtest해야 한다. 현재 backtest artifact를
+manifest는 거부하므로 봇 문서를 다시 backtest해야 한다.
+
+현재 backtest artifact를
 사용하고 나머지 입력은 명시적으로 검토해야 한다. `live doctor`가 fingerprint를
 계산했다는 사실은 모든 component를 대조했다는 증거가 아니다.
 
-**모든** 전략이다. 하나가 검증됐다는 이유로 셋을 거래하는 프로세스는 검증되지
-않은 둘을 거래하는 것이다.
+**모든 전략**을 확인하세요. 전체 검증에는 실행 결과, 엔진 빌드 기록(build receipt), 검증 기록이 필요합니다.
 
-여전히 증명하지 못하는 것은 그 실행이 좋았다고 누가 말했는가다.
-완전한 preflight라면 입력 셋을 묶을 것이다 —
-run artifact, 엔진 build receipt, verification receipt. 배포된 candidate는 그
-체인의 일부를 갖는다. 원래 run manifest 옆에 봉인된 `candidate.json`이 같은 엔진·
-전략 소스·문서·의존성 lock과 대상의 설치·import receipt로 그 실행을 이 대상에
-묶는다. 대상의 의존성 조합에서 전체 백테스트를 했다고 증명하지는 않는다. 그 증거가
-없는 legacy 실행에는 이것도 없으므로, 거기서 `verified_run`은 「운영자가 자기가
-검증한 실행을 가리켰다」는 뜻이고 receipt 체인이 말해 주는 것이 아니다. 실행을
-계좌에 묶는 것도 없다. `live doctor`가 두 목록을 모두 찍으므로, 무엇이
-확인됐는지 가정하지 말고 읽어라.
+봉인된 `candidate.json`과 원본 run manifest는 대상의 엔진·전략 소스·문서·의존성 lock과 설치·import 영수증을 실행에 연결한다.
+대상 의존성으로 전체 백테스트를 했는지, 운영자의 검증이 타당했는지, 실행과 계좌가 일치하는지는 증명하지 않는다. 영수증 없는 기존 `verified_run`은
+운영자의 선택이다. `live doctor`가 출력하는 두 목록에서 확인 범위를 본다.
 
 !!! warning "거래소가 제공한다면 testnet에서 리허설하라"
 
@@ -1020,6 +1022,7 @@ venue가 `credentials` 대신 `paper`를 적으면 검증된 전략을 계좌 �
 실제 시장에서 돌린다. `runtime.orders: "enabled"`가 주문을 보내고, 주문은 paper
 계좌로 간다. 봉·가격·종목 규칙·정산된 펀딩비는 모두 거래소 공개 엔드포인트에서 읽은
 거래소 자신의 값이고, 주문은 프로세스가 다른 상태 옆에 두는 장부에서 체결된다.
+
 그 사이의 driver·runner·coordinator·`trades.db` 전략별 원장·거래소 SL/TP·안전
 래치·모니터 API·콘솔·텔레그램은 자금이 걸린 실행과 같은 코드를 탄다. 차이는 실행이
 건네받는 venue 객체 하나에 갇혀 있기 때문이다.
@@ -1045,7 +1048,9 @@ venue가 `credentials` 대신 `paper`를 적으면 검증된 전략을 계좌 �
 paper 문서가 적으면 안 되는 것은 무시하지 않고 거부한다. `venue.testnet`(리허설
 시장은 다른 시장이다)과 `runtime.orders: "disabled"`(paper 계좌는 주문을 보내는
 실행이 거래한다)다. 함께 적는 `venue.credentials`에는 커넥터가 선언한
-`MARKET_DATA_CREDENTIALS`, 즉 그 거래소 시세를 읽는 데 필요한 키만 적는다. 시세가
+`MARKET_DATA_CREDENTIALS`, 즉 그 거래소 시세를 읽는 데 필요한 키만 적는다.
+
+시세가
 공개인 Binance·Bybit는 없고, 모든 시세에 서명하는 KIS는 앱 키와 앱 시크릿이다.
 계좌번호나 주문에 서명하는 키처럼 그 밖의 키는 조립 단계에서 거부한다. 자금 계좌
 문서로 오인되면 안 되는 문서가 바로 그것과 가장 닮은 문서이기 때문이다. `{}`는 모든
@@ -1053,7 +1058,9 @@ paper 문서가 적으면 안 되는 것은 무시하지 않고 거부한다. `v
 
 **같은 관문을 통과한다.** paper도 모든 전략이 `verified_run`과 일치해야 한다.
 받는 것은 계좌를 여는 권한과 다른 타입의 paper 권한이고, 그것으로 바꿀 수 있는
-것은 paper 장부뿐이다. `live doctor`는 거래소 시세를 읽는 키 외에는 내보내지 않아도 통과하며
+것은 paper 장부뿐이다.
+
+`live doctor`는 거래소 시세를 읽는 키 외에는 내보내지 않아도 통과하며
 `orders: paper`, 장부 경로, 체결에 쓰는 수수료와 슬리피지를 출력한다. runtime의
 safety state는 다른 실행처럼 초기화하라(아래 절). 새 `trades.db`는 paper에서도
 `entry-halted`로 시작한다.
@@ -1141,7 +1148,9 @@ verified-run이 만든 구조적 capability를 좁힐 수만 있다. 닫힌 capa
 래치는 runtime 원장 안의 한 행이다. 운영자 인박스와, 래치가 막는 주문이 같은
 파일에 있다. 유효한 상태는 schema version, 단조 증가 revision, `running` 또는
 `entry-halted`, current incident id, 발생 시각, trigger, source, public-safe
-reason을 담는다. `entry-halted`는 restart 뒤에도 남고 첫 strategy decision 전에
+reason을 담는다.
+
+`entry-halted`는 restart 뒤에도 남고 첫 strategy decision 전에
 적용된다. missing·unreadable·corrupt 상태는 모두 효과상
 `entry-halted`이며, 어느 것도 조용히 `running`으로 복구하지 않는다.
 
@@ -1177,27 +1186,19 @@ ohlryn live safety re-arm --config bot.jsonc --incident-id <current-incident-id>
 않는다. 손상 artifact를 보존·진단한 뒤 의도적으로 격리하면 `status`가 다시
 `uninitialized`를 보고하고 위 초기화 명령을 쓸 수 있다.
 
-entry-halted 중에도 process, 전략 판단, account/order/fill reconciliation과
-observation은 계속된다. `CancelOrder`, 전략의 logical `DECREASE`, protective submit도
-계속된다. strategy-risk `INCREASE`인 `SubmitOrder`만 억제된다. latch가 닫히는 순간 —
-run 안의 자동 trip이든, 실행 중인 봇의 API를 거친 운영자의 `safety halt`든 — 과 매
-시작 시 한 번, runner는 Ohlryn coordinator가 소유한 non-terminal·logical-increase
-주문만 취소하는 방향으로
-수렴한다. venue `reduceOnly`는 safety 분류가 아니다. primary strategy decrease는
-one-way 일반 signed order로 남고, 명시적인 account-level protector만 그 wire flag를
-설정한다. external/manual 주문이나 position은 adopt·cancel·
-flatten하지 않는다. 노출 admission과 halt/re-arm은 같은 process-safe lock으로
-직렬화한다. halt가 lock을 먼저 얻으면 뒤의 venue submit은 시작하지 않는다. submit이
-먼저 얻으면 해당 venue call이 반환될 때까지 halt는 성공을 보고하지 않는다. 이 주문은
-이미 in-flight였으므로 막았다고 주장할 수 없다. ACK 뒤 Ohlryn-owned로 관측되면 다음
-safety refresh에서 취소하며, 그 전에 venue가 체결할 수 있는 race는 남는다.
+`entry-halted`는 전략 위험을 늘리는 `SubmitOrder`(`INCREASE`)만 막습니다.
 
-`ohlryn live safety halt`와 `re-arm`은 실행 중인 봇이 있으면 그 봇을 거친다. 봇은 자기 API가
-어디서 답하는지를 runtime 상태 옆 `api.json`에 적어 두고, 이 명령에는 API와 같은 운영자
-자격증명(`WEB_USERNAME`, `WEB_PASSWORD`가 기본)이 필요하다. 봇이 없으면 전처럼 ledger를 직접
-쓰고 다음 시작이 수렴한다. `halt`는 봇에 닿지 못해도(자격증명 없음, API 응답 없음·거절) ledger를
-직접 쓰고 그 사실을 알리며, 실행 중인 봇은 다음 내부 점검(30초 안)에서 수렴한다. `re-arm`은
-노출을 다시 여는 명령이라 그렇게 대체하지 않고 실패로 끝난다.
+- 전략 판단, 계좌·주문·체결 대조, 관측, `CancelOrder`, `DECREASE`와 보호 주문은 계속됩니다.
+- 중단 즉시, 그리고 매 시작 시 Ohlryn이 관리하는 미완료 증가 주문만 취소합니다. 외부 주문과 포지션은 건드리지 않습니다. 분류는 전략의 위험 변화가 기준입니다. 단방향 전략 축소는 일반 주문이며 계좌 보호 주문에만 `reduceOnly`를 설정합니다.
+- 중단과 제출은 같은 잠금을 씁니다. 중단이 먼저면 제출할 수 없습니다. 제출이 먼저면 거래소 응답까지 기다리고 다음 확인 때 취소합니다. **이미 전송한 주문은 취소 전에 체결될 수 있습니다.**
+
+실행 중인 봇은 `api.json`에 API 주소를 기록합니다. `ohlryn live safety halt`와 `re-arm`은 운영자 인증(기본 `WEB_USERNAME`, `WEB_PASSWORD`)을 사용합니다.
+
+| 봇 상태 | `halt` | `re-arm` |
+| --- | --- | --- |
+| 실행 중 | 봇 API로 중단 | 봇 API로 재개 |
+| 실행 중이나 인증·연결·요청 실패 | 원장에 직접 기록하고 알립니다. 30초 안에 반영합니다. | 실패. 원장에 직접 쓰지 않습니다. |
+| 종료 | 원장에 기록하고 다음 시작에 반영 | 원장에 기록하고 다음 시작에 반영 |
 
 자동 trip은 양의 threshold를 명시했을 때만 존재한다.
 
@@ -1256,7 +1257,9 @@ consumer는 이 release와 함께 갱신해야 하며 검증된 example이 compa
 runtime SQLite는 이제 idempotent `cost_ledger`, durable commission job,
 funding cursor/status를 보관한다. terminal managed fill과 commission intent는 같은
 transaction에 commit되며 주문·전략 경로는 뒤따르는 REST 조회를 기다리지 않는다.
-stream fee는 비교용 provisional evidence다. 확정 0 commission을 포함해
+stream fee는 비교용 provisional evidence다.
+
+확정 0 commission을 포함해
 `Trade.fees`, `funding_fee`, order별 fee를 다시 만드는 정본은 거래소
 execution/income ledger뿐이다.
 정산 자산이 아닌 asset으로 부과된 commission은 durable evidence로 보존하지만 다른
@@ -1265,19 +1268,16 @@ execution/income ledger뿐이다.
 Commission은 이 runtime의 Ohlryn order가 소유한 venue order id와 일치할 때만
 귀속한다. Funding은 window마다 account-wide로 한 번 수집하고, settlement를 포함하는
 Ohlryn trade가 정확히 하나이며 settlement 전후 durable account snapshot의 external
-residual이 모두 0이고 각각 settlement에서 5분 이내일 때만 투영한다. 나머지는
+residual이 모두 0이고 각각 settlement에서 5분 이내일 때만 투영한다.
+
+나머지는
 `unmatched` 또는 `orphan`으로 남기며
 비례·모델 배분하지 않는다. runtime directory는 배포 정책상 한 계좌에 묶이므로 다른
 계좌에 그 DB를 재사용하지 않는다.
 
-비용 수집은 low priority다. 이미 wire에 올라간 비용 요청도 주문·계좌 복구의
-admission을 막지 않는다. Commission은 bounded concurrency·timeout·exponential
-backoff·jitter를 쓴다. Funding은 account-wide 요청 하나를 우선하고 interval당 한
-번만 실행하며 rate-limit 거부 뒤 최소 15분 defer한다. per-pair fan-out은
-account-wide method가 없는 connector에서만 쓴다. observation의 `evidence.costs`는
-`pending`, `failed`, `unavailable`, `unmatched`, `orphan`, `last_success_at`을
-보여 준다. trade의 `actual_fee`는 모든 known owned order가 성공한 뒤에만
-available이고 pending·failed·history-unavailable은 reason이 있는 unknown이다.
+비용 조회보다 주문과 계좌 복구가 우선입니다. 수수료 조회는 동시 요청과 시간을 제한하고 재시도 간격을 늘립니다. 펀딩은 주기마다 계좌 전체를 한 번 조회하며 미지원 시에만 종목별로 조회합니다. 요청 한도를 넘으면 최소 15분 뒤 재시도합니다.
+
+`evidence.costs`에서 `pending`, `failed`, `unavailable`, `unmatched`, `orphan`, `last_success_at`을 확인하세요. 모든 관련 주문을 확인해야 `actual_fee`가 확정됩니다. 대기·실패·이력 누락은 사유와 함께 미확인으로 표시합니다.
 
 과거 보정은 offline이며 기본이 dry-run이다.
 
@@ -1291,7 +1291,9 @@ available이고 pending·failed·history-unavailable은 reason이 있는 unknown
 
 script는 같은 `live.lock`을 잡으므로 live runtime과 경쟁하면 거부된다. 기본 1.5초
 request pacing으로 window pagination한다. `--apply`는 writable store를 열기 전에
-timestamp SQLite backup을 만들고 같은 ledger/projection 경로를 쓴다. 현재 공식
+timestamp SQLite backup을 만들고 같은 ledger/projection 경로를 쓴다.
+
+현재 공식
 retention은 Binance USD-M income/user trade 최근 3개월, Bybit V5 execution/transaction
 log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unavailable로 보고한다.
 
@@ -1419,6 +1421,7 @@ log 2년으로 다루며, 그보다 오래된 range는 추정하지 않고 unava
 기동 성공·실패, ERROR 로그, 종료, LIMIT 배치, 첫 진입, 추가/부분 축소 체결,
 최종 청산을 알림으로 보낸다. cross-sectional 리밸런싱 결과는 목표마다 요약 하나로
 보내고, 수수료가 확인되면 후속 메시지를 보낸다.
+
 설정을 생략하면 log-only이며 기존 `runtime.plugins.notifier`도 유지한다.
 두 방식을 동시에 지정하면 거부한다. token/chat 환경값이 없으면 log-only다.
 `live doctor`는 외부 연결이나 비밀값 노출 없이 provider 이름만 보여 준다.

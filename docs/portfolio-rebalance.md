@@ -1,3 +1,9 @@
+---
+title: "Rebalancing"
+section: "Engine behavior"
+purpose: "Find the callbacks that adjust multiple instruments together."
+---
+
 # Portfolio targets
 
 `IStrategy.portfolio_rebalance_enable = True` opts into a portfolio transaction
@@ -10,7 +16,9 @@ The request identifies a closed signal bar, code/config revision, data fingerpri
 and data-through time, required long/short counts, and a relative size deadband.
 Return `None` before the first eligible signal. Weights must be positive, sum to
 one, cover exactly those counts, and name distinct analyzed instruments. Publish
-the entire universe before computing this request. Include every effective
+the entire universe before computing this request.
+
+Include every effective
 strategy parameter and every ranking input in the identity; do not include data
 after the signal bar. The engine also includes capital allocation and the instrument
 universe in the revision. Set optional `next_rebalance_at` to the next cycle boundary
@@ -19,11 +27,14 @@ when a cycle must remain fixed even if its schedule changes.
 Candle strategies can return `candle_portfolio_request(self, current_time,
 instrument_ids, ...)` from their existing request callback. Declare `signal_at`,
 `data_through`, `next_rebalance_at`, `history_bars`, `min_history_bars`, the slot
-counts and deadband. The helper owns source/public-parameter identity, numeric
+counts and deadband.
+
+The helper owns source/public-parameter identity, numeric
 candle normalization and request caching; strategies still own their ranking and
 must declare a window covering every ranking input. History lengths are positive
 integers. Successful admission enables reuse until the next boundary; failed
 admission retries the data, and a fresh strategy instance validates it on restart.
+
 Automatic parameter identity covers class-declared `str`, `bool`, `int`, `float`,
 `list` and `dict` defaults and their current instance values. Strategies with
 instance-only settings or other default types must provide their own complete
@@ -35,6 +46,7 @@ The same request restores the saved weights without calling `portfolio_weights`.
 A changed request for the same signal, or before the saved `next_rebalance_at`,
 is rejected without replacing the target. Validate code, configuration, universe
 and closed signal data again on restart. A later cycle can admit a new target.
+
 The strategy's `portfolio_snapshot` exposes the bound target to its callbacks. Independent signal
 entries/exits, `rank_candidates`, `custom_exit`, and `adjust_trade_position` do not
 drive execution in this mode; the portfolio owns their diff. Stop loss, take
@@ -51,7 +63,9 @@ not authorize an operator order; manual entry uses the existing explicit control
 The same predicate bounds how long a target is tried. On a venue quoted in limits
 (below), a target left unfinished at a session's end is carried to the next
 session only while the strategy would still start it; carried into a session
-where it is no longer due, it stops. A start window that passes with no cycle of
+where it is no longer due, it stops.
+
+A start window that passes with no cycle of
 its target started -- no target could be prepared (missing candles or reference
 data), the start failed, the run stopped partway -- sends one `리밸런싱 건너뜀`
 notification with the last reason seen. So does a target first met outside its
@@ -67,6 +81,7 @@ Both engines obtain portfolio budgets through the existing
 `get_capital(strategy_id, include_unrealized=...)` path used by strategy callbacks.
 `strategy_params.capital_basis` selects `account_equity` (wallet plus all owners'
 unrealized PnL, weighted once) or `realized` (wallet, weighted once).
+
 `PortfolioStrategy` keeps `account_equity` as its default; a strategy declaring
 `realized` retains that default. Live refreshes the executor from the same fresh
 wallet/PnL observation used for margin preflight. Budget and basis freeze for
@@ -78,6 +93,7 @@ pending orders settle, if fresh free funds cannot cover the remaining target
 at the ladder ceiling, scale the remaining buys uniformly and round down to
 venue lots. Preserve already filled holdings and the captured budget; never
 sell holdings for this adjustment or grow the target again when funds recover.
+
 If a scaled opening falls below its minimum, omit that opening. If fresh funds
 cover none of the remaining orders, keep the plan `INCOMPLETE` for a retry. Market orders and opposing-owner net-margin plans
 retain their existing funding rules.
@@ -85,6 +101,7 @@ retain their existing funding rules.
 For example, with USD 672.36 free and RWM at 14.255, a saved 47-share target
 costs 673.3314 at the 50 bps ceiling rounded to four decimals. It is reduced to
 46 shares and execution continues, even though the first quote could fund 47.
+
 The reduced quantities and `funding_adjustment` (time, free funds, previous
 required cost and before/after quantities) are checkpointed before any new
 order is returned. A restart keeps that target without repeating filled closes
@@ -94,7 +111,9 @@ phase after a withdrawn quote, including targets saved by an older engine.
 Same-direction ownership keeps uniform margin scaling. With opposing virtual
 owners, preflight instead proves that the full target's CLOSE, REDUCE, OPEN and
 INCREASE phases can be funded using the actual account net position. It never
-credits a fraction of offset virtual holdings as released collateral. A logical
+credits a fraction of offset virtual holdings as released collateral.
+
+A logical
 close or reduction can create a new net short/long and require margin; an entry
 can reduce net risk or cross zero and grow it again. Insufficient margin stops
 the rebalance before its first order. Unknown/nonlinear current-margin evidence
@@ -106,7 +125,9 @@ protective, cancel-requested and uncertain orders. Pending buys and sells are
 considered independently, covering any partial-fill order; reflected reservations
 are not subtracted twice. A later phase may spend a prior phase's observed
 release, while orders in the same phase cannot depend on another slot filling
-first. Quantity precision and minimums are checked before the first rebalance
+first.
+
+Quantity precision and minimums are checked before the first rebalance
 order, and every send rechecks current account/ownership evidence. Fees, price
 moves or an uncertain outcome can still leave the frozen target incomplete.
 A protective exit can interrupt an inadmissible rebalance. Backtests retain their
@@ -116,10 +137,14 @@ Portfolio quantities use `IExchange.round_amount_down`: whole venue lot steps
 at or below each slot's allocated amount, never nearest rounding that can grow
 exposure. Binance and Bybit also floor ordinary `round_amount` and actual order
 submissions (entry, add, partial reduce, and protection); price tick rounding is
-unchanged. Quantity overrides through order `params` are rejected. A zero floor or one below
+unchanged.
+
+Quantity overrides through order `params` are rejected. A zero floor or one below
 minimum quantity/minimum notional is skipped or locally rejected, never
 raised to the minimum. Full closes retain the held-quantity cap and the existing
-reduce-only policy. For market orders without a price, notional validation still
+reduce-only policy.
+
+For market orders without a price, notional validation still
 depends on the caller's price/preflight or the venue's rejection. Minimum quantity
 and notional checks apply after rounding down. Unsupported downward normalization
 and invalid inputs still fail preflight.
@@ -127,12 +152,16 @@ and invalid inputs still fail preflight.
 Market and limit orders share the same minimum-order rule. Skip an undersized
 opening and leave its allocation in cash. Keep a same-side holding unchanged
 when its whole target is below minimum. Execute valid exits even when no
-openings are possible. If a holding cannot close, keep it and do not open
+openings are possible.
+
+If a holding cannot close, keep it and do not open
 the opposite side. Its margin stays locked and its marked value still counts
 toward the strategy budget. This also applies to a same-side holding retained
 because the whole target is too small. Keep skipped weights in the cash
 projection. Scale the remaining slots down together if needed
-to fit available funds and the remaining budget. No slot receives another
+to fit available funds and the remaining budget.
+
+No slot receives another
 slot's unused allocation. This can leave
 long and short exposure unequal. The checkpoint records `skipped_minimum` by
 instrument with `null` for cash, `1` for a retained long or `-1` for a retained
@@ -142,22 +171,29 @@ target rechecks the minimums.
 The live driver, the Python backtest and the Rust backtest size a new target
 with one calculation (`ohlryn.strategy.rebalance.size_target`, mirrored in
 `crates/ohlryn-engine/src/rebalance.rs`): budget, slot quantities, lot floors,
-minimums, kept holdings and the funding scale above. Each path reads its own
+minimums, kept holdings and the funding scale above.
+
+Each path reads its own
 account and passes free funds, released margin and cost rates as inputs, and
 `tests/fixtures/portfolio-sizing.json` holds cases both languages must
 reproduce exactly. The fee rate is one of those inputs: the backtests pass their
 commission and slippage, live passes no fee and sizes at the price (at market)
-or the ladder's ceiling limit. A held slot counts toward its target at its
+or the ladder's ceiling limit.
+
+A held slot counts toward its target at its
 current mark, and a reduction releases its share of the holding's margin net of
 costs. Openings and increases go out in target slot order. When the money runs
 short while they are sent, the earlier slot is filled first and a later one is
 cut to what is left, or skipped under its minimum
 (`headroom_quantity`); no slot is sent more than its own target.
+
 Slot arithmetic and resize differences use decimal quantities before normalization;
 normalized slot costs and their total must fit the captured allocation and budget.
 Live execution no longer uses the relative size deadband: every tradable increase
 or reduction is attempted. Only residuals that cannot form a valid lot/minimum
-quantity/minimum-notional order are dust. The same rule applies to final
+quantity/minimum-notional order are dust.
+
+The same rule applies to final
 reconciliation and completed-target restart. `dust` in the transaction checkpoint
 records each residual's direction, quantity, notional and fraction of captured
 account equity. A missing or wrong-side slot is never dust. A completed
@@ -166,7 +202,9 @@ rebalance can include skipped instruments.
 Held quantities use decimal reconstruction when either the binary or decimal
 fill total exactly matches the ledger. Legacy differences within four adjacent
 float spacings (ULPs) retain the recorded current quantity; genuinely incomplete
-fill history still fails closed. New partial-fill increments are stored separately,
+fill history still fails closed.
+
+New partial-fill increments are stored separately,
 including fills of the same order. Venue fill aggregation, net strategy quantities
 and external residuals use decimal arithmetic. Positions without opening-fill
 evidence retain their recorded quantity.
@@ -175,10 +213,12 @@ evidence retain their recorded quantity.
 attributable margin that a close releases. Binance publishes it for cross
 positions from `positionInitialMargin`, separately from the entry-cost
 `initial_margin`; isolated/unknown collateral is not claimed as linear credit.
+
 Only this strategy's same-direction quantity share is credited. Opposing ledger
 owners on one net position are refused. Existing unknown connectors keep the
 conservative entry-cost estimate. Unrealized PnL already in equity/free is never
 added again. Other positions and order reservations remain unavailable.
+
 After CLOSE and REDUCE, SYNC rechecks fresh positions and balance and requires
 funding for the entire remaining tradable target before the first OPEN. Every
 subsequent order also checks fresh free margin. Unexpected fees, slippage, price
@@ -197,7 +237,9 @@ fresh venue position/balance agreement. Close/reduce phases finish before any
 new exposure, including a reversal of the same instrument. Reservations cover
 all owners' pending exposure as well as the strategy's unsent plan. Venue-used
 margin is compared with explicit current releasable position margin, never entry
-cost. When current position margin is unknown, a saved phase observation credits
+cost.
+
+When current position margin is unknown, a saved phase observation credits
 new used-margin growth only across unchanged position/price fingerprints. Confirmed
 credits are retained per pending identity across other normal fills and reduced on
 reservation release; a position/price change cannot create new credit. Unknown
@@ -208,6 +250,7 @@ unsent/submitting/accepted/filled/failure evidence and per-order reserved margin
 before transport. Partial dispatch resumes saved unsent identities only.
 An ambiguous identity is retained and reconciled through the coordinator;
 absence from its retired book requires durable fill evidence, never a new ID.
+
 The old single-pending v1 state is migrated atomically with a `MIGRATED_V2` fence
 in `portfolio.execution.v1:{strategy_id}`. Older engines reject that phase;
 downgrading requires an explicit migration, not loading stale v1 state.
@@ -218,13 +261,17 @@ A round -- one target identity -- keeps its start in its checkpoint and in
 `portfolio.result:{strategy_id}:{target_id}`. `slots` holds, for every
 instrument the target names or the strategy held, the signed holding at the
 start (`held`), the sizing price (`price`), `leverage`, and the first sized
-quantity (`sized`, `0` for a slot left in cash). It is written once, before
+quantity (`sized`, `0` for a slot left in cash).
+
+It is written once, before
 the first order, and is not changed by fills, restarts or later resizes.
 `adjustments` names why a frozen target quantity differs from `sized`:
 `below_minimum` (left in cash at the start), `kept_below_minimum` (a holding
 kept because its trade is under the minimum), `below_minimum_at_open` (a price
 move put an unopened slot under its minimum) and `funding_shortfall` (cut or
-dropped to fresh funds). Orders, fills and recovery are unchanged; together
+dropped to fresh funds).
+
+Orders, fills and recovery are unchanged; together
 with the existing `orders`, `amounts` and ledger fills these let a round be
 reconciled from target to holding outside the engine. A split restates the
 instrument's `slots` row into the new units and marks it `restated`; the
@@ -234,7 +281,9 @@ have neither key and restore as before.
 Successful fill/terminal projection queues a coalesced portfolio-only wakeup.
 The owning runner consumes it after coordinator locks release, rechecks admission
 and advances only while state changes. It neither reenters event delivery nor
-reevaluates ordinary/ranking strategies ahead of their candle close. Signals queued
+reevaluates ordinary/ranking strategies ahead of their candle close.
+
+Signals queued
 while storage/transport is awaited belong to the next resume pass, even when the
 current progress token is unchanged; an empty queue clears its wake event. The
 stream reconnection audit and the restart recovery remain the path for missed
@@ -244,73 +293,56 @@ Normal ACK/partial-fill waits remain RUNNING and send no Telegram progress alert
 Confirmed rejections, terminal partial cancellation/expiry, missing slots,
 side/size disagreement and failed reads are INCOMPLETE; diagnosed failures wait
 at least 60 seconds before retry, and the run takes the target up again at that
-moment rather than at the next candle. A venue whose position read has not yet
+moment rather than at the next candle.
+
+A venue whose position read has not yet
 caught up with a fill the ledger already holds is read again every 5 seconds
 while the target is under way, with no alert; a difference still there a minute
 after it was first seen is INCOMPLETE. One found as a new target starts, or on a
-target already complete, is reported at once. Accepted orders keep their identities and
+target already complete, is reported at once.
+
+Accepted orders keep their identities and
 reservations. Confirmed failures release only their remaining reservation; the
 next diff uses actual holdings. Final completion compares instruments, direction,
 normalized quantity and permitted dust, not ACK/submission counts.
 
-How the phase orders are sent is the strategy's declaration, `execution`
-(see [Order execution](#order-execution)): at market by default, or on a ladder of
-limits with `execution = LimitLadder(...)`. A venue that takes no market order
-(`MARKET_ORDERS_SUPPORTED = False`, for example KIS) runs only a strategy that
-declares the ladder; one sent at market is refused by `live doctor` and at start.
-On the ladder every phase order is a limit priced through the current price, on a
-ladder of offsets, `offset_steps_bps` (10, 30 and 50 bps by default): an instrument's first quote in a session is a buy the first
-step above the price or a sell the same below it, with the price tick rounded on
-the side that never carries a fill past that offset (down to buy, up to sell) —
-except on a low price where the offset is less than a tick and would round away,
-which is quoted one tick through the price instead. The offset is measured from
-the price at each quote, not from the session's open, so it bounds a fill against
-the price it was quoted at and not against the open. A cash account checks buying
-power at the order's price and a later quote may be the widest, so target, SYNC
-and increase quantities are sized at the last step's limit rather than at the
-current price. An order held while an earlier one
-was answered has a stale price and a size funded at that price, so it is never
-sent: it is let go, and once the rest has settled the phase is planned again from
-the account and the price then, with whatever was refused or blocked most recently
-last, so an instrument the venue keeps refusing (a halted ticker) cannot hold the
-rest of its phase, a close included. An order's deadline is
-`requote_seconds` (60 by default); one cancelled or expired unfilled at it is
-retired rather than INCOMPLETE, and once the phase's other orders have finished
-what the ledger still lacks is planned again from the price then, one step wider.
-A partial fill stays in the ledger and only the remainder is quoted again. The
-last step is the ceiling: a quote at it that ends unfilled ends the session's
-attempt. Once the phase's other orders have answered, the rebalance is INCOMPLETE
-with what was left (instrument, side, quantity and the last limit) -- the
-`리밸런싱 다음 세션으로 이월` alert -- and waits for the next session's open, where
-the same target is quoted again from the first step, planned from what the account
-then holds. A quote that would still be resting at the session's close goes at the
-ceiling at once and rests only until the close. A venue open around the clock
-(calendar `always_open`) has no close: each UTC date is a session, so a quote
-unfilled at the ceiling waits for the next 00:00 UTC, whatever the hour of the
-market an instrument follows, and is quoted again from the first step then. The
-ladder is read off the checkpoint, so it carries across a restart. A target carried into a session where
-the strategy no longer starts it (`portfolio_rebalance_due`) halts with a final
-INCOMPLETE alert, and is not tried again unasked; one whose last attempt is the
-session that reached the ceiling stops there, rather than being announced as
-carried. A target with nothing left to do -- its last fill booked after the
-close -- completes instead. A rejection is never quoted
-again and follows the confirmed-failure rule above. There is no fallback to a
-market order. An order an operator cancels before its deadline also counts as one
-step.
+Strategy `execution` sets the [order method](#order-execution). Market is the default. Venues such as KIS with `MARKET_ORDERS_SUPPORTED = False` require `execution = LimitLadder(...)` to pass `live doctor` and startup.
+
+**Limit ladder**
+
+| Setting | Behavior |
+| --- | --- |
+| Price | `offset_steps_bps` defaults to 10, 30 and 50 bps. Buy above and sell below the current quote. There is no bound relative to the session open. |
+| Tick size | Round buys down and sells up. Cross by one tick if the offset is smaller. |
+| Cash account | Size targets, SYNC and increases at the last step’s limit. |
+| Timeout | `requote_seconds` defaults to 60 seconds. If less time remains, quote the final limit until close. |
+
+**Unfilled orders**
+
+1. Discard stale quotes held for another order. Once the phase settles, replan with current balances and prices, placing recently rejected or blocked symbols last.
+2. After cancellation or expiry, requote only the remainder one step wider. Early operator cancellation counts as a step. Rejections get no requote. There is no market fallback.
+3. At the cap, report outstanding instruments, sides, quantities and prices as `INCOMPLETE`. Retry the same target from step one next session (00:00 UTC for `always_open`). Restarts resume the checkpointed step.
+4. If `portfolio_rebalance_due` allows no further session, halt with a final `INCOMPLETE` instead of carrying forward. A late fill leaving no work completes the target.
 
 A matching completed target issues no orders on restart. Protective exits,
 risk interruptions and completed-target drift halt the target. Pending owned
 rebalance entries are canceled on a halt; protection/cleanup continues without
 automatic refills. Halt/retry state applies to that target only. A later validated
 cycle can start a different target after existing pending orders finish and fresh
-account admission succeeds, including after restart. Recovery of the halted target
+account admission succeeds, including after restart.
+
+Recovery of the halted target
 itself requires explicit operator investigation; changing checkpoint data by hand is not an automatic recovery procedure.
 Once the cause is understood, the `resume_portfolio` operator command resumes a
 stopped target -- halted, or waiting for the next session -- with no order of its
-own still working. It is planned again from what the strategy holds, its ladder
+own still working.
+
+It is planned again from what the strategy holds, its ladder
 from the first step, and from then on it is carried from session to session until
 it completes, past its start window: the operator asked for it. Pausing the bot
-stops it again, and the next cycle's target replaces it. To enter by hand instead, buy in the venue's own app and book
+stops it again, and the next cycle's target replaces it.
+
+To enter by hand instead, buy in the venue's own app and book
 the difference to the strategy with `adopt_residual` naming its `strategy_id`;
 the next resume or cycle then plans from that holding rather than buying it again
 (see the operator controls guide).
@@ -320,7 +352,9 @@ unfinished symbols. No fixed slot count or investment fraction is engine-wide.
 This initial contract requires one strategy configuration (no pair overrides).
 Live requires the declared execution above and local stop/take-profit placement; resting
 protective orders are refused. Orders still pass through the runner's admission
-and coordinator. A dry run prepares/validates the target but cannot prove fill
+and coordinator.
+
+A dry run prepares/validates the target but cannot prove fill
 completion. Validate the exact production universe, configuration and closed
 data prefix before a separately authorized canary; synthetic parity tests do not
 establish production parity.
@@ -337,6 +371,7 @@ dynamic investment and unequal instrument weights remain ordinary strategy code.
 Weights are positive fractions of **allocated strategy capital**, with direction
 specified separately and leverage retained in execution configuration. Weights plus
 cash sum to one. An 80% investment of a 95% account allocation targets 76% of equity.
+
 `allocate`, `keep`, `cash` and `unavailable(reason)` distinguish replacement,
 preservation, liquidation and failure. Cash-only liquidation does not require an
 entry risk allowance. Optional long/short counts constrain strategies such as the ranking example;
@@ -345,7 +380,9 @@ they are not global constants.
 Schedules include anchored `IntervalSchedule`, calendar `MonthEndSchedule` (with
 timezone) and `DateSchedule`. Scheduling boundaries are distinct from the last
 completed UTC candle boundary. Exchange calendar admission remains separate; month
-end does not silently mean business month end. Off-cycle startup previews the last
+end does not silently mean business month end.
+
+Off-cycle startup previews the last
 decision without opening a new transaction; existing transactions can resume.
 Completed or risk-halted targets are not automatically refilled. This version uses
 cycle preservation, not continuous target tracking.
@@ -355,11 +392,15 @@ are read-only. `PortfolioData(include_holdings=True)` exposes side, amount, entr
 price and stake, frozen as decision inputs before execution. Subsequent fills do not
 invalidate the original decision. `additional_data=((instrument, timeframe), ...)`
 exposes declared auxiliary candles in `context.additional_data` and fingerprints
-them too. The runtime provider must supply these inputs; missing auxiliary data fails
+them too.
+
+The runtime provider must supply these inputs; missing auxiliary data fails
 admission. The interface does not silently acquire undeclared external sources.
 Declared signal inputs -- closed candles of symbols the strategy reads and does
 not trade, from another market's store -- arrive as `context.signal_data`, read as
-of `data_through`. The engine checks every declared symbol before
+of `data_through`.
+
+The engine checks every declared symbol before
 `compute_target` and decides nothing while one lacks its expected session; a
 weight given to a signal input is refused. See
 [Signal inputs](guide/data.md#signal-inputs-deciding-on-data-the-venue-does-not-quote).
@@ -372,10 +413,13 @@ replaceable steps: `rank(scores, long_count=, short_count=)` picks the slots
 (longs from the highest score, shorts from the lowest, equal scores in input
 order), `equal_weights` or `inverse_volatility_weights` allocates them, and
 `volatility_scale(realized, target)` sets the exposure; `staged_target` joins
-them and keeps the rest in cash. Scores, volatility estimates, counts and targets
+them and keeps the rest in cash.
+
+Scores, volatility estimates, counts and targets
 stay the strategy's parameters. A strategy can replace any one step with its own
 function; `staged_target` records each step's output in `diagnostics["stages"]`,
 so two decisions show the first step where they part.
+
 `tests/fixtures/portfolio-target-stages.json` holds a long/short and a long-only
 cash example that both languages must reproduce exactly, with one step replaced
 at a time. `tests/fixtures/portfolio-decision-replay.json` runs the same kinds of
@@ -422,11 +466,15 @@ class Chosen(PortfolioStrategy):
 
 The event-driven backtest fills a ladder the way it fills market orders, because a
 candle has no book: a limit priced through the price takes it at the candle's
-price and the modelled slippage. What the ladder adds is its ceiling. A limit
+price and the modelled slippage. What the ladder adds is its ceiling.
+
+A limit
 never fills past it, so where the modelled slippage is wider than the last step
 none of the cycle's orders fill: the target stays INCOMPLETE, as a live ladder
 unfilled at its ceiling does, and is tried again on the next candle while the
-strategy would still start it. Inside the ceiling the run is the market run. The
+strategy would still start it.
+
+Inside the ceiling the run is the market run. The
 Rust provider runs market orders only and refuses a strategy that declares a
 ladder. The runtime block `runtime.portfolio_limit_orders` that used to set the
 ladder per bot is gone; a bot document that still states it is refused with a
@@ -491,11 +539,15 @@ rounding and existing stake-driven signal strategies are unchanged.
 Those fields are the fixed rule. An instrument may also carry `rule_history`:
 entries of `effective_from`, `observed_at` and the same three constraints, in
 increasing `effective_from` order. Both backtests then size each order by the entry
-in force at its candle. `observed_at` (when the rule was seen) is recorded, but only
+in force at its candle.
+
+`observed_at` (when the rule was seen) is recorded, but only
 `effective_from` decides which entry applies. Before the first entry the rule of the
 time is unknown: the fixed rule stands in, or continuous units when there is none.
 In the run artifact, each portfolio order on such an instrument carries a
-`quantity_rule` with the rule it was sized by. The field is the same from the Python
+`quantity_rule` with the rule it was sized by.
+
+The field is the same from the Python
 and Rust backtests. It holds `source` (`history`, `fixed` or `continuous`), `missing`
 (the history had no entry in force, so another rule stood in), `effective_from`,
 `observed_at` and the three values applied. Without a history, the behaviour and

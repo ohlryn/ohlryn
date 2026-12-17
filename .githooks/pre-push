@@ -3,6 +3,27 @@ set -eu
 refs=$(cat)
 [ -n "$refs" ] || exit 0
 printf '%s\n' "$refs" | python3 scripts/check_public_boundary.py --pre-push "$1"
+# Optimize only a single branch at the checked-out tip. Also inspect the
+# outgoing range so removing code from an existing branch cannot look docs-only.
+docs_push() {
+    [ "$(printf '%s\n' "$refs" | wc -l)" -eq 1 ] || return 1
+    read -r _ head target previous <<EOF
+$refs
+EOF
+    case "$target" in refs/heads/*) ;; *) return 1 ;; esac
+    [ "$head" = "$(git rev-parse HEAD)" ] || return 1
+    base=$(git merge-base "refs/remotes/$1/main" "$head") || return 1
+    sh scripts/docs-only.sh "$base" "$head" || return 1
+    case "$previous" in
+        *[!0]*) sh scripts/docs-only.sh "$previous" "$head" ;;
+    esac
+}
+
+if docs_push "$1"; then
+    unset $(git rev-parse --local-env-vars)
+    uv run --locked --all-extras --group dev --group docs sh scripts/check-docs.sh
+    export SKIP="${SKIP:+$SKIP,}mypy,pytest"
+fi
 unset $(git rev-parse --local-env-vars)
 printf '%s\n' "$refs" | uv run --group dev pre-commit hook-impl \
     --config=.pre-commit-config.yaml --hook-type=pre-push --hook-dir=.githooks -- "$@"
