@@ -1,12 +1,16 @@
+---
+title: "Report calculation"
+section: "Analysis and validation"
+purpose: "Reports are calculated on demand from the saved records."
+---
+
 # Run Artifact Reporting
 
-Ohlryn reports are query-time projections from immutable raw run artifacts.
-They are not canonical run state. A caller can discard and rebuild a report
-whenever the same artifact bytes and report-definition version are available.
+Reports are computed at query time from immutable raw artifacts. The same artifact bytes
+and report-definition version reproduce them.
 
-Artifact schema version `1` is the canonical pre-release raw contract. The
-writer, reader, CLI fixture, and query projection all use that one layout; no
-compatibility reader remains for the earlier draft layout.
+The writer, reader, CLI fixture and projection use pre-release artifact schema `1`.
+Earlier draft layouts are unsupported.
 
 ## Public query path
 
@@ -18,9 +22,8 @@ report = build_generic_summary(model)
 payload = report.canonical_json_bytes()
 ```
 
-Reporting extends along the metric-set axis. `REPORT_DEFINITIONS` is the
-registry of named definitions; `build_generic_summary` is a thin alias for
-building the `generic-summary` one.
+`REPORT_DEFINITIONS` registers named metric sets. `build_generic_summary` builds
+`generic-summary`.
 
 ```python
 from ohlryn.backtest import REPORT_DEFINITIONS, ArtifactReader
@@ -64,7 +67,9 @@ places, and a renderer rounds at the point of display.
 `ArtifactReader` validates the closed content index, canonical paths, dataset
 availability, hashes, row counts, ordering keys, strict JSON resource bounds,
 the embedded spec and its fingerprint, then constructs an immutable
-`CanonicalReportModel`. The earlier flat draft layout fails closed. Artifacts
+`CanonicalReportModel`.
+
+The earlier flat draft layout fails closed. Artifacts
 written before the format versions were dropped carry `schema_version` in the
 manifest and `record_schema_version` on each present dataset; both are accepted
 and not read, and the content fingerprint still covers them as written.
@@ -125,7 +130,9 @@ unchanged; old artifacts are never rewritten.
 Optional `chart_frames` descriptors bind producer-analyzed chart snapshots to the
 same content fingerprint. Each strategy/pair/timeframe descriptor records the
 runtime main/subplot declarations, numeric fields, unavailable reasons, row count,
-canonical `data/chart-<identity-sha256>.parquet` path and SHA-256. Files contain UTC
+canonical `data/chart-<identity-sha256>.parquet` path and SHA-256.
+
+Files contain UTC
 microsecond timestamps and nullable Float64 columns. Values come from the actual
 analyzed frames, including parameter windows and the final held window; the viewer
 aligns exact timestamps with independently verified OHLCV. Historical manifests
@@ -173,7 +180,9 @@ with JSONL record datasets are not read. Reports are never authoritative artifac
 `RunArtifact` carries every dataset but equity as an `ArtifactDataset` value, so
 that distinction is uniform: a run that traded nothing declares a present empty
 trade dataset, which is not the same claim as a producer that never emitted one.
-`trades` must be present because the canonical layout requires it. Equity is
+`trades` must be present because the canonical layout requires it.
+
+Equity is
 always present and never empty, so it is carried as the stream itself, an
 `ArtifactEquityColumns`. The in-memory run summary lives
 on `BacktestRunResult.report`, not on the artifact — it was never a persisted
@@ -188,7 +197,9 @@ A name the reader *does* know may be missing from the index entirely, and reads
 as `unavailable` with the reason `dataset-not-indexed`. Published artifacts are
 immutable, so one written before a stream existed cannot be rewritten to declare
 it — and refusing to read it would make every earlier run unreadable each time
-the vocabulary grows. That absence is distinct from a producer declaring a
+the vocabulary grows.
+
+That absence is distinct from a producer declaring a
 stream unavailable, which is a statement about the run rather than about the
 vocabulary the artifact was written against. A producer writing today declares
 every stream it knows, so `dataset-not-indexed` only ever describes an artifact
@@ -285,7 +296,9 @@ Availability is explicit. A present empty trade dataset produces
 `trade_count = 0`; it is not the same as an unavailable dataset. The same holds
 for the cost ledger and the liquidation stream: `cost_total` and
 `liquidation_count` carry whatever availability their dataset declared,
-including its reason, and are computed only from indexed records. The generic
+including its reason, and are computed only from indexed records.
+
+The generic
 report never infers either value from commission fields embedded in trade
 records, from in-memory summaries, or from configuration declarations. The
 committed example fixture declares both datasets unavailable, so its report still
@@ -355,7 +368,9 @@ The file is written with Zstd level 3, row groups of 65,536, no dictionary,
 `DELTA_BINARY_PACKED` timestamps, `BYTE_STREAM_SPLIT` doubles and no column
 statistics, and its descriptor names `media_type`
 `application/vnd.apache.parquet`. The same stream encodes to the same bytes
-under one pyarrow version; the footer names that version. The reader bounds
+under one pyarrow version; the footer names that version.
+
+The reader bounds
 the file before it reads it -- its size, then the decompressed size its footer
 declares, may not exceed 1 MiB plus 48 bytes per declared row -- then checks the
 SHA-256, row count, exact schema and compression, and finally rebuilds
@@ -364,7 +379,9 @@ SHA-256, row count, exact schema and compression, and finally rebuilds
 `min_equity` is deliberately not held to the non-negative floor `equity` has: the
 worst price inside a candle can put an account below zero before the liquidation
 that resolves it, and refusing that would force a producer to round its own
-breach away. It must not exceed the close mark, because "worst" is the whole
+breach away.
+
+It must not exceed the close mark, because "worst" is the whole
 claim the field makes; a producer that supplies no separate worst mark records it
 equal to `equity`, which is the account's worst value under close-only marking
 rather than a claim about prices between closes. `realized_equity` carries no sign
@@ -382,18 +399,11 @@ The trade projection reads three more optional fields, which together describe
 what one position risked when it opened: `initial_quantity`,
 `initial_entry_price`, and `initial_stop_loss`.
 
-These are deliberately separate from `quantity` and `entry_execution_price`.
-Each of those describes the round trip rather than the opening, but they are not
-a matched pair and their product is not a cost basis: `entry_execution_price` is
-the cost the position was still carrying at close, while what `quantity` counts
-is producer-dependent — the engine reports everything that entered, the ledger
-reports what remained. A report that wants entry notional sums the entry fills
-in the order stream. A position that scales in ends larger and at a different
-carried cost than it opened with; one that partly closes ends smaller while its
-`gross_pnl` still covers the whole exposure. Pricing an opening
-stop against either aggregate measures a risk the position never took — nearly
-double it after an add, and half of it after a partial close, which would then
-double the reported result per unit of risk.
+**Sum entry fills in the order stream for entry notional.** Multiplying `quantity` by `entry_execution_price` misstates cost after scaling in or out.
+
+- `quantity` counts total entries in the engine and remaining units in the ledger.
+- `entry_execution_price` is the cost still held at close.
+- `gross_pnl` covers the whole trade. Measure opening stop risk with the opening values.
 
 `initial_entry_price` is the price the entry actually filled at, not the signal
 reference the fill was requested against.
@@ -483,6 +493,7 @@ that would have closed the stretch never happened.
 The whole definition declines, with one reason across every metric, when the
 opening mark is not positive (`non-positive-first-equity`), when equity leaves
 zero (`equity-recovers-from-zero`), or when the equity dataset is absent.
+
 `cagr` alone declines with `growth-exceeds-representable-range` when
 annualizing over a very short window exceeds what a double can hold — the
 canonical envelope carries finite numbers, so the metric says why the value is
@@ -579,7 +590,9 @@ but not realized capital still gets the one it can support. One missing
 observation anywhere in the series declines that whole metric
 (`intrabar-equity-not-recorded`, `realized-equity-not-recorded`) rather than
 skipping the gap, which would splice two marking bases into one series and report
-the deepest point of a curve that was never observed. A non-positive opening
+the deepest point of a curve that was never observed.
+
+A non-positive opening
 level declines too (`non-positive-first-equity`,
 `non-positive-first-realized-equity`), because the running peak never falls below
 it and the ratio would have no denominator.
@@ -588,7 +601,9 @@ The current event-driven runner passes candle lows/highs to the position
 manager's equity update and publishes its `min_equity` and realized capital.
 Consequently `intrabar_mdd` need not equal `mtm_mdd`. These are marks of the
 positions remaining at the observation after the candle's events, not a
-reconstruction of every intra-candle account value. Underlying netting uses the
+reconstruction of every intra-candle account value.
+
+Underlying netting uses the
 account's shared worst-mark policy. The historical close-only reporting fixture
 still has equal intrabar and close drawdowns; it is not the current runtime
 contract. Artifacts without the field decline with `intrabar-equity-not-recorded`.
@@ -622,7 +637,9 @@ Each metric declines for its own reason rather than sharing one. An observation
 window under a day stops the annualizing but not the scoring; a run whose
 reconstructed capital reaches zero stops the scoring but not the frequency. A
 single scored trade has a mean but no spread, so `r_multiple_std_dev` and
-`r_multiple_signal_to_noise` decline with `fewer-than-two-scored-trades`. Trades
+`r_multiple_signal_to_noise` decline with `fewer-than-two-scored-trades`.
+
+Trades
 that all scored the same R have a spread of exactly zero, which leaves the ratio
 without a denominator — `r-multiples-do-not-vary`, not `0`, because zero would
 report an absence of signal that an unvarying distribution does not show.
@@ -635,9 +652,13 @@ Two risk bases exist, and which one applies is a property of the run rather than
 a caller option. A run where any trade declared a stop is scored against that
 declared risk; a trade in it without a stop of its own is scored against what the
 others typically risked, since treating it as zero-R would credit or blame it for
-a risk nobody took. A trade that declared a stop but persisted no size or price
+a risk nobody took.
+
+A trade that declared a stop but persisted no size or price
 to price it scores no R at all rather than borrowing another trade's risk,
-because the risk it stated is unknown here. A run with no stop anywhere has no
+because the risk it stated is unknown here.
+
+A run with no stop anywhere has no
 risk stated in advance, so the only unit left is the loss the run actually
 averaged — each trade's return against the capital standing before it, divided by
 the mean losing return. That basis measures consistency after the fact rather
@@ -668,7 +689,9 @@ unspecified, so a run with simultaneous entries is where the two can disagree.
 built when each one opened. `gross-trade-quality` measures a trade against the
 equity *observed* at its entry, which includes whatever open positions were
 worth at that moment; this one reconstructs capital from realized results alone
-and asks what share of it each trade returned. The two answer different
+and asks what share of it each trade returned.
+
+The two answer different
 questions — what the account was worth, and what the run had actually banked —
 and they give different numbers on the same trades, so the denominator is part
 of the ID.

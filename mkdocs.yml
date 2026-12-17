@@ -9,10 +9,12 @@ validation:
     anchors: warn
 
 theme:
+  custom_dir: overrides
+  font: false
   name: material
   language: en
   features:
-    - navigation.sections
+    - navigation.tracking
     # A reader following a journey needs the next step at the bottom of the
     # page they just finished, not a trip back to the sidebar.
     - navigation.footer
@@ -28,6 +30,15 @@ theme:
       scheme: slate
       toggle: {icon: material/weather-sunny, name: Light mode}
 
+extra_css:
+  - assets/reader.css
+
+extra_javascript:
+  - path: assets/reader.js
+    type: module
+  - path: assets/trade-chart.js
+    type: module
+
 markdown_extensions:
   # The Korean tree's in-page links are Unicode. python-markdown's default
   # slugify drops non-ASCII, which silently kills every table of contents in
@@ -37,8 +48,11 @@ markdown_extensions:
       permalink: true
   - admonition
   - attr_list
+  - md_in_html
   - tables
   - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
   - pymdownx.details
 
 plugins:
@@ -61,71 +75,75 @@ plugins:
           # the one part of the navigation a translated page cannot carry.
           nav_translations:
             Home: 홈
-            Guide: 가이드
-            Reference guides: 상세·선택 안내
-            Contracts: 계약 문서
-            Writing a strategy: 전략 작성과 실행
-            Configuring a run: 런 설정
-            What the engine decides: 엔진이 정하는 것
-            Data in, artifacts out: 데이터와 아티팩트
-            Trading live: 라이브 거래
-            Observing a mainnet canary: 메인넷 canary 관측
-            Choosing parameters: 파라미터 선택
-            Validation: 검증
+            Design: 올린의 설계
+            Get started: 처음 시작하기
+            Research: 전략 연구
+            Live operations: 실거래와 운영
+            Engine behavior: 엔진 동작 원리
+            Configuration and data: 설정과 데이터 규격
+            Analysis and validation: 분석과 검증
+            Project maintenance: 프로젝트 관리
 
 nav:
   - Home: index.md
-  - Guide:
+  - Design: design.md
+  - Get started:
       - guide/index.md
+      - guide/installation.md
+      - guide/reading-results.md
+      - guide/troubleshooting.md
+  - Research:
       - guide/market-data.md
       - guide/backtesting.md
-      - guide/account-and-trading.md
-      - guide/monitoring-and-notifications.md
-  - Reference guides:
-      - guide/installation.md
+      - guide/writing-a-strategy.md
       - guide/project-layout.md
       - guide/configuration.md
-      - guide/writing-a-strategy.md
       - guide/data.md
       - guide/data-sources.md
-      - guide/reading-results.md
-      - guide/live-trading.md
-      - guide/deploying.md
       - guide/parameter-schedule.md
       - guide/research-to-live.md
-      - guide/mainnet-canary.md
-      - guide/troubleshooting.md
       - guide/advanced.md
-  - Contracts:
-      - Writing a strategy:
-          - strategy-contract.md
-          - strategy-loader.md
-          - indicators.md
-          - backtest-engine.md
-      - Configuring a run:
-          - config-and-account.md
-          - backtest-config-reference.md
-          - backtest-config-schema.md
-      - What the engine decides:
-          - execution-policy.md
-          - risk-kernel.md
-          - cost-kernel.md
-          - trade-runtime-contract.md
-          - allocation-kernel.md
-          - allocation-backtest.md
-      - Data in, artifacts out:
-          - candles.md
-          - market-data.md
-          - market-data-acquisition.md
-          - trading-calendar.md
-          - run-artifacts.md
-          - run-artifact-reporting.md
-          - report-metrics.md
-      - Trading live:
-          - live-exchange.md
-          - live-execution.md
-      - Choosing parameters:
-          - wfa-windows.md
-          - wfa-search.md
-      - Validation:
-          - validation-tools.md
+  - Live operations:
+      - guide/account-and-trading.md
+      - guide/live-trading.md
+      - guide/monitoring-and-notifications.md
+      - guide/deploying.md
+      - guide/operator-controls.md
+      - guide/mainnet-canary.md
+      - manual-chart-tools.md
+      - reference-artifacts.md
+  - Engine behavior:
+      - execution-policy.md
+      - backtest-engine.md
+      - backtest-backends.md
+      - rust-providers.md
+      - live-execution.md
+      - live-exchange.md
+      - risk-kernel.md
+      - cost-kernel.md
+      - allocation-backtest.md
+      - allocation-kernel.md
+      - portfolio-rebalance.md
+  - Configuration and data:
+      - backtest-config-reference.md
+      - backtest-config-schema.md
+      - config-and-account.md
+      - strategy-contract.md
+      - strategy-loader.md
+      - trade-runtime-contract.md
+      - indicators.md
+      - candles.md
+      - market-data.md
+      - market-data-acquisition.md
+      - trading-calendar.md
+  - Analysis and validation:
+      - report-metrics.md
+      - run-artifacts.md
+      - run-artifact-reporting.md
+      - validation-tools.md
+      - wfa-windows.md
+      - wfa-search.md
+      - wfa-cli-research.md
+  - Project maintenance:
+      - public-boundary.md
+      - releasing.md

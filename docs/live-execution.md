@@ -1,3 +1,9 @@
+---
+title: "Track and recover orders"
+section: "Engine behavior"
+purpose: "Order IDs and cumulative fills help recover state after a lost response."
+---
+
 # Live execution lifecycle
 
 `ohlryn.live.execution` is the canonical single source of truth for a live
@@ -23,13 +29,12 @@ from ohlryn.live import (
 Consumers query immutable snapshots with `get_order()`, `orders()`,
 `pending_orders()`, `pending_pairs()`, and `has_pending_order()`.
 
-A stateless query or command adapter may translate a consumer API onto these
-methods. It must not mirror state or become a second lifecycle owner. Ohlryn
-does not know a consumer account ID, bot name, credential resolver, database,
-notification vendor, or deployment environment.
+A stateless adapter may translate consumer queries or commands. It must not mirror state or
+own the order lifecycle. The consumer owns account IDs, bot names, credential resolution,
+databases, notifications and deployment.
 
-The coordinator owns no risk policy. It never resizes an accepted
-`OrderIntent` or closes a position on a judgement of its own.
+The coordinator applies accepted `OrderIntent` objects without resizing them or deciding
+to close positions.
 
 ## Instrument identity boundary
 
@@ -43,7 +48,9 @@ order observation enters the application.
 Ohlryn live configuration uses its own canonical pair policy based on the
 [CCXT unified contract naming convention](https://docs.ccxt.com/#/README?id=contract-naming-conventions).
 The pair itself states the market; there is no second market-type flag that can
-disagree with it. This is an Ohlryn contract and does not imply a runtime or
+disagree with it.
+
+This is an Ohlryn contract and does not imply a runtime or
 configuration dependency on another trading framework. The shipped Binance
 USD-M and Bybit linear connectors trade linear perpetuals, so the live policy
 accepts only that market identity. Spot, inverse contracts, dated futures, and
@@ -94,11 +101,14 @@ venue quantity, status, fills, and fees remain authoritative.
 A live run has no periodic tick. Everything with a moment of its own is a
 timer set for exactly that moment, everything without one arrives as an
 event, and all of them go through one serial queue (`application/live/schedule.py`).
+
 The queue runs one task at a time and picks the most urgent of what is due
 after each: what takes risk off first (a stop the price reached, a safety
 halt to converge on, a fill to protect), then what settles an order (a pushed
 update, a deadline, an operator's command), then a strategy's decision, then
-bookkeeping. A task that is due waits for at most the one task already
+bookkeeping.
+
+A task that is due waits for at most the one task already
 running. Deciding stays concurrent *inside* a task -- strategies whose
 candles close together read and decide side by side and submit one at a time
 -- only the tasks are serial.
@@ -153,7 +163,9 @@ Reusing a managed client ID is an error.
 Every intent also carries two independent execution facts. `logical_risk` is
 `INCREASE` or `DECREASE` for the position owned by that strategy; `reduce_only`
 is only the venue's account-level wire flag. Safety admission, configured
-limits, and halt convergence use `logical_risk`. A primary one-way
+limits, and halt convergence use `logical_risk`.
+
+A primary one-way
 `OPEN`/`ADD`/`REDUCE`/`CLOSE` is therefore always an ordinary signed order with
 `reduce_only=false`, even when closing one strategy grows the venue's net after
 other strategies or manual activity have offset it. Only an explicit
@@ -163,7 +175,9 @@ account-level protective order uses `reduce_only=true`.
 `SHORT_SELLING_SUPPORTED = False` — a cash equity account — has `submit()`
 refuse an intent that is `SELL` **and** `INCREASE`, with
 `ShortSellingUnsupported`, before the order is registered and before the venue
-is called. Selling what the account holds is `DECREASE` and is untouched, which
+is called.
+
+Selling what the account holds is `DECREASE` and is untouched, which
 is most of what such an account does; reading the side alone would refuse every
 exit from a long. The refusal is definitive — nothing was sent and nothing
 exists — so an operator command reports it `rejected` with the reason
@@ -174,6 +188,7 @@ any request leaves the process: a quantity that rounds to nothing at the venue's
 step, a minimum the order misses, a missing price. Binance and Bybit raise
 `OrderNotSent` for every failure in that stretch, whichever check it was, and
 `UnsupportedOperation` says the same for a venue that cannot do what was asked.
+
 `submit()` closes the order `REJECTED` on either, so the decision it served is
 free to try again; an operator command reports it `rejected` with the reason
 `order_not_sent`. `OrderNotSent` is a `ValueError` as well, which is what these
@@ -184,17 +199,23 @@ taken, so the signal still stands, and the strategy driver places the entry
 again: one minute after the refusal, then two, four and so on, doubling to at
 most thirty minutes, for as long as that candle is the one being decided. Once
 the next candle closes, the refused signal has been replaced and is not asked
-about again. Each retry has an id of its own, derived from the attempt it
+about again.
+
+Each retry has an id of its own, derived from the attempt it
 replaces and the number of refusals so far, so no label is sent twice; a
 restarted process walks the same chain off the restored order book and places
 the next retry on the same schedule rather than at once. The strategy is asked
 again at each retry, as a restart would ask it, so the size and the level are
-the current ones. A retry ends when the order it replaces would have: a
+the current ones.
+
+A retry ends when the order it replaces would have: a
 breakout that rests until its candle ends still does, however late in the
 candle it is placed again. What counts as refused is read off the order's lifecycle,
 `ExecutionOrderSnapshot.refused_on_submission`: refused by the call that
 submitted it, which a venue refusal, `OrderNotSent` and `UnsupportedOperation`
-all are. A lost request (`AmbiguousOrderSubmission`) is never placed again,
+all are.
+
+A lost request (`AmbiguousOrderSubmission`) is never placed again,
 not even after the coordinator closes it as never placed, because it may have
 been taken. Exits, stops, adjustments, grid levels and a ranking strategy's
 entries keep their own handling. Every retry the venue refuses again is one
@@ -207,7 +228,9 @@ trade orders; the public order observation exposes all three fields.
 Driver-generated IDs are versioned opaque identities with a 128-bit digest.
 Ordinary decisions use the `oh1_` namespace and grid orders use the private
 `ohg_` namespace, so grid reconciliation never has to parse variable identity
-segments or treat another resting limit as a grid order. Logical components are
+segments or treat another resting limit as a grid order.
+
+Logical components are
 length-framed before hashing, and all resulting IDs are 36 characters using
 only letters, numbers, and `_`, which is inside both Binance and Bybit's wire
 contracts. Strategy, raw canonical symbol, decision candle, decision kind,
@@ -218,7 +241,9 @@ and remains the same after restart.
 The driver recomputes legacy colon IDs only as exact restart candidates; it does
 not parse new IDs to decide retry or protective ownership. Connectors validate
 the typed client ID they actually send before opening the request and reserve
-venue identity fields from generic `params`. Binance sends `clientAlgoId` for
+venue identity fields from generic `params`.
+
+Binance sends `clientAlgoId` for
 conditional orders and falls back from ordinary lookup to algo lookup by the
 owned client ID. A restored legacy order can still be queried or cancelled by
 its venue order ID. If only a legacy client ID that the venue no longer accepts
@@ -291,16 +316,21 @@ warning once the venue has kept answering "no such order" for
 `ExecutionPolicy.unacknowledged_order_grace` (five minutes) — in every book it
 keeps, ordinary and conditional — and the latest position reconciliation for
 the instrument, taken at least that grace after the first such answer,
-matched the ledger. A market order cannot sit on a book, so had the venue taken
+matched the ledger.
+
+A market order cannot sit on a book, so had the venue taken
 it, a lookup by that label would find it filled or expired; and a fill nobody
 saw moves the account and not the ledger, which the reconciliation reports as a
 mismatch. Closing an order that did fill would let the driver send a second
 close, which is not reduce-only and opens the opposite position, so with no
-matching reconciliation to go on the order is kept and the warning stays. The grace counts from the first such answer this
+matching reconciliation to go on the order is kept and the warning stays.
+
+The grace counts from the first such answer this
 process heard, not from the order's age; an order the venue shows even once is
 no longer `SUBMITTING` and is never closed this way.
 Limit, resting, and conditional orders, and venues that carry no client order
 ID, are never closed this way.
+
 Startup recovery and the audit after an order-stream reconnection leave an
 order of this shape open when the venue denies it, instead of refusing to run:
 refusing would also stop the timer that closes it, so a process restarted
@@ -319,7 +349,9 @@ Every primary logical `DECREASE` crosses one in-memory admission boundary keyed
 by `(canonical_symbol, strategy_id)`. It reads only the latest strategy-owned
 `Trade.current_amount` and subtracts the unfilled remainder of already pending
 managed decreases. It never adopts the venue account net, external residual,
-manual activity, or another strategy's ownership as quantity to close. A normal
+manual activity, or another strategy's ownership as quantity to close.
+
+A normal
 decrease with no managed protector conflict performs no order lookup and goes
 directly to the existing submit transport. Primary decreases remain
 `reduce_only=false`, with the one exception below; account-level protectors
@@ -329,44 +361,46 @@ The run's venue also holds a decrease to its minimums. A decrease that would
 leave the strategy a remainder below the venue's minimum quantity, or worth
 less than its minimum order value with 10% headroom, takes the remainder too;
 no ratio is used, so a partial reduce of a large holding stays partial and an
-operator `manual_reduce` follows the same rule. A decrease below the minimum
+operator `manual_reduce` follows the same rule.
+
+A decrease below the minimum
 quantity is not sent at all: it is reported once and the call returns without
 an order, because sent it is refused and the driver asks again under a new id
-every decision, which a refusal threshold would turn into a bot-wide halt. One
+every decision, which a refusal threshold would turn into a bot-wide halt.
+
+One
 below only the minimum order value goes `reduce_only=true` when the account
 holds at least that much on the side it closes — Binance exempts reduce-only
 orders from MIN_NOTIONAL and Bybit exempts closing orders from its minimum
 notional value — and is otherwise reported the same way; an operator command
-gets `below_venue_minimum`. These read a price when a minimum order value is
+gets `below_venue_minimum`.
+
+These read a price when a minimum order value is
 declared and the order has none, and the account position only for the
 reduce-only decision. A decrease is then recorded at the quantity the venue
 will receive (half of 0.013 at a 0.001 step is 0.006, not 0.0065), so what is
-reserved against it matches what was sent. A venue take-profit applies the same
+reserved against it matches what was sent.
+
+A venue take-profit applies the same
 remainder rule and the same quantity, which its notification marker shares.
 The backtest has no venue minimums, so a live run can close a strategy's last
 fraction of a lot sooner than its backtest did.
 
-When a signed close conflicts with managed SL/TP protection, admission durably
-records the deferred intent in the existing trade-store strategy state, asks
-the coordinator to cancel every managed protector for that strategy and
-instrument, and submits no primary close on the cancel ACK. After the
-coordinator has applied a cumulative fill and terminal status, the ledger
-projection completes first. The same canonical-symbol admission lock then
-recomputes current ownership and submits at most one remainder immediately:
-full protector fill submits zero, partial-fill-then-cancel submits the latest
-remainder, and zero-fill cancel submits the latest full ownership.
-Any managed decrease fill still present in the coordinator delivery outbox is
-also a deferred dependency, so a terminal status cannot release stale ledger
-ownership after a projection failure. A later coordinator tick retries that
-local durable outbox without polling the terminal order. When every pending
-fill projection for the order is acknowledged, the call reports the order
-through its existing changed-order result so admission resumes the latest
-owned remainder in the same call. A call with no pending outbox adds neither a
-network round trip nor a checkpoint write.
+If a signed close conflicts with managed stops or take profits for that strategy and instrument, persist the close intent and request cancellation of all its protectors. **A cancel acknowledgement alone cannot release the close.**
+
+| Protector outcome | Close size after ledger update |
+| --- | --- |
+| Fully filled | Zero |
+| Partially filled then cancelled | Remaining quantity |
+| Cancelled unfilled | Entire current holding |
+
+After cumulative fills and terminal status reach the ledger, recompute ownership under the symbol lock and submit at most once. Retry failed fill delivery from the durable outbox without polling terminal orders. The final acknowledgement resumes the close in the same call. An empty outbox adds no network request or checkpoint write.
 
 The private order WebSocket is the immediate path. Duplicate and out-of-order
 updates reuse the coordinator's cumulative watermark and the ledger's durable
-projection idempotency before admission is revisited. On restart, or when the
+projection idempotency before admission is revisited.
+
+On restart, or when the
 stream has a gap, only managed decrease dependencies named by durable deferred
 state receive a bounded `get_order` query; the ordinary no-conflict path gains
 no network round trip. An already checkpointed primary client ID wins over
@@ -388,7 +422,9 @@ outside this contract.
 
 The strategy ownership projection is narrower and stronger than general event
 delivery. A managed `FILL_APPLIED` commits the changed `Trade` and its
-`event_id`/client-order cumulative watermark in one SQLite transaction. A
+`event_id`/client-order cumulative watermark in one SQLite transaction.
+
+A
 duplicate, late update, process restart, or redelivered close event cannot
 apply it twice. A projection failure is still sent to the operations sink and
 then raised so the coordinator retains it in the durable outbox. Fills without
@@ -408,6 +444,7 @@ not percentages. For a live fill the amount is
 `abs(fill_price - reference_price) * newly_owned_quantity * trade.multiplier`.
 OPEN initializes the total; ADD, REDUCE and CLOSE add only the newly owned fill's
 amount. A capped excess close measures only the quantity owned by that strategy.
+
 The actual fill price already contains this price difference: neither ledger
 cash nor net PnL subtracts it a second time. Backtest cost/PnL formulas and legacy checkpoint state digests are unchanged;
 model dictionaries and backtest checkpoints omit an unset live reference and
@@ -416,6 +453,7 @@ restore it as None when reading older records.
 The notification and Console order `slippage_pct` are signed percentages:
 `(fill_price / reference_price - 1) * 100 * direction`, where buy is +1 and
 sell is -1. Positive means adverse and negative means favorable on either side.
+
 Both directions contribute their absolute magnitude to the existing amount
 field. The Console trade percentage is that total divided by the sum of each
 fill's reference notional (`reference * quantity * multiplier`), times 100;
@@ -425,6 +463,7 @@ Console trade/order responses retain their numeric `slippage` fields and add
 `slippage_availability` and nullable `slippage_pct`; orders also expose
 `reference_price`. A trade is `available` only if every recorded fill has
 measurement evidence, `partial` if only some do, and `unavailable` otherwise.
+
 The trade percentage is null unless complete. Missing/invalid reference or
 required price observations are unmeasured; a valid equal-price fill is measured
 zero. The UI shows unavailable or partial totals without inventing a percentage,
@@ -432,7 +471,9 @@ and displays the order reference and signed percentage separately.
 
 Older SQLite rows, model dictionaries and pending events missing the new field
 remain readable. A writable local store adds a nullable column; read-only legacy
-access does not migrate anything. Legacy zero (or nonzero) without provenance is
+access does not migrate anything.
+
+Legacy zero (or nonzero) without provenance is
 never certified as a new live measurement, and older Console responses without
 availability are displayed as unavailable. No historical backfill is performed.
 New checkpoints containing the added event field require this reader version;
@@ -462,7 +503,9 @@ returns `MATCHED`,
 `DEFERRED_RECENT_FILL`, `MISSING`, `DISCOVERED`, `QUANTITY_CHANGED`, or
 `SIDE_CHANGED`. A missing position is `DEFERRED_RECENT_FILL` for 30 seconds
 after a fill. A caller may supply a venue minimum quantity so dust below that
-boundary is treated as absent. Every non-transient mismatch emits a persisted
+boundary is treated as absent.
+
+Every non-transient mismatch emits a persisted
 `POSITION_RECONCILIATION_REQUIRED` event with `INFO` severity and the
 expected/observed direction and quantity. The recent-fill deferral preserves
 the legacy `WARNING` visibility. Routing and rendering remain consumer-owned;
@@ -534,7 +577,9 @@ order passes -- account limits, leverage on the same instrument, the safety
 latch, the rejection streak -- reads what the account holds and has already
 asked for, so each strategy's orders go through it after the previous
 strategy's, and that strategy's fills are protected before the next one's
-orders are let in. A strategy whose decision ends first does not wait for the
+orders are let in.
+
+A strategy whose decision ends first does not wait for the
 slowest one. When an account limit is nearly full, which strategy gets in first
 therefore depends on how fast each decided that close, where a backtest walks
 strategies in a fixed order.
@@ -560,7 +605,9 @@ Everything else a strategy reads and writes while deciding is its own: its
 positions and round trips in the ledger, its orders in the order book, and its
 trade-store records (the store writes one call at a time) are keyed by
 strategy, and while strategies are deciding, a strategy's orders reach the
-venue only through a submission turn. Orders sent outside that step do not take
+venue only through a submission turn.
+
+Orders sent outside that step do not take
 a turn: a stop placed for a fill, a decrease resumed once an order settles,
 and an operator's order command, which is carried out inside its request. All
 of them go through the same queue as the decision, one task at a time, so none
@@ -570,7 +617,9 @@ of them lands while a round is deciding.
 
 A live process reads the stored candle files (feather, one file per series) for
 its start-up seed and for console range reads. It never reads a whole file to
-use a part of it. A feather file is a list of independently compressed record
+use a part of it.
+
+A feather file is a list of independently compressed record
 batches (about four per file for a 15m series of a few hundred thousand rows):
 the seed opens batches from the last one backwards and stops once the newest
 `last` bars the calendar opens for are in hand, and a range read opens only the
@@ -616,15 +665,21 @@ Fill messages use compact lines for strategy name/ID and trade ID, execution,
 exit PnL, protection, costs, and reason/time, without section headings or blank
 separators. Entry margin/leverage and costs share their respective lines; adds
 and reductions retain the remaining quantity. Protection and commission are collected for
-up to ten seconds from the first venue fill event. Additional fills, polling, and restart
+up to ten seconds from the first venue fill event.
+
+Additional fills, polling, and restart
 do not extend that deadline. A batch preserves quantity, average execution price, and
 its first-to-last event timestamps in KST to the second. The projection polls every
 0.5 seconds. Individual notification passes read open trades and trades with a
-waiting notification from the ledger, and never holds fill delivery while it does. Protection order facts come from the
+waiting notification from the ledger, and never holds fill delivery while it does.
+
+Protection order facts come from the
 execution coordinator's in-memory book; until that book is recovered at startup,
 protection remains unconfirmed.
 A caller that uses `TelegramNotifier` outside the live runner binds the book itself with
-`notifier.observe_orders(coordinator.orders)` after recovery. Unbound, venue protection and
+`notifier.observe_orders(coordinator.orders)` after recovery.
+
+Unbound, venue protection and
 post-exit cleanup stay unconfirmed in every message (bot-local protection needs no book).
 Slippage instead uses the reference already recorded with the fill. Notifications still requiring those venue facts stay queued,
 and their trades are re-read on every pass.
@@ -639,7 +694,9 @@ Commission is confirmed only after execution history covers the owned fill quant
 Empty/incomplete history is retried by the existing cost worker. Confirmed zero differs
 from unknown; split notifications label an order's cumulative commission explicitly.
 Full exits report whole-trade commission and observed funding, leaving absent funding
-unknown. A cash account (`MARGIN_SUPPORTED = False`) pays no funding, so the cost
+unknown.
+
+A cash account (`MARGIN_SUPPORTED = False`) pays no funding, so the cost
 worker settles its funding ledger as empty without asking the venue, and its
 messages carry no funding line. Existing `trade.pnl`, `pnl_pct`, and exit-icon calculations remain unchanged.
 Slippage compares average execution to the retained order reference price, with adverse
@@ -663,6 +720,7 @@ Attribution is the durable `portfolio.order:{client_order_id}` link to target an
 phase, written before transport. Strategy ID, time proximity or a tag alone never
 suppresses independent stops, take-profits or manual exits. Migrated historical
 v1 cycles retain individual notification policy and are not retroactively summarized.
+
 Protection failure/recovery and venue/ledger mismatch warnings stay immediate.
 Urgent protection projection runs before summary price enrichment; a slow price
 read has a bounded 250ms enrichment window and leaves valuation unknown.
@@ -670,14 +728,18 @@ read has a bounded 250ms enrichment window and leaves valuation unknown.
 A normal result waits at most ten seconds after final reconciliation for fees and
 protection. It shows this rebalance's unique close/reduce price PnL, confirmed
 commission for its close/reduce/open/add identities, and their difference only
-when all fees are known. Prior realized reductions, entry fees outside the target
+when all fees are known.
+
+Prior realized reductions, entry fees outside the target
 and funding are excluded; trade-life PnL and averaged per-trade percentages are
 not portfolio period returns. Kept positions' unrealized PnL is separate, using
 current read-only marks; unavailable marks are unknown, never zero or an old mark.
 
 Composition and protection describe actual holdings when the result is dispatched.
 If a stop changes holdings during the ten-second wait, the message separates the
-completed target check from the subsequent composition change. Unequal target
+completed target check from the subsequent composition change.
+
+Unequal target
 margin weights use allocated strategy capital and the captured common scale;
 dust or changed composition is not labeled as an exact target weight match.
 The built-in runner binds current prices automatically. Standalone notifier callers
@@ -687,7 +749,9 @@ current unrealized valuation unknown.
 The built-in runner also binds the venue's settlement currency and whether it is
 a cash account, `observe_venue(market.balance_currency, cash_account=...)`.
 Amounts are counted in that currency, which is right even where a symbol carries
-no quote currency (a KIS `AAPL`). On a cash account an entry reports its cost
+no quote currency (a KIS `AAPL`).
+
+On a cash account an entry reports its cost
 rather than a margin and a leverage, an exit names no funding, and a portfolio
 summary has no short line and weighs by target cost. Unbound, the currency is
 read off the symbol and margin wording is kept.
@@ -696,11 +760,13 @@ Once every fee in a completed or permanently halted rebalance is confirmed,
 at most one aggregate follow-up reports the latest realized PnL, commission and
 after-fee amount. An ACK-only interrupted order keeps financial tracking open;
 no currently filled rows does not establish a final zero fee while it is live.
+
 Terminal status/quantity is recorded in a separate journal table before execution
 outbox acknowledgement, so a worker crash, stale result-state write, terminal
 snapshot retirement or restart cannot erase that evidence. Known amounts that
 change after a late terminal fill are detected even without an intermediate poll
 of the invalidated commission job.
+
 Temporary failure with remaining execution does not spend that final follow-up.
 Result payload, result-state receipt and target/kind dispatch claim commit together
 in `telegram-receipts.sqlite3`; failure then completion is a permitted distinct

@@ -1,3 +1,9 @@
+---
+title: "지표 계산법"
+section: "분석과 검증"
+purpose: "같은 이름의 지표도 계산 방법이 다를 수 있습니다. 올린의 정의를 확인하세요."
+---
+
 # 리포트 지표 레퍼런스
 
 이 문서는 Ohlryn이 실제로 계산하고 렌더링하는 지표를 설명합니다. 일반적인 금융
@@ -68,12 +74,9 @@ funding amount는 rebate 또는 credit입니다. 요약은 0이 아닌 각 성�
 표시합니다. 따라서 commission charge `23.3`은 `Commission: -23.3`으로 보이고,
 음수 funding cost는 양수 Funding impact로 보입니다.
 
-`P&L Impact`는 raw commission, funding, slippage ledger amount 합의 부호를 뒤집은
-값이며, 반올림 전 화면 impact들의 합입니다. 각 성분과 합계를 독립적으로 반올림하므로
-눈에 보이는 소수 첫째 자리 값들을 더하면 `P&L Impact`와 반올림 한 단위만큼 다를 수
-있습니다. 보고용 합계이며 반드시 `gross_pnl - net_pnl`이나 cost ledger의 cash delta와
-같지는 않습니다. Slippage의 경제적 영향은 불리해진 체결가에 이미 반영됩니다. 비용
-레코드는 그 영향을 보고할 뿐이므로 현금에서 두 번 차감하면 안 됩니다.
+`P&L Impact`는 반올림하기 전 수수료·펀딩·슬리피지를 합한 뒤 부호를 뒤집은 값입니다. 항목별 반올림 때문에 화면 합계와 한 자리 차이가 날 수 있습니다.
+
+이 값은 현금 변동이나 `gross_pnl - net_pnl`과 다를 수 있습니다. **체결가에 반영한 슬리피지를 다시 차감하지 마세요.**
 
 기저 회계 구분은 [회계 기준—gross와 net](guide/advanced.md#회계-기준--gross와-net)을
 따르세요.

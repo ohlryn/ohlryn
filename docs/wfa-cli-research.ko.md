@@ -1,3 +1,9 @@
+---
+title: "반복 검증 명령"
+section: "분석과 검증"
+purpose: "명령줄에서 여러 구간의 탐색을 실행하고 결과를 확인합니다."
+---
+
 # CLI 워크포워드 연구
 
 `ohlryn wfa`는 단일 전략을 기존 봉 데이터로 실행하고 후보를 비교한 뒤 인접
@@ -43,17 +49,14 @@ native batch provider가 필요합니다. 후보별 artifact를 발행하거나 
 {"wfa": {"train_days": 180, "test_days": 30, "grid": {"fast": [5, 10]}, "window_policy": "sample.rank"}}
 ```
 
-정책은 순서가 있는 `Sequence[WindowCandidate]`와
-`WindowContext(start, end, data_dir, workspace_path, document, options)`를
-받습니다. 후보에는 grid `params`와 거래·equity·시각·선택적 최소 equity를
-담은 미발행 `CandidateRun`이 있습니다. `options`는 연구 sidecar의 `wfa`
-객체이며 Ohlryn은 정책 전용 필드를 해석하지 않고 전달합니다. 각 후보마다
-입력과 같은 순서로 `WindowAssessment(run_id, score, eligible,
-rejection_reason)`를 반환합니다. 승자는 `eligible=True`와 유한한
-`FitnessScore`가 필요하고, 거부한 후보에는 `eligible=False`와 이유가
-필요합니다. Ohlryn은 개수·순서·실행 ID·점수·자격을 검증합니다. 설치된
-entry point 정책은 SHA-256 `implementation_digest`를 제공해 코드 변경 시
-기존 결과를 재사용하지 않도록 합니다.
+| 정책 계약 | 값 |
+| --- | --- |
+| 입력 | 순서가 있는 `Sequence[WindowCandidate]`와 `WindowContext(start, end, data_dir, workspace_path, document, options)` |
+| 후보 | `params`와 미발행 `CandidateRun`(거래·자산·시각·선택적 최소 자산) |
+| 옵션 | 연구 파일의 `wfa` 객체를 그대로 전달 |
+| 반환 | 후보마다 입력 순서대로 `WindowAssessment(run_id, score, eligible, rejection_reason)` |
+
+선정하려면 `eligible=True`와 유한한 `FitnessScore`가 필요합니다. 거절 시 `eligible=False`와 사유를 반환하세요. 개수·순서·ID·점수·자격을 검사합니다. 설치형 정책은 코드 변경 시 이전 결과를 재사용하지 않도록 SHA-256 `implementation_digest`를 제공합니다.
 
 패키지 entry point가 없는 신뢰된 전략 workspace는 `--workspace` 안의
 Python 파일을 직접 지정할 수 있습니다.

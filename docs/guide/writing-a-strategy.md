@@ -1,3 +1,9 @@
+---
+title: "Write a Python strategy"
+section: "Research"
+purpose: "Define entry and exit rules, then select the class in your configuration."
+---
+
 # Writing a strategy
 
 A strategy is Python code that calculates when to enter and exit a trade.
@@ -77,13 +83,7 @@ the example's signals against its trades.
 
 ## Using the indicator library
 
-The crossover above computes its own averages, and for two rolling means that is
-the right amount of machinery. Once a strategy wants a Wilder-smoothed ATR or a
-Supertrend, writing it inline means owning the warm-up, the smoothing family and
-the degenerate-bar handling yourself.
-
-`ohlryn.indicators` owns fifty-five of them. Import the module rather than the
-names, because the package root does not re-export them:
+Import `ohlryn.indicators` directly to use the 55 built-in indicators, including ATR and Supertrend.
 
 ```python
 import ohlryn.indicators as indicators
@@ -125,15 +125,11 @@ never reads past the row it writes, and
 `tests/test_indicator_pipeline_causality.py` holds that for the callbacks you
 write around it.
 
-If an indicator you need is not there, compute it inline. The library is a
-convenience, not a gate — nothing in the engine requires a derived column to
-have come from it.
+Compute any missing indicators in your strategy.
 
 ## What you want to do → which callback
 
-Signal analysis covers most strategies. The rest of the surface below is
-optional: every callback in this table already has a working default, and you
-override only the ones your strategy needs.
+Override these optional callbacks only to change the defaults.
 
 | You want to | Override | You also need |
 |---|---|---|
@@ -158,9 +154,7 @@ A portfolio strategy (`portfolio_rebalance_enable`) does not send its orders
 through these callbacks: its rebalance follows its `execution` declaration, at
 market or on a ladder of limits ([Order execution](../portfolio-rebalance.md)).
 
-For each callback's exact signature, return type, and error conditions, see
-the [strategy contract](../strategy-contract.md). That document specifies
-migration compatibility; this page is where you decide what to override.
+[Callback arguments, return types and errors](../strategy-contract.md)
 
 ## Entering the moment a price is reached
 
@@ -214,7 +208,9 @@ A live fill is a market fill from the moment of the trigger, so it can land
 past the level, where a backtest fills at the level itself. A
 level is the strategy's answer to how the entry reaches the market, so
 `get_entry_order` is not asked about it; it is asked only when the callback
-answers the market price. Stop-loss and take-profit follow from the filled
+answers the market price.
+
+Stop-loss and take-profit follow from the filled
 price as they do for any entry. For a strategy that ranks, the two modes differ:
 a backtest offers a level the candle reaches as a candidate at that level, while
 a live run offers only a level the market is already past, because a live

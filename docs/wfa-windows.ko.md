@@ -1,13 +1,16 @@
+---
+title: "학습과 평가 구간"
+section: "분석과 검증"
+purpose: "설정값을 고르는 기간과 성과를 평가하는 기간을 나눕니다."
+---
+
 # 워크포워드 윈도우
 
 워크포워드 탐색은 과거의 한 구간에서 파라미터를 맞추고 그다음 구간에서 그 값을
 측정한 뒤, 앞으로 밀며 반복합니다. 그 구간이 어디인지를 정하는 것이 이 계약입니다.
 윈도우를 이름 붙일 뿐, 탐색하거나 점수를 매기거나 고르지 않습니다.
 
-`WalkForwardWindowSpec`이 입력을 선언하고 `generate_windows`가 윈도우를 돌려주며,
-[`schemas/shared/v1/walk-forward-windows.schema.json`](https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json)
-이 공개된 문서 형태입니다. 런타임은 JSON Schema 의존성을 갖지 않으므로 같은 규칙이
-코드에서도 강제되며, 둘은 반드시 일치해야 합니다.
+`generate_windows`에 `WalkForwardWindowSpec`을 넘겨 구간을 만듭니다. 런타임은 [공개 JSON Schema](https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json)와 같은 규칙을 코드로 검사합니다.
 
 ```jsonc
 {

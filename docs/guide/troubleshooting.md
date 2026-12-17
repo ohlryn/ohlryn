@@ -1,8 +1,11 @@
+---
+title: "Troubleshooting"
+section: "Get started"
+---
+
 # When a run is refused
 
-Start with the error message, then find it below. Ohlryn stops when it cannot
-apply a requested setting. It does not silently ignore the setting or replace
-it with a default. The output blocks below are real examples.
+When a command stops, find its error below. Ohlryn stops if it cannot apply a requested setting.
 
 ## First: ask without running
 
@@ -24,9 +27,7 @@ config: examples/guide-walkthrough/config.jsonc
 status: ok
 ```
 
-It reads the config, loads the strategies, checks supported capabilities, and
-checks that the candle files exist. It does not run the backtest or write an
-artifact. Strategy imports still execute Python code, so use trusted files.
+`doctor` checks config, strategy, capabilities and candle files without backtesting or writing results. **Loading a strategy runs Python code.** Use trusted files only.
 
 For example, a mistyped `timeframe` of `4h` gives:
 
@@ -41,9 +42,7 @@ status: error
 Compare the attempted path with [Preparing data](data.md). Check the exchange
 folder, instrument spelling, and timeframe.
 
-`doctor` cannot check a series that a strategy requests inside a callback,
-such as OI, taker volume, or observed funding. That request is known only when
-the callback runs. See “A series file is missing” below.
+OI, taker volume and observed funding requested by callbacks are checked only at runtime. See the missing series section below.
 
 ## What each refusal means
 

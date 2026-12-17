@@ -1,3 +1,9 @@
+---
+title: "Market data formats"
+section: "Configuration and data"
+purpose: "Compare requested market series with the data supplied."
+---
+
 # Market Data Contract
 
 `ohlryn.data` owns the public Python candle mechanism shared by bounded
@@ -76,16 +82,14 @@ makes it the primitive any order flow reading would be built from; what that
 does and does not reach is set out under order flow in the
 [indicator reference](indicators.md).
 
-Its value contract is its own, not the candle one. There is no OHLC envelope to
-satisfy, so the price-envelope rule does not apply. Every kind requires an aware
-UTC `date` equal to a strictly ascending unique index and finite values in its
-named column. Open interest and taker volume additionally require rows spaced
-by whole multiples of the series timeframe and non-negative `open_interest` or
-`taker_buy_volume`. Zero is a value rather than an error: an interval whose
-snapshot went missing is published as zero, and a quiet interval genuinely has
-no taker buys. Funding requires signed `funding_rate` values and does not impose
-spacing: each row is a settlement event, and exchanges may vary its cadence.
-Companion columns a source also ships are preserved rather than dropped.
+Series have no OHLC envelope to satisfy. Timezone-aware UTC `date` must match the unique, strictly increasing index. Values must be finite. Extra source columns are preserved.
+
+| Value | Range | Spacing |
+| --- | --- | --- |
+| `open_interest`, `taker_buy_volume` | Nonnegative | Multiples of the series timeframe |
+| `funding_rate` | Signed | Each settlement event |
+
+**Zero is a value rather than an error.** It may indicate a missing snapshot or no taker buys.
 
 Gaps are left alone, exactly as `CandleFrame` leaves a missing candle alone. A
 source that has no observation for an interval is reporting an absence, and

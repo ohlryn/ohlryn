@@ -1,36 +1,70 @@
-# 설치와 첫 실행
+---
+title: "첫 백테스트 실행하기"
+section: "처음 시작하기"
+open_sections: 3
+guide_step: installation
+---
 
-Git과 Python 3.12 이상을 준비하세요. 저장소에 포함된 합성 데이터와 예제 전략 두 개를
-사용하므로 거래 계좌나 API 키가 필요 없습니다. Windows PowerShell에서는 가상 환경을
-`.\.venv\Scripts\Activate.ps1`로 활성화하고 아래의 여러 줄 명령은 `\`를 빼고 한 줄로 입력하세요.
+# 첫 백테스트 실행하기 {#설치와-첫-실행}
 
-## 소스에서 설치하기
+Git과 Python 3.12 이상을 준비하세요. 계좌나 API 키 없이 합성 데이터로 거래 5건을 확인합니다.
+
+## 1. 설치 확인 {#소스에서-설치하기}
+
+=== "macOS / Linux"
+
+    ```bash
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python3 -m venv .venv
+    source .venv/bin/activate
+    python -m pip install -e .
+    ohlryn doctor
+    ```
+
+=== "Windows PowerShell"
+
+    ```powershell
+    git clone https://github.com/ohlryn/ohlryn.git
+    cd ohlryn
+    python -m venv .venv
+    .\.venv\Scripts\Activate.ps1
+    python -m pip install -e .
+    ohlryn doctor
+    ```
+
+**설치 확인** · `status: ok`
+
+[설치 문제](troubleshooting.md) · [봇 배포하기](deploying.md)
+
+## 2. 예제 실행 {#커밋된-예제-그대로-돌리기}
+
+저장소 폴더에서 실행하세요.
 
 ```bash
-git clone https://github.com/ohlryn/ohlryn.git
-cd ohlryn
-python -m venv .venv
-source .venv/bin/activate
-python -m pip install -e .
-ohlryn doctor
+ohlryn backtest --config examples/guide-walkthrough/config.jsonc --data examples/guide-walkthrough/data --run-id walkthrough --output runs
 ```
 
-`ohlryn doctor`가 `status: ok`를 출력하면 설치가 끝난 것입니다.
-필요한 패키지가 없으면 `status: error`와 함께 설치할 항목을 표시합니다.
-[설정 파일 진단](troubleshooting.md)과 [봇 배포하기](deploying.md)도 참고하세요.
+**결과 확인** · `trades: 5` · 저장 위치 `runs/walkthrough`
 
-## 커밋된 예제 그대로 돌리기
+<details class="opt" markdown="1">
+<summary>같은 예제를 다시 실행하려면?</summary>
 
-저장소 폴더에서 다음 명령을 실행하세요. `--run-id walkthrough`로 결과 폴더 이름을 정합니다.
-다시 실행할 때는 새 이름을 쓰고 이후 명령에도 출력된 `artifact` 경로를 사용하세요.
+다시 실행할 때는 `--run-id walkthrough`의 이름을 바꾸고 결과를 열 때도 같은 이름을 쓰세요.
+
+</details>
+
+## 3. 결과 열기
 
 ```bash
-ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
-  --data examples/guide-walkthrough/data --run-id walkthrough --output runs
+ohlryn report runs/walkthrough --definition generic-summary
 ```
 
-거래 수가 5이고 결과 폴더가 표시되는지 확인하세요.
-**아티팩트(artifact)**는 실행 결과를 저장한 파일 묶음입니다. 예제의 출력은 다음과 같습니다.
+[첫 거래의 손익과 비용 확인하기 →](reading-results.md)
+{ .guide-next }
+
+<details class="opt" markdown="1">
+<summary>전체 출력과 진단 메시지</summary>
 
 ```
 run_id: walkthrough
@@ -84,14 +118,13 @@ Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00
 -----------------------------------------------------------------------------------------------------------------------------
 ```
 
-실행에 필요한 설정은 설정 파일에 들어 있습니다. 설정 파일 *안의* 경로는 그 파일이
-있는 폴더를 기준으로 읽습니다. 다른 폴더에서 실행할 때는 `--config`에 설정 파일까지의
-올바른 경로를 넘기면 됩니다.
+다른 폴더에서 실행하면 `--config`에 설정 파일 경로를 지정하세요. 파일 안의 상대 경로는 설정 파일 위치가 기준입니다.
 
 먼저 핵심 수치를 보고, 비용과 월별 수익률을 확인하세요.
 값 없는 `--report`로 로컬 브라우저 보고서를 엽니다. 개별 지표는
 `ohlryn report <artifact> --definition <name>`으로 조회합니다. 기존 backtest
 `--report <name>` 문법은 제거됐습니다.
+
 보고서를 숨기려면 `--no-report`를 씁니다. 요약 수치는 소수점 둘째 자리로 반올림됩니다.
 `ohlryn report`로 저장된 값을 읽을 수 있습니다. 지표 묶음과 수치의 뜻은
 [결과 읽기](reading-results.md)를 보세요.
@@ -109,13 +142,13 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data --renderer plain
 ```
 
-주문 수량을 줄였거나 강제 청산했다는 진행 메시지는 진단 출력인 **stderr**로 갑니다.
-결과는 stdout으로 갑니다. 그래서 `ohlryn backtest ... | grep artifact`를 써도
-진단 메시지가 결과에 섞이지 않습니다.
+결과는 stdout으로, 수량 조정·강제 청산 알림은 **stderr**로 보냅니다. `ohlryn backtest ... | grep artifact`는 결과만 검색합니다.
+
+</details>
 
 ## 같은 결과가 나오는지 확인하기
 
-실행 ID와 생성 시각을 고정한 뒤 저장소의 예상 결과와 비교하세요.
+실행 ID와 생성 시각을 고정한 뒤 저장소의 예상 데이터와 비교하세요.
 성공하면 `IDENTICAL`이 표시됩니다.
 
 ```bash
@@ -123,13 +156,11 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data \
   --run-id walkthrough --created-at 2026-07-01T00:00:00Z --output out
 
-diff -r out/walkthrough examples/guide-walkthrough/expected && echo IDENTICAL
+diff -r out/walkthrough/data examples/guide-walkthrough/expected/data && echo IDENTICAL
 ```
 
-두 값을 고정하면 결과 파일이 **바이트 단위까지 같아야** 합니다.
-생략하면 실행마다 새 `run_id`와 현재 시각이 붙고, 그 두 값만 달라집니다.
-다른 부분도 다르다면 설정, 전략 소스, 캔들이 바뀌었는지 확인하세요.
-[결과 읽기](reading-results.md)의 manifest에는 실행에 사용한 입력이 기록됩니다.
+데이터 파일은 바이트 단위까지 일치해야 합니다.
+[결과 읽기](reading-results.md)에서 설명하는 `manifest.json`에는 실행 입력과 엔진 버전도 기록됩니다. 버전이 다르면 이 파일의 내용과 지문이 달라질 수 있습니다.
 
 ---
 

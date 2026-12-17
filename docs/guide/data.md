@@ -1,22 +1,59 @@
-# Preparing data
+---
+title: "Store and load data"
+section: "Research"
+open_sections: 1
+guide_step: data
+---
 
-Ohlryn keeps market data under the selected storage root. A project with
-`[paths].root` reads `<root>/data` unless it declares `[paths].data`; older
-local workflows default to `~/.local/share/ohlryn/data`, and servers to
-`/var/lib/ohlryn/data`. The absolute `OHLRYN_ROOT` environment variable
-overrides the root, while `--data` overrides data for one command. Use one
-file per instrument and timeframe: **feather for crypto, parquet for equities**. Readers prefer
-a parquet copy wherever one exists, and sources such as equity vendors keep their own
-directories ([Storage by source](#storage-by-source-and-the-one-view-a-run-reads)).
+# Find market data files {#preparing-data}
 
-The full local directory map is in [Project paths](project-layout.md#project-paths).
-The current server layout derives `runtime/`, `reference/`, and shared `data/`
-from its server root. Config files remain authored inputs outside these
+The first backtest reads this daily candle file for `DEMO/USDT`.
+
+## Find the synthetic candle file
+
+```text
+examples/guide-walkthrough/data/
+└── demo-venue/
+    └── DEMO_USDT-1d.feather
+```
+
+<details class="opt" markdown="1">
+<summary>Check the file from your terminal</summary>
+
+```bash
+python -c "from pathlib import Path; print(Path('examples/guide-walkthrough/data/demo-venue/DEMO_USDT-1d.feather').is_file())"
+```
+
+Run this from the repository directory and look for `True`.
+
+</details>
+
+| Check | Example |
+|---|---|
+| Data directory | `examples/guide-walkthrough/data` |
+| Exchange | `demo-venue` |
+| Instrument · interval | `DEMO/USDT` · `1d` |
+
+Start in the repository directory if the file check fails. Storage rules follow below.
+
+[Download market data →](market-data.md)
+{ .guide-next }
+
+## Storage paths and filenames
+
+A project with `[paths].root` uses `<root>/data` unless it sets `[paths].data`. Legacy
+defaults are `~/.local/share/ohlryn/data` locally and `/var/lib/ohlryn/data` on a server.
+Absolute `OHLRYN_ROOT` overrides the root. `--data` overrides the data path for one
+command. Store one file per instrument and timeframe: feather for crypto, parquet for
+equities. Reads prefer parquet when present. Vendors can use separate layers ([Storage by
+source](#storage-by-source-and-the-one-view-a-run-reads)).
+
+See [Project paths](project-layout.md#project-paths). Servers derive `runtime/`,
+`reference/` and shared `data/` from the server root. Keep authored configs outside
 generated directories.
 
-Ohlryn uses the file path to identify the data. The rows alone do not identify
-the instrument. The path combines `data.exchange`, the registered instrument ID,
-and the strategy's timeframe:
+The path identifies the instrument using `data.exchange`, the registered instrument ID and
+the strategy timeframe:
 
 | Instrument | Path under the data root |
 |---|---|
@@ -24,9 +61,7 @@ and the strategy's timeframe:
 | perpetual `DEMOPERP/USDT:USDT` | `demo-venue/futures/DEMOPERP_USDT_USDT-1d-futures.feather` |
 | equity `AAPL` | `stocks/{exchange}/1d/AAPL.parquet` |
 
-Replace `/` and `:` in instrument IDs with `_` when forming filenames.
-Ohlryn opens only files that match declared instruments. It does not discover
-instruments from other files in the folder.
+Replace `/` and `:` in IDs with `_`. Ohlryn reads declared instruments only.
 
 ## Where the data comes from
 
@@ -39,18 +74,15 @@ ohlryn download --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --data ./
 
 The [standard installation](installation.md) includes download dependencies.
 
-Choose the market with the pair: `BTC/USDT` means spot and `BTC/USDT:USDT`
-means a USD-margined future. Choose the exchange with `--source`: `binance`,
-`bybit`, `okx`, or `hyperliquid`. Use that exchange's folder name in your run
-config. The download uses public endpoints and does not read, require, or
-accept an API key.
+Use `BTC/USDT` for spot or `BTC/USDT:USDT` for USD-margined futures. Pick `--source` from
+`binance`, `bybit`, `okx` and `hyperliquid` and use its folder name in the run config.
+Exchange downloads use unauthenticated public endpoints.
 
-US equities are downloaded with `--source eodhd --pair SPY`. That source needs a
-key, read from `EODHD_API_KEY` in the environment or `~/.config/ohlryn/.env`, and
-writes raw daily bars, splits and dividends to
-[its own layer](#storage-by-source-and-the-one-view-a-run-reads). See
-[Market data acquisition](../market-data-acquisition.md). Getting each source's key, its plan
-limits, its commands and what to do when a check fails are in [Data sources](data-sources.md).
+Download US equities with `--source eodhd --pair SPY`. Set `EODHD_API_KEY` in the
+environment or `~/.config/ohlryn/.env`. Raw bars, splits and dividends use [a separate
+source layer](#storage-by-source-and-the-one-view-a-run-reads). See [Market data
+acquisition](../market-data-acquisition.md) for rules and [Data sources](data-sources.md)
+for keys, plan limits, examples and troubleshooting.
 
 Check these points before relying on the downloaded data:
 
@@ -79,7 +111,9 @@ three archive files. REST request limits are shared within the process.
 On a TTY, a temporary Rich screen shows completed/total jobs, active
 pair/timeframe, elapsed time, the latest outcome, and network, retry or request
 budget waits. Narrow panes and resize use the actual terminal cell width;
-there is no invented per-page percentage. Worker logs use one terminal writer.
+there is no invented per-page percentage.
+
+Worker logs use one terminal writer.
 The temporary screen is restored on completion or cancellation, followed by
 the result lines and one final summary. Non-TTY output uses flushed,
 append-only planning/start/wait/completion/error messages without cursor codes.
@@ -227,7 +261,9 @@ neither writes no such key.
 Split and dividend rows carry `observed_at`, the moment Ohlryn **first saw that value**. A
 correction does not change a row; it is a new row with a later `observed_at`. A
 point-in-time read takes, per event, the latest row observed by then, and a dividend
-stated with an amount supersedes a `pending` announcement of the same ex-date. An event a
+stated with an amount supersedes a `pending` announcement of the same ex-date.
+
+An event a
 whole-history refresh no longer states gets a `withdrawn` row, and an event whose latest
 row withdraws it is not read -- so a source that restates a dividend under another kind
 does not leave it in the ledger twice. An empty answer withdraws nothing.
@@ -241,7 +277,9 @@ observed -- the same opt-in the macro series contract uses for unattested releas
 A strategy reads the dividends of the symbols it declared in `dividends`, and no others:
 those are the ones a live reference refresh keeps current. Read while the engine decides a
 candle, the history holds only the rows known by that candle's moment, each with the moment it
-became known in `known_at`. Read where no candle is being decided -- a whole-frame analysis
+became known in `known_at`.
+
+Read where no candle is being decided -- a whole-frame analysis
 pass -- it holds every row, and `current()` is refused: name each row's moment with
 `visible_through(t)`, or earlier rows would see later dividends.
 
@@ -274,7 +312,9 @@ ohlryn data legacy --data ~/.local/share/ohlryn/data
 
 The command changes nothing. Whether a file can go depends on every reader of the root --
 other configs, bots built from an older engine, other tools -- which no listing of the root
-can see, so removing one is left to whoever can check them. A macro file under another
+can see, so removing one is left to whoever can check them.
+
+A macro file under another
 naming is not converted, because that would mean inventing its release dates
 (`released_date`); declare it in `macro` and fetch it again from FRED instead. A series held
 only in the older FRED path is continued into its source directory's parquet by the next
@@ -382,7 +422,9 @@ refused with the same message in each.
 
 **Aligned to sessions.** Sources stamp the same daily bar differently -- a
 research vendor at 00:00 UTC of the session date, a broker at 00:00 New York
-time -- and the source-layered view can hold both. Each bar is put on the one
+time -- and the source-layered view can hold both.
+
+Each bar is put on the one
 session its interval overlaps, and a strategy reads frames indexed by the
 session's date at 00:00 UTC with `open`, `high`, `low`, `close`, `volume` and
 `raw_close`. A bar on no session (a weekend placeholder) is left out; a bar
@@ -391,7 +433,9 @@ overlapping two sessions, or two bars on one session, is refused.
 **Adjusted prices, and the close as traded.** `open`, `high`, `low` and `close` are
 [adjusted](#adjustment-is-rebuilt-from-corporate-actions) for every split and dividend the
 store holds, those after the decision included. A ratio of two closes is so a total return,
-the same whenever it is read; a close's level is not. A backtest's store holds the dividends
+the same whenever it is read; a close's level is not.
+
+A backtest's store holds the dividends
 after its decision and a live one's does not yet, so a level computed from `close` differs
 between them. Read a level -- a dividend yield, a price threshold -- from `raw_close`, the
 session's close as traded.
@@ -464,7 +508,9 @@ open, and the two modes agree.
 **Dividends of a signal input.** A symbol declared in both `signal_inputs` and `dividends`
 has its dividends read where the input is -- its market and its source as the main one -- with
 the same `self.dp.load_dividends(symbol)` and the same bound to the decision's moment, in a
-backtest and a live run alike. A crypto strategy can so compute a fund's yield from the
+backtest and a live run alike.
+
+A crypto strategy can so compute a fund's yield from the
 fund's own dividends and its `raw_close`. Its other dividend symbols are read from its own market as
 before, which a crypto venue does not have.
 
@@ -483,34 +529,17 @@ compares, so changing it asks for a new backtest.
 
 ## US equity history a KIS bot keeps
 
-> A KIS bot whose config names `data.sources` keeps source layers instead of what follows.
-> Its reference refresh first refreshes the main sources' layers (EODHD, say) and the
-> declared macro series by the same download rules, with the keys under their fixed names
-> in the bot's environment file. Then it continues the KIS history raw into `kis/us/1d/` and
-> its dividends into `kis/us/dividends/`. The KIS layer fills only the recent sessions the
-> main source has not published yet, and the adjustment is rebuilt from the main source's
-> ledger.
->
-> The vendors are asked at most once per refresh slot (a day, for a daily strategy): once
-> they have answered, a retry in the same slot -- KIS not having published the session yet,
-> say -- does not ask them again. The exception is a refresh refused because KIS priced a
-> split or dividend the stored ledger does not hold: only the vendor can state it, so it is
-> asked again once an hour has passed since that refusal. Each step in KIS's adjustment --
-> more than a cent and a half, or 0.01%, off the factor of the session before -- has to match
-> a ledger action between that session and the one before; an action elsewhere does not
-> account for it. KIS states closes to the cent, so a dividend of a cent and a half a share or
-> less that no source holds is not seen this way; it is adjusted once the vendor states it.
->
-> When a vendor refresh fails and the main layers already hold an earlier history, the
-> refresh goes on: KIS fills the sessions after that history, adjusted by its ledger. The
-> journal says `WARNING vendor refresh: ...` and the reference records it under
-> `refresh.warnings`. A failed vendor is not asked again for an hour. The refresh still fails
-> -- and so alerts -- where KIS priced an action the ledger lacks, where a symbol's main bar
-> source holds no history yet (or the sources name none), and where that history ends more
-> than five sessions before the newest one owed. The state is kept in
-> `reference/<runtime-id>/<strategy-id>.vendor.json`. Declared macro series have no
-> second source, so a failed one still fails the refresh. What follows is how a bot without
-> `data.sources` keeps its history.
+**KIS bots with `data.sources`** first refresh primary sources such as EODHD and declared macro series using keys from the bot environment file. Store KIS raw prices under `kis/us/1d/` and dividends under `kis/us/dividends/`. KIS fills only recent sessions missing from primary data. Adjust using the primary ledger.
+
+| Situation | Result |
+| --- | --- |
+| Normal | Query each vendor once per refresh slot, daily for daily bars. |
+| Vendor error | Retry after an hour. With sufficient history, continue from KIS and record `WARNING vendor refresh: ...` in the journal and `refresh.warnings`. |
+| Refresh fails | Missing primary source or history, lag beyond five sessions, macro failure, or a KIS adjustment absent from the ledger. For the last case, query the vendor again after an hour. |
+
+Adjustment changes exceeding 1.5 cents or 0.01% must match a corporate action between those sessions. Unrecorded dividends of at most 1.5 cents per share may go undetected until the vendor reports them. Check `reference/<runtime-id>/<strategy-id>.vendor.json` for state.
+
+The following applies to bots without `data.sources`.
 
 A KIS bot's reference refresh continues the research store with KIS's own data,
 signed with the bot's key. Two files per symbol, both beside the research
@@ -535,21 +564,15 @@ candles:
   (`regular`, `special`), with `amount` per share in `currency`, `record_date`,
   `pay_date`, `announced_date`, `confirmed`, `withdrawn` and `observed_at`.
 
-KIS states a dividend's amount only around its payment, weeks after it went ex.
-Until then the dividend is a row of kind `pending`: its dates, no `amount`, not
-`confirmed`. A strategy summing a trailing year of dividends can therefore tell
-"no dividend" from "a dividend whose amount is not known yet", and decide what
-to do about the second. The file keeps every version it was told, each with the
-`observed_at` it was first seen: a stated amount is a new version beside the
-announcement, a restated amount another, and an announcement a later read no
-longer makes is a `withdrawn` version rather than an erased row. A confirmed
-dividend is never withdrawn by a later read that omits it. A point-in-time
-reader takes the latest version seen by its moment, so a dividend announced
-before its ex-date stays pending there until its amount was actually seen -- an
-overwritten announcement would have made the amount look known from the ex-date.
-Files written before versions were kept read as they are. Dividends are read
-from T+1 settlement (2024-05-28) on, when the record date KIS states became the
-ex-date.
+KIS usually reports the amount near payment, weeks after the ex-date. Coverage starts on 2024-05-28 (T+1), when record and ex-dates aligned.
+
+| Status | Meaning |
+| --- | --- |
+| `pending` | Only the date is known. Missing `amount` does not mean zero. |
+| `confirmed` | The amount is known. Corrections create new versions. |
+| `withdrawn` | An unconfirmed notice disappeared. Confirmed dividends survive omissions. |
+
+Point-in-time reads use the latest version observed by then (`observed_at`). Older unversioned files remain readable.
 
 ```jsonc
 {"id": "income", "timeframe": "1d", "instruments": ["AAPL"], "dividends": ["AAPL"]}
@@ -639,20 +662,11 @@ ohlryn download --config configs/demo-rank.json --start 2019-09-01
 ohlryn download --config configs/demo-rank.json --all --start 2019-09-01
 ```
 
-The first command uses the configured instruments; the second expands to all
-symbols matching its source/market/quote. A selector-only
-`live.instrument_universe` bootstraps from the public historical list, leaving
-out the pairs no classification evidence names a class for -- the stored
-observations plus the exchangeInfo this download records (stored observations
-alone with `--no-universe-metadata`). Their candles would stop the next
-selector-only backtest as unclassified, so the run names them on a
-`left out N unclassified selector pairs: ...` line and still exits `0`. A pair a
-fixed list or `--pair` states, and `--all`, are downloaded as stated. Multiple
-configs are accepted, with each strategy's required timeframes and overlapping
-requests merged. Explicit CLI pair/timeframe/source/venue/dates/data override
-matching config fields. Default storage follows the config's project/Ohlryn
-root. Without `data.start/end`, the request spans 2017-01-01 through now. Use
-`--start` to choose the history you need to prepare.
+The first command fetches configured instruments. The second fetches all instruments for the same source, product and quote currency.
+
+- **Selection** — With only `live.instrument_universe`, start from public history. Classify pairs using stored observations and new exchangeInfo (stored only with `--no-universe-metadata`). Skipped pairs produce `left out N unclassified selector pairs: ...` and exit code `0`. Fixed lists, `--pair` and `--all` are honored as given.
+- **Overrides** — Multiple `--config` files share duplicate requests for required timeframes. CLI pair, timeframe, source, venue, date and data settings take precedence.
+- **Defaults** — Store under the project or Ohlryn root. Omitting `data.start/end` selects 2017-01-01 through now. Use `--start` to change the start date.
 
 ### Stock strategies and macro series
 
@@ -678,7 +692,9 @@ writes nothing and exits `2`, so the inputs one strategy reads are never half re
 This differs from the exchange candle download, which writes what it got and exits `1`. A
 config that also holds exchange strategies keeps that rule for them. Keys are read under
 each source's fixed name (`EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY`); a missing one
-stops the download before any request. The following are refused before any request: a
+stops the download before any request.
+
+The following are refused before any request: a
 symbol with no main source, a main source that cannot state that kind (`kis`, which its
 bot's reference refresh keeps), and a timeframe its main source does not state (EODHD's
 minute bars, say). A strategy reading minute bars also gets the daily bars that adjust them.
@@ -707,7 +723,9 @@ ohlryn download --all --source binance --market-type spot --quote USDT \
 `--all` currently supports Binance. Defaults are perpetual/USDT, or the config's
 market/quote when present. Discovery paginates the daily and monthly public
 archives and adds current newly listed symbols, retaining historical members
-absent from today's listing. Symbols identified by current metadata as another
+absent from today's listing.
+
+Symbols identified by current metadata as another
 contract product (such as TRADIFI_PERPETUAL) are excluded from ordinary
 perpetuals. This is not a crypto-only catalog attesting every historical
 instrument's economic classification. Other sources keep their explicit-pair
@@ -717,6 +735,7 @@ Configs enabling funding costs also acquire actual settlements for their
 perpetual instruments. `--funding`/`--no-funding` overrides the switch; spot
 instruments request no funding. Unavailable instruments/windows do not stop the
 remaining requests; exit codes stay 0 (complete), 1 (partial), 2 (failed).
+
 OI/taker-volume acquisition remains a library operation. Backtests read prepared
 local data and never start acquisition themselves. Public listings and source
 availability may change the next download's candidates.
@@ -727,6 +746,7 @@ Selector-only backtests require local classification evidence in addition to
 candles. `ohlryn download` records it for you: any Binance download that
 includes a USDⓈ-M perpetual (named pairs, `--config` or `--all`) stores the
 exchangeInfo its candle jobs already read, once per data directory and venue.
+
 The response is stored only when it classifies a pair the stored observations
 do not, so repeated downloads do not grow the history or change the snapshot
 list a selector receipt records; the line then reads `unchanged`. A failure or
@@ -765,22 +785,13 @@ exchangeInfo, import an **operator assessment** of official Binance announcement
 ohlryn download-universe-metadata --data /isolated/data --announcements assessment.json
 ```
 
-`--announcements` and `--input` are mutually exclusive. This path is entirely
-offline. It requires a current raw exchangeInfo capture for the absence check,
-and the exact original announcement files. Source paths resolve relative to the
-manifest (absolute paths also work). Each source contains `path`, public `url`,
-actual `request_url`, UTC `retrieved_at`, and the lowercase SHA-256 of the original
-**bytes**, before JSON
-parsing or HTML processing. `current_exchange_info.url` must be
-`https://fapi.binance.com/fapi/v1/exchangeInfo`. Announcement URLs must be HTTPS
-`binance.com` or `www.binance.com` support announcement detail URLs; CMS JSON
-captures use the corresponding public announcement as `url` and the actual CMS
-API URL as `request_url`. The request URL must be the public URL itself or the
-matching Binance CMS `article/detail/query?articleCode=<article-code>` URL.
-For current exchangeInfo, both URLs must be the official endpoint above.
-The importer does not fetch URLs or verify capture freshness. The operator must supply the current
-capture and verify that each retained file belongs to its declared official URL.
-A hash checks integrity, not the origin or truth of an assessment.
+Choose either `--announcements` or `--input`. Import runs offline. **A hash cannot prove origin or freshness.** Verify each original against its official source.
+
+| Input | Rule |
+| --- | --- |
+| File | Use an absolute or manifest-relative `path`. Record UTC `retrieved_at` and lowercase SHA-256 of the original bytes before parsing. |
+| `current_exchange_info` | Both `url` and `request_url` must be `https://fapi.binance.com/fapi/v1/exchangeInfo`. |
+| Notice | Set `url` to the HTTPS announcement detail page on `binance.com` or `www.binance.com`. Set `request_url` to the actual page requested or the official CMS `article/detail/query?articleCode=<article-code>` URL for the same code. |
 
 The manifest has `version: 1`, one `current_exchange_info` source, and a nonempty
 `instruments` array. Each instrument has a local `pair` (e.g. `DOTECO/USDT:USDT`),
@@ -804,6 +815,7 @@ Use `basis: stated` for explicit source facts and `basis: interpreted` for an
 operator's mapping, with a rationale and at least one source index for each.
 For example, mapping the DOTECO token basket to `crypto_index` is an
 interpretation; it does not assert an exchangeInfo `underlyingType: INDEX`.
+
 If settlement is not explicit in retained sources, preserve the gap:
 `{"value": null, "basis": "unknown", "rationale": "Not specified in retained sources.", "sources": []}`.
 The local `:USDT` identity is not a claim that a source proves settlement.
@@ -861,21 +873,12 @@ manifest = {
 Path("assessment.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 ```
 
-The import validates the whole batch before writing. It rejects current members,
-unofficial URLs, altered source bytes, inconsistent pair identities and incomplete
-assessments. The stored version-2 record explicitly has
-`evidence_kind: announcement` and embeds each announcement's original bytes as
-base64, along with public/request URLs, retrieval times, hashes and judgments.
-Current exchangeInfo is stored once as original bytes at
-`universe-metadata/current-exchange-info/<sha256>.json`; each announcement record
-contains only its hash, URLs, retrieval time and a `reference` relative to the
-metadata folder. It is used for the absence check, not as classification evidence.
-The record filename hashes the canonical payload. Replay checks both the record
-fingerprint and source hashes, including the referenced capture. Missing or
-altered captures fail; reimport does not overwrite corrupt captures. Reimporting
-identical valid content preserves all timestamps and bytes. Keep the records
-and referenced captures with the candles: candidate data snapshots include both
-for offline replay without the original input directory.
+A current member, unofficial URL, altered source, mismatched pair or incomplete decision rejects the entire batch.
+
+- Version 2 records (`evidence_kind: announcement`) retain original bytes (base64), both URLs, retrieval time, hash and decision.
+- Store the current list once in `universe-metadata/current-exchange-info/<sha256>.json`. Each notice keeps a relative `reference`, hash, URL and retrieval time. This list establishes absence only.
+- Reads verify filenames, original hashes and references. Missing or altered references fail. Reimport preserves identical bytes and timestamps and never overwrites corruption.
+- Candidate snapshots include both files for offline replay. Keep them with the candles.
 
 Raw version-1 exchangeInfo evidence always takes precedence for a pair, regardless
 of import order, even if it disagrees with the assessment or leaves the class
@@ -887,7 +890,9 @@ change the classifier used for current live exchange rows.
 The common historical/live classifier accepts Binance `PERPETUAL` with `COIN`
 or `INDEX` underlying types (older responses may omit the underlying type).
 By default, `TRADIFI_PERPETUAL` products are excluded; equity/commodity are
-explicit opt-ins through `asset_classes`. Dated contracts remain excluded. INDEX includes crypto
+explicit opt-ins through `asset_classes`. Dated contracts remain excluded.
+
+INDEX includes crypto
 indices such as BTCDOM and the retired DEFI contract, even older rows without a
 `Crypto` subtype. Unfamiliar/conflicting fields stay unclassified. PAXG/XAUT-type
 crypto tokens remain crypto under this contract; issuer-backed commodity token
@@ -897,7 +902,9 @@ Existing caches need this bootstrap before their first selector-only backtest,
 including caches prepared by `download --all` or ordinary instrument-constraint
 acquisition. A current response cannot classify a historical symbol it no longer
 contains. Import authentic older exchangeInfo observations or an official
-announcement assessment for those members; never infer crypto from names or archive presence. The loader lists every
+announcement assessment for those members; never infer crypto from names or archive presence.
+
+The loader lists every
 unclassified local candidate and stops instead of shrinking the historical
 cohort. Earlier crypto observations survive absence in newer snapshots and
 current non-TRADING status. Conflicting preserved classifications and damaged
@@ -908,6 +915,7 @@ New discovery receipts use `local-asset-class-candle-files-v3` with classificati
 basis `binance-asset-class-v2`, carrying the selected policy, product classes,
 evidence hashes, observation paths/times and excluded candidate IDs.
 Previously resolved v1/v2 discovery receipts remain readable as frozen registries.
+
 Old v2 `other` is preserved as `other`, not reinterpreted as equity or commodity.
 Attaching a non-default asset policy to a legacy receipt is refused; re-resolve
 the selector from preserved inputs instead.
@@ -933,7 +941,9 @@ On Binance, `contract: perpetual` selects the perpetual family. `PERPETUAL`
 COIN/INDEX products are crypto; `TRADIFI_PERPETUAL` EQUITY, HK_EQUITY, KR_EQUITY,
 CN_EQUITY, and PREMARKET products (including ETFs/pre-IPO) are equity, and
 COMMODITY products are commodity. FX, unsupported TradFi subtypes, and dated
-contracts are excluded for every supported combination. Unclear crypto metadata
+contracts are excluded for every supported combination.
+
+Unclear crypto metadata
 remains unclassified. PAXG/XAUT-type tokens keep their venue crypto classification;
 commodity opt-in does not reclassify those tokens. Historical selection uses
 preserved product evidence without a current TRADING intersection; live selection

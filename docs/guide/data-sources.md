@@ -1,10 +1,12 @@
+---
+title: "Choose a data source"
+section: "Research"
+purpose: "Check the available sources and inputs for your market."
+---
+
 # Data sources
 
-This page covers each source Ohlryn reads data from: what it provides, how to connect it, and
-how to use it from a strategy. The storage rules they share -- one layer per source, the one view
-a run reads, adjustment rebuilt from corporate actions -- are in
-[Preparing data](data.md#storage-by-source-and-the-one-view-a-run-reads). The exact
-acquisition rules are in the [acquisition contract](../market-data-acquisition.md).
+Runs merge data stored by source and rebuild adjusted prices from corporate actions. [Storage](data.md#storage-by-source-and-the-one-view-a-run-reads) · [Acquisition rules](../market-data-acquisition.md)
 
 | Source | What it provides | Key | How it is fetched | Where it writes |
 |---|---|---|---|---|

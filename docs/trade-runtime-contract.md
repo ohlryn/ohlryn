@@ -1,16 +1,22 @@
+---
+title: "Trade types"
+section: "Configuration and data"
+purpose: "Look up the position and trade types passed to strategy callbacks."
+---
+
 # Trade runtime contract
 
 The domain types a strategy callback receives and returns, and exactly what each
 one does.
 
-`ohlryn.models.trade` owns eleven callback-visible types: `PositionSide`,
-`OrderType`, `StopLossTakeProfitContext`, `PositionEffect`, `EntryTargetContext`,
-`OrderSpec`, `TakeProfitRequest`, `Order`, `Trade`, `EntryCandidate`, and
-`GridEntry`. A strategy meets them through its callbacks — an entry-target
-callback receives an `EntryTargetContext`, an entry callback answers with an
-`OrderSpec`, a risk callback is handed a `Trade`, a grid callback returns
-`GridEntry` values — so this is the reference for what those objects carry and
-how they behave.
+The 11 callback types in `ohlryn.models.trade` are grouped by use.
+
+| Use | Types |
+| --- | --- |
+| Entry targets and candidates | `EntryTargetContext`, `EntryCandidate` |
+| Orders and grids | `OrderSpec`, `Order`, `OrderType`, `GridEntry` |
+| Positions and trades | `PositionSide`, `PositionEffect`, `Trade` |
+| Stops and take profits | `StopLossTakeProfitContext`, `TakeProfitRequest` |
 
 ## Public runtime contract
 
