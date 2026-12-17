@@ -145,12 +145,7 @@ exactly, which makes it worse rather than better.
 `workers` decides how many processes evaluate candidates at once; one runs them
 here, which is what a small search or a debugging session wants.
 
-Where the interpreter **spawns** workers rather than forking them — macOS and
-Windows by default — each worker re-imports the module the run started from. A
-session with no module to re-import cannot satisfy that, so a search started
-from a REPL, a notebook, or a script piped in on stdin is refused before the
-first candidate rather than left to die as a vanished process. Start it from a
-script with the usual guard:
+With **spawn** (the macOS and Windows default), each worker reimports the launching module. REPL, notebook and stdin searches fail before the first candidate. Use a script with the guard below.
 
 ```python
 if __name__ == "__main__":

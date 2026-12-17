@@ -49,11 +49,7 @@ keep their declared order, capital weights, risk settings and schedules; the
 command does not rescale a strategy to 100% of the account. Unknown IDs fail
 before a run artifact is written.
 
-In an interactive terminal, the CLI shows a progress bar with elapsed and
-remaining time while the backtest runs. The built-in Python engine reports
-data preparation and simulation progress. External backends show run and
-publication stages without a simulation percentage. Redirected output has no
-progress display.
+Only interactive terminals show progress, elapsed time and ETA. Python reports data preparation and simulation progress. External backends show only execution and saving.
 
 For an `ohlryn.toml` project with `[paths].root`, omit `--output` to publish
 candle backtest artifacts under `<root>/runs`. An explicit `--output` still
@@ -63,12 +59,7 @@ describes the separate strategy source and market-data paths.
 
 ## Run faster with a Rust port
 
-A strategy can also run as a Rust port of the same Python class, usually several
-times faster, which matters most for parameter searches and walk-forward
-analysis. The Python strategy stays the reference: the port must produce the
-same trades as the Python strategy on the same data. A project created by
-`ohlryn init` already holds Rust ports of its demo strategies in
-`crates/strategies` and builds them into the `rust` engine when it is installed:
+Installing a project created with `ohlryn init` builds the demo strategy in `crates/strategies` for the `rust` engine. On identical data its trades must match the Python strategy.
 
 ```bash
 uv sync
@@ -101,6 +92,7 @@ ohlryn report /absolute/path/to/runs/run-id --open --no-browser
 Several **complete candle documents** compose one shared account and one artifact.
 Their strategy entries keep file/entry order, IDs, weights, parameters and calendars.
 Weights are not normalized: two `capital_weight: 1.0` entries remain `1.0`.
+
 Different file defaults for costs or data exchange become strategy overrides;
 explicit strategy overrides take precedence. Account, data window, execution,
 mark/liquidation policy and resolved workspace must agree. Duplicate IDs, invalid
@@ -119,6 +111,7 @@ The full default `backtest-report` still prints its summary, statistical checks,
 annual/instrument/strategy tables and monthly grid. `--renderer` and `--plain`
 keep their existing meaning; `--no-report` suppresses only that terminal result,
 including when combined with `--report`. The server stays alive until Ctrl-C.
+
 Headless Linux skips the browser opener and prints the local URL. Opener/server
 failure preserves the completed artifact and prints an absolute reopen command.
 For allocation, `--report` also publishes to `./runs` if no `--output` was supplied.
@@ -130,51 +123,41 @@ costs. It offers asset/strategy selection, equity/drawdown, monthly/yearly and
 other period returns, trade inspection, linked price charts and JSON export.
 Selected trade PnL is **net**. Filters show a **closed-trade net PnL contribution**
 curve: account initial cash plus selected completed trade results, booked at each
-final exit. Partial exits and costs remain in the final net result; their original
+final exit.
+
+Partial exits and costs remain in the final net result; their original
 cash timing and intratrade MTM marks are not reconstructed. ROI, CAGR and MDD refer
 to this contribution path, not an independently sized strategy backtest. Open
 trades or missing net results/exit times make the contribution unavailable with a
 reason. Selecting all pairs/strategies returns the original account report.
 
-Annual R maps to canonical gross `annualized_r_multiple`; trade R retains the
-original whole-account risk score even under filters. Average trade return is
-gross PnL / original entry account equity; trade PnL % is net on that same equity.
-Yearly drawdowns come from calendar equity marks, while counts/wins use the final
-exit year and net results. They do not borrow the entry-year gross annual table.
-Selected total costs are gross minus net trade PnL; commission/funding breakdowns
-remain unavailable when the ledger has no per-trade attribution.
-Price charts read only declared run inputs under the supplied data root, including
-warm-up and informative frames, and require the canonical input fingerprint to
-match using that producer's contract. Native runs record optional `price_inputs`
-for resampled and auxiliary inputs. If an older artifact lacks the
-declaration needed to reproduce its fingerprint, rerun the backtest to produce
-a verifiable chart.
-Reopening without `--data` retains result analysis and reports why price
-charts are unavailable. Missing or changed inputs also state the reason.
-New Python/native runs save the strategy's actual analyzed chart columns and
-runtime `charts` declarations, including scheduled parameters. Main/subplot line
-and scatter series have independent toggles; missing values remain gaps. Reopening
-these snapshots needs no strategy workspace.
+| Report | Basis |
+| --- | --- |
+| Annual R | Gross `annualized_r_multiple`. Filtered trades retain the original account risk basis |
+| Average trade return / trade PnL % | Gross / net PnL respectively, divided by original account equity at entry |
+| Annual drawdown | Calendar-year account equity |
+| Trade count and win rate | Final exit year and net outcome |
+| Selected costs | Gross minus net. Missing trade attribution leaves fee and funding splits unavailable with a reason |
+
+**Price chart unavailable** — Check `--data` and original files. Input fingerprints include warmup and informative bars. Rerun older native artifacts missing required `price_inputs` declarations.
+
+New Python and native runs save indicators with scheduled parameters and `charts` settings. Reopen without the strategy workspace and toggle lines and scatter plots individually. Missing values leave gaps.
 
 For historical native runs without snapshots, opt in with
 `ohlryn report <artifact> --open --data <root> --workspace <original-strategies>`.
 This requires the original provider archive in the uv cache, matching strategy
 sources, Git SDK history, and the Rust/maturin build tools. The viewer verifies the
 original implementation/source and all input receipts before calculating analysis
-columns in an isolated temporary bridge. It never replays trades. Changed or
+columns in an isolated temporary bridge.
+
+It never replays trades. Changed or
 unverifiable sources/inputs show an unavailable reason; legacy Python runs lacking
 helper-version receipts also remain unavailable. The original artifact/data are
 read-only. Per-trade cost attribution and missing account marks remain unavailable
 where not persisted. A blank cell means the value is unavailable.
 
 
-Chart paging retains at most two candle pages. The report verifies original inputs
-and connects analyzed indicators once per cached chart, then selects each page
-through its timestamp index. The viewer reuses chart/series/marker objects across
-pages and caches UTC/KST formatters, including during continuous panning while
-requests are pending. Empty subplot panes retain their declared indexes when
-indicators are toggled. No price or indicator values are resampled for this
-optimization.
+Charts keep up to two pages of candles at the original price and indicator resolution. Toggling indicators preserves panel order.
 
 Automatic drawdown charts keep at most 2,000 points, preserving endpoints, asset
 extremes and the worst five episodes' exact peaks/troughs/recoveries with their

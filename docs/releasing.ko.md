@@ -30,12 +30,7 @@ Rust crate인 `ohlryn-engine`의 버전은 공개 Rust API에 대해 SemVer를 �
 
 ## Rust provider와 Ohlryn 변경
 
-Rust provider는 Ohlryn 하나에 맞춰 컴파일됩니다. 그 crate들이 온 Git 커밋이거나, 빌드에
-쓴 checkout의 crate 소스입니다. provider는 그 빌드를 기록하고 다른 Ohlryn 옆에서는 로드를
-거부하므로, 캔들 루프가 바뀔 때 사람이 올려야 할 번호가 없습니다. 다른 Ohlryn은 곧 다른
-빌드입니다. uv로 provider를 설치하는 저장소는 Ohlryn 고정이 바뀌면 provider를 다시
-빌드합니다. 저장소의 lock이 provider의 cache key이기 때문입니다. 전역 CLI 옆에 설치한
-provider는 `ohlryn provider build`로 다시 빌드합니다.
+Rust provider는 빌드에 사용한 Ohlryn 커밋이나 로컬 crate 소스와 일치해야 로드됩니다. uv 프로젝트는 Ohlryn 고정값이 바뀌면 lock을 기준으로 다시 빌드합니다. 전역 CLI를 쓴다면 `ohlryn provider build`를 실행하세요.
 
 parity fixture(`crates/ohlryn-engine/tests/fixtures/python_parity.json`)는 Rust 루프를
 Python 엔진의 결과에 맞춰 두는 테스트이지 버전이 아닙니다. 그 결과를 바꾸는 변경이면

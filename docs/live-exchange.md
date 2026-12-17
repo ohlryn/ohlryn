@@ -29,10 +29,8 @@ From a repository checkout (the package is not published to an index yet):
 pip install '.[live]'
 ```
 
-A default install has no HTTP or websocket client at all, because a backtest
-never opens a socket. Calling into `ohlryn.live` without the extra raises
-`LiveDependencyError`, which names the command above rather than failing with
-an `ImportError` from inside a transport layer.
+Authentication transports are optional. Calling `ohlryn.live` without the extra raises
+`LiveDependencyError` with the installation command above.
 
 ## Credentials are given, never found
 
@@ -77,7 +75,9 @@ frame = await market.fetch_ohlcv("BTC/USDT:USDT", "1m", limit=100)
 Such a client reads candles, prices, instrument rules and settled funding
 rates, and nothing that belongs to an account. A request that would need a
 signature raises `CredentialsNotGiven` before anything is sent, and on Binance
-an order is refused before it takes a rate-limit slot. On Binance,
+an order is refused before it takes a rate-limit slot.
+
+On Binance,
 `initialize()` skips the order rate limit, which only an account can be asked
 for, and `get_max_leverage()` answers `None` (unknown) without asking for the
 account's leverage brackets.
@@ -106,7 +106,9 @@ connection loss, ambiguous HTTP 5xx response, or unknown error never enters
 this recovery or starts a clock refresh; this change does not expand the
 connector's pre-existing transport/error retry policy. That pre-existing
 policy can separately replay signed writes after some connection, server, or
-rate-limit failures. The one request sent after timestamp recovery is final:
+rate-limit failures.
+
+The one request sent after timestamp recovery is final:
 its transport or application error is surfaced rather than entering that
 policy. If startup synchronization fails, initialization continues on the host
 clock. If refusal recovery cannot synchronize, the refusal is surfaced; if the
@@ -212,7 +214,9 @@ symbol setter to each instrument, preserving Binance's behavior.
 Bybit linear reads signed `GET /v5/account/info` once for a nonempty batch and
 requires a known UTA status (`3`, `4`, `5`, `6`) and an exact mode match:
 `cross` → `REGULAR_MARGIN`, `isolated` → `ISOLATED_MARGIN`. Portfolio margin
-does not match either policy. Unknown/classic accounts, missing or unknown
+does not match either policy.
+
+Unknown/classic accounts, missing or unknown
 fields, a mismatch and lookup failures stop the binding before leverage or
 orders. Unrelated optional/deprecated response fields are ignored. Neither
 the abandoned symbol endpoint nor an account-wide margin write is called.
@@ -275,7 +279,9 @@ requests, and Bybit authenticates the socket, so both managers refuse
 a `MarketStreamBinding` or `OrderStreamBinding`. Their `manager` is typed by
 what the run calls on it — `MarketStreamManager` and `OrderStreamManager`,
 both protocols — so every `BaseStreamManager` is one, and so is anything else
-with those members, such as a wrapper over another venue's stream. A run also
+with those members, such as a wrapper over another venue's stream.
+
+A run also
 reads `get_subscription_status()`, `connected` and `connection_epoch` where a
 manager has them; without the last two it cannot tell a live order stream
 from a quiet one, and keeps polling as if there were no stream.
@@ -342,7 +348,9 @@ is long enough when the operator can tolerate learning about the items above
 that late. `runtime.account_audit_interval_seconds` states it, and defaults to
 a minute — the window a venue counts request weight in, so one audit per window
 is the most a run can make without its own audits competing for the same
-budget. One item on that list does not wait for the interval: a reconnected
+budget.
+
+One item on that list does not wait for the interval: a reconnected
 order stream is audited at once, because the gap the dropped socket left is
 precisely the fills nobody pushed.
 
@@ -350,6 +358,7 @@ The other way round, an audit the interval alone made due waits while a
 strategy's entry lead window is open: it would otherwise run before the early
 decision, which has seconds to reach the venue. The last audit succeeded, so its
 reading stands, and the audit runs a moment after that candle's close.
+
 The routine poll of a resting order the venue has already acknowledged waits the
 same way. Nothing else waits — a failed or refused audit, a replaced socket, a
 requested book read, an unhealthy stream, an order still owed its confirmation —
@@ -373,12 +382,15 @@ and against live accounts on 2026-09-17.
 
 Two consequences for an adapter. Bybit needs de-duplication — a push is not
 evidence that anything moved, and `seq` is what tells one apart from a repeat.
+
 Binance needs its reason code read, because `a.m` is how one push is told from
 another: `ORDER`, `FUNDING_FEE`, `DEPOSIT`, `WITHDRAW`, `WITHDRAW_REJECT`,
 `ADJUSTMENT`, `INSURANCE_CLEAR`, `ADMIN_DEPOSIT`, `ADMIN_WITHDRAW`,
 `MARGIN_TRANSFER`, `MARGIN_TYPE_CHANGE`, `ASSET_TRANSFER`,
 `OPTIONS_PREMIUM_FEE`, `OPTIONS_SETTLE_PROFIT`, `AUTO_EXCHANGE`,
-`COIN_SWAP_DEPOSIT`, `COIN_SWAP_WITHDRAW`. Funding moves a balance and no
+`COIN_SWAP_DEPOSIT`, `COIN_SWAP_WITHDRAW`.
+
+Funding moves a balance and no
 position; a deposit moves a balance that no fill explains. Treating either as
 an order would be wrong, and treating the balance as unexplained would be worse
 — the run would have no account history at all between audits.
@@ -391,7 +403,9 @@ There is already a place for that. `project_capital` measures return and
 drawdown against a certified baseline and subtracts net cash flow from the
 equity it compares — `flows` of `kind` `deposit` or `withdrawal`, each inside an
 `observed_from`/`observed_to` window, and a point is only called complete when
-those windows cover it. Today that record arrives as an operator-attested
+those windows cover it.
+
+Today that record arrives as an operator-attested
 document through `import_capital_evidence`. A stream that publishes `DEPOSIT`
 and `WITHDRAW` with `bc` can supply the same flows, and the coverage window it
 claims is simply the time the stream was connected — which is also why the
@@ -399,7 +413,9 @@ window exists rather than being assumed.
 
 Both push authoritative numbers, not just the fact of a change: Binance sends
 `pa`/`ep` for the position and `wb`/`cw`/`bc` for the balance, Bybit sends
-`size`/`entryPrice` and a full account block. A consumer can therefore snap its
+`size`/`entryPrice` and a full account block.
+
+A consumer can therefore snap its
 accumulated value to the venue's on every event it receives, which is drift
 correction that no longer waits for the audit. Bybit additionally pushes
 `liqPrice` and `adlRankIndicator`, so on that venue the risk of an
@@ -419,7 +435,9 @@ look periodic even though the calls that draw them are not.
 Candle reads are paced by that same number and by nothing else. A read goes out
 at once unless the count reported for the current minute has reached 80% of the
 IP's per-minute weight (`exchangeInfo.rateLimits`, 2,400 when this was written);
-then it waits for the next minute boundary on the venue's clock. A count is
+then it waits for the next minute boundary on the venue's clock.
+
+A count is
 filed under the minute its request was sent in, so the busy end of one minute
 never holds back the first read of the next — the read a candle-close decision
 is waiting on. Orders and account reads are never held back by it, and the
@@ -436,6 +454,7 @@ A refusal answered by sleeping inside the queue turns venue congestion into
 trading latency, so the audit's account reads are the ones that do not sleep.
 `get_positions` and `get_open_orders` take `retry_rate_limit=False`, and the
 connector raises `ExchangeRateLimited` rather than waiting and asking again.
+
 Which of its own numbers means "too often" is the connector's to know: a run
 that had to compare `-1003` against `10006` itself would be carrying a table it
 has no way to keep current, and would count one venue's congestion as another's
@@ -452,10 +471,13 @@ the run's queue: one that adds exposure is refused (`account_not_reconciled`)
 while the run cannot add exposure -- the order stream down or unreconciled,
 or on a venue without one the last audit failed -- while one that takes risk
 off still goes out.
+
 Binance and Bybit report a rate refusal, and every other refusal their error
 pages name as a check on the request or the order, as
 `DefinitiveOrderRejection`, so a refused order reads as refused rather than as
-an ambiguous submission that may have landed. That includes the account
+an ambiguous submission that may have landed.
+
+That includes the account
 restrictions they name, and two codes their pages do not: Binance `-4411`
 (the TradFi-Perps agreement is not signed) and Bybit `110126` (a required
 agreement is not signed), both seen refusing an entry on 2026-10-13. A refused
@@ -465,7 +487,9 @@ That excuse is spent after one window. A venue reports an hours-long IP ban
 with the code it reports a busy minute with — Binance puts `banned until` in a
 `-1003` — so a refusal that survives a whole window of the run not asking at
 all is counted like any other failed observation, and a run without an order
-stream reports itself as not having seen its account until it does. Otherwise a
+stream reports itself as not having seen its account until it does.
+
+Otherwise a
 banned run would stand down, report itself reconciled, and go on trading
 against an account nothing had audited for as long as the ban lasted — and on
 a default config, where the failure threshold is omitted, nothing else would
@@ -499,20 +523,9 @@ of them the run halts its own entries.
 
 ## What a KIS US stock account does and does not carry
 
-`KisUsStockClient` reads a Korea Investment & Securities overseas account for
-the three US markets — NASDAQ, NYSE and AMEX. It is a cash account, and it
-declares what that means rather than absorbing it: `MAX_ACCOUNT_LEVERAGE` is
-`1`, `MARGIN_SUPPORTED` and `SHORT_SELLING_SUPPORTED` are `False`, and Ohlryn
-enforces all three — each where it can actually be enforced, which is not one
-place. The leverage ceiling is refused at assembly, because a declared leverage
-sizes every order and discovering it per candle would walk the whole run and
-report a strategy that never traded. Margin binding is omitted: the runner
-reads `MARGIN_SUPPORTED` and sets neither a margin mode nor leverage on the
-venue, because that call does not exist on a venue with no margin; the connector
-refuses the call if anything does make it. For the same reason assembly refuses a
-bot document whose `account.margin.policy` is not `cash`: the console reads the
-document's policy and notifications and the cost ledger read the venue's
-declaration, so a disagreement would show one bot as two different accounts.
+`KisUsStockClient` supports **cash accounts** on Nasdaq, NYSE and Amex. Setup requires `account.margin.policy` to be `cash` and enforces `MAX_ACCOUNT_LEVERAGE = 1`.
+
+Both `MARGIN_SUPPORTED` and `SHORT_SELLING_SUPPORTED` are `False`. The runner skips margin and leverage configuration. The connector rejects direct attempts.
 
 **Short selling is refused when an intent is actually a short**, in
 `LiveExecutionCoordinator.submit`, and not at assembly: a strategy's `can_short`
@@ -536,7 +549,9 @@ Unused component fields may be absent.
 `free + used`, and wallet `total` subtracts unrealized PnL from that equity.
 Sale proceeds are counted once, in `free`; a resting sell adds no cash reserve.
 The reads remain separate observations, with the fee and timing limitations
-described by the connector. These fields and real/demo transaction IDs were
+described by the connector.
+
+These fields and real/demo transaction IDs were
 checked against the [official KIS sample](https://github.com/koreainvestment/open-trading-api/tree/d8c7f7936793f85dc1e9c364ba5dc66832353f8c/examples_llm/overseas_stock/inquire_psamount)
 on 2026-11-02.
 
@@ -545,7 +560,9 @@ on 2026-11-02.
 Nine declarations, and they are not all constraints. Four forbid something and
 so produce a refusal; four say what the venue offers, which changes what this
 framework does rather than turning anything away; one is what a connector needs
-before it can be built at all. **The enforcement point differs on purpose** — a
+before it can be built at all.
+
+**The enforcement point differs on purpose** — a
 ceiling that sizes every order cannot wait until the first order, and a refusal
 that depends on what an intent actually is cannot happen at assembly. What does not
 differ is how a declaration is *read*: `VenueDeclarations.of(venue)` reads them
@@ -574,7 +591,9 @@ Limit orders only. KIS publishes no market order for overseas stock, so
 limit at a price nobody chose. An order rests for the session: the order
 `create_order` returns carries `time_in_force` `DAY`, because the venue cancels
 what is unfilled at the close and reporting that as `GTC` would say "until
-cancelled" about something that disappears at the bell. Orders read back from
+cancelled" about something that disappears at the bell.
+
+Orders read back from
 the open-order and history reads still report `GTC`.
 The connector declares `MARKET_ORDERS_SUPPORTED = False` and the engine is the
 one that picks a price: a portfolio strategy here declares
@@ -618,7 +637,9 @@ by the account rather than by any directory a document names, at
 `~/.ohlryn/accounts/<fingerprint>/account.lock`, which a live run and an
 allocation command both take. **Only a run that can place an order takes it** —
 one with `runtime.orders` disabled cannot write, so locking it would refuse a
-monitoring run or a read-only smoke test beside a live driver and buy nothing. The path comes from the account alone on purpose:
+monitoring run or a read-only smoke test beside a live driver and buy nothing.
+
+The path comes from the account alone on purpose:
 a lock under a configured directory cannot stop two documents that disagree
 about that directory, which is the accident it exists to prevent. A venue that
 cannot name an account keeps exactly the protection it had.
@@ -627,7 +648,9 @@ A run refused by it exits 2 with `another Ohlryn process is already acting on
 this account` — `AccountInUse` from `ohlryn.application.accounts` — the same
 shape as the runtime-directory refusal; an allocation command raises
 `AllocationRunInProgress` over the same file, because "an allocation run is
-already going" is what an operator of *that* command needs to read. Set
+already going" is what an operator of *that* command needs to read.
+
+Set
 `OHLRYN_ACCOUNT_LOCK_ROOT` to move the lock tree — machine state rather than
 document configuration, because a path a document could name is a path two
 documents could disagree about, which is the accident the lock exists for.
@@ -676,7 +699,9 @@ Cancelling states the order's own remaining quantity, read back from the book
 rather than assumed. A cancel that names some other number cancels that many
 shares and leaves the rest resting — silently, because the venue accepts it.
 There is no bulk cancel, so `cancel_all_open_orders` issues one call per resting
-order. It attempts all of them rather than stopping at the first failure — a
+order.
+
+It attempts all of them rather than stopping at the first failure — a
 flatten that stops halfway leaves orders resting with no record of which ones —
 and it returns only when every one went, naming the survivors in one refusal
 otherwise. That is the contract the other connectors publish: it returned, so
@@ -741,9 +766,15 @@ document again.
 
 ### One account socket for prices and execution notices
 
-The same KIS client shares one physical connection between its price and execution-notice feeds. Each feed becomes healthy only after its own subscriptions are acknowledged; notices also need their cipher key and IV. Refreshing the price universe or closing one feed leaves the other feed connected, and the last feed closes the socket. Restarting notices on a retained price socket creates a new feed epoch, so the runner reconciles the account before admitting exposure just as it does after a socket reconnect.
+The same KIS client shares one physical connection between its price and execution-notice feeds. Each feed becomes healthy only after its own subscriptions are acknowledged; notices also need their cipher key and IV.
 
-The [KIS service notice of 2026-04-20](https://apiportal.koreainvestment.com/community/10000000-0000-0011-0000-000000000001/post/d0d1a83f-6f8d-4437-9700-6d26702fd989) permits 41 registrations on one account connection. Execution notices use one HTS-ID subscription that may cover multiple linked accounts, leaving 40 slots for prices. The connector forwards a notice only when its full account identity (10 digits or 8-2 notation) matches the configured account exactly. An eight-digit account prefix, a missing or malformed identity, and another account are rejected; REST account reads remain the fallback. The live notice account format has not yet been verified. Exceeding the combined cap raises `KisSubscriptionLimitReached`. Without an HTS ID the client uses the price feed alone and learns fills through REST polling. HTS IDs, approval credentials, cipher keys/IVs and account payloads are kept out of stream logs.
+Refreshing the price universe or closing one feed leaves the other feed connected, and the last feed closes the socket. Restarting notices on a retained price socket creates a new feed epoch, so the runner reconciles the account before admitting exposure just as it does after a socket reconnect.
+
+The [KIS service notice of 2026-04-20](https://apiportal.koreainvestment.com/community/10000000-0000-0011-0000-000000000001/post/d0d1a83f-6f8d-4437-9700-6d26702fd989) permits 41 registrations on one account connection. Execution notices use one HTS-ID subscription that may cover multiple linked accounts, leaving 40 slots for prices.
+
+The connector forwards a notice only when its full account identity (10 digits or 8-2 notation) matches the configured account exactly. An eight-digit account prefix, a missing or malformed identity, and another account are rejected; REST account reads remain the fallback.
+
+The live notice account format has not yet been verified. Exceeding the combined cap raises `KisSubscriptionLimitReached`. Without an HTS ID the client uses the price feed alone and learns fills through REST polling. HTS IDs, approval credentials, cipher keys/IVs and account payloads are kept out of stream logs.
 
 ## Related
 

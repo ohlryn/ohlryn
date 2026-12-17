@@ -24,11 +24,15 @@ Python package. `ohlryn.toml` names it, `[paths] rust`, defaulting to
 `crates/strategies`; nothing else states where it is, and `ohlryn doctor`
 checks that the uv and Cargo workspace member lists include it. A repository
 without `ohlryn.toml` is read from its uv workspace members instead, and
-`--crate` names the folder for `ohlryn provider init`. `ohlryn init` writes its build settings
+`--crate` names the folder for `ohlryn provider init`.
+
+`ohlryn init` writes its build settings
 for a new project, and `ohlryn provider init` adds them to an existing
 repository -- to a crate it already has, or with starter strategies -- and
 prints what the repository's own `pyproject.toml` and Cargo workspace still
-need; it never edits those. A strategy author writes Rust in `src/` and leaves
+need; it never edits those.
+
+A strategy author writes Rust in `src/` and leaves
 the settings alone. The
 project's own `pyproject.toml` keeps whatever it already is -- a package with
 its own build backend, or none -- and installs the crate as a uv workspace
@@ -98,19 +102,10 @@ fn crossover(params: &serde_json::Value) -> Box<dyn IStrategy> {
 }
 ```
 
-The project's `[tool.uv.sources] ohlryn` is its one Ohlryn pin: uv applies a
-workspace's sources to its members' build requirements, so the crate's
-`ohlryn[provider]` resolves to the same commit. A plain path dependency on the
-crate would not get that pin; keep it a workspace member. Tools that do not
-read uv's sources, such as pip or `python -m build`, would take `ohlryn` from
-an index instead; install the project with uv. The crate's `Cargo.toml` pins
-`ohlryn-provider` to the same commit, the one the CLI that ran `ohlryn init`
-was installed from (an editable checkout is pinned by its path), and
-`ohlryn doctor`, run in the project, warns when the two differ, or when the CLI
-it runs from is another Ohlryn than the project pins. `name` in
-`[tool.ohlryn.provider]` names the provider (`<name>.rust`).
-`ohlryn-provider` re-exports `ohlryn_engine`, so the crate needs no second
-dependency to implement `IStrategy`.
+**Install with uv and keep the crate a workspace member.** This applies `[tool.uv.sources] ohlryn` to the `ohlryn[provider]` build requirement. Plain path dependencies and pip installs do not share this pin.
+
+- `ohlryn init` also pins `ohlryn-provider` in `Cargo.toml` to the CLI commit or editable checkout path. Run `ohlryn doctor` to compare both pins and the CLI.
+- `name` in `[tool.ohlryn.provider]` determines `<name>.rust`. Implement `IStrategy` using `ohlryn_engine` re-exported by `ohlryn-provider`.
 
 ## Build and run
 
@@ -181,7 +176,9 @@ candles as a column of that name, NaN where the series has none.
 
 The provider resolves the run with the canonical assembly, so the port sees the
 same instruments, window, history start, costs, schedule windows and funding
-series as the Python engine. Informative timeframes are joined as Python's
+series as the Python engine.
+
+Informative timeframes are joined as Python's
 `merge_informative_pair` joins them, a parameter schedule rebuilds the analyzed
 frames for every window that changes them, and WFA research candidates share
 one input and the analyzed frames of candidates that agree on the parameters
@@ -223,7 +220,9 @@ A Python portfolio strategy may expose
 `native_portfolio_inputs(start, end, instrument_ids)`. It resolves raw external
 records and exchange-calendar windows; it must not calculate targets or invoke
 Python policy as a fallback. The JSON envelope contains `data` and ordered,
-nonoverlapping `cycles`. Each cycle declares `start_ms`, `end_ms`, `signal_at`
+nonoverlapping `cycles`.
+
+Each cycle declares `start_ms`, `end_ms`, `signal_at`
 (nullable), `data_through`, `entry_until_ms`, and strategy-specific `inputs`.
 Rust receives `PortfolioContext.resolved_data` and `cycle_inputs`, computes the
 target, and may start execution only before the cycle's entry deadline.
@@ -238,11 +237,14 @@ Stock parameter schedules and stock timeframes other than `1d` are also refused.
 The extension records the Ohlryn its crates were compiled from -- a Git commit,
 or the crate sources of a checkout -- and refuses to load beside any other
 Ohlryn, since another Ohlryn is another engine (see
-[releases](releasing.md#rust-providers-and-ohlryn-changes)). Pinning `ohlryn`
+[releases](releasing.md#rust-providers-and-ohlryn-changes)).
+
+Pinning `ohlryn`
 and `ohlryn-provider` to one commit keeps them equal, and the project's lock
 among the provider's cache keys makes uv rebuild it when that pin moves. While
 working on Ohlryn itself from an editable checkout, an engine edit is a new
 build too: the provider refuses until `uv sync --reinstall-package` rebuilds it.
+
 `ohlryn build-candidate --engine rust` copies the installed provider beside the
 candidate's own Ohlryn (`--engine-source`), so that must be the Ohlryn the
 provider was compiled against -- the same Git commit; otherwise the provider

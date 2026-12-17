@@ -6,9 +6,8 @@ purpose: "Validate the structure of a configuration against the JSON schema."
 
 # Backtest Config JSON Schema v1
 
-Ohlryn publishes Draft 2020-12 JSON Schema resources for editor completion,
-portable authoring checks, and offline validation. They describe the config
-type accepted by `ohlryn.config`:
+Use the Draft 2020-12 JSON Schemas for editor completion, portable authoring checks and
+offline validation of `ohlryn.config` inputs:
 
 | Input surface | Resource | Runtime entry point |
 | --- | --- | --- |
@@ -155,14 +154,14 @@ unknown fields. `calendar` is one of the five registry IDs. Strategy payloads
 and the optional `data` and `workspace` objects remain open
 JSON objects by design.
 
-`cost_model.commission`, `cost_model.slippage`, `cost_model.funding`,
-`mark_policy`, and `liquidation_policy` each accept the scalar form used in the
-Complete config example -- a signed number or `false` for a cost component,
-`false` or `true` for funding, a bare policy name for `mark_policy`, and a bare
-maintenance-margin-rate number for `liquidation_policy` -- or the equivalent
-typed object that run artifacts record, described in
-[Configuration, account and costs](config-and-account.md). Both forms resolve
-to the identical typed value at runtime; the schema accepts either.
+The schema accepts these values and the equivalent [typed objects](config-and-account.md). Both resolve to the same runtime settings.
+
+| Field | Short form |
+| --- | --- |
+| `cost_model.commission`, `cost_model.slippage` | Number or `false` |
+| `cost_model.funding` | `true` or `false` |
+| `mark_policy` | Policy name |
+| `liquidation_policy` | Maintenance margin rate |
 
 The schemas express the structural rules that JSON Schema can represent:
 

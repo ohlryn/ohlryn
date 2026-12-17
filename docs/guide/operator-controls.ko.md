@@ -6,13 +6,9 @@ purpose: "상태를 읽는 작업과 실행을 변경하는 명령의 차이를 
 
 # 운영자 명령
 
-Basic 자격 증명이 운영자의 신원이다. 그것을 선언한 서버는 명령을 받고, monitor
-Bearer 토큰만 선언한 서버는 읽기 전용으로 남는다. 별도 opt-in 플래그는 두지 않는다 —
-기존 UI가 조회에도 같은 Basic 쌍으로 로그인하므로, 로그인하는 모든 배포에서 참이어야
-하는 스위치는 틀릴 수만 있다.
+Basic 자격 증명은 운영자 권한을 부여한다. 모니터용 Bearer 토큰만 둔 서버는 읽기 전용이다. Basic 접근에 별도 활성화 플래그는 없다.
 
-인박스는 runtime의 원장(`trades.db`) 안에 있다. 지정할 두 번째 경로가 없으므로
-가리킬 곳을 틀릴 수도 없다.
+명령 인박스는 별도 경로 설정 없이 런타임 원장(`trades.db`)을 사용한다.
 
 ```python
 application = LiveApplication(composition, clock=clock)
@@ -29,15 +25,11 @@ app = create_app(
 application.attach(YourHttpService(app))
 ```
 
-기존 주문 활성화 gate와 safety latch는 그대로 적용된다. 제어 설정이나 `start`는 주문을
-활성화하거나 safety halt를 rearm하지 않는다. Runtime JSON 설정은 바뀌지 않는다.
+주문 활성화 게이트와 안전 잠금은 제어 설정이나 `start`로 풀리지 않는다. Runtime JSON 설정도 그대로다.
 
-명령을 제출하려면 runtime 원장에 쓸 수 있어야 한다. 그 파일 쓰기 권한 자체가 운영자
-권한이다. runner는 기존 runtime 배타 잠금을 잡고 canonical 주문·체결·포지션 상태를
-같은 파일에 기록한다. 인박스가 원장 안에 있으므로 다른 runtime의 인박스를 실수로
-집어 드는 경로가 없다. `operator_commands`를 넘기지 않으면 인박스는 명령을 기록하지만
-주문 명령은 모두 `bot_not_running`으로 거절된다. 호스트 외부로 연결할 때 Basic 자격
-증명은 HTTPS나 SSH 터널로 보호한다.
+**원장 쓰기 권한은 운영자 권한입니다.** 외부 접속 시 HTTPS나 SSH 터널로 Basic 인증을 보호하세요.
+
+runner는 런타임을 잠그고 같은 원장에 명령·주문·체결·포지션을 기록합니다. `operator_commands`가 없으면 명령은 기록되지만 주문 요청은 `bot_not_running`으로 거절됩니다.
 
 ## HTTP 계약
 
@@ -80,17 +72,23 @@ receipt가 `queued`로 돌아오면 그 순간 인박스가 바빠 실행하지 
 
 각 outcome에는 `client_order_id`, `strategy_id`, `instrument_id`, `status`, nullable
 `error`가 있다. 상태는 `planned`, `waiting_for_cancellation`, `submitted`,
-`cancel_requested`, `deferred`, `rejected`, `uncertain`이다. Batch의 부분 성공·실패는
+`cancel_requested`, `deferred`, `rejected`, `uncertain`이다.
+
+Batch의 부분 성공·실패는
 개별 outcome에 남는다. `completed`는 봇이 요청을 처리했다는 뜻이며, 거래소의
 모든 주문 체결·취소가 끝났다는 뜻이 **아니다**. 증가 주문의 취소 확정을 기다려야 하는
 청산은 `waiting_for_cancellation`과 함께 `executing`으로 남고, 시계가 아니라 그 주문의
-업데이트(푸시 또는 조회)가 이어서 진행한다. `deferred`는 canonical decrease
+업데이트(푸시 또는 조회)가 이어서 진행한다.
+
+`deferred`는 canonical decrease
 admission이 보호 주문 뒤에 청산을 내구성 있게 보관했다는 뜻이다. 이후 거래소 상태는
 명령 receipt가 아니라 기존 snapshot과 주문 event stream에서 확인한다.
 
 `GET /api/v1/control/status`는 `enabled`, `runtime_identity`, 저장된 `paused`를 반환한다. heartbeat
 필드는 없다 — 명령을 실행하는 프로세스가 이 질문에 답하는 프로세스이므로, 답을
-받았다는 것 자체가 그 근거다. Python
+받았다는 것 자체가 그 근거다.
+
+Python
 소비자는 `ohlryn.application.live.control.read_control_status(runtime_directory)`로
 파일을 만들지 않고 같은 상태를 읽을 수 있다. 원장이 없으면 `None`(한 번도 돌지 않은
 run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었으면 `ValueError`다.
@@ -120,26 +118,29 @@ run이며, "멈춰 있지 않다"와 다른 답이다), 상태가 잘못되었�
 | `lift_entry_block` | `block_id`, 선택적 `reason`. 금지를 지금 끝내거나, 시작 전이면 취소한다. |
 | `resume_portfolio` | `strategy_id`. 그 포트폴리오 전략의 멈춘 target -- 중단됐거나 다음 세션으로 이월된 -- 을 전략 보유 기준으로 다시 계획하고 지정가 단계를 처음부터 시작한다. 재개한 target은 시작 구간이 지나도 완료될 때까지 세션마다 이월한다. `strategy_missing_or_ambiguous`, `portfolio_not_configured`(포트폴리오 전략이 아님), `portfolio_not_started`, `portfolio_complete`, `portfolio_not_stopped`, `portfolio_orders_pending`으로 거절하며, 다른 증가 명령처럼 일시 정지 중이나 계좌 대조 전에도 거절한다. [포트폴리오 리밸런싱](../portfolio-rebalance.md) 참조. |
 
-전략 수동 주문은 market 주문이다. `stake_amount`는 quote 통화 증거금이며 현재가와 설정된
-전략 leverage로 수량을 계산한다. 전략 수동 주문은 다른 레버리지를 고르지 못한다. 종목에 묶인
-값(레버리지 기록, 없으면 전략 선언값)과 다른 `leverage`는 `leverage_fixed_by_strategy`로
-거절하고 같은 값은 받는다. `limit` 주문은 `limit_requires_manual_owner`, `amount`는
-`amount_requires_manual_owner`로 거절한다. 둘 다 운영자 보유분에만 쓴다. 이 주문에는
-`operator_*` 태그가 붙고, 콘솔은 그것으로 열거나 닫은 거래를 Signal이 아닌 Operator로
-표시한다(`entry_origin`/`exit_origin`). 단일 포지션 작업은 설정된 전략 하나로
-전략·종목 선택이 해소되어야 하며, 모호하거나 알 수 없는 대상은 거부한다. 종목은
-설정의 canonical instrument 표기를 사용한다. 전역 `*_all_*` 작업은 의도적으로
-대상에 해당하는 모든 설정 전략을 포함한다.
+전략 수동 주문은 **시장가**입니다. `stake_amount`는 기준 통화로 낸 증거금이며 현재가와 전략 레버리지로 수량을 정합니다.
+
+| 입력 | 거절 사유 |
+| --- | --- |
+| 종목에 기록된 레버리지(없으면 전략 선언값)와 다른 `leverage` | `leverage_fixed_by_strategy` |
+| `limit` | `limit_requires_manual_owner` |
+| `amount` | `amount_requires_manual_owner` |
+
+단일 주문은 설정의 종목 표기로 전략 하나를 식별해야 합니다. `*_all_*`은 해당 전략 전체에 적용합니다. 콘솔은 `operator_*` 태그를 보고 `entry_origin`과 `exit_origin`에 Operator를 표시합니다.
 
 청산은 해당 전략의 pending increase를 먼저 취소하고 terminal 주문·체결 projection을
 기다린 뒤 남은 전략 소유 수량을 계산한다. 대기 대상의 새 전략 increase는 억제한다.
 보호 decrease는 native `StrategyDecreaseAdmission`의 내구성 있는 취소·defer·복구
-경로를 사용한다. 계정 전체 venue cancel/flatten API와 외부 포지션은 사용하지 않는다.
+경로를 사용한다.
+
+계정 전체 venue cancel/flatten API와 외부 포지션은 사용하지 않는다.
 수동 명령도 runner limits, 주문 활성화 gate, exposure safety admission을 통과한다.
 
 `stop`은 local stop-loss를 포함한 모든 전략 callback을 정지한다. 거래소 보호 주문과
 canonical 주문·체결 reconciliation은 유지하며, 일시 정지 중에 체결된 포지션(정지 직전에 보낸
-진입이나 수동 진입)의 거래소 손절 등록도 유지한다. 이때 그 전략의 손절 callback을 한 번 묻는다. 전략이 판단하는 도중에 일시 정지가 들어오면
+진입이나 수동 진입)의 거래소 손절 등록도 유지한다.
+
+이때 그 전략의 손절 callback을 한 번 묻는다. 전략이 판단하는 도중에 일시 정지가 들어오면
 그 round는 아직 판단을 시작하지 않은 전략을 묻지 않고, 다른 전략의 답 중 노출 증가 주문은 보내지 않으며,
 손절·청산 같은 감소 주문은 그대로 보낸다. 전략 callback을 멈추지 않고 exposure를
 중단하려면 safety latch를 사용한다. 수동 취소는 전략을 비활성화하지 않으므로 후속 봉
@@ -194,9 +195,13 @@ canonical 주문·체결 reconciliation은 유지하며, 일시 정지 중에 �
 
 manual 보유분마다 청산 단계를 둔다: 익절(`tp`)이나 손절(`sl`), 가격, 보유 전체(Full) 또는
 고정 비율. 익절은 걸어 두는 `limit`이거나 트리거에서 나가는 `market`이고, 손절은 항상 stop
-market이다(`stop_loss_is_stop_market`). `manual_exit_set`으로 두거나 진입의 `exits`(
+market이다(`stop_loss_is_stop_market`).
+
+`manual_exit_set`으로 두거나 진입의 `exits`(
 `{role, kind, price, size?}` 목록, `size`는 진입 체결량의 비율)로 붙인다. 붙인 단계는 체결된
-만큼으로 만들어지고, Full 단계는 그쪽의 기존 Full을 바꾼다. 거절 코드:
+만큼으로 만들어지고, Full 단계는 그쪽의 기존 Full을 바꾼다.
+
+거절 코드:
 `exit_on_the_wrong_side`(익절은 진입가에서 유리한 쪽, 손절은 불리한 쪽), `exit_would_fire_now`
 (마크 기준 바로 발동), `full_level_exists`, `exits_exceed_holding`, `exit_not_found`,
 `invalid_size`, `manual_not_held`. `exits`를 실은 전략 주문은 `exits_require_manual_owner`로
@@ -232,7 +237,9 @@ run은 거래소 주문을 단계에 맞춰 유지한다.
 manual 보유분의 수량이나 손절이 바뀔 때마다 `trades.db`의 `manual_risk_events`에 한 줄을
 덧붙이고 고쳐 쓰지 않는다. 그 시점의 손절들, 모두 발동했을 때의 위험(`Σ (진입가 − 손절가) ×
 방향 × 수량`, 음수는 잠긴 이익), 그때 읽은 계좌의 자본·평가금 대비 비율, 덮는 비율, 원인(대시보드,
-거래소 앱, 등록, 청산 체결, 해제)이 들어간다. 콘솔은 포지션별로
+거래소 앱, 등록, 청산 체결, 해제)이 들어간다.
+
+콘솔은 포지션별로
 (`/api/v1/console/manual/risk?position_id=`) 읽고, 닫힌 보유분은 그동안의 최대 위험과 함께
 나열한다(`/manual/history`).
 
@@ -242,21 +249,12 @@ manual 보유분의 수량이나 손절이 바뀔 때마다 `trades.db`의 `manu
 맞으면 대조 일치로 보므로 진입을 보류하지도, 불일치 알림을 보내지도 않는다. 남는 것은 설명되지
 않는 차이 `venue − strategies − manual`이고, 이것은 지금과 똑같이 다룬다.
 
-**Ohlryn 밖에서 낸 주문의 체결은 저절로 manual이 된다.** 감사가 설명되지 않는 차이를 찾으면
-run은 그 종목이 마지막으로 일치했던 때(5분 여유, 최대 7일)부터 계좌의 주문 이력을 읽는다.
-Ohlryn run이 낸 주문(그 client id), 거래소가 스스로 낸 주문 -- Binance(`autoclose-`,
-`adl_autoclose`, `settlement_autoclose-`, 유형 `LIQUIDATION`)와 Bybit(`createType`)가 문서로
-밝힌 강제청산·자동 디레버리징·상장폐지 정산 -- 과 이 run이 이미 아는 주문은 뺀다. Binance
-조건부 주문이 발동하면 거래소 client id로 별도 주문이 나가는데, 이력은 그 부모(algo 주문의
-`actualOrderId`)를 붙이고 부모를 Ohlryn이 냈으면 그것도 뺀다. 기록하기 전에는 그 종목에 걸어 둔
-이 run의 손절·익절을 하나씩 거래소에 물어, 트리거를 기다리는 상태가 아니면 아직 원장에 들어오지 않은
-그 체결이 차이일 수 있으므로 기록하지 않는다. 거래소 응답이 누가 낸 체결인지
-말하지 못하면 -- 주문 조회가 실패해 체결로 다시 만든 주문, 발동 부모를 다 읽지 못한 주문 --
-아무것도 기록하지 않는다. 남은 체결의
-합이 차이와 정확히 같을 때만 기록하며, 각각 `external:<거래소 주문 id>`로 기록하므로 같은 체결을
-두 번 기록하지 않는다. 같은 차이는 한 번만 읽고, 원장에 체결이 들어온 뒤 30초 안에는 읽지
-않는다. 같은 계좌의 다른 자동매매 주문도 같은 방식으로 기록된다: Ohlryn도 거래소도 내지 않은
-것은 운영자의 몫이다. 이력으로 정확히 설명되지 않는 차이는 차이로 남는다.
+**외부 체결은 수량 차이를 정확히 설명할 때만 `manual`에 기록합니다.** 같은 계좌의 다른 자동매매도 포함합니다.
+
+1. 마지막 일치 시점부터 5분 더 거슬러 최대 7일의 주문을 조회합니다. 같은 차이는 한 번만 조회하고 체결 기록 후 30초간 기다립니다.
+2. 이미 기록한 주문, Ohlryn 주문과 그 하위 주문(Binance `actualOrderId`), 거래소의 강제 청산·자동 감축·상장폐지 정산은 제외합니다. Binance는 `autoclose-`, `adl_autoclose`, `settlement_autoclose-`, `LIQUIDATION`을, Bybit는 `createType`을 확인합니다.
+3. 손절·익절 주문이 발동 대기 상태인지 확인합니다. 미반영 체결 가능성이 있거나 주문·부모 주문의 출처가 불명확하면 차이를 그대로 둡니다.
+4. 남은 합계가 차이와 일치하면 주문별로 `external:<거래소 주문 id>`를 한 번만 기록합니다.
 
 `adopt_residual`은 증명할 체결이 없는 차이를 운영자가 자기 것으로 알아볼 때 쓰는 대체 경로다.
 compare-and-set이다: 명령은 화면이 보여 준 부호 있는 차이(`side`와 `amount`)를 싣고, 봇은
@@ -275,7 +273,9 @@ compare-and-set이다: 명령은 화면이 보여 준 부호 있는 차이(`side
 
 `strategy_id`를 지정하면 그 차이를 그 전략의 보유로 기록한다: 운영자가 그 전략을 위해
 손으로 진입한 것이며, 전략은 이를 보유로 보고 계획한다. 멈춘 포트폴리오 target을 손으로
-마칠 때 다음 재개나 주기가 같은 수량을 다시 사지 않게 하는 경로다. 전략이 그 종목을
+마칠 때 다음 재개나 주기가 같은 수량을 다시 사지 않게 하는 경로다.
+
+전략이 그 종목을
 거래해야 한다(`strategy_missing_or_ambiguous`, `instrument_not_traded_by_strategy`).
 run이 계좌 이력으로 이미 운영자 몫으로 기록한 체결은 운영자가 먼저 `release_manual`로 해제해야 한다.
 그러면 다시 설명되지 않는 차이가 되어 전략에 등록할 수 있다.
@@ -294,22 +294,23 @@ run이 계좌 이력으로 이미 운영자 몫으로 기록한 체결은 운영
 `restate_split`을 함께 알려 준다. `adopt_residual`로 차이를 등록하면 오늘 가격의 체결로
 기록돼 원가와 손익이 틀어진다.
 
-`restate_split`은 그 종목의 모든 소유자(각 전략과 운영자)의 보유를 분할 후 단위로 고쳐 쓴다.
-수량은 비율을 곱하고, 가격(평균가·진입가·손절·익절, 보유를 이루는 체결)은 비율로 나누며,
-지불·실현 금액은 그대로 둔다. 그 보유를 세는 포트폴리오 target도 같은 트랜잭션에서 함께
-고쳐 써서, 완료된 리밸런싱이 바뀐 것으로 읽히지 않는다. 비교 후 쓰기다. 계좌를 다시 읽어
-정확히 장부 × 비율일 때(`account_is_not_this_split` — 단주 현금정산 잔량은 반올림하지 않고
-거절한다), 그리고 정확히 `expected_venue_amount`일 때(`venue_amount_changed`)만 실행한다.
-그 종목의 주문이 열려 있으면(`orders_pending`), 운영자 청산 레벨이 걸려 있으면
-(`manual_exits_set` — 가격이 옛 단위이므로 지우고 다시 건다), 체결이 반영 중이면, 보유가
-없으면(`nothing_held`) 거절한다. 실행된 뒤 다시 보내면 계좌가 이미 일치해 거절되므로 두 번
-적용되지 않는다. 아무것도 묻지 않고 보유를 고쳐 쓰지 않는다.
+`restate_split`은 모든 소유자의 수량에 분할 비율을 곱하고 체결·평균·진입·손절·익절 가격을 그 비율로 나눕니다. 지급액과 실현액은 유지하고 포트폴리오 목표도 함께 갱신합니다.
+
+| 거절 사유 | 확인 사항 |
+| --- | --- |
+| `account_is_not_this_split` | 거래소 수량이 장부 × 비율과 정확히 같아야 합니다. 단주 잔량을 반올림하지 않습니다. |
+| `venue_amount_changed` | 다시 읽은 수량이 `expected_venue_amount`와 달라졌습니다. |
+| `orders_pending`, `manual_exits_set` | 미체결 주문을 확인하세요. 기존 수동 청산 가격은 해제하고 분할 후 다시 설정합니다. |
+| `nothing_held` | 보유량이 없습니다. |
+
+체결 반영 중이거나 이미 분할을 반영한 경우에도 거부합니다.
 
 ## 진입 금지
 
 `block_entries`는 기간 동안 새 진입을 막는다: 봇 전체, 한 종목(그 종목의 모든 전략), 한
 전략(그 전략의 모든 종목). 금지 중에는 진입·추가하려는 전략 신호를 보내지 않으며, 봉마다 한
 번만 판단하므로 그 신호는 금지 뒤로 미뤄지지 않고 건너뛴다. 감소·청산·손절·익절은 계속한다.
+
 `cancel_pending`이면 금지가 시작될 때 덮는 대기 진입 주문을 한 번 취소한다. 운영자 진입 --
 전략 수동 주문이나 manual owner의 주문 -- 은 `include_operator`일 때만 막는다
 (`entry_blocked`). 전략 범위 금지는 manual owner를 덮지 않는다.
@@ -327,21 +328,17 @@ run이 계좌 이력으로 이미 운영자 몫으로 기록한 체결은 운영
 `none`, 또는 runner가 보류한 사유와 함께 `held` -- `entry_block`, `position_mismatch`,
 `account_not_reconciled`, `unowned_conditional_order`, `operator_close_in_progress`,
 `paused`, `safety_limit`, `order_gate`), 가격이 있는 대기 진입은 계획(방향·가격·주문 유형·유효
-시각), 다음 결정 시각. 재시작 뒤에는 복원하지 않으므로 다음 봉이 닫힐 때까지 `unknown`이다.
+시각), 다음 결정 시각.
+
+재시작 뒤에는 복원하지 않으므로 다음 봉이 닫힐 때까지 `unknown`이다.
 
 ## 콘솔의 수동 거래 화면
 
-번들 콘솔은 연결마다 수동 거래 화면(`/manual/:connectionId`)을 둔다: 계좌와 수동 보유분,
-거래소 perpetual 검색과 관심 종목(`manual_watch`, 연결별 저장), 보유분·단계·대기 주문을 그린
-임의 종목 차트, 주문 패널(지정가·시장가, 코인 또는 USDT 수량, 위 표가 정하는 레버리지, 청산
-단계, 쓰는 증거금, 추정 청산가, 손절 리스크), 그리고 포지션·대기 주문·리스크 이력이 있는 닫힌
-포지션·확인이 필요한 차이 탭. 새 주문과 등록은 확인을 받고, 걸린 주문이나 단계를 끌어 옮기면
-바로 반영하고 되돌리기를 준다. 읽는 곳은 `/api/v1/console/manual`, `/manual/instruments`,
-`/manual/quote`, `/manual/candles`, `/manual/risk`, `/manual/history`, `/manual/chart/fills`,
-`/entry_blocks`(아래 화면
-전용 라우트)이고, 어떤 전략도 스트림으로 받지 않는 종목의 가격·마크·펀딩·캔들은 화면이 물을
-때만 REST로 읽는다. 봇 화면은 신호 상태, 전략의 운영자 주문, 진입 금지, 거래별 Origin을
-보인다. 공개 `/api/v1/snapshot`은 수동 보유분을 전략 옆의 owner `manual`로 보여 준다.
+`/manual/:connectionId`에서 계좌·수동 보유량, 관심 종목(`manual_watch`), 주문·청산 단계와 위험 이력을 확인합니다. 새 주문과 등록은 확인이 필요합니다. 주문·단계를 끌어 옮기면 즉시 반영되며 되돌릴 수 있습니다.
+
+- 주문 패널에서 지정가·시장가, 코인·USDT 수량, 레버리지, 증거금, 추정 청산가, 손절 위험을 확인하세요.
+- 시세 스트림이 없는 종목은 화면에서 요청할 때만 REST로 읽습니다. 조회 경로는 `/api/v1/console/manual`, `/manual/instruments`, `/manual/quote`, `/manual/candles`, `/manual/risk`, `/manual/history`, `/manual/chart/fills`, `/entry_blocks`입니다.
+- 봇 화면은 신호·운영자 주문·진입 금지·거래 출처를 표시합니다. `/api/v1/snapshot`은 수동 보유분을 `manual`로 구분합니다.
 
 주문 패널에서 TP / SL을 켜고 진입가·수량·SL 가격을 입력하면 주문 전부터 SL 도달 시 예상
 손실액(계좌 통화), 잔고 대비 비율, 평가자산(잔고 + 미실현 손익) 대비 비율을 각각 보여 준다.
@@ -351,7 +348,9 @@ run이 계좌 이력으로 이미 운영자 몫으로 기록한 체결은 운영
 
 차트 상단의 **Limit / TP / SL**에서 TP 또는 SL을 고른 뒤 가격을 찍으면 수량 창이 열린다.
 평소 차트 클릭은 설정을 만들지 않는다. 도구를 명시적으로 고른 뒤 한 번만 가격을 지정하며,
-지정 후·Esc·도구 재클릭·종목 전환으로 해제된다. 창에는 적용 대상(현재 보유분 또는 신규 진입),
+지정 후·Esc·도구 재클릭·종목 전환으로 해제된다.
+
+창에는 적용 대상(현재 보유분 또는 신규 진입),
 가격, 비율 또는 기초자산 수량이 표시된다.
 SL은 Full이 기본이고 일부 수량으로 바꿀 수 있다. TP는 수량 입력이 기본이며 비율이나 실제
 수량을 직접 정해야 한다. Full TP 선택도 가능하다. 확인 전이나 취소했을 때는 요청하지 않는다.
@@ -369,7 +368,9 @@ SL은 Full이 기본이고 일부 수량으로 바꿀 수 있다. TP는 수량 �
 클릭하거나 Enter를 누르면 가격·수량 입력 창에서 수정할 수 있다. 보유 단계의 drop은 바로
 반영하고 Undo를 제공한다. 신규 진입 설정의 수정은 주문 패널과 손실 미리보기에만 반영된다.
 미제출 지정가 주문선도 도구 미선택 상태에서 수직 드래그할 수 있고 가격·수량·손실 리스크를
-즉시 갱신한다. 이 동작은 주문 전송이나 대기 주문 취소를 하지 않으며 Esc로 취소할 수 있다.
+즉시 갱신한다.
+
+이 동작은 주문 전송이나 대기 주문 취소를 하지 않으며 Esc로 취소할 수 있다.
 클릭만 하거나 작은 이동, Esc·pointercancel은 요청하지 않는다. 이동 중 종목·보유·주문이
 바뀌면 원래 대상으로 보내지 않으며, 거절되면 관측된 값으로 돌아온다.
 기존 포지션의 여러 단계는 **Positions → Edit TP / SL → Save levels**에서도 편집한다.
@@ -389,7 +390,9 @@ coverage를 쓰고 신규 진입은 별도로 계산한다. 방향·가격·수�
 차트 도구의 **Trade history**는 기본 off다. 켜면 현재 봇·종목의 보이는 봉 구간을 중심으로
 실제 Manual 체결 원장을 읽어 ENTRY/ADD/REDUCE/CLOSE와 LONG/SHORT flag를 표시한다.
 같은 봉의 여러 체결은 `N fills`로 묶고 flag를 클릭하면 각각의 시각·체결가·수량과 원장에
-기록된 실현 PnL(축소·청산, 수수료·펀딩 제외)을 읽을 수 있다. 로드되지 않은 봉에 체결을
+기록된 실현 PnL(축소·청산, 수수료·펀딩 제외)을 읽을 수 있다.
+
+로드되지 않은 봉에 체결을
 붙이거나 위험 snapshot에서 가짜 체결을 만들지 않는다. 등록·기록 해제·미체결/취소 주문은
 제외한다. on에서는 기존 현재 보유 진입 마커와 중복하지 않으며 off에서도 보유·주문 선은
 유지된다. 설정은 브라우저의 해당 봇별로 보존된다.
@@ -427,7 +430,9 @@ child outcome과 canonical 주문을 확인한다. 취소 ACK만으로 취소 �
 Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않는다. 계약 검증은 offline venue와 임시 runtime/control 디렉터리를
 사용하며 실제 운영 거래소 호출을 요구하지 않는다.
 
-애플리케이션 addon 라우트는 `from ohlryn.server import require_operator`를 FastAPI dependency로 재사용할 수 있다. `create_app(operator_writes_enabled=True)`는 live command inbox 없이 이 권한을 명시적으로 활성화하며 Basic 자격 증명이 필요하다. Basic 자격 증명을 선언하는 것만으로도 같은 권한이 활성화된다. POST는 JSON이 필요하고 DELETE는 본문이 있을 때만 JSON이 필요하다. 브라우저 origin은 정확히 일치해야 하며 monitor Bearer는 계속 읽기 전용이다.
+애플리케이션 addon 라우트는 `from ohlryn.server import require_operator`를 FastAPI dependency로 재사용할 수 있다. `create_app(operator_writes_enabled=True)`는 live command inbox 없이 이 권한을 명시적으로 활성화하며 Basic 자격 증명이 필요하다.
+
+Basic 자격 증명을 선언하는 것만으로도 같은 권한이 활성화된다. POST는 JSON이 필요하고 DELETE는 본문이 있을 때만 JSON이 필요하다. 브라우저 origin은 정확히 일치해야 하며 monitor Bearer는 계속 읽기 전용이다.
 
 ## 번들 UI 전용 라우트
 
@@ -437,7 +442,9 @@ Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않
 
 **이것은 공개 API가 아니다.** 그 화면의 뷰다 — `is_running`·`position_side`·
 `unrealized_pnl_pct`는 run이 무엇인지가 아니라 대시보드가 무엇을 그려야
-하는지를 말한다. `ohlryn.server.console`의 어떤 것도 `ohlryn.server`에서 export하지
+하는지를 말한다.
+
+`ohlryn.server.console`의 어떤 것도 `ohlryn.server`에서 export하지
 않으며, 공개 표면은 `create_app`·`ApiService`·`SnapshotDTO`·`ServedRuntime`·
 `require_operator` 다섯 그대로다. 외부 소비자에게 이 경로·필드 이름·값의 안정성을
 약속하지 않는다 — 화면이 바뀌면 함께 바뀐다. run 자체는
@@ -447,7 +454,9 @@ Force rebalance와 backtest 실행은 이번 운영자 slice에 포함되지 않
 
 `operator.db`와 공개 관측 reader는 더 이상 없다. run은 현재 상태를 메모리에, 로그를
 runtime 디렉터리의 `bot.log`(자정마다 교체, 30일 보관, 없으면 `events.jsonl`을 읽음)에,
-자본을 거래와 함께 `trades.db`에 둔다. 이것들은 run 안에서 관측 API
+자본을 거래와 함께 `trades.db`에 둔다.
+
+이것들은 run 안에서 관측 API
 (`/api/v1/snapshot`·`/api/v1/performance`)로 읽고, 번들 UI는 위의 console 라우트로
 읽는다(`/api/v1/console/logs`는 `limit` 1–5,000, `cursor`, 최소 `level`을 받는다).
 

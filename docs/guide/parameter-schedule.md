@@ -6,11 +6,7 @@ purpose: "Apply different strategy parameters to successive periods."
 
 # Parameter schedules
 
-Use a parameter schedule when a strategy should use different settings during
-different date ranges. A walk-forward analysis produces those ranges and their
-values. Ohlryn can both create and run the schedule: see
-[Walk-forward windows](../wfa-windows.md) for the ranges and
-[Walk-forward search](../wfa-search.md) for choosing values.
+To change strategy parameters by date, supply a schedule or define [walk-forward windows](../wfa-windows.md) and [search for values](../wfa-search.md) in each window.
 
 For a single-strategy document, put the windows in a JSON array beside it as
 `<document-stem>.schedule.json` and omit `parameter_schedule` from the entry.

@@ -12,13 +12,9 @@ that produced the result you reviewed.
 
 ## Connect the account
 
-Built-in live trading supports **Binance USDⓈ-M and Bybit V5 futures**, and
-**KIS for US stocks** (limit orders only; see the
-[live exchange contract](../live-exchange.md) for what that connector does
-and does not carry). The starter selects Binance. For a Bybit account, set
-`venue.exchange` to `bybit` and point `venue.credentials` at environment
-variables holding your Bybit keys. Changing only `data.exchange` does not
-change the live exchange.
+[Supported venues](../live-exchange.md) include Binance USDⓈ-M (default), Bybit V5 futures and KIS US stocks (limit orders only).
+
+For Bybit, set `venue.exchange` to `bybit` and name the key environment variables in `venue.credentials`. `data.exchange` only selects the data source.
 
 To continue with the Binance example, set
 `BINANCE_API_KEY` and `BINANCE_SECRET_KEY` in the environment where the bot will
@@ -35,8 +31,7 @@ Add the reviewed backtest path to the strategy entry in `strategies`:
 {"live": {"verified_run": "../../reports/runs/first-backtest"}}
 ```
 
-Paths are relative to the bot file. This path therefore points at the result
-from the previous chapter. A different run ID needs the corresponding path.
+Enter the reviewed run’s path relative to the bot file.
 
 ## Check the account and start trading
 
@@ -67,8 +62,6 @@ incident, inspect its status and use that incident's ID instead of `uninitialize
 Use Ctrl+C to stop the process and confirm it exited before restarting with
 the same runtime folder. Stopping the process does not automatically close positions.
 
-[Live execution details](live-trading.md) cover safety controls, recovery,
-supported exchanges and optional testnet rehearsal. They also explain the
-settings that require separate review, including account margin and capital.
+See [Live execution](live-trading.md) for margin, sizing, safety controls, recovery and testnet rehearsal.
 
 **Next:** [Monitor and receive notifications](monitoring-and-notifications.md).

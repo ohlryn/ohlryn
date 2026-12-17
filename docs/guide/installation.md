@@ -118,9 +118,7 @@ Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00
 -----------------------------------------------------------------------------------------------------------------------------
 ```
 
-The config contains the settings needed for this run. Paths *inside* the config
-are relative to the config file. You can therefore run it from another directory
-by passing the correct path to that config in `--config`.
+From another directory, pass the config path to `--config`. Relative paths inside it resolve from its directory.
 
 Read the headline numbers first, then the costs and monthly returns.
 Use bare `--report` to open the local interactive browser viewer. Query a named metric set
@@ -143,9 +141,7 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data --renderer plain
 ```
 
-Progress messages, such as a reduced order size or a forced close, go to
-**stderr**, the diagnostic output. Results go to stdout. This keeps a command
-such as `ohlryn backtest ... | grep artifact` separate from the diagnostics.
+Results go to stdout. Size reductions and liquidations go to **stderr**, so `ohlryn backtest ... | grep artifact` searches results only.
 
 </details>
 

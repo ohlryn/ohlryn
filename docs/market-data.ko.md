@@ -38,7 +38,9 @@ open 시각, 안정적으로 오름차순인 유일한 행, 유효한 OHLC 봉�
   NumPy 버퍼에 강제로 써서는 안 됩니다.
 
 이미 canonical 전략 DataFrame을 가진 어댑터는 테이블을 `CandleFrame`으로
-왕복시키는 대신 `StrategyDataView.publish_raw`를 호출할 수 있습니다. 이 메서드는
+왕복시키는 대신 `StrategyDataView.publish_raw`를 호출할 수 있습니다.
+
+이 메서드는
 같은 전략 프레임 불변식과 비겹침 구간 불변식을 강제하고, Copy-on-Write raw
 스냅샷을 저장하며, `StrategyDataView` 시계를 써서 interval-complete하고 호출자
 소유인 Copy-on-Write 뷰를 돌려줍니다. canonical pandas 모양을 아직 갖지 않은
@@ -74,15 +76,14 @@ taker volume은 여기서 **누가 스프레드를 건넜는지**를 기록하�
 그래서 어떤 오더플로 판독이든 그 위에서 만들어집니다. 그것이 어디까지 닿고 어디부터
 닿지 않는지는 [지표 레퍼런스](indicators.md)의 오더플로 절에 정리돼 있습니다.
 
-값 계약은 캔들의 것이 아니라 자기 것입니다. 만족시켜야 할 OHLC 봉투가 없으므로
-가격 봉투 규칙이 적용되지 않습니다. 모든 kind는 엄격히 오름차순인 유일 인덱스와
-같은 aware UTC `date`, 이름을 딴 컬럼의 유한한 값을 요구합니다. Open interest와
-taker volume은 추가로 시리즈 timeframe의 정수배 간격으로 놓인 행과 비음수
-`open_interest` 또는 `taker_buy_volume`을 요구합니다. **0은 오류가 아니라
-값입니다** — 스냅샷이 누락된 구간은 0으로 발행되고, 조용한 구간에는 실제로 taker
-매수가 없습니다. Funding은 부호 있는 `funding_rate`를 요구하고 간격은 강제하지
-않습니다. 행마다 정산 이벤트이며 거래소가 주기를 바꿀 수 있기 때문입니다. 소스가
-함께 싣는 동반 컬럼은 버려지지 않고 보존됩니다.
+모든 시리즈의 UTC `date`는 시간대 정보가 있고 중복 없이 오름차순인 인덱스와 일치해야 합니다. 값은 유한해야 하며 원본의 추가 열도 보존합니다.
+
+| 값 | 범위 | 간격 |
+| --- | --- | --- |
+| `open_interest`, `taker_buy_volume` | 0 이상 | 봉 주기의 정수배 |
+| `funding_rate` | 양수·0·음수 | 정산 시점마다 기록 |
+
+**0도 유효합니다.** 스냅샷이 누락됐거나 실제 매수가 없을 수 있습니다.
 
 공백은 `CandleFrame`이 빠진 캔들을 그대로 두는 것과 정확히 같이 그대로
 둡니다. 어떤 구간에 관측이 없는 소스는 **부재를 보고하는 것**이고, 보간하거나
@@ -144,7 +145,9 @@ settlement.date <= as_of
 
 `reaggregate_candles`는 정수배 목표 timeframe만 받습니다. epoch에 정렬된 완전한
 윈도우를 내보내고, first/max/min/last/sum OHLCV 집계를 쓰고, 공백을 보존하며,
-부분 윈도우를 합성하지 않습니다. 캘린더 겹침 필터링도 소스 중립 데이터
+부분 윈도우를 합성하지 않습니다.
+
+캘린더 겹침 필터링도 소스 중립 데이터
 파이프라인이 소유합니다.
 더 짧은 캔들로 NYSE 세션마다 캔들 하나를 만들고 원천 캔들이 하나라도 빠진 세션은
 빼는 `session_candles`도 마찬가지입니다.
@@ -152,7 +155,9 @@ settlement.date <= as_of
 
 `CandleQueryService`는 전송 방식에 중립인 애플리케이션 seam입니다. 향후 서버가
 그 결과를 버전이 매겨진 API DTO로 투영할 수 있고, monitor는 API 클라이언트로
-남습니다. `CandleQuery`는 명시적 `as_of`를 요구합니다. 전략 조립이 자기 런타임
+남습니다. `CandleQuery`는 명시적 `as_of`를 요구합니다.
+
+전략 조립이 자기 런타임
 시계를 `StrategyDataView`에 공급하며, 뷰는 전략에 전달된 raw 스냅샷을 포착해
 analyzed 데이터를 publish할 때 재사용합니다 — 시계가 캔들 경계를 넘더라도
 그렇습니다. `ohlryn.data`는 서버나 monitor 코드에 의존하지 않습니다.

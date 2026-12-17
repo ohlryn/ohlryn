@@ -60,9 +60,7 @@ runs/walkthrough/data/costs.parquet
 runs/walkthrough/data/liquidations.parquet
 ```
 
-결과 파일 묶음인 아티팩트에는 원래 기록을 그대로 남깁니다. 데이터셋은 모두
-기록 필드마다 열 하나를 둔 Parquet 표이며, `pandas.read_parquet`로 열 수 있습니다.
-계산한 보고서는 안에 저장하지 않습니다. 필요할 때 기록에서 다시 계산할 수 있습니다.
+결과 폴더에는 원본 기록만 저장합니다. `pandas.read_parquet`로 각 표를 열거나 기록에서 보고서를 다시 계산하세요.
 
 </details>
 
@@ -150,10 +148,7 @@ runs/walkthrough/data/liquidations.parquet
 설정은 `spec_fingerprint`, 전략 소스는 `strategy_fingerprints`, 캔들은
 `data_fingerprints`, 기록된 펀딩 정산은 `funding:8h` 시리즈 지문으로 확인합니다.
 
-전략 지문은 소스 글자 자체를 비교합니다. 설명 문자열만 바꿔도 지문이 달라질 수 있습니다.
-전략 동작이 같아도 마찬가지입니다. manifest에는 난수 seed나 빌드 버전을 기록하지
-않습니다. 실행 루프는 난수를 쓰지 않고, 이 계층은 릴리스 정보를 기록하지 않습니다.
-전체 규칙은 [실행 아티팩트 보고 계약](../run-artifact-reporting.md)을 보세요.
+설명 문자열만 바꿔도 전략 지문이 달라집니다. manifest에는 난수 seed와 빌드 버전을 기록하지 않습니다. [기록 규칙](../run-artifact-reporting.md)
 
 ## 보고서 종류와 지표 선택 {#보고서--등록된-지표-묶음}
 

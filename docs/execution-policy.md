@@ -5,7 +5,8 @@ section: "Engine behavior"
 
 # Order of fills within a candle {#execution-policy-and-stage-order}
 
-Consider a stop at 95 and a target at 105. A candle with a low of 94 and a high of 106 reaches both levels. The candle cannot tell us which came first. Ohlryn checks the stop first.
+A candle spanning 94–106 reaches both stop 95 and target 105. OHLC cannot establish the
+order. Ohlryn checks the stop first.
 
 <figure class="candle"><figcaption>Two paths through the same candle · Illustration with a high of 106 and a low of 94</figcaption>
 <svg role="img" aria-label="Target reached first / Stop reached first" viewBox="0 0 510 206">
@@ -27,16 +28,14 @@ default. The only public identifier is currently `candle_event_order_v1`, resolv
 as an immutable `ExecutionPolicySpec`. Missing fields, extra fields, and unknown
 policy identifiers fail before execution.
 
-A live bot may additionally declare bot-level `execution_policy.orders` as a
-default. Each `strategies[]` entry may declare its own `execution_policy.orders`
-override. The effective primary-order policy is strategy override, then bot
-default, then the driver's existing `OrderSpec` behavior when neither is
-declared. `order_type` is `MARKET` or `LIMIT` and `timeout_seconds` is positive;
-`LIMIT` also requires a connector-supported `time_in_force`, while `MARKET`
-forbids one. Backtest preserves the bot default and strategy overrides in the
-resolved spec and fingerprint but does not simulate queue time. Live sends the
-effective TIF exactly, cancels at the timeout, and never converts that LIMIT to
-MARKET or creates a semantic retry.
+Primary orders use the strategy’s `execution_policy.orders`, then the bot default, then the existing `OrderSpec`. `timeout_seconds` must be positive.
+
+| `order_type` | `time_in_force` |
+| --- | --- |
+| `MARKET` | Forbidden |
+| `LIMIT` | Required and supported by the connector |
+
+Backtests preserve both settings in the resolved spec and fingerprint without simulating queue time. Live orders use the effective time in force and cancel on timeout without market conversion or a new semantic attempt.
 
 `ohlryn.backtest.resolve_execution_stage_order` exposes the deterministic stage
 precedence for later engine use. Its complete order is:
@@ -55,6 +54,7 @@ The resolver accepts only a list or tuple of stage identifiers. It preserves
 duplicates and Python's stable relative order for equal stages, while rejecting
 unknown identifiers. Funding is the pre-resolution account accrual stage;
 price-event resolution is risk-first from liquidation through take profit.
+
 Because the risk stages precede entry and position adjustment, runtimes must
 separately re-evaluate risk in the same candle after opening or increasing
 exposure; moving one risk callback ahead of entry is not sufficient. The
@@ -84,7 +84,9 @@ choice for candle-resolution research:
 
 The historical simulator ran liquidation last in the candle for a different
 reason: later stages such as grid fills add exposure mid-candle, and a single
-end-of-candle check was the one place that saw all of it. `candle_event_order_v1`
+end-of-candle check was the one place that saw all of it.
+
+`candle_event_order_v1`
 replaces that design with the re-application rule above — every fill that opens
 or increases exposure (entry, position adjustment, and grid)
 re-applies the same candle's liquidation decision immediately, so late-stage
@@ -93,7 +95,9 @@ carried exposure is judged before any exit can rescue it at a better price.
 
 For the same reason a liquidation decision is never skipped because a safer
 declared stop exists on the position; the historical simulator's stop-safer
-skip was deliberately removed when this contract was adopted. A path-aware
+skip was deliberately removed when this contract was adopted.
+
+A path-aware
 variant — fill the stop first whenever the candle opens above it, since a
 monotonic path must cross the stop before reaching the liquidation price, and
 keep liquidation-first only for gap-through opens — is a recognized sound

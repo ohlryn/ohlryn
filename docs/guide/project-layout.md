@@ -6,9 +6,7 @@ purpose: "Locate your strategy code, configuration, inputs and run outputs."
 
 # Strategy project layout
 
-`ohlryn init PATH` creates a strategy project. The directory holding
-`ohlryn.toml` owns its strategy code. The generated `[paths].root` is the
-absolute path to that same directory; it selects local data and generated state.
+`ohlryn init PATH` creates the strategy project and records its absolute path in `ohlryn.toml` under `[paths].root`. This sets the default location for local data and runtime state.
 
 ```text
 my-project/
@@ -73,12 +71,16 @@ dependencies = []
 `ohlryn init` fills in `root` with the absolute path of the newly created
 project; the example above shows its shape. The value can later point to a
 stable directory outside a disposable worktree. It must be an absolute path
-below the filesystem root. Local data defaults to `<root>/data` and generated
+below the filesystem root.
+
+Local data defaults to `<root>/data` and generated
 state goes under `<root>/.ohlryn/`: bot documents and live runtime state in
 `bots/<runtime-id>/`, candidates in `candidates/`, deployment receipts in
 `deploy-records/`, and local references in `reference/`. Candle backtest
 artifacts default to `<root>/runs`;
-`--output` overrides that directory. Without `root`, local generated state
+`--output` overrides that directory.
+
+Without `root`, local generated state
 defaults to the project's `.ohlryn/`, data to its `data/`, and candle backtest
 artifacts to `./runs` relative to the command's working directory. An older
 `ohlryn.toml` may still contain `schema_version`; its value is ignored.
@@ -99,6 +101,7 @@ Each strategy document uses the project strategy directory when it omits
 relative to that document. In an `ohlryn.toml` project the directory itself is
 scanned for Python strategy files; set `workspace.layout = "nested"` explicitly
 only when an override points at a legacy workspace containing `strategies/`.
+
 All documents combined into one bot must resolve to the same directory and
 layout. For candidate building, that directory must remain inside the Git
 strategy project so its source can be snapshotted. Projects without
@@ -109,7 +112,9 @@ Declare any third-party Python packages imported by the strategies under
 new candidate. `build-candidate` resolves the engine and package dependencies,
 then seals the exact Git commit, wheel hash and dependency lock into that
 candidate. Candidate building does not read the project's `pyproject.toml` or
-`uv.lock`; it locks its own runtime. The environment you backtest in installs
+`uv.lock`; it locks its own runtime.
+
+The environment you backtest in installs
 from `pyproject.toml`, so list the same packages there too; `ohlryn doctor`
 warns about one that environment lacks.
 `deploy apply --candidate DIGEST` deploys an already verified candidate; it
@@ -123,7 +128,9 @@ backtest engine: its generated `pyproject.toml` builds the Rust ports in `src/`
 into a provider package, and the project's `pyproject.toml` installs that
 package as a uv workspace member with the Ohlryn commit the initializer pinned.
 To keep the crate elsewhere, change `rust` and the two workspace member lists
-together; `ohlryn doctor` names a list that still points at the old folder. `uv sync` compiles the ports and
+together; `ohlryn doctor` names a list that still points at the old folder.
+
+`uv sync` compiles the ports and
 `uv run` recompiles them after an edit. Python strategies, configs and deployment do not
 depend on these files, and without a Rust toolchain the project still installs;
 only `--engine rust` is then unavailable. See
@@ -132,7 +139,9 @@ only `--engine rust` is then unavailable. See
 `OHLRYN_ROOT` overrides the project `root` for local state and derived data.
 A separately declared project `data` path stays the data source. Strategy
 source always remains in the current project checkout. Server state is
-configured separately by the deployment manifest. The current server layout
+configured separately by the deployment manifest.
+
+The current server layout
 uses `<server-root>/<runtime-id>/` for live bot state,
 `<server-root>/runtime/` for managed releases and receipts, and
 `<server-root>/reference/` for reference results; it is not changed by the

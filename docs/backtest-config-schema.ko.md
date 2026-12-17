@@ -6,9 +6,7 @@ purpose: "JSON 스키마로 설정 파일의 구조를 검사합니다."
 
 # 백테스트 config JSON Schema v1
 
-Ohlryn은 에디터 자동완성, 이식 가능한 작성 검사, 오프라인 검증을 위해 Draft
-2020-12 JSON Schema 리소스를 발행합니다. `ohlryn.config`가 받아들이는 config
-종류를 서술합니다.
+Draft 2020-12 JSON Schema로 `ohlryn.config` 입력을 자동완성하고, 작성 환경이나 오프라인에서 검증합니다.
 
 | 입력 표면 | 리소스 | 런타임 진입점 |
 | --- | --- | --- |
@@ -65,7 +63,9 @@ config 문서 두 개입니다.
 `BASE/QUOTE:QUOTE`(linear perpetual) 형태의 bare id이거나 — 위 `BTC/USDT:USDT`
 처럼 id 자체에서 currency·settlement_currency·type이 유도됩니다 — 그 문법 밖의
 id나 1이 아닌 multiplier를 위한 완전한 instrument 객체(`id`, `currency`,
-`settlement_currency`, `type`, 선택적 `multiplier`)입니다. 두 전략이 같은
+`settlement_currency`, `type`, 선택적 `multiplier`)입니다.
+
+두 전략이 같은
 instrument id를 선언할 수 있으며, 런타임은 두 선언이 해석하는 메타데이터가
 정확히 일치하기를 요구합니다.
 
@@ -151,13 +151,14 @@ execution·mark·liquidation 객체는 알 수 없는 필드에 대해 닫혀 �
 `data`·`workspace` 객체는 **설계상** 열린 JSON
 객체로 남습니다.
 
-`cost_model.commission`·`cost_model.slippage`·`cost_model.funding`·
-`mark_policy`·`liquidation_policy`는 각각 Complete config 예제에 쓴 스칼라 형태
-— cost component에는 부호 있는 숫자 또는 `false`, funding에는 `false`나 `true`,
-`mark_policy`에는 bare policy 이름, `liquidation_policy`에는 bare
-maintenance-margin-rate 숫자 — 또는 [설정·계좌·비용](config-and-account.md)에
-서술된, 런 산출물에 기록되는 동등한 typed 객체를 받아들입니다. 두 형태 모두
-런타임에서 동일한 typed 값으로 해석되며, 스키마는 둘 다 받아들입니다.
+아래 값과 [상세 객체 형식](config-and-account.md)은 같은 설정으로 해석됩니다.
+
+| 필드 | 간단한 표기 |
+| --- | --- |
+| `cost_model.commission`, `cost_model.slippage` | 숫자 또는 `false` |
+| `cost_model.funding` | `true` 또는 `false` |
+| `mark_policy` | 정책 이름 |
+| `liquidation_policy` | 유지증거금률 |
 
 스키마는 JSON Schema가 표현할 수 있는 구조 규칙을 표현합니다.
 

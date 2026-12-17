@@ -6,11 +6,7 @@ purpose: "시장별로 사용할 수 있는 원천과 필요한 입력을 확인
 
 # 데이터 원천
 
-이 페이지는 Ohlryn이 데이터를 받는 원천마다 무엇을 주는지, 어떻게 연결하는지, 전략에서
-어떻게 쓰는지 정리합니다. 원천들이 함께 따르는 저장 규칙은
-[데이터 준비](data.md#출처별-저장과-하나로-합친-읽기)에 있습니다. 원천마다 층을 따로 두고, 실행은 그 층들을 합친
-view 하나를 읽으며, 조정 가격은 기업행동에서 다시 계산한다는 규칙입니다. 정확한 수집
-규칙은 [수집 계약](../market-data-acquisition.md)에 있습니다.
+출처별로 저장한 데이터를 실행할 때 합치고, 분할과 배당을 반영해 조정 가격을 다시 계산합니다. [저장 방식](data.md#출처별-저장과-하나로-합친-읽기) · [수집 규칙](../market-data-acquisition.md)
 
 | 원천 | 주는 데이터 | 키 | 받는 방법 | 저장 위치 |
 |---|---|---|---|---|
@@ -213,7 +209,9 @@ ohlryn download --source fred --pair CPIAUCSL:1mo --data ./data
 
 시리즈는 `fred/macro/{CODE}-{cadence}.parquet`(`fred/macro/UNRATE-1mo.parquet`)에
 씁니다. 행마다 그 값이 공표된 날(`released_date`)이 들어 있으며, ALFRED의 공표 이력에서
-가져옵니다. 이력의 상당 부분은 그 기록보다 오래되었습니다. 그런 행은 `release_attested`가
+가져옵니다. 이력의 상당 부분은 그 기록보다 오래되었습니다.
+
+그런 행은 `release_attested`가
 false이고, `visible_through`는 요청할 때만 돌려줍니다. 자세한 내용은
 [수집 계약](../market-data-acquisition.md#발표된-매크로-시리즈는-모든-venue-밖에서-온다)에 있습니다.
 

@@ -8,7 +8,9 @@ purpose: "원천별 수집 범위와 누락 구간 처리 방식을 확인합니
 
 `ohlryn.acquisition`은 공개 거래소 소스 — Binance, Bybit, OKX, Hyperliquid —
 에서 캔들과 파생 시리즈를 받아와, 백테스트 로더가 이미 읽는 그 레이아웃에 씁니다. 전송,
-소스 포맷, 그리고 무엇을 저장해도 안전한지에 대한 판단을 소유합니다. 캔들 값
+소스 포맷, 그리고 무엇을 저장해도 안전한지에 대한 판단을 소유합니다.
+
+캔들 값
 또는 시리즈 값 계약도, 저장 레이아웃도, 어떤 자격증명도 소유하지 않습니다. 이 패키지가 쓰는
 모든 것은 [시장 데이터 계약](market-data.md)의 canonical 검증을 거치며, 어디에
 쓰는지는 여기서 다시 진술하지 않고 `resolve_data_file` 또는
@@ -31,18 +33,14 @@ URL 계획, 아카이브 디코딩, 프레임 검증은 순수합니다 — 네�
 `doctor`는 이것을 검사하지 않는데, 로컬 캔들만 읽는 런에는 결코 필요하지 않기
 때문입니다.
 
-모든 거래소 소스는 공개된 비인증 엔드포인트를 쓰고 API 키를 읽지 않습니다. 예외는
-미국 주식 벤더([아래](#미국-주식은-키가-필요한-벤더에서-온다))와 FRED입니다. FRED는
-시장 데이터가 아니라 발표된 매크로 시리즈의 소스입니다
-([아래](#발표된-매크로-시리즈는-모든-venue-밖에서-온다)).
+거래소 다운로드는 공개 비인증 주소를 씁니다. [미국 주식 벤더](#미국-주식은-키가-필요한-벤더에서-온다)와 [FRED 매크로 발표
+자료](#발표된-매크로-시리즈는-모든-venue-밖에서-온다)는 키가 필요합니다.
 
 ## 미국 주식은 키가 필요한 벤더에서 온다
 
-미국 주식 이력은 [저장 계약](guide/data.md#출처별-저장과-하나로-합친-읽기)에 따라
-원천 자신의 층에 씁니다. 원가격 일봉은 `eodhd/us/1d/SPY.parquet`, 기업행동은
-`eodhd/us/splits/`와 `eodhd/us/dividends/`입니다. 한 벤더가 쓰는 파일은 다른
-원천의 파일을 건드리지 않습니다. 키 발급·플랜 제약·사용 순서는
-[데이터 원천](guide/data-sources.md) 가이드에 있습니다.
+미국 주식은 [저장 계약](guide/data.md#출처별-저장과-하나로-합친-읽기)에 따라 벤더별로 분리합니다. EODHD 원가격 일봉은
+`eodhd/us/1d/SPY.parquet`, 분할·배당은 `eodhd/us/splits/`와 `eodhd/us/dividends/`에 둡니다. 키와 플랜,
+명령은 [데이터 원천](guide/data-sources.md)을 보세요.
 
 ```bash
 ohlryn download --source eodhd --pair SPY AAPL --data ./data
@@ -51,7 +49,9 @@ ohlryn download --source eodhd --pair SPY --full --data ./data
 
 **키 이름은 정해져 있습니다.** 키가 필요한 원천은 변수 하나씩을 읽습니다.
 `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY`이며, 서버에서 봇 환경 파일이 쓰는
-이름과 같습니다. 그래서 설정에 비밀값의 이름을 적을 필요가 없습니다. 값은 환경변수에서
+이름과 같습니다. 그래서 설정에 비밀값의 이름을 적을 필요가 없습니다.
+
+값은 환경변수에서
 먼저 찾고, 없으면 `$XDG_CONFIG_HOME/ohlryn/.env`(기본 `~/.config/ohlryn/.env`,
 `KEY=VALUE` 줄)에서 찾습니다. 이 파일은 소유자만 읽을 수 있어야 하며(`chmod 600`),
 아니면 거부합니다. 키는 query parameter로 보내므로 전송 계층이 오류에 적는 URL에 들어가지
@@ -81,9 +81,12 @@ ohlryn download --source eodhd --pair SPY --full --data ./data
 **Massive는 기업행동을 주고, 요청하면 봉도 줍니다.** `--source massive`는
 `massive/us/dividends/`와 `massive/us/splits/`를 씁니다. 매번 `next_url`을 따라 전체를
 받습니다. `cash_amount`는 그때 주당 지급액이며 이후 분할로 환산되지 않은 값입니다.
+
 `distribution_type`은 종류로 남깁니다. `recurring`은 `regular`로 적고, `special`·
 `supplemental`·`irregular`·`unknown`(종류가 비어 있을 때 포함)은 말한 그대로 둡니다.
-Massive는 같은 지급의 종류를 바꿔 말하기도 합니다. 그러면 옛 종류는 철회되고 새 종류가
+Massive는 같은 지급의 종류를 바꿔 말하기도 합니다.
+
+그러면 옛 종류는 철회되고 새 종류가
 남습니다. 한 응답이 같은 날짜에 같은 금액을 두 종류로 말하면 거부합니다. 분할에는 역분할과
 주식배당도 들어갑니다. 두 엔드포인트가 모두 아무것도 답하지 않은 종목은 티커 참조로 확인합니다.
 그래서 Massive가 모르는 종목은, 한 번도 배당하지 않은 종목으로 기록되지 않고 거부됩니다.
@@ -116,7 +119,9 @@ ohlryn download --source massive --pair SPY --timeframe 1d 1m --start 2024-10-16
 금리 스프레드에는 pair 도 exchange 도 없으므로 시장 시리즈가 쓰이는 곳에 쓰지
 않습니다. 갱신은 원천 자신의 디렉터리인
 `data/<source>/macro/<CODE>-<cadence>.parquet`(`fred/macro/UNRATE-1mo.parquet`)에 쓰고,
-reader도 그곳을 먼저 봅니다. `resolve_macro_series_file`이 답하는 이전 경로
+reader도 그곳을 먼저 봅니다.
+
+`resolve_macro_series_file`이 답하는 이전 경로
 `data/macro/<SOURCE>_<CODE>-<cadence>.feather`는 원천 디렉터리에 파일이 없을 때 계속
 읽으며, 갱신이 그 내용을 새 파일로 이어 씁니다. 둘 다 `resolve_series_file`의 모드가
 아니라 형제입니다. 그래서 어느 해석기도 "어떤 종류의 시리즈를 받았는가"를 먼저 묻지 않아도
@@ -141,7 +146,9 @@ ohlryn download --source fred --pair unemployment T10Y2Y ECBASSETSW \
 이름 짓는 소수에 답하고 — `T10Y2Y`, `T10Y3M`, `UNRATE`, 각각 호출자들이 쓰던
 읽기 쉬운 이름으로도 — 못 박을 이유가 있는 호출자에게는 명시적
 `CODE:CADENCE`가 답하며, 나머지 전부는 FRED 에 묻습니다. 이미 답을 진술하고
-있으니까요. FRED 가 시리즈에 붙이는 일곱 빈도는 cadence `1d`, `1w`, `2w`,
+있으니까요.
+
+FRED 가 시리즈에 붙이는 일곱 빈도는 cadence `1d`, `1w`, `2w`,
 `1mo`, `1q`, `6mo`, `1y` 로 대응하며, 일곱 전부 문서가 아니라 실제 시리즈로
 2026-09-20 에 확인했습니다(문서는 이 값들을 열거하지 않습니다). 변종
 문구 — "Weekly, Ending Thursday", "Monthly, End of Period" — 는 라벨에
@@ -155,7 +162,9 @@ ohlryn download --source fred --pair unemployment T10Y2Y ECBASSETSW \
 **행은 공개된 날을 함께 들고 있습니다.** 시장 시리즈는 "언제 알 수 있었나"를
 타임스탬프에서 답합니다 — interval 행은 구간이 닫힐 때, funding 은 자기 시각에.
 1월로 찍히고 2월에 발표되며 그 지연이 상수가 아닌 수치에는 둘 다 통하지
-않습니다 — `UNRATE`의 발표 지연은 중앙값 34일, 최대 80일입니다. 그래서
+않습니다 — `UNRATE`의 발표 지연은 중앙값 34일, 최대 80일입니다.
+
+그래서
 `released_date`가 required 컬럼이고, `visible_through`가 인덱스 대신 그것을
 읽으며, `fingerprint`가 그것을 덮습니다: 숫자가 언제 공개됐는지만 다른 두 런은
 서로 다른 입력을 읽은 것입니다.
@@ -187,7 +196,9 @@ intraday 인 런에 아직 발표되지 않은 숫자를 13시간 반 동안 쥐
 **대부분의 행은 하한만 진술합니다.** ALFRED 는 FRED 가 발행하는 것보다 적게
 버전을 남기고, 차이가 작지 않습니다. 이 엔진이 향했던 13개 시리즈 중 12개가
 첫 vintage 보다 오래된 관측을 갖고 있습니다 — `MMMFFAQ027S` 는 68년,
-`ECBASSETSW` 는 21년, `T10Y2Y` 는 38년. 발표일이 증언된 것만 남기면 모든
+`ECBASSETSW` 는 21년, `T10Y2Y` 는 38년.
+
+발표일이 증언된 것만 남기면 모든
 시리즈의 역사 대부분을 버리게 되므로, 값은 남기고 차이를 기록합니다. 증언된
 행은 그 수치가 발표된 날을 들고 있습니다. 증언되지 않은 행은 자기 관측일을
 드는데, 이는 측정이 아니라 진짜 하한이며 `release_attested` 가 false 입니다.
@@ -257,7 +268,9 @@ open time**에서 재개하므로, 벌크 파일이 이미 담은 것을 다시 
 종목은 요청 구간보다 늦게 생겼을 수 있습니다. Ohlryn은 venue의 공개 instrument
 endpoint가 launch boundary를 직접 진술할 때만 그 상장 전 prefix를 제외합니다.
 venue adapter는 자기 필드를 venue-neutral `AvailabilityBoundary`로 바꾸며, 공용
-pipeline은 venue payload를 보지 않습니다. `CandleAcquisitionResult.availability`와
+pipeline은 venue payload를 보지 않습니다.
+
+`CandleAcquisitionResult.availability`와
 `SeriesAcquisitionResult.availability`가 그 증거를 호출자에게 돌려줍니다.
 
 | venue / 시장 | 공개 증거 | 증거 부재 시 동작 |
@@ -271,7 +284,9 @@ pipeline은 venue payload를 보지 않습니다. `CandleAcquisitionResult.avail
 
 증거가 있으면 candle과 funding의 요청·resume은
 `max(requested_start, available_from)`에서 시작하고 candle completeness도 같은
-source-available window에서 판단합니다. boundary 전 prefix는 면제됩니다. 소스가 그
+source-available window에서 판단합니다. boundary 전 prefix는 면제됩니다.
+
+소스가 그
 window에 정상 응답하고 boundary보다 늦은 마감 candle을 하나 이상 제공하면, 관측된 빈
 prefix는 `CandleAcquisitionResult.leading_shortfall`로 보존합니다. 이는 경고 evidence이며
 그 밖에 완전한 candle acquisition을 incomplete로 만들지 않습니다. 첫 제공 candle이 관측된
@@ -279,7 +294,9 @@ prefix는 `CandleAcquisitionResult.leading_shortfall`로 보존합니다. 이는
 
 이 관측도 fail-closed입니다. REST-only 소스는 요청 window에 정상 응답해야 합니다.
 bulk-backed 소스는 뒤쪽 archive anchor와 leading range 재질의 성공도 필요합니다. 빈 candle
-응답에는 첫 제공 candle이 없으므로 계속 incomplete입니다. 이 증거가 없는 retention floor,
+응답에는 첫 제공 candle이 없으므로 계속 incomplete입니다.
+
+이 증거가 없는 retention floor,
 HTTP 또는 metadata failure, unavailable source segment, 첫 candle 뒤 gap도 계속
 incomplete입니다. availability 증거가 없거나 malformed이거나 endpoint에 닿지 못하면
 boundary를 제공하지 않고 원래 leading gap을 `remaining_gaps`에 보존합니다. 빈 시장 성공으로
@@ -293,9 +310,13 @@ Binance USDⓈ-M archive가 boundary보다 늦게 시작할 때는 source-specif
 더 적용합니다. 뒤쪽에서 정상 decode된 archive frame이 시리즈를 anchor하면 Ohlryn은
 문서화된
 [`/fapi/v1/klines`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
-endpoint에 leading range 전체를 다시 묻습니다. 돌아온 candle은 병합하고, 성공한
+endpoint에 leading range 전체를 다시 묻습니다.
+
+돌아온 candle은 병합하고, 성공한
 응답 범위 안에서 끝까지 비어 있는 prefix만 source-confirmed empty prefix로
-`leading_shortfall`에 보존합니다. 첫 stored candle만으로는 이 구간을 닫지 않습니다. archive anchor,
+`leading_shortfall`에 보존합니다.
+
+첫 stored candle만으로는 이 구간을 닫지 않습니다. archive anchor,
 유효한 availability boundary, 성공한 REST 응답 중 하나라도 없으면 leading
 shortfall은 incomplete로 남습니다. interior gap과 실패한 archive segment의 판정도
 바뀌지 않습니다.
@@ -320,6 +341,7 @@ timeframe을 받습니다. `download_binance_funding_rate`,
 다섯 writer 모두 리더가 이미 `{venue}/futures/` 아래에서 푸는 경로를 따릅니다:
 `{instrument}-{timeframe}-oi`, `{instrument}-{timeframe}-taker_volume`,
 `{instrument}-8h-funding_rate`. 파일은 feather이고 타임스탬프는 aware UTC입니다.
+
 소스가 실제로 주는 동반 값 — open-interest value, 전체 base volume,
 taker-buy quote volume — 도 파일에 남습니다. 이 변경은 manifest 증언을 만들지
 않습니다. 후속 fingerprint 계약이 식별할 안정된 경로와 canonical 내용만 남깁니다.
@@ -328,7 +350,9 @@ legacy 파일에 동반 column이 없으면 새로 받은 값으로 과거를 �
 
 `SeriesAcquisitionResult`는 캔들 결과와 같은 증거 구분을 담습니다. 실패한 소스
 구간은 `unavailable_segments`, 고정 간격 관측의 실제 마감 누락 구간은
-`remaining_gaps`에 있고, 어느 쪽도 숫자로 렌더되지 않습니다. 소스가 정상적으로
+`remaining_gaps`에 있고, 어느 쪽도 숫자로 렌더되지 않습니다.
+
+소스가 정상적으로
 답했지만 관측이 없으면 0행 feather 파일을 의도적으로 발행합니다. 그래서
 "시리즈는 있고 이 구간에는 정산/마감 관측이 없음"과 "파일이 없음"이 갈립니다.
 실패한 소스나 마감 구간 gap은 새 0행 파일을 만들지 않습니다. 같은 바이트를 쓰면
@@ -336,7 +360,9 @@ legacy 파일에 동반 column이 없으면 새로 받은 값으로 과거를 �
 
 OI와 taker volume은 interval 시리즈입니다. `date + timeframe <= as_of`일 때만
 행을 저장하고, 빠진 내부 구간은 보간·이월하지 않고 보고합니다. Funding은 정산
-이벤트 시리즈라 `fundingTime <= as_of`에 확정됩니다. Bybit는 심볼마다 정산 주기가
+이벤트 시리즈라 `fundingTime <= as_of`에 확정됩니다.
+
+Bybit는 심볼마다 정산 주기가
 다를 수 있다고 하고, OKX는 변동성 큰 계약이 8시간에서 6·4·2·1시간으로 바뀔 수
 있다고 합니다. 기존 reader 경로 이름은 여전히 `8h`지만 수집은 그 표기를 gap
 규칙으로 쓰지 않습니다. 16시간 떨어진 정산 둘은 발행된 이벤트 둘이지, 사이에
@@ -344,7 +370,9 @@ OI와 taker volume은 interval 시리즈입니다. `date + timeframe <= as_of`�
 
 Binance REST open-interest 통계는 timestamp를 **period end**로 붙이지만 canonical
 reader는 interval open time을 씁니다. 수집기는 검증·저장 전에 요청 period를
-빼서 변환합니다. 그러지 않으면 같은 관측이 한 interval 늦게 보입니다. 어떤
+빼서 변환합니다. 그러지 않으면 같은 관측이 한 interval 늦게 보입니다.
+
+어떤
 pagination cursor든 전진하지 않으면 부분 성공이 아니라 소스 실패입니다. 문서에
 없는 archive는 반대로 `create_time`이 interval open입니다. 2026-08-08 동시점
 capture에서 archive `00:00` 값과 REST `00:05` 값이 정확히 같음을 고정했으므로,
@@ -353,7 +381,9 @@ capture에서 archive `00:00` 값과 REST `00:05` 값이 정확히 같음을 고
 이관원의 필드 하나는 승계하지 않았습니다. 현재 OKX 계약에서 `fundingRate`는
 예측값이고 `realizedRate`가 실제 정산값입니다. writer는 `realizedRate`를 저장하며
 그 필드가 없으면 fail-closed합니다. 예측값을 저장하면 실제로 정산되지 않은
-숫자를 백테스트가 물리게 됩니다. 이 엔드포인트는 최대 3개월 이력을 반환하므로,
+숫자를 백테스트가 물리게 됩니다.
+
+이 엔드포인트는 최대 3개월 이력을 반환하므로,
 그보다 오래된 요청 prefix는 빈 시장으로 답하지 않고 소스 부재로 이름 붙입니다.
 기존 row-only 파일에는 아직 소스 coverage provenance가 없으므로 과거 행은
 보존하되 보수적인 incomplete 판정을 조용히 지우지는 않습니다. 그 증거 경계는
@@ -383,6 +413,7 @@ entry를 읽은 값 옆에 원문 그대로 보존하며, 이 파일은 무엇�
 
 각 줄은 식별된 종목, 관측 시각, 그리고 여섯 값을 기록합니다 — 가격 increment,
 수량 increment, 최소 수량, 최소 주문 금액, settlement 통화, contract multiplier.
+
 **값은 거래소가 발행한 decimal 문자열 그대로 저장합니다.** `0.00001`은 float으로
 정확히 표현되지 않고 아직 숫자를 필요로 하는 소비자도 없으므로, 여기서 반올림하면
 나중에 quantization이 신뢰해야 할 기록에 오차를 미리 구워 넣는 일밖에 되지
@@ -418,14 +449,18 @@ snapshot을 작년 캔들에 적용할 수 없습니다. 저장 방식 자체가
 두 digest가 그 역할을 갈라 둡니다. `fingerprint`는 식별된 종목과 여섯 값을 덮고,
 줄을 덧붙일지 결정하는 **유일한** 기준입니다 — 부재 사유는 거래소의 진술이 아니라
 우리 산문이고, 이 snapshot이 모델링하지 않는 거래소 필드는 이 파일이 주장하는
-내용이 아닙니다. `payload_fingerprint`는 venue의 entry 원문을 덮는 **증거**로,
+내용이 아닙니다.
+
+`payload_fingerprint`는 venue의 entry 원문을 덮는 **증거**로,
 기록된 값이 어느 응답에서 나왔는지 말합니다. 그래서 Bybit이 리스크 상한을 옮기면
 둘째만 바뀌고 첫째는 그대로이며, 기록된 줄은 자기 값이 나온 응답을 계속
 가리킵니다.
 
 파일을 다시 읽을 때 둘 다 재계산하고, 어느 쪽과도 맞지 않는 줄은 거래소가 한 말로
 읽히지 않고 거부됩니다. 무엇이 덮이는지는 정확히 말해 둡니다 — 식별된 종목, 여섯
-값, venue의 entry입니다. `observed_at`과 부재 사유는 **덮지 않습니다.** 둘은 런이
+값, venue의 entry입니다.
+
+`observed_at`과 부재 사유는 **덮지 않습니다.** 둘은 런이
 일어났다는 이유로, 또는 우리가 문장을 고쳤다는 이유로 관측이 덧붙지 않도록 일부러
 `fingerprint` 밖에 두었고, 그 대가로 어느 쪽도 증명되지 않습니다. 이 digest들은
 손상되거나 손으로 고친 줄을 잡을 뿐, 파일을 편집할 수 있는 사람에 대한 변조
@@ -461,6 +496,7 @@ snapshot을 작년 캔들에 적용할 수 없습니다. 저장 방식 자체가
 
 **Bybit spot은 step을 아예 발행하지 않습니다.** 수량 increment는 `basePrecision`,
 최소 주문 금액은 `minOrderAmt`이고, linear는 `qtyStep`과 `minNotionalValue`입니다.
+
 두 spot 시장 모두 settlement 통화를 발행하지 않고, 넷 중 어느 것도 contract
 multiplier를 발행하지 않으므로 그 필드는 채우지 않고 부재로 이름 붙여 남깁니다.
 그리고 그 자리는 실제로 multiplier가 있는 시장 — 옵션, 가격 구간 tick을 쓰는 주식 —
@@ -481,7 +517,9 @@ USDⓈ-M 응답은 런당 **한 번** 가져와 모든 선물 페어가 공유�
 
 두 수집은 서로 독립적으로 실패하고, 보고도 그렇게 합니다.
 `CandleAcquisitionResult.complete`는 계속 캔들에 대해서만 답합니다. metadata 실패를
-캔들 미완성으로 번역하면 멀쩡한 캔들을 캔들 소비자가 의심하게 됩니다. 명령은 둘을
+캔들 미완성으로 번역하면 멀쩡한 캔들을 캔들 소비자가 의심하게 됩니다.
+
+명령은 둘을
 각자의 줄에 출력하고 종료 코드는 그 둘의 논리곱이므로, metadata 실패는 캔들을 쓴 채
 1로 끝납니다. `--no-instrument-metadata`는 이 단계를 통째로 거절하고, 이 패키지가
 아직 종목 정보를 읽지 않는 소스는 조용히 넘어가는 대신 그렇다고 말합니다.
@@ -504,7 +542,9 @@ will be in microseconds") 헤더 행에 대해서는 아무 말도 하지 않습
 그래서 둘 다 파일마다 판단합니다. 헤더는 첫 줄의 첫 필드를 읽어 판정합니다.
 epoch 단위는 **임계값이 아니라 확인으로** 결정합니다. 아카이브는 자기가 덮는
 구간을 이름에 담고 있고, 후보 단위는 그 단위로 파싱했을 때 모든 행이 그 구간
-안에 들어올 때만 채택됩니다. 후보들은 1000배씩 차이 나므로 잘못된 파싱은 1970년
+안에 들어올 때만 채택됩니다.
+
+후보들은 1000배씩 차이 나므로 잘못된 파싱은 1970년
 아니면 57,000년에 떨어지고 결코 구간 안에 들어오지 않습니다. 따라서 답이
 존재할 때 그 선택은 유일하고, 존재하지 않으면 hard failure입니다. 향후 단위
 변경은 후보 목록에 한 줄입니다.
@@ -539,7 +579,9 @@ REST 엔드포인트는 **두 시장 모두** 밀리초로 보고합니다. 아�
 한 오래된 캔들을 돌려주고, Bybit는 최신을 돌려주며 나머지를 버립니다. 실측:
 정확히 1000개짜리 1시간 캔들 구간은 Bybit에서 온전히 돌아오고 가장 오래된 행이
 정확히 요청한 그 행입니다. 그런데 한 캔들 더 넓은 구간은 같은 크기로 돌아오되
-**그 가장 오래된 행이 사라진 채** 옵니다. 받은 만큼 커서를 전진시키는 방식은
+**그 가장 오래된 행이 사라진 채** 옵니다.
+
+받은 만큼 커서를 전진시키는 방식은
 Binance에는 맞고 Bybit에는 치명적입니다 — 페이지가 이미 "지금"에서 끝나므로,
 루프는 요청한 이력을 건너뛴 채 끝납니다. 어느 venue가 어느 쪽인지 코드에 새기는
 대신, 모든 호출자가 자기 엔드포인트가 온전히 답하는 최대 구간을 선언하고 그보다
@@ -548,7 +590,9 @@ Binance에는 맞고 Bybit에는 치명적입니다 — 페이지가 이미 "지
 **OKX는 따로 요청하지 않으면 홍콩 자정에 바를 정렬합니다.** `bar=1D`는 16:00
 UTC에, `bar=12H`는 04:00/16:00에 엽니다. 길이 L인 바가 UTC 격자에 떨어지는 것은
 16시간이 L의 정수배일 때뿐이라, 1H·2H·4H에서는 성립하고 6H·12H와 일 단위 이상
-전부에서 깨집니다. OKX는 정확히 그것들에 대해 `utc` 접미 변형을 발행하고, 이
+전부에서 깨집니다.
+
+OKX는 정확히 그것들에 대해 `utc` 접미 변형을 발행하고, 이
 패키지는 그것을 요청합니다. 이름이 `1d`인 파일은 다른 모든 venue가 그날이라고
 부르는 그날을 덮어야 합니다. 그렇지 않으면 OKX 종목과 Binance 종목을 함께 든
 런이 16시간 어긋난 바를 비교하면서도 간격·순서를 비롯한 다른 모든 불변식은
@@ -569,7 +613,9 @@ UTC에, `bar=12H`는 04:00/16:00에 엽니다. 길이 L인 바가 UTC 격자에 
 *계약 수*로 표시하고 기초자산을 `volCcy`에 담습니다. spot은 그 반대로, `volCcy`가
 호가 통화를 담습니다. BTC-USDT-SWAP 실측에서 `vol`은 정확히 `volCcy`의 100배이고
 — 1계약이 0.01 BTC입니다 — 같은 날 Bybit는 66,059 BTC를 보고하는데 이는 `vol`이
-아니라 `volCcy`와 일치합니다. 한 컬럼을 양쪽에 쓰면 swap 거래량이 계약 승수만큼
+아니라 `volCcy`와 일치합니다.
+
+한 컬럼을 양쪽에 쓰면 swap 거래량이 계약 승수만큼
 부풀려져 저장됩니다. 유한하고, 음수가 아니고, 유효한 캔들이면서, 다른 모든
 venue와 두 자릿수 어긋난 채로 말입니다. 이 표에서 모양이 아니라 *값*을 바꾸는
 유일한 차이이고, 그래서 백테스트가 직접 체감하는 유일한 항목입니다.
@@ -588,7 +634,9 @@ venue 모두에서 죽은 코드이고, 긴 백필 도중의 일시적 제한 �
 
 **Hyperliquid는 interval마다 최근 5000개 남짓만 보관합니다.** 1분 캔들로 약
 3일 반, 1시간 캔들로 208일, 일 캔들로는 전체 이력입니다. 이것은 페이지 상한이
-아니라 보관 하한이고, 둘은 구분할 값어치가 있습니다. 보관 범위 안의 요청은
+아니라 보관 하한이고, 둘은 구분할 값어치가 있습니다.
+
+보관 범위 안의 요청은
 아무리 커도 온전히 돌아오는 반면 — 1시간 캔들 5001개가 한 응답으로
 도착했습니다 — 5500·6000·8000·20000 요청은 모두 같은 시각에서 시작하는 같은
 행들로 답했습니다. 그래서 `startTime`은 무시되는 대신 데이터가 시작하는 곳으로
@@ -615,19 +663,17 @@ discovered issues"라고 진술합니다. 런의 `data_fingerprints`는 어떤 �
 거기에 무엇이 있는지 우리가 모른다는 뜻입니다. 저장된 두 캔들 사이의 구멍은 또
 다른 세 번째입니다.
 
-`CandleAcquisitionResult`와 `SeriesAcquisitionResult`가 셋 다 담습니다. 읽을 수 없는 구간 하나가 긴 다운로드
-전체를 무효로 만들지 않으므로 도착한 캔들은 그대로 쓰입니다.
-`unavailable_segments`는 실패한 source range를, `remaining_gaps`는 result를 incomplete로
-남기는 gap을 말합니다. `UnavailableSegment.unlisted=True`는 source가 종목 자체가 없다고
-직접 답했을 때만 켜집니다(Binance klines HTTP 400 `-1121 Invalid symbol`이며 더는 예외로
-전파되지 않음). 요청 실패는 이를 켜지 않고, 그 밖의 HTTP 오류는 계속 전파됩니다.
-`CandleAcquisitionResult.source_answered_gaps`는 `remaining_gaps`의 모든 구간을 개별로
-요청했고 source가 캔들 없이 답했을 때(이후 어떤 실행도 채울 수 없는 구멍)만 켜집니다.
-gap pass나 `ensure_candle_coverage`가 요청하는 50개를 넘는 구간, 거부된 행, 모든 캔들보다
-앞선 leading 구멍은 켜지 않습니다. candle result는 비치명 관측 prefix를 `leading_shortfall`로 추가
-노출하며 이를 `remaining_gaps`에 섞지 않습니다. candle result는 frame이 비어 있지 않고,
-모든 source가 답했고, interior gap이 없을 때만 `complete`입니다.
-`SeriesAcquisitionResult`의 기존 empty-observation·event-series 의미는 바뀌지 않습니다.
+`CandleAcquisitionResult`와 `SeriesAcquisitionResult`는 일부 구간이 실패해도 받은 데이터를 유지합니다.
+
+| 필드 | 해석 |
+| --- | --- |
+| `unavailable_segments` | 출처에 요청했지만 읽지 못한 구간 |
+| `remaining_gaps` | 완료를 막는 누락 구간 |
+| `UnavailableSegment.unlisted=True` | 출처가 종목 부재를 명시한 경우만 해당합니다. Binance klines의 HTTP 400 `-1121 Invalid symbol`이 한 예입니다. 다른 HTTP 오류는 전파됩니다. |
+
+캔들 결과의 `complete`는 데이터가 있고 모든 출처가 응답했으며 중간 누락이 없을 때만 참입니다. 앞부분 부족분(`leading_shortfall`)은 별도입니다.
+
+`source_answered_gaps`는 모든 누락 구간을 개별 요청했지만 빈 응답을 받았을 때만 참입니다. `ensure_candle_coverage` 등의 50구간 한도 초과, 거부된 행, 첫 봉 이전 누락은 제외합니다. 관측값이 없는 시리즈와 이벤트 시리즈의 판정 기준은 그대로입니다.
 
 `download` 명령은 `leading_shortfall`을 경고로 출력하고 completeness를 종료 코드로
 바꿉니다 — 0은 완전, 1은 썼지만 불완전, 2는 쓸 만한 것 없음. 소스가 거부한
@@ -637,7 +683,9 @@ gap pass나 `ensure_candle_coverage`가 요청하는 50개를 넘는 구간, 거
 CLI 작업 병렬 수는 `--jobs`(기본 4), Binance 작업별 archive 파일 병렬 수는
 `--concurrency`(기본 8)로 구분합니다. 여러 config/batch의 정확한 중복을 합치고
 실제 candle·funding·metadata destination은 하나씩 쓰며, 종목의 funding·metadata를
-timeframe마다 반복하지 않습니다. 병렬 Binance 작업과 metadata는 futures 시장별 exchangeInfo
+timeframe마다 반복하지 않습니다.
+
+병렬 Binance 작업과 metadata는 futures 시장별 exchangeInfo
 응답과 실패를 한 번만 획득해 공유하고 기존 거래소 요청 제한도 공유합니다.
 Spot은 기존 종목별 조회와 실패 격리를 유지합니다.
 CLI control scope 밖의 library 호출은 기존 동작을 유지합니다. 화면·취소·전송 timeout은
@@ -714,13 +762,17 @@ futures 엔드포인트는 1500을 넘으면 `-1130`으로 거부합니다. 짧�
 `(end - start) // timeframe + 1`과 상한 중 작은 값입니다(Binance·Bybit 공통,
 `window_candle_limit`). futures klines는 `limit` 크기로 가중치가 매겨져 — 실측: 2봉 1,
 1500봉 10 — 매일 도는 갱신의 꼬리 1~2봉을 1500 페이지로 요청하면 같은 IP의 다른
-봇이 쓸 한도를 먼저 소진합니다. 이 값은 창이 candle grid에 맞지 않아도 실제 봉 수보다
+봇이 쓸 한도를 먼저 소진합니다.
+
+이 값은 창이 candle grid에 맞지 않아도 실제 봉 수보다
 작아지지 않으므로, 큰 창을 최신 쪽부터 잘라 답하는 Bybit에서도 가장 오래된 봉이
 빠지지 않습니다.
 
 한 refresh의 Binance 캔들 획득은 HTTP client 하나와 futures `exchangeInfo` 응답
 하나를 `BinanceCandleBatch`로 공유합니다. 종목마다 약 1MB의 `exchangeInfo`를 다시
-받던 것이 종목 수와 무관한 1회가 됩니다. 후보 데이터 확인(`prepare_candidate_data`)도 Binance에서는
+받던 것이 종목 수와 무관한 1회가 됩니다.
+
+후보 데이터 확인(`prepare_candidate_data`)도 Binance에서는
 캔들과 funding download를 같은 batch(`download` · `download_funding`)로 흘려, 빌드 한 번의
 `exchangeInfo`가 1회입니다. 동시성은 바뀌지 않아 Binance는 여전히 한 번에 한 종목입니다.
 

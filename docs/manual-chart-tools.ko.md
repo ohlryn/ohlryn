@@ -6,8 +6,7 @@ purpose: "차트 조회와 주문 명령은 분리되어 있습니다."
 
 # Manual 차트 도구
 
-Manual의 차트 조회는 주문 명령과 분리되어 있다. 기존 인증을 상속하는 선택적
-console endpoint는 다음과 같다.
+수동 거래 차트 조회는 기존 콘솔 인증을 사용하며 주문을 보내지 않습니다.
 
 - `GET /api/v1/console/manual/chart/capabilities?instrument=…`
 - `GET /api/v1/console/manual/chart/candles?instrument=…&timeframe=…&limit=300&before=…`
@@ -28,7 +27,9 @@ Pascal 가중 이동평균은 canonical float 가중치가 overflow하는 길이
 계산당 출력은 최대 5,000봉, 선행 seed는 최대 5,000봉이다. 거래소 페이지 10회,
 instance 10개, 출력 100개로 제한한다. `calculation_origin`은 실제 seed 시작점을
 뜻한다. 부족한 seed와 null/warming 출력은 명시적으로 표시한다. 누적·재귀 지표는
-원점이 바뀌면 값이 달라질 수 있다. 재계산 응답은 revision 전체를 교체하며 이전과
+원점이 바뀌면 값이 달라질 수 있다.
+
+재계산 응답은 revision 전체를 교체하며 이전과
 새 지표 값을 이어 붙이지 않는다. Heikin Ashi는 별도 candle series를 사용하고,
 OHLC 일부 출력만 고르면 선택한 canonical 값을 선으로 표시한다. 주문 가격·chip·mark
 좌표는 실제 가격봉의 주 패널을 계속 사용한다.
@@ -37,7 +38,9 @@ OHLC 일부 출력만 고르면 선택한 canonical 값을 선으로 표시한�
 현재 열린 봉의 TTL은 2s, 닫힌 페이지는 60s다. 거래소 동시 조회는 2개, 계산 worker는
 1개, 대기 중 공유 요청은 16개로 제한한다. scratch와 출력의 메모리 추정치가 256MiB를
 넘으면 명시적 budget 오류를 반환한다. 15s 예산은 canonical 함수 호출 사이에
-확인한다. 실행 중인 Python thread는 강제로 종료할 수 없으므로 취소하면 추가
+확인한다.
+
+실행 중인 Python thread는 강제로 종료할 수 없으므로 취소하면 추가
 페이지를 중단하고 결과를 버리되, 해당 worker가 끝날 때까지 계산 slot을 유지한다.
 이는 애플리케이션 예산이며 process RSS나 엄격한 wall-clock 상한을 보장하지 않는다.
 

@@ -50,7 +50,9 @@ are requested/used. Freshness compares every required series with its expected
 completed boundary, not generated time, trade count or requested history length.
 The Console allows the hourly producer one hour plus fifteen minutes of completion
 time: calculate the required close boundary from `now - 75 minutes`, floored to
-each timeframe. A future boundary or a forming candle is invalid. Longer outages
+each timeframe.
+
+A future boundary or a forming candle is invalid. Longer outages
 remain stale even when the producer rewrites a file. The candles session candles
 are built from are the exception: refreshed on the session candles' cadence,
 they need only reach `data_end`.
@@ -58,12 +60,16 @@ they need only reach `data_end`.
 Already complete closed data requires no candle download. Missing tails/interior
 holes are requested through Ohlryn acquisition; HTTP/API failures and unresolved
 gaps remain failures. The exception is a hole the venue answered for: every
-source answered and it lies between two candles the venue published. The series
+source answered and it lies between two candles the venue published.
+
+The series
 row records it as `source_gaps` (inclusive open-time spans), and the backtest --
 its checkpoint included -- steps over it, so a daily refresh continues from the
 checkpoint rather than replaying the whole history. Funding uses source observation evidence, never an invented
 fixed settlement cadence. A hash-bound sidecar records each successfully queried
-funding interval. An unverified legacy file triggers a full interval query into
+funding interval.
+
+An unverified legacy file triggers a full interval query into
 an empty temporary store; subsequent runs reuse verified intervals and fetch
 only their missing suffix. Failed queries never extend observation coverage,
 and changed file contents invalidate the evidence. No paid data acquisition is
@@ -76,7 +82,9 @@ exception handler and session end before a fresh full run begins, and cycles
 are collected at that boundary. The old raw/analyzed frames, candle cache and
 timeline must not remain reachable through the exception traceback. A reference
 holds its previous checkpoint in the existing compact `BacktestCheckpoint`
-representation; its decoded continuation belongs to the engine session. After
+representation; its decoded continuation belongs to the engine session.
+
+After
 planning and flat-point selection, the producer keeps only previous refresh
 metadata, plus any performance prefix a flat restart actually needs. Publication
 still writes the checkpoint before the reference marker and retains the previous
@@ -102,11 +110,15 @@ and performance JSON serialization. All values below are MiB.
 At the fallback boundary, baseline retained one session, three raw frames,
 three analyzed frames, three source frames and one candle cache; all were gone
 with the fix. Frame footprints were 345996 / 2016000 / 403200 bytes respectively;
-these are logical sizes and may share allocations. Dropping previous performance
+these are logical sizes and may share allocations.
+
+Dropping previous performance
 released about 1.64 MiB of traced allocations. The saved checkpoint was 2610099
 bytes and reference was 800327 bytes on disk. New decoded continuation/history,
 serialization and native allocators remain costs; a successful resume also needs
-its previous continuation while restoring. RSS varied substantially even when
+its previous continuation while restoring.
+
+RSS varied substantially even when
 traced allocations matched. This reduced local fixture does not establish that
 the production OOM is resolved or predict an AWS memory limit.
 That #394 fixture did not measure weekly audit or production-sized checkpoints.
@@ -135,15 +147,20 @@ Candle acquisition frames are released before engine execution.
 The engine captures continuation once after the simulation loop, **before the
 result-only terminal valuation closes open positions**. New snapshots stream the
 existing tagged state into a privately owned temporary MessagePack file, using a
-1 MiB write buffer plus the largest individual value record. The original engine
+1 MiB write buffer plus the largest individual value record.
+
+The original engine
 state is not expanded into a second complete dict/list tree or a full binary
 memory buffer. SHA-256 is updated as bytes are written; native `msgpack_v2`
 needs no additional JSON checksum pass. Big integers and float bits are preserved.
+
 `BacktestCheckpoint(payload_json)`, `payload_json`, `to_dict()` and `from_dict()`
 retain their JSON behavior, including the legacy logical checksum; the reference
 execution's public checkpoint dict remains mutable. These compatibility
 projections are computed only on request. Copies share the immutable temporary
-file until the last owner is released. Capture/read failures close partial files.
+file until the last owner is released.
+
+Capture/read failures close partial files.
 Temporary storage must accommodate the snapshot; RSS measurements do not measure
 filesystem cache charged to a production cgroup.
 No history is deleted. After restore, the engine drops the old decoded state
@@ -154,7 +171,9 @@ Reference results remain `.ref.json`. New checkpoints are generation-named
 `refresh.checkpoint_format` selects `msgpack_v2`, `msgpack_v1` or `json_v1`;
 older binary and JSON files remain readable. Native v2 reads validate SHA-256
 while copying into a private file, so replacing the source cannot alter the
-accepted snapshot. Producer, generation, cursor and data evidence checks remain. A damaged, missing or mismatched checkpoint falls back to full.
+accepted snapshot.
+
+Producer, generation, cursor and data evidence checks remain. A damaged, missing or mismatched checkpoint falls back to full.
 Publication remains checkpoint-first, and retention covers both extensions.
 Changing a generation's format removes its counterpart only after the reference
 marker commits; the marker still selects the right file if cleanup is deferred.
@@ -166,7 +185,9 @@ saving.
 
 A refresh resumes and publishes what it ran. It reruns nothing to check
 itself: there is no weekly full audit, no first-restart audit and no
-resume-disable latch. A `*.resume-policy.json` an earlier version wrote is not
+resume-disable latch.
+
+A `*.resume-policy.json` an earlier version wrote is not
 read. Whether a strategy's resume reproduces its full run is checked once, when
 its candidate is built (see the
 [engine contract](backtest-engine.md#checkpoint-continuation-python-engine)); a
@@ -198,7 +219,9 @@ input per pair falls from 12,000 to 1,099 rows.
 
 These are medians, with substantial wall-time variance retained in the record.
 All measured trade/equity/MDD and continuation-state hashes matched. Regression
-tests also compare complete new-format full/resume checkpoints. Full raw-prefix
+tests also compare complete new-format full/resume checkpoints.
+
+Full raw-prefix
 scans, tagged-history restore and complete funding validation remain; bounded
 indicator input does not eliminate their cost. The earlier diagnostic runs,
 including an audit timing outlier, are recorded separately because prefix-copy
@@ -220,6 +243,7 @@ sampled process RSS/USS peaks; publication is included and parity checks follow.
 All performance/continuation hashes matched. Full with no checkpoint measured
 4.21 seconds and 274.50 MiB RSS: capture now has nearly the same memory peak,
 while about 1.05 seconds of capture/validation/publication overhead remains.
+
 Native resume still decodes tagged history before restoring objects, and audit
 still projects canonical JSON, so their peaks remain above a fresh full run.
 These process measurements do not establish the operational KS cgroup limit.
@@ -287,7 +311,9 @@ it with the harness from a revision before that.
 `refresh.flat_point` records where a later refresh could restart rather than
 replay the whole history. It is the latest bar every strategy acts on after
 which the run held no position, and after whose next such bar it still held
-none, with nothing filled in between. The second condition exists because a
+none, with nothing filled in between.
+
+The second condition exists because a
 restart does not read its first bar's signal: the bar after it must be one
 where nothing happened. A grid ladder resting while flat does not count as
 open: with no position the engine computes the ladder again on the next candle.
@@ -296,7 +322,9 @@ The record holds that bar's `timestamp` (its open), the account `equity` there
 (all realized), and what restarting there assumes: `producer_fingerprint`
 (engine, runner and strategy source), `identity_fingerprint` (simulation
 settings) and `history_fingerprint`, a digest of every stored candle and funding
-row opening at or before `timestamp`. `null` means the run had no such bar, for
+row opening at or before `timestamp`.
+
+`null` means the run had no such bar, for
 example a position held from its second bar to the end, or a checkpoint resume
 that held one through all it replayed. Readers that do not know the field
 ignore it.
@@ -306,35 +334,20 @@ fresh engine and strategy run from `timestamp` with `equity` as cash, loading
 the strategy's warmup (`required_history_bars`, 1000 where undeclared) before
 it. What was published up to the flat point is kept, the run's trades follow
 it with their order numbers continued, and drawdown is recomputed over the
-joined curve. The refresh logs `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`.
+joined curve.
+
+The refresh logs `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`.
 It replays everything instead, and says why, when the flat point is missing,
 `null`, malformed, more than 30 days old, recorded by another producer or under
 other settings, or when any stored row at or before it has changed.
 
 ## Dynamic historical universe
 
-A selector-only strategy (no fixed `instruments`, only
-`live.instrument_universe`) uses the current strategy parameters and selector,
-with the historical cohort its candidate was verified on: the members the build
-resolved from local candles and classification evidence, active **and
-delisted**, which the release carries beside the bot document as
-`payload/candidate/universe-membership.json`. The refresh reads them from the
-directory of the `--config` document, so a server whose data holds no listing
-files or classification metadata references the same cohort. Record the sorted
-members, their digest and the membership source (document and strategy id,
-not file bytes: the file names every selector-only strategy in the bot) under
-basis `candidate-membership-cohort-v1`, plus per-instrument candle coverage.
-The existing engine sees only bars available at simulation time (including its
-history requirement); an instrument with no bar at that time is not a
-candidate. The cohort must never be replaced by today's active registry or by
-the host's local store: a missing membership file or strategy entry fails the
-refresh, naming both. Which members have delisted is decided at refresh time by
-the rule a fixed list follows (the stored candles trail the newest pair by more
-than the backtest's delisting threshold **and** the venue no longer lists the
-pair); delisted members end at that recorded historical boundary, active
-members must reach the requested completed bar. The cohort changes only with a
-new release; an instrument the live selector adds after the build is traded
-live but not referenced until the next candidate.
+A strategy using only `live.instrument_universe` applies current parameters and selector rules to **the instruments used for candidate verification**. New live members enter the reference only with the next release.
+
+- **Source** — The build resolves active and delisted instruments from local candles and classification records into `payload/candidate/universe-membership.json`. Refresh reads it beside the `--config` document. A missing file or strategy entry fails refresh.
+- **Evidence** — `candidate-membership-cohort-v1` records sorted members, hash, source document and strategy ID alongside candle ranges. Each decision requires sufficient history at that instant.
+- **Coverage** — Delisting requires both a lag beyond the backtest threshold and absence from the venue. Cover delisted instruments to their historical boundary and active ones through the requested closed candle.
 
 ## Console
 

@@ -18,7 +18,9 @@ result = indicators.rsi(ohlcv, length=14)
 `pandas.DataFrame`을 받아 인덱스를 보존하고, 입력을 변경하지 않은 채
 `pandas.Series` 또는 `pandas.DataFrame`을 돌려줍니다. 이 모듈은 통일된 검증이나
 오류 계층을 정의하지 않습니다 — 빠진 컬럼과 잘못된 파라미터는 그 아래 pandas나
-NumPy의 동작을 그대로 유지합니다. 정확한 예외 타입은 공개 계약의 일부가
+NumPy의 동작을 그대로 유지합니다.
+
+정확한 예외 타입은 공개 계약의 일부가
 아닙니다. warm-up 행은 인과적으로 남습니다: 사용할 수 없는 값은 `NaN`(Supertrend의
 nullable 추세 상태는 `pd.NA`)이며, **미래 행에서 거꾸로 채워진 값이 결코
 아닙니다.**
@@ -334,14 +336,7 @@ fixture가 고정합니다.
 호가를 때려서 산 100계약과 지정가로 받은 100계약이 같은 고가·저가·총량을 남기므로,
 정반대의 오더플로가 같은 봉 모양을 낼 수 있습니다.
 
-엔진이 실제로 들고 있는 것은 체결보다 거칠고 캔들보다 곱습니다. `taker_volume`
-시장 시계열이 구간별 `taker_buy_volume`과 `taker_buy_quote_volume`을 — 이미
-집계된 공격자 측 거래량을 — 담고 있어서, 봉의 부호 있는 불균형은 아무것도 추정하지
-않고 `2 * taker_buy_volume - volume`으로 나옵니다. 전략은
-[시장 데이터 계약](market-data.md)이 설명하는 시장 시계열 reader로 이것을 읽으며,
-그 시계열 자신의 timeframe에 묶입니다. 오늘 기준 한계가 둘 있습니다 — Binance
-소스만 이것을 제공하고, 이 모듈의 어떤 callable도 이것을 소비하지 않습니다. 전부
-캔들 프레임을 받기 때문입니다.
+Binance의 `taker_volume`에는 구간별 `taker_buy_volume`과 `taker_buy_quote_volume`이 있습니다. [시장 시계열](market-data.md)에서 해당 주기로 읽고 `2 * taker_buy_volume - volume`으로 매수·매도량 차이를 구하세요. 내장 지표는 캔들만 받습니다.
 
 입력 세 가지가 통째로 없고, 각각이 판독 한 계열을 봉쇄합니다.
 

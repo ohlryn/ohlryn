@@ -18,38 +18,18 @@ For stopping and restarting, see [State and recovery](#state-shutdown-and-restar
 
 ## What Ohlryn owns, and what you bring
 
-Ohlryn owns the process: it reads one config, binds the venue's credential
-environment references to secret values, loads your strategy, decides the order
-gate, opens the venue, restores the last checkpoint, decides the latest closed candle, and unwinds
-everything in reverse when it stops or is stopped.
+Reuse the `IStrategy` you backtested. If a [callback is unsupported live](#what-the-driver-runs-and-what-it-refuses), preflight names it and refuses to start.
 
-You bring the strategy — the same `IStrategy` you backtested. Ohlryn's live
-driver owns everything that differs between the two modes: refreshing the
-candles your strategy declared it needs, deciding which of them have closed,
-running your indicator and signal callbacks over that prefix, reading each
-strategy's position from its owned-fill ledger, and turning the last closed candle's signal into an
-order under an id a restart can reproduce.
-
-!!! note "There is one strategy contract, not two"
-
-    A strategy you backtested is a strategy you can run live. You do not write
-    a live version of it, and nothing in it mentions ticks, connectors,
-    credentials, checkpoints or order ids — those are the driver's, and a
-    strategy that could see them would be a strategy that could be written
-    against the wrong one.
-
-    There is no second contract to reach for, and nothing a config can point
-    at but a strategy. What the driver does *not* do, it refuses to start
-    rather than dropping: a strategy whose stop loss, take profit, grid ladder,
-    position sizing adjustments, breakout entry targets or ranking this release
-    cannot run live is named at preflight, callback by callback. See
-    [what the driver runs](#what-the-driver-runs-and-what-it-refuses).
+| Stage | What Ohlryn does |
+| --- | --- |
+| Startup | Check config, credentials, strategy and order permissions, connect to the venue and restore the checkpoint |
+| Signals | Refresh candles and run indicators and signals through the last closed candle |
+| Orders | Read each strategy’s position from its fill ledger and submit the last closed candle’s signal with a reproducible order ID |
+| Shutdown | Release resources in reverse order |
 
 ## Install
 
-Live connectors are the only part of this package that authenticate and open a
-socket, so their transports are an optional extra. Follow
-[Install and first run](installation.md) first, then add the extra:
+After [installation and first run](installation.md), install the live connectors.
 
 ```bash
 uv sync --extra live
@@ -351,7 +331,16 @@ Both modes read it. The following is one entry, not a standalone config:
 | `live.take_profit` | The same, for its target |
 | `live.entry_target` | Where a breakout entry (`long_entry_target`, `short_entry_target`) rests while the market has not reached it: `venue` (the default) as a stop-market order at the exchange, or `local`, watched by the engine on the price stream and entered at market when reached. Either is withdrawn when the candle that asked for it ends |
 
-The common inputs are `timeframe`, `informative_timeframes` and `required_history_bars`. A strategy requesting an undeclared candle timeframe gets an error before data is read, even if storage or a sibling strategy cache contains it. Resampling candles already supplied to the strategy is a computation, not a stored-series request. Legacy `data_requirements` and `live.informative_timeframes` produce migration errors, including duplicate declarations with equal values. Move `primary_timeframe` to `timeframe` and the other data fields beside it. The optional common `event_timing` supports only `"closed-candle-only"`. A declared `required_history_bars` is the history loaded, as stated; only a timeframe that declares nothing (no setting, or 0) gets the default 1000. Bars are counted after calendar filtering. A startup warning that a venue has published fewer closed candles than the strategy targets compares against that same declared value.
+Declare `timeframe`, `informative_timeframes` and `required_history_bars` beside each
+other. Candle requests for undeclared timeframes fail before any read, even if a file or
+sibling cache holds them. Resampling supplied candles is allowed. Legacy
+`data_requirements` and `live.informative_timeframes` fail migration even with identical
+duplicates.
+
+Move `primary_timeframe` to `timeframe`. Optional `event_timing` accepts only
+`"closed-candle-only"`. History counts are applied after calendar filtering. An omitted or
+zero count defaults to 1000 for that timeframe. Startup warns when the venue supplies
+fewer closed candles than the target.
 
 Update the engine and configs together, rebuild the Rust provider against the new engine, and produce new backtest/candidate verification runs with every informative series before deployment. Old Reference identities and checkpoint/flat-resume reuse are invalidated for a full refresh. A fresh 15m series with missing or stale 1h/4h candles is unavailable or stale. Local checks do not complete operational data acquisition, deployment or live/backtest reconciliation.
 
@@ -359,7 +348,18 @@ Update the engine and configs together, rebuild the Rust provider against the ne
 
 The example's `"stop_loss": "venue"` submits a conditional market stop for the remaining quantity in that strategy's ledger. Binance USD-M uses `CONTRACT_PRICE` and Bybit uses `LastPrice` as the trigger source. Opposing strategies on one instrument each keep their own stop quantity. These stops do not use account-net `reduceOnly`: if A owns long 3 and B owns short 2, A's sell 3 leaves B's short 2 in the ledger. A venue may reject a triggered stop for insufficient margin or quantity limits.
 
-When the level or quantity changes, the old stop must be confirmed canceled and any fill projected into the ledger before a replacement is submitted. While the venue holds no live stop for some of the quantity — between that cancellation and the replacement, after a refusal, before the first acknowledgement, on a venue that holds no conditional order at all — the engine watches that quantity on the price stream and closes it at market when the stop is reached; a quantity the venue holds a live stop for is left to the venue, so no quantity is ever closed from both sides. The interval between an entry fill and its first stop is kept short: when an entry or increase fill reaches the ledger, the run registers that position's stop at once — at the venue, or with the price watch for a `local` stop — without fetching candles or waiting for the candle to close, and with it a `take_profit` placed at the venue unless the stop has just closed the position. The close that follows finds both in place and sends nothing. A create-order acknowledgement does not confirm protection. The observation API's `positions[].stop_protection` reports requested quantity, independently observed resting quantity, uncovered quantity, unknown state, and last confirmation time. It does not promise that a future trigger will fill.
+Replace a stop only after the venue confirms cancellation and intervening fills reach the
+ledger. The engine watches uncovered quantity on the price stream and closes it at market
+at the stop. This covers cancellation gaps, refusals, pending acknowledgement and venues
+without conditional orders. Resting venue stops cover their own quantity. Entry and
+increase fills register protection immediately, without a candle fetch or close.
+
+A `local`
+stop uses the price watch. Venue `take_profit` is placed unless the stop already closed
+the position. The next candle close adds no duplicate orders. Check
+`positions[].stop_protection` for requested, independently observed resting and uncovered
+quantities, unknown state and last confirmation time. An ACK establishes neither
+protection nor future fill.
 
 On a stop rejection or unknown-state alert, compare the strategy ledger quantity, venue conditional orders, and account net position before restoring protection. External/manual orders are recorded as reconciliation evidence; the run does not adopt or cancel them. Before enabling venue stops on a live account, decide whether the cancel/resubmit gap is acceptable and define when a failed stop pauses new entries and when that pause clears.
 
@@ -398,7 +398,9 @@ A stock store keeps its bars as traded, and the series a strategy reads is
 adjusted for splits and dividends the way its backtest is: each bar is
 multiplied by its date's factor from the store's daily series, through the
 same function the backtest loader uses, and a bar the venue appended past the
-store's newest takes the newest factor (one, until a new ex-date). The factors
+store's newest takes the newest factor (one, until a new ex-date).
+
+The factors
 are read again on every refresh, so an ex-date or split the reference refresh
 records while the run is up moves the bars already held as well. The console
 chart draws this adjusted series, so a split leaves no step. A corporate action
@@ -476,7 +478,9 @@ not reconstruct in an adapter:
 
 `strategy_params` is applied first and an instrument's `pair_params` overlays
 it. The document's `parameter_schedule` is then applied to every resolved
-instrument instance with the same interval semantics as backtest. These values,
+instrument instance with the same interval semantics as backtest.
+
+These values,
 including per-instrument overrides, participate in backtest identity. Live order and safety settings are absent from the backtest spec.
 `instrument_universe` is retained as a historical selector when instruments
 are omitted, and its policy participates in that resolved run identity.
@@ -491,7 +495,9 @@ A strategy states fixed `instruments` as its reproducible historical snapshot,
 `live.instrument_universe` alone (selector-only), or both; stating neither is a
 config error. A `live.instrument_universe` is resolved from the catalog the
 initialized exchange connector publishes, refreshed at the declared cadence,
-and logged with a deterministic `sha256:` snapshot identity. Instruments that
+and logged with a deterministic `sha256:` snapshot identity.
+
+Instruments that
 leave the selector are retained only while this strategy still owns a position
 or pending order. External/manual positions and orders are observed but never
 adopted, cancelled, flattened, or used to halt all trading.
@@ -521,7 +527,9 @@ On Binance, `contract: perpetual` selects the perpetual family. `PERPETUAL`
 COIN/INDEX products are crypto; `TRADIFI_PERPETUAL` EQUITY, HK_EQUITY, KR_EQUITY,
 CN_EQUITY, and PREMARKET products (including ETFs/pre-IPO) are equity, and
 COMMODITY products are commodity. FX, unsupported TradFi subtypes, and dated
-contracts are excluded for every supported combination. Unclear crypto metadata
+contracts are excluded for every supported combination.
+
+Unclear crypto metadata
 remains unclassified. PAXG/XAUT-type tokens keep their venue crypto classification;
 commodity opt-in does not reclassify those tokens. Historical selection uses
 preserved product evidence without a current TRADING intersection; live selection
@@ -530,6 +538,7 @@ still requires TRADING. Explicit historical instruments remain a fixed cohort.
 Selecting TradFi products uses the same canonical perpetual instrument specs,
 but account permission is a separate venue requirement. Binance documents a
 signed [TradFi agreement endpoint](https://developers.binance.info/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade).
+
 The operator must arrange the venue agreement and account/product eligibility
 before enabling orders. This selector does not sign that agreement or activate
 an account. Price/quantity increments and trading status still come from the venue.
@@ -603,7 +612,9 @@ Between closes nothing is asked of the strategy. The stop, the target and a
 `local` breakout level it registered are held against every price the venue
 pushes (or, on a venue that pushes none, against a price fetched every five
 seconds), and reached, they become the market order the backtest would have
-filled. A strategy with `entry_lead_seconds` is asked for its entries once
+filled.
+
+A strategy with `entry_lead_seconds` is asked for its entries once
 more, exactly that many seconds before the close, on the candle still being
 written; the close then decides everything else and skips an entry the lead
 already placed.
@@ -611,87 +622,32 @@ already placed.
 The order carries a client order id derived from the strategy, the instrument,
 which decision it is and the candle that produced it. Nothing about it is
 counted or clock-read, so a restarted process computes the same id and finds
-its own order rather than placing a second one. An entry the venue refused is
+its own order rather than placing a second one.
+
+An entry the venue refused is
 the exception: it took nothing, so the same candle places it again under a new
 id, after waits that double from one minute up to thirty, until the venue
 takes it or the next candle closes. A restart keeps the same waits.
 
 ### Shared accounts and authoritative venue state
 
-A live account is not assumed to belong to Ohlryn. Orders, fills,
-cancellations and position changes may come from a person or another system
-before startup or at any moment. The venue snapshot is authoritative for
-what the account actually holds and what is open. The strategy ledger answers
-a different question: which Ohlryn-owned fills belong to each strategy, and
-therefore which position and PnL that strategy may act on.
+Use the venue for actual holdings and open orders. The fill ledger determines each strategy’s position and P&L. External balances and orders are never assigned to arbitrary strategies.
 
-The runner reads positions and open orders at startup, when the order stream
-reconnects after a drop, and on the audit interval.
-Position differences become advisory reconciliation events. An unchanged
-expected/observed direction and quantity is not emitted again; a changed
-quantity or side produces new evidence. Open orders the coordinator does not
-own increment the cumulative `unmanaged_orders` evidence when each identity is
-newly observed, even if an external fill or cancellation later removes it from
-the open snapshot. A recovered Ohlryn order that a read-only run must leave
-passive also contributes to this counter. Ohlryn neither imports external
-orders nor cancels, replaces or flattens them.
+| Situation | Exposure-increasing orders |
+| --- | --- |
+| Startup or reconnect | Wait for full reconciliation. Hold mismatched symbols until a later read agrees. |
+| External conditional order | Hold until a complete open-order read clears it. Ordinary limits and Bybit conditional limits reported as plain limits do not block entries. |
+| Healthy stream | Periodic audits report discrepancies and release resolved holds without adding new ones. Venues without a stream use the latest audit. |
 
-A same-symbol collision does not close the order gate or stop strategy
-decisions, and orders that take risk off still go out. A plain venue order
-this run does not own -- an operator's manual limit order -- holds nothing
-back. A full reconciliation -- at startup, and after the order stream
-reconnects -- holds exposure-increasing orders back on a symbol whose venue
-position disagrees with the strategies' sum, until a later read matches it,
-and on a symbol where an unowned conditional order (a stop left by another
-engine or by hand) rests, until a complete open-order read no longer lists it:
-such a stop can fire on the position a new entry opens and close it behind the
-ledger's back. A narrow exception permits a verified external Manual protective
-order to remain untouched while a strategy enters: the venue must explicitly
-report one-way `BOTH`, `reduceOnly=true`, and `closePosition=false`; any order
-not placed by Ohlryn is treated as Manual, while a detected client-id or venue
-response source is retained only as informational `origin_detail`; all
-remaining protective quantities together
-must fit the Manual holding and the entire ledger's signed net in that holding's
-direction after Ohlryn-managed pending orders that close that direction (and
-the candidate intent when it also closes that direction). An exception that
-already admitted a strategy entry is reassessed after a fill and account audit;
-its admission survives a restart, while a fresh read removes a fired protector
-before it can produce an unsafe-order warning. Missing flags, plain or
-close-all orders,
-overbooked protection, and a possible net-direction change keep entries held.
-This observation exception grants no cancel, replace, or ownership rights and
-does not bypass reconciliation, safety, leverage, or margin admission. The log
-records the symbol and exact hold reason.
+**Manual protection exception** — The venue must explicitly report one-way `BOTH`, `reduceOnly=true` and `closePosition=false`. After pending managed closes and the candidate intent, total remaining protection must fit both the Manual holding and the ledger net in that direction. Missing flags, close-all orders, overbooking or a possible net reversal keep entries held.
 
-The Manual console separates holdings, open orders, durable order-history
-pages, and closed-position/fill history. Open external orders are retained
-even when newer terminal history exceeds the current 200-row cache. Cursor
-pages load older recorded observations; they do not claim uncollected exchange
-history is complete. Per-TP P&L is a gross linear-contract Manual allocation
-estimate for that quantity and multiplier, excluding fees, funding and slippage.
-Manual exits must specify only the Manual quantity: an app-wide close can close
-strategy quantity too and reverse the Manual ledger share, which raises an
-operator warning but never sends a compensating order.
-Inverse, unknown, oversized and account-close-all quantities have no estimate;
-one-way account fills may differ. An order's X opens a review of its exact
-identity, direction, remaining quantity and price. A separate confirmation
-requests only that cancel. Changed external attributes require another review;
-an uncertain receipt keeps the same request identity rather than resubmitting.
+Admission survives restarts and is reassessed after fills and audits. It grants no external cancellation or replacement rights. Strategy decisions and risk reductions continue. Verified-run, order enablement, margin, leverage and safety checks still apply. The venue determines fills and rejections.
 
-The periodic audit, while the order stream is healthy, only
-announces such a disagreement and releases a hold once the two agree; it
-places none. Whether an exposure-increasing order may go out at all is
-answered by the stream: it goes while the socket is up and is the one the last
-full reconciliation covered, and is held from a drop until the reconnection
-has been reconciled. A venue without an order stream answers from its last
-audit instead. (A Bybit conditional *limit* order is listed as a plain limit order, so
-it does not hold entries back.) Otherwise
-Ohlryn submits the strategy's request through the normal verified-run,
-explicit-enable, margin/leverage and safety-limit checks. The
-venue then owns the actual result: one-way netting, reduce-only enforcement and
-any rejection are observed as the venue reports them. Ohlryn never changes its
-strategy ledger to make that actual account state disappear, and never adopts
-the external quantity as an arbitrary strategy trade.
+**Records** — Position discrepancies generate fresh evidence only when quantity or direction changes. `unmanaged_orders` counts newly observed external orders and recovered orders a read-only run must leave alone. Detected origin is informational (`origin_detail`).
+
+The Manual console separates holdings, open orders, order history and closed positions or fills. Page beyond the 200-row cache for older recorded history. Uncollected history is unavailable. **Close only the Manual quantity.** Closing the account position can also close strategy quantity and reverse the Manual share. This raises a warning without a compensating order.
+
+Take-profit estimates use linear contract quantity and multiplier before fees, funding and slippage. Inverse, unknown, oversized and close-all quantities have no estimate. Select X and confirm the order ID, side, remaining quantity and price to cancel. Review changes again and retain the same request ID if the receipt is uncertain.
 
 #### The operator's own holdings
 
@@ -701,7 +657,9 @@ reserved owner `manual` (see
 expected to hold `Σ strategies + manual`; only what is left over is the
 unexplained difference that holds entries back and raises the disagreement
 alert. A portfolio strategy's account check and the funding attribution use the
-same definition. A manual holding comes from orders placed in that owner's
+same definition.
+
+A manual holding comes from orders placed in that owner's
 name, from fills the account's order history shows were placed outside Ohlryn
 (the venue's app or API -- never a liquidation, auto-deleveraging or settlement
 the venue made itself), or from a difference the operator explicitly registers.
@@ -743,7 +701,9 @@ carry no position side.
 position is open, with the update context and the new candle's open as the
 rate, exactly as a backtest asks them. Between closes the level they last
 answered is held against the price stream; the callbacks are not asked again
-on a price. What differs from a backtest is where the answer is *enforced*. A
+on a price.
+
+What differs from a backtest is where the answer is *enforced*. A
 backtest fills either at the level it resolves, having no venue rule of its
 own; what it does follow is *when* each can fire, described below the table.
 Each has its own `placement`, because a stop that must outlive the process and
@@ -761,7 +721,9 @@ one; `live doctor` and the start-up log say which it is for each strategy.
 
 Outside the strategy's `calendar` nothing about a held position is decided: no
 locally watched stop or target, no exit, no resize, no ladder. A breach while
-the session is shut is acted on when the session opens. What rests at the
+the session is shut is acted on when the session opens.
+
+What rests at the
 venue fills there regardless, so a `venue` stop still protects a position
 across a closed session -- and can fire on a move the strategy never trades
 in. A backtest follows the same rule: it loads no candle outside the
@@ -770,7 +732,9 @@ order it loads the market's candles and fills only that order on them.
 
 A strategy that ranks is asked once per candle, with every candidate that
 candle produced, and the order it returns is the order they are taken in — until the
-open-position cap it declared is reached. The cap counts what the strategy
+open-position cap it declared is reached.
+
+The cap counts what the strategy
 holds across every instrument, which is the one question a venue cannot answer:
 it knows the account's positions and not whose they are. An unreached breakout
 is not offered as a candidate at all, because a candidate is an entry that
@@ -853,7 +817,9 @@ still refuses unsupported requests such as legacy filters.
 A parameter schedule is resolved by the same schedule builder as a backtest.
 At each candle close the live driver applies the interval covering that instant; after
 the declared range ends it holds the last interval that started instead of
-falling back to base parameters. Scheduled keys re-run analysis unless the
+falling back to base parameters.
+
+Scheduled keys re-run analysis unless the
 strategy declares them runtime-only. `custom_leverage` cannot be scheduled:
 an order-enabled live run applies account leverage once before its first decision,
 so changing the sizing leverage later would make account state and strategy
@@ -881,7 +847,9 @@ written as `observation.json` and `monitor.json`, so that a second process could
 watch a runtime it did not own. Nothing does that any more — the observation API
 is served from inside the run — and a reader at a distance had to pay for the
 distance twice: once in the write, and again in refusing whatever it could not
-prove the run had not changed underneath it. The API is handed the run's own
+prove the run had not changed underneath it.
+
+The API is handed the run's own
 state instead: the document the recorder holds, and the coordinator's own order
 snapshots. Both are as fresh as the last task, and neither can be outrun, so an
 answer of `runtime-updating` no longer exists. What has to survive the process
@@ -893,7 +861,9 @@ wallet balance), the unrealized profit then open across the account, and the
 strategy's `capital_weight`. The console computes a trade's risk from them when
 asked — what the initial stop would cost as a fraction of that realized
 capital (`risk_pct`), or of the equity (`risk_pct_equity`) — rather than storing
-a ratio. A backtest records the same three on its trades. The unrealized figure
+a ratio.
+
+A backtest records the same three on its trades. The unrealized figure
 comes from the account reading the run already makes, so it can be up to one
 reading old. `trades.db` gains columns the schema adds when a run opens it, so
 an older ledger needs no separate migration.
@@ -908,7 +878,9 @@ every resource is released in the reverse of the order it was acquired — and
 each step that talks to a network is given a bounded time to finish. What is
 released last is the store and then the directory lock, and those are the two
 that must not be skipped: a store left open holds a worker thread that keeps
-the process alive, and a lock left held refuses the next run. A venue session
+the process alive, and a lock left held refuses the next run.
+
+A venue session
 that hangs rather than fails would otherwise take both of them with it. The
 same unwinding happens when startup itself fails halfway — a venue session that
 was opened is closed, and the lock is released — so a refused start never
@@ -958,7 +930,9 @@ notifications = "none"
 Strategy paths resolve against `repository`; environment paths resolve
 against the manifest. The environment file declares the exchange in
 `EXCHANGE` (`binance` or `bybit`), which decides the credential variable names,
-the venue, and the data the candidate is verified on. A local bot must say `server = "local"`, while a
+the venue, and the data the candidate is verified on.
+
+A local bot must say `server = "local"`, while a
 remote bot names a declared server. Monitor host and allowed browser origins are
 shared. Each bot supplies its port, and Basic authentication always reads
 `WEB_USERNAME` and `WEB_PASSWORD` from its environment file.
@@ -1076,7 +1050,9 @@ That is a backtest run directory you already produced. Assembly reads its
 manifest and compares the engine version string and strategy source digest.
 When the manifest contains a resolved `spec` object, it also compares strategy
 parameters, per-instrument parameters, the inline schedule, fixed historical
-instruments, timeframe, informative series, history budgets, event timing and calendar. A mismatch in those checked values refuses
+instruments, timeframe, informative series, history budgets, event timing and calendar.
+
+A mismatch in those checked values refuses
 startup. A selector-only strategy has no fixed list to compare; its selector's
 membership policy (every field except `refresh_interval_seconds`, which decides
 no historical member) is compared instead, so a fixed run cannot verify a
@@ -1090,21 +1066,13 @@ document again. Use a current backtest artifact and review those remaining
 inputs explicitly; `live doctor`'s fingerprint calculation is not proof that
 all components were compared.
 
-Every strategy, not any: a process that traded three strategies on the strength
-of one being verified would be trading two that were not.
+Check every strategy. Full verification requires the run artifact, an engine build receipt and a verification receipt.
 
-What this still does not prove is who says the run was good.
-A complete preflight would bind three inputs —
-the run artifact, an engine build receipt and a verification receipt. A
-deployed candidate carries part of that chain: its sealed `candidate.json`
-beside the original run manifest binds the run to this target through the same
-engine, strategy source, documents and dependency lock, and through the
-target's installation and import receipt. It does not attest a full backtest on
-the target's dependency combination. A legacy run without that evidence has
-none of it, so there `verified_run` means "an operator pointed at a run they
-verified" rather than a receipt chain saying so. Nothing binds the run to the
-account either. `live doctor` prints
-both lists so you read what was checked rather than assuming it.
+The sealed `candidate.json` and original run manifest bind the run to the target's engine,
+strategy source, documents, dependency lock and installation/import receipt. They do not
+attest a full backtest on the target dependencies, verify the operator's judgement or bind
+the run to an account. A legacy `verified_run` without those receipts is an operator's
+selection. Read both lists printed by `live doctor` to see what passed.
 
 !!! warning "Rehearse on a testnet where the venue has one"
 
@@ -1149,7 +1117,9 @@ A venue that states `paper` in place of `credentials` runs a verified strategy
 against the venue's live market without an account: `runtime.orders:
 "enabled"` sends the orders, and they go to a paper account. Every candle, price, instrument rule and settled
 funding rate is the venue's own, read from its public endpoints; every order
-fills in a book the process keeps beside its other state. Everything between
+fills in a book the process keeps beside its other state.
+
+Everything between
 the two — the driver, the runner, the coordinator, the per-strategy ledger in
 `trades.db`, venue-side stops and targets, the safety latch, the monitor API,
 the console and Telegram — runs the code a funded run runs, because the
@@ -1179,7 +1149,9 @@ What a paper document must not state is refused rather than ignored:
 orders). `venue.credentials` beside it names only the keys reading the venue's
 market takes, which the connector declares (`MARKET_DATA_CREDENTIALS`): none on
 Binance and Bybit, whose market is public, and the app key and secret on KIS,
-which signs every quote. Any other key -- an account number, a key that signs
+which signs every quote.
+
+Any other key -- an account number, a key that signs
 orders -- is refused at assembly, because the one document that must never be
 mistaken for a funded one is the one that looks most like it. An `{}` states a
 paper account with every default.
@@ -1187,7 +1159,9 @@ paper account with every default.
 **It passes the same gate.** Paper still needs every strategy to match its
 `verified_run`; what it is granted is a paper authorization, a different type
 from the one that opens the account, and the only thing it can be exchanged
-for is the paper book. `live doctor` prints `orders: paper`, the book's path
+for is the paper book.
+
+`live doctor` prints `orders: paper`, the book's path
 and the fees and slippage it fills with, and needs no key exported beyond what
 reading the venue's market takes. Initialize
 the runtime's safety state as for any run (see below): a new `trades.db` starts
@@ -1233,7 +1207,9 @@ the runtime's safety state as for any run (see below): a new `trades.db` starts
 Resting orders are checked against every price pushed on the run's price
 stream, before an order is placed or looked up, and once a second against a
 price read by REST while none has been pushed recently, so a level crossed and
-recrossed between two of those is not seen. An account read never fills
+recrossed between two of those is not seen.
+
+An account read never fills
 anything; it reports the book as it stands. What the book fills on its own is
 pushed to the run on an in-process order stream the moment it happens, the way
 a funded run hears its venue while the venue's stream is connected.
@@ -1330,35 +1306,19 @@ re-armed or overwritten by this CLI. Preserve and diagnose the bad artifact,
 then deliberately quarantine it; `status` will report `uninitialized` and the
 explicit initialization command above becomes available again.
 
-While entry-halted, the process, strategy decisions, account/order/fill
-reconciliation and observation continue. `CancelOrder`, logical strategy
-`DECREASE`, and protective submits continue. Strategy-risk `INCREASE`
-`SubmitOrder` commands are suppressed. The moment the latch closes -- an
-automatic trip inside the run, or an operator's `safety halt` put through the
-running bot's API -- and once at every start, the runner converges by
-cancelling only its coordinator-owned, non-terminal, logical-increase orders.
-A latch written to the ledger from outside while the bot runs (a CLI with no
-API to reach) is noticed by the run's internal sweep within thirty seconds
-and converged on then.
+`entry-halted` blocks only `SubmitOrder` requests that increase strategy risk (`INCREASE`).
 
-`ohlryn live safety halt` and `re-arm` go through the running bot when there
-is one: the bot records where its API answers in `api.json` beside its
-runtime state, and the command needs the same operator credentials the API
-does (`WEB_USERNAME`, `WEB_PASSWORD` by default). With no bot running the
-ledger is written directly, as before, and the next start converges. A halt
-the running bot cannot be asked for -- no credentials, no answer, a refusal
--- is written directly too, and said so; the bot converges on it at its next
-internal sweep (within 30s). A re-arm reopens exposure and is not: it fails.
-Venue `reduceOnly` is not the safety classification: primary strategy decreases
-remain normal signed one-way orders, while only explicit account-level
-protectors set that wire flag. The runner never adopts, cancels or flattens external/manual
-orders or positions. Exposure admission and halt/re-arm use the same
-cross-process lock. If halt acquires it first, the later venue submit does not
-start. If a submit acquires it first, halt does not report success until that
-venue call returns; the order was already in flight and cannot be claimed as
-prevented. After its acknowledgement makes it observable as Ohlryn-owned, the
-next safety refresh cancels it. A venue can still fill it before that
-cancellation.
+- Decisions, reconciliation, observation, `CancelOrder`, `DECREASE` and protective submissions continue.
+- On halt and on each startup, cancel only outstanding Ohlryn-managed increases. External orders and positions stay untouched. Classification follows strategy risk. One-way decreases use ordinary signed orders. Only account protectors set `reduceOnly`.
+- Halt and submission share a lock. If halt wins, submission cannot start. Otherwise halt waits for the venue response and cancellation follows on the next safety refresh. **An in-flight order can fill before cancellation.**
+
+The running bot records its API address in `api.json`. `ohlryn live safety halt` and `re-arm` use operator credentials (default `WEB_USERNAME` and `WEB_PASSWORD`).
+
+| Bot state | `halt` | `re-arm` |
+| --- | --- | --- |
+| Running | Halt through the API | Resume through the API |
+| Running but authentication, connection or request fails | Report a direct ledger write. The bot applies it within 30 seconds. | Fail without writing the ledger. |
+| Stopped | Write the ledger for next startup | Write the ledger for next startup |
 
 Automatic trips exist only when their positive thresholds are stated:
 
@@ -1376,7 +1336,9 @@ Automatic trips exist only when their positive thresholds are stated:
 An account-observation success resets only the account-observation streak. A
 successfully routed order command resets only the command-refusal streak. A
 threshold trip latches and never auto-rearms. Omitting a threshold disables
-that trigger; Ohlryn supplies no hidden default. External/unmanaged orders,
+that trigger; Ohlryn supplies no hidden default.
+
+External/unmanaged orders,
 external/manual positions and ledger-versus-venue reconciliation mismatches are
 advisory evidence only: they do not trip safety-control, stop decisions, block
 trading or authorize mutation of shared-account state.
@@ -1421,7 +1383,9 @@ two separately.
 The runtime SQLite file now keeps an idempotent `cost_ledger`, durable
 commission jobs and funding cursor/status. A terminal managed fill and its
 commission intent commit together; the order and strategy paths never wait for
-the later REST lookup. Stream fees are provisional comparison evidence. Only
+the later REST lookup. Stream fees are provisional comparison evidence.
+
+Only
 the exchange execution/income ledger rebuilds `Trade.fees`, `funding_fee` and
 per-order fees, including a confirmed zero commission.
 Commission in a non-settlement asset remains durable evidence but is reported
@@ -1430,22 +1394,17 @@ unavailable instead of being added to a scalar in another unit.
 Commission is attributed only when the venue order id belongs to an Ohlryn
 order in this runtime. Funding is collected account-wide once per window and
 is projected only when exactly one Ohlryn trade contains the settlement and
-durable account snapshots bracket it with zero external residual. Everything
+durable account snapshots bracket it with zero external residual.
+
+Everything
 else, including snapshots more than five minutes from settlement, remains
 `unmatched` or `orphan`; no proportional or modeled allocation is
 made. A runtime directory remains bound to one account by deployment policy,
 so do not reuse its database for another account.
 
-Cost collection is low priority. A cost request already on the wire never
-holds the admission path for order or account recovery. Commission uses bounded concurrency,
-timeout, exponential backoff and jitter. Funding prefers one account-wide
-request, runs at most once per interval, and defers at least 15 minutes after a
-rate-limit refusal; per-pair fan-out exists only for connectors without the
-account-wide method. The observation `evidence.costs` surface reports
-`pending`, `failed`, `unavailable`, `unmatched`, `orphan` and
-`last_success_at`. A trade's `actual_fee` is available only after every known
-owned order succeeds; pending, failed and history-unavailable remain reasoned
-unknowns.
+Orders and account recovery take priority. Commission requests use bounded concurrency, timeouts and jittered exponential retries. Funding runs once per interval across the account, falling back to per-pair calls only when required. Rate limits defer it for at least 15 minutes.
+
+Check `pending`, `failed`, `unavailable`, `unmatched`, `orphan` and `last_success_at` in `evidence.costs`. `actual_fee` requires every known owned order to succeed. Pending, failed or unavailable history leaves it unknown with a reason.
 
 Historical repair is offline and dry-run by default:
 
@@ -1604,7 +1563,9 @@ is needed. Values below are environment variable **names**, never credentials:
 This provider sends startup success/failure, ERROR logs, shutdown, accepted LIMIT
 orders, first entry, additional/partial reduction fills, and final exit.
 Cross-sectional rebalance results
-are sent as one summary per target, with a follow-up once fees are confirmed. Missing token/chat values keep logging-only behavior. Without
+are sent as one summary per target, with a follow-up once fees are confirmed.
+
+Missing token/chat values keep logging-only behavior. Without
 `runtime.notifier`, the default remains log-only; `runtime.plugins.notifier`
 continues to accept a custom `module:factory`. Selecting both is an error.
 `live doctor` names the provider without opening Telegram or reporting secrets.
@@ -1619,7 +1580,9 @@ Delivery uses an in-memory FIFO with three HTTP attempts, a 10-second request
 timeout and 1/2-second connection backoff. Telegram's `parameters.retry_after`
 controls rate-limit retries (a proxy `Retry-After` header is also accepted).
 Startup failure receives a 40-second drain; normal drain and final worker stop
-have separate 10-second budgets. ERROR forwarding stays attached through venue
+have separate 10-second budgets.
+
+ERROR forwarding stays attached through venue
 and strategy teardown, then the provider closes its HTTP session and handler.
 Failures before notifier creation (config parsing, composition or runtime lock
 acquisition) are still reported through the command/log, not Telegram.

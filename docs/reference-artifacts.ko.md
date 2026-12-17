@@ -47,7 +47,9 @@ purpose: "콘솔에 표시할 비교용 결과가 어느 전략과 데이터에�
 생성기는 갱신마다 UTC 기준 시각 하나를 고정한다. 종료된 봉만 요청하고 사용한다.
 최신성은 모든 필수 시계열의 예상 완료 경계와 비교한다. 생성 시각, 거래 수,
 요청한 이력 길이를 대신 쓰지 않는다. Console은 시간별 생성기에 1시간 15분의 여유를
-준다. `now - 75 minutes`를 각 timeframe 경계로 내림해 필요한 종료 경계를 계산한다.
+준다.
+
+`now - 75 minutes`를 각 timeframe 경계로 내림해 필요한 종료 경계를 계산한다.
 미래 경계나 형성 중인 봉은 유효하지 않다. 그보다 긴 중단은 파일을 다시 써도 stale이다.
 세션 봉을 만드는 원천 봉은 예외다. 세션 봉의 주기로 갱신되므로 `data_end`까지만
 덮으면 된다.
@@ -55,10 +57,14 @@ purpose: "콘솔에 표시할 비교용 결과가 어느 전략과 데이터에�
 완료봉까지 데이터가 이미 완전하면 캔들을 다운로드하지 않는다. 끝부분 또는 내부의
 누락 구간만 Ohlryn acquisition으로 요청한다. HTTP/API 실패와 해결되지 않은 공백은
 실패로 남긴다. 예외는 거래소가 응답한 공백이다. 모든 원천이 응답했고 거래소가 낸 두 봉
-사이에 있는 공백이다. 시계열 기록은 이를 `source_gaps`(양 끝을 포함한 시작 시각 구간)로
+사이에 있는 공백이다.
+
+시계열 기록은 이를 `source_gaps`(양 끝을 포함한 시작 시각 구간)로
 남기고, backtest는 checkpoint까지 포함해 이 공백을 건너뛴다. 그래서 일봉 갱신은 전체
 이력을 다시 돌리지 않고 checkpoint에서 이어 계산한다. Funding은 실제 원천 조회 근거를 사용하며 고정 정산 주기를 만들어
-가정하지 않는다. 파일 해시에 연결된 별도 메타데이터가 성공적으로 조회한 구간을
+가정하지 않는다.
+
+파일 해시에 연결된 별도 메타데이터가 성공적으로 조회한 구간을
 기록한다. 검증 없는 레거시 파일은 빈 임시 저장소에서 필요한 전체 구간을 재조회한다.
 이후에는 검증된 구간을 재사용하고 뒤의 누락 구간만 조회한다. 실패한 조회는 관측 범위를
 늘리지 않으며 파일 내용이 바뀌면 근거가 무효가 된다. 유료 데이터 획득은 이 변경의 범위가 아니다.
@@ -70,7 +76,9 @@ purpose: "콘솔에 표시할 비교용 결과가 어느 전략과 데이터에�
 이전 raw/analyzed frame·candle cache·timeline이 예외 traceback을 통해 붙잡혀
 있어서는 안 된다. Reference는 이전 checkpoint를 기존의 압축된
 `BacktestCheckpoint` 표현으로 보관하고, 디코딩한 continuation은 엔진 session이
-소유한다. 계획과 무포지션 시점 선택 뒤 producer는 이전 refresh metadata와
+소유한다.
+
+계획과 무포지션 시점 선택 뒤 producer는 이전 refresh metadata와
 무포지션 재시작에 실제로 필요한 성능 prefix만 유지한다. Publication은 계속
 checkpoint를 reference marker보다 먼저 쓰며, 계산 실패 시 이전 성공 generation을
 보존한다. 저장 JSON과 결과 정밀도는 바뀌지 않는다.
@@ -93,9 +101,11 @@ JSON의 원자적 직렬화가 포함된다. 아래 값의 단위는 모두 MiB�
 Fallback 경계에서 baseline은 session 1개·raw frame 3개·analyzed frame 3개·source
 frame 3개·candle cache 1개를 보관했고, 수정 후에는 모두 해제됐다. Frame 크기는
 각각 345996 / 2016000 / 403200 bytes였다. 논리적 크기이며 할당을 공유할 수 있다.
+
 이전 성능 보관을 끝내면 Python 추적 할당 약 1.64 MiB가 해제됐다. 저장된 checkpoint는
 2610099 bytes, reference는 800327 bytes였다. 새로 디코딩한 continuation/이력·직렬화·
 네이티브 할당기 부담은 남고, 정상 resume도 복원 중에는 이전 continuation이 필요하다.
+
 Python 추적량이 같아도 RSS 변동은 컸다. 축소된 로컬 fixture만으로 운영 OOM 해결을
 확정하거나 AWS의 메모리 상한을 예측하지 않는다.
 위 #394 측정에는 weekly audit와 운영 규모 checkpoint peak를 포함하지 않았다.
@@ -121,13 +131,18 @@ uv run --all-extras --group test --with psutil==7.2.2 python scripts/profile_ref
 
 Continuation은 계산 loop가 끝난 뒤 **결과 표시용 가상 청산 직전**에 한 번 캡처한다.
 새 snapshot은 기존 tagged 상태를 private 임시 MessagePack 파일에 순차 기록한다.
+
 쓰기 buffer는 1 MiB와 가장 큰 개별 값 record 크기이며, 엔진 상태를 두 번째 전체
 딕셔너리·리스트 tree나 전체 메모리 바이너리 buffer로 만들지 않는다. 기록 중 SHA-256을
 계산하므로 native `msgpack_v2`는 별도의 전체 JSON checksum 계산이 없다. 큰 정수와
-float bit를 보존한다. 공개 `BacktestCheckpoint(payload_json)`, `payload_json`,
+float bit를 보존한다.
+
+공개 `BacktestCheckpoint(payload_json)`, `payload_json`,
 `to_dict()`·`from_dict()`는 기존 logical checksum을 포함한 JSON 동작을 유지하며
 reference execution checkpoint dict의 변경 가능성도 유지한다. 호환 projection은
-요청할 때만 계산한다. 복사본은 immutable 임시 파일의 수명을 공유하며 마지막 owner가
+요청할 때만 계산한다.
+
+복사본은 immutable 임시 파일의 수명을 공유하며 마지막 owner가
 해제되면 파일도 정리된다. Capture/read 실패 시 미완성 파일을 닫는다. 임시 저장 공간은
 snapshot 크기를 수용해야 하며 RSS 측정은 운영 cgroup의 filesystem cache를 포함하지 않는다.
 이력은 삭제하지 않는다. 복원 후에는 다음 checkpoint에 필요한
@@ -136,10 +151,14 @@ funding 근거만 남기고 이전 decoded state를 해제한다.
 Reference 결과는 `.ref.json`이다. 새 checkpoint는 generation별 `.bin` 파일이며
 version header·generation metadata·SHA-256 integrity를 갖는다.
 `refresh.checkpoint_format`으로 `msgpack_v2`/`msgpack_v1`/`json_v1`을 선택하며 기존
-binary와 JSON도 읽는다. Native v2는 private 파일로 복사하며 SHA-256을 검증하므로
+binary와 JSON도 읽는다.
+
+Native v2는 private 파일로 복사하며 SHA-256을 검증하므로
 원본 파일 교체가 수락한 snapshot을 바꾸지 않는다. Producer·generation·cursor·입력
 근거 검증도 유지한다.
-손상·누락·generation 불일치는 full로 돌아간다. Checkpoint-first 발행을 유지하며
+손상·누락·generation 불일치는 full로 돌아간다.
+
+Checkpoint-first 발행을 유지하며
 retention은 두 확장자를 모두 처리한다. 같은 generation의 형식을 바꾸면 reference
 marker 발행 후 이전 형식을 정리한다. 정리 실패 시에도 marker가 올바른 파일을 선택한다.
 기존 JSON writer callback과 선택적 binary writer를 호환한다.
@@ -148,7 +167,9 @@ marker 발행 후 이전 형식을 정리한다. 정리 실패 시에도 marker�
 flat suffix는 `False`로 캡처와 저장을 생략한다.
 
 Refresh는 resume하고 실행한 결과를 발행한다. 스스로를 검증하려고 다시 실행하지
-않는다. 주간 full audit, 첫 재시작 audit, resume 금지 latch가 없다. 이전 버전이 쓴
+않는다. 주간 full audit, 첫 재시작 audit, resume 금지 latch가 없다.
+
+이전 버전이 쓴
 `*.resume-policy.json`은 읽지 않는다. 전략의 resume이 full 실행을 재현하는지는 후보를
 빌드할 때 한 번 검사한다([엔진 계약](backtest-engine.md#checkpoint-재개-python-엔진)
 참고). 서버 데이터에서 뒤늦게만 드러나는 차이는 잡지 않는다. reference는 매매 프로세스가
@@ -177,7 +198,9 @@ Warmup 범위 제한 측정은
 표는 중앙값이며 큰 wall time 편차도 기록에 남겼다. 측정된 거래·equity·MDD와
 continuation state hash는 모두 같았다. 회귀 테스트는 신규 형식의 full/resume
 checkpoint 전체도 비교한다. 과거 raw 전체 prefix scan, tagged 이력 복원, 전체
-funding 검증 비용은 남는다. 지표 입력 제한으로 이 비용까지 없어지는 것은 아니다.
+funding 검증 비용은 남는다.
+
+지표 입력 제한으로 이 비용까지 없어지는 것은 아니다.
 먼저 실행한 진단 측정은 audit 시간 이상치를 포함해 별도 보존했다. 이후 prefix 복사를
 최적화했으므로 최종 중앙값에 섞지 않는다. 프로세스 peak로 KS cgroup 상한을 확정하지 않는다.
 
@@ -195,6 +218,7 @@ prefix를 측정 전에 준비한 native binary(v1 전/v2 후)에서 시작한�
 
 성능·continuation hash는 모두 일치했다. Checkpoint 없는 full은 4.21초·RSS274.50 MiB로,
 capture의 메모리 peak는 이 경우에 가까워졌지만 capture·검증·발행 비용 약1.05초는 남는다.
+
 Native resume에는 tagged 이력 decode와 객체 복원이, audit에는 canonical JSON
 projection이 남아 있으므로 fresh full보다 peak가 높다. 이 프로세스 측정으로 운영 KS의
 cgroup 상한 통과를 확정하지 않는다. 위 비교는 `--data-version original`을 사용하며,
@@ -232,7 +256,9 @@ Sampled RSS 범위는 **1017.12–1029.67 → 622.23–668.75 MiB**였다.
 
 단계별 RSS/USS는 경계 snapshot, Python peak는 구간 최대다. 추적·sampling 비용이
 있어 시간 비교에서는 추적을 끈다. 원본 데이터·지표·timeline·전체 continuation 상태와
-canonical checksum/audit JSON 비용은 남는다. 큰 traced 두 회차 모두 로컬 2 GiB
+canonical checksum/audit JSON 비용은 남는다.
+
+큰 traced 두 회차 모두 로컬 2 GiB
 미만이었지만 macOS synthetic만으로 운영 KS Linux cgroup 통과를 보장하지 않는다.
 #394 rollout acceptance는 열려 있으며 운영 데이터·서비스는 사용하거나 변경하지 않았다.
 
@@ -262,7 +288,9 @@ Audit 시간 측정은 `--mode audit`로 했으며, 이 모드는 audit와 함�
 기록에는 그 봉의 `timestamp`(봉 시작 시각), 그때의 계좌 `equity`(전부 실현), 그리고
 그 지점에서 재시작할 때의 전제인 `producer_fingerprint`(엔진·runner·전략 소스),
 `identity_fingerprint`(시뮬레이션 설정), `history_fingerprint`(`timestamp` 또는 그
-이전에 시작한 저장 캔들·funding 행 전체의 digest)가 들어간다. `null`은 그런 봉이
+이전에 시작한 저장 캔들·funding 행 전체의 digest)가 들어간다.
+
+`null`은 그런 봉이
 없었다는 뜻이다. 예를 들어 둘째 봉부터 끝까지 포지션을 들고 있었거나, checkpoint
 재개 구간 내내 포지션을 들고 있었던 경우다. 이 필드를 모르는 reader는 무시한다.
 
@@ -270,7 +298,9 @@ Audit 시간 측정은 `--mode audit`로 했으며, 이 모드는 audit와 함�
 엔진과 새 전략 인스턴스가 `timestamp`부터 `equity`를 현금으로 삼아 실행하고, 그 앞의
 warmup(`required_history_bars`, 선언이 없으면 1000)을 먼저 읽는다. 무포지션
 시점까지 발행한 결과는 그대로 두고 그 뒤에 이번 실행의 거래를 주문 번호를 이어서
-붙이며, drawdown은 이어 붙인 곡선 전체로 다시 계산한다. 로그는
+붙이며, drawdown은 이어 붙인 곡선 전체로 다시 계산한다.
+
+로그는
 `FLAT_RESUME_SUCCESS reason=flat_point:<timestamp>`다. 무포지션 시점이 없거나
 `null`이거나 형식이 잘못됐거나, 30일보다 오래됐거나, 다른 producer·설정에서
 기록됐거나, 그 시점 또는 그 이전 저장 행이 바뀌었으면 전체를 다시 실행하고 사유를
@@ -278,22 +308,11 @@ warmup(`required_history_bars`, 선언이 없으면 1000)을 먼저 읽는다. �
 
 ## 동적 역사 유니버스
 
-selector-only 전략(고정 `instruments` 없이 `live.instrument_universe`만 선언)은 현재
-전략 파라미터와 selector를 사용하고, 후보 검증에 쓴 역사적 후보 집합을 그대로 쓴다.
-build가 로컬 봉과 분류 근거로 해석한 **활성·상장폐지** 종목이며, release가 bot 문서 옆
-`payload/candidate/universe-membership.json`에 싣는다. refresh는 `--config` 문서의
-디렉터리에서 이 파일을 읽으므로 data에 목록 파일이나 분류 metadata가 없는 서버도 같은
-집합을 쓴다. 정렬한 종목, 해시, membership 출처(파일 bytes가 아니라 문서와 전략 id.
-파일은 봇의 모든 selector-only 전략을 담는다)를 근거 이름
-`candidate-membership-cohort-v1`로, 종목별 캔들 범위와 함께 기록한다. 기존 엔진은
-시뮬레이션 시점에 유효한 봉만 보며 필요 이력 조건도 적용한다. 그 시점에 봉이 없으면
-후보가 아니다. 오늘의 활성 registry나 호스트의 로컬 저장소로 후보 집합을 대체하지 않는다.
-membership 파일이나 전략 항목이 없으면 둘을 밝히고 refresh가 실패한다. 상장폐지 여부는
-refresh 시점에 고정 목록과 같은 규칙(저장 봉이 최신 종목보다 백테스트 상장폐지 기준 이상
-뒤처지고 **그리고** 거래소가 더는 상장하지 않음)으로 정한다. 상장폐지 종목은 그 역사적
-경계까지, 활성 종목은 요청한 완료봉까지 도달해야 한다. 후보 집합은 새 release에서만
-바뀐다. build 이후 live selector가 새로 편입한 종목은 live에서 거래하지만 다음 후보 전까지
-reference에는 들어가지 않는다.
+`live.instrument_universe`만 지정한 전략은 현재 파라미터와 선택 규칙을 **후보 검증 당시의 종목 집합**에 적용합니다. 새로 편입된 실거래 종목은 다음 릴리스부터 반영합니다.
+
+- **출처** — 빌드가 로컬 봉과 분류 자료에서 활성·상장폐지 종목을 찾아 `payload/candidate/universe-membership.json`에 기록합니다. 갱신 시 `--config` 문서 옆에서 읽습니다. 파일이나 전략 항목이 없으면 실패합니다.
+- **기록** — `candidate-membership-cohort-v1`에 정렬된 종목, 해시, 출처 문서와 전략 ID를 남기고 종목별 봉 범위도 기록합니다. 각 시점에 필요한 이력이 있는 종목만 사용합니다.
+- **범위** — 저장된 봉이 최신 종목보다 기준 이상 뒤처지고 거래소에서도 사라져야 상장폐지로 판단합니다. 상장폐지 종목은 해당 경계까지, 활성 종목은 요청한 마감 봉까지 필요합니다.
 
 ## Console
 

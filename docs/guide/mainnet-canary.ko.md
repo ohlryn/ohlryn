@@ -6,10 +6,7 @@ purpose: "주문을 비활성화한 상태에서 수집할 관측 기록을 정�
 
 # 메인넷 canary 관측
 
-이 runbook은 라이브 canary를 검토할 evidence surface를 세운다. production 접근이나
-주문을 **승인하지 않는다**. 계좌 준비, credential, 거래소 endpoint, 주문 활성화,
-safety-control 초기화, 실제 circuit breaker threshold, rollback control은 각각
-별도의 운영 결정이다.
+이 절차는 소규모 실거래 시험을 검토하기 위한 기록을 수집합니다. **운영 접근과 주문은 별도 승인이 필요합니다.** 계좌·인증 정보·접속 주소, 주문 활성화, 안전 제어 초기화, 자동 중단 기준과 복구 방법을 각각 결정하세요.
 
 먼저 [라이브 거래](live-trading.md)를 읽는다. 아래 읽기 전용 단계에서는
 `runtime.orders`를 계속 `disabled`로 둔다.
@@ -107,10 +104,13 @@ API는 이 server가 시작 시 등록한 runtime id, public safety state·incid
 coordinator가 소유한 주문, 전략별 trade·position, 요약 evidence만 노출한다.
 filesystem path, credential,
 account id, raw venue payload, private strategy/config field는 노출하지 않는다.
+
 검증된 [v1 snapshot 예제](../examples/live-observation-v1.json)를 참고한다. `safety`는
 자체 `artifact_status`를 가진 직접적인 effective projection이라 safety artifact가
 missing·invalid여도 `entry-halted`로 남는다. process 값의 `order_mode`는
-`disabled`, `paper`, `enabled` 중 하나다. `orders_enabled`는 뒤의 둘 모두에서
+`disabled`, `paper`, `enabled` 중 하나다.
+
+`orders_enabled`는 뒤의 둘 모두에서
 true이므로, 체결을 계좌의 것으로 읽기 전에 `order_mode`를 본다. process, orders,
 strategies, evidence section에는 `availability`, `reason`, `value`가 있다.
 
@@ -125,7 +125,9 @@ reason은 안정된 v1 문자열이다. `observation-not-recorded`,
 `execution-not-opened`, `runtime-stale`, `actual-fee-not-recorded`,
 `account-observation-failed`, `account-ledger-unsupported`,
 `account-baseline-unavailable`, `market-observation-failed`,
-`cost-reconcile-pending`, `cost-reconcile-failed`, `cost-history-unavailable`가 있다. 실행 중인
+`cost-reconcile-pending`, `cost-reconcile-failed`, `cost-history-unavailable`가 있다.
+
+실행 중인
 process가 heartbeat 주기(run의 30초 내부 점검) 세 번 동안 heartbeat를 남기지 않으면
 `runtime-stale`이 된다. 진단용 process value는 반환하지만 availability는 여전히
 `unknown`이다.
@@ -165,7 +167,9 @@ P2·P3을 승인하지 않는다.
 
 비어 있지 않은 reconciliation evidence와 증가한 unmanaged-order count는 공유 계좌가
 Ohlryn 밖에서 바뀌었다는 뜻이다. 검토하고 보존하되 그것만으로 process를 멈추거나
-order gate를 닫거나 전략 판단을 막지 않는다. 실제 계좌 state는 거래소가
+order gate를 닫거나 전략 판단을 막지 않는다.
+
+실제 계좌 state는 거래소가
 authoritative source이고, strategy ledger는 Ohlryn-owned fill의 귀속에 대해서만
 정본이다. 외부 수량을 전략에 채택하거나 ledger로 거래소 상태를 덮어쓰거나 외부
 주문을 cancel·replace·flatten하지 않는다.

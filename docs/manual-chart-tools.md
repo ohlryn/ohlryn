@@ -6,8 +6,7 @@ purpose: "Chart lookups run independently of order commands."
 
 # Manual chart tools
 
-Manual keeps chart reads separate from order commands. The optional authenticated
-console endpoints are:
+Manual chart reads use existing console authentication and never submit orders.
 
 - `GET /api/v1/console/manual/chart/capabilities?instrument=…`
 - `GET /api/v1/console/manual/chart/candles?instrument=…&timeframe=…&limit=300&before=…`
@@ -28,7 +27,9 @@ local to connection + instrument, independent of strategy configuration.
 Each calculation uses at most 5,000 output candles + 5,000 preceding seed candles,
 10 venue pages, 10 instances and 100 outputs. `calculation_origin` identifies the
 actual seed start; insufficient seed and null/warming columns are explicit.
-Recursive and cumulative values can change when that origin changes. Recalculation
+Recursive and cumulative values can change when that origin changes.
+
+Recalculation
 replaces an entire revision; it never joins old and new indicator values.
 Heikin Ashi uses its own candle series; selecting only some OHLC outputs displays
 those canonical values as lines. Order prices, chips and mark coordinates
@@ -38,7 +39,9 @@ Reads share a 64-key / 64MiB cache (retained Python object sizes), with a 2s TTL
 for current bars and 60s for closed pages. Venue reads are limited to two at once,
 calculation to one worker, and pending shared requests to 16. The calculation
 scratch + output estimate is capped at 256MiB; larger requests return an explicit
-budget error. A 15s budget is checked between canonical function calls. Running
+budget error.
+
+A 15s budget is checked between canonical function calls. Running
 Python threads cannot be forcibly killed, so cancellation stops future pages,
 discards results and holds the calculation slot until the bounded worker exits.
 These are application budgets, not a process RSS or hard wall-clock guarantee.
@@ -60,7 +63,9 @@ Position History retain per-fill source. Missing fees are unconfirmed, not zero.
 The activity snapshot contains up to 200 recently updated order observations;
 the durable ledger retains their executions. Collection uses configured, saved,
 currently observed and streamed instruments. Binance retention and complete
-parent/identity evidence bound backfill. Collection progress is separate from
+parent/identity evidence bound backfill.
+
+Collection progress is separate from
 attribution: a fully journaled read advances `read_cursor`, while unresolved
 fills remain pending and their order IDs are explicitly refreshed. This does not promise recovery of every
 historical account trade or change the entry hold for conflicting account exits.
@@ -69,6 +74,7 @@ Binance background history uses time-only `allOrders`/`allAlgoOrders` requests;
 ID-plus-time queries were refused with `-1106` on the managed account. Full
 1000-row windows are bisected with inclusive, non-overlapping millisecond bounds
 until every leaf is below the cap. A saturated single millisecond stays incomplete.
+
 This partitioning is our collector policy, not a Binance pagination guarantee.
 The [official REST contract](https://developers.binance.com/en/docs/catalog/core-trading-derivatives-trading-usd-s-m-futures/api/rest-api/trade)
 documents the history endpoints, their weights, retention and query windows;
@@ -78,7 +84,9 @@ Each audit shares a background allowance across symbols: 200 reserved weight,
 40 attempts and 2 seconds of cumulative request waiting. The durable minute
 allowance is 10% of the venue's advertised minute limit (240 weight with the
 2400 fallback). History also yields when observed IP usage plus its reservation
-would exceed 60% of that limit. IP limits are shared with other clients; this
+would exceed 60% of that limit.
+
+IP limits are shared with other clients; this
 headroom check cannot reserve capacity on their behalf. Ordinary/algo/fill
 requests conservatively reserve 5 each, including failed/replayed attempts;
 clock recovery reserves 1. Budget or priority contention yields without sleeping
@@ -88,10 +96,13 @@ Frozen query bounds, successful pages and parent identities survive process
 restart in the existing SQLite KV store. Replay pages are deleted only after
 all collected facts are journaled. Parent identities remain available to later
 reads, including an empty completed baseline, so restart does not repeat the
-initial 90-day parent scan. Validation refusals `-1106`, `-1102`, `-1130` retain
+initial 90-day parent scan.
+
+Validation refusals `-1106`, `-1102`, `-1130` retain
 progress and impose a durable 15-minute retry cooldown. Deferred collection
 remains visible as `history_deferred:<reason>`; initial backfill may take several
 audits under these budgets.
+
 Incomplete cumulative fills invalidate only the affected order's fill pages for
 another bounded read. Malformed successful payloads discard replay pages and
 cool down for one minute. A cached incomplete response cannot permanently block

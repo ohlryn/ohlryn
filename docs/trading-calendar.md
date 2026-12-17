@@ -135,7 +135,9 @@ overlap it.
 By default, aware timestamps come from the `open_time` column. Legacy adapters
 can supply another name explicitly with `open_time_column=...`; column guessing
 is not part of the public contract. Non-empty profiles that require filtering
-reject naive and missing timestamps. Aware values with different UTC offsets
+reject naive and missing timestamps.
+
+Aware values with different UTC offsets
 are normalized to UTC before calendar conversion. All profiles reject
 non-positive timeframes. Empty frames and `always_open` frames are returned
 unchanged; filtered results have a fresh positional index.
@@ -147,23 +149,16 @@ fill gaps, or mutate the input frame.
 
 ## Decision instants that never take orders
 
-A strategy decides at the instants its candles open. A 24-hour market's candles
-open on the UTC grid of their timeframe; a stock's `1d` candle opens at the NYSE
-regular-session open it is moved to. When the declared calendar accepts orders
-at none of those instants, the strategy never gets to decide, so backtests
-(Python and Rust) and live runs refuse the configuration before running it,
-through one function, `require_order_eligible_decisions`. The answer comes from
-the declaration -- calendar, timeframe, whether the instrument is a stock --
-not from a run's window, so it is given before any candle file is read. The
-typical case is a perpetual on `1d` with `nyse_rth` (or `us_rth`): 00:00 UTC is
-19:00-20:00 in New York, outside regular hours; Python used to succeed with no
-trades while live traded the 24-hour candle at the next open. A 24-hour
-market's daily candle is its UTC day; declaring a calendar does not turn it
-into a regular-session daily candle -- `session_bars_from`, below, does. For the same reason a perpetual on `12h`
-with `nyse_rth` and a stock on `1d` with `off_us_rth` are refused. Stock `1d`
-with `us_rth` or `nyse_rth` and `cme_globex` on daily candles still run; an
-intraday timeframe must also split every session edge, as
-[Reading a configuration](#reading-a-configuration) lists.
+Strategies decide when candles open. If no open can accept orders, `require_order_eligible_decisions` rejects the declaration before Python or Rust backtests or live runs read candles.
+
+| Instrument and timeframe | Calendar | Result |
+| --- | --- | --- |
+| Perpetual `1d` or `12h` | `nyse_rth` | Rejected. UTC opens fall outside regular hours. |
+| Perpetual `1d` | `us_rth` | Rejected. UTC midnight is 19:00 or 20:00 in New York. |
+| Stock `1d` | `off_us_rth` | Rejected. The candle opens at the NYSE open. |
+| Stock `1d` | `us_rth` or `nyse_rth` | Accepted |
+
+`cme_globex` daily bars also pass. Use `session_bars_from` for regular-session daily bars on 24-hour products. Minute and hourly bars must also align with [session boundaries](#reading-a-configuration).
 
 ## Session candles and fills after the close
 
@@ -217,7 +212,9 @@ any timeframe:
 Python and Rust backtests run both fields alike, and so does a live run. It
 reads the source candles from the venue, builds the session candles with the
 same function, and decides each at its session's close plus the usual grace --
-an early close included. With `immediate` it decides a session's last candle
+an early close included.
+
+With `immediate` it decides a session's last candle
 any time before the next session opens, a restart included; a decision still
 missing at that open is not taken there, as its backtest never takes it there.
 A session the source candles leave incomplete signals nothing and is reported
@@ -238,11 +235,14 @@ at two levels. An instrument's market candles are the NYSE regular session's
 for a stock and every candle for anything else, which trades around the
 clock. The instrument is marked, funded and liquidated on each of them, and a
 stop or take profit resting at the venue (`venue`) can fill on any of them.
+
 A strategy's calendar decides what the strategy itself sees and when it acts:
 it reads only the candles whose interval overlaps the calendar, and at each
 event the loop asks `is_order_eligible` whether that calendar takes orders,
 skipping the strategy's decisions and the stops and targets it watches itself
-(`local`) when it does not. A perpetual traded by a `cme_globex` strategy is
+(`local`) when it does not.
+
+A perpetual traded by a `cme_globex` strategy is
 therefore still marked and liquidated over the weekend and the daily break,
 while the strategy neither decides then nor fires a local stop.
 

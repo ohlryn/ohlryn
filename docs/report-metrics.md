@@ -77,13 +77,9 @@ negates each nonzero component for display. Thus a `23.3` commission charge is
 shown as `Commission: -23.3`, while a negative funding cost would appear as a
 positive Funding impact.
 
-`P&L Impact` is the negative sum of the raw commission, funding, and slippage
-ledger amounts—the sum of their unrounded displayed impacts. Each component and
-the total are rounded independently, so adding the visible one-decimal values
-can differ from `P&L Impact` by one rounding unit. It is a reporting total, not
-necessarily `gross_pnl - net_pnl` or the cost ledger's cash delta. Slippage is
-already realized through the adverse execution price; its cost record reports
-that impact and must not be debited a second time.
+`P&L Impact` negates the sum of unrounded commission, funding and slippage. Independent rounding can shift the displayed sum by one rounding unit.
+
+It can differ from the cash change or `gross_pnl - net_pnl`. **Slippage is already in the fill price. Never deduct it twice.**
 
 For the underlying accounting distinction, follow
 [Accounting basis—gross and net](guide/advanced.md#accounting-basis--gross-and-net).

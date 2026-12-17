@@ -12,13 +12,9 @@ purpose: "실계좌 주문은 손실을 일으킬 수 있습니다. 연결 전�
 
 ## 계좌 연결하기
 
-내장 실거래는 **Binance USDⓈ-M·Bybit V5 선물**, 그리고 **미국 주식 KIS**(지정가
-주문만 지원 — 이 커넥터가 무엇을 다루고 무엇을 다루지 않는지는
-[라이브 거래소 계약](../live-exchange.md)을 보세요)를 지원합니다.
-시작 설정은 Binance를 선택합니다. Bybit 계좌를 쓰려면
-`venue.exchange`를 `bybit`으로 바꾸고 `venue.credentials`에 Bybit 키를 담은
-환경 변수 이름을 지정하세요. 데이터를 받는 `data.exchange`만 바꾸어서는
-실거래 거래소가 바뀌지 않습니다.
+[지원 거래소](../live-exchange.md)는 Binance USDⓈ-M(기본), Bybit V5 선물, KIS 미국 주식(지정가만)입니다.
+
+Bybit을 쓰려면 `venue.exchange`를 `bybit`으로 바꾸고 `venue.credentials`에 키를 담은 환경 변수 이름을 적으세요. `data.exchange`는 시세 출처만 바꿉니다.
 
 Binance 예제를 계속한다면
 봇을 실행할 환경에 `BINANCE_API_KEY`와 `BINANCE_SECRET_KEY`를 설정하세요.
@@ -34,9 +30,7 @@ Binance 예제를 계속한다면
 {"live": {"verified_run": "../../reports/runs/first-backtest"}}
 ```
 
-경로는 봇 파일이 있는 폴더를 기준으로 해석합니다.
-따라서 이 경로는 앞 장에서 저장한 결과를 가리킵니다.
-다른 실행 이름을 썼다면 그에 맞는 경로를 적으세요.
+봇 파일이 있는 폴더를 기준으로 검토한 실행의 경로를 적으세요.
 
 ## 계좌를 확인하고 거래 시작하기
 
@@ -67,7 +61,6 @@ ohlryn live run --config examples/trading-workflow/bot.jsonc
 프로세스를 멈출 때는 Ctrl+C를 누르고, 종료를 확인한 뒤 같은 runtime 폴더로
 재시작하세요. 프로세스를 멈춰도 포지션이 자동으로 청산되지는 않습니다.
 
-안전 제어, 복구, 지원 거래소, 선택적인 testnet 연습은 [라이브 실행 상세](live-trading.md)를
-보세요. 계좌 마진과 자금 규모처럼 별도로 검토할 설정도 설명합니다.
+[실거래 상세](live-trading.md)에서 마진과 주문 규모, 안전 제어, 복구, testnet 연습 절차를 확인하세요.
 
 **다음:** [모니터링하고 알림 받기](monitoring-and-notifications.md)로 이어갑니다.

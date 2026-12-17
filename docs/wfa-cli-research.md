@@ -49,18 +49,14 @@ its entry point name:
 {"wfa": {"train_days": 180, "test_days": 30, "grid": {"fast": [5, 10]}, "window_policy": "sample.rank"}}
 ```
 
-The callable receives an ordered `Sequence[WindowCandidate]` and one
-`WindowContext(start, end, data_dir, workspace_path, document, options)`.
-Each candidate holds its grid `params` and unpublished `CandidateRun` with
-trades, equity, timestamps, and optional minimum equity. `options` is the
-research sidecar's `wfa` object; Ohlryn passes policy-specific fields through
-without interpreting them. Return one `WindowAssessment(run_id, score,
-eligible, rejection_reason)` for each candidate in the same order. A winner
-needs `eligible=True` and a finite `FitnessScore`; a rejected candidate needs
-`eligible=False` and a nonempty reason. Ohlryn validates result count, order,
-run identity, score, and eligibility before selecting the winner. An entry
-point policy exposes a SHA-256 `implementation_digest` so a code change
-invalidates cached results.
+| Policy contract | Value |
+| --- | --- |
+| Input | Ordered `Sequence[WindowCandidate]` and `WindowContext(start, end, data_dir, workspace_path, document, options)` |
+| Candidate | `params` and unpublished `CandidateRun` (trades, equity, times, optional minimum equity) |
+| Options | Research sidecar’s `wfa` object passed through unchanged |
+| Return | One `WindowAssessment(run_id, score, eligible, rejection_reason)` per candidate in input order |
+
+Winners require `eligible=True` and a finite `FitnessScore`. Return `eligible=False` with a reason for rejections. Ohlryn checks count, order, IDs, scores and eligibility. Installed entry points provide a SHA-256 `implementation_digest` to prevent reuse after code changes.
 
 A trusted strategy workspace without package entry points can name a Python
 file below `--workspace` explicitly:

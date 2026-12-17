@@ -5,7 +5,7 @@ section: "Get started"
 
 # User guide {#guide}
 
-Start with the **bundled example**. No exchange account or market download is needed.
+Run the **bundled example** without downloading prices or connecting an account.
 
 ## Try the example
 
@@ -13,7 +13,7 @@ Start with the **bundled example**. No exchange account or market download is ne
 2. [Read the results](reading-results.md) · Check the costs of the first of five trades.
 3. [Find the example data file](data.md) · Locate the daily candles used in the first trade.
 
-[Explore the design](../design.md) · See how strategies share an account.
+[Explore the design](../design.md) · How strategies share one account
 
 ## Research on market data
 

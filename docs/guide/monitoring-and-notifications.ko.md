@@ -8,9 +8,7 @@ hide:
 
 # 4. 모니터링하고 알림 받기
 
-[내 계좌에 연결하고 실행하기](account-and-trading.md)에서 시작한 봇을 화면으로
-확인하고, 텔레그램 등으로 필요한 사건을 전달받습니다.
-같은 봇과 runtime 기록을 사용합니다.
+[계좌에 연결한 봇](account-and-trading.md)의 실행 기록을 화면에서 확인하고 텔레그램 등으로 알림을 받습니다.
 
 ## 모니터 화면 열기
 
@@ -69,7 +67,9 @@ npm run dev -- --host 127.0.0.1 --port 5173
 
 오류 알림은 로그 한 줄과, 예외가 원인이면 `Cause: <예외 타입>: <메시지>` 한 줄을
 함께 보냅니다. traceback은 로그에만 남습니다. 주문 거부는 전략·심볼·방향·수량·태그·
-logical risk와 거래소의 거부 코드·문장을 함께 적습니다. 예:
+logical risk와 거래소의 거부 코드·문장을 함께 적습니다.
+
+예:
 `SubmitOrder PUMP/USDT:USDT BUY 1234 MARKET tag=stop_loss risk=decrease (…) was
 refused: DefinitiveOrderRejection (binance code -2019): Margin is insufficient.`
 같은 거부(전략·명령 종류·심볼·방향·태그·코드)가 반복되면 첫 건만 보내고, 계속되는 동안
@@ -100,6 +100,7 @@ refused: DefinitiveOrderRejection (binance code -2019): Margin is insufficient.`
 `runtime.plugins.notifier`에 `module:factory`를 적고(그 factory 는 키워드 하나
 `runtime_directory` 로 불리므로 그것을 받아야 한다),
 플러그인을 선택할 때는 `runtime.notifier`를 제거하세요.
+
 플러그인은 `notify(level, message)`와 `drain(timeout)`을 제공하며,
 거래 이벤트별 알림에는 이벤트 연동도 사용할 수 있습니다.
 `level`은 `"info"`, `"warning"`(위의 계정 상태 알림), `"error"` 중 하나이고

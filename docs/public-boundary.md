@@ -45,7 +45,9 @@ file may contain an empty JSON array.
 The key is 32 bytes written as 64 lowercase hex characters. A single trailing
 newline is allowed. Keep the key out of command arguments and logs. The v2
 inventory declares folded digests explicitly. Regenerate it with the
-[public history inventory command](https://github.com/ohlryn/ohlryn/blob/main/scripts/public_history/README.md). That
+[public history inventory command](https://github.com/ohlryn/ohlryn/blob/main/scripts/public_history/README.md).
+
+That
 command uses the private Q6 collector as input. Its standalone v1 output cannot
 serve as the v2 inventory. Key rotation requires regenerating the list and the
 reviewed history path and blob HMACs.
@@ -89,17 +91,11 @@ python3 scripts/check_public_boundary.py \
     --artifact dist/ohlryn-VERSION.tar.gz --artifact dist/ohlryn-VERSION-py3-none-any.whl
 ```
 
-Names are Unicode NFKC-normalized and case-folded. The check compares complete
-tokens and contiguous components separated by dots, hyphens or underscores.
-Hangul adjacent to a name forms a separate boundary. A second HMAC domain,
-`name-folded\0`, inventories strategy IDs and bot names after removing
-hyphens and underscores. It catches joined and separator-swapped spellings.
-The v2 file carries the existing exact-name and parameter digests and separate
-`name-folded` records. The checker requires both sets.
-It compares structured parameter objects using compact, key-sorted JSON.
-The inventory omits common names, loopback addresses, short names and
-letters-only strategy IDs. Review strategy code, configuration, and changes
-to PR text with these limits in mind.
+Normalize names with Unicode NFKC and casefold. Match whole tokens and contiguous components split on dots, hyphens and underscores. Hangul forms a separate boundary.
+
+- The v2 inventory needs original name and parameter hashes plus `name-folded` entries. Strategy IDs and bot names are also checked without underscores or hyphens in the `name-folded\0` domain.
+- Compare parameters as compact JSON with sorted keys.
+- Review code, configuration and PR text manually for excluded common or short names, loopback addresses and letters-only strategy IDs.
 
 If a public file legitimately needs a matching value, record the exact
 `scope` (`tree`, `sdist`, or `wheel`), relative POSIX `path`, inventory

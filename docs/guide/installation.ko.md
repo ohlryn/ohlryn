@@ -118,14 +118,13 @@ Time Range: 2026-01-01 00:00:00+00:00 ~ 2026-06-29 00:00:00+00:00
 -----------------------------------------------------------------------------------------------------------------------------
 ```
 
-실행에 필요한 설정은 설정 파일에 들어 있습니다. 설정 파일 *안의* 경로는 그 파일이
-있는 폴더를 기준으로 읽습니다. 다른 폴더에서 실행할 때는 `--config`에 설정 파일까지의
-올바른 경로를 넘기면 됩니다.
+다른 폴더에서 실행하면 `--config`에 설정 파일 경로를 지정하세요. 파일 안의 상대 경로는 설정 파일 위치가 기준입니다.
 
 먼저 핵심 수치를 보고, 비용과 월별 수익률을 확인하세요.
 값 없는 `--report`로 로컬 브라우저 보고서를 엽니다. 개별 지표는
 `ohlryn report <artifact> --definition <name>`으로 조회합니다. 기존 backtest
 `--report <name>` 문법은 제거됐습니다.
+
 보고서를 숨기려면 `--no-report`를 씁니다. 요약 수치는 소수점 둘째 자리로 반올림됩니다.
 `ohlryn report`로 저장된 값을 읽을 수 있습니다. 지표 묶음과 수치의 뜻은
 [결과 읽기](reading-results.md)를 보세요.
@@ -143,9 +142,7 @@ ohlryn backtest --config examples/guide-walkthrough/config.jsonc \
   --data examples/guide-walkthrough/data --renderer plain
 ```
 
-주문 수량을 줄였거나 강제 청산했다는 진행 메시지는 진단 출력인 **stderr**로 갑니다.
-결과는 stdout으로 갑니다. 그래서 `ohlryn backtest ... | grep artifact`를 써도
-진단 메시지가 결과에 섞이지 않습니다.
+결과는 stdout으로, 수량 조정·강제 청산 알림은 **stderr**로 보냅니다. `ohlryn backtest ... | grep artifact`는 결과만 검색합니다.
 
 </details>
 

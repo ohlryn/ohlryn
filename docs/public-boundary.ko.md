@@ -77,14 +77,11 @@ python3 scripts/check_public_boundary.py \
     --artifact dist/ohlryn-VERSION.tar.gz --artifact dist/ohlryn-VERSION-py3-none-any.whl
 ```
 
-이름은 Unicode NFKC 정규화와 casefold를 적용합니다. 전체 토큰과 점·하이픈·밑줄로
-나눈 연속 구성 요소를 대조합니다. 이름에 붙은 한글은 별도 경계로 처리합니다.
-전략 ID와 봇 이름은 밑줄·하이픈을 없앤 형태도 `name-folded\0` 도메인으로
-대조하므로 구분자를 바꿔 쓰거나 붙여 써도 잡습니다. v2 목록에는 기존
-이름·파라미터 해시와 `name-folded` 줄이 함께 있어야 합니다.
-파라미터 객체는 키를 정렬한 간결한 JSON으로
-대조합니다. 흔한 이름, 루프백 주소, 짧은 이름, 문자로만 된 전략 ID는 목록에서
-제외되므로 전략 코드·설정·PR 텍스트도 직접 검토합니다.
+이름은 Unicode NFKC와 casefold로 정규화합니다. 전체 토큰과 점·하이픈·밑줄로 나눈 연속 부분을 대조하며 한글은 별도 경계로 봅니다.
+
+- v2 목록에는 기존 이름·파라미터 해시와 `name-folded`가 모두 필요합니다. 전략 ID와 봇 이름은 밑줄·하이픈을 뺀 값도 `name-folded\0` 도메인에서 검사합니다.
+- 파라미터는 키를 정렬한 간결한 JSON으로 비교합니다.
+- 흔하거나 짧은 이름, 루프백 주소, 문자로만 된 전략 ID는 제외되므로 코드·설정·PR 본문도 직접 검토하세요.
 
 정당한 파일 내용 일치는 비공개 예외 목록에 정확한 `scope`
 (`tree`, `sdist`, `wheel`), 상대 POSIX `path`, 목록의 `hmac`, 공개 가능한 `reason`을

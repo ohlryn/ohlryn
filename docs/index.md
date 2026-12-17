@@ -36,10 +36,7 @@ Ohlryn is pre-alpha. Research support and live venue support differ:
 | Offline examples | Synthetic data and a teaching connector | No realistic paper exchange or market-edge evidence |
 | Observation and deployment | Monitor and operator commands served by the run, trade/cost records, `deploy`/`rollback` commands | Server provisioning and network exposure are yours to set up |
 
-The strategy's results and acceptable risk remain your decisions.
-`verified_run` checks selected research/live settings; it does not approve an
-investment or prove exact engine-build/account identity.
-See [Trading live](guide/live-trading.md) for the checks and limits.
+`verified_run` compares selected research and live settings. It cannot certify a matching engine build, account or investment suitability. [Scope of live checks](guide/live-trading.md)
 
 ## Reference documents
 

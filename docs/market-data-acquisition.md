@@ -9,7 +9,9 @@ purpose: "Check source coverage and how gaps are handled."
 `ohlryn.acquisition` obtains candles and derivative series from public exchange
 sources — Binance, Bybit, OKX and Hyperliquid — and writes them into the layout
 the backtest loader already reads. It owns transport,
-source formats, and the decision of what is safe to store. It does not own the
+source formats, and the decision of what is safe to store.
+
+It does not own the
 candle or series value contracts, the storage layout, or any credential:
 everything it writes goes through the canonical validation in
 [the market data contract](market-data.md), and where it writes is answered by
@@ -26,18 +28,14 @@ ohlryn download --source okx --pair BTC/USDT:USDT --timeframe 1d --start 2024-01
 `--source` names the exchange to read from and, unless `--venue` says otherwise,
 the directory a run will declare as its exchange.
 
-Importing `ohlryn.acquisition` does not load the HTTP client — planning URLs,
-decoding archives and validating frames are pure — and the modules that reach
-the network raise `AcquisitionDependencyError` with repair guidance for an
-incomplete installation. `doctor`
-does not check for it, because a run that only reads local candles never needs
-it.
+`ohlryn.acquisition` imports without loading the HTTP client. URL planning, archive
+decoding and validation work offline. Network modules raise `AcquisitionDependencyError`
+with repair instructions if the client is missing. `doctor` checks local data without
+requiring that client.
 
-Every exchange source uses public, unauthenticated endpoints and reads no API
-key. The US equity vendors ([below](#us-equities-come-from-keyed-vendors)) and
-FRED, a source of published macro series rather than of market data
-([below](#published-macro-series-come-from-outside-every-venue)), are the
-exceptions.
+Every exchange source uses public, unauthenticated endpoints and reads no API key. [US equity
+vendors](#us-equities-come-from-keyed-vendors) and [FRED macro
+releases](#published-macro-series-come-from-outside-every-venue) require keys.
 
 ## US equities come from keyed vendors
 
@@ -56,7 +54,9 @@ ohlryn download --source eodhd --pair SPY --full --data ./data
 **The key has a fixed name.** Each keyed source reads one variable --
 `EODHD_API_KEY`, `MASSIVE_API_KEY`, `FRED_API_KEY` -- the same name a bot's
 environment file uses on a server, so no config has to say what a secret is
-called. The value is taken from the environment, else from
+called.
+
+The value is taken from the environment, else from
 `$XDG_CONFIG_HOME/ohlryn/.env` (by default `~/.config/ohlryn/.env`, `KEY=VALUE`
 lines), which is refused unless only its owner can read it (`chmod 600`). The key
 travels as a query parameter, never in a URL the transfer layer could name, and
@@ -65,7 +65,9 @@ an error says the variable and the file looked in, never the value.
 **Bars continue, actions are versioned.** A refresh asks again for the last five
 stored sessions and everything after them; the vendor's answer for those sessions
 replaces what was stored, and every restated session is reported. `--full` asks for
-the whole history and takes it as the history. Splits and dividends are asked for
+the whole history and takes it as the history.
+
+Splits and dividends are asked for
 whole on every refresh -- one request each, and the only way a correction to an old
 event is seen. An event the vendor states differently from its latest stored
 version becomes a new version with the moment it was observed; nothing is removed.
@@ -73,7 +75,9 @@ version becomes a new version with the moment it was observed; nothing is remove
 **The adjustment is rebuilt and checked.** `adjusted_close` is written as the value
 rebuilt from the splits and dividends, and compared with EODHD's own adjusted close
 on every bar the vendor answered: beyond its four-decimal rounding the two may
-differ by at most 0.05%, and rows the vendor clipped at 999999.9999 are left out. A
+differ by at most 0.05%, and rows the vendor clipped at 999999.9999 are left out.
+
+A
 larger gap means a split or a dividend is missing or wrong, and that symbol writes
 nothing. Each symbol's three files are staged first and renamed into place only
 when all three are built.
@@ -92,6 +96,7 @@ when none was. A failed symbol's stored layer is left exactly as it was.
 refresh. `cash_amount` is the amount paid per share then, before later splits;
 `distribution_type` is kept as the kind, `recurring` filed as `regular` (`special`,
 `supplemental`, `irregular` and `unknown` -- also when the type is missing -- as stated).
+
 Massive does restate a payment's type; the old one is then withdrawn and the new one
 stands, and one answer stating the same amount on one date under two types is refused.
 Splits include reverse splits and stock dividends. A symbol for which both endpoints
@@ -129,7 +134,9 @@ series are. A refresh writes it to its source's own directory,
 `data/<source>/macro/<CODE>-<cadence>.parquet` (`fred/macro/UNRATE-1mo.parquet`), and
 readers look there first; the older `data/macro/<SOURCE>_<CODE>-<cadence>.feather`
 that `resolve_macro_series_file` names is still read when the source directory holds
-nothing, and a refresh continues it into the new file. Both are siblings of
+nothing, and a refresh continues it into the new file.
+
+Both are siblings of
 `resolve_series_file` rather than modes of it: no resolver has to ask what sort of
 series it was handed, and the market layout is reached by exactly the code that
 reached it before.
@@ -153,7 +160,9 @@ Nobody normally types one. `FRED_SERIES` answers for the handful this engine
 names — `T10Y2Y`, `T10Y3M`, `UNRATE`, each also under the readable name its
 callers used — an explicit `CODE:CADENCE` answers for a caller who has a reason
 to pin it, and for everything else FRED is asked, because it already states the
-answer. The seven frequencies it labels a series with map to cadences `1d`,
+answer.
+
+The seven frequencies it labels a series with map to cadences `1d`,
 `1w`, `2w`, `1mo`, `1q`, `6mo` and `1y`; all seven were confirmed against real
 series on 2026-09-20 rather than read off documentation that does not enumerate
 them. The variant text — "Weekly, Ending Thursday", "Monthly, End of Period" —
@@ -168,7 +177,9 @@ nobody types is one that cannot disagree with the code beside it.
 this be known?" from the timestamp: an interval row once its interval closes, a
 funding event at its own timestamp. Neither works for a figure stamped January
 and released in February with a lag that is not constant — `UNRATE`'s median
-lag is 34 days and its longest is 80. So `released_date` is a required column,
+lag is 34 days and its longest is 80.
+
+So `released_date` is a required column,
 `visible_through` reads it rather than the index, and `fingerprint` covers it:
 a run whose inputs differ only in when a number became public read different
 inputs.
@@ -202,7 +213,9 @@ unattested rather than refused.
 **Most rows only state a floor.** ALFRED versions less than FRED publishes, and
 not by a little: of the thirteen series this engine has been pointed at, twelve
 have observations older than their first vintage — `MMMFFAQ027S` by 68 years,
-`ECBASSETSW` by 21, `T10Y2Y` by 38. Keeping only what a release date is
+`ECBASSETSW` by 21, `T10Y2Y` by 38.
+
+Keeping only what a release date is
 attested for would throw away most of every history, so the values are kept and
 the difference is recorded. An attested row carries the day the figure was
 published. An unattested one carries its own observation date, which is a
@@ -226,7 +239,9 @@ any earlier as-of read return nothing.
 **The key is a credential.** It is read under its fixed name, `FRED_API_KEY`, the
 way every keyed source reads its key ([above](#us-equities-come-from-keyed-vendors)),
 so a series named on the command line, one a strategy declares and one a bot's
-reference refresh keeps all find the same key. There is no flag that takes the key
+reference refresh keeps all find the same key.
+
+There is no flag that takes the key
 itself: a secret in `argv` is in every process listing on the machine. It travels
 as a request parameter rather than in the URL, so it stays out of the error the
 transfer layer raises.
@@ -267,7 +282,9 @@ interval missing between two stored candles.
 
 The REST phase resumes from **the last open time the archive actually
 delivered**, not from the boundary the plan guessed at, so it does not re-fetch
-what the bulk files already carried. The archive's publication lag therefore
+what the bulk files already carried.
+
+The archive's publication lag therefore
 decides only where the bulk plan stops asking, relative to the acquisition time
 rather than the end of a historical subrange: guessing it wrong costs requests
 rather than candles, because an archive that delivered less than the plan asked
@@ -299,7 +316,9 @@ carry that evidence back to the caller.
 With evidence, candle and funding request/resume start at
 `max(requested_start, available_from)`, and candle completeness is evaluated
 over that same source-available window. The prefix before the boundary is
-excused. If the source answers that window and provides at least one closed
+excused.
+
+If the source answers that window and provides at least one closed
 candle later than the boundary, the observed empty prefix is preserved as
 `CandleAcquisitionResult.leading_shortfall`. It is warning evidence and does
 not make an otherwise complete candle acquisition incomplete. The first
@@ -311,6 +330,7 @@ answer the requested window. A bulk-backed source needs a later archive
 anchor and a successful leading-range requery, or a REST query from the
 published listing time that returns its first candle on the same UTC day.
 An empty candle response has no first provided candle and remains incomplete.
+
 A retention floor without that
 evidence, HTTP or metadata failure, unavailable source segment, or gap after
 the first candle also remains incomplete. Missing, malformed or unreachable
@@ -327,14 +347,18 @@ Binance USDⓈ-M has one source-specific refinement when its archive starts afte
 the boundary. Once a later successfully decoded archive frame anchors the
 series, Ohlryn asks the documented
 [`/fapi/v1/klines`](https://developers.binance.com/docs/derivatives/usds-margined-futures/market-data/rest-api/Kline-Candlestick-Data)
-endpoint for the whole leading range. Returned candles are merged; only the
+endpoint for the whole leading range.
+
+Returned candles are merged; only the
 prefix that remains absent inside that successful response is accepted as a
 source-confirmed `leading_shortfall`. The first stored candle alone never
 closes it.
 An unpublished listing-day archive is skipped when REST supplies that day's
 first candle. If REST first returns a candle on a later day without an archive
 anchor, the leading shortfall remains incomplete because a retention floor
-cannot be ruled out. Interior gaps and failed archive segments are unaffected.
+cannot be ruled out.
+
+Interior gaps and failed archive segments are unaffected.
 Once the leading range is confirmed, an observation beside the candle file
 records its source boundary and first candle. Later coverage checks reuse it
 without repeating the historical REST query while that first candle remains
@@ -362,7 +386,9 @@ All five writers follow the path the reader already resolves under
 `{instrument}-{timeframe}-taker_volume`, and
 `{instrument}-8h-funding_rate`. The file is feather, timestamps are aware UTC,
 and companion values the source actually publishes — open-interest value,
-total base volume, and taker-buy quote volume — stay in the file. This change
+total base volume, and taker-buy quote volume — stay in the file.
+
+This change
 does not make the manifest attest those files; it leaves a stable path and
 canonical content for the later fingerprint contract to identify.
 When a legacy file lacks a companion column, newly acquired companion values
@@ -372,7 +398,9 @@ do not invent history: old rows remain null for that optional field.
 source ranges that failed are in `unavailable_segments`, actual missing closed
 slots in fixed-interval observations are in `remaining_gaps`, and neither is rendered
 as a number. A zero-row feather file is deliberately published when the source
-answered with no observations. That means “the series exists and this window
+answered with no observations.
+
+That means “the series exists and this window
 has no settlement or completed observation” remains different from “the file
 does not exist.” A failed source or a missing closed interval never creates a
 new zero-row file, because those bytes would falsely attest the empty answer.
@@ -380,7 +408,9 @@ new zero-row file, because those bytes would falsely attest the empty answer.
 Open interest and taker volume are interval series. Their row is stored only
 when `date + timeframe <= as_of`, and a missing interior interval is reported
 rather than interpolated or carried forward. Funding is a settlement-event
-series: a row is final at `fundingTime <= as_of`. Bybit states that every symbol
+series: a row is final at `fundingTime <= as_of`.
+
+Bybit states that every symbol
 can have a different funding interval, and OKX states that volatile contracts
 can move from eight hours to six, four, two or one. The existing reader path
 still spells the file `8h`, but acquisition never turns that spelling into a
@@ -390,7 +420,9 @@ invented missing event between them.
 Binance labels REST open-interest statistics with the **period end**, while the
 canonical reader labels interval rows with their open time. Acquisition
 subtracts the requested period before validation and storage; otherwise the
-same observation would become visible one full interval late. Any pagination
+same observation would become visible one full interval late.
+
+Any pagination
 cursor that stops advancing is a source failure, never a successful partial
 page. The undocumented archive uses the opposite label: its `create_time` is
 the interval open. A simultaneous 2026-08-08 capture pinned that archive
@@ -400,7 +432,9 @@ to and deduplicate at the same canonical slot.
 One migrated field was not carried over. The current OKX contract calls
 `fundingRate` the predicted rate and `realizedRate` the actual rate. The writer
 stores `realizedRate` and fails closed if it is absent; storing the prediction
-would make a backtest charge a number that was never settled. The endpoint can
+would make a backtest charge a number that was never settled.
+
+The endpoint can
 return data up to three months, so a requested prefix older than that is named
 as source unavailability instead of being returned as an empty market. A
 pre-existing row-only file has no source-coverage provenance yet, so its old
@@ -434,6 +468,7 @@ this file is meant to be read by a person checking what was claimed.
 Each line records the identified instrument, when it was observed, and six
 values: the price increment, the quantity increment, the minimum quantity, the
 minimum order value, the settlement currency and the contract multiplier.
+
 **Values are stored as the exact decimal strings the exchange published.**
 `0.00001` has no exact float, and no consumer needs a number yet, so rounding
 here would only bake an error into the record that a later quantization change
@@ -473,7 +508,9 @@ Two digests keep those roles apart. `fingerprint` covers the identified
 instrument and the six values, and is the **only** thing that decides whether a
 line is appended — the reasons absent fields are absent are our prose rather
 than the exchange's statement, and an exchange field this snapshot does not
-model is not part of what it claims. `payload_fingerprint` covers the venue's
+model is not part of what it claims.
+
+`payload_fingerprint` covers the venue's
 entry verbatim and is the **evidence**: it says which response a recorded value
 was read out of. So Bybit moving a risk ceiling changes the second and not the
 first, and the recorded line keeps pointing at the response its values came
@@ -482,7 +519,9 @@ from.
 Both are recomputed when a file is read back, and a line that no longer matches
 either one is refused rather than read as something the exchange said. Be
 precise about what that covers: the identified instrument, the six values, and
-the venue's entry. It does **not** cover `observed_at` or the absence reasons —
+the venue's entry.
+
+It does **not** cover `observed_at` or the absence reasons —
 those are deliberately outside `fingerprint` so that a run happening, or our
 rewording a sentence, does not append an observation, and the consequence is
 that neither is attested. These digests catch a damaged or hand-edited line;
@@ -544,7 +583,9 @@ zero-length or half-filled file would later be read as the venue's answer.
 The two acquisitions fail independently and are reported that way.
 `CandleAcquisitionResult.complete` continues to answer about candles alone:
 translating a metadata failure into candle incompleteness would make a candle
-consumer doubt candles that are correct. The command prints each on its own line
+consumer doubt candles that are correct.
+
+The command prints each on its own line
 and its exit code is the conjunction, so a metadata failure exits 1 with the
 candles written. `--no-instrument-metadata` declines the pass entirely, and a
 source whose instrument information this package does not read yet says so
@@ -570,7 +611,9 @@ microseconds") and says nothing about header rows at all.
 So both are decided per file. The header is read from the first field of the
 first line. The epoch unit is decided by **checking rather than
 thresholding**: an archive names the span it covers, and a candidate unit is
-accepted only when parsing under it puts every row inside that span. The
+accepted only when parsing under it puts every row inside that span.
+
+The
 candidates differ by a factor of a thousand, which lands a mis-parse in 1970 or
 in the year 57,000 and never inside the span, so the choice is unique when it
 exists and a hard failure when it does not. A future unit change is one entry
@@ -607,7 +650,9 @@ Four of those need saying in full.
 drops the rest. Measured: a window of exactly 1000 hourly candles comes back
 from Bybit whole, with its oldest row exactly the one that was asked for, while
 a window one candle wider comes back the same size with **that oldest row
-gone**. A cursor that advances past what it received is correct for Binance and
+gone**.
+
+A cursor that advances past what it received is correct for Binance and
 catastrophic for Bybit — the page already ends at "now", so the loop finishes
 having skipped the requested history. Rather than encode which venue does
 which, every caller declares the largest window its endpoint answers completely
@@ -616,7 +661,9 @@ and nothing ever asks for more.
 **OKX aligns bars to Hong Kong midnight unless asked otherwise.** `bar=1D`
 opens at 16:00 UTC and `bar=12H` at 04:00/16:00. A bar of length L lands on the
 UTC grid only when 16 hours is a whole multiple of L, which holds for 1H, 2H
-and 4H and fails for 6H, 12H and everything daily or longer. OKX publishes
+and 4H and fails for 6H, 12H and everything daily or longer.
+
+OKX publishes
 `utc`-suffixed variants for exactly those, and this package requests them: a
 file whose name says `1d` has to cover the same day every other venue calls
 that day, or a run holding an OKX instrument beside a Binance one compares bars
@@ -640,6 +687,7 @@ instrument.** A swap quotes `vol` in *contracts* and holds the base asset in
 `volCcy`; spot does the reverse, with `volCcy` holding the quote. Measured on
 BTC-USDT-SWAP, `vol` is exactly 100× `volCcy` — one contract is 0.01 BTC — and
 the same day on Bybit reports 66,059 BTC, which matches `volCcy` and not `vol`.
+
 Reading one column for both would store swap volume inflated by the contract
 multiplier: finite, non-negative, a valid candle, and disagreeing with every
 other venue by two orders of magnitude. This is the only difference in the table
@@ -660,11 +708,15 @@ before asking rather than after. And Hyperliquid's candle objects are keyed
 
 **Hyperliquid keeps only its most recent 5000 candles or so per interval.**
 That is about three and a half days of one-minute candles, 208 days of hourly
-ones and the whole history for daily ones. This is a retention floor rather
+ones and the whole history for daily ones.
+
+This is a retention floor rather
 than a page ceiling, and the two are worth keeping apart: a request inside
 retention comes back whole however large it is — 5001 hourly candles arrived in
 one response — while requests for 5500, 6000, 8000 and 20000 all answered with
-the same rows starting at the same instant. So `startTime` is clamped to where
+the same rows starting at the same instant.
+
+So `startTime` is clamped to where
 the data begins rather than ignored, and a request entirely before that answers
 with an empty list rather than an error, which is the same shape as a genuinely
 quiet market.
@@ -690,22 +742,17 @@ that day was never published. An exhausted retry budget or a failed digest is
 not — it means we do not know what is there. A gap between two stored candles
 is a third thing again.
 
-`CandleAcquisitionResult` and `SeriesAcquisitionResult` carry all three. One unreadable segment does not
-invalidate a long download, so the candles that did arrive are still written.
-`unavailable_segments` names failed source ranges and `remaining_gaps` names
-gaps that still make the result incomplete. An `UnavailableSegment` has
-`unlisted=True` only when the source itself stated the instrument does not
-exist (Binance klines HTTP 400 `-1121 Invalid symbol`, which no longer raises);
-a failed request never sets it, and every other HTTP error still propagates.
-`CandleAcquisitionResult.source_answered_gaps` is true only when every
-`remaining_gaps` span was individually requested and the source answered it
-with no candles (a hole no later run can fill). A span past the 50 the gap pass
-or `ensure_candle_coverage` request, a rejected row, or a leading hole before
-every candle leaves it false. Candle results additionally expose
-the non-fatal observed prefix as `leading_shortfall`; it is never mixed into
-`remaining_gaps`. A candle result is `complete` only when its frame is non-empty,
-every source answered, and no interior gap remains. `SeriesAcquisitionResult`
-keeps its existing empty-observation and event-series meaning unchanged.
+`CandleAcquisitionResult` and `SeriesAcquisitionResult` preserve data received even when some ranges fail.
+
+| Field | Meaning |
+| --- | --- |
+| `unavailable_segments` | Source ranges that could not be read |
+| `remaining_gaps` | Missing ranges preventing completion |
+| `UnavailableSegment.unlisted=True` | Only an explicit unknown symbol response, such as Binance klines HTTP 400 `-1121 Invalid symbol`. Other HTTP errors propagate. |
+
+Candle `complete` requires a nonempty frame, all sources answering and no interior gaps. A short prefix appears separately as `leading_shortfall`.
+
+`source_answered_gaps` requires an individual empty response for every remaining gap. It excludes ranges beyond the 50-gap request limit in the gap pass or `ensure_candle_coverage`, rejected rows and leading gaps. Empty observation and event series retain their own rules.
 
 The `download` command reports `leading_shortfall` as a warning and turns
 completeness into an exit code: 0 complete, 1 written but incomplete, 2 nothing
@@ -717,7 +764,9 @@ CLI job execution is bounded by `--jobs` (default 4), separately from
 `--concurrency` (archive files per Binance job, default 8). One plan covers all
 config batches, merges exact duplicates and serializes the actual candle,
 funding and metadata destinations. Each pair's funding and metadata are not
-repeated per timeframe. Parallel Binance jobs and their metadata share one
+repeated per timeframe.
+
+Parallel Binance jobs and their metadata share one
 single-flight exchangeInfo response per futures market, including a remembered outage;
 spot retains its existing per-symbol queries and failure isolation. The
 existing venue request budgets remain shared. Acquisition outside this CLI's

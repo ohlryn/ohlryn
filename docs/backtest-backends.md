@@ -6,21 +6,21 @@ purpose: "Python is the default. A ported strategy can run with an installed Rus
 
 # Backtest execution providers
 
-The Rust research WFA provider additionally implements optional
-`run_batch(base_request, variants)` and `schedulable_keys(class_name,
-fixed_params)`. The host resolves one canonical base spec per window and
-sends ordered complete `strategy_params` mappings for each candidate. Each
-`CandidateRun` echoes the base spec fingerprint and the ID from
-`candidate_run_id(base_fingerprint, base_run_id, index, variant)`. The host
-checks result count, order, backend identity, and finite trades and equity.
-Standard WFA fitness also reads each candidate's `equity_timestamps` as a
-`datetime64` NumPy array and optional `min_equity` column. These unpublished
-research results are not `RunArtifact` values. A provider
-must refuse unsupported shared-input batches explicitly.
+The Rust WFA provider may implement `run_batch(base_request, variants)` and
+`schedulable_keys(class_name, fixed_params)`. The host resolves one base spec per window
+and sends complete `strategy_params` in order. Each `CandidateRun` echoes the base
+fingerprint and `candidate_run_id(base_fingerprint, base_run_id, index, variant)`.
+
+The
+host validates count, order, backend identity and finite trades and equity. Standard
+fitness reads `equity_timestamps` (NumPy `datetime64`) and optional `min_equity`. Results
+stay unpublished and are not `RunArtifact` values. Explicitly refuse unsupported batches.
 
 `ohlryn backtest --config config.jsonc` uses the built-in Python backend.
 `--engine python` is equivalent. `--engine rust` selects an installed provider
-named `rust`. Ohlryn ships no strategy catalog. It ships the
+named `rust`. Ohlryn ships no strategy catalog.
+
+It ships the
 [Rust candle-loop core](#rust-candle-loop-core) and the common provider library
 that runs a strategy project's Rust strategies on it, built and installed by
 `ohlryn provider build` ([Rust providers](rust-providers.md)).
@@ -126,7 +126,9 @@ schema field is added.
 exit code 2 and the `backtest error:` prefix. Host codes are `unavailable`,
 `ambiguous`, `load_failed`, `invalid_result` and `publication_failed`. Providers
 use `unsupported_spec` and `execution_failed`; unexpected provider exceptions
-become `execution_failed` with the original exception chained. Existing Python
+become `execution_failed` with the original exception chained.
+
+Existing Python
 refusals retain their diagnostics, and Python programming defects still raise.
 `KeyboardInterrupt` and `SystemExit` propagate. A native abort cannot be caught.
 A provider compiled against another Ohlryn stops at load:
@@ -139,15 +141,21 @@ An external backend artifact verifies a Python live strategy only as a sealed
 candidate's run, with that candidate's evidence beside it; a bare research
 artifact is refused.
 `ohlryn build-candidate --engine` names the verifying backtest's backend with
-the same `python|rust` choice. `--engine rust` uses the provider installed
+the same `python|rust` choice.
+
+`--engine rust` uses the provider installed
 beside that CLI: a capsule admits only exact index or Git pins, so the
 provider's installed distribution is copied next to the capsule runtime for
 that one run. An editable install's source tree, named by its `.pth` as
-`maturin develop` writes it, is put on the path as well. A missing provider, or
+`maturin develop` writes it, is put on the path as well.
+
+A missing provider, or
 an editable install that runs an import hook instead, is refused before any
 build step, never replaced by Python. The candidate is sealed with the provider identity in
 its run manifest and summary, is never reused for another backend, and deploys
-like a Python-verified candidate. The live order gate still requires the Python
+like a Python-verified candidate.
+
+The live order gate still requires the Python
 strategy sources the provider attested and the capsule the candidate binds;
 what it trusts in addition is the provider's port of those strategies. The engine
 revision a candidate carries is chosen separately with `--engine-source`.
@@ -181,29 +189,13 @@ its own `IStrategy` implementations and projects the result into a canonical
   ported. The stage fills at market: a Python strategy that declares
   `execution = LimitLadder(...)` is refused rather than run as market orders.
 
-A parity fixture keeps the two loops in step. The Python suite reruns its
-scenarios and requires `crates/ohlryn-engine/tests/fixtures/python_parity.json`
-to match the current Python engine; `cargo test` requires the Rust loop to
-reproduce the recorded trade fields, exit reasons and every equity bar in the
-same file. Its scenarios cover signalled entries and exits, initial and trailing
-stops, full take profits, additions, commission, slippage, funding, isolated
-liquidation of longs and shorts, ranked entries under an open-trade budget,
-several strategies on mixed timeframes (prices, stops and resting targets read
-from each pair's finest candle), partial take profits, a cross liquidation left
-pending until a pair without a candle of its own gets one, per-strategy
-commission, slippage and funding, and portfolio targets: new slots sized from a
-budget the account can only partly fund, slots resized up and down, dropped and
-flipped slots closed, lot steps and minimums leaving dust, cycles skipped for
-too little history, undecidable, kept or in cash, transactions retried within
-their fixed budget, a cycle lost to a liquidation, stops that halt a
-transaction, and a portfolio sharing the account with a signal strategy.
-They also cover a parameter schedule moving a runtime-only and an
-indicator parameter across windows with a gap and a tail, an informative
-timeframe joined over missing base candles, and grid levels filling and
-adding. An intended
-change to Python results rewrites the fixture, and `cargo test` then fails until
-the Rust loop agrees. A provider compiled before such a change is refused by
-the Ohlryn that makes it, since it is another build:
+Python tests compare current engine results with `crates/ohlryn-engine/tests/fixtures/python_parity.json`. `cargo test` checks Rust trade fields, exit reasons and every equity bar against that file.
+
+- Orders and costs — entry and exit signals, initial and trailing stops, full and partial take profits, scaling, grids and per-strategy commission, slippage and funding.
+- Accounts — isolated long and short liquidations, deferred cross liquidation on missing candles, ranking under holding limits and shared accounts.
+- Data and allocation — mixed timeframes, informative joins, schedule gaps, budgets, quantity minimums, target changes, retries and halts.
+
+After an intentional Python change, update the fixture and match Rust results. Rebuild providers compiled against the previous engine.
 
 ```bash
 uv run python -m tests._rust_engine_parity

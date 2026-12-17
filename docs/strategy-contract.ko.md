@@ -40,11 +40,15 @@ purpose: "전략이 제공해야 할 함수와 엔진이 전달하는 입력을 
 `timeframe` 옆에 적는 전략의 `required_history_bars`이며, 엔진은 전략이 읽는 모든
 timeframe에 대해 적어도 `required_history_bars[timeframe]`개 봉을 읽습니다. live와
 resume은 정확히 그만큼이고, full backtest는 timeframe·전략 중 가장 깊은 시작점부터 공유
-source 하나를 읽습니다. 설정이
+source 하나를 읽습니다.
+
+설정이
 없는 전략만 기본 1000개를 받고, 0을 적으면 시작 전 이력을 요청하지 않습니다. 작은 선언도 그대로
 따르므로, 80개 봉에서 시작한 지수이동평균은 1000개에서 시작한 것과 같지 않습니다.
 지표가 실제로 필요한 이력을 선언하세요.
-클래스 속성 `warmup_bars`는 퇴역했습니다. 예전에는 설정과 함께 읽혀서 같은 예산이
+클래스 속성 `warmup_bars`는 퇴역했습니다.
+
+예전에는 설정과 함께 읽혀서 같은 예산이
 두 번 적혔고, 그중 하나는 근거가 된 파라미터가 바뀌어도 따라 바뀌지 않는 코드에
 있었습니다. 아직 그것을 선언한 전략은 — 클래스든, 부모 클래스든, 인스턴스든 —
 `preflight_strategy`가 `RetiredDeclarationError`로 거부하고, primary timeframe의
@@ -52,7 +56,9 @@ source 하나를 읽습니다. 설정이
 
 backtest checkpoint hook인 `checkpoint_state_version`, `export_backtest_state()`,
 `restore_backtest_state()`도 같은 방식으로 퇴역했습니다. 이제 엔진이 전략 상태를 직접
-판정합니다. `bot_start()` 뒤 자기 속성을 하나도 바꾸지 않은 전략의 런은 checkpoint를
+판정합니다.
+
+`bot_start()` 뒤 자기 속성을 하나도 바꾸지 않은 전략의 런은 checkpoint를
 남기고, 바꾼 전략은 full로 실행합니다(backtest engine 문서의 checkpoint 절 참고).
 호출되지 않을 hook을 아직 선언한 전략은 거부합니다.
 
@@ -79,7 +85,9 @@ import해야 합니다. 별칭은 소스 resolver가 지원하지 않습니다. 
 `resolve_parameter_contracts(MomentumStrategy)`는 이 선언을 기존
 `ParameterContract` 매핑(`kind`, `schedulable`, `effect`)으로 바꿉니다. 부모
 클래스의 annotation과 선택된 자식 클래스의 기본값을 읽되 전략을 생성하지는
-않습니다. WFA 스케줄 생성에는 반환한 매핑을 `parameter_contracts`로 넘깁니다.
+않습니다.
+
+WFA 스케줄 생성에는 반환한 매핑을 `parameter_contracts`로 넘깁니다.
 같은 매핑을 백테스트·라이브 검증, 지표 재사용, 배포 지문이 사용합니다.
 이벤트 기반 엔진이 이 선언을 소비합니다. 클래스가 스케줄 불가로 선언한 파라미터를
 스케줄하는 설정과, 선언된 `kind`와 타입이 다른 스케줄 값은 실행 전에 거절하며,
@@ -119,7 +127,9 @@ fn scheduled_params(&self) -> &'static [ScheduledParam] {
 기준선 조사에서 `custom_leverage`는 45개 서브클래스, `can_short`는 17개,
 `position_adjustment_enable`은 23개, `max_position_adjustments`는 1개,
 `exit_profit_only`는 2개, `max_open_trades`는 2개, `warmup_bars`는 3개, `charts`는
-31개에서 override되어 있었습니다. 이 개수들이 과거 속성들을 소스 이관 표면의
+31개에서 override되어 있었습니다.
+
+이 개수들이 과거 속성들을 소스 이관 표면의
 일부로 만듭니다. 이후 `warmup_bars`는 퇴역했고, 그 override는
 `required_history_bars` 설정으로 옮겨 갑니다. canonical 파라미터 메타데이터 소유권과 resolver는 위에
 정의돼 있습니다.
@@ -130,34 +140,17 @@ fn scheduled_params(&self) -> &'static [ScheduledParam] {
 소스 호환 기본값을 가집니다. 엔진은 시그널과 생애주기 그룹만 실행하며, 다른 콜백이
 존재한다는 사실이 범용 엔진 실행을 주장하지 않습니다.
 
-세 시그널 콜백은 legacy backtester의 Python 전략 표면을 명시적인
-`pandas.DataFrame → pandas.DataFrame` 계약으로 유지합니다. 기존 전략은 canonical
-base 클래스 import만 Ohlryn으로 바꾸고 세 시그널 콜백 모양은 그대로 둘 수
-있습니다. 반면 entry target 콜백은 명시적인
-`EntryTargetContext(time, pair, market_price, candle_open)`와 기존 `tag`를
-받습니다 — `market_price`는 런타임의 체결 가능한 가격을 보존하고, `candle_open`은
-노출되는 유일한 현재 캔들 값입니다. 전략은 벡터화된 pandas 연산으로 파생 지표와
-불리언 시그널 컬럼을 더할 수 있습니다. analysis pass 하나에서 엔진은 shallow
-Copy-on-Write working frame 하나를 소유하고 세 시그널 콜백에 순서대로 전달합니다.
-콜백은 제자리에서 수정한 같은 frame이나 새 DataFrame을 반환할 수 있으며 방어적
-deep copy는 필요 없습니다. parameter schedule variant는 서로 다른 working frame을
-받되 변경되지 않은 raw buffer를 공유합니다. 전략 뷰는 aware UTC `date` 컬럼과
-그와 동일한, 안정적으로 오름차순인 유일한 UTC `DatetimeIndex`를 씁니다. 도메인
-`CandleFrame`은 `open_time`을 유지합니다. 엔진이 소유하는 인덱스, 행 순서,
-`date`, OHLCV 값, canonical dtype은 콜백 경계에서 불변입니다. `DataProvider`는
-raw와 analyzed 프레임을 변경이 격리된 pandas Copy-on-Write 스냅샷으로
-노출합니다. 읽기 전용 스냅샷은 물리 버퍼를 공유하고 pandas가 관리하는 쓰기에서
-분리됩니다 — 호출자는 저수준 NumPy 버퍼에 강제로 써서는 안 됩니다. object-dtype
-확장 컬럼 안에 중첩된 변경 가능한 Python 객체는 재귀 복사되지 않고 전략 소유로
-남습니다.
-analyzed 컬럼 이름은 유일한 정확 문자열이어야 합니다. 명시적 point-in-time
-읽기는 구간 종료가 컷오프 이하인 봉만 포함하며, 그것을 소비하는 생애주기는
-`backtest-engine.md`에 정의돼 있습니다. `EntryTargetContext`는 엔진 소유입니다 —
-백테스트 루프는 자기 현재 raw 캔들에서, 라이브 엔진은 자기 raw 현재 캔들
-소스에서 그것을 만듭니다. `DataProvider`는 현재 캔들 raw 필드를 **의도적으로**
-노출하지 않으므로, 전략이 context를 우회해 고가·저가·종가를 읽을 수 없습니다.
-예전의 위치 인자 `current_rate` target 콜백 시그니처에는 호환 어댑터가
-없습니다 — 라이브 틱과 백테스트 시가의 의미가 다르기 때문입니다.
+**신호 콜백 3개**는 기존 `pandas.DataFrame → pandas.DataFrame` 형식을 유지합니다. 기존 전략은 기본 클래스의 import를 Ohlryn으로 바꾸세요.
+
+| 항목 | 규칙 |
+| --- | --- |
+| 입력 | 분석마다 Copy-on-Write 프레임 하나를 순서대로 넘깁니다. 스케줄별 프레임은 다르지만 변경 전 버퍼는 공유합니다. |
+| 변경 가능 | 지표와 불리언 신호를 중복 없는 문자열 열로 추가합니다. 같은 프레임이나 새 DataFrame을 반환하면 됩니다. 깊은 복사는 필요 없습니다. |
+| 변경 금지 | 인덱스, 행 순서, `date`, OHLCV, 표준 자료형. UTC `date`는 중복 없이 오름차순인 UTC `DatetimeIndex`와 같습니다. `CandleFrame`은 `open_time`을 유지합니다. |
+
+`DataProvider`는 원본·분석 결과를 pandas 쓰기 시 분리되는 스냅샷으로 제공합니다. NumPy 버퍼에 직접 쓰지 마세요. object 열 안의 가변 객체는 복사되지 않으며 전략이 관리합니다. 특정 시점 조회에는 그때까지 닫힌 봉만 들어갑니다(`backtest-engine.md`).
+
+**진입 목표 콜백**은 `EntryTargetContext(time, pair, market_price, candle_open)`와 `tag`를 받습니다. 엔진은 체결 가능한 가격과 현재 봉의 시가만 제공합니다. `DataProvider`에서도 현재 봉의 고가·저가·종가는 볼 수 없습니다. 기존 `current_rate` 위치 인자는 지원하지 않습니다.
 
 이미 canonical 전략 DataFrame을 가진 Python 소스 어댑터는 그 raw 프레임을
 `StrategyDataView.publish_raw`로 직접 publish할 수 있습니다. DataFrame →
@@ -194,14 +187,18 @@ Copy-on-Write 격리 계약을 약화시키지 않습니다.
 `get_grid_entries_cache`는 기준선에서 사용자 override가 아니라 상속된 헬퍼이며,
 Ohlryn은 그 캐시 헬퍼 계약을 유지합니다. 기준선의 filter 콜백은 유지하지
 않습니다 — 그 뒤의 builder/filter 결합을 **의도적으로** 복제하지 않기
-때문입니다. 비어 있지 않은 legacy filter 요청은 미지원이라 무시되는 대신
+때문입니다.
+
+비어 있지 않은 legacy filter 요청은 미지원이라 무시되는 대신
 실패하며, 그 콜백을 여전히 정의하는 전략도 마찬가지입니다. 아무것도 그것을
 호출하지 않으므로, 정의만 해두면 그 코드는 틀린 게 아니라 **도달 불가능한 채로**
 남게 됩니다. 필터링하는 전략은 이미 소유한 시그널 콜백 안에서 그렇게 합니다.
 
 기준선에는 Python `bot_end` override가 넷 있지만, 그 Python `IStrategy`는 그
 메서드를 선언하지 않았고 감사된 어떤 기준선 Python 호출 지점도 그것을 호출하지
-않았습니다. Ohlryn은 소스 호환을 위해 Python 무동작을 선언합니다. 공개 엔진은
+않았습니다. Ohlryn은 소스 호환을 위해 Python 무동작을 선언합니다.
+
+공개 엔진은
 `bot_start`를 정확히 한 번 호출하고 `bot_end`는 호출하지 않으므로,
 `strategy.callback.lifecycle`은 그 단서와 함께 `supported`입니다. private Rust
 동작이나 더 넓은 런타임은 이 좁은 생애주기 계약이 함의하지 않습니다.
@@ -247,38 +244,27 @@ canonical `ohlryn.models.trade` 모듈은 콜백 주석과 반환에 쓰이는 �
   아닙니다. 라이브는 최근 잔고·계좌 손익 관측을, 백테스트는 모든 보유의 현재
   mark를 사용합니다. 계좌 손익이나 필수 mark가 없으면 명시적으로 실패합니다.
 
-  **호환성 변경:** 종전 True는 자기 전략의 손익만 weight 없이 더했습니다.
-  기존 옵션 사용자(예: sizing·resize)는 이제 다른 소유자의 손익에도 반응합니다.
-  default/False는 기존 실현 자본을 유지합니다. 별도 공개 자산 API는 추가하지 않습니다.
-- native 포트폴리오는 기존 bool 옵션을
-  `strategy_params: {"capital_basis": "realized"}` 또는
-  `strategy_params: {"capital_basis": "account_equity"}`로 선택합니다.
-  `PortfolioStrategy` 기본값은 `account_equity`이며, 하위 전략이 선언한
-  `realized` 기본값은 유지합니다. 구형 포트폴리오 클래스는 설정을 받으려면
-  `capital_basis`를 선언해야 합니다. 일반 callback은 기존 bool을 명시적으로
-  선택하며 `get_capital()`의 실현잔고 기본값은 바뀌지 않습니다. 다른 값은
-  검증에서 실패합니다. 선택은 고정 예산과 함께 저장하므로 변경 시 새 target/사이클이
-  필요하며 기존 목표를 자동으로 다시 채우지 않습니다.
-- `TradeExecutor.get_capital`은 같은 `include_unrealized` 옵션을 지원하고
-  `IStrategy`가 전략 id를 전달합니다. 기존 `get_equity` 진단은 자기 포지션
-  평가를 유지합니다. `has_position`, 그리고 weight 전 계좌 실현잔고인
-  `current_capital`도 유지합니다. 전략은 `current_capital` 직접 읽기나
-  `executor.get_trades` 대신 `get_capital`을 사용해야 합니다.
-- `DataProvider`는 방어적 OHLCV·analyzed DataFrame과, 자족적이고 불변인
-  point-in-time 최신 봉 매핑을 노출합니다. `OpenInterestProvider`·
-  `TakerVolumeProvider`·`FundingRateProvider`는 별도의 선택적 capability입니다.
-  앞의 둘은 런이 그것을 진술한 곳에서 제공되며, 읽는 전략의 timeframe이 아니라
-  **각 시리즈 자신의 timeframe**으로 한정됩니다 — [market data
-  계약](market-data.md)을 보세요. 공개 변경 가능 `dataframes` 저장소와
-  `start_date`/`end_date` 생애주기 필드는 최소 프로토콜의 일부가 아닙니다.
-  엔진에서 시장 읽기는 `bot_start` 동안 비어 있고, 캔들 이벤트마다 현재 prefix까지만
-  전진합니다.
-- `Repository`는 키/값 상태와 거래 이력을 노출합니다. 실행 가능한 거래 이력
-  의존성이며, 구체 executor와 교체 가능하지 않습니다.
+**호환성 변경** — `include_unrealized=True`는 이제 다른 소유자의 손익도 반영합니다. 이전에는 해당 전략의 손익만 가중치 없이 더했습니다. 기본값인 `False`는 실현 자본 기준입니다.
+
+| 대상 | 사용법 |
+| --- | --- |
+| 일반 전략 | `get_capital()`로 조회합니다. `IStrategy`가 전략 ID를 전달하고 `TradeExecutor.get_capital`도 같은 옵션을 받습니다. |
+| 포트폴리오 | `strategy_params`의 `capital_basis`는 `realized` 또는 `account_equity`입니다. `PortfolioStrategy` 기본값은 `account_equity`이며 하위 클래스의 `realized` 선언은 유지합니다. |
+| 진단 | `get_equity`는 자체 포지션을 평가하고 `current_capital`은 가중치 적용 전 계좌 실현잔고를 표시합니다. |
+
+구형 포트폴리오는 `capital_basis`를 선언해야 합니다. 선택은 예산과 함께 고정되므로 바꾸면 새 목표·주기가 필요합니다. 기존 목표를 자동으로 채우지 않습니다.
+
+**데이터와 상태**
+
+- `DataProvider`는 격리된 OHLCV·분석 프레임과 불변 최신 봉을 제공합니다. `bot_start`에서는 비어 있고 이후 현재 봉까지만 보입니다. 변경 가능한 `dataframes`와 `start_date`·`end_date`는 최소 계약에서 제외합니다.
+- `OpenInterestProvider`, `TakerVolumeProvider`, `FundingRateProvider`는 선택 사항입니다. 앞의 두 시리즈는 선언된 경우 [각 시리즈의 주기](market-data.md)를 따릅니다.
+- `Repository`는 키·값 상태와 거래 이력을 제공하며 주문 실행기를 대신할 수 없습니다.
 
 이 프로토콜들은 전략 소스가 **무엇을 요청할 수 있는지**를 서술합니다. 엔진은
 다중 전략·종목 cross/isolated 실행에 market read, 인메모리 repository,
-계좌 기반 executor를 주입합니다. 이 backtest service는 시뮬레이션 scope이며
+계좌 기반 executor를 주입합니다.
+
+이 backtest service는 시뮬레이션 scope이며
 live transport나 durable deployment store가 아닙니다. 리스크 정책은 여기에
 없습니다. 엔진은 계좌 단위 리스크 상태에 따라 전략의 노출을 줄이거나 닫지
 않습니다. 그 리스크를 관리하는 프로세스는 엔진 밖에서 돌며 운영자 명령 API로
@@ -298,14 +284,20 @@ live transport나 durable deployment store가 아닙니다. 리스크 정책은 
 capability ID는 오류입니다. `capabilities_for_strategy_type`은 필수 시그널 그룹,
 선택적 콜백 override, adjustment/ranking 속성, 명시적 `required_capabilities`,
 그리고 계약이 **퇴역시킨 이름**을 감지합니다 — `apply_filters`가 그 이유로
-예약돼 있으며, 전략이 그것을 선언했든 상속했든 마찬가지입니다. 퇴역한
+예약돼 있으며, 전략이 그것을 선언했든 상속했든 마찬가지입니다.
+
+퇴역한
 **선언**은 capability가 아니라 이름으로 거부합니다. `warmup_bars`와 checkpoint hook은 값이 이제 어디에
 있는지 알려 주는 `RetiredDeclarationError`(`UnavailableCapabilityError`의 하위
-타입)를 냅니다. 이어서
+타입)를 냅니다.
+
+이어서
 `preflight_strategy`가 클래스 또는 초기화된 인스턴스를 받아 사용 불가능한 그룹을
 실행 전에 거부합니다. 엔진은 생성자 주입 이후, 첫 콜백 이전에 인스턴스
 preflight를 돌려야 합니다 — 비어 있지 않은 legacy `filters`는 인스턴스만이
-노출하기 때문입니다. 이벤트 기반 엔진은 자기가 만드는 모든 전략에 대해 그렇게
+노출하기 때문입니다.
+
+이벤트 기반 엔진은 자기가 만드는 모든 전략에 대해 그렇게
 하므로, manifest가 supported로 표시하지 않은 capability를 필요로 하는 전략은 그
 동작 일부가 빠진 채 실행되는 대신 **런이 캔들 하나를 걷기도 전에** 거부됩니다.
 그 엔진은 필수 시그널 그룹, `bot_start`, 그리고 선택적 entry-control·risk-exit·
@@ -315,12 +307,16 @@ adjustment·grid·ranking·order 콜백을 실행합니다. filter 그룹은 미
 라이브 전략 driver(`live.strategy_driver`)는 닫힌 캔들 위에서 같은 계약을
 실행합니다. 전략이 `live.entry_lead_seconds`를 밝히면 마감까지 그 초 이내로
 남은 형성 중 캔들도 닫힌 것처럼 읽어 실행합니다. 위 표의 모든 콜백과 함께 `can_short`·`exit_profit_only`·
-`max_open_trades`·`position_adjustment_enable`·선언된 레버리지를 읽습니다. 같은
+`max_open_trades`·`position_adjustment_enable`·선언된 레버리지를 읽습니다.
+
+같은
 인스턴스 preflight를 적용합니다. inline `parameter_schedule`과 전략의
 `param_schedule`을 모두 지원하며, live는 현재 구간을 적용하고 범위가 끝난 뒤
 마지막 구간을 유지합니다. scheduled key는 전략 parameter contract를 만족해야
 하며, venue leverage는 첫 판단 전에 설정하므로 live의 `custom_leverage`
-schedule은 거부합니다. manifest도 같은 콜백 목록을 진술합니다. 두 runtime은
+schedule은 거부합니다. manifest도 같은 콜백 목록을 진술합니다.
+
+두 runtime은
 `ohlryn.strategy.analyze_signals`를 공유합니다. backtest는 전체 실행 frame에서
 causal column을 준비하고 live는 닫힌 prefix를 분석하며, 진입 lead 구간에서는
 형성 중 캔들까지 포함합니다. backtest는
@@ -333,7 +329,9 @@ cash/cross/isolated margin의 다중 전략·종목 backtest, 공개
 사용하는 public WFA windows/search가 포함됩니다. event-driven backtest는
 난수를 소비하지 않고 seed를 기록하지 않습니다.
 neighbor selection·legacy migration adapter·production strategy catalog·Rust
-전략 가속은 private extension입니다. 모드별 한계는 [백테스트 엔진](backtest-engine.md),
+전략 가속은 private extension입니다.
+
+모드별 한계는 [백테스트 엔진](backtest-engine.md),
 [Walk-forward search](wfa-search.md), [라이브 거래](guide/live-trading.md)를 참조하세요.
 
 전체 포트폴리오를 리밸런싱하는 전략은 [영속 target 계약](portfolio-rebalance.md)을 사용한다.

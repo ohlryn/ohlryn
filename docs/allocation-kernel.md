@@ -13,10 +13,8 @@ integer order intents. The kernel cannot submit an order.
 
 ## Strategy and completed-period context
 
-The complete strategy contract is
-`IAllocationStrategy.compute_weights(context)`. It is structural: an ordinary
-Python class can implement the method without inheriting a framework base class
-or declaring a scorer, recipe, or DSL.
+Implement `IAllocationStrategy.compute_weights(context)` on an ordinary Python class. No base class,
+scorer, recipe or DSL is required.
 
 ```python
 from decimal import Decimal
@@ -87,15 +85,7 @@ public allocation strategy or planner contract.
 
 ## Running one against a live account
 
-`ohlryn live allocation-dry-run --config <document>` is the application that
-fills the outside of this kernel: it reads a KIS account, runs the strategy the
-document names over daily candles, and prints the whole-share orders a rebalance
-would ask for. **It submits nothing**, and the order path is closed by what can
-be *named* rather than by what refuses at runtime — the run holds a
-`KisAllocationClient`, which declares the four venue calls a plan needs, and the
-reader it builds holds the narrower `KisAccountReadClient`. `create_order` is
-not in scope in either, so adding a submission is a type error rather than a
-review question.
+`ohlryn live allocation-dry-run --config <document>` reads a KIS account, runs the strategy on daily bars and prints whole-unit rebalance orders. It **cannot submit an order**. Neither `KisAllocationClient` nor `KisAccountReadClient` exposes `create_order`.
 
 ```jsonc
 {

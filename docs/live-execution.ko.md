@@ -29,13 +29,10 @@ from ohlryn.live import (
 `get_order()`, `orders()`, `pending_orders()`, `pending_pairs()`,
 `has_pending_order()`로 불변 snapshot을 질의합니다.
 
-stateless query/command adapter는 소비자 API를 이 메서드로 번역할 수 있습니다.
-하지만 state를 mirror하거나 두 번째 lifecycle owner가 되어서는 안 됩니다. Ohlryn은
-소비자의 account ID, bot 이름, credential resolver, database, notification vendor,
-deployment environment를 알지 않습니다.
+무상태 어댑터는 조회·명령을 변환할 수 있지만 상태 복제나 수명주기 소유는 하지 않는다. 계좌 ID, 봇 이름, 자격 증명, DB, 알림, 배포는 소비자
+책임이다.
 
-coordinator는 리스크 정책을 갖지 않습니다. 승인된 `OrderIntent`의 크기를 바꾸거나
-스스로 판단해 포지션을 닫지 않습니다.
+coordinator는 승인한 `OrderIntent`의 수량이나 청산 여부를 스스로 변경하지 않는다.
 
 ## 종목 정체성 경계
 
@@ -48,7 +45,9 @@ registry 하나가 계정이나 주문 관측이 애플리케이션으로 들어
 Ohlryn 라이브 설정은
 [CCXT unified contract naming convention](https://docs.ccxt.com/#/README?id=contract-naming-conventions)을
 바탕으로 한 자체 canonical pair 정책을 씁니다. pair 자체가 시장을 말하므로, 그것과
-어긋날 수 있는 두 번째 시장 유형 플래그가 없습니다. 이것은 Ohlryn의 계약이며 다른
+어긋날 수 있는 두 번째 시장 유형 플래그가 없습니다.
+
+이것은 Ohlryn의 계약이며 다른
 트레이딩 프레임워크에 대한 런타임·설정 의존을 뜻하지 않습니다. 함께 제공하는 Binance
 USD-M과 Bybit linear connector는 linear perpetual을 거래하므로 라이브 정책은 그 시장
 정체성만 받습니다. spot, inverse 계약, 만기 선물, 옵션은 이 정책을 넓히기 전에 명시적인
@@ -97,6 +96,7 @@ private 계정 읽기·쓰기 전에 거부하는 보장입니다. registry는 �
 라이브 run에는 주기 tick이 없습니다. 예정 시각이 있는 일은 정확히 그 시각의 타이머이고,
 없는 일은 이벤트로 오며, 모두 직렬 큐 하나(`application/live/schedule.py`)를 지납니다.
 큐는 한 번에 한 작업을 돌리고, 작업이 끝날 때마다 due인 것 중 가장 급한 것을 고릅니다.
+
 위험을 줄이는 것(가격이 닿은 손절, 수렴할 안전 정지, 보호할 체결), 그다음 주문을 정산하는
 것(밀려온 갱신, 기한, 운영자 명령), 그다음 전략 판단, 그다음 부수 기록 순입니다. due인
 작업은 이미 실행 중인 작업 하나까지만 기다립니다. 판단은 작업 **안에서** 동시입니다 —
@@ -148,7 +148,9 @@ restart 후 불확실한 submission을 새 주문을 만들어 내지 않고 복
 모든 intent는 서로 독립인 두 execution fact도 가집니다. `logical_risk`는 해당 전략이
 소유한 포지션에 대한 `INCREASE` 또는 `DECREASE`이고, `reduce_only`는 venue의
 account-level wire flag일 뿐입니다. safety admission, 설정 limit, halt convergence는
-`logical_risk`를 사용합니다. 따라서 one-way primary `OPEN`/`ADD`/`REDUCE`/`CLOSE`는
+`logical_risk`를 사용합니다.
+
+따라서 one-way primary `OPEN`/`ADD`/`REDUCE`/`CLOSE`는
 다른 전략이나 수동 활동이 상쇄한 venue net을 전략 청산이 키우는 경우에도 항상
 `reduce_only=false`인 일반 signed order입니다. 명시적인 account-level protective
 order만 `reduce_only=true`를 씁니다.
@@ -156,7 +158,9 @@ order만 `reduce_only=true`를 씁니다.
 `logical_risk`는 **숏과 매도를 가르는 것**이기도 합니다. `SHORT_SELLING_SUPPORTED
 = False`를 선언한 거래소 — 현금 주식 계좌 — 에서는 `submit()`이 `SELL`이면서
 `INCREASE`인 intent를 `ShortSellingUnsupported`로 거절합니다. 주문이 장부에
-등록되기 전, 거래소를 부르기 전입니다. 계좌가 들고 있는 것을 파는 것은
+등록되기 전, 거래소를 부르기 전입니다.
+
+계좌가 들고 있는 것을 파는 것은
 `DECREASE`라 영향받지 않습니다 — 그런 계좌가 하는 일의 대부분이 그것이고,
 side만 보면 롱 포지션의 모든 청산이 막힙니다. 이 거절은 확정적이므로(보낸 것도
 존재하는 것도 없습니다) 운영자 명령은 `short_selling_unsupported` 사유와 함께
@@ -166,7 +170,9 @@ connector도 같은 방식으로 주문을 거절할 수 있습니다. 주문이
 process를 떠나기 전입니다: 거래소 수량 단위에서 0으로 내림되는 수량, 못 미치는
 최소값, 빠진 가격. Binance와 Bybit은 이 구간의 실패를 어떤 검사였든 모두
 `OrderNotSent`로 내고, 요청받은 일을 할 수 없는 거래소의 `UnsupportedOperation`도
-같은 뜻입니다. `submit()`은 둘 다 `REJECTED`로 닫으므로 그 주문이 맡았던 결정은
+같은 뜻입니다.
+
+`submit()`은 둘 다 `REJECTED`로 닫으므로 그 주문이 맡았던 결정은
 다시 시도할 수 있고, 운영자 명령은 `order_not_sent` 사유와 함께 `rejected`로
 보고합니다. `OrderNotSent`는 `ValueError`이기도 합니다. 이름이 생기기 전 이
 거절들이 그 타입이었습니다.
@@ -175,16 +181,22 @@ process를 떠나기 전입니다: 거래소 수량 단위에서 0으로 내림�
 않았으므로 신호는 여전히 유효하고, strategy driver는 진입을 다시 냅니다. 거절
 1분 뒤, 그다음 2분, 4분처럼 두 배씩 늘려 최대 30분 간격으로, 그 캔들이 결정
 대상인 동안 계속합니다. 다음 캔들이 닫히면 거절된 신호는 대체된 것이므로 다시
-묻지 않습니다. 재시도마다 대체하는 attempt와 지금까지의 거절 횟수에서 파생한
+묻지 않습니다.
+
+재시도마다 대체하는 attempt와 지금까지의 거절 횟수에서 파생한
 자기 id를 쓰므로 같은 label을 두 번 보내지 않습니다. 재시작한 process는 복원한
 order book에서 같은 사슬을 따라가, 다음 재시도를 즉시가 아니라 같은 일정에
 냅니다. 재시도마다 재시작처럼 전략에 다시 물으므로 수량과 가격 수준은 그 시점의
-값입니다. 재시도는 대체하는 주문이 끝났을 시각에 끝납니다. 캔들이 끝날 때까지
+값입니다. 재시도는 대체하는 주문이 끝났을 시각에 끝납니다.
+
+캔들이 끝날 때까지
 걸려 있는 breakout 주문은 캔들 안 어느 시점에 다시 내든 여전히 캔들과 함께
 끝납니다. 무엇이 거절인지는 주문의 lifecycle에서 읽습니다.
 `ExecutionOrderSnapshot.refused_on_submission`, 즉 제출한 호출 자체가 거절한
 주문이며, 거래소 거절·`OrderNotSent`·`UnsupportedOperation`이 모두 여기에
-해당합니다. 유실된 요청(`AmbiguousOrderSubmission`)은 들어갔을 수 있으므로,
+해당합니다.
+
+유실된 요청(`AmbiguousOrderSubmission`)은 들어갔을 수 있으므로,
 coordinator가 나중에 never placed로 닫더라도 다시 내지 않습니다. 청산, 손절,
 조정, grid 레벨, ranking 전략의 진입은 각자의 처리를 그대로 따릅니다. 거래소가
 다시 거절한 재시도는 하나하나가 `runtime.safety.order_command_refusal_threshold`로
@@ -198,7 +210,9 @@ driver가 생성하는 ID는 128-bit digest를 가진 versioned opaque identity�
 decision은 `oh1_`, grid 주문은 private `ohg_` namespace를 사용하므로 grid reconciliation은
 가변 identity segment를 parse하거나 다른 resting limit를 grid로 취급하지 않습니다.
 logical component를 length-framing한 뒤 hash하며, 모든 결과는 영문자·숫자·`_`만 쓰는
-36자로 Binance와 Bybit wire contract를 모두 만족합니다. 해당하는 경우 strategy, raw
+36자로 Binance와 Bybit wire contract를 모두 만족합니다.
+
+해당하는 경우 strategy, raw
 canonical symbol, decision candle과 kind, grid/protective level, placement attempt,
 마지막 durable closed round trip이 입력에 포함됩니다. 마지막 값은 연속 grid cycle을
 구분하며 restart 후에도 같습니다.
@@ -206,7 +220,9 @@ canonical symbol, decision candle과 kind, grid/protective level, placement atte
 driver는 legacy colon ID를 정확한 restart candidate로만 재계산하며, 새 ID를 parse해
 retry·protective ownership을 판정하지 않습니다. connector는 실제로 보낼 typed client
 ID를 request 전에 검증하고 generic `params`가 venue identity field를 덮어쓰지 못하게
-합니다. Binance conditional order는 `clientAlgoId`를 보내고, owned client ID로 ordinary
+합니다.
+
+Binance conditional order는 `clientAlgoId`를 보내고, owned client ID로 ordinary
 lookup에서 algo lookup으로 fallback합니다. 복원한 legacy 주문은 venue order ID가
 있으면 그대로 query·cancel할 수 있습니다. venue가 거절하는 legacy client ID만 남은
 경우 connector는 이를 truncate·alias하거나 replacement order를 만들지 않고 local에서
@@ -239,7 +255,9 @@ fractional remainder는 계속 내립니다. 기존 stop의 계좌 reduce-only �
 
 REST acknowledgement 전에 venue order ID만 가진 update가 오면 30초 동안 checkpoint해
 두었다가 identity를 알게 될 때 replay합니다. 단, 이 coordinator가 같은 pair의 pending
-order를 소유한 동안 들어온 partial 또는 filled 관측만 대상입니다. 소유하지 않은 account
+order를 소유한 동안 들어온 partial 또는 filled 관측만 대상입니다.
+
+소유하지 않은 account
 stream event는 흡수하지 않습니다. terminal identity는 늦은 fill 매칭을 위해 5분간
 유지합니다. connector가 받는 symbol alias는 같은 per-pair lock으로 합쳐집니다.
 
@@ -268,14 +286,19 @@ connector-level transport retry는 별개입니다.
 `ExecutionPolicy.unacknowledged_order_grace`(5분) 동안 일반·조건부 주문장 모두에서
 계속 "그런 주문 없음"으로 답하고, 첫 그런 답으로부터 유예 시간 이상 지난 뒤 잰 그
 종목의 최신 포지션 대조가 원장과 일치하면 `SUBMISSION_REJECTED` 경고와 함께
-`REJECTED`로 닫습니다. 시장가 주문은 호가에 머물 수 없으므로, 거래소가 받았다면 그
+`REJECTED`로 닫습니다.
+
+시장가 주문은 호가에 머물 수 없으므로, 거래소가 받았다면 그
 label 조회에 체결이나 만료로 나옵니다. 아무도 못 본 체결은 원장이 아니라 계좌를
 움직이므로 대조가 불일치로 보고합니다. 체결된 주문을 닫으면 driver가 두 번째 청산을
-보내는데, 그것은 reduce-only가 아니라 반대 포지션을 엽니다. 그래서 일치하는 대조가
+보내는데, 그것은 reduce-only가 아니라 반대 포지션을 엽니다.
+
+그래서 일치하는 대조가
 없으면 주문을 유지하고 경고도 유지합니다.
 유예는 주문 나이가 아니라 이 process가 처음 그 답을 들은 때부터 셉니다. 거래소가
 한 번이라도 보여준 주문은 더는 `SUBMITTING`이 아니므로 이렇게 닫히지 않습니다. 지정가·거치·조건부 주문과 client order ID를 싣지 않는 거래소는
 이렇게 닫지 않습니다.
+
 시작 복구와 주문 스트림 재연결 뒤 감사는 이 모양의 주문을 거래소가 부인해도 실행을 거부하지
 않고 열어 둡니다. 거부하면 그 주문을 닫는 타이머도 멈추므로, 그런 주문을 안고 재시작한
 process는 다시는 시작하지 못합니다. 그 밖의 관리 주문이 조회되지 않으면 여전히 시작을 멈춥니다.
@@ -288,7 +311,9 @@ process는 다시는 시작하지 못합니다. 그 밖의 관리 주문이 조�
 ### Strategy decrease admission
 
 모든 primary logical `DECREASE`는 `(canonical_symbol, strategy_id)`로 keyed된 하나의
-in-memory admission 경계를 지난다. 이 경계는 최신 strategy-owned
+in-memory admission 경계를 지난다.
+
+이 경계는 최신 strategy-owned
 `Trade.current_amount`만 읽고, 이미 pending인 managed decrease의 미체결 잔량을 뺀다.
 venue account net, external residual, manual activity, 다른 strategy ownership을 닫을
 수량으로 adopt하거나 차감하지 않는다. managed protector 충돌이 없는 정상 decrease는
@@ -298,40 +323,46 @@ order 조회 없이 기존 submit transport로 곧바로 간다. primary decreas
 
 run의 venue 최소 기준도 decrease에 적용한다. 실행 뒤 strategy에 남을 수량이 venue
 최소 수량 미만이거나, 남을 금액이 최소 주문 금액의 110% 미만이면 그 잔량까지 함께
-닫는다. 비율 기준은 쓰지 않으므로 큰 보유량의 부분 감소는 부분 감소로 남고, 운영자
+닫는다.
+
+비율 기준은 쓰지 않으므로 큰 보유량의 부분 감소는 부분 감소로 남고, 운영자
 `manual_reduce`도 같은 기준을 따른다. 최소 수량 미만인 decrease는 아예 보내지 않고
 한 번만 보고한다. 보내면 거절되고 driver가 매 판단마다 새 id로 다시 요청하며, 거절
-임계값이 있으면 그것이 봇 전체 halt가 된다. 최소 주문 금액만 못 미치는 decrease는
+임계값이 있으면 그것이 봇 전체 halt가 된다.
+
+최소 주문 금액만 못 미치는 decrease는
 계좌가 닫는 방향으로 그 이상을 들고 있을 때 `reduce_only=true`로 보낸다 — Binance는
 reduce-only 주문에 MIN_NOTIONAL을 적용하지 않고, Bybit은 청산 주문을 최소 주문 금액에서
 면제한다 — 그렇지 않으면 같은 방식으로 보고하며, 운영자 명령은 `below_venue_minimum`을
-받는다. 최소 주문 금액이 선언됐고 주문에 가격이 없을 때만 가격을 읽고, 계좌 포지션은
+받는다.
+
+최소 주문 금액이 선언됐고 주문에 가격이 없을 때만 가격을 읽고, 계좌 포지션은
 reduce-only 판단에서만 읽는다. 그런 뒤 decrease는 venue가 실제로 받을 수량으로
-기록한다(0.001 단위에서 0.013의 절반은 0.0065가 아니라 0.006). 그래서 그 주문에 대한
+기록한다(0.001 단위에서 0.013의 절반은 0.0065가 아니라 0.006).
+
+그래서 그 주문에 대한
 예약분이 보낸 수량과 같다. venue take-profit도 같은 잔량 기준과 같은 수량을 쓰고,
 알림 marker도 그 수량을 공유한다. 백테스트에는
 venue 최소 기준이 없으므로 라이브는 strategy의 마지막 lot 일부를 백테스트보다 일찍
 닫을 수 있다.
 
-signed close가 managed SL/TP와 충돌하면 admission은 deferred intent를 기존 trade-store
-strategy state에 durable하게 기록하고, 같은 strategy·instrument의 managed protector를
-모두 coordinator를 통해 cancel 요청하며, cancel ACK만으로 primary close를 제출하지
-않는다. coordinator가 cumulative fill과 terminal status를 적용하면 ledger projection이
-먼저 끝난다. 그 직후 같은 canonical-symbol admission lock에서 최신 ownership을 다시
-계산해 remainder를 최대 한 번 즉시 제출한다. protector full fill은 0, partial-fill 뒤
-cancel은 최신 remainder, zero-fill cancel은 최신 full ownership이다.
-coordinator delivery outbox에 남은 managed decrease fill도 deferred dependency로
-취급하므로 projection 실패 뒤 terminal status만으로 stale ledger ownership을 해제하지
-않는다. 이후 coordinator tick은 terminal order를 polling하지 않고 그 local durable
-outbox만 재시도한다. 해당 order의 pending fill projection이 모두 ACK되면 기존 changed-order
-결과로 order를 전달해 같은 호출에서 admission이 최신 owned remainder를 재개한다. pending
-outbox가 없는 호출에는 network round trip이나 checkpoint write를 추가하지 않는다.
+청산 주문이 같은 전략·종목의 손절·익절 주문과 충돌하면 청산 요청을 저장하고 보호 주문을 모두 취소 요청합니다. **취소 응답만으로 청산하지 않습니다.**
+
+| 보호 주문 결과 | 원장 반영 후 청산 수량 |
+| --- | --- |
+| 전량 체결 | 0 |
+| 일부 체결 후 취소 | 남은 수량 |
+| 미체결 취소 | 최신 보유량 전체 |
+
+누적 체결과 최종 상태를 반영한 뒤 종목 잠금 안에서 잔량을 다시 계산해 최대 한 번 제출합니다. 반영 실패 시 완료 주문을 다시 조회하지 않고 저장된 미처리 체결만 재시도합니다. 마지막 반영이 확인되면 같은 호출에서 청산을 재개합니다. 대기 건이 없으면 통신이나 체크포인트 쓰기도 없습니다.
 
 private order WebSocket이 즉시 재개 경로다. duplicate·out-of-order update는 admission을
 다시 보기 전에 coordinator cumulative watermark와 ledger의 durable projection
 idempotency를 그대로 거친다. restart 또는 stream gap에서는 durable deferred state가
 지목한 managed decrease dependency만 bounded `get_order` query를 받으며, 정상
-no-conflict 경로에는 새 network round trip이 없다. 이미 checkpoint된 primary client
+no-conflict 경로에는 새 network round trip이 없다.
+
+이미 checkpoint된 primary client
 ID가 stale deferred state보다 우선하므로 recovery가 semantic replacement를 만들지
 않는다.
 
@@ -343,7 +374,9 @@ ID가 stale deferred state보다 우선하므로 recovery가 semantic replacemen
 
 event는 `EventSink.emit()` 전에 checkpoint되고 호출 성공 전까지 pending으로 남습니다.
 sink 실패는 durable order command를 막지 않습니다. recovery나 이후 lifecycle pass가
-같은 `event_id`로 다시 전달합니다. 이는 at-least-once delivery 계약이며 sink-side
+같은 `event_id`로 다시 전달합니다.
+
+이는 at-least-once delivery 계약이며 sink-side
 idempotency가 필요합니다. It is not an exactly-once guarantee across the repository
 and an external database, notification, or other side effect. multi-writer fencing은
 이 계약 밖입니다.
@@ -360,13 +393,17 @@ identity가 없는 fill은 external evidence로 남고 임의 귀속하지 않�
 coordinator는 명시 주문 가격을 우선하고, 가격이 없는 시장가는 주문 결정의
 `OrderIntent.reference_price`를 기준으로 삼습니다. 이를 checkpoint outbox의
 `FILL_APPLIED.reference_price`에 보존하고 `LedgerFedSink`가 nullable
-`Order.reference_price`로 저장합니다. 체결 기록과 cumulative watermark가 같은
+`Order.reference_price`로 저장합니다.
+
+체결 기록과 cumulative watermark가 같은
 SQLite transaction에 들어가므로 중복·재시작·수수료 재저장은 다시 합산하지 않습니다.
 알림은 보호 주문 장부와 별개로 이 저장된 기준을 읽습니다.
 
 기존 `Order.slippage`·`Trade.slippage`는 퍼센트가 아닌 비음수 quote 통화 금액입니다.
 실거래에서는 `|체결가−기준가| × 신규 귀속 체결량 × trade.multiplier`를 기록합니다.
-OPEN은 합계를 초기화하고 ADD/REDUCE/CLOSE는 신규 증분만 더합니다. 초과 청산은
+OPEN은 합계를 초기화하고 ADD/REDUCE/CLOSE는 신규 증분만 더합니다.
+
+초과 청산은
 전략이 실제 소유한 수량만 측정합니다. 체결가에 이미 반영된 영향을 cash·net PnL에서
 다시 차감하지 않으며 기존 백테스트 비용·손익 계산과 checkpoint 상태 digest는
 바꾸지 않습니다. 모델 dict와 백테스트 checkpoint는 미설정 live reference를 생략하고
@@ -381,12 +418,14 @@ OPEN은 합계를 초기화하고 ADD/REDUCE/CLOSE는 신규 증분만 더합니
 Console은 기존 numeric `slippage`를 유지하고 `slippage_availability`와 nullable
 `slippage_pct`를 추가합니다. 주문에는 `reference_price`도 제공합니다. 모든 체결이
 측정됐으면 `available`, 일부만 측정됐으면 `partial`, 없으면 `unavailable`입니다.
+
 완전 측정 전 거래 퍼센트는 null입니다. 기준가·필수 가격 관측이 없거나 유효하지
 않으면 미측정이며, 유효한 기준과 같은 체결은 측정된 0입니다. 화면은 미측정·부분
 합계를 숫자로 인증하지 않고, 주문별 기준과 signed 퍼센트를 표시합니다.
 
 필드 없는 기존 모델 dict·SQLite·pending event는 읽을 수 있습니다. writable local
 store는 nullable 열만 추가하고 read-only legacy 조회는 DB를 변경하지 않습니다.
+
 근거 없는 legacy 0·nonzero와 availability 없는 이전 Console 응답은 미측정으로
 취급하며 과거 backfill은 수행하지 않습니다. 새 event 필드를 담은 checkpoint는
 이 버전 reader가 필요하고, 이전 strict reader로 rollback해 읽을 수는 없습니다.
@@ -403,6 +442,7 @@ Absence from an open-order snapshot is not terminal evidence. `recover()`는 소
 
 거래소는 계좌 actual state의 정본으로 남습니다. ledger는 strategy attribution에만
 정본이며 advisory residual `Q_external = Q_exchange - ΣQ_strategy - Q_manual`을 보고합니다.
+
 `Q_manual`은 운영자가 예약 owner `manual` 아래에 자기 몫으로 둔 수량입니다. residual이
 0이 아니어도 external/manual 주문·포지션을 adopt·cancel·replace·flatten하지 않으며,
 그 사실만으로 판단이나 routing을 halt하지 않습니다.
@@ -411,6 +451,7 @@ Absence from an open-order snapshot is not terminal evidence. `recover()`는 소
 `DEFERRED_RECENT_FILL`, `MISSING`, `DISCOVERED`, `QUANTITY_CHANGED`, `SIDE_CHANGED`를
 반환합니다. fill 후 30초 동안 missing position은 `DEFERRED_RECENT_FILL`입니다.
 호출자가 venue minimum quantity를 넘기면 그보다 작은 dust는 absent로 취급합니다.
+
 일시적이지 않은 mismatch는 모두 persisted `POSITION_RECONCILIATION_REQUIRED` event를
 `INFO` severity로 발행하고 expected/observed direction과 quantity를 담습니다.
 recent-fill deferral은 legacy `WARNING` 가시성을 유지합니다. routing과 rendering은
@@ -420,11 +461,13 @@ recent-fill deferral은 legacy `WARNING` 가시성을 유지합니다. routing�
 ## 거래소 근거
 
 fail-closed cancel과 watermark 규칙은 현재 공식 venue 계약과 일치합니다.
+
 [Binance USD-M New Order](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/New-Order),
 [Bybit V5 Place Order](https://bybit-exchange.github.io/docs/v5/order/create-order),
 [Bybit cancellation](https://bybit-exchange.github.io/docs/v5/order/cancel-order)은
 비동기이며, [Bybit private order stream](https://bybit-exchange.github.io/docs/v5/websocket/private/order)은
 중복 terminal message와 cumulative execution quantity를 명시합니다.
+
 [Binance USD-M cancel response](https://developers.binance.com/docs/derivatives/usds-margined-futures/trade/rest-api/Cancel-Order)는
 누적 `executedQty`와 client order identity를 반환합니다.
 
@@ -472,7 +515,9 @@ connector 설정과 parsing은
 제출은 판단이 끝난 순서대로 한 전략씩 합니다. 주문이 거치는 관문(계정 한도, 같은
 종목 레버리지, 안전 래치, 거절 연속 횟수)은 계정이 들고 있고 이미 요청한 것을
 읽습니다. 그래서 각 전략의 주문은 앞 전략의 주문 뒤에 관문을 지나고, 그 전략의
-체결 보호까지 마친 뒤에 다음 전략의 주문이 들어갑니다. 먼저 판단을 끝낸 전략은
+체결 보호까지 마친 뒤에 다음 전략의 주문이 들어갑니다.
+
+먼저 판단을 끝낸 전략은
 가장 느린 전략을 기다리지 않습니다. 따라서 계정 한도가 거의 찬 경우 어느 전략이
 먼저 들어가는지는 그 마감에 각 전략이 판단한 속도에 달려 있고, 고정 순서로
 전략을 도는 백테스트와 다를 수 있습니다.
@@ -494,7 +539,9 @@ round가 도는 중에 일시정지가 들어오면, 아직 판단을 시작하�
 그 밖에 전략이 판단 중에 읽고 쓰는 것은 자기 것입니다. ledger의 포지션과 왕복
 거래, 주문 장부의 주문, trade store의 기록(store는 한 번에 한 호출씩 씁니다)이 모두
 전략 기준으로 나뉘어 있고, 전략들이 판단하는 동안 전략의 주문은 제출 차례를 통해서만
-거래소에 갑니다. 그 단계 밖에서 나가는 주문은 차례를 거치지 않습니다. tick 사이
+거래소에 갑니다.
+
+그 단계 밖에서 나가는 주문은 차례를 거치지 않습니다. tick 사이
 체결에 거는 손절, 주문이 정리된 뒤 재개되는 청산, 요청 안에서 바로 처리되는 운영자
 주문 명령이 그렇습니다. 이 중 판단 도중에 들어올 수 있는 것은 뒤의
 둘뿐이므로, 포트폴리오 목표 전략의 판단은 함께 판단하기 전과 마찬가지로 이런 주문과
@@ -506,7 +553,9 @@ round가 도는 중에 일시정지가 들어오면, 아직 판단을 시작하�
 시리즈당 파일 하나)을 읽습니다. 일부만 쓰려고 파일 전체를 읽지 않습니다. feather
 파일은 따로 압축된 record batch의 목록입니다(수십만 행짜리 15m 시리즈는 파일당 약
 4개). seed는 마지막 batch부터 거꾸로 열고, 캘린더가 여는 최신 `last`개 봉이 모이면
-멈춥니다. 기간 조회는 open time이 `[start, end)`에 닿는 batch만 엽니다. 읽은
+멈춥니다.
+
+기간 조회는 open time이 `[start, end)`에 닿는 batch만 엽니다. 읽은
 batch만 정규화하고, 읽기 사이에 파일 크기의 프레임을 들고 있지 않습니다. 두 경로는
 읽은 뒤 `pyarrow.default_memory_pool().release_unused()`를 호출해 압축 해제에 빌린
 메모리를 Arrow 풀이 돌려주게 합니다. parquet(주식) 파일과 백테스트 로딩은 그대로입니다.
@@ -544,10 +593,12 @@ Standalone application의 built-in Telegram provider는 실행 outbox와 별도�
 비용은 한 줄에 묶고 추가 진입·부분 청산에는 남은 수량을 표시합니다.
 첫 거래소 체결 이벤트 시각부터 최대 10초 동안 비용과
 보호 근거를 모읍니다. 같은 주문의 추가 체결·조회·재시작은 이 상한을 늦추지 않습니다.
+
 체결을 묶으면 수량·평균 체결가와 첫~마지막 이벤트의 초 단위 KST 범위를 표시합니다.
 현재 polling 간격은 0.5초입니다. 개별 알림 주기는 원장에서 열린 거래와 알림을
 기다리는 거래를 읽고, 그 읽기 동안 체결 전달을 붙잡지 않습니다. 보호 주문 근거는 실행
 코디네이터의 메모리 장부에서 읽으며, 시작 직후 장부 복구 전에는 확인 중으로 남깁니다.
+
 Live runner 밖에서 `TelegramNotifier`를 쓰면 복구를 마친 뒤
 `notifier.observe_orders(coordinator.orders)`로 장부를 직접 연결해야 합니다. 연결하지 않으면
 거래소 보호와 청산 후 주문 정리가 계속 확인 중으로 나가고(봇 보호는 장부 없이 확인합니다),
@@ -563,6 +614,7 @@ Live runner 밖에서 `TelegramNotifier`를 쓰면 복구를 마친 뒤
 빈/불완전 내역은 기존 비용 worker가 재확인하며, 확인된 0과 미확인을 구분합니다.
 한 주문이 여러 알림으로 나뉘면 수수료는 주문 누적값임을 명시합니다. 전체 청산에는
 전체 거래 수수료와 확인된 펀딩을 표시하고, 미수집 펀딩은 미확인으로 남깁니다.
+
 현금 계좌(`MARGIN_SUPPORTED = False`)에는 펀딩이 없으므로 비용 worker가 거래소에 묻지
 않고 빈 펀딩 원장을 확정하며, 알림에도 펀딩 문구가 없습니다.
 기존 `trade.pnl`의 실현 손익과 `pnl_pct`/청산 아이콘 기준은 바꾸지 않습니다.
@@ -598,6 +650,7 @@ venue/원장 불일치 경고는 즉시 유지합니다. 긴급 보호 projectio
 목표 대조와 이후 구성 변경을 구분합니다. 차등 목표 증거금 비중은 전략 배정 자본과
 저장된 공통 스케일을 분모·축소 기준으로 사용하며 dust나 변경 구성을 목표와 정확히
 일치한 비중으로 표시하지 않습니다. built-in runner는 현재 가격을 자동 연결합니다.
+
 별도 notifier 사용자는 `observe_portfolio_prices(market.get_current_price)`로 연결할 수
 있고, 연결하지 않으면 현재 미실현 평가를 미확인으로 남깁니다.
 
@@ -611,10 +664,14 @@ built-in runner는 venue의 결제 통화와 현금 계좌 여부도
 완료 또는 영구 중단된 리밸런싱의 전체 수수료가 확인되면 집계 비용 후속을 최대 1건
 보내며 최신 실현손익·수수료·차감 후 금액을 함께 표시합니다. ACK-only 상태에서
 중단된 주문은 금융 집계를 열어 두며, 아직 체결 행이 없다는 이유로 미종료 주문의
-수수료를 최종 0으로 확정하지 않습니다. 종료 상태·누적 수량은 execution outbox
+수수료를 최종 0으로 확정하지 않습니다.
+
+종료 상태·누적 수량은 execution outbox
 ACK 전에 독립 journal table에 저장해 worker crash·오래된 결과 state write·terminal
 snapshot 만료·재시작에도 보존합니다. 늦은 terminal 체결로 확정 금액이 바뀌면 비용
-확인의 무효화 상태를 중간에 polling하지 않았어도 변경을 감지합니다. 잔여 실행이 있는 일시 실패는 이 최종
+확인의 무효화 상태를 중간에 polling하지 않았어도 변경을 감지합니다.
+
+잔여 실행이 있는 일시 실패는 이 최종
 후속을 소비하지 않습니다. 결과 payload·상태 receipt·target/결과 종류 dispatch claim은
 `telegram-receipts.sqlite3`에 원자적으로 저장하며 실패 뒤 완료는 별도 결과로 허용합니다.
 재시작은 claim된 요약이나 과거 완료 거래를 다시 발송하지 않습니다.

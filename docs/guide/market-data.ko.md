@@ -10,8 +10,7 @@ purpose: "공개 시장 데이터를 받는 데는 계좌 키가 필요 없습�
 
 ## 현재 받을 수 있는 데이터
 
-`ohlryn download`로 다음 거래소의 **캔들 데이터(시가·고가·저가·종가·거래량)**를
-받을 수 있습니다. 공개 데이터를 사용하므로 계좌 키는 필요하지 않습니다.
+`ohlryn download`는 계좌 키 없이 공개 **캔들 데이터(시가·고가·저가·종가·거래량)**를 받습니다.
 
 | 거래소 | 지원 시장 | `--source` |
 | --- | --- | --- |
@@ -47,10 +46,7 @@ python -m pip install -e '.[live,server]'
 ohlryn download --source binance --pair BTC/USDT:USDT --timeframe 1h --start 2024-01-01 --end 2024-04-01 --data ./data
 ```
 
-공개 시장 데이터를 읽으므로 계좌 키는 필요하지 않습니다. 정상적으로 끝나면
-`data/binance/futures/BTC_USDT_USDT-1h-futures.feather`에 캔들이 저장됩니다.
-종료 코드 `0`이면 요청한 구간이 모두 있다는 뜻입니다.
-누락이나 오류를 보고했다면 파일을 사용하기 전에 내용을 확인하세요.
+저장 경로는 `data/binance/futures/BTC_USDT_USDT-1h-futures.feather`입니다. 종료 코드 `0`은 요청 구간이 모두 있다는 뜻입니다. 누락·오류는 파일을 쓰기 전에 확인하세요.
 
 시작 설정은 그 옆 `data/` 폴더를 읽고 `data.exchange`를 `binance`로 설정합니다.
 

@@ -11,11 +11,7 @@ them on the stretch that follows, then slides forward and repeats. Which
 stretches those are is this contract. It names windows; it does not search,
 score or select.
 
-`WalkForwardWindowSpec` states the inputs, `generate_windows` returns the
-windows, and
-[`schemas/shared/v1/walk-forward-windows.schema.json`](https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json)
-is the published document shape. The runtime carries no JSON Schema dependency,
-so the same rules are enforced in code and the two must agree.
+Pass a `WalkForwardWindowSpec` to `generate_windows`. Runtime code enforces the same rules as the [published JSON Schema](https://ohlryn.github.io/ohlryn/schemas/shared/v1/walk-forward-windows.schema.json).
 
 ```jsonc
 {
@@ -70,7 +66,9 @@ than weeks. The plan carries neither now, and a document that still states
 A window near the start of the data reads only the history that exists, so its
 indicators may not be warm for its whole training interval. A grid searching
 several lookbacks then hands the long ones a NaN stretch the short ones do not
-have, and they can lose there for a reason that is not about the market. That
+have, and they can lose there for a reason that is not about the market.
+
+That
 is the data's limit, not the plan's: to give the first window its full history,
 state a `data_start` the store already holds that much history before. The
 research path (`wfa update`) leaves the same choice to its `data_start`.

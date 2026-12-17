@@ -60,10 +60,7 @@ runs/walkthrough/data/costs.parquet
 runs/walkthrough/data/liquidations.parquet
 ```
 
-The artifact keeps the raw records unchanged. Every dataset is a Parquet table,
-one column per record field; `pandas.read_parquet` opens any of them. A
-computed report is not saved inside it: you can calculate a report from those
-records whenever you need one.
+The artifact stores raw records. Open each table with `pandas.read_parquet` or recompute reports from the records.
 
 </details>
 
@@ -155,11 +152,7 @@ A **fingerprint** is a digest that changes when the recorded input changes.
 source changes. `data_fingerprints` tracks candle changes. The `funding:8h`
 series fingerprint tracks changes to recorded funding settlements.
 
-Strategy fingerprints cover the source text. Even a docstring edit changes
-them, though the strategy may behave exactly the same.
-The manifest records neither a seed nor a build version: the loop uses no
-randomness, and this layer does not record release identity. See the
-[run artifact reporting contract](../run-artifact-reporting.md) for the full rules.
+Even a docstring edit can change the strategy fingerprint. The manifest omits the random seed and build version. [Recording rules](../run-artifact-reporting.md)
 
 ## Report definitions {#reports--registered-metric-sets}
 
