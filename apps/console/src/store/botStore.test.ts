@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { BotsResponse } from '../types';
+import type { BotsResponse, GridOrder, Position } from '../types';
 import { setPageVisibility } from '../test/pageVisibility';
 
 const getBots = vi.fn();
@@ -169,6 +169,99 @@ describe('dashboard polling visibility', () => {
     });
 });
 
+describe('account reads', () => {
+    const a = connection('account-a');
+    const b = connection('account-b');
+    const pair = 'BTC/USDT:USDT';
+    const snapshots = new Map<string, ReturnType<typeof pendingSnapshot>>();
+
+    function pendingSnapshot() {
+        return { positions: deferred<Position[]>(), gridOrders: deferred<GridOrder[]>() };
+    }
+
+    function start(conn: typeof a, options?: { fresh: boolean }) {
+        const pending = pendingSnapshot();
+        snapshots.set(conn.id, pending);
+        return { ...pending, done: useBotStore.getState().fetchGlobalData(conn.id, options) };
+    }
+
+    function values(n: number) {
+        const positions: Position[] = [{
+            pair, side: 'LONG', amount: n, entry_price: 100, current_price: 100,
+            unrealized_pnl: 0, unrealized_pnl_pct: 0, leverage: 1, entry_time: '',
+            stop_loss: null, take_profit: null, take_profit_percent: null,
+        }];
+        const gridOrders: GridOrder[] = [{ pair, side: 'LONG', level: 1, amount: n, price: 100, order_id: `order-${n}`, is_active: true }];
+        return { positions, gridOrders };
+    }
+
+    function finish(read: ReturnType<typeof start>, snapshot: ReturnType<typeof values>) {
+        read.positions.resolve(snapshot.positions);
+        read.gridOrders.resolve(snapshot.gridOrders);
+        return read.done;
+    }
+
+    beforeEach(() => {
+        snapshots.clear();
+        useConnectionStore.setState({ connections: [a, b] });
+        useBotStore.setState({ accountData: new Map() });
+        getAllPositions.mockReset().mockImplementation((conn: typeof a) => snapshots.get(conn.id)!.positions.promise);
+        getAllGridOrders.mockReset().mockImplementation((conn: typeof a) => snapshots.get(conn.id)!.gridOrders.promise);
+    });
+
+    it('keeps a late A response separate from the newer B snapshot for the same pair', async () => {
+        const first = start(a);
+        const second = start(b);
+        await finish(second, values(2));
+        await finish(first, values(1));
+
+        const { accountData } = useBotStore.getState();
+        expect(accountData.get(a)).toEqual(values(1));
+        expect(accountData.get(b)).toEqual(values(2));
+    });
+
+    it('publishes positions independently when B grid orders fail and keeps only B’s last successful grid', async () => {
+        await finish(start(a), values(1));
+        const read = start(b);
+        read.positions.resolve(values(2).positions);
+        await read.positions.promise;
+        expect(useBotStore.getState().accountData.get(b)).toEqual({ positions: values(2).positions });
+        read.gridOrders.reject(new Error('grid unavailable'));
+        await read.done;
+        expect(useBotStore.getState().accountData.get(b)).toEqual({ positions: values(2).positions });
+
+        await finish(start(b), values(3));
+        const retry = start(b);
+        retry.positions.resolve(values(4).positions);
+        retry.gridOrders.reject(new Error('grid unavailable'));
+        await retry.done;
+
+        expect(useBotStore.getState().accountData.get(b)).toEqual({ ...values(3), positions: values(4).positions });
+        expect(useBotStore.getState().accountData.get(a)).toEqual(values(1));
+    });
+
+    it('keeps the latest read when a pre-command read for the same connection finishes last', async () => {
+        const first = start(a);
+        const second = start(a, { fresh: true });
+        await finish(second, values(2));
+        await finish(first, values(1));
+
+        expect(useBotStore.getState().accountData.get(a)).toEqual(values(2));
+    });
+
+    it('discards the snapshot and pending read when the same ID is pointed at a different bot', async () => {
+        await finish(start(a), values(1));
+        const pending = start(a);
+        const replacement = { ...a, url: 'http://replacement' };
+        useConnectionStore.setState({ connections: [replacement, b] });
+        expect(useBotStore.getState().accountData.has(a)).toBe(false);
+        await finish(start(replacement), values(3));
+        await finish(pending, values(2));
+
+        expect([...useBotStore.getState().accountData]).toEqual([[replacement, values(3)]]);
+    });
+});
+
 describe('reads after a command', () => {
     beforeEach(() => {
         getBots.mockReset();
@@ -329,6 +422,25 @@ describe('화면을 유지하는 갱신', () => {
         expect(seen[0]).toBeNull();
         expect(useBotStore.getState().selectedBotDetail?.status.config_name).toBe('beta');
         expect(getCandles.mock.calls[0][3]).toBe(0);
+    });
+
+    it('keeps B detail when a command on A finishes after switching to B with the same pair and config', async () => {
+        const other = connection('other');
+        useConnectionStore.setState(state => ({ connections: [...state.connections, other] }));
+        await openScreen('alpha');
+
+        const command = deferred<void>();
+        controlBot.mockReturnValueOnce(command.promise);
+        const closing = useBotStore.getState().closePosition('fast', PAIR, 'alpha');
+        const detailB = detail('alpha', 'from-b');
+        getBotDetail.mockImplementation((conn: { id: string }) =>
+            Promise.resolve(conn.id === other.id ? detailB : detail('alpha', 'from-a')));
+        await useBotStore.getState().selectBot(other.id, PAIR, 'alpha');
+
+        command.resolve();
+        await closing;
+
+        expect(useBotStore.getState().selectedBotDetail).toBe(detailB);
     });
 
     it('다른 전략이 가진 포지션을 close해도 화면이 비지 않고 화면 config 그대로 갱신한다', async () => {

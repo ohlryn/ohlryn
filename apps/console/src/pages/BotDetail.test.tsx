@@ -4,7 +4,8 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, beforeEach, vi } from 'vitest';
 import { MemoryRouter, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import { BotDetail } from './BotDetail';
-import type { BotDetail as BotDetailType, Position, RiskReferenceTrade, RiskStatus, TradeHistory } from '../types';
+import type { BotDetail as BotDetailType, GridOrder, Position, RiskReferenceTrade, RiskStatus, TradeHistory } from '../types';
+import type { BotConnection } from '../store/connectionStore';
 import { commandKey, type CommandStates } from '../utils/commands';
 
 type PollingCall = {
@@ -48,13 +49,13 @@ const mockStore = vi.hoisted(() => ({
     liftEntryBlock: vi.fn(),
 }));
 
+const connections = vi.hoisted(() => [
+    { id: 'conn-1', name: 'Live Bot', url: 'http://localhost:8000' },
+    { id: 'conn-2', name: 'Paper Bot', url: 'http://localhost:8001' },
+]);
+
 vi.mock('../store/connectionStore', () => {
-    const state = {
-        connections: [
-            { id: 'conn-1', name: 'Live Bot', url: 'http://localhost:8000' },
-            { id: 'conn-2', name: 'Paper Bot', url: 'http://localhost:8001' },
-        ],
-    };
+    const state = { connections };
     return {
         useConnectionStore: (selector?: (value: typeof state) => unknown) =>
             selector ? selector(state) : state,
@@ -208,15 +209,15 @@ const botStoreState = {
         },
     ],
     selectedBotDetail: selectedBotDetail as BotDetailType | null,
+    selectedBotConnectionId: 'conn-1',
     selectedBotCandles: [
         { time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 },
     ],
     connectionStatuses: {},
     streamStatuses: {},
-    globalPositions: [] as Position[],
+    accountData: new Map<BotConnection, { positions?: Position[]; gridOrders?: GridOrder[] }>(),
     globalTrades: [btcTrade, ethTrade],
     globalTradesConnectionId: 'conn-1' as string | null,
-    globalGridOrders: [],
     fetchBots: mockStore.fetchBots,
     fetchGlobalData: mockStore.fetchGlobalData,
     fetchGlobalTrades: mockStore.fetchGlobalTrades,
@@ -240,6 +241,10 @@ const botStoreState = {
     commands: {} as CommandStates,
 };
 
+function setPositions(positions: Position[]) {
+    botStoreState.accountData.set(connections[0], { positions });
+}
+
 const ConfigSwitcher = () => {
     const navigate = useNavigate();
     return (
@@ -252,6 +257,9 @@ const ConfigSwitcher = () => {
             </button>
             <button type="button" onClick={() => navigate('/bot/conn-1/ETH%2FUSDT%3AUSDT?config=btc_breakout')}>
                 Switch pair
+            </button>
+            <button type="button" onClick={() => navigate('/bot/conn-2/BTC%2FUSDT%3AUSDT?config=btc_breakout')}>
+                Switch connection
             </button>
         </>
     );
@@ -278,7 +286,8 @@ describe('BotDetail trade history', () => {
         openingWindow.bars = 2;
         botStoreState.selectedBotCandles = [{ time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 }];
         botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
-        botStoreState.globalPositions = [];
+        botStoreState.accountData.clear();
+        botStoreState.selectedBotConnectionId = 'conn-1';
         botStoreState.globalTrades = [btcTrade, ethTrade];
         botStoreState.globalTradesConnectionId = 'conn-1';
         botStoreState.selectedBotDetail = selectedBotDetail;
@@ -425,7 +434,7 @@ describe('BotDetail trade history', () => {
         expect(screen.getByText('BTC/USDT:USDT')).toBeInTheDocument();
     });
 
-    it('A→B 전환 중에는 사이드바 DOM이 유지되고 A의 명령 버튼이 사라졌다가 B의 상세가 오면 되돌아온다', () => {
+    it('A→B 전환 중에는 사이드바 DOM이 유지되고 A의 명령 버튼이 사라졌다가 B의 상세가 오면 되돌아온다', async () => {
         const detailWithOrder: BotDetailType = {
             ...selectedBotDetail,
             active_orders: [{
@@ -440,10 +449,8 @@ describe('BotDetail trade history', () => {
         expect(screen.getByRole('button', { name: /Stop/ })).toBeInTheDocument();
         expect(screen.getByRole('button', { name: 'Cancel All' })).toBeInTheDocument();
 
-        // A different selection: the store clears selectedBotDetail (botStore.ts selectBot).
-        botStoreState.selectedBotDetail = null;
-        botStoreState.isLoading = true;
-        view.rerenderRoute();
+        // The route changes before the store clears or replaces A's detail.
+        await userEvent.click(screen.getByRole('button', { name: 'Switch connection' }));
 
         // Same sidebar DOM node -- not unmounted/remounted.
         expect(screen.getByRole('heading', { name: 'Bots' })).toBe(sidebarHeading);
@@ -452,6 +459,7 @@ describe('BotDetail trade history', () => {
         expect(screen.queryByRole('button', { name: 'Cancel All' })).not.toBeInTheDocument();
 
         // B's detail arrives.
+        botStoreState.selectedBotConnectionId = 'conn-2';
         botStoreState.selectedBotDetail = detailWithOrder;
         botStoreState.isLoading = false;
         view.rerenderRoute();
@@ -461,17 +469,47 @@ describe('BotDetail trade history', () => {
         expect(screen.getByRole('button', { name: 'Cancel All' })).toBeInTheDocument();
     });
 
+    it('shows only the routed account after switching to the same pair on another connection', async () => {
+        const position: Position = {
+            pair: 'BTC/USDT:USDT', strategy_id: 'btc_breakout', side: 'LONG', amount: 1,
+            entry_price: 100, current_price: 101, unrealized_pnl: 1, unrealized_pnl_pct: 1,
+            leverage: 1, entry_time: '', stop_loss: null, take_profit: null, take_profit_percent: null,
+        };
+        botStoreState.accountData.set(connections[0], {
+            positions: [position],
+            gridOrders: [{ pair: position.pair, side: 'LONG', level: 1, price: 100, amount: 1, order_id: 'grid-a', is_active: true }],
+        });
+
+        const view = renderBotDetail();
+        expect(screen.getByRole('button', { name: /Open Positions\s+1/ })).toBeInTheDocument();
+        await userEvent.click(screen.getByRole('button', { name: /Active Grid Orders/ }));
+        expect(screen.getByText('grid-a')).toBeInTheDocument();
+
+        await userEvent.click(screen.getByRole('button', { name: 'Switch connection' }));
+        expect(screen.getByRole('button', { name: 'Open Positions' })).toBeInTheDocument();
+        expect(screen.queryByText('grid-a')).not.toBeInTheDocument();
+
+        // B's positions succeeded and its grid is still unavailable.
+        botStoreState.selectedBotConnectionId = 'conn-2';
+        botStoreState.accountData.set(connections[1], {
+            positions: [{ ...position, amount: 2 }, { ...position, strategy_id: 'second', amount: 3 }],
+        });
+        view.rerenderRoute();
+        expect(screen.getByRole('button', { name: /Open Positions\s+2/ })).toBeInTheDocument();
+        expect(screen.queryByText('grid-a')).not.toBeInTheDocument();
+    });
+
     it('전환 중에는 해당 pair에 포지션이 있어도 수동 주문 패널이 진입 모드로 조작되지 않는다', () => {
         // selectedGlobalPosition is looked up by selectedBotDetail.status.pair, which
         // is unavailable while selectedBotDetail is null -- without this guard the
         // panel would draw "no position" (entry mode, LONG/SHORT both armed) even
         // though this pair holds a real position.
-        botStoreState.globalPositions = [{
+        setPositions([{
             pair: 'BTC/USDT:USDT', strategy_id: 'btc_breakout', side: 'LONG',
             amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
             unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
             stop_loss: null, take_profit: null, take_profit_percent: null,
-        }];
+        }]);
         botStoreState.selectedBotDetail = null;
         botStoreState.isLoading = true;
         renderBotDetail();
@@ -494,12 +532,12 @@ describe('BotDetail trade history', () => {
     });
 
     it('포지션 close 진행과 수동 주문 실패를 해당 위치에 보인다', () => {
-        botStoreState.globalPositions = [{
+        setPositions([{
             pair: 'ETH/USDT:USDT', strategy_id: 'eth_breakout', side: 'LONG',
             amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
             unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
             stop_loss: null, take_profit: null, take_profit_percent: null,
-        }];
+        }]);
         botStoreState.commands = {
             [commandKey.closePosition('ETH/USDT:USDT', 'eth_breakout')]: { status: 'pending' },
             [commandKey.manual]: { status: 'failed', message: 'insufficient margin' },
@@ -536,12 +574,12 @@ describe('BotDetail trade history', () => {
         const view = renderBotDetail();
         await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalledTimes(1));
 
-        botStoreState.globalPositions = [{
+        setPositions([{
             pair: 'ETH/USDT:USDT', strategy_id: 'eth_breakout', side: 'LONG',
             amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
             unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
             stop_loss: null, take_profit: null, take_profit_percent: null,
-        }];
+        }]);
         view.rerenderRoute();
         await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 
@@ -857,12 +895,12 @@ describe('BotDetail trade history', () => {
             botStoreState.selectedBotCandles = [olderBar(800), ...botStoreState.selectedBotCandles];
             mockStore.getTrades.mockClear();
             // A position count change (for this pair) re-triggers fetchSelectedTrades.
-            botStoreState.globalPositions = [{
+            setPositions([{
                 pair: 'BTC/USDT:USDT', strategy_id: 'btc_breakout', side: 'LONG',
                 amount: 1, entry_price: 100, current_price: 101, unrealized_pnl: 1,
                 unrealized_pnl_pct: 1, leverage: 1, entry_time: '2026-06-20T00:00:00Z',
                 stop_loss: null, take_profit: null, take_profit_percent: null,
-            }];
+            }]);
             view.rerenderRoute();
 
             await waitFor(() => expect(mockStore.getTrades).toHaveBeenCalled());
@@ -995,7 +1033,8 @@ describe('BotDetail operator controls', () => {
         openingWindow.bars = 2;
         botStoreState.selectedBotCandles = [{ time: 1, open: 100, high: 110, low: 90, close: 105, volume: 10 }];
         botStoreState.bots = [{ ...selectedBotDetail.status, connectionId: 'conn-1', connectionName: 'Live Bot' }];
-        botStoreState.globalPositions = [];
+        botStoreState.accountData.clear();
+        botStoreState.selectedBotConnectionId = 'conn-1';
         botStoreState.selectedBotDetail = selectedBotDetail;
         botStoreState.commands = {};
         mockStore.getBalance.mockResolvedValue(null);
