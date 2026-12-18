@@ -26,7 +26,7 @@ import { CommandFailure } from '../components/CommandFailure';
 import { commandKey, failureOf, isPending } from '../utils/commands';
 import { usePolling } from '../hooks/usePolling';
 import { blockEntries, getBalance, getEntryBlocks, getManualQuote, getRiskStatus, getRiskStatusByConfig, getTrades, INITIAL_CANDLE_LIMIT, liftEntryBlock, type EntryBlockInput } from '../services/api';
-import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade, EntryBlock } from '../types';
+import type { TradeHistory, AccountBalance, RiskStatus, RiskReferenceTrade, EntryBlock, Candle, Position, GridOrder } from '../types';
 import { getErrorMessage } from '../utils/errors';
 import { pricePrecisionOf } from '../utils/candles';
 import { ChartLegend } from '../components/charts/ChartLegend';
@@ -50,6 +50,9 @@ const TRADES_PERIOD_LIMIT = 2000;
 // two and a half times the drag for a third more wait. The server caps a
 // period at 5,000.
 const HISTORY_PAGE_BARS = 2500;
+const EMPTY_POSITIONS: Position[] = [];
+const EMPTY_GRID_ORDERS: GridOrder[] = [];
+const EMPTY_CANDLES: Candle[] = [];
 
 const botKey = (bot: { pair: string; config_name: string }) => `${bot.pair}::${bot.config_name}`;
 
@@ -77,13 +80,21 @@ export const BotDetail = () => {
     const navigate = useNavigate();
     const {
         bots, fetchBots,
-        selectedBotDetail, selectedBotCandles, connectionStatuses, streamStatuses: allStreamStatuses,
-        globalPositions, globalTrades, globalTradesConnectionId, globalGridOrders, fetchGlobalData, fetchGlobalTrades,
+        selectedBotDetail: loadedDetail, selectedBotCandles: loadedCandles, selectedBotConnectionId,
+        connectionStatuses, streamStatuses: allStreamStatuses,
+        accountData, globalTrades, globalTradesConnectionId, fetchGlobalData, fetchGlobalTrades,
         selectBot, refreshBot, cancelInflight, fetchOlderCandles,
         startBot, stopBot, closePosition, cancelPairOrders, cancelOrder, cancelGridOrders, closeAllPositions,
         manualEntry, manualAdd, manualReduce,
         error, clearError, isLoading, commands
     } = useBotStore();
+
+    const connection = useConnectionStore(state => state.connections.find(c => c.id === connectionId));
+    const account = connection && accountData.get(connection);
+    const globalPositions = account?.positions ?? EMPTY_POSITIONS;
+    const globalGridOrders = account?.gridOrders ?? EMPTY_GRID_ORDERS;
+    const selectedBotDetail = selectedBotConnectionId === connectionId ? loadedDetail : null;
+    const selectedBotCandles = selectedBotConnectionId === connectionId ? loadedCandles : EMPTY_CANDLES;
 
     const connStatus = connectionId ? connectionStatuses[connectionId] : undefined;
     const isDisconnected = connStatus?.status === 'error';
@@ -159,15 +170,15 @@ export const BotDetail = () => {
     }, [connectionId, pair, selectedConfig, selectBot, cancelInflight]);
 
     useEffect(() => {
-        if (!connectionId) return;
+        if (!connection) return;
         let current = true;
         const timer = setTimeout(() => {
-            void fetchGlobalData(connectionId).finally(() => {
-                if (current) setPositionsLoaded(connectionId);
+            void fetchGlobalData(connection.id).finally(() => {
+                if (current) setPositionsLoaded(connection.id);
             });
         }, 0);
         return () => { current = false; clearTimeout(timer); };
-    }, [connectionId, fetchGlobalData]);
+    }, [connection, fetchGlobalData]);
 
     useEffect(() => {
         if (connectionId && activeTab === 'history') {
@@ -176,8 +187,6 @@ export const BotDetail = () => {
     }, [connectionId, activeTab, tradesLimit, fetchGlobalTrades]);
 
     // Real-time price from exchange WebSocket
-    const connections = useConnectionStore(state => state.connections);
-    const connection = useMemo(() => connections.find(c => c.id === connectionId), [connections, connectionId]);
     const wsExchange = selectedBotDetail?.status.exchange;
     const wsTimeframe = selectedBotDetail?.status.timeframe;
     const useBrowserPriceStream = wsExchange === 'kis' || wsExchange === 'binance' || wsExchange === 'bybit';
