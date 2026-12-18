@@ -216,8 +216,8 @@ describe('account reads', () => {
         await finish(first, values(1));
 
         const { accountData } = useBotStore.getState();
-        expect(accountData.get(a)).toEqual(values(1));
-        expect(accountData.get(b)).toEqual(values(2));
+        expect(accountData.get(a)).toMatchObject(values(1));
+        expect(accountData.get(b)).toMatchObject(values(2));
     });
 
     it('publishes positions independently when B grid orders fail and keeps only B’s last successful grid', async () => {
@@ -225,19 +225,29 @@ describe('account reads', () => {
         const read = start(b);
         read.positions.resolve(values(2).positions);
         await read.positions.promise;
-        expect(useBotStore.getState().accountData.get(b)).toEqual({ positions: values(2).positions });
+        expect(useBotStore.getState().accountData.get(b)).toMatchObject({
+            positions: values(2).positions, queries: { gridOrders: { pending: true } },
+        });
         read.gridOrders.reject(new Error('grid unavailable'));
         await read.done;
-        expect(useBotStore.getState().accountData.get(b)).toEqual({ positions: values(2).positions });
+        expect(useBotStore.getState().accountData.get(b)).toMatchObject({
+            positions: values(2).positions, queries: { gridOrders: { pending: false, error: 'grid unavailable' } },
+        });
+        expect(useBotStore.getState().accountData.get(b)?.gridOrders).toBeUndefined();
 
         await finish(start(b), values(3));
+        const lastSuccess = useBotStore.getState().accountData.get(b)?.queries?.gridOrders?.lastSuccess;
+        expect(lastSuccess).toBeDefined();
         const retry = start(b);
         retry.positions.resolve(values(4).positions);
         retry.gridOrders.reject(new Error('grid unavailable'));
         await retry.done;
 
-        expect(useBotStore.getState().accountData.get(b)).toEqual({ ...values(3), positions: values(4).positions });
-        expect(useBotStore.getState().accountData.get(a)).toEqual(values(1));
+        expect(useBotStore.getState().accountData.get(b)).toMatchObject({
+            ...values(3), positions: values(4).positions,
+            queries: { gridOrders: { error: 'grid unavailable', lastSuccess } },
+        });
+        expect(useBotStore.getState().accountData.get(a)).toMatchObject(values(1));
     });
 
     it('keeps the latest read when a pre-command read for the same connection finishes last', async () => {
@@ -246,7 +256,7 @@ describe('account reads', () => {
         await finish(second, values(2));
         await finish(first, values(1));
 
-        expect(useBotStore.getState().accountData.get(a)).toEqual(values(2));
+        expect(useBotStore.getState().accountData.get(a)).toMatchObject(values(2));
     });
 
     it('discards the snapshot and pending read when the same ID is pointed at a different bot', async () => {
@@ -258,7 +268,7 @@ describe('account reads', () => {
         await finish(start(replacement), values(3));
         await finish(pending, values(2));
 
-        expect([...useBotStore.getState().accountData]).toEqual([[replacement, values(3)]]);
+        expect([...useBotStore.getState().accountData]).toMatchObject([[replacement, values(3)]]);
     });
 });
 
@@ -298,7 +308,7 @@ describe('selectBot', () => {
         getBotDetail.mockReset();
         getCandles.mockReset();
         useConnectionStore.setState({ connections: [connection('fast')] });
-        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, error: null });
+        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false });
     });
 
     it('shows the selected bot as soon as detail arrives while candles are still loading', async () => {
@@ -342,18 +352,30 @@ describe('selectBot', () => {
         await selected;
     });
 
-    it('ignores a late detail response when the candle request has failed', async () => {
+    it('publishes a late detail success after the candle request fails and recovers candles independently', async () => {
         const pendingDetail = deferred<import('../types').BotDetail>();
         getBotDetail.mockReturnValue(pendingDetail.promise);
-        getCandles.mockRejectedValue(new Error('candle unavailable'));
+        getCandles.mockRejectedValueOnce(new Error('candle unavailable'));
+        const store = useBotStore.getState();
+        const selecting = store.selectBot('fast', 'BTC/USDT:USDT', 'breakout');
+        await vi.waitFor(() => expect(useBotStore.getState().candleQuery?.error).toBe('candle unavailable'));
 
-        await useBotStore.getState().selectBot('fast', 'BTC/USDT:USDT', 'breakout');
-        pendingDetail.resolve({ status: { pair: 'BTC/USDT:USDT', config_name: 'breakout' } } as import('../types').BotDetail);
-        await pendingDetail.promise;
-        await Promise.resolve();
+        const detail = { status: { pair: 'BTC/USDT:USDT', config_name: 'breakout' } } as import('../types').BotDetail;
+        pendingDetail.resolve(detail);
+        await selecting;
 
-        expect(useBotStore.getState().selectedBotDetail).toBeNull();
-        expect(useBotStore.getState().error).toBe('candle unavailable');
+        expect(useBotStore.getState().selectedBotDetail).toBe(detail);
+        expect(useBotStore.getState().detailQuery?.lastSuccess).toBeDefined();
+        expect(useBotStore.getState().connectionStatuses.fast?.status).not.toBe('error');
+
+        const candle = { time: 1, open: 1, high: 1, low: 1, close: 1, volume: 1 };
+        getBotDetail.mockRejectedValueOnce(new Error('detail unavailable'));
+        getCandles.mockResolvedValueOnce([candle]);
+        await store.refreshBot('fast', 'BTC/USDT:USDT', 'breakout');
+        expect(useBotStore.getState().selectedBotCandles).toEqual([candle]);
+        expect(useBotStore.getState().candleQuery?.error).toBeUndefined();
+        expect(useBotStore.getState().detailQuery).toMatchObject({ error: 'detail unavailable', lastSuccess: expect.any(Number) });
+        expect(useBotStore.getState().selectedBotDetail).toBe(detail);
     });
 });
 
@@ -384,7 +406,7 @@ describe('화면을 유지하는 갱신', () => {
         manualEntry.mockReset().mockResolvedValue(undefined);
         useConnectionStore.setState({ connections: [connection('fast')] });
         useBotStore.getState().cancelInflight();
-        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, error: null, commands: {} });
+        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, commands: {} });
     });
 
     /** Every value `selectedBotDetail` takes while `run` is going. */
@@ -519,7 +541,7 @@ describe('화면을 유지하는 갱신', () => {
     it('cancelInflight는 기다리던 갱신을 취소하고, 선택 로딩 중이면 isLoading을 내린다', async () => {
         const pendingDetail = deferred<Detail>();
         getBotDetail.mockReturnValue(pendingDetail.promise);
-        getCandles.mockReturnValue(new Promise(() => {}));
+        getCandles.mockResolvedValue([]);
 
         const selecting = useBotStore.getState().selectBot('fast', PAIR, 'alpha');
         expect(useBotStore.getState().isLoading).toBe(true);
@@ -528,12 +550,13 @@ describe('화면을 유지하는 갱신', () => {
         await selecting;
 
         expect(useBotStore.getState().isLoading).toBe(false);
+        expect(useBotStore.getState().detailQuery?.error).toBeUndefined();
     });
 
     it('새 선택이 이전 선택을 취소해도 isLoading은 새 선택이 쥔다', async () => {
         const first = deferred<Detail>();
         getBotDetail.mockReturnValueOnce(first.promise).mockReturnValue(new Promise(() => {}));
-        getCandles.mockReturnValue(new Promise(() => {}));
+        getCandles.mockResolvedValue([]);
 
         const firstSelect = useBotStore.getState().selectBot('fast', PAIR, 'alpha');
         void useBotStore.getState().selectBot('fast', PAIR, 'beta');
@@ -568,7 +591,7 @@ describe('명령의 진행과 실패', () => {
         controlBot.mockReset();
         manualEntry.mockReset();
         useConnectionStore.setState({ connections: [connection('fast')] });
-        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, error: null, commands: {} });
+        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, commands: {} });
     });
 
     afterEach(() => { vi.useRealTimers(); });
@@ -598,7 +621,7 @@ describe('명령의 진행과 실패', () => {
         await useBotStore.getState().closePosition('fast', PAIR, 'alpha');
 
         expect(useBotStore.getState().commands[key]).toEqual({ status: 'failed', message: 'Position already closed' });
-        expect(useBotStore.getState().error).toBeNull();
+        expect(useBotStore.getState().detailQuery?.error).toBeUndefined();
 
         await vi.advanceTimersByTimeAsync(10_000);
         expect(useBotStore.getState().commands[key]).toBeUndefined();
@@ -653,7 +676,7 @@ describe('캔들 읽기', () => {
         getCandles.mockReset();
         useConnectionStore.setState({ connections: [connection('fast')] });
         useBotStore.getState().cancelInflight();
-        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, error: null, commands: {} });
+        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, commands: {} });
     });
 
     it('첫 로드는 전체 창(limit=0)이 아니라 정해진 봉 수만 요청한다', async () => {
@@ -726,7 +749,7 @@ describe('fetchOlderCandles', () => {
         getCandles.mockReset();
         getCandlesPeriod.mockReset();
         useConnectionStore.setState({ connections: [connection('fast')] });
-        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false, error: null });
+        useBotStore.setState({ selectedBotDetail: null, selectedBotCandles: [], isLoading: false });
     });
 
     async function select(config: string, candles: Candle[]) {

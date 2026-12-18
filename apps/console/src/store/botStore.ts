@@ -1,5 +1,7 @@
+import { detailKey } from '../utils/botRoute';
+import { readQuery, type QueryStatus } from '../utils/queryStatus';
 import { create } from 'zustand';
-import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance, ManualSummary, EntryBlock, Position, GridOrder } from '../types';
+import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance, ManualSummary, EntryBlock, Position, GridOrder, TradeHistory } from '../types';
 import { getBots, getBotDetail, controlBot, controlTrader, getCandles, getCandlesPeriod, FIRST_PAINT_CANDLE_LIMIT, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
 import { useConnectionStore, type BotConnection } from './connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
@@ -32,6 +34,8 @@ export interface AccountSummary {
 interface AccountData {
     positions?: Position[];
     gridOrders?: GridOrder[];
+    trades?: TradeHistory[];
+    queries?: Partial<Record<'positions' | 'gridOrders' | 'trades', QueryStatus>>;
 }
 
 interface BotState {
@@ -42,8 +46,10 @@ interface BotState {
     selectedBotDetail: BotDetail | null;
     selectedBotConnectionId: string | null;
     selectedBotCandles: Candle[];
+    detailSelection: string | null;
+    detailQuery?: QueryStatus;
+    candleQuery?: QueryStatus;
     isLoading: boolean;
-    error: string | null;
     /** In-progress and failed operator commands, by `commandKey`. */
     commands: CommandStates;
 
@@ -77,11 +83,8 @@ interface BotState {
     manualEntry: (connectionId: string, pair: string, side: 'long' | 'short', stakeAmount?: number, leverage?: number) => Promise<boolean>;
     manualAdd: (connectionId: string, pair: string, stakeAmount: number) => Promise<boolean>;
     manualReduce: (connectionId: string, pair: string, amount: number) => Promise<boolean>;
-    clearError: () => void;
 
     accountData: ReadonlyMap<BotConnection, AccountData>;
-    globalTrades: import('../types').TradeHistory[];
-    globalTradesConnectionId: string | null;
     fetchGlobalData: (connectionId: string, options?: { fresh?: boolean }) => Promise<void>;
     fetchGlobalTrades: (connectionId: string, limit?: number) => Promise<void>;
 }
@@ -96,7 +99,7 @@ let currentPollInterval = BASE_POLL_INTERVAL;
 let selectAbortController: AbortController | null = null;
 let refreshAbortController: AbortController | null = null;
 const latestAccountRead = new WeakMap<BotConnection, symbol>();
-let globalTradesRequestId = 0;
+const latestTradesRead = new WeakMap<BotConnection, symbol>();
 // One detail refresh runs at a time. A request that arrives meanwhile is not
 // dropped -- it was made because something changed -- but waits and runs once
 // after the current one, together with every other request that arrived.
@@ -105,14 +108,14 @@ let activeRefresh: Promise<void> | null = null;
 type QueuedRefresh = { target: RefreshTarget; promise: Promise<void> };
 let queuedRefresh: QueuedRefresh | null = null;
 // The selection the store's detail belongs to.
-let selectedKey: string | null = null;
+let selectedConnection: BotConnection | undefined;
 // Candles of selections the screen has left, so coming back asks only for the
 // bars since instead of the window again. A bounded few, and only while recent:
 // an incremental read from an old bar would leave a gap if the run no longer
 // retains the bars in between.
 const CANDLE_CACHE_SIZE = 4;
 const CANDLE_CACHE_MAX_AGE_MS = 10 * 60 * 1000;
-const candleCache = new Map<string, { candles: Candle[]; at: number }>();
+const candleCache = new Map<string, { candles: Candle[]; status?: QueryStatus; at: number }>();
 const COMMAND_FAILURE_MS = 10_000;
 
 function formatError(err: unknown): string {
@@ -133,16 +136,6 @@ function without<T>(record: Record<string, T>, id: string, value?: T): Record<st
     return value === undefined ? rest : { ...rest, [id]: value };
 }
 
-const selectionKey = (connectionId: string, pair: string, configName?: string) =>
-    `${connectionId}\u0000${pair}\u0000${configName ?? ''}`;
-
-function isCurrentBotSelection(current: BotDetail | null, pair: string, configName?: string): boolean {
-    if (!current) return true;
-    if (current.status.pair !== pair) return false;
-    if (configName && current.status.config_name !== configName) return false;
-    return true;
-}
-
 export const useBotStore = create<BotState>((set, get) => ({
     bots: [],
     connectionStatuses: {},
@@ -151,8 +144,8 @@ export const useBotStore = create<BotState>((set, get) => ({
     selectedBotDetail: null,
     selectedBotConnectionId: null,
     selectedBotCandles: [],
+    detailSelection: null,
     isLoading: false,
-    error: null,
 
     startPolling: () => {
         if (stopPollingLoop) return;
@@ -230,75 +223,47 @@ export const useBotStore = create<BotState>((set, get) => ({
     selectBot: async (connectionId: string, pair: string, configName?: string) => {
         // What the store already shows for this selection stays on screen and is
         // updated behind it. Only a different selection starts from nothing.
-        const key = selectionKey(connectionId, pair, configName);
-        if (get().selectedBotDetail && selectedKey === key) {
+        const key = detailKey(connectionId, pair, configName);
+        const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
+        const leaving = get().detailSelection;
+        if (conn && selectedConnection === conn && get().selectedBotDetail && leaving === key) {
             await get().refreshBot(connectionId, pair, configName);
             return;
         }
-        const leaving = selectedKey;
         if (leaving && leaving !== key && get().selectedBotCandles.length > 0) {
             candleCache.delete(leaving);
-            candleCache.set(leaving, { candles: get().selectedBotCandles, at: Date.now() });
+            candleCache.set(leaving, { candles: get().selectedBotCandles, status: get().candleQuery, at: Date.now() });
             while (candleCache.size > CANDLE_CACHE_SIZE) candleCache.delete(candleCache.keys().next().value as string);
         }
         const cached = candleCache.get(key);
-        const remembered = cached && Date.now() - cached.at < CANDLE_CACHE_MAX_AGE_MS ? cached.candles : [];
+        const remembered = cached && Date.now() - cached.at < CANDLE_CACHE_MAX_AGE_MS ? cached : undefined;
         candleCache.delete(key);
-        selectedKey = key;
+        selectedConnection = conn;
         selectAbortController?.abort();
         refreshAbortController?.abort();
+        refreshAbortController = null;
+        selectAbortController = null;
         queuedRefresh = null;
 
-        set({ selectedBotDetail: null, selectedBotConnectionId: connectionId, selectedBotCandles: remembered, isLoading: true, error: null });
+        set({
+            detailSelection: key,
+            selectedBotDetail: null,
+            selectedBotConnectionId: connectionId,
+            selectedBotCandles: remembered?.candles ?? [],
+            detailQuery: undefined,
+            candleQuery: remembered?.status,
+            isLoading: !!conn,
+        });
 
-        const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) {
-            set({ error: 'Connection not found', isLoading: false });
+            set({ detailQuery: { pending: false, error: 'Connection not found' } });
             return;
         }
 
         const controller = new AbortController();
         selectAbortController = controller;
-
         try {
-            await Promise.all([
-                getBotDetail(conn, pair, controller.signal, configName).then(detail => {
-                    if (controller.signal.aborted) return;
-                    set({
-                        selectedBotDetail: detail,
-                        isLoading: false,
-                        error: null,
-                        connectionStatuses: {
-                            ...get().connectionStatuses,
-                            [connectionId]: { status: 'connected', lastSeen: Date.now() },
-                        },
-                    });
-                }),
-                getCandles(conn, pair, FIRST_PAINT_CANDLE_LIMIT, remembered.at(-1)?.time ?? 0, controller.signal, configName).then(candles => {
-                    // Merged against current state, not the `remembered` snapshot:
-                    // the same staleness this selection's own detail/candle load
-                    // cannot yet race (nothing is interactive before it resolves),
-                    // but keeping the same shape as `loadRefresh` avoids the bug
-                    // reappearing if this ever starts racing another writer.
-                    if (!controller.signal.aborted) set(state => ({ selectedBotCandles: mergeCandles(state.selectedBotCandles, candles) }));
-                }),
-            ]);
-        } catch (err) {
-            if (isAbortError(err)) {
-                // A newer selection took the loading flag over. Otherwise the load
-                // was cancelled and nothing else will put the flag down.
-                if (selectAbortController === controller) set({ isLoading: false });
-                return;
-            }
-            controller.abort();
-            set({
-                error: formatError(err),
-                isLoading: false,
-                connectionStatuses: {
-                    ...get().connectionStatuses,
-                    [connectionId]: { status: 'error', error: formatError(err) },
-                },
-            });
+            await readDetail(conn, pair, configName, FIRST_PAINT_CANDLE_LIMIT, controller);
         } finally {
             if (selectAbortController === controller) selectAbortController = null;
         }
@@ -325,10 +290,10 @@ export const useBotStore = create<BotState>((set, get) => ({
     fetchOlderCandles: async (connectionId, pair, configName, start, end, signal) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return false;
-        const key = selectionKey(connectionId, pair, configName);
+        const key = detailKey(connectionId, pair, configName);
         try {
             const { candles } = await getCandlesPeriod(conn, pair, start, end, configName, signal);
-            if (signal.aborted || key !== selectedKey || candles.length === 0) return false;
+            if (signal.aborted || key !== get().detailSelection || selectedConnection !== conn || candles.length === 0) return false;
             let added = false;
             set(state => {
                 const merged = prependCandles(state.selectedBotCandles, candles);
@@ -473,11 +438,7 @@ export const useBotStore = create<BotState>((set, get) => ({
         });
     },
 
-    clearError: () => set({ error: null }),
-
     accountData: new Map(),
-    globalTrades: [],
-    globalTradesConnectionId: null,
 
     fetchGlobalData: async (connectionId: string, { fresh = false } = {}) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
@@ -485,22 +446,10 @@ export const useBotStore = create<BotState>((set, get) => ({
 
         const request = Symbol();
         latestAccountRead.set(conn, request);
-
-        const publish = async <K extends keyof AccountData>(key: K, read: () => Promise<AccountData[K]>) => {
-            try {
-                const value = await read();
-                if (latestAccountRead.get(conn) !== request) return;
-                set(state => ({
-                    accountData: new Map(state.accountData).set(conn, { ...state.accountData.get(conn), [key]: value }),
-                }));
-            } catch (err) {
-                if (!isAbortError(err)) console.error('Failed to fetch account data', err);
-            }
-        };
-
+        const current = () => latestAccountRead.get(conn) === request;
         await Promise.all([
-            publish('positions', () => getAllPositions(conn, undefined, { fresh })),
-            publish('gridOrders', () => getAllGridOrders(conn, undefined, { fresh })),
+            readAccount(conn, 'positions', () => getAllPositions(conn, undefined, { fresh }), current),
+            readAccount(conn, 'gridOrders', () => getAllGridOrders(conn, undefined, { fresh }), current),
         ]);
     },
 
@@ -508,18 +457,29 @@ export const useBotStore = create<BotState>((set, get) => ({
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
 
-        const requestId = ++globalTradesRequestId;
-        try {
-            const trades = await getAllTrades(conn, limit);
-            if (requestId === globalTradesRequestId) {
-                set({ globalTrades: trades, globalTradesConnectionId: connectionId });
-            }
-        } catch (err) {
-            if (isAbortError(err)) return;
-            console.error("Failed to fetch global trades", err);
-        }
-    }
+        const request = Symbol();
+        latestTradesRead.set(conn, request);
+        await readAccount(conn, 'trades', () => getAllTrades(conn, limit), () => latestTradesRead.get(conn) === request);
+    },
 }));
+
+function readAccount<K extends 'positions' | 'gridOrders' | 'trades'>(
+    conn: BotConnection, key: K, read: () => Promise<AccountData[K]>, current: () => boolean,
+) {
+    return readQuery(read, useBotStore.getState().accountData.get(conn)?.queries?.[key], (status, result) => {
+        if (!current()) return;
+        useBotStore.setState(state => {
+            const previous = state.accountData.get(conn);
+            return {
+                accountData: new Map(state.accountData).set(conn, {
+                    ...previous,
+                    ...(result ? { [key]: result.value } : {}),
+                    queries: { ...previous?.queries, [key]: status },
+                }),
+            };
+        });
+    });
+}
 
 // Editing or removing a connection discards its account snapshot and any pending writes.
 useConnectionStore.subscribe(({ connections }, previous) => {
@@ -530,7 +490,22 @@ useConnectionStore.subscribe(({ connections }, previous) => {
     for (const conn of previous.connections) {
         if (live.has(conn)) continue;
         latestAccountRead.delete(conn);
+        latestTradesRead.delete(conn);
         accountData.delete(conn);
+    }
+    if (selectedConnection && !live.has(selectedConnection)) {
+        useBotStore.getState().cancelInflight();
+        selectedConnection = undefined;
+        useBotStore.setState({
+            detailSelection: null, selectedBotConnectionId: null, selectedBotDetail: null,
+            selectedBotCandles: [], detailQuery: undefined, candleQuery: undefined, isLoading: false,
+        });
+    }
+    for (const conn of previous.connections) {
+        if (live.has(conn)) continue;
+        for (const key of candleCache.keys()) {
+            if (key.startsWith(`${conn.id}\u0000`)) candleCache.delete(key);
+        }
     }
     if (accountData.size !== current.size) useBotStore.setState({ accountData });
 });
@@ -539,50 +514,49 @@ useConnectionStore.subscribe(({ connections }, previous) => {
 // These sit below the store because they read and write it by name; they only
 // run once an action calls them, when `useBotStore` exists.
 
-async function loadRefresh({ connectionId, pair, configName }: RefreshTarget): Promise<void> {
+async function readDetail(
+    conn: BotConnection, pair: string, configName: string | undefined, limit: number, controller: AbortController, requestConfig = configName,
+) {
     const { getState: get, setState: set } = useBotStore;
-    const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
-    if (!conn || get().selectedBotConnectionId !== connectionId) return;
+    const { signal } = controller;
+    const key = detailKey(conn.id, pair, configName);
+    const current = () => selectedConnection === conn && get().detailSelection === key
+        && (selectAbortController === controller || refreshAbortController === controller);
+    const lastTime = get().selectedBotCandles.at(-1)?.time ?? 0;
+    await Promise.all([
+        readQuery(() => getBotDetail(conn, pair, signal, requestConfig), get().detailQuery, (status, result) => {
+            if (!current()) return;
+            set({
+                detailQuery: status,
+                isLoading: status.pending && status.lastSuccess === undefined,
+                ...(result ? { selectedBotDetail: result.value } : {}),
+            });
+        }, signal),
+        readQuery(() => getCandles(conn, pair, limit, lastTime, signal, requestConfig), get().candleQuery, (status, result) => {
+            if (!current()) return;
+            set(state => ({
+                candleQuery: status,
+                // A scroll-back page may have prepended candles since this read started.
+                ...(result ? { selectedBotCandles: mergeCandles(state.selectedBotCandles, result.value) } : {}),
+            }));
+        }, signal),
+    ]);
+}
+
+async function loadRefresh({ connectionId, pair, configName }: RefreshTarget): Promise<void> {
+    const conn = selectedConnection;
+    const { detailSelection } = useBotStore.getState();
+    // A command can name the resolved config even when the route omitted it.
+    const routeConfig = detailSelection === detailKey(connectionId, pair) ? undefined : configName;
+    if (!conn || conn.id !== connectionId || detailSelection !== detailKey(connectionId, pair, routeConfig)) return;
 
     refreshAbortController?.abort();
     const controller = new AbortController();
     refreshAbortController = controller;
-
     try {
-        const existing = get().selectedBotCandles;
-        const lastTime = existing.length > 0 ? existing[existing.length - 1].time : 0;
-
-        const [detail, newCandles] = await Promise.all([
-            getBotDetail(conn, pair, controller.signal, configName),
-            getCandles(conn, pair, INITIAL_CANDLE_LIMIT, lastTime, controller.signal, configName),
-        ]);
-
-        if (controller.signal.aborted) return;
-        const current = get().selectedBotDetail;
-        if (!isCurrentBotSelection(current, pair, configName)) return;
-
-        set(state => ({
-            selectedBotDetail: detail,
-            // Merged against the *current* candles, not the snapshot taken
-            // before this request started: a scroll-back page can have
-            // prepended older bars while this was in flight, and merging
-            // against the stale snapshot would silently drop them.
-            selectedBotCandles: mergeCandles(state.selectedBotCandles, newCandles),
-            error: null,
-            connectionStatuses: {
-                ...state.connectionStatuses,
-                [connectionId]: { status: 'connected', lastSeen: Date.now() },
-            },
-        }));
-    } catch (err) {
-        if (isAbortError(err)) return;
-        set({
-            error: formatError(err),
-            connectionStatuses: {
-                ...get().connectionStatuses,
-                [connectionId]: { status: 'error', error: formatError(err) },
-            },
-        });
+        await readDetail(conn, pair, routeConfig, INITIAL_CANDLE_LIMIT, controller, configName);
+    } finally {
+        if (refreshAbortController === controller) refreshAbortController = null;
     }
 }
 
