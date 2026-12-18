@@ -1112,6 +1112,8 @@ def _rate(component: Any) -> float:
 
 
 def _entry_costs(model: CostModelSpec) -> dict[str, Any]:
+    if model.maker_commission is not None:
+        _unsupported("maker_commission for resting take-profit limits requires the Python engine")
     return {
         "commission_rate": _rate(model.commission),
         "slippage_rate": _rate(model.slippage),

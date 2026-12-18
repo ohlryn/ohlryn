@@ -102,9 +102,16 @@ class TakeProfitRequest:
     percent: float | None = None
     amount: float | None = None
     tag: str | None = None
+    order_type: OrderType = OrderType.MARKET
+
+    def __post_init__(self) -> None:
+        self.order_type = OrderType(self.order_type)
+        if self.order_type not in (OrderType.MARKET, OrderType.LIMIT):
+            raise ValueError("take profit order_type must be MARKET or LIMIT")
 
     def to_dict(self) -> dict[str, Any]:
         return {
+            **({"order_type": self.order_type.value} if self.order_type is OrderType.LIMIT else {}),
             "price": self.price,
             "percent": self.percent,
             "amount": self.amount,
@@ -118,6 +125,7 @@ class TakeProfitRequest:
             percent=data.get("percent"),
             amount=data.get("amount"),
             tag=data.get("tag"),
+            order_type=OrderType(data.get("order_type", OrderType.MARKET)),
         )
 
     @classmethod

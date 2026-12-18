@@ -221,7 +221,9 @@ async def test_initial_and_current_take_profit_survive_as_distinct_values(
     store = SqliteTradeStore(path)
     trade = _trade(
         initial_take_profit_request=TakeProfitRequest(price=120.0, tag="initial"),
-        take_profit_request=TakeProfitRequest(price=125.0, percent=0.5, tag="trailing"),
+        take_profit_request=TakeProfitRequest(
+            price=125.0, percent=0.5, tag="trailing", order_type=OrderType.LIMIT
+        ),
         initial_stop_loss=90.0,
         stop_loss=95.0,
     )
@@ -236,6 +238,8 @@ async def test_initial_and_current_take_profit_survive_as_distinct_values(
     assert restored.take_profit == 125.0
     assert restored.initial_take_profit_request.tag == "initial"
     assert restored.take_profit_request.tag == "trailing"
+    assert restored.take_profit_request.order_type is OrderType.LIMIT
+    assert restored.initial_take_profit_request.order_type is OrderType.MARKET
     store.close()
 
 

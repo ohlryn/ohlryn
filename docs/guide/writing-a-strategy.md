@@ -156,6 +156,41 @@ market or on a ladder of limits ([Order execution](../portfolio-rebalance.md)).
 
 [Callback arguments, return types and errors](../strategy-contract.md)
 
+## Take profit with a resting limit
+
+Set the strategy's `live.take_profit` to `"venue"`. Return an `OrderType.LIMIT`
+request from `custom_take_profit`. This example places a limit for half the
+position at entry, 5% in the profitable direction. Omit `percent` to close in full.
+
+```python
+from ohlryn.models.trade import OrderType, StopLossTakeProfitContext, TakeProfitRequest
+
+async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+    if context is StopLossTakeProfitContext.INITIAL_ENTRY:
+        return TakeProfitRequest(
+            price=trade.entry_price * (1 + 0.05 * side.value),
+            percent=0.5,
+            order_type=OrderType.LIMIT,
+        )
+    return None
+```
+
+| Strategy response | `local` | `venue` |
+|---|---|---|
+| Price or default `MARKET` request | Market exit when the engine sees the target | Conditional market take profit |
+| `LIMIT` request | Unsupported | Resting limit exit |
+
+A limit request fails if the effective placement is local. Use `get_exit_order` for
+orders placed after an ordinary exit signal. For manual holdings, see
+[operator controls](operator-controls.md).
+
+The Python backtest fills a touched limit at its price or at a better candle open,
+without slippage. Resting take-profit limits use the optional
+`cost_model.maker_commission` (e.g. `0.0002` for 0.02%). If omitted, or if a new
+limit crosses immediately, the fill uses `commission`. Candles cannot reproduce
+exchange queue position or partial fills. The Rust backtest does not support
+this fee option.
+
 ## Entering the moment a price is reached
 
 A signal row is read when its candle closes, and by default the entry follows

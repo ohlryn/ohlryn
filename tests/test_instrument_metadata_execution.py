@@ -35,7 +35,7 @@ from _engine_backtest import (
 from ohlryn.backtest.engine.assembly import build_engine
 from ohlryn.backtest.engine.market import MarketType
 from ohlryn.backtest.spec import InstrumentSpec
-from ohlryn.models.trade import PositionEffect
+from ohlryn.models.trade import OrderType, PositionEffect, TakeProfitRequest
 
 _CLOSES = [100.0, 100.0, 110.0, 120.0, 120.0]
 _COMMISSION = 0.0005
@@ -52,7 +52,9 @@ def _instrument(multiplier: int | float, *, pair: str = _PAIR) -> InstrumentSpec
     )
 
 
-def _run(multiplier: int | float, *, instruments=None, strategy_cls=None) -> Backtester:
+def _run(
+    multiplier: int | float, *, instruments=None, strategy_cls=None, placement="local", costs=None
+) -> Backtester:
     start = _EPOCH
     end = _EPOCH + timedelta(hours=len(_CLOSES))
     provider = _FrameDataSource(
@@ -73,6 +75,7 @@ def _run(multiplier: int | float, *, instruments=None, strategy_cls=None) -> Bac
                 pairs=[_PAIR],
                 strategy_cls=strategy_cls or _EnterThenExitStrategy,
                 strategy_id="example",
+                take_profit_placement=placement,
             )
         ],
         data_dir="/nonexistent",
@@ -80,6 +83,7 @@ def _run(multiplier: int | float, *, instruments=None, strategy_cls=None) -> Bac
         exchange="example-venue",
         initial_capital=1_000.0,
         commission_rate=_COMMISSION,
+        strategy_cost_models={"example": costs} if costs else None,
         slippage_rate=_SLIPPAGE,
         margin_mode="cross",
         maintenance_margin_rate=0.01,
@@ -430,3 +434,33 @@ def test_an_undeclared_contract_multiplier_stays_absent_and_counts_base_units() 
 
     assert _money(_run(1, instruments=(undeclared,))) == _money(_run(1))
     assert _quantities(_run(1, instruments=(undeclared,))) == _quantities(_run(1))
+
+
+@pytest.mark.parametrize("portion", [0.5, 1.0])
+@pytest.mark.parametrize(
+    ("level", "fill", "rate"),
+    [(110.5, 110.5, 0.0001), (109.0, 110.0, _COMMISSION), (115.0, 120.0, 0.0001)],
+)
+def test_limit_profit_costs_follow_the_fill_and_settle_in_the_account(portion, level, fill, rate):
+    from ohlryn.backtest.spec import CostComponentSpec, CostModelSpec, FundingCostSpec
+
+    class LimitProfit(_PartialTakeProfitStrategy):
+        async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+            if len(trade.orders) > 1:
+                return None
+            return TakeProfitRequest(level, percent=portion, order_type=OrderType.LIMIT)
+
+    costs = CostModelSpec(
+        commission=CostComponentSpec(True, "proportional", _COMMISSION),
+        slippage=CostComponentSpec(True, "proportional", _SLIPPAGE),
+        maker_commission=CostComponentSpec(True, "proportional", 0.0001),
+        funding=FundingCostSpec(False),
+    )
+    engine = _run(2, strategy_cls=LimitProfit, placement="venue", costs=costs)
+    trade = engine.repository.trades[0]
+    entry, target = trade.orders[:2]
+    assert target.order_type is OrderType.LIMIT
+    assert target.amount == pytest.approx(entry.amount * portion)
+    assert target.avg_price == fill and target.slippage == 0
+    assert target.fees == pytest.approx(target.amount * fill * 2 * rate)
+    assert engine.executor.current_capital == pytest.approx(1000 + trade.pnl - trade.fees)

@@ -2793,6 +2793,99 @@ async def test_a_target_not_reached_asks_for_nothing() -> None:
     assert await _tick_with_target(price=110.0) == ()
 
 
+class _LimitTarget(_TargetedStrategy):
+    kind = OrderType.LIMIT
+
+    async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+        return TakeProfitRequest(price=self.target, percent=0.5, order_type=self.kind)
+
+
+async def test_a_limit_target_rests_once_and_switches_type_only_after_cancellation():
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 110.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(
+        venue, frame, book, strategy_type=_LimitTarget, take_profit_placement="venue"
+    )
+
+    async def tick(step):
+        now = venue.now = (
+            frame.index[_EXIT_CANDLE].to_pydatetime() + STEP * step + timedelta(seconds=1)
+        )
+        return await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+
+    (target,) = await tick(0)
+    intent = target.intent
+    assert (intent.order_type, intent.price, intent.amount) == (OrderType.LIMIT, 120.0, 0.5)
+    assert intent.role is ExecutionOrderRole.PROTECTIVE
+    assert intent.reduce_only and intent.rests and intent.timeout is None
+    book.rest((target,))
+    assert await tick(1) == ()
+    driver._strategy.kind = OrderType.MARKET
+    assert await tick(2) == (CancelOrder(intent.client_order_id),)
+    book.cancel_pending(intent.client_order_id)
+    assert await tick(2) == ()
+    book.terminal(intent.client_order_id, ExecutionStatus.CANCELED)
+    (replacement,) = await tick(3)
+    assert replacement.intent.order_type is OrderType.TAKE_PROFIT_MARKET
+    assert replacement.intent.client_order_id != intent.client_order_id
+
+
+async def test_a_fixed_limit_profit_keeps_its_unfilled_remainder_but_never_rearms_it():
+    class Once(_TargetedStrategy):
+        async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+            if context is StopLossTakeProfitContext.INITIAL_ENTRY:
+                return TakeProfitRequest(120.0, amount=0.5, order_type=OrderType.LIMIT)
+            return None
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 110.0
+    book = _RestingBook()
+    ledger = await _holding(frame)
+    driver = await _started(venue, frame, book, strategy_type=Once, take_profit_placement="venue")
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (target,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+    book.rest((target,))
+    key = target.intent.client_order_id
+    for index in (1, 2):
+        now = venue.now = now + STEP
+        if index == 1:
+            book.partial_fill(key, 0.25)
+        else:
+            book.terminal(key, ExecutionStatus.FILLED, cumulative_filled_quantity=0.5)
+        await ledger.apply_fill(
+            pair=PAIR,
+            strategy_id=STRATEGY_ID,
+            side=OrderSide.SELL,
+            quantity=0.25,
+            price=120.0,
+            at=now,
+            order_id="target",
+            client_order_id=key,
+            tag="vtp",
+            order_type=OrderType.LIMIT,
+        )
+        assert await driver.on_candle_close(_context(venue, book, now, ledger=ledger)) == ()
+        held = ledger.position(PAIR, STRATEGY_ID)
+        assert held.take_profit == (120.0 if index == 1 else None)
+
+
+async def test_a_local_limit_target_cannot_turn_into_a_market_exit():
+    from ohlryn.backtest.spec import SpecValidationError
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 130.0
+    book = _RestingBook()
+    driver = await _started(venue, frame, book, strategy_type=_LimitTarget)
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    with pytest.raises(SpecValidationError, match="LIMIT take profit"):
+        await driver.on_candle_close(_context(venue, book, now, ledger=await _holding(frame)))
+
+
 async def test_a_venue_target_rests_at_the_exchange() -> None:
     (resting,) = await _tick_with_target(price=110.0, placement="venue")
 

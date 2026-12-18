@@ -13,7 +13,27 @@ from ohlryn.backtest._validation import (
     require_utc_datetime,
 )
 from ohlryn.backtest.spec import CostModelSpec
-from ohlryn.models.trade import PositionEffect, PositionSide
+from ohlryn.models.trade import OrderType, PositionEffect, PositionSide
+
+
+class FillStyle(StrEnum):
+    """How a simulated order reached its execution price."""
+
+    MARKET = "market"
+    RESTING_LIMIT = "resting_limit"
+    CROSSING_LIMIT = "crossing_limit"
+
+    @property
+    def order_type(self) -> OrderType:
+        return OrderType.MARKET if self is FillStyle.MARKET else OrderType.LIMIT
+
+    def commission_rate(self, model: CostModelSpec) -> int | float:
+        component = (
+            model.effective_maker_commission
+            if self is FillStyle.RESTING_LIMIT
+            else model.commission
+        )
+        return component.rate if component.enabled else 0
 
 
 class CostComponent(StrEnum):
@@ -150,6 +170,7 @@ def calculate_fill_cost(
     multiplier: int | float,
     side: PositionSide,
     effect: PositionEffect,
+    fill_style: FillStyle = FillStyle.MARKET,
 ) -> FillCost:
     """Calculate a deterministic proportional fill-cost receipt without rounding."""
 
@@ -160,7 +181,13 @@ def calculate_fill_cost(
     _require_position_side(side)
     _require_position_effect(effect)
 
-    slippage_rate = cost_model.slippage.rate if cost_model.slippage.enabled else 0
+    # A limit has already been priced by the candle resolver. Applying
+    # proportional impact here could fill it through its own price.
+    slippage_rate = (
+        cost_model.slippage.rate
+        if cost_model.slippage.enabled and fill_style is FillStyle.MARKET
+        else 0
+    )
     price_impact = _evaluate_finite_arithmetic(
         lambda: abs(reference_price) * slippage_rate,
         "fill cost price impact",
@@ -181,7 +208,7 @@ def calculate_fill_cost(
         lambda: abs(execution_price - reference_price) * quantity * multiplier,
         "fill cost slippage",
     )
-    commission_rate = cost_model.commission.rate if cost_model.commission.enabled else 0
+    commission_rate = fill_style.commission_rate(cost_model)
     commission = _evaluate_finite_arithmetic(
         lambda: execution_notional * commission_rate,
         "fill cost commission",
