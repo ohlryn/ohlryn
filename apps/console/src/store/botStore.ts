@@ -1,7 +1,7 @@
 import { create } from 'zustand';
-import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance, ManualSummary, EntryBlock } from '../types';
+import type { BotStatus, BotDetail, Candle, StreamStatus, AccountBalance, ManualSummary, EntryBlock, Position, GridOrder } from '../types';
 import { getBots, getBotDetail, controlBot, controlTrader, getCandles, getCandlesPeriod, FIRST_PAINT_CANDLE_LIMIT, INITIAL_CANDLE_LIMIT, getAllPositions, getAllTrades, getAllGridOrders, cancelOrder as apiCancelOrder, cancelAllOrders as apiCancelAllOrders, cancelGridOrders as apiCancelGridOrders, closeAllPositions as apiCloseAllPositions, manualEntry as apiManualEntry, manualAdd as apiManualAdd, manualReduce as apiManualReduce } from '../services/api';
-import { useConnectionStore } from './connectionStore';
+import { useConnectionStore, type BotConnection } from './connectionStore';
 import { normalizeStreamStatuses } from '../utils/streamStatus';
 import { getApiErrorDetail, getErrorCode, getErrorMessage, getHttpStatus, isAbortError } from '../utils/errors';
 import { startVisiblePolling } from '../utils/pageVisibility';
@@ -29,12 +29,18 @@ export interface AccountSummary {
     entry_blocks?: EntryBlock[];
 }
 
+interface AccountData {
+    positions?: Position[];
+    gridOrders?: GridOrder[];
+}
+
 interface BotState {
     bots: BotStatusWithConnection[];
     connectionStatuses: Record<string, ConnectionStatus>;
     streamStatuses: Record<string, StreamStatus[]>;
     accountSummaries: Record<string, AccountSummary>;
     selectedBotDetail: BotDetail | null;
+    selectedBotConnectionId: string | null;
     selectedBotCandles: Candle[];
     isLoading: boolean;
     error: string | null;
@@ -73,10 +79,9 @@ interface BotState {
     manualReduce: (connectionId: string, pair: string, amount: number) => Promise<boolean>;
     clearError: () => void;
 
-    globalPositions: import('../types').Position[];
+    accountData: ReadonlyMap<BotConnection, AccountData>;
     globalTrades: import('../types').TradeHistory[];
     globalTradesConnectionId: string | null;
-    globalGridOrders: import('../types').GridOrder[];
     fetchGlobalData: (connectionId: string, options?: { fresh?: boolean }) => Promise<void>;
     fetchGlobalTrades: (connectionId: string, limit?: number) => Promise<void>;
 }
@@ -90,6 +95,7 @@ let currentPollInterval = BASE_POLL_INTERVAL;
 // Module-level state for request lifecycle (not reactive UI state)
 let selectAbortController: AbortController | null = null;
 let refreshAbortController: AbortController | null = null;
+const latestAccountRead = new WeakMap<BotConnection, symbol>();
 let globalTradesRequestId = 0;
 // One detail refresh runs at a time. A request that arrives meanwhile is not
 // dropped -- it was made because something changed -- but waits and runs once
@@ -143,6 +149,7 @@ export const useBotStore = create<BotState>((set, get) => ({
     streamStatuses: {},
     accountSummaries: {},
     selectedBotDetail: null,
+    selectedBotConnectionId: null,
     selectedBotCandles: [],
     isLoading: false,
     error: null,
@@ -242,7 +249,7 @@ export const useBotStore = create<BotState>((set, get) => ({
         refreshAbortController?.abort();
         queuedRefresh = null;
 
-        set({ selectedBotDetail: null, selectedBotCandles: remembered, isLoading: true, error: null });
+        set({ selectedBotDetail: null, selectedBotConnectionId: connectionId, selectedBotCandles: remembered, isLoading: true, error: null });
 
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) {
@@ -468,25 +475,33 @@ export const useBotStore = create<BotState>((set, get) => ({
 
     clearError: () => set({ error: null }),
 
-    globalPositions: [],
+    accountData: new Map(),
     globalTrades: [],
     globalTradesConnectionId: null,
-    globalGridOrders: [],
 
     fetchGlobalData: async (connectionId: string, { fresh = false } = {}) => {
         const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
         if (!conn) return;
 
-        try {
-            const [positions, gridOrders] = await Promise.all([
-                getAllPositions(conn, undefined, { fresh }),
-                getAllGridOrders(conn, undefined, { fresh }),
-            ]);
-            set({ globalPositions: positions, globalGridOrders: gridOrders });
-        } catch (err) {
-            if (isAbortError(err)) return;
-            console.error("Failed to fetch global data", err);
-        }
+        const request = Symbol();
+        latestAccountRead.set(conn, request);
+
+        const publish = async <K extends keyof AccountData>(key: K, read: () => Promise<AccountData[K]>) => {
+            try {
+                const value = await read();
+                if (latestAccountRead.get(conn) !== request) return;
+                set(state => ({
+                    accountData: new Map(state.accountData).set(conn, { ...state.accountData.get(conn), [key]: value }),
+                }));
+            } catch (err) {
+                if (!isAbortError(err)) console.error('Failed to fetch account data', err);
+            }
+        };
+
+        await Promise.all([
+            publish('positions', () => getAllPositions(conn, undefined, { fresh })),
+            publish('gridOrders', () => getAllGridOrders(conn, undefined, { fresh })),
+        ]);
     },
 
     fetchGlobalTrades: async (connectionId: string, limit: number = 100) => {
@@ -506,6 +521,20 @@ export const useBotStore = create<BotState>((set, get) => ({
     }
 }));
 
+// Editing or removing a connection discards its account snapshot and any pending writes.
+useConnectionStore.subscribe(({ connections }, previous) => {
+    if (connections === previous.connections) return;
+    const live = new Set(connections);
+    const current = useBotStore.getState().accountData;
+    const accountData = new Map(current);
+    for (const conn of previous.connections) {
+        if (live.has(conn)) continue;
+        latestAccountRead.delete(conn);
+        accountData.delete(conn);
+    }
+    if (accountData.size !== current.size) useBotStore.setState({ accountData });
+});
+
 // --- Detail refresh and operator commands -----------------------------------
 // These sit below the store because they read and write it by name; they only
 // run once an action calls them, when `useBotStore` exists.
@@ -513,7 +542,7 @@ export const useBotStore = create<BotState>((set, get) => ({
 async function loadRefresh({ connectionId, pair, configName }: RefreshTarget): Promise<void> {
     const { getState: get, setState: set } = useBotStore;
     const conn = useConnectionStore.getState().connections.find(c => c.id === connectionId);
-    if (!conn) return;
+    if (!conn || get().selectedBotConnectionId !== connectionId) return;
 
     refreshAbortController?.abort();
     const controller = new AbortController();
@@ -565,10 +594,10 @@ function runRefresh(target: RefreshTarget): Promise<void> {
     return run;
 }
 
-/** Refreshes the bot the screen shows, whichever one the command acted on. */
+/** Refreshes the visible strategy when its connection is still the one the command acted on. */
 function refreshSelected(connectionId: string): Promise<void> {
-    const selected = useBotStore.getState().selectedBotDetail;
-    return selected
+    const { selectedBotDetail: selected, selectedBotConnectionId } = useBotStore.getState();
+    return selected && selectedBotConnectionId === connectionId
         ? useBotStore.getState().refreshBot(connectionId, selected.status.pair, selected.status.config_name)
         : Promise.resolve();
 }
