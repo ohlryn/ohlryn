@@ -4602,6 +4602,13 @@ class LiveStrategyDriver:
             level = float(context.market.round_price(symbol, level))
         wanted = f"{level:.10g}"
         resting = self._resting_protective(context, symbol, _VENUE_TAKE_PROFIT)
+        # The normalized order book can lead the position ledger during a fill.
+        # Keep the working limit until its remaining size can be compared safely.
+        if order_type is OrderType.LIMIT and any(
+            context.order_book.has_pending_fill_projection(order.client_order_id)
+            for order in resting
+        ):
+            return ()
         # A resting limit can fill during cancellation. Do not overlap it with
         # another target, even when only the execution type has changed.
         if any(
@@ -4751,7 +4758,7 @@ class LiveStrategyDriver:
             # Keep an exchange partial fill's resting remainder. Once this
             # level is spent, only a new strategy answer may arm another.
             previous_order = context.order_book.get(position.orders[-1].client_order_id)
-            if previous_order is None or previous_order.status.is_terminal:
+            if previous_order is not None and previous_order.status is ExecutionStatus.FILLED:
                 request = None
         if request is not None:
             # Reject invalid callback results before persisting the level.
@@ -4759,6 +4766,10 @@ class LiveStrategyDriver:
         changed = request != position.take_profit_request
         if changed:
             position.take_profit_request = request
+            position.set_custom_data(
+                "live_limit_target_start",
+                len(position.orders) if request and request.order_type is OrderType.LIMIT else None,
+            )
         if (
             callback_context is StopLossTakeProfitContext.INITIAL_ENTRY
             and position.initial_take_profit_request is None
@@ -4853,7 +4864,7 @@ class LiveStrategyDriver:
         )
         if fill is None:
             return ()
-        amount = _take_profit_amount(request, position)
+        amount = _take_profit_amount(request, position.current_amount)
         logger.info(
             "strategy %s: %s reached its target %g at %g; taking %g at market",
             self.strategy_id,
@@ -6122,18 +6133,28 @@ def _venue_take_profit_quantity(
     its exits close it, and neither is reduce-only.
     """
 
-    wanted = swept_amount(
-        market,
-        symbol,
-        held=position.current_amount,
-        amount=_take_profit_amount(request, position),
-        price=request.price,
+    held = position.current_amount
+    amount = _take_profit_amount(request, held)
+    if request.order_type is OrderType.LIMIT:
+        start = position.get_custom_data("live_limit_target_start", len(position.orders))
+        filled = 0.0
+        for order in position.orders[start:]:
+            if order.order_type is OrderType.LIMIT and order.tag == _VENUE_TAKE_PROFIT:
+                filled = quantity_difference(filled, -order.amount)
+        # Restore the quantity that this target already closed, then subtract
+        # those fills from its share. A cancelled order keeps its filled share.
+        target_size = _take_profit_amount(request, quantity_difference(held, -filled))
+        amount = max(0.0, quantity_difference(target_size, filled))
+    wanted = (
+        swept_amount(market, symbol, held=held, amount=amount, price=request.price)
+        if amount
+        else 0.0
     )
     closing = account_net if position.side is PositionSide.LONG else -account_net
     return _protected_amount(market, symbol, min(wanted, max(0.0, closing)))
 
 
-def _take_profit_amount(request: TakeProfitRequest, position: Trade) -> float:
+def _take_profit_amount(request: TakeProfitRequest, held: float) -> float:
     """How much of the position this target takes, whole or part.
 
     A percent below one and an amount below what is held are both partial: the
@@ -6142,10 +6163,10 @@ def _take_profit_amount(request: TakeProfitRequest, position: Trade) -> float:
     """
 
     if request.percent is not None and request.percent < 1.0:
-        return position.current_amount * request.percent
-    if request.amount is not None and request.amount < position.current_amount:
+        return held * request.percent
+    if request.amount is not None and request.amount < held:
         return request.amount
-    return position.current_amount
+    return held
 
 
 def _sl_tp_context(

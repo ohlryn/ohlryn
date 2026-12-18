@@ -2800,6 +2800,27 @@ class _LimitTarget(_TargetedStrategy):
         return TakeProfitRequest(price=self.target, percent=0.5, order_type=self.kind)
 
 
+async def test_a_full_limit_target_rests_for_the_whole_position():
+    class Full(_TargetedStrategy):
+        async def custom_take_profit(self, current_time, trade, current_rate, side, context):
+            return TakeProfitRequest(price=self.target, order_type=OrderType.LIMIT)
+
+    frame = candles()
+    venue = ReplayVenue(frame)
+    venue.price_override = 110.0
+    book = _RestingBook()
+    driver = await _started(venue, frame, book, strategy_type=Full, take_profit_placement="venue")
+    now = frame.index[_EXIT_CANDLE].to_pydatetime() + timedelta(seconds=1)
+    (target,) = await driver.on_candle_close(
+        _context(venue, book, now, ledger=await _holding(frame))
+    )
+
+    assert target.intent.order_type is OrderType.LIMIT
+    assert target.intent.price == 120.0
+    assert target.intent.amount == pytest.approx(1.0)
+    assert target.intent.rests and target.intent.reduce_only
+
+
 async def test_a_limit_target_rests_once_and_switches_type_only_after_cancellation():
     frame = candles()
     venue = ReplayVenue(frame)
@@ -2833,7 +2854,10 @@ async def test_a_limit_target_rests_once_and_switches_type_only_after_cancellati
     assert replacement.intent.client_order_id != intent.client_order_id
 
 
-async def test_a_fixed_limit_profit_keeps_its_unfilled_remainder_but_never_rearms_it():
+@pytest.mark.parametrize("replace_after_partial", [False, True])
+async def test_a_fixed_limit_profit_keeps_its_unfilled_remainder_but_never_rearms_it(
+    replace_after_partial,
+):
     class Once(_TargetedStrategy):
         async def custom_take_profit(self, current_time, trade, current_rate, side, context):
             if context is StopLossTakeProfitContext.INITIAL_ENTRY:
@@ -2855,7 +2879,11 @@ async def test_a_fixed_limit_profit_keeps_its_unfilled_remainder_but_never_rearm
         if index == 1:
             book.partial_fill(key, 0.25)
         else:
-            book.terminal(key, ExecutionStatus.FILLED, cumulative_filled_quantity=0.5)
+            book.terminal(
+                key,
+                ExecutionStatus.FILLED,
+                cumulative_filled_quantity=0.25 if replace_after_partial else 0.5,
+            )
         await ledger.apply_fill(
             pair=PAIR,
             strategy_id=STRATEGY_ID,
@@ -2863,7 +2891,7 @@ async def test_a_fixed_limit_profit_keeps_its_unfilled_remainder_but_never_rearm
             quantity=0.25,
             price=120.0,
             at=now,
-            order_id="target",
+            order_id=key,
             client_order_id=key,
             tag="vtp",
             order_type=OrderType.LIMIT,
@@ -2871,6 +2899,14 @@ async def test_a_fixed_limit_profit_keeps_its_unfilled_remainder_but_never_rearm
         assert await driver.on_candle_close(_context(venue, book, now, ledger=ledger)) == ()
         held = ledger.position(PAIR, STRATEGY_ID)
         assert held.take_profit == (120.0 if index == 1 else None)
+        if index == 1 and replace_after_partial:
+            book.terminal(key, ExecutionStatus.CANCELED, cumulative_filled_quantity=0.25)
+            (replacement,) = await driver.on_candle_close(_context(venue, book, now, ledger=ledger))
+            assert replacement.intent.order_type is OrderType.LIMIT
+            assert replacement.intent.amount == pytest.approx(0.25)
+            assert replacement.intent.client_order_id != key
+            book.rest((replacement,))
+            key = replacement.intent.client_order_id
 
 
 async def test_a_local_limit_target_cannot_turn_into_a_market_exit():
