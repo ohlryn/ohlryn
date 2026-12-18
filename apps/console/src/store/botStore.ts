@@ -90,10 +90,11 @@ interface BotState {
 }
 
 // Module-level state for Dashboard polling
-let stopPollingLoop: (() => void) | null = null;
+let polling = false;
+const connectionPolls = new Map<BotConnection, () => void>();
+const latestBotRead = new WeakMap<BotConnection, symbol>();
 const BASE_POLL_INTERVAL = 5000;
 const MAX_POLL_INTERVAL = 60000;
-let currentPollInterval = BASE_POLL_INTERVAL;
 
 // Module-level state for request lifecycle (not reactive UI state)
 let selectAbortController: AbortController | null = null;
@@ -126,14 +127,8 @@ function formatError(err: unknown): string {
     return getErrorMessage(err, 'Unknown error');
 }
 
-function pick<T>(record: Record<string, T>, ids: Set<string>): Record<string, T> {
-    return Object.fromEntries(Object.entries(record).filter(([id]) => ids.has(id)));
-}
-
-/** The record with `id` set to `value`, or without `id` when there is none. */
-function without<T>(record: Record<string, T>, id: string, value?: T): Record<string, T> {
-    const rest = Object.fromEntries(Object.entries(record).filter(([key]) => key !== id));
-    return value === undefined ? rest : { ...rest, [id]: value };
+function without<T>(record: Record<string, T>, id: string): Record<string, T> {
+    return Object.fromEntries(Object.entries(record).filter(([key]) => key !== id));
 }
 
 export const useBotStore = create<BotState>((set, get) => ({
@@ -148,76 +143,18 @@ export const useBotStore = create<BotState>((set, get) => ({
     isLoading: false,
 
     startPolling: () => {
-        if (stopPollingLoop) return;
-        currentPollInterval = BASE_POLL_INTERVAL;
-        // The first StrictMode mount is torn down synchronously; the immediate
-        // poll is scheduled so stopPolling can cancel it before it reaches the
-        // server. A hidden tab is not polled.
-        stopPollingLoop = startVisiblePolling(
-            () => get().fetchBots(),
-            () => currentPollInterval,
-            true,
-        );
+        if (polling) return;
+        polling = true;
+        syncConnectionPolls(useConnectionStore.getState().connections);
     },
 
     stopPolling: () => {
-        stopPollingLoop?.();
-        stopPollingLoop = null;
+        polling = false;
+        syncConnectionPolls([]);
     },
 
     fetchBots: async ({ fresh = false } = {}) => {
-        const connections = useConnectionStore.getState().connections;
-        let hasError = false;
-
-        // Each connection is shown as soon as it answers. Waiting for all of
-        // them held every card back for as long as the slowest bot took, and a
-        // bot whose loop is busy can take seconds. Until its answer arrives a
-        // connection keeps what it showed last.
-        const settle = (id: string, bots: BotStatusWithConnection[], status: ConnectionStatus, streams?: StreamStatus[], summary?: AccountSummary) => {
-            const live = new Set(useConnectionStore.getState().connections.map(c => c.id));
-            set(state => ({
-                bots: [...state.bots.filter(b => b.connectionId !== id && live.has(b.connectionId)), ...(live.has(id) ? bots : [])],
-                connectionStatuses: pick({ ...state.connectionStatuses, [id]: status }, live),
-                streamStatuses: pick(without(state.streamStatuses, id, streams), live),
-                accountSummaries: pick(without(state.accountSummaries, id, summary), live),
-            }));
-        };
-
-        await Promise.all(connections.map(async (conn) => {
-            try {
-                const data = await getBots(conn, undefined, { fresh });
-                settle(
-                    conn.id,
-                    data.bots.map(bot => ({ ...bot, connectionId: conn.id, connectionName: conn.name })),
-                    { status: 'connected', lastSeen: Date.now(), uptimeSeconds: data.uptime_seconds },
-                    normalizeStreamStatuses(data.streams),
-                    {
-                        account_balance: data.account_balance ?? null,
-                        open_position_count: data.open_position_count === undefined ? 0 : data.open_position_count,
-                        manual: data.manual ?? null,
-                        entry_blocks: data.entry_blocks ?? [],
-                    },
-                );
-            } catch (err) {
-                hasError = true;
-                settle(conn.id, [], { status: 'error', error: formatError(err) });
-            }
-        }));
-        // A connection removed with nothing in flight has no answer to clear it.
-        const live = new Set(useConnectionStore.getState().connections.map(c => c.id));
-        set(state => ({
-            bots: state.bots.filter(b => live.has(b.connectionId)),
-            connectionStatuses: pick(state.connectionStatuses, live),
-            streamStatuses: pick(state.streamStatuses, live),
-            accountSummaries: pick(state.accountSummaries, live),
-        }));
-
-        // Exponential backoff: double interval on error, reset on all-success
-        if (hasError) {
-            currentPollInterval = Math.min(currentPollInterval * 2, MAX_POLL_INTERVAL);
-        } else {
-            currentPollInterval = BASE_POLL_INTERVAL;
-        }
+        await Promise.all(useConnectionStore.getState().connections.map(conn => fetchConnection(conn, fresh)));
     },
 
     selectBot: async (connectionId: string, pair: string, configName?: string) => {
@@ -481,33 +418,105 @@ function readAccount<K extends 'positions' | 'gridOrders' | 'trades'>(
     });
 }
 
-// Editing or removing a connection discards its account snapshot and any pending writes.
+function syncConnectionPolls(connections: BotConnection[]) {
+    const live = new Set(connections);
+    for (const [conn, stop] of connectionPolls) {
+        if (live.has(conn)) continue;
+        stop();
+        connectionPolls.delete(conn);
+    }
+    for (const conn of connections) {
+        if (connectionPolls.has(conn)) continue;
+        let interval = BASE_POLL_INTERVAL;
+        const stop = startVisiblePolling(async () => {
+            const status = await fetchConnection(conn);
+            if (status === 'connected') interval = BASE_POLL_INTERVAL;
+            if (status === 'error') interval = Math.min(interval * 2, MAX_POLL_INTERVAL);
+        }, () => interval, true);
+        connectionPolls.set(conn, stop);
+    }
+}
+
+async function fetchConnection(conn: BotConnection, fresh = false) {
+    const request = Symbol();
+    latestBotRead.set(conn, request);
+    const current = () => latestBotRead.get(conn) === request;
+    const { setState: set } = useBotStore;
+    try {
+        const data = await getBots(conn, undefined, { fresh });
+        if (!current()) return;
+        set(state => ({
+            bots: [
+                ...state.bots.filter(bot => bot.connectionId !== conn.id),
+                ...data.bots.map(bot => ({ ...bot, connectionId: conn.id, connectionName: conn.name })),
+            ],
+            connectionStatuses: {
+                ...state.connectionStatuses,
+                [conn.id]: { status: 'connected', lastSeen: Date.now(), uptimeSeconds: data.uptime_seconds },
+            },
+            streamStatuses: { ...state.streamStatuses, [conn.id]: normalizeStreamStatuses(data.streams) },
+            accountSummaries: {
+                ...state.accountSummaries,
+                [conn.id]: {
+                    account_balance: data.account_balance ?? null,
+                    open_position_count: data.open_position_count === undefined ? 0 : data.open_position_count,
+                    manual: data.manual ?? null,
+                    entry_blocks: data.entry_blocks ?? [],
+                },
+            },
+        }));
+        return 'connected' as const;
+    } catch (err) {
+        if (!current() || isAbortError(err)) return;
+        set(state => ({
+            bots: state.bots.filter(bot => bot.connectionId !== conn.id),
+            connectionStatuses: {
+                ...state.connectionStatuses,
+                [conn.id]: { status: 'error', error: formatError(err), lastSeen: state.connectionStatuses[conn.id]?.lastSeen },
+            },
+            streamStatuses: without(state.streamStatuses, conn.id),
+            accountSummaries: without(state.accountSummaries, conn.id),
+        }));
+        return 'error' as const;
+    }
+}
+
+// Retiring a connection stops its loop immediately and invalidates all pending writes.
 useConnectionStore.subscribe(({ connections }, previous) => {
     if (connections === previous.connections) return;
+    if (polling) syncConnectionPolls(connections);
     const live = new Set(connections);
-    const current = useBotStore.getState().accountData;
-    const accountData = new Map(current);
-    for (const conn of previous.connections) {
-        if (live.has(conn)) continue;
+    const retired = previous.connections.filter(conn => !live.has(conn));
+    if (!retired.length) return;
+
+    const ids = new Set(retired.map(conn => conn.id));
+    const keep = <T,>(record: Record<string, T>) =>
+        Object.fromEntries(Object.entries(record).filter(([id]) => !ids.has(id)));
+    for (const conn of retired) {
+        latestBotRead.delete(conn);
         latestAccountRead.delete(conn);
         latestTradesRead.delete(conn);
-        accountData.delete(conn);
     }
-    if (selectedConnection && !live.has(selectedConnection)) {
+    for (const key of candleCache.keys()) {
+        if (ids.has(key.split('\u0000', 1)[0])) candleCache.delete(key);
+    }
+
+    const selectionRetired = selectedConnection && !live.has(selectedConnection);
+    if (selectionRetired) {
         useBotStore.getState().cancelInflight();
         selectedConnection = undefined;
-        useBotStore.setState({
+    }
+    useBotStore.setState(state => ({
+        bots: state.bots.filter(bot => !ids.has(bot.connectionId)),
+        connectionStatuses: keep(state.connectionStatuses),
+        streamStatuses: keep(state.streamStatuses),
+        accountSummaries: keep(state.accountSummaries),
+        accountData: new Map([...state.accountData].filter(([conn]) => live.has(conn))),
+        ...(selectionRetired ? {
             detailSelection: null, selectedBotConnectionId: null, selectedBotDetail: null,
             selectedBotCandles: [], detailQuery: undefined, candleQuery: undefined, isLoading: false,
-        });
-    }
-    for (const conn of previous.connections) {
-        if (live.has(conn)) continue;
-        for (const key of candleCache.keys()) {
-            if (key.startsWith(`${conn.id}\u0000`)) candleCache.delete(key);
-        }
-    }
-    if (accountData.size !== current.size) useBotStore.setState({ accountData });
+        } : {}),
+    }));
 });
 
 // --- Detail refresh and operator commands -----------------------------------

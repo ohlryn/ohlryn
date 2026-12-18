@@ -104,6 +104,39 @@ describe('dashboard polling', () => {
         vi.useRealTimers();
     });
 
+    it('keeps the healthy cadence while another bot waits and a third backs off and recovers', async () => {
+        const fast = connection('fast');
+        const slow = connection('slow');
+        const failing = connection('failing');
+        useConnectionStore.setState({ connections: [fast, slow, failing] });
+        const pending = deferred<BotsResponse>();
+        const reads = new Map<string, number>();
+        getBots.mockImplementation((conn: typeof fast) => {
+            const count = (reads.get(conn.id) ?? 0) + 1;
+            reads.set(conn.id, count);
+            if (conn === slow) return pending.promise;
+            if (conn === failing && count < 3) return Promise.reject(new Error('unavailable'));
+            return Promise.resolve(response(conn.id));
+        });
+
+        useBotStore.getState().startPolling();
+        await vi.advanceTimersByTimeAsync(0);
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(Object.fromEntries(reads)).toEqual({ fast: 2, slow: 1, failing: 1 });
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(Object.fromEntries(reads)).toEqual({ fast: 3, slow: 1, failing: 2 });
+
+        useConnectionStore.getState().removeConnection(slow.id);
+        pending.resolve(response('removed'));
+        await vi.advanceTimersByTimeAsync(20_000);
+        expect(Object.fromEntries(reads)).toEqual({ fast: 7, slow: 1, failing: 3 });
+        expect(useBotStore.getState().bots.map(bot => bot.pair).sort()).toEqual(['failing', 'fast']);
+        expect(useBotStore.getState().connectionStatuses.slow).toBeUndefined();
+
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(Object.fromEntries(reads)).toEqual({ fast: 8, slow: 1, failing: 4 });
+    });
+
     it('이전 mount의 응답이 늦게 와도 polling 타이머를 중복 예약하지 않는다', async () => {
         const first = deferred<BotsResponse>();
         const second = deferred<BotsResponse>();
