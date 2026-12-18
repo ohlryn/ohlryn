@@ -810,7 +810,10 @@ def _run_window(
 
     pairs_by_source: dict[tuple[str, MarketType, str], set[str]] = {}
     for run in strategy_runs:
-        source = (run.exchange or exchange, run.market_type or market_type, run.timeframe)
+        # Session candles are built and filled on the finer market timeline.
+        # A daily file's last midnight would cut off the final session.
+        timeframe = run.session_bars_from or run.timeframe
+        source = (run.exchange or exchange, run.market_type or market_type, timeframe)
         pairs_by_source.setdefault(source, set()).update(run.pairs)
     # Only the bound the config leaves open is read off the files, and each
     # pair's file is read once for it. Every pair with a candle has both
