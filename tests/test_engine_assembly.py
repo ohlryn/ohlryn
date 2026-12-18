@@ -948,6 +948,26 @@ def _hourly(hours: int) -> pd.DataFrame:
     )
 
 
+def test_session_window_includes_the_market_candle_after_the_last_close(workspace: Path) -> None:
+    candles = workspace / "data" / "example-venue"
+    # The last daily timestamp is midnight. The final session closes at 21:00 UTC.
+    daily = _hourly(2)
+    daily["date"] = pd.date_range("2026-01-01", periods=2, freq="1D", tz="UTC")
+    daily.to_feather(candles / "EXAMPLE_USDT-1d.feather")
+    market = _hourly(14)
+    market["date"] = pd.date_range("2026-01-02T14:30Z", periods=14, freq="30min")
+    market.to_feather(candles / "EXAMPLE_USDT-30m.feather")
+    document = _spec_document()
+    document["strategies"][0].update(
+        timeframe="1d", calendar="nyse_rth", session_bars_from="30m", after_close_fill="immediate"
+    )
+
+    engine = _build(workspace, document)
+
+    assert engine.start_date == pd.Timestamp("2026-01-02T14:30Z")
+    assert engine.data_provider.end_date == pd.Timestamp("2026-01-02T21:00Z")
+
+
 def test_a_delisted_pair_neither_shortens_the_run_nor_stays_open(workspace: Path) -> None:
     # A universe that lists a delisted instrument has one pair whose candles
     # stop long before the rest. The run goes on to the newest candle and
