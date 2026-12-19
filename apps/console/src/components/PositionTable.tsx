@@ -7,20 +7,21 @@ import { costColorClass } from '../utils/cost';
 import { commandKey, failureOf, isPending, type CommandStates } from '../utils/commands';
 import { CommandFailure } from './CommandFailure';
 import { OriginChip } from './OriginChip';
-import { useVenue } from '../hooks/useVenue';
+import { DEFAULT_VENUE, type Venue } from '../utils/venue';
 import { costEstimated, COST_ESTIMATED_LABEL, COST_ESTIMATED_TITLE, hasPnl, PNL_MISMATCH_LABEL, PNL_MISMATCH_TITLE } from '../utils/positionPnl';
 
 interface PositionTableProps {
+    venue?: Venue;
     positions: Position[];
     onClosePosition: (pair: string, strategyId?: string) => void;
     onCloseAll?: () => void;
     commands?: CommandStates;
 }
 
-export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands }: PositionTableProps) => {
+export const PositionTable = ({ venue = DEFAULT_VENUE, positions, onClosePosition, onCloseAll, commands }: PositionTableProps) => {
     const closingAll = isPending(commands, commandKey.closeAll);
     // A cash account has no leverage to show and no funding to charge.
-    const { cashAccount } = useVenue();
+    const { cashAccount } = venue;
     const [selectedPosition, setSelectedPosition] = useState<Position | null>(null);
     const [confirmCloseAll, setConfirmCloseAll] = useState(false);
     const [confirmCloseKey, setConfirmCloseKey] = useState<string | null>(null);
@@ -186,6 +187,7 @@ export const PositionTable = ({ positions, onClosePosition, onCloseAll, commands
 
             {selectedPosition && (
                 <PositionDetailModal
+                    venue={venue}
                     position={selectedPosition}
                     onClose={() => setSelectedPosition(null)}
                 />

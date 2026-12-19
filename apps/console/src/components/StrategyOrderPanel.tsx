@@ -2,10 +2,11 @@ import { useState, type ReactNode } from 'react';
 import { Ban, Lock } from 'lucide-react';
 import type { Position } from '../types';
 import { CommandFailure } from './CommandFailure';
-import { useVenue } from '../hooks/useVenue';
+import { DEFAULT_VENUE, type Venue } from '../utils/venue';
 import { costEstimated, COST_ESTIMATED_LABEL, COST_ESTIMATED_TITLE, hasPnl, PNL_MISMATCH_LABEL, PNL_MISMATCH_TITLE } from '../utils/positionPnl';
 
 interface StrategyOrderPanelProps {
+    venue?: Venue;
     strategyId: string;
     pair: string;
     currentPosition: Position | null;
@@ -34,6 +35,7 @@ interface StrategyOrderPanelProps {
  * Every order is confirmed before it goes.
  */
 export const StrategyOrderPanel = ({
+    venue = DEFAULT_VENUE,
     strategyId,
     pair,
     currentPosition,
@@ -50,7 +52,7 @@ export const StrategyOrderPanel = ({
     failure = null,
 }: StrategyOrderPanelProps) => {
     // A cash account has no leverage to name and cannot sell what it does not hold.
-    const { unit, cashAccount } = useVenue();
+    const { unit, cashAccount } = venue;
     const [stakeAmount, setStakeAmount] = useState('');
     const [dcaAmount, setDcaAmount] = useState('');
     const [reduceAmount, setReduceAmount] = useState('');

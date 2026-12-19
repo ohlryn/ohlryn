@@ -1,6 +1,5 @@
 import { AlertTriangle, ArrowRight, HandCoins } from 'lucide-react';
 import type { ManualSummary } from '../types';
-import { useVenue } from '../hooks/useVenue';
 
 const money = (value: number) => value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
 
@@ -8,9 +7,8 @@ const money = (value: number) => value.toLocaleString(undefined, { minimumFracti
  * The bot list's one line about the operator's own holdings on this account.
  * The holdings themselves live on the Manual screen it opens.
  */
-export const ManualStrip = ({ summary, onOpen }: { summary: ManualSummary | null | undefined; onOpen: () => void }) => {
+export const ManualStrip = ({ summary, unit, onOpen }: { unit: string; summary: ManualSummary | null | undefined; onOpen: () => void }) => {
     const review = summary?.review ?? 0;
-    const { unit } = useVenue();
     return (
         <button
             type="button"

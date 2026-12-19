@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
-import { getAccountOrderPage } from '../services/api';
+import type { getAccountOrderPage } from '../services/api';
 import type { AccountOrderObservation } from '../types';
 import type { BotConnection } from '../store/connectionStore';
 import { getErrorMessage } from '../utils/errors';
 import { AccountOrders } from './AccountOrders';
 
-export function AccountOrderHistory({connection, latest}: {connection: BotConnection; latest: AccountOrderObservation[]}) {
+export function AccountOrderHistory({connection, latest, readPage}: {connection: BotConnection; latest: AccountOrderObservation[]; readPage: typeof getAccountOrderPage}) {
     const [rows, setRows] = useState<AccountOrderObservation[]>([]);
     const [cursor, setCursor] = useState<string | null>(null);
     const [busy, setBusy] = useState(false);
@@ -21,7 +21,7 @@ export function AccountOrderHistory({connection, latest}: {connection: BotConnec
         const controller = new AbortController();
         request.current = controller;
         try {
-            const page = await getAccountOrderPage(connection, after, controller.signal);
+            const page = await readPage(connection, after, controller.signal);
             if (controller.signal.aborted) return;
             setRows(current => {
                 const merged = new Map((after ? current : []).map(row => [`${row.instrument_id}:${row.order_family}:${row.venue_order_id}`, row]));

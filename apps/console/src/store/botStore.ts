@@ -31,7 +31,7 @@ export interface AccountSummary {
     entry_blocks?: EntryBlock[];
 }
 
-interface AccountData {
+export interface AccountData {
     positions?: Position[];
     gridOrders?: GridOrder[];
     trades?: TradeHistory[];

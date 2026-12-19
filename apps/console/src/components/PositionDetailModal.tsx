@@ -5,10 +5,11 @@ import { getStrategyEntries, riskPctOf } from '../utils/customData';
 import { costColorClass } from '../utils/cost';
 import { OrderSlippage } from './OrderSlippage';
 import { RiskManagementSection } from './RiskManagementSection';
-import { useVenue } from '../hooks/useVenue';
+import { DEFAULT_VENUE, type Venue } from '../utils/venue';
 import { costEstimated, COST_ESTIMATED_LABEL, COST_ESTIMATED_TITLE, hasPnl, PNL_MISMATCH_LABEL, PNL_MISMATCH_TITLE } from '../utils/positionPnl';
 
 interface PositionDetailModalProps {
+    venue?: Venue;
     position: Position;
     onClose: () => void;
 }
@@ -20,12 +21,12 @@ const formatPctFromNotional = (value: number | null, price: number | null, amoun
     return `${((value / notional) * 100).toFixed(4)}%`;
 };
 
-export const PositionDetailModal = ({ position: pos, onClose }: PositionDetailModalProps) => {
+export const PositionDetailModal = ({ venue = DEFAULT_VENUE, position: pos, onClose }: PositionDetailModalProps) => {
     const isLong = pos.side === 'LONG';
     const isPnlPositive = (pos.unrealized_pnl ?? 0) >= 0;
     const riskPct = riskPctOf(pos);
     // A cash account has no leverage to show and no funding to charge.
-    const { cashAccount } = useVenue();
+    const { cashAccount } = venue;
     const riskPctEquity = pos.risk_pct_equity ?? undefined;
     const customEntries = getStrategyEntries(pos.custom_data);
 

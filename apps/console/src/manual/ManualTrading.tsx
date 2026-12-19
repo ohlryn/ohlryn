@@ -1,4 +1,6 @@
-import { ChartTools } from './ChartTools';
+import { searchManualInstruments, getManualHistory, getAccountOrderPage, getManualQuote, getManualRisk } from '../services/api';
+import { ManualTradingStatus } from './ManualTradingStatus';
+import { ManualTradingView } from './ManualTradingView';
 import { useManualFills } from './useManualFills';
 import { useManualChartData, useChartSettings, useChartCalculation } from './useManualChart';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -6,7 +8,7 @@ import { useParams, useSearchParams } from 'react-router-dom';
 import { useConnectionStore } from '../store/connectionStore';
 import { useBotStore } from '../store/botStore';
 import type { AccountOrderObservation, ManualExitLevel, ManualHolding, ManualOrder } from '../types';
-import { CancelOrderDialog, type CancelReview } from './CancelOrderDialog';
+import { type CancelReview } from './CancelOrderDialog';
 import { getErrorMessage } from '../utils/errors';
 import {
     adoptResidual,
@@ -14,21 +16,17 @@ import {
     cancelVenueExit,
     cancelAccountOrder,
     releaseManual,
-    removeManualExit,
-    searchManualInstruments,
-    sendManualOrder,
+    removeManualExit,sendManualOrder,
     setManualExit,
     watchInstrument,
-    type ExitLevelInput,
+    type ExitLevelInput
 } from '../services/api';
 import type { OperatorReceipt } from '../services/operatorCommands';
 import { useCommands, useManualData } from './useManual';
 import { useConfirm, useToast } from './feedback';
-import { ManualSidebar } from './ManualSidebar';
-import { OrderTicket } from './OrderTicket';
-import { ManualChart, type ClickMode, type OrderMove, type OrderChange, type LevelSource } from './ManualChart';
-import { ManualTabs, type ManualTab } from './ManualTabs';
-import { ExitLevelDialog, type LevelEdit } from './ExitLevelDialog';
+import { type ClickMode, type OrderMove, type OrderChange, type LevelSource } from './ManualChart';
+import { type ManualTab } from './ManualTabs';
+import { type LevelEdit } from './ExitLevelDialog';
 import { useVenue } from '../hooks/useVenue';
 import { managedExits, draftPnl, exitEstimates, figures, fmt, levelSteps, levelsForOrder, newLevel, onItsSide, qty, wouldFireNow, type EditedLevel, type Side, type TicketState } from './model';
 
@@ -117,11 +115,7 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
 
     if (!connection) return <div className="p-8 text-white">Connection not found</div>;
     if (!section) {
-        return (
-            <div className="p-8 text-sm text-gray-500" role="status">
-                {data.unavailable ? `Manual trading is unavailable until the bot reports its account: ${data.unavailable}` : 'Loading…'}
-            </div>
-        );
+        return <ManualTradingStatus unavailable={data.unavailable} />;
     }
 
     const place = async (side: Side) => {
@@ -366,163 +360,79 @@ const ManualScreen = ({ connectionId, symbol }: { connectionId: string | undefin
 
     const fundingLeft = quote?.next_funding_at ? Math.max(0, new Date(quote.next_funding_at).getTime() - now) : null;
 
-    return (
-        <div className="flex flex-1 h-full min-h-0 overflow-hidden bg-surface-base text-white">
-            <ManualSidebar
-                connection={connection}
-                section={section}
-                selected={instrument}
-                onSelect={select}
-                onWatch={(symbol, watch) => { void commands.run(`watch:${symbol}`, () => watchInstrument(connection, symbol, watch)); }}
-                onCancelOrder={id => { const order = live.current.section?.orders?.find(row => row.client_order_id === id); if (order) cancelOrder(order); }}
-                onCancelExternal={cancelExternal}
-                onReview={() => setTab('review')}
-            />
-            <div className="flex-1 flex flex-col min-w-0 min-h-0">
-                <div className="flex-1 min-h-0 flex">
-                    <div className="flex-1 min-w-0 min-h-[300px] relative border-b border-border-subtle bg-surface-base flex flex-col">
-                        <div className="shrink-0 z-20 flex justify-between items-center px-5 py-2.5 bg-surface/80 backdrop-blur-md border-b border-border-subtle/50 gap-3 flex-wrap">
-                            <div className="flex items-center gap-3 flex-wrap">
-                                <span className="font-bold text-white">{instrument || '—'}</span>
-                                <ChartTools capabilities={chartData.capabilities} timeframe={timeframe} onTimeframe={setTimeframe} settings={settings} onSettings={saveSettings} unavailable={chartData.mode==='legacy'} calculationError={indicators.error} historyEnabled={fills.enabled} onHistory={fills.toggle} />
-                                <span className="text-[11px] text-gray-500 flex gap-3 font-mono">
-                                    <span>Mark <span className="text-gray-300">{fmt(quote?.mark_price ?? holding?.mark_price, quote?.price_precision ?? 2)}</span></span>
-                                    {!venue.cashAccount && (
-                                        <span>Funding <span className="text-gray-300">{quote?.funding_rate == null ? '—' : `${(quote.funding_rate * 100).toFixed(4)}%`}</span>
-                                            {fundingLeft != null && ` · ${new Date(fundingLeft).toISOString().slice(11, 19)}`}</span>
-                                    )}
-                                </span>
-                                {quote && quote.strategy_positions.length > 0 && (
-                                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">
-                                        {quote.strategy_positions.map(p => `${p.strategy_id} ${p.side === 'long' ? 'L' : 'S'} ${qty(p.amount)}`).join(' · ')}
-                                    </span>
-                                )}
-                                {quote && quote.strategy_positions.length === 0 && quote.declared_by.length > 0 && (
-                                    <span className="text-[11px] font-mono px-1.5 py-0.5 rounded bg-blue-500/10 text-blue-300 border border-blue-500/20">{quote.declared_by.join(', ')} (flat)</span>
-                                )}
-                            </div>
-                            <div className="flex items-center gap-3">
-                                <span className="text-[10.5px] text-gray-400">{entryPick ? 'New entry' : holding ? `Position #${holding.position_id}` : 'New entry'}</span>
-                                <div className="flex items-center bg-gray-800 rounded-lg p-0.5" role="group" aria-label="Chart click sets">
-                                    {([['limit', 'Limit', 'text-yellow-300'], ['tp', 'TP', 'text-green-400'], ['sl', 'SL', 'text-red-400']] as const).map(([mode, label, color]) => (
-                                        <button key={mode} type="button" aria-pressed={clickMode === mode} onClick={() => { setEntryPick(null); setClickMode(current => current === mode ? null : mode); }} className={`px-2.5 py-0.5 rounded-md text-xs font-medium ${clickMode === mode ? `bg-surface-overlay ${color}` : 'text-gray-500 hover:text-gray-300'}`}>{label}</button>
-                                    ))}
-                                </div>
-                                <span className="text-[10.5px] text-gray-600 max-xl:hidden">· drag line ↕ price · chip ↔ size · Esc cancels · Undo after drop</span>
-                                <div className="font-mono text-white text-lg font-bold tabular-nums">{fmt(quote?.price, quote?.price_precision ?? 2)}</div>
-                            </div>
-                        </div>
-                        <div className="flex-1 min-h-0 relative">
-                            <div className="absolute top-1 left-3 z-20 text-[10px] text-gray-500 flex gap-2 items-center" role="status" aria-label="Chart status">
-                                {chartData.mode==='legacy'?'Indicators and history unavailable on this server':chartData.loadingMore?'Loading older candles…':chartData.page?.has_more===false?'History boundary confirmed':chartData.historyPaused?'No candles in recent windows. Retry older history.':''}
-                                {chartData.mode==='legacy'||chartData.mode==='ready'?null:chartData.mode==='loading'?'Loading chart…':<button onClick={chartData.retry}>Retry chart</button>}
-                                {chartData.error&&<span className="text-red-300">{chartData.error} <button onClick={chartData.mode==='error'?chartData.retry:()=>void chartData.loadMore()}>Retry</button></span>}
-                                {chartData.historyPaused&&<button className="text-blue-300" onClick={()=>void chartData.loadMore()}>Retry history</button>}
-                                {fills.enabled&&<span aria-label="Trade history status">
-                                    {fills.loading?'Loading trade history…':fills.error?<>{fills.error} <button className="text-blue-300" onClick={fills.retry}>Retry trades</button></>:fills.page?.status==='not-recorded'?'Trade history not recorded':fills.page?`${fills.page.fills.length} fills in chart window`:''}
-                                    {fills.page?.truncated&&' · Latest 1,000 fills only; narrow the chart window'}
-                                    {!!fills.page?.omitted&&` · ${fills.page.omitted} incomplete records omitted`}
-                                </span>}
-                                {indicators.loading&&'Recalculating indicators…'}
-                                {indicators.error&&<span className="text-red-300">{indicators.error}</span>}
-                                {indicators.calculation&&<span title="Uses this calculation origin with up to 5,000 seed candles; recursive values may change after loading history.">{indicators.calculation.status==='ready'?'Indicators':'Insufficient seed history'} · origin {indicators.calculation.calculation_origin?new Date(indicators.calculation.calculation_origin*1000).toISOString().slice(0,16):'—'}</span>}
-                            </div>
-                            {instrument ? (
-                                <ManualChart
-                                    key={chartKey}
-                                    instrument={instrument}
-                                    timeframe={timeframe}
-                                    onLoadMore={chartData.mode==='ready'&&!chartData.loadingMore&&!chartData.historyPaused&&!chartData.error&&chartData.page?.has_more!==false?chartData.loadMore:undefined}
-                                    onWindow={chartWindow}
-                                    calculation={indicators.calculation}
-                                    settings={settings}
-                                    candles={candles}
-                                    candleSeconds={candleSeconds}
-                                    fills={fills.enabled ? fills.page?.fills ?? [] : null}
-                                    precision={quote?.price_precision ?? 2}
-                                    mark={quote?.mark_price ?? holding?.mark_price ?? quote?.price ?? null}
-                                    entryLast={quote?.price ?? null}
-                                    currency={venue.unit}
-                                    cashAccount={venue.cashAccount}
-                                    holding={holding}
-                                    orders={orders}
-                                    ticket={ticket}
-                                    onTicket={setTicket}
-                                    clickMode={clickMode}
-                                    onClickMode={mode => { setClickMode(mode); if (mode == null) setEntryPick(null); }}
-                                    onLevel={requestLevel}
-                                    onExit={changeExit}
-                                    onCancelExit={level=>{if(holding)cancelExit(holding,level);}}
-                                    onClosePosition={closeFromChart}
-                                    onOrder={replaceOrder}
-                                />
-                            ) : <div className="h-full grid place-items-center text-gray-600 text-sm">Search a symbol to trade</div>}
-                        </div>
-                        {toast.element}
-                    </div>
-                </div>
-                <ManualTabs
-                    connection={connection}
-                    section={section}
-                    tab={tab}
-                    onTab={setTab}
-                    precision={precision}
-                    onSelect={select}
-                    onReduce={(h, amount) => commands.attempt(`reduce:${h.instrument_id}`, () => sendManualOrder(connection, h.instrument_id, { action: 'manual_reduce', amount }))}
-                    onClose={h => commands.attempt(`close:${h.instrument_id}`, () => sendManualOrder(connection, h.instrument_id, { action: 'close_position' }))}
-                    onRelease={h => commands.attempt(`release:${h.instrument_id}`, () => releaseManual(connection, h.instrument_id))}
-                    onSaveLevels={saveLevels}
-                    onCancelExit={cancelExit}
-                    onCancelOrder={cancelOrder}
-                    onCancelExternal={cancelExternal}
-                    onAdopt={(symbol, residual) => confirm.ask(
-                        <>Record {symbol} {signed(residual)} as your manual position? No order is sent.</>,
-                        () => { void commands.run(`adopt:${symbol}`, () => adoptResidual(connection, symbol, residual)).then(ok => { if (ok) setTab('positions'); }); },
-                        'Record',
-                    )}
-                    onAdoptToStrategy={(symbol, residual) => { void adoptToStrategy(symbol, residual); }}
-                />
-            </div>
-            <OrderTicket
-                instrument={instrument}
-                ticket={ticket}
-                onChange={next => { setTicket(next); setClickMode(null); setEntryPick(null); }}
-                onPickLevel={(role, index) => {
-                    const cancel = entryPick?.index === index && clickMode === role;
-                    setEntryPick(cancel ? null : { role, index });
-                    setClickMode(cancel ? null : role);
-                }}
-                quote={quote}
-                available={available}
-                wallet={wallet}
-                equity={wallet != null && unrealized != null ? wallet + unrealized : null}
-                marginPolicy={section.account?.margin_policy ?? null}
-                blocks={blocks}
-                onPlace={side => { void place(side); }}
-                sending={commands.sending('order')}
-                failure={commands.failure('order')}
-            />
-            {confirm.element}
-            {levelEdit && <ExitLevelDialog edit={levelEdit} quantity={levelEdit.target.kind === 'position' ? holding?.amount ?? 0 : figures(ticket, quote?.price ?? null, available).quantity} precision={precision(instrument)} estimate={estimateLevel} currency={venue.unit} onSave={saveLevel} onClose={() => setLevelEdit(null)} />}
-            {cancelReview && <CancelOrderDialog key={cancelReview.key} target={cancelReview} onClose={() => setCancelReview(null)} />}
-            <CommandErrors failures={commands.failures('adopt:', 'cancel:', 'cancel-exit:', 'close:', 'watch:', 'level:')} onDismiss={commands.clear} />
-        </div>
-    );
+    return <ManualTradingView
+        search={searchManualInstruments}
+        readHistory={getManualHistory}
+        readOrders={getAccountOrderPage}
+        readQuote={getManualQuote}
+        readRisk={getManualRisk}
+        connection={connection}
+        section={section}
+        instrument={instrument}
+        select={select}
+        commands={commands}
+        watch={(symbol, watched) => { void commands.run(`watch:${symbol}`, () => watchInstrument(connection, symbol, watched)); }}
+        cancelById={id => { const order = live.current.section?.orders?.find(row => row.client_order_id === id); if (order) cancelOrder(order); }}
+        reduce={(h, amount) => commands.attempt(`reduce:${h.instrument_id}`, () => sendManualOrder(connection, h.instrument_id, { action: 'manual_reduce', amount }))}
+        close={h => commands.attempt(`close:${h.instrument_id}`, () => sendManualOrder(connection, h.instrument_id, { action: 'close_position' }))}
+        release={h => commands.attempt(`release:${h.instrument_id}`, () => releaseManual(connection, h.instrument_id))}
+        adopt={(symbol, residual) => confirm.ask(
+            <>Record {symbol} {signed(residual)} as your manual position? No order is sent.</>,
+            () => { void commands.run(`adopt:${symbol}`, () => adoptResidual(connection, symbol, residual)).then(ok => { if (ok) setTab('positions'); }); },
+            'Record',
+        )}
+        cancelOrder={cancelOrder}
+        cancelExternal={cancelExternal}
+        setTab={setTab}
+        chartData={chartData}
+        timeframe={timeframe}
+        setTimeframe={setTimeframe}
+        settings={settings}
+        saveSettings={saveSettings}
+        indicators={indicators}
+        fills={fills}
+        quote={quote}
+        holding={holding}
+        venue={venue}
+        fundingLeft={fundingLeft}
+        entryPick={entryPick}
+        clickMode={clickMode}
+        setEntryPick={setEntryPick}
+        setClickMode={setClickMode}
+        chartKey={chartKey}
+        chartWindow={chartWindow}
+        candles={candles}
+        candleSeconds={candleSeconds}
+        orders={orders}
+        ticket={ticket}
+        setTicket={setTicket}
+        requestLevel={requestLevel}
+        changeExit={changeExit}
+        cancelExit={cancelExit}
+        closeFromChart={closeFromChart}
+        replaceOrder={replaceOrder}
+        toast={toast}
+        tab={tab}
+        precision={precision}
+        saveLevels={saveLevels}
+        confirm={confirm}
+        adoptToStrategy={adoptToStrategy}
+        available={available}
+        wallet={wallet}
+        unrealized={unrealized}
+        blocks={blocks}
+        place={place}
+        levelEdit={levelEdit}
+        estimateLevel={estimateLevel}
+        saveLevel={saveLevel}
+        setLevelEdit={setLevelEdit}
+        cancelReview={cancelReview}
+        setCancelReview={setCancelReview}
+    />;
 };
+
 
 /** A signed difference as the confirmation names it: its side, then its size. */
 const signed = (residual: number) => (
     <><b className={residual > 0 ? 'text-green-400' : 'text-red-400'}>{residual > 0 ? 'LONG' : 'SHORT'}</b> {qty(Math.abs(residual))}</>
 );
-
-/** The latest refusal of a command sent from a list or a dialog that has gone, until dismissed. */
-const CommandErrors = ({ failures, onDismiss }: { failures: { key: string; message: string }[]; onDismiss: (key: string) => void }) => {
-    const latest = failures.at(-1);
-    if (!latest) return null;
-    return (
-        <div role="alert" className="fixed right-6 bottom-6 z-50 max-w-sm flex items-start gap-2 text-xs px-3 py-2 rounded-lg border bg-red-500/15 text-red-200 border-red-500/30">
-            <span>{latest.message}{failures.length > 1 ? ` (+${failures.length - 1} more)` : ''}</span>
-            <button type="button" aria-label="Dismiss" onClick={() => onDismiss(latest.key)} className="text-red-300/70 hover:text-white">×</button>
-        </div>
-    );
-};
