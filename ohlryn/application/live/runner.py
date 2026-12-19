@@ -136,6 +136,7 @@ from ohlryn.application.live.streams import (
     market_stream_binding,
     order_stream_binding,
 )
+from ohlryn.application.live.trace_logs import record_runtime_trace
 from ohlryn.application.live.trade_store import SqliteTradeStore
 from ohlryn.live import (
     CONDITIONAL_ORDER_TYPES,
@@ -171,6 +172,7 @@ from ohlryn.live._quantity import quantity_difference, quantity_total
 from ohlryn.live.errors import LiveError
 from ohlryn.live.exchange.declarations import VenueDeclarations
 from ohlryn.live.instruments import LINEAR_PERPETUAL_ID, STOCK_TICKER_ID
+from ohlryn.live.trace import TraceStage, trace_span
 from ohlryn.models.trade import OrderType, PositionEffect, Trade
 from ohlryn.strategy.portfolio import PortfolioTargetError
 
@@ -848,6 +850,8 @@ class LiveApplication:
 
             async with AsyncExitStack() as stack:
                 runtime = stack.enter_context(RuntimeDirectory(config.runtime.directory).acquired())
+                await stack.enter_async_context(record_runtime_trace(runtime.directory))
+                stack.enter_context(trace_span(TraceStage.LIVE_RUN))
                 # The directory lock above keeps two runs out of one *directory*.
                 # What two runs actually share is the account, and a venue that
                 # can name its own is locked by that instead -- so a second live
