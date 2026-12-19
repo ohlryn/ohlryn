@@ -86,9 +86,10 @@ sibling cache holds them. Resampling supplied candles is allowed. Legacy
 duplicates.
 
 Move `primary_timeframe` to `timeframe`. Optional `event_timing` accepts only
-`"closed-candle-only"`. History counts are applied after calendar filtering. An omitted or
-zero count defaults to 1000 for that timeframe. Startup warns when the venue supplies
-fewer closed candles than the target.
+`"closed-candle-only"`. Count history bars after calendar filtering. An explicit
+zero stays zero. Omitting `required_history_bars` defaults every declared
+timeframe to 1000 bars. Startup warns when the venue supplies fewer closed candles
+than the target.
 
 Update the engine and configs together, rebuild the Rust provider against the new engine, and produce new backtest/candidate verification runs with every informative series before deployment. Old Reference identities and checkpoint/flat-resume reuse are invalidated for a full refresh. A fresh 15m series with missing or stale 1h/4h candles is unavailable or stale. Local checks do not complete operational data acquisition, deployment or live/backtest reconciliation.
 

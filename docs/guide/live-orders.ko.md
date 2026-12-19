@@ -83,7 +83,7 @@ purpose: "주문 방식과 수량을 결정하는 설정, 실거래에서 지원
 
 `data_requirements`와 `live.informative_timeframes`는 migration 오류로 거부하며, 같은 값의 중복 선언도 허용하지 않는다. 기존 `primary_timeframe`은 `timeframe`으로, 나머지 데이터 항목은 그 옆으로 옮긴다. 이벤트 시점을 명시하려면 공통 `event_timing: "closed-candle-only"`만 지원한다.
 
-선언한 `required_history_bars`가 그대로 불러오는 이력이다. 설정이 없거나 0을 적어 선언하지 않은 timeframe만 기본 1000개를 받는다. 봉 수는 calendar 필터 뒤에 센다. venue가 공개한 닫힌 봉이 전략 목표보다 적다는 시작 경고도 같은 선언값과 비교한다.
+봉 수는 calendar 필터를 적용한 뒤 센다. 명시한 0은 그대로 0개를 뜻한다. `required_history_bars`를 생략하면 선언한 모든 timeframe의 기본값은 1000개다. 시작할 때 venue가 제공한 마감 봉이 목표보다 적으면 경고한다.
 
 엔진과 설정을 함께 갱신하고, 새 보조 봉을 포함해 백테스트·후보 검증 run을 다시 만든 뒤 배포한다. Rust provider도 새 엔진으로 rebuild한다. 이전 Reference identity와 checkpoint/flat-resume은 재사용하지 않고 full refresh한다. 15m이 최신이어도 1h·4h가 누락되거나 오래됐으면 Reference는 unavailable 또는 stale이다. 코드 검증이 운영 다운로드·배포·실거래 대조를 완료했다는 뜻은 아니다.
 
