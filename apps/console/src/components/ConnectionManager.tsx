@@ -2,13 +2,17 @@ import { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useConnectionStore } from '../store/connectionStore';
 import { useBotPreferencesStore } from '../store/botPreferencesStore';
 import type { BotConnection } from '../store/connectionStore';
-import { X, Trash2, Plus, Server, AlertCircle, Loader2, GripVertical } from 'lucide-react';
+import { X, Trash2, Plus, Server, Loader2, GripVertical } from 'lucide-react';
 import { getBots, invalidateApiCache } from '../services/api';
 import { DndContext, closestCenter, PointerSensor, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core';
 import { SortableContext, verticalListSortingStrategy, arrayMove, useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import { getErrorCode, getErrorMessage, getHttpStatus } from '../utils/errors';
 import { rejectBadBotUrl } from '../utils/botUrl';
+import { ActionButton } from './ui/ActionButton';
+import { Card } from './ui/Card';
+import { ErrorNotice } from './ui/ErrorNotice';
+import { TextInput } from './ui/TextInput';
 
 // --- Sortable Connection Item ---
 
@@ -217,7 +221,7 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
 
     return (
         <div role="dialog" aria-label="Manage connections" className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in">
-            <div className="bg-surface border border-border-subtle rounded-2xl shadow-card-hover w-full max-w-md animate-scale-in">
+            <Card variant="dialog" className="w-full max-w-md animate-scale-in">
                 <div className="flex justify-between items-center p-5 border-b border-border-subtle">
                     <h2 className="text-lg font-bold text-white flex items-center gap-2">
                         <Server className="w-5 h-5 text-blue-400" /> Manage Connections
@@ -259,29 +263,24 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                     {isAdding && (
                         <form aria-label="Add connection" onSubmit={event => { event.preventDefault(); void handleAdd(); }} onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault(); }} className="mt-4 bg-surface-elevated p-4 rounded-xl border border-border-subtle space-y-3 animate-slide-up">
                             {error && (
-                                <div className="bg-red-500/10 text-red-400 text-xs p-2.5 rounded-lg flex items-start gap-2 border border-red-500/20">
-                                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                                    <span>{error}</span>
-                                </div>
+                                <ErrorNotice>{error}</ErrorNotice>
                             )}
                             <div>
                                 <label className="block text-xs text-gray-500 mb-1.5 font-medium">Name</label>
-                                <input
+                                <TextInput
                                     type="text"
                                     aria-label="Name" value={name}
                                     onChange={e => setName(e.target.value)}
-                                    className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                     placeholder="Bot Server 1"
                                     disabled={isValidating}
                                 />
                             </div>
                             <div>
                                 <label className="block text-xs text-gray-500 mb-1.5 font-medium">URL</label>
-                                <input
+                                <TextInput className="font-mono"
                                     type="text"
                                     aria-label="URL" value={url}
                                     onChange={e => setUrl(e.target.value)}
-                                    className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm font-mono focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                     placeholder="http://localhost:8000"
                                     disabled={isValidating}
                                 />
@@ -289,42 +288,42 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
                             <div className="grid grid-cols-2 gap-3">
                                 <div>
                                     <label className="block text-xs text-gray-500 mb-1.5 font-medium">Username (Optional)</label>
-                                    <input
+                                    <TextInput
                                         type="text"
                                         aria-label="Username" value={username}
                                         onChange={e => setUsername(e.target.value)}
-                                        className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                         disabled={isValidating}
                                     />
                                 </div>
                                 <div>
                                     <label className="block text-xs text-gray-500 mb-1.5 font-medium">Password (Optional)</label>
-                                    <input
+                                    <TextInput
                                         type="password"
                                         aria-label="Password" value={password}
                                         onChange={e => setPassword(e.target.value)}
-                                        className="w-full bg-surface border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                         disabled={isValidating}
                                     />
                                 </div>
                             </div>
                             <div className="flex justify-end gap-2 mt-3">
-                                <button
+                                <ActionButton
+                                    variant="quiet"
                                     type="button"
                                     onClick={() => { setIsAdding(false); setError(null); }}
-                                    className="px-4 py-2 text-sm text-gray-500 hover:text-white rounded-lg hover:bg-surface-overlay transition-all"
+                                    className="px-4 py-2 text-sm rounded-lg"
                                     disabled={isValidating}
                                 >
                                     Cancel
-                                </button>
-                                <button
+                                </ActionButton>
+                                <ActionButton
+                                    variant="primary"
                                     type="submit"
-                                    className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-2 transition-all shadow-glow-sm hover:shadow-glow"
+                                    className="px-4 py-2 text-sm rounded-lg flex items-center gap-2"
                                     disabled={isValidating}
                                 >
                                     {isValidating && <Loader2 className="w-3 h-3 animate-spin" />}
                                     {isValidating ? 'Verifying...' : 'Save'}
-                                </button>
+                                </ActionButton>
                             </div>
                         </form>
                     )}
@@ -332,15 +331,16 @@ export const ConnectionManager = ({ onClose }: ConnectionManagerProps) => {
 
                 <div className="p-4 border-t border-border-subtle flex justify-end">
                     {!isAdding && (
-                        <button
+                        <ActionButton
+                            variant="primary"
                             onClick={() => setIsAdding(true)}
-                            className="flex items-center px-4 py-2.5 bg-blue-600 hover:bg-blue-500 text-white rounded-xl text-sm font-medium transition-all shadow-glow-sm hover:shadow-glow"
+                            className="flex items-center px-4 py-2.5 rounded-xl text-sm font-medium"
                         >
                             <Plus className="w-4 h-4 mr-2" /> Add Connection
-                        </button>
+                        </ActionButton>
                     )}
                 </div>
-            </div>
+            </Card>
         </div>
     );
 };

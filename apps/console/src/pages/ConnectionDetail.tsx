@@ -5,7 +5,10 @@ import { useConnectionStore } from '../store/connectionStore';
 import { BotCard } from '../components/BotCard';
 import { ManualStrip } from '../components/ManualStrip';
 import { botDetailRoute } from '../utils/botRoute';
-import { ArrowLeft, RefreshCw, BarChart3 } from 'lucide-react';
+import { ArrowLeft, BarChart3 } from 'lucide-react';
+import { Card } from '../components/ui/Card';
+import { RefreshButton } from '../components/ui/RefreshButton';
+import { StatusDot } from '../components/ui/StatusDot';
 
 export const ConnectionDetail = () => {
     const { connectionId } = useParams<{ connectionId: string }>();
@@ -39,12 +42,7 @@ export const ConnectionDetail = () => {
                 <div>
                     <h1 className="text-3xl font-bold text-white mb-2 tracking-tight">{connection.name}</h1>
                     <div className="text-gray-500 text-sm flex items-center gap-2">
-                        <span className="relative flex h-2.5 w-2.5">
-                            {connectionStatuses[connection.id]?.status !== 'error' && (
-                                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-30" />
-                            )}
-                            <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${connectionStatuses[connection.id]?.status === 'error' ? 'bg-red-500' : 'bg-green-500'}`} />
-                        </span>
+                        <StatusDot active={connectionStatuses[connection.id]?.status !== 'error'} />
                         {connection.url}
                         {connectionStatuses[connection.id]?.status === 'error' && (
                             <span className="text-red-400 text-xs">({connectionStatuses[connection.id]?.error})</span>
@@ -59,12 +57,7 @@ export const ConnectionDetail = () => {
                         <BarChart3 className="w-4 h-4" />
                         Performance
                     </button>
-                    <button
-                        onClick={() => fetchBots()}
-                        className="p-2 bg-surface-elevated hover:bg-surface-overlay border border-border-subtle rounded-lg transition-all hover:border-border-hover"
-                    >
-                        <RefreshCw className={`w-5 h-5 text-gray-400 ${isLoading ? 'animate-spin' : ''}`} />
-                    </button>
+                    <RefreshButton loading={isLoading} onClick={() => fetchBots()} />
                 </div>
             </div>
 
@@ -86,9 +79,9 @@ export const ConnectionDetail = () => {
             </div>
 
             {!isLoading && connectionBots.length === 0 && (
-                <div className="text-center text-gray-600 mt-16 bg-surface border border-border-subtle rounded-xl p-8 max-w-md mx-auto shadow-card">
+                <Card className="text-center text-gray-600 mt-16 p-8 max-w-md mx-auto">
                     No active bots found on this connection.
-                </div>
+                </Card>
             )}
         </div>
     );

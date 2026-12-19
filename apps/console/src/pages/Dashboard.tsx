@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState, useRef, useCallback } from 'react';
 import { useBotStore, type ConnectionStatus } from '../store/botStore';
 import { useConnectionStore } from '../store/connectionStore';
 import { useBotPreferencesStore } from '../store/botPreferencesStore';
-import { RefreshCw, Bot, AlertTriangle, Radio, Plus, Trash2, Loader2, AlertCircle, X, GripVertical } from 'lucide-react';
+import { Bot, AlertTriangle, Radio, Plus, Trash2, Loader2, X, GripVertical } from 'lucide-react';
 import { ExchangeLogo } from '../components/ExchangeLogo';
 import { getBots, invalidateApiCache } from '../services/api';
 import type { BotConnection } from '../store/connectionStore';
@@ -12,6 +12,12 @@ import { SortableContext, verticalListSortingStrategy, arrayMove, useSortable } 
 import { CSS } from '@dnd-kit/utilities';
 import { getErrorCode, getErrorMessage, getHttpStatus } from '../utils/errors';
 import { getExchangeBgClass } from '../utils/exchangeBrand';
+import { ActionButton } from '../components/ui/ActionButton';
+import { Card } from '../components/ui/Card';
+import { ErrorNotice } from '../components/ui/ErrorNotice';
+import { TextInput } from '../components/ui/TextInput';
+import { RefreshButton } from '../components/ui/RefreshButton';
+import { StatusDot } from '../components/ui/StatusDot';
 
 // --- Add Connection Modal ---
 
@@ -50,7 +56,7 @@ export const AddConnectionModal = ({ onClose }: AddModalProps) => {
 
     return (
         <div role="dialog" aria-label="Add connection" className="fixed inset-0 bg-black/60 backdrop-blur-sm flex items-center justify-center z-50 p-4 animate-fade-in">
-            <div className="bg-surface border border-border-subtle rounded-2xl shadow-card-hover w-full max-w-md animate-scale-in">
+            <Card variant="dialog" className="w-full max-w-md animate-scale-in">
                 <div className="flex justify-between items-center p-5 border-b border-border-subtle">
                     <h2 className="text-lg font-bold text-white">Add Connection</h2>
                     <button type="button" onClick={onClose} className="text-gray-500 hover:text-white p-1.5 rounded-lg hover:bg-surface-elevated transition-all">
@@ -60,57 +66,50 @@ export const AddConnectionModal = ({ onClose }: AddModalProps) => {
                 <form aria-label="Add connection" onSubmit={event => { event.preventDefault(); void handleAdd(); }} onKeyDown={event => { if (event.key === 'Enter' && (event.nativeEvent.isComposing || event.keyCode === 229)) event.preventDefault(); }}>
                 <div className="p-5 space-y-3">
                     {error && (
-                        <div className="bg-red-500/10 text-red-400 text-xs p-2.5 rounded-lg flex items-start gap-2 border border-red-500/20">
-                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
-                            <span>{error}</span>
-                        </div>
+                        <ErrorNotice>{error}</ErrorNotice>
                     )}
                     <div>
                         <label className="block text-xs text-gray-500 mb-1.5 font-medium">Name</label>
-                        <input
+                        <TextInput elevated
                             aria-label="Name" type="text" value={form.name} onChange={e => setForm(f => ({ ...f, name: e.target.value }))}
-                            className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                             placeholder="Bot Server 1" disabled={isValidating} autoFocus
                         />
                     </div>
                     <div>
                         <label className="block text-xs text-gray-500 mb-1.5 font-medium">URL</label>
-                        <input
+                        <TextInput elevated className="font-mono"
                             aria-label="URL" type="text" value={form.url} onChange={e => setForm(f => ({ ...f, url: e.target.value }))}
-                            className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm font-mono focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                             placeholder="http://localhost:8000" disabled={isValidating}
                         />
                     </div>
                     <div className="grid grid-cols-2 gap-3">
                         <div>
                             <label className="block text-xs text-gray-500 mb-1.5 font-medium">Username</label>
-                            <input
+                            <TextInput elevated
                                 aria-label="Username" type="text" value={form.username} onChange={e => setForm(f => ({ ...f, username: e.target.value }))}
-                                className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                 disabled={isValidating}
                             />
                         </div>
                         <div>
                             <label className="block text-xs text-gray-500 mb-1.5 font-medium">Password</label>
-                            <input
+                            <TextInput elevated
                                 aria-label="Password" type="password" value={form.password} onChange={e => setForm(f => ({ ...f, password: e.target.value }))}
-                                className="w-full bg-surface-elevated border border-border-subtle rounded-lg px-3 py-2 text-white text-sm focus:outline-none focus:border-blue-500/50 focus:ring-1 focus:ring-blue-500/20 transition-all"
                                 disabled={isValidating}
                             />
                         </div>
                     </div>
                 </div>
                 <div className="p-4 border-t border-border-subtle flex justify-end gap-2">
-                    <button type="button" onClick={onClose} disabled={isValidating} className="px-4 py-2 text-sm text-gray-500 hover:text-white rounded-lg hover:bg-surface-overlay transition-all">
+                    <ActionButton variant="quiet" type="button" onClick={onClose} disabled={isValidating} className="px-4 py-2 text-sm rounded-lg">
                         Cancel
-                    </button>
-                    <button type="submit" disabled={isValidating} className="px-4 py-2 text-sm bg-blue-600 hover:bg-blue-500 text-white rounded-lg flex items-center gap-2 transition-all shadow-glow-sm hover:shadow-glow">
+                    </ActionButton>
+                    <ActionButton variant="primary" type="submit" disabled={isValidating} className="px-4 py-2 text-sm rounded-lg flex items-center gap-2">
                         {isValidating && <Loader2 className="w-3 h-3 animate-spin" />}
                         {isValidating ? 'Verifying...' : 'Save'}
-                    </button>
+                    </ActionButton>
                 </div>
                 </form>
-            </div>
+            </Card>
         </div>
     );
 };
@@ -162,10 +161,11 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
     };
 
     return (
-        <div
+        <Card
+            variant={isError ? 'error' : 'default'}
             ref={setNodeRef}
             style={style}
-            className={`group bg-surface border rounded-xl px-5 py-3.5 transition-all shadow-card hover:shadow-card-hover ${isDragging ? 'opacity-50 z-50' : ''} ${isError ? 'border-red-500/30 hover:border-red-500/50' : 'border-border-subtle hover:border-blue-500/40 hover:shadow-glow'}`}
+            className={`group px-5 py-3.5 transition-all hover:shadow-card-hover ${isDragging ? 'opacity-50 z-50' : ''} ${isError ? 'hover:border-red-500/50' : 'hover:border-blue-500/40 hover:shadow-glow'}`}
         >
             {/* Row 1 */}
             <div className="flex items-center gap-3">
@@ -257,10 +257,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                     {isError ? (
                         <AlertTriangle className="w-3.5 h-3.5 text-red-500" />
                     ) : (
-                        <span className="relative flex h-2.5 w-2.5">
-                            {isRunning && <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-30" />}
-                            <span className={`relative inline-flex rounded-full h-2.5 w-2.5 ${isRunning ? 'bg-green-500' : 'bg-red-500'}`} />
-                        </span>
+                        <StatusDot active={isRunning} />
                     )}
                 </div>
 
@@ -328,7 +325,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
                     </div>
                 )}
             </div>
-        </div>
+        </Card>
     );
 };
 
@@ -379,12 +376,7 @@ export const Dashboard = () => {
                     >
                         <Plus className="w-4 h-4" /> Add
                     </button>
-                    <button
-                        onClick={() => fetchBots()}
-                        className="p-2 bg-surface-elevated hover:bg-surface-overlay border border-border-subtle rounded-lg transition-all hover:border-border-hover"
-                    >
-                        <RefreshCw className={`w-5 h-5 text-gray-400 ${isLoading ? 'animate-spin' : ''}`} />
-                    </button>
+                    <RefreshButton loading={isLoading} onClick={() => fetchBots()} />
                 </div>
             </div>
 
@@ -410,19 +402,20 @@ export const Dashboard = () => {
 
             {connections.length === 0 && (
                 <div className="text-center mt-16 animate-fade-in">
-                    <div className="bg-surface border border-border-subtle rounded-2xl p-12 max-w-md mx-auto shadow-card">
+                    <Card variant="empty" className="p-12 max-w-md mx-auto">
                         <div className="bg-surface-elevated rounded-2xl w-16 h-16 flex items-center justify-center mx-auto mb-5">
                             <Bot className="w-8 h-8 text-gray-600" />
                         </div>
                         <p className="text-lg font-bold text-gray-200 mb-2">No Processes Configured</p>
                         <p className="mb-6 text-sm text-gray-500">Add a new connection to start monitoring your trading bots.</p>
-                        <button
+                        <ActionButton
+                            variant="primary"
                             onClick={() => setShowAddModal(true)}
-                            className="px-5 py-2.5 bg-blue-600 hover:bg-blue-500 rounded-xl text-white font-bold transition-all shadow-glow-sm hover:shadow-glow"
+                            className="px-5 py-2.5 rounded-xl font-bold"
                         >
                             Add Connection
-                        </button>
-                    </div>
+                        </ActionButton>
+                    </Card>
                 </div>
             )}
 
