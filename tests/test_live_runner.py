@@ -999,6 +999,65 @@ async def test_startup_adopts_a_dropped_grid_symbol_with_its_venue_spelling(
         store.close()
 
 
+async def test_startup_recovers_only_proven_unfilled_retired_grid_attempts(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from _execution_doubles import NOW
+    from _resting_orders import resting, venue_row
+
+    from ohlryn.application.live.persistence import JsonlEventSink, RuntimeDirectory
+    from ohlryn.live import (
+        ExecutionEvent,
+        ExecutionEventKind,
+        ExecutionEventSeverity,
+        ExecutionOrderRole,
+        ExecutionStatus,
+    )
+    from ohlryn.live._order_identity import new_grid_order_id
+    from ohlryn.models.trade import OrderType
+
+    coordinator, app = await _restored_for_recovery(tmp_path)
+    runtime = RuntimeDirectory(app._composition.config.runtime.directory)
+    sink = JsonlEventSink(runtime.event_log_path)
+    retired, partial, foreign, unknown, conflict, active = [new_grid_order_id() for _ in range(6)]
+
+    def cancellation(identity: str) -> ExecutionEvent:
+        return ExecutionEvent(
+            event_id=f"{identity}:3",
+            kind=ExecutionEventKind.TERMINAL_CONFIRMED,
+            severity=ExecutionEventSeverity.INFO,
+            client_order_id=identity,
+            order_id=f"venue-{identity}",
+            symbol="BTC/USDT:USDT",
+            occurred_at=NOW,
+            status=ExecutionStatus.CANCELED,
+            strategy_id="demo",
+            role=ExecutionOrderRole.PRIMARY,
+            order_type=OrderType.LIMIT,
+        )
+
+    canceled = cancellation(retired)
+    await sink.emit(canceled)
+    await sink.emit(canceled)  # Redelivery is allowed.
+    await sink.emit(replace(cancellation(partial), cumulative_filled_quantity=1.0))
+    await sink.emit(replace(cancellation(foreign), strategy_id="other"))
+    await sink.emit(cancellation(active))
+    await sink.emit(cancellation(conflict))
+    await sink.emit(replace(cancellation(conflict), order_id="different-order"))
+    store = SqliteTradeStore(tmp_path / "grid-trades.db")
+    try:
+        key = f"grid_ladder:demo:{canceled.symbol}"
+        ids = [retired, partial, foreign, unknown, conflict, active]
+        await store.set_kv(key, {"attempt_ids": ids, "prepared_attempts": {}})
+        venue, _ = _open_book([venue_row(resting(1, client_order_id=active))])
+        await app._recover(coordinator, venue, store=store, checkpoint_restored=True)
+        state = await store.get_kv(key)
+        assert state["confirmed_terminal_ids"] == [retired]
+        assert state["attempt_ids"] == ids
+    finally:
+        store.close()
+
+
 async def test_startup_preserves_confirmed_grid_cancel_before_checkpoint_retirement(
     tmp_path: Path,
 ) -> None:

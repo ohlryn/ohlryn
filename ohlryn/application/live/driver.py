@@ -3410,9 +3410,11 @@ class LiveStrategyDriver:
                         if order.status is not ExecutionStatus.CANCEL_PENDING
                     )
                 ladder = [GridEntry.from_dict(item) for item in state["replacement_candidate"]]
+                # A price can recur while canceled orders are still in the
+                # checkpoint. Only a resting order can carry over to this ladder.
                 kept_ids = [
                     order.client_order_id
-                    for order in known_grid_orders
+                    for order in resting.values()
                     if order.client_order_id not in old_ids
                     and any(_grid_order_matches(order, entry) for entry in ladder)
                 ]
@@ -3467,11 +3469,8 @@ class LiveStrategyDriver:
                             _grid_level_plan(entry, self._sizing_leverage()) for entry in ladder
                         ],
                         "reference_candle": self._now.isoformat(),
-                        "attempt_ids": [
-                            order.client_order_id
-                            for order in known_grid_orders
-                            if any(_grid_order_matches(order, entry) for entry in ladder)
-                        ],
+                        # With nothing to cancel, every resting level still matches.
+                        "attempt_ids": list(resting),
                     }
                     state["prepared_attempts"] = {
                         client_order_id: intent
@@ -3491,15 +3490,15 @@ class LiveStrategyDriver:
             # candle are deliberately excluded: they did not place this trade.
             recovered: dict[tuple[int, PositionSide], GridEntry] = {}
             owned_ids = {order.client_order_id for order in held.orders}
-            sources: list[ExecutionOrderSnapshot | TradeOrder] = [
+            current_orders = [
                 order
                 for order in known_grid_orders
                 if order.client_order_id in resting or order.client_order_id in owned_ids
             ]
+            current_ids = [order.client_order_id for order in current_orders]
+            sources: list[ExecutionOrderSnapshot | TradeOrder] = list(current_orders)
             sources.extend(
-                order
-                for order in held.orders
-                if order.client_order_id not in {row.client_order_id for row in sources}
+                order for order in held.orders if order.client_order_id not in current_ids
             )
             for source in sources:
                 entry = _grid_entry_from_order(source)
@@ -3546,7 +3545,7 @@ class LiveStrategyDriver:
                 "reference_candle": None,
                 "phase": "active",
                 "levels": [entry.to_dict() for entry in ladder],
-                "attempt_ids": [order.client_order_id for order in known_grid_orders],
+                "attempt_ids": current_ids,
                 "confirmed_terminal_ids": [],
                 "prepared_attempts": {},
                 "replacement_candidate": None,
