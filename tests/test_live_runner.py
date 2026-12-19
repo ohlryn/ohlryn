@@ -605,7 +605,7 @@ async def test_recovery_still_refuses_a_missing_order_that_certainly_existed(
     lookup.assert_awaited_once()
 
 
-async def _restored_for_recovery(tmp_path: Path, *snapshots):
+async def _restored_for_recovery(tmp_path: Path, *snapshots, sink=None):
     """A coordinator restored from a checkpoint holding these orders, and the run it recovers."""
 
     from _execution_doubles import (
@@ -634,7 +634,7 @@ async def _restored_for_recovery(tmp_path: Path, *snapshots):
                 position_event_sequence=0,
             )
         ),
-        event_sink=MemoryEventSink(),
+        event_sink=MemoryEventSink() if sink is None else sink,
         clock=clock,
     )
     await coordinator.recover([])
@@ -722,6 +722,45 @@ async def test_startup_recovery_still_asks_about_a_fill_the_open_book_shows_firs
 
     assert reads == [levels[0].client_order_id]
     assert coordinator.get_order(levels[0].client_order_id).cumulative_filled_quantity == 0.4
+
+
+async def test_startup_and_reconnection_project_only_new_fill_quantity(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    from _execution_doubles import MemoryEventSink
+    from _resting_orders import resting, venue_row
+
+    from ohlryn.live import ExecutionEventKind, OrderStatus
+
+    order = resting(0)
+    first = venue_row(order, status=OrderStatus.PARTIALLY_FILLED, executed_quantity=0.4)
+    later = venue_row(order, status=OrderStatus.PARTIALLY_FILLED, executed_quantity=0.7)
+    sink = MemoryEventSink()
+    coordinator, application = await _restored_for_recovery(tmp_path, order, sink=sink)
+    venue, reads = _open_book([], {order.client_order_id: first})
+    application._composition = replace(application._composition, venue=venue)
+
+    def fills() -> list[float]:
+        return [
+            event.fill_quantity
+            for event in sink.events
+            if event.kind is ExecutionEventKind.FILL_APPLIED
+        ]
+
+    await application._recover(coordinator, venue, checkpoint_restored=True)
+    assert fills() == pytest.approx([0.4])
+
+    await application._reconcile_stream_gap(coordinator)
+    assert fills() == pytest.approx([0.4])
+    assert reads == [order.client_order_id] * 2
+
+    venue, later_reads = _open_book([], {order.client_order_id: later})
+    application._composition = replace(application._composition, venue=venue)
+    await application._reconcile_stream_gap(coordinator)
+
+    assert fills() == pytest.approx([0.4, 0.3])
+    assert later_reads == [order.client_order_id]
+    assert coordinator.get_order(order.client_order_id).cumulative_filled_quantity == 0.7
 
 
 async def test_startup_recovery_still_asks_about_a_triggered_conditional_order(
@@ -3724,7 +3763,7 @@ async def test_a_flapping_order_stream_reconciles_once_per_look_not_once_per_soc
     assert application._account_audited_stream_epoch == 7
 
 
-@pytest.mark.parametrize("outcome", ["missing", "resolved", "unprojected"])
+@pytest.mark.parametrize("outcome", ["missing", "unowned", "resolved", "unprojected"])
 async def test_a_reconnection_resolves_every_managed_order_before_the_account_is_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -3763,7 +3802,7 @@ async def test_a_reconnection_resolves_every_managed_order_before_the_account_is
         orders=lambda: (pending,),
         get_order=lambda client_order_id: pending,
         has_pending_fill_projection=lambda client_order_id: outcome == "unprojected",
-        on_exchange_update=AsyncMock(return_value=pending),
+        on_exchange_update=AsyncMock(return_value=None if outcome == "unowned" else pending),
         may_never_have_been_placed=lambda client_order_id: False,
     )
     application._coordinator = coordinator  # type: ignore[assignment]
