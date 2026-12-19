@@ -332,7 +332,7 @@ const SortableConnectionCard = ({ conn, connBots, connStatus, streams, summary, 
 // --- Dashboard ---
 
 export const Dashboard = () => {
-    const { bots, fetchBots, connectionStatuses, streamStatuses, accountSummaries, startPolling, stopPolling, isLoading, error } = useBotStore();
+    const { bots, fetchBots, connectionStatuses, streamStatuses, accountSummaries, startPolling, stopPolling, isLoading } = useBotStore();
     const { connections, removeConnection, updateConnection } = useConnectionStore();
     const { connectionOrder, setConnectionOrder } = useBotPreferencesStore();
     const navigate = useNavigate();
@@ -379,10 +379,6 @@ export const Dashboard = () => {
                     <RefreshButton loading={isLoading} onClick={() => fetchBots()} />
                 </div>
             </div>
-
-            {error && (
-                <ErrorNotice variant="banner" className="mb-8">{error}</ErrorNotice>
-            )}
 
             <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={handleDragEnd}>
                 <SortableContext items={sortedConnections.map(c => c.id)} strategy={verticalListSortingStrategy}>
