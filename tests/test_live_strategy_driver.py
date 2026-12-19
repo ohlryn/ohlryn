@@ -7418,6 +7418,28 @@ async def test_a_market_entry_carries_the_price_it_was_decided_at() -> None:
     assert command.intent.reference_price == 123.0
 
 
+async def test_sizing_uses_only_the_selected_wallet_even_when_both_coins_are_present():
+    from ohlryn.live import AccountBalance
+
+    class TwoWallets(ReplayVenue):
+        balance_currency = "USDC"
+
+        async def get_balance(self, *, retry_rate_limit: bool = True):
+            return {
+                asset: AccountBalance(
+                    total_equity=cash, total=cash, free=cash, used=0, unrealized_pnl=0
+                )
+                for asset, cash in (("USDT", 1000.0), ("USDC", 40.0))
+            }
+
+    frame = candles()
+    driver = await _started(
+        TwoWallets(frame), frame, _AlwaysEmpty(), instruments=("EXAMPLE/USDC:USDC",)
+    )
+    observation = driver.capital_observation()
+    assert observation["current_capital"] == pytest.approx(40 * observation["capital_weight"])
+
+
 async def test_sizing_capital_is_the_wallet_share_and_equity_adds_unrealized_once() -> None:
     """기동 때 미실현이 있어도 자본은 지갑 잔고 몫이고, equity는 미실현을 한 번만 더한다.
 

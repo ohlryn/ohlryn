@@ -145,7 +145,10 @@ prices are quantized against what it loads, and an order that is not quantized
 is rejected.
 
 A pair may be spelled either way — `BTC/USDT:USDT` as Ohlryn writes it, or
-`BTCUSDT` as the venue does.
+`BTCUSDT` as the venue does. When constructing either the Binance or Bybit
+futures connector directly, use `balance_currency="USDC"` to select the USDC
+wallet. The default is `"USDT"`. Use `BTC/USDC:USDC` in bot documents for
+both venues. It maps to `BTCUSDC` on Binance and `BTCPERP` on Bybit.
 
 ## What a connector reports
 
